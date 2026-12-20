@@ -36,8 +36,14 @@ pub(super) struct Options {
     fast_png: bool,
     /// Render in smaller sections so completed parts appear in the
     /// export preview sooner and in finer pieces, at the cost of
-    /// re-rendering overlapping terrain meshes more often.
+    /// re-rendering overlapping terrain meshes more often. Set from
+    /// Settings → Debug when the export is requested, then frozen.
     small_sections: bool,
+    /// Maintain the live preview composite at Full debug resolution
+    /// (1024) instead of the default 384. Set from Settings → Debug
+    /// when the export is requested, then frozen: completed sections
+    /// are streamed to the PNG and cannot be re-sampled later.
+    full_preview: bool,
     /// Output pixels per source map pixel, one of `SAMPLING_SCALES`.
     /// Rendering is per-output-pixel (mesh + triplanar texture
     /// sampling in the shader), so above 1 this genuinely resolves
@@ -124,13 +130,54 @@ fn block_size(size: usize, small_sections: bool) -> [usize; 2] {
         [4096, strip_height(size)]
     }
 }
+/// End (exclusive) of the next tile batch rendered in one paint pass.
+/// One paint per tile paid full uniform/state setup per mesh and, with
+/// immediate buffer destruction, could serialise CPU and GPU; batching
+/// keeps the same draw order and accumulation semantics.
+type DecodedTile = Result<(Mesh, Option<Vec<u8>>), String>;
+
+fn batch_end(candidates: &[TileEntry], next: usize) -> usize {
+    let mut end = next;
+    let mut indices = 0usize;
+    while end < candidates.len() && end - next < 16 {
+        indices += candidates[end].indices;
+        end += 1;
+        if indices >= 3_000_000 {
+            break;
+        }
+    }
+    end
+}
+
 /// Side of the live preview composite the export worker maintains:
 /// completed sections downsampled into one small image, so the queue
 /// can show the actual finished parts without holding the full PNG.
 const PREVIEW_SIDE: usize = 384;
+/// Preview composite side under Export Progress View: Full. Still a
+/// downsample of the finished image, never the full PNG in memory.
+const PREVIEW_SIDE_FULL: usize = 1024;
 
-fn preview_side(size: usize) -> usize {
-    size.clamp(1, PREVIEW_SIDE)
+fn preview_side(size: usize, full: bool) -> usize {
+    size.clamp(
+        1,
+        if full {
+            PREVIEW_SIDE_FULL
+        } else {
+            PREVIEW_SIDE
+        },
+    )
+}
+
+/// Loading label while an export prepares. Terrain texture data is
+/// only decoded when the export actually uses it, so naming it when
+/// textures are off misleads: the wait then is the terrain mesh and
+/// GPU setup alone.
+fn preparing_label(texture: bool) -> &'static str {
+    if texture {
+        "Preparing terrain textures…"
+    } else {
+        "Preparing terrain…"
+    }
 }
 
 /// Downsample one completed section into the preview composite.
@@ -209,6 +256,7 @@ impl Default for Options {
             exploded: true,
             fast_png: true,
             small_sections: false,
+            full_preview: false,
             sampling_scale: 1.,
             large_acknowledged: false,
         }
@@ -293,6 +341,9 @@ pub(super) struct ExportVisual {
     pub(super) height: usize,
     pub(super) mesh_next: usize,
     pub(super) mesh_total: usize,
+    /// Section (block) grid size, for the Full progress view.
+    pub(super) block_width: usize,
+    pub(super) block_height: usize,
     pub(super) started: bool,
     /// Live preview composite identity: side in pixels and a
     /// revision that increments per completed section. The pixels
@@ -310,6 +361,19 @@ impl ExportVisual {
         } else {
             "Resolving and encoding"
         }
+    }
+    /// (completed, total) section counts on the block grid. The
+    /// current section counts as completed once it is no longer
+    /// current, matching the preview composite.
+    fn section_counts(&self) -> (usize, usize) {
+        if self.size == 0 || self.block_width == 0 || self.block_height == 0 {
+            return (0, 0);
+        }
+        let cols = self.size.div_ceil(self.block_width);
+        let rows = self.size.div_ceil(self.block_height);
+        let done_rows = (self.y / self.block_height).min(rows);
+        let done_cols = (self.x / self.block_width).min(cols);
+        ((done_rows * cols + done_cols).min(cols * rows), cols * rows)
     }
     /// Completed rectangles as (x, y, width, height) in output pixels.
     fn completed_rects(&self) -> Vec<(usize, usize, usize, usize)> {
@@ -360,6 +424,9 @@ pub(super) struct Background {
     message: String,
     visual: Option<ExportVisual>,
     preview: Option<PreviewData>,
+    /// Frozen terrain-textures choice, for honest preparing labels
+    /// before the worker reports a visual.
+    texture: bool,
     started: std::time::Instant,
 }
 fn create_private_export_directory(directory: &Path) -> Result<(), String> {
@@ -381,6 +448,7 @@ impl Background {
     }
     fn spawn_at(config: Configuration, executable: &Path) -> Result<Self, String> {
         let destination = config.destination.clone();
+        let texture = config.options.texture;
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|e| e.to_string())?
@@ -416,6 +484,7 @@ impl Background {
                 message: "Preparing terrain…".into(),
                 visual: None,
                 preview: None,
+                texture,
                 started: std::time::Instant::now(),
             }),
             Err(e) => {
@@ -442,7 +511,7 @@ impl Background {
         if want_preview
             && let Some(visual) = self.visual
             && visual.preview_side > 0
-            && visual.preview_side <= PREVIEW_SIDE
+            && visual.preview_side <= PREVIEW_SIDE_FULL
             && self
                 .preview
                 .as_ref()
@@ -507,10 +576,36 @@ impl Drop for Background {
     }
 }
 
+/// Write worker progress/preview files. Called from inside the render
+/// loop so a long worker budget still reports several times a second;
+/// the parent only ever reads these files, never the hidden window.
+fn write_export_status(path: &Path, job: &Job, preview_written: &mut u64) {
+    if job.preview_revision != *preview_written && !job.preview_pixels.is_empty() {
+        let preview = path.with_file_name("preview.rgba");
+        let temporary = path.with_file_name("preview.rgba.part");
+        if std::fs::write(&temporary, &job.preview_pixels).is_ok()
+            && std::fs::rename(&temporary, &preview).is_ok()
+        {
+            *preview_written = job.preview_revision;
+        }
+    }
+    let _ = std::fs::write(
+        path,
+        serde_json::json!({
+            "progress": job.progress(),
+            "message": format!("{} × {} pixels", job.size, job.size),
+            "success": false,
+            "visual": job.visual(),
+        })
+        .to_string(),
+    );
+}
+
 struct Worker {
     viewer: Viewer,
     atlas: Atlas,
     status: PathBuf,
+    texture: bool,
     stopped: bool,
     status_updated: std::time::Instant,
     /// Latest preview composite copied from the job, written beside
@@ -549,7 +644,7 @@ impl eframe::App for Worker {
                 message.starts_with("Saved "),
                 None,
             ),
-            _ => (0., "Preparing terrain textures…".into(), false, false, None),
+            _ => (0., preparing_label(self.texture).into(), false, false, None),
         };
         // The parent tolerates an incomplete read; replace a small status file per update.
         if finished || self.status_updated.elapsed() >= std::time::Duration::from_millis(200) {
@@ -668,12 +763,15 @@ pub fn run_export_worker(path: Option<PathBuf>) -> eframe::Result {
             atlas.refresh_biome_filter(&cc.egui_ctx);
             let mut viewer = Viewer::new(config.root);
             viewer.export_worker = true;
+            viewer.export_status = Some(status.clone());
+            let texture = config.options.texture;
             viewer.export_options = config.options;
             viewer.export = Some(ExportState::Loading(config.destination));
             Ok(Box::new(Worker {
                 viewer,
                 atlas,
                 status,
+                texture,
                 stopped: false,
                 status_updated: std::time::Instant::now() - std::time::Duration::from_secs(1),
                 preview_pixels: Vec::new(),
@@ -692,7 +790,7 @@ pub(super) struct Queue {
     pending: std::collections::VecDeque<Configuration>,
     history: std::collections::VecDeque<String>,
     open: bool,
-    debug_view: bool,
+    debug_view: crate::debug::ExportPreviewDebug,
     /// Preview of the last successful export, kept so the finished
     /// image stays visible in the queue after the worker exits.
     last_preview: Option<PreviewData>,
@@ -741,8 +839,10 @@ impl Queue {
     }
     /// Live export preview: the actual completed parts of the
     /// image, downsampled by the worker as each section finishes.
-    /// Incomplete areas stay dark. The Export Progress View debug
-    /// option adds the current-section border, legend and caption.
+    /// Incomplete areas stay dark. Export Progress View Minimal adds
+    /// the current-section border, legend and caption; Full uses a
+    /// larger, higher-resolution preview with the section grid,
+    /// section counts and hover coordinates.
     fn preview_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         // Borrowed, not cloned: the composite is ~0.6 MB and this
         // runs every frame while the queue is open. Pixels are only
@@ -759,11 +859,13 @@ impl Queue {
                 }
             })
             .map(|preview| (preview.id.clone(), preview.revision, preview.side));
-        if preview.is_none() && !self.debug_view {
+        let debug = self.debug_view;
+        let full = debug == crate::debug::ExportPreviewDebug::Full;
+        if preview.is_none() && debug == crate::debug::ExportPreviewDebug::Off {
             return;
         }
         ui.separator();
-        ui.strong(if self.debug_view {
+        ui.strong(if debug != crate::debug::ExportPreviewDebug::Off {
             "Export Progress View"
         } else {
             "Export Preview"
@@ -801,7 +903,9 @@ impl Queue {
             _ => None,
         };
         let visual = self.active.as_ref().and_then(|job| job.visual);
-        let side = ui.available_width().clamp(180., 430.);
+        let side = ui
+            .available_width()
+            .clamp(180., if full { 560. } else { 430. });
         let (response, painter) = ui.allocate_painter(egui::vec2(side, side), egui::Sense::hover());
         let rect = response.rect;
         let not_started = egui::Color32::from_rgb(16, 34, 48);
@@ -832,7 +936,34 @@ impl Queue {
                     painter.rect_filled(to_rect(x, y, w, h), 0., completed);
                 }
             }
-            if self.debug_view && visual.width > 0 && visual.height > 0 && visual.y < visual.size {
+            if full && visual.block_width > 0 && visual.block_height > 0 {
+                // Every section boundary, so completed, current and
+                // waiting sections are all visible at once.
+                let grid = egui::Color32::from_rgba_unmultiplied(220, 238, 248, 90);
+                let mut gx = visual.block_width;
+                while gx < visual.size {
+                    let x = rect.left() + gx as f32 * scale;
+                    painter.line_segment(
+                        [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+                        egui::Stroke::new(1_f32, grid),
+                    );
+                    gx += visual.block_width;
+                }
+                let mut gy = visual.block_height;
+                while gy < visual.size {
+                    let y = rect.top() + gy as f32 * scale;
+                    painter.line_segment(
+                        [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+                        egui::Stroke::new(1_f32, grid),
+                    );
+                    gy += visual.block_height;
+                }
+            }
+            if debug != crate::debug::ExportPreviewDebug::Off
+                && visual.width > 0
+                && visual.height > 0
+                && visual.y < visual.size
+            {
                 let current = to_rect(visual.x, visual.y, visual.width, visual.height);
                 painter.rect_filled(current, 0., current_fill);
                 // Mesh progress inside the current section, filled
@@ -856,20 +987,46 @@ impl Queue {
                     egui::StrokeKind::Inside,
                 );
             }
-            caption = format!(
-                "{} × {} pixels, {}, section at {}, {} ({} × {}), mesh {} / {}. Preview shows completed parts only.",
-                visual.size,
-                visual.size,
-                visual.phase(),
-                visual.x,
-                visual.y,
-                visual.width,
-                visual.height,
-                visual.mesh_next,
-                visual.mesh_total
-            );
+            caption = if full {
+                let (done, total) = visual.section_counts();
+                format!(
+                    "{} × {} pixels, {}\nSection {} of {} at {}, {} ({} × {}), sections {} × {}\nMesh {} / {}, preview {} × {}",
+                    visual.size,
+                    visual.size,
+                    visual.phase(),
+                    done + 1,
+                    total,
+                    visual.x,
+                    visual.y,
+                    visual.width,
+                    visual.height,
+                    visual.block_width,
+                    visual.block_height,
+                    visual.mesh_next,
+                    visual.mesh_total,
+                    visual.preview_side,
+                    visual.preview_side,
+                )
+            } else {
+                format!(
+                    "{} × {} pixels, {}, section at {}, {} ({} × {}), mesh {} / {}",
+                    visual.size,
+                    visual.size,
+                    visual.phase(),
+                    visual.x,
+                    visual.y,
+                    visual.width,
+                    visual.height,
+                    visual.mesh_next,
+                    visual.mesh_total
+                )
+            };
         } else if self.active.is_some() {
-            caption = "Preparing terrain textures, no section completed yet".into();
+            caption = format!(
+                "{}, no section completed yet",
+                preparing_label(self.active.as_ref().is_some_and(|job| job.texture))
+                    .trim_end_matches('…')
+            );
         } else if preview.is_some() {
             if let Some(texture) = &current_texture {
                 painter.image(
@@ -891,7 +1048,7 @@ impl Queue {
         } else {
             caption = "No export running or waiting".into();
         }
-        if !self.debug_view {
+        if debug == crate::debug::ExportPreviewDebug::Off {
             if self.active.is_some() {
                 ui.weak("Completed parts of the export so far.");
             }
@@ -933,10 +1090,32 @@ impl Queue {
                 painter.rect_filled(swatch.rect, 2., colour);
                 ui.label(label);
             }
-            ui.label("Completed parts show the actual image");
         });
         if !caption.is_empty() {
             ui.weak(caption);
+        }
+        if full
+            && let Some(visual) = visual.filter(|v| v.size > 0)
+            && let Some(pos) = response.hover_pos()
+            && rect.contains(pos)
+        {
+            let px = (((pos.x - rect.left()) / side) * visual.size as f32) as usize;
+            let py = (((pos.y - rect.top()) / side) * visual.size as f32) as usize;
+            let section = if visual.block_width > 0 && visual.block_height > 0 {
+                format!(
+                    ", section {}, {}",
+                    px / visual.block_width + 1,
+                    py / visual.block_height + 1
+                )
+            } else {
+                String::new()
+            };
+            ui.weak(format!(
+                "Pixel {}, {}{}",
+                px.min(visual.size - 1),
+                py.min(visual.size - 1),
+                section
+            ));
         }
     }
     fn ui(&mut self, ctx: &egui::Context) {
@@ -1091,10 +1270,75 @@ pub(super) enum ExportState {
     Message(String),
 }
 
+/// PNG encoding on its own thread, overlapping rendering of the next
+/// strip. Strip buffers are recycled through the return channel; at
+/// most one queued strip plus the one being encoded are in flight.
+struct WriterThread {
+    strips: mpsc::SyncSender<Option<Vec<u8>>>,
+    recycled: mpsc::Receiver<Vec<u8>>,
+    handle: Option<thread::JoinHandle<Result<(), String>>>,
+}
+impl WriterThread {
+    fn spawn(writer: png::StreamWriter<'static, BufWriter<File>>) -> Self {
+        let (strips, incoming) = mpsc::sync_channel::<Option<Vec<u8>>>(1);
+        let (recycle, recycled) = mpsc::channel::<Vec<u8>>();
+        let handle = thread::spawn(move || {
+            let mut writer = writer;
+            while let Ok(message) = incoming.recv() {
+                match message {
+                    Some(strip) => {
+                        writer.write_all(&strip).map_err(|e| e.to_string())?;
+                        let _ = recycle.send(strip);
+                    }
+                    None => {
+                        writer.finish().map_err(|e| e.to_string())?;
+                        return Ok(());
+                    }
+                }
+            }
+            Ok(())
+        });
+        Self {
+            strips,
+            recycled,
+            handle: Some(handle),
+        }
+    }
+    fn send_strip(&self, strip: Vec<u8>) -> Result<(), String> {
+        self.strips
+            .send(Some(strip))
+            .map_err(|_| "PNG writer stopped".to_string())
+    }
+    fn take_recycled(&self) -> Option<Vec<u8>> {
+        self.recycled.try_recv().ok()
+    }
+    fn finish(mut self) -> Result<(), String> {
+        let _ = self.strips.send(None);
+        self.join()
+    }
+    fn join(&mut self) -> Result<(), String> {
+        match self.handle.take() {
+            Some(handle) => handle
+                .join()
+                .unwrap_or_else(|_| Err("PNG writer panicked".into())),
+            None => Ok(()),
+        }
+    }
+}
+impl Drop for WriterThread {
+    fn drop(&mut self) {
+        // Close the channel and wait, so the temporary file is not
+        // removed while the encoder still holds it (also on Windows).
+        let (strips, _) = mpsc::sync_channel(0);
+        drop(std::mem::replace(&mut self.strips, strips));
+        let _ = self.join();
+    }
+}
+
 pub(super) struct Job {
     destination: PathBuf,
     temporary: PathBuf,
-    writer: Option<png::StreamWriter<'static, BufWriter<File>>>,
+    writer: Option<WriterThread>,
     index: Vec<TileEntry>,
     materials: Option<terrain_colours::TileMaterials>,
     block: [usize; 2],
@@ -1117,7 +1361,7 @@ pub(super) struct Job {
 }
 impl Drop for Job {
     fn drop(&mut self) {
-        // Close the encoder before removing unfinished output (also on Windows).
+        // Stop and join the encoder before removing unfinished output.
         self.writer.take();
         let _ = std::fs::remove_file(&self.temporary);
     }
@@ -1162,7 +1406,8 @@ impl Viewer {
             smooth_edges: atlas.smooth_edges,
             texture: atlas.terrain_colours,
             sampling_scale: self.export_options.sampling_scale,
-            small_sections: self.export_options.small_sections,
+            small_sections: self.small_export_sections,
+            full_preview: self.export_view_debug == crate::debug::ExportPreviewDebug::Full,
             ..Default::default()
         };
         let core = assets::loaded_directory().unwrap_or(&self.root);
@@ -1259,18 +1504,10 @@ impl Viewer {
                             ui.checkbox(&mut self.export_options.floating_island, "Render Floating Island");
                         }
                         ui.checkbox(&mut self.export_options.fast_png, "Fast PNG Compression").on_hover_text("Faster lossless encoding, with larger files. Disable for smaller PNG files.");
-                        ui.checkbox(&mut self.export_options.small_sections, "Smaller Export Sections")
-                            .on_hover_text("Render in smaller sections so completed parts appear in the export preview sooner. Overlapping terrain meshes are rendered more often, so the export can take longer overall.");
                         if atlas.meta.capabilities().aurora {
                             ui.checkbox(&mut self.export_options.aurora, "Aurora");
                         }
                     });
-                    if self.export_options.small_sections {
-                        ui.colored_label(
-                            egui::Color32::LIGHT_YELLOW,
-                            "Smaller sections update the preview sooner, but overlapping terrain meshes are rendered more often, so total export time can increase.",
-                        );
-                    }
                     if atlas.object_renders_enabled {
                         ui.collapsing("Object Renders", |ui| {
                             ui.horizontal_wrapped(|ui| {
@@ -1428,7 +1665,7 @@ impl Viewer {
                     });
                 }
                 ExportState::Loading(_) => {
-                    crate::ui_polish::loading_row(ui, "Preparing terrain textures…");
+                    crate::ui_polish::loading_row(ui, preparing_label(self.export_options.texture));
                     close = ui.button("Cancel").clicked();
                 }
                 ExportState::Rendering(job) => {
@@ -1558,12 +1795,33 @@ impl Viewer {
             ExportState::Rendering(job) => {
                 let result = if let (Some(gpu), Some(gl)) = (&self.gpu, frame.gl()) {
                     let mut gpu = gpu.lock().unwrap();
+                    // The worker window is hidden and cancel kills the
+                    // process, so nothing needs frame-rate responsiveness.
+                    // A 40 ms budget made export speed depend on how often
+                    // the OS scheduled redraws for an occluded window
+                    // (vsync at best, heavily throttled at worst); run in
+                    // long budgets and report progress from inside the loop.
+                    let budget = if self.export_worker {
+                        std::time::Duration::from_secs(2)
+                    } else {
+                        std::time::Duration::from_millis(40)
+                    };
                     let started = std::time::Instant::now();
+                    let mut reported = started;
                     loop {
                         match job.tick(gl, &mut gpu, &self.root, atlas) {
-                            Ok(false)
-                                if started.elapsed() < std::time::Duration::from_millis(40) =>
-                            {
+                            Ok(false) if started.elapsed() < budget => {
+                                if self.export_worker
+                                    && reported.elapsed() >= std::time::Duration::from_millis(200)
+                                    && let Some(path) = &self.export_status
+                                {
+                                    write_export_status(
+                                        path,
+                                        job,
+                                        &mut self.export_preview_written,
+                                    );
+                                    reported = std::time::Instant::now();
+                                }
                                 continue;
                             }
                             result => break result,
@@ -1609,6 +1867,9 @@ impl Viewer {
             for tile in g.export_tiles.drain(..) {
                 tile.destroy(gl);
             }
+            for tile in g.export_retired.drain(..) {
+                tile.destroy(gl);
+            }
             g.export_pass = false;
             g.export_clear = true;
             g.full_detail = false;
@@ -1629,6 +1890,8 @@ impl Job {
             height: self.height,
             mesh_next: self.next,
             mesh_total: self.candidates.len(),
+            block_width: self.block[0],
+            block_height: self.block[1],
             started: self.started,
             preview_side: self.preview_side,
             preview_revision: self.preview_revision,
@@ -1756,7 +2019,7 @@ impl Job {
         Ok(Self {
             destination,
             temporary,
-            writer: Some(writer),
+            writer: Some(WriterThread::spawn(writer)),
             materials,
             block: block_size(size, options.small_sections),
             index: index.tiles,
@@ -1769,8 +2032,13 @@ impl Job {
             height: 0,
             started: false,
             strip: Vec::new(),
-            preview_side: preview_side(size),
-            preview_pixels: vec![0; preview_side(size) * preview_side(size) * 4],
+            preview_side: preview_side(size, options.full_preview),
+            preview_pixels: vec![
+                0;
+                preview_side(size, options.full_preview)
+                    * preview_side(size, options.full_preview)
+                    * 4
+            ],
             preview_revision: 0,
             matrix: [0.; 16],
             options,
@@ -2016,7 +2284,7 @@ impl Job {
             }
         }
     }
-    /// Advance one mesh/block; the worker batches these steps under a time budget.
+    /// Advance one tile batch/block; the worker batches these steps under a time budget.
     /// A bounded GPU LRU reuses repaired geometry across neighbouring blocks.
     fn tick(
         &mut self,
@@ -2035,7 +2303,13 @@ impl Job {
             self.width = self.block[0].min(limit).min(self.size - self.x);
             self.height = self.block[1].min(limit).min(self.size - self.y);
             if self.x == 0 {
-                self.strip = vec![0; self.size * self.height * 4];
+                let len = self.size * self.height * 4;
+                self.strip = self
+                    .writer
+                    .as_ref()
+                    .and_then(|w| w.take_recycled())
+                    .filter(|b| b.len() == len)
+                    .unwrap_or_else(|| vec![0; len]);
             }
             let step = atlas.meta.world_size / self.size as f32;
             let min_x = atlas.meta.origin[0] + self.x as f32 * step;
@@ -2079,27 +2353,73 @@ impl Job {
             gpu.export_clear = false;
             self.started = true;
         }
-        if let Some(entry) = self.candidates.get(self.next) {
-            let tile = if let Some(i) = gpu.export_tiles.iter().position(|t| t.key == entry.key) {
-                gpu.export_tiles.remove(i).unwrap()
-            } else {
-                let (mesh, types) = read_detail_for_export(
-                    root,
-                    entry,
-                    self.materials.as_ref(),
-                    self.options.texture,
-                )?;
-                DetailGeometry::new(
-                    gl,
-                    entry,
-                    mesh,
-                    Some(atlas),
-                    self.options.texture,
-                    types,
-                    gpu.terrain_colours.as_ref(),
-                )?
-            };
-            gpu.tiles.push(tile);
+        if self.next < self.candidates.len() {
+            let end = batch_end(&self.candidates, self.next);
+            // Decode cache misses in parallel (file IO, zlib, validation,
+            // seam welding); GL upload stays on this thread, in candidate
+            // order, so the rendered result is unchanged.
+            let mut slots: Vec<Option<DetailGeometry>> = Vec::new();
+            let mut misses: Vec<usize> = Vec::new();
+            for (offset, entry) in self.candidates[self.next..end].iter().enumerate() {
+                if let Some(i) = gpu.export_tiles.iter().position(|t| t.key == entry.key) {
+                    slots.push(gpu.export_tiles.remove(i));
+                } else {
+                    slots.push(None);
+                    misses.push(offset);
+                }
+            }
+            if !misses.is_empty() {
+                let workers = tile_decode_workers().min(misses.len());
+                let candidates = &self.candidates;
+                let materials = self.materials.as_ref();
+                let texture = self.options.texture;
+                let next = self.next;
+                let chunk = misses.len().div_ceil(workers);
+                let decoded: Vec<(usize, DecodedTile)> = thread::scope(|scope| {
+                    let handles: Vec<_> = misses
+                        .chunks(chunk)
+                        .map(|group| {
+                            scope.spawn(move || {
+                                group
+                                    .iter()
+                                    .map(|&offset| {
+                                        let entry = &candidates[next + offset];
+                                        (
+                                            offset,
+                                            read_detail_for_export(root, entry, materials, texture),
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .flat_map(|h| h.join().unwrap_or_default())
+                        .collect()
+                });
+                let mut meshes: Vec<Option<(Mesh, Option<Vec<u8>>)>> =
+                    (0..slots.len()).map(|_| None).collect();
+                for (offset, result) in decoded {
+                    meshes[offset] = Some(result?);
+                }
+                for offset in misses {
+                    let entry = &self.candidates[self.next + offset];
+                    let (mesh, types) = meshes[offset].take().ok_or("Tile decode lost")?;
+                    slots[offset] = Some(DetailGeometry::new(
+                        gl,
+                        entry,
+                        mesh,
+                        Some(atlas),
+                        self.options.texture,
+                        types,
+                        gpu.terrain_colours.as_ref(),
+                    )?);
+                }
+            }
+            for tile in slots.into_iter().flatten() {
+                gpu.tiles.push(tile);
+            }
             self.render(gl, gpu, atlas);
             let step = atlas.meta.world_size / self.size as f32;
             let right = atlas.meta.origin[0] + (self.x + self.width) as f32 * step;
@@ -2113,7 +2433,7 @@ impl Job {
                 {
                     gpu.export_tiles.push_back(tile);
                 } else {
-                    tile.destroy(gl);
+                    gpu.export_retired.push(tile);
                 }
             }
             // Retain prepared, welded meshes/material batches across adjacent blocks.
@@ -2122,12 +2442,20 @@ impl Job {
             while bytes > 256 * 1024 * 1024 {
                 if let Some(tile) = gpu.export_tiles.pop_front() {
                     bytes = bytes.saturating_sub(tile.bytes);
-                    tile.destroy(gl);
+                    gpu.export_retired.push(tile);
                 } else {
                     break;
                 }
             }
-            self.next += 1;
+            // Bound deferred destruction memory; destroying at the cap is
+            // rare and still batched rather than per tile.
+            let retired: usize = gpu.export_retired.iter().map(|t| t.bytes).sum();
+            if retired > 256 * 1024 * 1024 {
+                for tile in gpu.export_retired.drain(..) {
+                    tile.destroy(gl);
+                }
+            }
+            self.next = end;
             return Ok(false);
         }
         let mut pixels = vec![0; self.width * self.height * 4];
@@ -2147,6 +2475,11 @@ impl Job {
                 glow::PixelPackData::Slice(Some(&mut pixels)),
             );
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        }
+        // Readback already synchronised with the GPU, so retired tile
+        // buffers can be destroyed now without an extra stall.
+        for tile in gpu.export_retired.drain(..) {
+            tile.destroy(gl);
         }
         self.decorate(&mut pixels, atlas);
         paint_preview(
@@ -2169,20 +2502,16 @@ impl Job {
         self.x += self.width;
         self.started = false;
         if self.x == self.size {
+            let strip = std::mem::take(&mut self.strip);
             self.writer
-                .as_mut()
+                .as_ref()
                 .ok_or("PNG writer closed")?
-                .write_all(&self.strip)
-                .map_err(|e| e.to_string())?;
+                .send_strip(strip)?;
             self.x = 0;
             self.y += self.height;
         }
         if self.y == self.size {
-            self.writer
-                .take()
-                .ok_or("PNG writer closed")?
-                .finish()
-                .map_err(|e| e.to_string())?;
+            self.writer.take().ok_or("PNG writer closed")?.finish()?;
             if self.destination.exists() {
                 return Err("Destination already exists; export was not replaced.".into());
             }
@@ -2359,6 +2688,46 @@ mod tests {
         assert_eq!(strip_height(65536), 256);
     }
     #[test]
+    fn writer_thread_encodes_strips_losslessly() {
+        let path =
+            std::env::temp_dir().join(format!("atlas-writer-test-{}.png", std::process::id()));
+        let file = File::create(&path).unwrap();
+        let mut encoder = png::Encoder::new(BufWriter::new(file), 4, 4);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        let writer = encoder
+            .write_header()
+            .unwrap()
+            .into_stream_writer()
+            .unwrap();
+        let thread = WriterThread::spawn(writer);
+        let pixels: Vec<u8> = (0..64u8).collect();
+        thread.send_strip(pixels[..32].to_vec()).unwrap();
+        thread.send_strip(pixels[32..].to_vec()).unwrap();
+        thread.finish().unwrap();
+        let decoded = image::open(&path).unwrap().to_rgba8();
+        assert_eq!(decoded.as_raw(), &pixels);
+        let _ = std::fs::remove_file(path);
+    }
+    #[test]
+    fn tile_batches_bound_count_and_indices() {
+        let entry = |indices: usize| TileEntry {
+            key: String::new(),
+            file: String::new(),
+            bounds: [0.; 6],
+            vertices: 0,
+            indices,
+            cell_metres: 1.,
+        };
+        let small: Vec<_> = (0..40).map(|_| entry(1_000)).collect();
+        assert_eq!(batch_end(&small, 0), 16);
+        assert_eq!(batch_end(&small, 35), 40);
+        let large: Vec<_> = (0..10).map(|_| entry(2_000_000)).collect();
+        assert_eq!(batch_end(&large, 0), 2);
+        assert_eq!(batch_end(&[], 0), 0);
+    }
+    #[test]
     fn smaller_sections_shrink_both_block_dimensions() {
         assert_eq!(block_size(4096, false), [4096, 1024]);
         assert_eq!(block_size(4096, true), [1024, 512]);
@@ -2378,6 +2747,8 @@ mod tests {
             height: 256,
             mesh_next: 3,
             mesh_total: 9,
+            block_width: 2048,
+            block_height: 256,
             started: true,
             preview_side: 384,
             preview_revision: 2,
@@ -2404,6 +2775,8 @@ mod tests {
             "Resolving and encoding"
         );
         assert!(ExportVisual::default().completed_rects().is_empty());
+        assert_eq!(mid.section_counts(), (5, 32));
+        assert_eq!(ExportVisual::default().section_counts(), (0, 0));
     }
     #[test]
     fn preview_paints_only_completed_sections_north_up() {
@@ -2447,8 +2820,11 @@ mod tests {
             red(&preview, 3, 3),
             (200f32 * 128. / 255. + 16. * 127. / 255.).round() as u8
         );
-        assert_eq!(preview_side(4096), PREVIEW_SIDE);
-        assert_eq!(preview_side(128), 128);
+        assert_eq!(preview_side(4096, false), PREVIEW_SIDE);
+        assert_eq!(preview_side(4096, true), PREVIEW_SIDE_FULL);
+        assert_eq!(preparing_label(true), "Preparing terrain textures…");
+        assert_eq!(preparing_label(false), "Preparing terrain…");
+        assert_eq!(preview_side(128, true), 128);
     }
     #[test]
     fn game_specific_export_options_gate_by_capability() {

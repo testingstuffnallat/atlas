@@ -1031,22 +1031,16 @@ impl DistributionApp {
                             .checkbox(&mut self.debug.resource_monitor, "Resource Monitor")
                             .on_hover_text("Floating window with CPU, memory, GPU and disk usage.")
                             .changed();
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("Map Render Debug");
-                            for mode in [
-                                debug::MapRenderDebug::Off,
-                                debug::MapRenderDebug::Minimal,
-                                debug::MapRenderDebug::Full,
-                            ] {
-                                changed |= ui
-                                    .selectable_value(&mut self.debug.map_render, mode, mode.label())
-                                    .changed();
-                            }
-                        });
                         changed |= ui
-                            .checkbox(&mut self.debug.export_view, "Export Progress View")
-                            .on_hover_text("Show completed, current and waiting sections in the PNG export queue.")
+                            .checkbox(&mut self.debug.small_export_sections, "Smaller Export Sections")
+                            .on_hover_text("Render PNG exports in smaller sections so completed parts appear in the export preview sooner. Overlapping terrain meshes are rendered more often, so the export can take longer overall.")
                             .changed();
+                        if self.debug.small_export_sections {
+                            ui.colored_label(
+                                egui::Color32::LIGHT_YELLOW,
+                                "Smaller sections update the preview sooner, but overlapping terrain meshes are rendered more often, so total export time can increase.",
+                            );
+                        }
                         let log_path = self.debug.log_path(&setup::app_dir());
                         ui.horizontal_wrapped(|ui| {
                             if ui
@@ -1083,16 +1077,42 @@ impl DistributionApp {
                         if !self.debug_status.is_empty() {
                             ui.weak(&self.debug_status);
                         }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Export Progress View")
+                                .on_hover_text("Minimal shows the current section over the live preview. Full also renders the preview at higher resolution with the section grid and coordinates; the resolution is decided when an export is queued.");
+                            for mode in [
+                                debug::ExportPreviewDebug::Off,
+                                debug::ExportPreviewDebug::Minimal,
+                                debug::ExportPreviewDebug::Full,
+                            ] {
+                                changed |= ui
+                                    .selectable_value(&mut self.debug.export_view, mode, mode.label())
+                                    .changed();
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Map Render Debug");
+                            for mode in [
+                                debug::MapRenderDebug::Off,
+                                debug::MapRenderDebug::Minimal,
+                                debug::MapRenderDebug::Full,
+                            ] {
+                                changed |= ui
+                                    .selectable_value(&mut self.debug.map_render, mode, mode.label())
+                                    .changed();
+                            }
+                        });
                         if ui.button("Copy Debug Summary").clicked() {
                             ui.ctx().copy_text(format!(
-                                "Atlas {}\nGame: {}\nResource Monitor: {}\nMap Render Debug: {}\nExport Progress View: {}\nRuntime Log: {} ({})\nApp folder: {}\nMap import: {}",
+                                "Atlas {}\nGame: {}\nResource Monitor: {}\nSmaller Export Sections: {}\nRuntime Log: {} ({})\nExport Progress View: {}\nMap Render Debug: {}\nApp folder: {}\nMap import: {}",
                                 env!("CARGO_PKG_VERSION"),
                                 game_profile::active().label(),
                                 self.debug.resource_monitor,
-                                self.debug.map_render.label(),
-                                self.debug.export_view,
+                                self.debug.small_export_sections,
                                 self.debug.runtime_log,
                                 log_path.display(),
+                                self.debug.export_view.label(),
+                                self.debug.map_render.label(),
                                 setup::app_dir().display(),
                                 self.selected_map_profile,
                             ));
@@ -1382,6 +1402,7 @@ impl eframe::App for DistributionApp {
         }
         self.map3d.map_render_debug = self.debug.map_render;
         self.map3d.export_view_debug = self.debug.export_view;
+        self.map3d.small_export_sections = self.debug.small_export_sections;
         if let Some(atlas) = &mut self.atlas {
             atlas.map_render_debug = self.debug.map_render;
             self.display.apply(&mut atlas.names);

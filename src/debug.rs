@@ -33,6 +33,50 @@ impl MapRenderDebug {
     }
 }
 
+/// How much export state to draw over the live export preview.
+/// Minimal is the original progress view; Full additionally renders
+/// the preview composite at higher resolution (decided when the
+/// export is queued, since completed sections cannot be re-sampled
+/// afterwards) and overlays the section grid and coordinates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ExportPreviewDebug {
+    #[default]
+    Off,
+    Minimal,
+    Full,
+}
+impl ExportPreviewDebug {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Minimal => "Minimal",
+            Self::Full => "Full",
+        }
+    }
+}
+impl<'de> serde::Deserialize<'de> for ExportPreviewDebug {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Older builds stored this as a plain bool under the same key.
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Stored {
+            Bool(bool),
+            Name(String),
+        }
+        match Stored::deserialize(deserializer)? {
+            Stored::Bool(true) => Ok(Self::Minimal),
+            Stored::Bool(false) => Ok(Self::Off),
+            Stored::Name(name) => match name.as_str() {
+                "off" => Ok(Self::Off),
+                "minimal" => Ok(Self::Minimal),
+                "full" => Ok(Self::Full),
+                _ => Err(serde::de::Error::custom("unknown export preview mode")),
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(crate) struct Options {
@@ -40,7 +84,11 @@ pub(crate) struct Options {
     pub(crate) resource_monitor: bool,
     pub(crate) map_render: MapRenderDebug,
     /// Section view inside the PNG export queue.
-    pub(crate) export_view: bool,
+    pub(crate) export_view: ExportPreviewDebug,
+    /// Render PNG exports in smaller sections so completed parts appear
+    /// in the preview sooner, at the cost of re-rendering overlapping
+    /// terrain meshes more often.
+    pub(crate) small_export_sections: bool,
     /// Structured runtime log (`atlas-runtime.log`). Also set by
     /// launching with `--log`; persisted either way.
     pub(crate) runtime_log: bool,
@@ -89,7 +137,8 @@ mod tests {
         let options = Options::default();
         assert!(!options.resource_monitor);
         assert_eq!(options.map_render, MapRenderDebug::Off);
-        assert!(!options.export_view);
+        assert_eq!(options.export_view, ExportPreviewDebug::Off);
+        assert!(!options.small_export_sections);
         assert!(!options.runtime_log);
         assert_eq!(
             options.log_path(Path::new("/atlas")),
@@ -100,10 +149,17 @@ mod tests {
         assert!(partial.runtime_log);
         assert_eq!(partial.map_render, MapRenderDebug::Off);
         let full: Options = serde_json::from_str(
-            r#"{"resource_monitor":true,"map_render":"full","export_view":true,"runtime_log":true,"runtime_log_path":"/tmp/a.log"}"#,
+            r#"{"resource_monitor":true,"map_render":"full","export_view":"full","small_export_sections":true,"runtime_log":true,"runtime_log_path":"/tmp/a.log"}"#,
         )
         .unwrap();
         assert_eq!(full.map_render, MapRenderDebug::Full);
+        assert_eq!(full.export_view, ExportPreviewDebug::Full);
+        // The old bool form migrates: true was the progress view.
+        let legacy: Options = serde_json::from_str(r#"{"export_view":true}"#).unwrap();
+        assert_eq!(legacy.export_view, ExportPreviewDebug::Minimal);
+        let legacy_off: Options = serde_json::from_str(r#"{"export_view":false}"#).unwrap();
+        assert_eq!(legacy_off.export_view, ExportPreviewDebug::Off);
+        assert!(full.small_export_sections);
         assert_eq!(full.log_path(Path::new("/atlas")), Path::new("/tmp/a.log"));
         let saved = serde_json::to_string(&full).unwrap();
         assert_eq!(serde_json::from_str::<Options>(&saved).unwrap(), full);

@@ -103,6 +103,10 @@ pub(crate) struct Gpu {
     pub(crate) bounds: [f32; 6],
     pub(crate) tiles: Vec<DetailGeometry>,
     pub(crate) export_tiles: std::collections::VecDeque<DetailGeometry>,
+    /// Export tiles drawn but not yet destroyed: deleting buffers the GPU
+    /// may still be reading can stall the driver, so destruction waits
+    /// for the block readback sync point (or a memory cap).
+    pub(crate) export_retired: Vec<DetailGeometry>,
     pub(crate) program: glow::Program,
     pub(crate) authored_uniforms: AuthoredUniforms,
     pub(crate) vao: glow::VertexArray,
@@ -425,6 +429,7 @@ impl Gpu {
                 full_detail: false,
                 tiles: Vec::new(),
                 export_tiles: Default::default(),
+                export_retired: Vec::new(),
                 program,
                 authored_uniforms: AuthoredUniforms::new(gl, program),
                 vao,
@@ -947,7 +952,9 @@ impl Gpu {
                     })
                     .sum::<f32>()
             };
-            visible_tiles.sort_by_cached_key(|t| distance(t).to_bits());
+            if !self.export_pass {
+                visible_tiles.sort_by_cached_key(|t| distance(t).to_bits());
+            }
             if options.terrain && !self.full_detail && !visible_tiles.is_empty() {
                 // First measure the overview depth. A deeply buried fine chunk
                 // must not remove a surface that lies in front of it.
@@ -1355,6 +1362,9 @@ impl Gpu {
                 gl.delete_renderbuffer(self.depth);
             }
             for tile in self.export_tiles.drain(..) {
+                tile.destroy(gl);
+            }
+            for tile in self.export_retired.drain(..) {
                 tile.destroy(gl);
             }
             for tile in self.tiles.drain(..) {

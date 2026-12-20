@@ -55,6 +55,8 @@ pub(crate) use scene::*;
 pub struct Viewer {
     export: Option<export::ExportState>,
     export_worker: bool,
+    export_status: Option<PathBuf>,
+    export_preview_written: u64,
     export_options: export::Options,
     export_queue: export::Queue,
     #[allow(clippy::type_complexity)] // channel payload mirrors producer result
@@ -74,7 +76,8 @@ pub struct Viewer {
     detail_status: String,
     detail_label: String,
     pub(crate) map_render_debug: debug::MapRenderDebug,
-    pub(crate) export_view_debug: bool,
+    pub(crate) export_view_debug: debug::ExportPreviewDebug,
+    pub(crate) small_export_sections: bool,
     debug_wanted: Vec<String>,
     debug_focus: [f32; 3],
     debug_radius: f32,
@@ -112,6 +115,8 @@ impl Viewer {
         Self {
             export: None,
             export_worker: false,
+            export_status: None,
+            export_preview_written: 0,
             export_options: Default::default(),
             export_queue: Default::default(),
             aurora_receiver: None,
@@ -129,7 +134,8 @@ impl Viewer {
             detail_status: String::new(),
             detail_label: String::new(),
             map_render_debug: debug::MapRenderDebug::Off,
-            export_view_debug: false,
+            export_view_debug: debug::ExportPreviewDebug::Off,
+            small_export_sections: false,
             debug_wanted: Vec::new(),
             debug_focus: [0.; 3],
             debug_radius: 0.,
