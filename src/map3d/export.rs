@@ -119,9 +119,11 @@ impl Background {
             .map_err(|e| e.to_string())?;
             let log = File::create(directory.join("worker.log")).map_err(|e| e.to_string())?;
             let mut command = crate::process::command(executable);
+            command.arg("--atlas-export-worker").arg(path);
+            if let Some(log) = crate::runtime_log::path() {
+                command.arg(format!("--log={}", log.display()));
+            }
             command
-                .arg("--atlas-export-worker")
-                .arg(path)
                 .stdin(std::process::Stdio::null())
                 .stdout(log.try_clone().map_err(|e| e.to_string())?)
                 .stderr(log);

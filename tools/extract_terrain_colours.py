@@ -376,7 +376,10 @@ def extract(a):
         ]:
             env = envs.get(key, {})
             ptr = env.get("m_Texture", {})
-            scale = floats.get(scalar, 0.1)
+            # A saved-but-unused scale property reads as zero, which would
+            # sample one texel everywhere and flatten the texture. Fall back
+            # to the shared triplanar scale, then to a neutral repeat.
+            scale = floats.get(scalar) or floats.get("_TriplanarScale") or 0.1
             rec["scale" if label == "main" else label + "_scale"] = [scale, scale]
             if ptr.get("m_PathID"):
                 texsrc = target(src, ptr.get("m_FileID", 0))
@@ -384,6 +387,16 @@ def extract(a):
                 texture = (texsrc, ident)
                 required[texture] = index.get(texsrc)
                 rec[label] = texture
+        # A pure-black colour multiplier hides its texture; that means the
+        # property is unused in this material variant, not that the game
+        # renders black terrain. Treat it as neutral white.
+        for colour_key, labels in [
+            ("color", ("main",)),
+            ("side_color", ("side", "main")),
+            ("cap_color", ("cap", "side", "main")),
+        ]:
+            if any(label in rec for label in labels) and not any(rec[colour_key][:3]):
+                rec[colour_key] = [1.0, 1.0, 1.0, rec[colour_key][3]]
         # Shader side weight uses signed normal.y, cap alpha, angle and offset.
         rec["cap_angle"] = floats.get("_CapBorderBlendAngle", 1.0)
         rec["cap_border_offset"] = floats.get("_CapBorderBlendOffset", 0.0)
@@ -395,6 +408,11 @@ def extract(a):
     if len(records) < 2:
         raise ValueError(
             "Terrain palette contains no filled materials; "
+            "no terrain textures can be shown for this game"
+        )
+    if not required:
+        raise ValueError(
+            "Terrain palette materials reference no albedo textures; "
             "no terrain textures can be shown for this game"
         )
     if any(p is None for p in required.values()):

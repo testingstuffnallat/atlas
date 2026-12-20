@@ -20,12 +20,13 @@ class TerrainColourTests(unittest.TestCase):
         mesh = b"ATLAS3D1" + struct.pack("<II6f6f3I", 1, 3, *([0.0] * 12), 0, 0, 0)
         (root / "mesh3d/terrain.bin").write_bytes(mesh)
         (root / "terrain-colours/vertex-types.bin").write_bytes(b"\1")
+        (root / "terrain-colours/albedo.png").write_bytes(b"png")
         index = dict(
             version=1,
             vertex_count=1,
             index_count=3,
             source_mesh_sha256=hashlib.sha256(mesh).hexdigest(),
-            materials=[dict(type=0), dict(type=1)],
+            materials=[dict(type=0), dict(type=1, main="albedo.png")],
         )
         (root / "terrain-colours/index.json").write_text(json.dumps(index))
         return index
@@ -47,6 +48,15 @@ class TerrainColourTests(unittest.TestCase):
             self.fixture(root)
             (root / "terrain-colours/vertex-types.bin").write_bytes(b"\0")
             with self.assertRaisesRegex(ValueError, "no material data"):
+                validate_terrain_colours(root)
+
+    def test_rejects_palette_without_textures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            doc = self.fixture(root)
+            del doc["materials"][1]["main"]
+            (root / "terrain-colours/index.json").write_text(json.dumps(doc))
+            with self.assertRaisesRegex(ValueError, "no textures"):
                 validate_terrain_colours(root)
 
     def test_texture_path_must_stay_inside_media_directory(self):

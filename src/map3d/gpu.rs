@@ -271,6 +271,10 @@ impl Gpu {
                     ""
                 }
             );
+            // Textured terrain (u_textured == 2) keeps only a light biome
+            // tint and relief shading: at full strength both washed the
+            // albedo out to biome colours over grey relief, especially for
+            // pale snow/ice terrain, so textures looked absent.
             let sources = [
                 (
                     glow::VERTEX_SHADER,
@@ -278,7 +282,7 @@ impl Gpu {
                 ),
                 (
                     glow::FRAGMENT_SHADER,
-                    "uniform sampler2D u_floor_clip; uniform float u_floor_view; uniform vec2 u_floor_origin; uniform float u_floor_span; in float v_material_weight; in float v_material_known; uniform sampler2D u_cap_texture; uniform vec2 u_has_terrain_tex; uniform vec2 u_side_scale; uniform vec2 u_cap_scale; uniform vec2 u_side_offset; uniform vec2 u_cap_offset; uniform vec4 u_side_color; uniform vec4 u_cap_color; uniform vec2 u_cap_edge; uniform vec3 u_cap_params; in vec2 v_uv; uniform sampler2D u_texture; uniform float u_textured; uniform float u_alpha_mode;uniform float u_alpha_cutoff;uniform float u_premultiply; uniform vec4 u_tint; in vec3 v_pos; in vec3 v_normal; in vec3 v_color; uniform float u_cut; uniform vec3 u_eye; uniform vec3 u_target; uniform float u_opening; uniform float u_biome; uniform float u_relief; uniform vec2 u_range; out vec4 out_color; vec4 terrain_sample(vec3 n){vec3 w=pow(abs(n),vec3(2.0*u_cap_params.z));w/=max(dot(w,vec3(1.0)),0.0001);vec4 sx=u_has_terrain_tex.x>0.5?texture(u_texture,v_pos.yz*u_side_scale+u_side_offset):vec4(1.0);vec4 sz=u_has_terrain_tex.x>0.5?texture(u_texture,v_pos.yx*u_side_scale+u_side_offset):vec4(1.0);vec4 sy=u_has_terrain_tex.x>0.5?texture(u_texture,v_pos.xz*u_side_scale+u_side_offset):vec4(1.0);vec4 side=(sx*w.x+sy*w.y+sz*w.z)*u_side_color;vec4 cap=(u_has_terrain_tex.y>0.5?texture(u_cap_texture,v_pos.xz*u_cap_scale+u_cap_offset):vec4(1.0));float cap_alpha=cap.a;cap*=u_cap_color;float cw=u_cap_params.x< -1.5?0.0:(u_cap_params.x<0.0?smoothstep(u_cap_edge.x-u_cap_edge.y,u_cap_edge.x+u_cap_edge.y,n.y):1.0-clamp((clamp(1.0-(n.y+u_cap_params.y)*u_cap_params.x-cap_alpha,-1.0,1.0)+u_cap_edge.y)/(2.0*u_cap_edge.y),0.0,1.0));side.a=1.0;cap.a=1.0;return mix(side,cap,cw);} void main(){if(u_textured>1.5&&v_material_known<0.000001)discard;if(u_floor_view>0.5){vec2 uv=(v_pos.xz-u_floor_origin)/u_floor_span;if(any(lessThan(uv,vec2(0.0)))||any(greaterThanEqual(uv,vec2(1.0))))discard;float limit=texture(u_floor_clip,uv).r;if(limit< -9999.0||v_pos.y>limit)discard;}if(v_pos.y>u_cut || v_pos.y<u_range.x || v_pos.y>u_range.y)discard; vec3 axis=normalize(u_eye-u_target); vec3 rel=v_pos-u_target; float along=dot(rel,axis); if(u_opening>0.0 && along>8.0 && along<length(u_eye-u_target) && length(rel-axis*along)<u_opening)discard; vec3 n=v_normal/max(length(v_normal),0.0001);if(!gl_FrontFacing)n=-n;float light=0.48+0.52*max(dot(n,normalize(vec3(-0.5,1.0,0.4))),0.0);vec3 base=mix(vec3(0.68,0.78,0.80),v_color,u_biome);vec4 albedo=u_textured>2.5?vec4(0.0,0.0,0.0,1.0):(u_textured>1.5?terrain_sample(v_normal/max(length(v_normal),0.0001)):(u_textured>0.5?texture(u_texture,v_uv)*u_tint:(u_textured> -0.5?vec4(base,1.0):u_tint)));if(u_textured<1.5){if(u_alpha_mode<0.5)albedo.a=1.0;else if(u_alpha_mode<1.5){if(albedo.a<u_alpha_cutoff)discard;albedo.a=1.0;}else{if(albedo.a<0.001)discard;if(u_premultiply>0.5)albedo.rgb*=albedo.a;}}if(u_textured>1.5&&u_textured<2.5){albedo.rgb=mix(albedo.rgb,albedo.rgb*0.55+v_color*0.45,u_biome*0.6);}out_color=vec4(albedo.rgb*mix(1.0,light,u_relief)*(u_textured>1.5&&u_textured<2.5?v_material_weight:1.0),u_textured>2.5?0.0:(u_textured>1.5?v_material_weight:albedo.a));}",
+                    "uniform sampler2D u_floor_clip; uniform float u_floor_view; uniform vec2 u_floor_origin; uniform float u_floor_span; in float v_material_weight; in float v_material_known; uniform sampler2D u_cap_texture; uniform vec2 u_has_terrain_tex; uniform vec2 u_side_scale; uniform vec2 u_cap_scale; uniform vec2 u_side_offset; uniform vec2 u_cap_offset; uniform vec4 u_side_color; uniform vec4 u_cap_color; uniform vec2 u_cap_edge; uniform vec3 u_cap_params; in vec2 v_uv; uniform sampler2D u_texture; uniform float u_textured; uniform float u_alpha_mode;uniform float u_alpha_cutoff;uniform float u_premultiply; uniform vec4 u_tint; in vec3 v_pos; in vec3 v_normal; in vec3 v_color; uniform float u_cut; uniform vec3 u_eye; uniform vec3 u_target; uniform float u_opening; uniform float u_biome; uniform float u_relief; uniform vec2 u_range; out vec4 out_color; vec4 terrain_sample(vec3 n){vec3 w=pow(abs(n),vec3(2.0*u_cap_params.z));w/=max(dot(w,vec3(1.0)),0.0001);vec4 sx=u_has_terrain_tex.x>0.5?texture(u_texture,v_pos.yz*u_side_scale+u_side_offset):vec4(1.0);vec4 sz=u_has_terrain_tex.x>0.5?texture(u_texture,v_pos.yx*u_side_scale+u_side_offset):vec4(1.0);vec4 sy=u_has_terrain_tex.x>0.5?texture(u_texture,v_pos.xz*u_side_scale+u_side_offset):vec4(1.0);vec4 side=(sx*w.x+sy*w.y+sz*w.z)*u_side_color;vec4 cap=(u_has_terrain_tex.y>0.5?texture(u_cap_texture,v_pos.xz*u_cap_scale+u_cap_offset):vec4(1.0));float cap_alpha=cap.a;cap*=u_cap_color;float cw=u_cap_params.x< -1.5?0.0:(u_cap_params.x<0.0?smoothstep(u_cap_edge.x-u_cap_edge.y,u_cap_edge.x+u_cap_edge.y,n.y):1.0-clamp((clamp(1.0-(n.y+u_cap_params.y)*u_cap_params.x-cap_alpha,-1.0,1.0)+u_cap_edge.y)/(2.0*u_cap_edge.y),0.0,1.0));side.a=1.0;cap.a=1.0;return mix(side,cap,cw);} void main(){if(u_textured>1.5&&v_material_known<0.000001)discard;if(u_floor_view>0.5){vec2 uv=(v_pos.xz-u_floor_origin)/u_floor_span;if(any(lessThan(uv,vec2(0.0)))||any(greaterThanEqual(uv,vec2(1.0))))discard;float limit=texture(u_floor_clip,uv).r;if(limit< -9999.0||v_pos.y>limit)discard;}if(v_pos.y>u_cut || v_pos.y<u_range.x || v_pos.y>u_range.y)discard; vec3 axis=normalize(u_eye-u_target); vec3 rel=v_pos-u_target; float along=dot(rel,axis); if(u_opening>0.0 && along>8.0 && along<length(u_eye-u_target) && length(rel-axis*along)<u_opening)discard; vec3 n=v_normal/max(length(v_normal),0.0001);if(!gl_FrontFacing)n=-n;float light=0.48+0.52*max(dot(n,normalize(vec3(-0.5,1.0,0.4))),0.0);vec3 base=mix(vec3(0.68,0.78,0.80),v_color,u_biome);vec4 albedo=u_textured>2.5?vec4(0.0,0.0,0.0,1.0):(u_textured>1.5?terrain_sample(v_normal/max(length(v_normal),0.0001)):(u_textured>0.5?texture(u_texture,v_uv)*u_tint:(u_textured> -0.5?vec4(base,1.0):u_tint)));if(u_textured<1.5){if(u_alpha_mode<0.5)albedo.a=1.0;else if(u_alpha_mode<1.5){if(albedo.a<u_alpha_cutoff)discard;albedo.a=1.0;}else{if(albedo.a<0.001)discard;if(u_premultiply>0.5)albedo.rgb*=albedo.a;}}if(u_textured>1.5&&u_textured<2.5){albedo.rgb=mix(albedo.rgb,albedo.rgb*0.55+v_color*0.45,u_biome*0.25);}out_color=vec4(albedo.rgb*mix(1.0,light,u_relief*(u_textured>1.5&&u_textured<2.5?0.55:1.0))*(u_textured>1.5&&u_textured<2.5?v_material_weight:1.0),u_textured>2.5?0.0:(u_textured>1.5?v_material_weight:albedo.a));}",
                 ),
             ];
             let program = gl.create_program()?;
@@ -837,10 +841,17 @@ impl Gpu {
                 top_down: self.top_down,
                 matrix: Some(matrix),
             };
+            // When textures are requested, a detail tile without material
+            // bindings must not draw: it would stencil-clip the textured
+            // overview and paint flat biome/grey over it. Skipping it lets
+            // the overview fill that area until a textured tile loads.
             let mut visible_tiles: Vec<_> = self
                 .tiles
                 .iter()
-                .filter(|tile| visibility.visible(tile.bounds))
+                .filter(|tile| {
+                    visibility.visible(tile.bounds)
+                        && (!options.terrain_colours || tile.colours.is_some())
+                })
                 .collect();
             let distance = |tile: &DetailGeometry| {
                 (0..3)
@@ -894,7 +905,10 @@ impl Gpu {
                 gl.stencil_op(glow::KEEP, glow::KEEP, glow::KEEP);
             }
             gl.bind_vertex_array(Some(self.vao));
-            if options.terrain && !self.full_detail {
+            // Full-detail normally omits the overview, but with no drawable
+            // detail tile (none loaded yet, or none textured while textures
+            // are requested) the overview is better than a blank map.
+            if options.terrain && (!self.full_detail || visible_tiles.is_empty()) {
                 if self.surface.is_some() {
                     Self::draw_authored(
                         gl,

@@ -44,6 +44,7 @@ mod process;
 mod reference_cache;
 mod relaunch;
 mod resource_estimates;
+mod runtime_log;
 mod saves;
 mod setup;
 mod status_bar;
@@ -75,6 +76,7 @@ fn install_panic_hook() {
 }
 fn main() -> eframe::Result {
     install_panic_hook();
+    runtime_log::init(setup::app_dir().join("atlas-runtime.log"));
     if std::env::args().any(|a| a == "--mcp") {
         if let Err(error) = mcp::stdio() {
             eprintln!("{error}");

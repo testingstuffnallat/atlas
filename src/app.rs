@@ -514,9 +514,22 @@ impl DistributionApp {
         if let Some(atlas) = &mut self.atlas
             && let Err(message) = atlas.select_map_profile(ctx, &root)
         {
+            crate::runtime_log::event(
+                "map.profile.select_failed",
+                || serde_json::json!({"id": id, "root": root.display().to_string(), "error": message}),
+            );
             self.map_error = Some(message);
             return;
         }
+        crate::runtime_log::event("map.profile.select", || {
+            serde_json::json!({
+                "id": id,
+                "root": root.display().to_string(),
+                "mesh_ready": root.join("mesh3d/terrain.bin").is_file(),
+                "tile_index_ready": root.join("mesh3d/index.json").is_file(),
+                "textures_ready": root.join("terrain-colours/index.json").is_file(),
+            })
+        });
         self.map3d.set_root(root);
         self.selected_map_profile = id.to_owned();
         self.map_error = None;

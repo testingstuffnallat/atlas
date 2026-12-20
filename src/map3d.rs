@@ -82,6 +82,8 @@ pub struct Viewer {
     terrain_receiver: Option<mpsc::Receiver<TerrainLoad>>,
     terrain_started: bool,
     terrain_failed: bool,
+    logged_status: Option<String>,
+    last_paint_decision: Option<&'static str>,
     gpu: Option<Arc<Mutex<Gpu>>>,
     camera: Camera,
     bounds: [f32; 6],
@@ -133,6 +135,8 @@ impl Viewer {
             terrain_receiver: None,
             terrain_started: false,
             terrain_failed: false,
+            logged_status: None,
+            last_paint_decision: None,
             gpu: None,
             camera: Camera::default(),
             bounds: [-2048.0, -1800.0, -2048.0, 2048.0, 160.0, 2048.0],
@@ -152,6 +156,10 @@ impl Viewer {
     }
     pub fn set_root(&mut self, root: PathBuf) {
         if self.root != root {
+            crate::runtime_log::event(
+                "map.root.change",
+                || serde_json::json!({"from": self.root.display().to_string(), "to": root.display().to_string()}),
+            );
             self.root = root;
             self.preserve_camera = true;
             self.reload();
@@ -208,6 +216,10 @@ impl Viewer {
                                     && (source != "mini2" || t.key.starts_with("Chunk-"))
                                     && (source != "full" || t.key.starts_with("batch-"))
                             }) {
+                                crate::runtime_log::event(
+                                    "map.tiles.index_mismatch",
+                                    || serde_json::json!({"root": self.root.display().to_string(), "source": source, "cell_metres": cell, "tiles": self.tile_index.len()}),
+                                );
                                 self.tile_index.clear();
                                 self.detail_status = "Map tiles do not match the selected import. Reimport this map.".into();
                                 return;
@@ -228,10 +240,30 @@ impl Viewer {
                                     )
                                 });
                             self.detail_label = resolution;
+                            crate::runtime_log::event(
+                                "map.tiles.index_loaded",
+                                || serde_json::json!({"root": self.root.display().to_string(), "label": self.detail_label, "source": source, "cell_metres": cell, "tiles": self.tile_index.len()}),
+                            );
+                        } else {
+                            crate::runtime_log::event(
+                                "map.tiles.index_empty",
+                                || serde_json::json!({"root": self.root.display().to_string()}),
+                            );
                         }
                     }
-                    _ => self.detail_status = "Unsupported detail tile index".into(),
+                    _ => {
+                        crate::runtime_log::event(
+                            "map.tiles.index_unsupported",
+                            || serde_json::json!({"root": self.root.display().to_string()}),
+                        );
+                        self.detail_status = "Unsupported detail tile index".into();
+                    }
                 }
+            } else {
+                crate::runtime_log::event(
+                    "map.tiles.index_missing",
+                    || serde_json::json!({"root": self.root.display().to_string()}),
+                );
             }
         }
         let Some(gpu) = &self.gpu else { return };
@@ -246,6 +278,17 @@ impl Viewer {
             full_detail,
         );
         if self.tile_view_key != Some(key) {
+            crate::runtime_log::event("map.tiles.view_change", || {
+                serde_json::json!({
+                    "root": self.root.display().to_string(),
+                    "top_down": key.1,
+                    "palette_loaded": key.2,
+                    "full_detail": key.3,
+                    "layer": key.0.map(|k| k.layer),
+                    "tiles_cleared": g.tiles.len(),
+                    "tile_index": self.tile_index.len(),
+                })
+            });
             for tile in g.tiles.drain(..) {
                 tile.destroy(gl);
             }
@@ -335,6 +378,10 @@ impl Viewer {
                 }) {
                     Ok(tile) => g.tiles.push(tile),
                     Err(error) => {
+                        crate::runtime_log::event(
+                            "map.tile.load_failed",
+                            || serde_json::json!({"key": entry.key, "error": error}),
+                        );
                         self.tile_failed.insert(entry.key);
                         self.detail_status = error;
                     }
@@ -376,6 +423,10 @@ impl Viewer {
             }) {
                 Ok(tile) => g.tiles.push(tile),
                 Err(e) => {
+                    crate::runtime_log::event(
+                        "map.tile.load_failed",
+                        || serde_json::json!({"key": entry.key, "error": e}),
+                    );
                     self.tile_failed.insert(entry.key);
                     self.detail_status = e;
                 }
@@ -467,6 +518,8 @@ impl Viewer {
         self.terrain_receiver = None;
         self.terrain_started = false;
         self.terrain_failed = false;
+        self.logged_status = None;
+        self.last_paint_decision = None;
         self.started = false;
         self.status = None;
         self.invalidated = true;
@@ -557,6 +610,10 @@ impl Viewer {
         }
         let path = self.root.join("mesh3d/terrain.bin");
         if !self.started && path.is_file() {
+            crate::runtime_log::event(
+                "map.mesh.load_start",
+                || serde_json::json!({"root": self.root.display().to_string(), "path": path.display().to_string()}),
+            );
             self.started = true;
             let (tx, rx) = mpsc::channel();
             self.receiver = Some(rx);
@@ -577,14 +634,36 @@ impl Viewer {
                     self.preserve_camera = false;
                     if let Some(gl) = frame.gl() {
                         match Gpu::new(gl, &mesh, atlas) {
-                            Ok(gpu) => self.gpu = Some(Arc::new(Mutex::new(gpu))),
-                            Err(e) => self.status = Some(e),
+                            Ok(gpu) => {
+                                crate::runtime_log::event(
+                                    "map.mesh.loaded",
+                                    || serde_json::json!({"root": self.root.display().to_string(), "vertices": mesh.vertices.len() / 24, "indices": mesh.original_indices, "bounds": mesh.bounds}),
+                                );
+                                self.gpu = Some(Arc::new(Mutex::new(gpu)));
+                            }
+                            Err(e) => {
+                                crate::runtime_log::event(
+                                    "map.mesh.gpu_failed",
+                                    || serde_json::json!({"root": self.root.display().to_string(), "error": e}),
+                                );
+                                self.status = Some(e);
+                            }
                         }
                     } else {
+                        crate::runtime_log::event(
+                            "map.mesh.no_gl",
+                            || serde_json::json!({"root": self.root.display().to_string()}),
+                        );
                         self.status = Some("The 3D view requires the OpenGL renderer.".into());
                     }
                 }
-                Err(error) => self.status = Some(error),
+                Err(error) => {
+                    crate::runtime_log::event(
+                        "map.mesh.load_failed",
+                        || serde_json::json!({"root": self.root.display().to_string(), "error": error}),
+                    );
+                    self.status = Some(error);
+                }
             }
         }
         // Surface a missing dataset instead of silently falling back to
@@ -613,6 +692,15 @@ impl Viewer {
                 self.status = None;
             }
         }
+        if self.status != self.logged_status {
+            if let Some(status) = &self.status {
+                crate::runtime_log::event(
+                    "map.status",
+                    || serde_json::json!({"root": self.root.display().to_string(), "status": status}),
+                );
+            }
+            self.logged_status = self.status.clone();
+        }
         // Decode/upload optional assets only after colours are requested; retain them
         // across later toggles. The geometry and encyclopedia previews load independently.
         if !self.terrain_started
@@ -623,6 +711,10 @@ impl Viewer {
         {
             self.terrain_started = true;
             let nv = gpu.lock().unwrap().source_positions.len();
+            crate::runtime_log::event(
+                "terrain.palette.load_start",
+                || serde_json::json!({"root": self.root.display().to_string(), "vertices": nv}),
+            );
             let root = self.root.clone();
             let repaint = ctx.clone();
             let (tx, rx) = mpsc::channel();
@@ -633,7 +725,29 @@ impl Viewer {
                     .unwrap_or(0) as usize)
                     .saturating_sub(40 + nv * 24)
                     / 4;
-                let _ = tx.send(terrain_colours::load(&root, nv, ni));
+                let started = std::time::Instant::now();
+                let result = terrain_colours::load(&root, nv, ni);
+                match &result {
+                    Ok(data) => crate::runtime_log::event("terrain.palette.loaded", || {
+                        serde_json::json!({
+                            "root": root.display().to_string(),
+                            "vertices": nv,
+                            "indices": ni,
+                            "mapped_vertices": data.mapped_vertices,
+                            "materials": data.materials.len(),
+                            "textured_materials": data.materials.iter().filter(|m| m.kind != 0 && (m.main.is_some() || m.side.is_some() || m.cap.is_some())).count(),
+                            "images": data.images.len(),
+                            "decoded_bytes": data.decoded_bytes,
+                            "downscaled_images": data.downscaled_images,
+                            "duration_ms": started.elapsed().as_millis() as u64,
+                        })
+                    }),
+                    Err(error) => crate::runtime_log::event(
+                        "terrain.palette.load_failed",
+                        || serde_json::json!({"root": root.display().to_string(), "vertices": nv, "indices": ni, "error": error, "duration_ms": started.elapsed().as_millis() as u64}),
+                    ),
+                }
+                let _ = tx.send(result);
                 repaint.request_repaint();
             });
         }
@@ -644,10 +758,28 @@ impl Viewer {
         {
             self.terrain_receiver = None;
             if let (Some(gpu), Some(gl)) = (&self.gpu, frame.gl()) {
-                if let Err(e) = result.and_then(|data| gpu.lock().unwrap().attach_terrain(gl, data))
-                {
-                    self.terrain_failed = true;
-                    self.status = Some(format!("Terrain textures: {e}"));
+                match result.and_then(|data| gpu.lock().unwrap().attach_terrain(gl, data)) {
+                    Ok(()) => {
+                        crate::runtime_log::event(
+                            "terrain.palette.attached",
+                            || serde_json::json!({"root": self.root.display().to_string()}),
+                        );
+                        if self
+                            .status
+                            .as_deref()
+                            .is_some_and(|s| s.starts_with("Terrain textures:"))
+                        {
+                            self.status = None;
+                        }
+                    }
+                    Err(e) => {
+                        crate::runtime_log::event(
+                            "terrain.palette.attach_failed",
+                            || serde_json::json!({"root": self.root.display().to_string(), "error": e}),
+                        );
+                        self.terrain_failed = true;
+                        self.status = Some(format!("Terrain textures: {e}"));
+                    }
                 }
                 ctx.request_repaint();
             }
@@ -811,13 +943,45 @@ impl Viewer {
             }
         }
     }
-    pub fn terrain_colours_status(&self) -> Option<&str> {
-        self.status.as_deref()
+    /// One visible line saying whether terrain textures actually loaded,
+    /// so a flat-looking map can be diagnosed from a screenshot instead of
+    /// guessing which stage silently fell back.
+    pub fn terrain_texture_status(&self) -> Option<String> {
+        if let Some(status) = &self.status {
+            return Some(status.clone());
+        }
+        let gpu = self.gpu.as_ref()?;
+        let g = gpu.lock().unwrap();
+        let colours = g.terrain_colours.as_ref()?;
+        let (materials, textured, textures) = colours.counts();
+        let textured_tiles = g.tiles.iter().filter(|t| t.colours.is_some()).count();
+        Some(format!(
+            "Terrain textures: {textured}/{materials} materials textured, {textures} textures, {textured_tiles}/{} detail tiles textured",
+            g.tiles.len()
+        ))
     }
     pub fn terrain_colours_ready(&self) -> bool {
         self.gpu
             .as_ref()
             .is_some_and(|g| g.lock().unwrap().terrain_colours.is_some())
+    }
+    fn log_paint_decision(&mut self, decision: &'static str, atlas: &Atlas) {
+        if self.last_paint_decision != Some(decision) {
+            self.last_paint_decision = Some(decision);
+            crate::runtime_log::event("map.paint_top_down", || {
+                serde_json::json!({
+                    "decision": decision,
+                    "root": self.root.display().to_string(),
+                    "layer": atlas.layer,
+                    "biome_map": atlas.biome_map,
+                    "depth_view": atlas.depth_view,
+                    "terrain_colours": atlas.terrain_colours,
+                    "terrain_lod": atlas.terrain_lod,
+                    "status": self.status,
+                    "detail_status": self.detail_status,
+                })
+            });
+        }
     }
     /// Paints only the local terrain. Caller draws existing 2D markers afterwards.
     /// Returns false during loading or if the optional dataset is unavailable.
@@ -859,6 +1023,7 @@ impl Viewer {
         }
         if !self.terrain_colours_ready() || rect.width() <= 0. || rect.height() <= 0. || scale <= 0.
         {
+            self.log_paint_decision("fallback_palette_not_ready", atlas);
             return false;
         }
         // Full-detail mode skips the overview draw; until the first tile
@@ -867,11 +1032,14 @@ impl Viewer {
             let g = g.lock().unwrap();
             g.full_detail && g.tiles.is_empty()
         }) {
+            self.log_paint_decision("fallback_full_detail_no_tiles", atlas);
             return false;
         }
         let Some(gl) = frame.gl() else {
+            self.log_paint_decision("fallback_no_gl", atlas);
             return false;
         };
+        self.log_paint_decision("textured", atlas);
         let gpu = self.gpu.as_ref().unwrap().clone();
         {
             let mut g = gpu.lock().unwrap();
@@ -1301,13 +1469,16 @@ impl Viewer {
                         self.request_export(a);
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        // Detail status already shows above the canvas; this
+                        // row carries the terrain-texture outcome, which was
+                        // previously only shown when no GPU terrain existed.
+                        let line = self
+                            .terrain_texture_status()
+                            .unwrap_or_else(|| self.detail_status.clone());
                         ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(&self.detail_status).small().weak(),
-                            )
-                            .truncate(),
+                            egui::Label::new(egui::RichText::new(&line).small().weak()).truncate(),
                         )
-                        .on_hover_text(&self.detail_status);
+                        .on_hover_text(line);
                     });
                 });
             } else {

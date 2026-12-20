@@ -396,6 +396,15 @@ def validate_terrain_colours(data, workers=None):
         raise ValueError("Terrain material palette has no usable materials")
     if not set(types) <= material_types:
         raise ValueError("Terrain vertex references a missing material")
+    if not any(
+        isinstance(material, dict)
+        and material.get("type")
+        and any(material.get(key) for key in ("main", "side", "cap"))
+        for material in materials
+    ):
+        # A palette with no albedo textures would leave the toggle enabled
+        # but flat; fail the import instead of publishing it.
+        raise ValueError("Terrain material palette contains no textures")
     if sum(1 for kind in types if kind) * 20 < len(types):
         # Type zero draws nothing; publishing a near-empty sample would
         # leave the map toggle enabled but blank instead of failing

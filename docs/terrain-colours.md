@@ -57,3 +57,14 @@ building the depth map. Texture views clip against a per-pixel cut within the
 selected air space, rather than keeping all triangles within a fixed eight-metre
 height allowance. This separates low ceilings from floors without changing the
 imported geometry or its material bindings.
+
+## Runtime diagnostics
+
+Launching with `--log` (optionally `--log=<path>`) appends structured JSON
+lines to `atlas-runtime.log` in the Atlas app folder. Terrain events include
+`map.profile.select`, `map.mesh.loaded`/`load_failed`,
+`terrain.palette.load_start`/`loaded`/`load_failed` (with material, image,
+mapped-vertex and downscaled-image counts), `map.tiles.index_loaded` and
+view changes, `map.tile.load_failed`, and `map.paint_top_down` decisions
+(`textured`, or which fallback kept the 2D map). Without the flag no log is
+written and the diagnostic fields are not built.

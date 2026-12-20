@@ -189,14 +189,29 @@ impl Atlas {
                                 }
                                 if view.is_none(){self.planning.controls(ui,&self.meta);}
                                 ui.collapsing("Options", |ui| {
-                                    ui.checkbox(&mut self.depth_view, "Terrain Depth");
-                                    ui.checkbox(&mut self.biome_map, "Biome Map");
+                                    let mut toggles_changed = ui.checkbox(&mut self.depth_view, "Terrain Depth").changed();
+                                    toggles_changed |= ui.checkbox(&mut self.biome_map, "Biome Map").changed();
                                     let available = self.map_data_root.join("terrain-colours/index.json").is_file();
                                     let terrain = ui.add_enabled(available, egui::Checkbox::new(&mut self.terrain_colours, "Terrain Textures"));
+                                    toggles_changed |= terrain.changed();
                                     if available { terrain.on_hover_text("Show the game's ground textures in both maps."); } else { terrain.on_disabled_hover_text("Import Terrain textures in Import data."); }
                                     if !self.meta.is_below_zero() { ui.checkbox(&mut self.render_floating_island, "Render Floating Island"); }
-                                    ui.checkbox(&mut self.terrain_lod, "Distance-Based Terrain LOD")
-                                        .on_hover_text("Turn off to load and render every tile at the selected import’s full detail in both maps. This can use substantially more memory and take longer to load.");
+                                    toggles_changed |= ui.checkbox(&mut self.terrain_lod, "Distance-Based Terrain LOD")
+                                        .on_hover_text("Turn off to load and render every tile at the selected import’s full detail in both maps. This can use substantially more memory and take longer to load.")
+                                        .changed();
+                                    if toggles_changed {
+                                        crate::runtime_log::event("map.toggles", || {
+                                            serde_json::json!({
+                                                "root": self.map_data_root.display().to_string(),
+                                                "layer": self.layer,
+                                                "depth_view": self.depth_view,
+                                                "biome_map": self.biome_map,
+                                                "terrain_colours": self.terrain_colours,
+                                                "terrain_textures_available": available,
+                                                "terrain_lod": self.terrain_lod,
+                                            })
+                                        });
+                                    }
                                     ui.checkbox(&mut self.biome_borders, "Biome Borders");
                                     if ui.checkbox(&mut self.only_current_layer, "Only display objects in current layer").changed() { self.reset_map_selection(); }
                                     self.dirty |= ui
@@ -497,8 +512,18 @@ impl Atlas {
         }
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.scope(|ui| {
+                // Reserve room for every status line below the map, not
+                // just the counts row: detail-tile and terrain-texture
+                // lines used to fall below the panel and never show.
+                let status_reserve = if self.terrain_colours {
+                    68.0
+                } else if !self.terrain_lod {
+                    48.0
+                } else {
+                    28.0
+                };
                 let (response, painter) = ui.allocate_painter(
-                    ui.available_size() - Vec2::new(0.0, 28.0),
+                    ui.available_size() - Vec2::new(0.0, status_reserve),
                     egui::Sense::click_and_drag(),
                 );
                 let rect = response.rect;
@@ -1201,7 +1226,7 @@ impl Atlas {
                 }
                 if self.terrain_colours
                     && let Some((viewer, _)) = terrain_view.as_ref()
-                    && let Some(status) = viewer.terrain_colours_status()
+                    && let Some(status) = viewer.terrain_texture_status()
                 {
                     ui.weak(status);
                 }

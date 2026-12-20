@@ -111,6 +111,8 @@ Off by default, enabled individually under **Settings → Unfinished**: the **3D
 
 If an import fails, open **Details** on the progress bar and read the log. Check you selected the game folder, not a save folder, that you have free disk space, and that downloads are reachable. Audio import needs the complete game installation for your OS. Linux needs desktop OpenGL and audio libraries. Close older copies of Atlas before opening an updated one.
 
+For map or terrain-texture problems, launch Atlas with `--log` to record structured runtime diagnostics (map profile selection, terrain mesh and texture loading, detail tiles, and why the textured map did or did not draw). It appends JSON lines to `atlas-runtime.log` in the Atlas app folder listed above; `--log=<path>` chooses another file. Logging is off unless the flag is given, and the log contains local file paths, so check it before sharing.
+
 ## Build from source
 
 You need [Rust](https://rustup.rs/). No game files are needed to compile, but a source build still needs a data import before it can show game content, and first import needs a C++17 compiler (terrain helpers) and the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) (SchemaProbe). Packaged releases include those prebuilt.

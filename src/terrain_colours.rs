@@ -6,7 +6,9 @@ use serde::Deserialize;
 use std::{io::Read, path::Path};
 
 fn one2() -> [f32; 2] {
-    [1.; 2]
+    // Triplanar scales are repeats per metre; a missing scale must not
+    // default to one repeat per metre, which mip-averages to flat colour.
+    [0.1; 2]
 }
 fn white() -> [f32; 4] {
     [1.; 4]
@@ -71,6 +73,10 @@ pub struct Data {
     pub types: Vec<u8>,
     pub materials: Vec<Material>,
     pub images: Vec<(String, image::RgbaImage)>,
+    /// Load diagnostics for the opt-in runtime log.
+    pub mapped_vertices: usize,
+    pub decoded_bytes: usize,
+    pub downscaled_images: usize,
 }
 pub fn signature(data: &[u8]) -> String {
     let mut h = 0xcbf29ce484222325u64;
@@ -78,6 +84,43 @@ pub fn signature(data: &[u8]) -> String {
         h = (h ^ *b as u64).wrapping_mul(0x100000001b3);
     }
     format!("{h:016x}")
+}
+/// Repair degenerate shader parameters from unused material properties.
+/// A zero triplanar scale samples one texel everywhere and a pure-black
+/// colour multiplier hides its texture entirely; both render as flat grey
+/// terrain under the biome tint. The game never shows terrain that way, so
+/// a zero/black value means that property is unused in this material
+/// variant and the sibling value (or a neutral default) is the real one.
+/// Sanitising on load fixes already-imported datasets without a reimport.
+fn sanitise_materials(materials: &mut [Material]) {
+    fn usable(scale: [f32; 2]) -> Option<[f32; 2]> {
+        (scale[0] != 0.0 && scale[1] != 0.0).then_some(scale)
+    }
+    for m in materials.iter_mut().filter(|m| m.kind != 0) {
+        let fallback = usable(m.scale)
+            .or_else(|| usable(m.side_scale))
+            .or_else(|| usable(m.cap_scale))
+            .unwrap_or([0.1, 0.1]);
+        for scale in [&mut m.scale, &mut m.side_scale, &mut m.cap_scale] {
+            for component in scale.iter_mut() {
+                if *component == 0.0 {
+                    *component = fallback[0];
+                }
+            }
+        }
+        for (color, textured) in [
+            (&mut m.color, m.main.is_some()),
+            (&mut m.side_color, m.side.is_some() || m.main.is_some()),
+            (
+                &mut m.cap_color,
+                m.cap.is_some() || m.side.is_some() || m.main.is_some(),
+            ),
+        ] {
+            if textured && color[..3].iter().all(|v| *v == 0.0) {
+                color[..3].fill(1.0);
+            }
+        }
+    }
 }
 pub fn load(root: &Path, nv: usize, ni: usize) -> Result<Data, String> {
     let root = root.canonicalize().map_err(|e| e.to_string())?;
@@ -107,7 +150,7 @@ pub fn load(root: &Path, nv: usize, ni: usize) -> Result<Data, String> {
     {
         return Err("Terrain material index exceeds 4 MiB.".into());
     }
-    let index: Index =
+    let mut index: Index =
         serde_json::from_slice(&std::fs::read(dir.join("index.json")).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
     if index.version != 1 || index.vertex_count != nv || index.index_count != ni {
@@ -190,28 +233,42 @@ pub fn load(root: &Path, nv: usize, ni: usize) -> Result<Data, String> {
             names.push(name.clone());
         }
     }
+    sanitise_materials(&mut index.materials);
     // PNG decoding dominated first textured-map load when done serially on one
-    // worker. Decode the (few dozen) material textures in parallel; order and
-    // the total budget check are unchanged.
-    let decode = |name: &String| -> Result<(String, image::RgbaImage), String> {
+    // worker. Decode the (few dozen) material textures in parallel. Games ship
+    // some terrain albedos at 2048-4096 px; retaining every one at full size
+    // blew the total budget below and failed the whole palette load, leaving
+    // the map on its untextured fallback with only a status line to say why.
+    // Triplanar repeats span metres of ground, so 1024 px per material is
+    // already finer than the mesh detail it colours: downscale on load and
+    // keep the imported originals untouched on disk.
+    const MAX_TEXTURE_SIDE: u32 = 1024;
+    let decode = |name: &String| -> Result<(String, image::RgbaImage, bool), String> {
         let mut reader = image::ImageReader::open(dir.join(name))
             .map_err(|e| format!("Terrain texture {name}: {e}"))?;
         let mut limits = image::Limits::default();
-        limits.max_image_width = Some(4096);
-        limits.max_image_height = Some(4096);
-        limits.max_alloc = Some(128 * 1024 * 1024);
+        limits.max_image_width = Some(8192);
+        limits.max_image_height = Some(8192);
+        limits.max_alloc = Some(256 * 1024 * 1024);
         reader.limits(limits);
         let img = reader
             .decode()
-            .map_err(|e| format!("Terrain texture {name}: {e}"))?
-            .to_rgba8();
-        Ok((name.clone(), img))
+            .map_err(|e| format!("Terrain texture {name}: {e}"))?;
+        let downscaled = img.width() > MAX_TEXTURE_SIDE || img.height() > MAX_TEXTURE_SIDE;
+        let img = if downscaled {
+            img.thumbnail(MAX_TEXTURE_SIDE, MAX_TEXTURE_SIDE)
+        } else {
+            img
+        }
+        .to_rgba8();
+        Ok((name.clone(), img, downscaled))
     };
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
         .clamp(1, 8);
     let mut images = Vec::with_capacity(names.len());
+    let mut downscaled_images = 0usize;
     for chunk in names.chunks(workers) {
         let decoded: Vec<_> = std::thread::scope(|scope| {
             chunk
@@ -226,16 +283,21 @@ pub fn load(root: &Path, nv: usize, ni: usize) -> Result<Data, String> {
                 .collect()
         });
         for result in decoded {
-            images.push(result?);
+            let (name, img, downscaled) = result?;
+            downscaled_images += usize::from(downscaled);
+            images.push((name, img));
         }
     }
-    if images
-        .iter()
-        .map(|(_, img)| img.as_raw().len())
-        .sum::<usize>()
-        > 512 * 1024 * 1024
-    {
-        return Err("Terrain textures exceed the 512 MiB decoding budget.".into());
+    let decoded_bytes: usize = images.iter().map(|(_, img)| img.as_raw().len()).sum();
+    if decoded_bytes > 512 * 1024 * 1024 {
+        return Err(format!(
+            "Terrain textures exceed the 512 MiB decoding budget ({} textures, {} MiB after downscaling).",
+            images.len(),
+            decoded_bytes / (1024 * 1024)
+        ));
+    }
+    if images.is_empty() {
+        return Err("Terrain textures contain no albedo images; reimport terrain textures.".into());
     }
     if types.iter().any(|t| !seen[*t as usize]) {
         return Err("Terrain vertex references a missing material.".into());
@@ -253,6 +315,9 @@ pub fn load(root: &Path, nv: usize, ni: usize) -> Result<Data, String> {
         types,
         materials: index.materials,
         images,
+        mapped_vertices: mapped,
+        decoded_bytes,
+        downscaled_images,
     })
 }
 /// Immutable, per-export manifest. Keep geometry validation per tile while parsing
@@ -488,6 +553,9 @@ impl Gpu {
                 types,
                 materials: palette.materials.clone(),
                 images: Vec::new(),
+                mapped_vertices: 0,
+                decoded_bytes: 0,
+                downscaled_images: 0,
             },
         )?;
         gpu.textures = palette.textures.clone();
@@ -656,6 +724,17 @@ impl Gpu {
             gl.active_texture(glow::TEXTURE0);
         }
     }
+    /// (materials, textured materials, uploaded textures) for status lines.
+    pub fn counts(&self) -> (usize, usize, usize) {
+        (
+            self.materials.len(),
+            self.material_textures
+                .iter()
+                .filter(|(side, cap)| side.is_some() || cap.is_some())
+                .count(),
+            self.textures.len(),
+        )
+    }
     pub fn destroy(self, gl: &glow::Context) {
         // SAFETY: called with a current GL context (egui_glow paint callback or test harness); handles are owned by this struct and slices are sized to the uploads/draws.
         unsafe {
@@ -702,6 +781,52 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn loader_downscales_oversized_textures_instead_of_failing() {
+        // A palette of full-size game albedos must not fail the whole load
+        // (and silently leave the map untextured) over the decoding budget.
+        let root = std::env::temp_dir().join(format!(
+            "atlas-terrain-colours-downscale-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("terrain-colours")).unwrap();
+        std::fs::create_dir_all(root.join("mesh3d")).unwrap();
+        std::fs::write(root.join("mesh3d/terrain.bin"), b"mesh one").unwrap();
+        std::fs::write(root.join("terrain-colours/vertex-types.bin"), [1, 1, 1]).unwrap();
+        image::RgbaImage::from_pixel(2048, 512, image::Rgba([200, 30, 30, 255]))
+            .save(root.join("terrain-colours/albedo.png"))
+            .unwrap();
+        let index = serde_json::json!({"version":1,"vertex_count":3,"index_count":3,"geometry_signature":signature(b"mesh one"),"materials":[{"type":1,"main":"albedo.png"}]});
+        std::fs::write(root.join("terrain-colours/index.json"), index.to_string()).unwrap();
+        let data = load(&root, 3, 3).unwrap();
+        assert_eq!(data.images.len(), 1);
+        assert!(data.images[0].1.width() <= 1024);
+        assert!(data.images[0].1.height() <= 1024);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn sanitise_repairs_zero_scales_and_black_texture_colours() {
+        let mut materials: Vec<Material> = serde_json::from_value(serde_json::json!([
+            {"type": 1, "main": "a.png", "side": "b.png", "cap": "c.png",
+             "scale": [0.02, 0.02], "side_scale": [0.0, 0.0], "cap_scale": [0.0, 0.0],
+             "color": [0.5, 0.5, 0.5, 1.0], "side_color": [0.0, 0.0, 0.0, 1.0],
+             "cap_color": [0.0, 0.0, 0.0, 1.0]},
+            {"type": 2, "main": "d.png", "scale": [0.0, 0.0],
+             "color": [0.0, 0.0, 0.0, 1.0]},
+            {"type": 0, "color": [0.0, 0.0, 0.0, 1.0]}
+        ]))
+        .unwrap();
+        sanitise_materials(&mut materials);
+        assert_eq!(materials[0].side_scale, [0.02, 0.02]);
+        assert_eq!(materials[0].cap_scale, [0.02, 0.02]);
+        assert_eq!(materials[0].side_color, [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(materials[0].cap_color, [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(materials[0].color, [0.5, 0.5, 0.5, 1.0]);
+        assert_eq!(materials[1].scale, [0.1, 0.1]);
+        assert_eq!(materials[1].color, [1.0, 1.0, 1.0, 1.0]);
+        // Type zero is the unavailable-terrain placeholder; leave it alone.
+        assert_eq!(materials[2].color, [0.0, 0.0, 0.0, 1.0]);
+    }
+    #[test]
     fn fingerprint_is_standard_fnv1a() {
         assert_eq!(signature(b"hello"), "a430d84680aabd0b");
     }
@@ -713,11 +838,14 @@ mod tests {
         std::fs::create_dir_all(root.join("mesh3d")).unwrap();
         std::fs::write(root.join("mesh3d/terrain.bin"), b"mesh one").unwrap();
         std::fs::write(root.join("terrain-colours/vertex-types.bin"), [1, 1, 1]).unwrap();
-        let index = serde_json::json!({"version":1,"vertex_count":3,"index_count":3,"geometry_signature":signature(b"mesh one"),"materials":[{"type":1,"color":[0.2,0.3,0.4,1.0]}]});
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([200, 30, 30, 255]))
+            .save(root.join("terrain-colours/albedo.png"))
+            .unwrap();
+        let index = serde_json::json!({"version":1,"vertex_count":3,"index_count":3,"geometry_signature":signature(b"mesh one"),"materials":[{"type":1,"main":"albedo.png","color":[0.2,0.3,0.4,1.0]}]});
         std::fs::write(root.join("terrain-colours/index.json"), index.to_string()).unwrap();
         assert!(load(&root, 3, 3).is_ok());
         std::fs::write(root.join("terrain-colours/vertex-types.bin"), [0, 0, 0]).unwrap();
-        let index = serde_json::json!({"version":1,"vertex_count":3,"index_count":3,"geometry_signature":signature(b"mesh one"),"materials":[{"type":0,"color":[0.2,0.3,0.4,1.0]}]});
+        let index = serde_json::json!({"version":1,"vertex_count":3,"index_count":3,"geometry_signature":signature(b"mesh one"),"materials":[{"type":0,"main":"albedo.png","color":[0.2,0.3,0.4,1.0]}]});
         std::fs::write(root.join("terrain-colours/index.json"), index.to_string()).unwrap();
         assert!(
             load(&root, 3, 3)
@@ -726,7 +854,7 @@ mod tests {
                 .contains("no material data")
         );
         std::fs::write(root.join("terrain-colours/vertex-types.bin"), [1, 1, 1]).unwrap();
-        let index = serde_json::json!({"version":1,"vertex_count":3,"index_count":3,"geometry_signature":signature(b"mesh one"),"materials":[{"type":1,"color":[0.2,0.3,0.4,1.0]}]});
+        let index = serde_json::json!({"version":1,"vertex_count":3,"index_count":3,"geometry_signature":signature(b"mesh one"),"materials":[{"type":1,"main":"albedo.png","color":[0.2,0.3,0.4,1.0]}]});
         std::fs::write(root.join("terrain-colours/index.json"), index.to_string()).unwrap();
         std::fs::write(root.join("mesh3d/terrain.bin"), b"mesh two").unwrap();
         assert!(load(&root, 3, 3).err().unwrap().contains("signature"));
