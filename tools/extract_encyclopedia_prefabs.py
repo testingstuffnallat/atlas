@@ -118,7 +118,13 @@ def index(folder):
         (
             int(asset.findtext("PathID")),
             asset.findtext("Name"),
-            asset.findtext("Type"),
+            {
+                "gameobject": "GameObject",
+                "monobehaviour": "MonoBehaviour",
+            }.get(
+                (asset.findtext("Type") or "").casefold(),
+                asset.findtext("Type"),
+            ),
             asset.findtext("Source"),
         )
         for asset in ET.parse(folder / "assets.xml").getroot()
@@ -325,6 +331,16 @@ def prefab_root(
             sources.append(row[3])
     if len(sources) == 1:
         return None, sources[0]
+    # Load-all dumps carry dependency sources beside the prefab's
+    # own.  Exactly one source holding a PrefabIdentifier is that
+    # prefab's source even when its classId/name did not match the
+    # records above (renamed roots, stale database identities).
+    identifier_sources = []
+    for row in readable:
+        if row[1] == "PrefabIdentifier" and row[3] not in identifier_sources:
+            identifier_sources.append(row[3])
+    if len(identifier_sources) == 1:
+        return None, identifier_sources[0]
     return None, None
 
 
@@ -442,7 +458,9 @@ def read_components(
                 continue
             simple = {
                 m[1]: scalar(text, m[1])
-                for m in re.finditer(r"^\s+(?:\w+) (\w+) = ", text, re.M)
+                for m in re.finditer(
+                    r"^\s+(?:\w+ )?(\w+) = ", text, re.M
+                )
             }
         for row in rows:
             row["source"] = f"{tech} prefab / {name} @{ident}"
@@ -450,6 +468,81 @@ def read_components(
         scalars.setdefault(name, {}).update(simple)
         documents.setdefault(name, []).append(text)
     return sections, scalars, documents
+
+
+def _dump_shape(folder):
+    """Bounded, log-safe summary of one prefab dump's actual shape.
+
+    Unresolved-prefab failures have repeatedly been diagnosed from
+    counts alone (668 unresolved, foods=0) without seeing whether
+    the dumps were missing, empty, unreadable, multi-source, or in
+    a format the parser does not recognise.  This records exactly
+    that, bounded so a whole-import failure stays one log event:
+    entry/file counts, types, sources, and the head of one readable
+    MonoBehaviour file so a format change is visible in the log.
+    """
+    folder = Path(folder)
+    shape = {
+        "exists": folder.is_dir(),
+        "usable": dump_usable(folder),
+        "complete": dump_complete(folder),
+        "assets_xml": (folder / "assets.xml").is_file(),
+        "asset_index": (folder / "asset-index.json").is_file(),
+    }
+    if not shape["exists"]:
+        return shape
+    files = [
+        path
+        for pattern in ("*.txt", "*.json")
+        for path in folder.rglob(pattern)
+        if path.is_file()
+    ]
+    shape["exported_files"] = len(files)
+    shape["file_names"] = sorted(path.name for path in files)[:12]
+    try:
+        rows = index(folder)
+    except Exception as error:  # diagnostics must never abort
+        shape["index_error"] = f"{type(error).__name__}: {error}"[:300]
+        return shape
+    shape["entries"] = len(rows)
+    types = {}
+    sources = []
+    readable = []
+    for _ident, name, kind, source, path in rows:
+        types[str(kind)] = types.get(str(kind), 0) + 1
+        if source and source not in sources:
+            sources.append(source)
+        if kind == "MonoBehaviour" and path and Path(path).is_file():
+            readable.append((name, Path(path)))
+    shape["types"] = types
+    shape["sources"] = sources[:8]
+    shape["source_count"] = len(sources)
+    shape["readable_mono_behaviours"] = len(readable)
+    shape["mono_behaviour_names"] = sorted(
+        {str(name) for name, _path in readable}
+    )[:16]
+    if readable:
+        name, path = readable[0]
+        try:
+            head = path.read_text(
+                errors="replace", encoding="utf-8-sig"
+            ).splitlines()[:12]
+        except OSError as error:
+            head = [f"<unreadable: {error}>"]
+        shape["sample_component"] = {
+            "name": name,
+            "file": path.name,
+            "head": [line[:200] for line in head],
+        }
+    return shape
+
+
+def _log_tail(path, lines=20):
+    try:
+        text = Path(path).read_text(errors="replace", encoding="utf-8-sig")
+    except OSError:
+        return []
+    return [line[:300] for line in text.splitlines()[-lines:]]
 
 
 def dependency_index(catalog):
@@ -1141,6 +1234,11 @@ def extract(
 
     stem_locks = {}
     stem_locks_guard = threading.Lock()
+    # Fresh-export shape that last resolved a prefab.  If one export
+    # shape systematically produces empty dumps on a given
+    # AssetStudio/game combination, learning the working shape from
+    # the first records avoids paying every shape for every prefab.
+    fresh_shape_preference = {"index": 0}
 
     def stem_lock(stem):
         with stem_locks_guard:
@@ -1270,11 +1368,13 @@ def extract(
                 # carry dangling model references; never republish them.
                 data.pop("model", None)
                 data.pop("model_status", None)
-                return tech, data
+                return tech, data, []
         sections = []
         scalars = {}
         documents = {}
         unresolved = []
+        diagnostics = []
+
         def export_record(record, bundle):
             stem = record["stem"]
             folder = work / stem
@@ -1307,8 +1407,20 @@ def extract(
                         check=True,
                     )
 
-            def attempt(dump):
-                if dump is None or not dump_usable(dump):
+            attempts = []
+
+            def attempt(dump, label):
+                if dump is None:
+                    attempts.append({"candidate": label, "reason": "missing"})
+                    return None
+                if not dump_usable(dump):
+                    attempts.append(
+                        {
+                            "candidate": label,
+                            "reason": "unusable-dump",
+                            "shape": _dump_shape(dump),
+                        }
+                    )
                     return None
                 try:
                     outcome = read_components(
@@ -1318,12 +1430,34 @@ def extract(
                         prefab_name=stem,
                         class_id=record.get("id"),
                     )
-                except (OSError, ValueError, ET.ParseError):
+                except Exception as error:
                     # A dump being materialised/replaced by a parallel
                     # stage, or a truncated retained dump, must not
                     # abort the import or mask a resolving candidate.
+                    # Record the exact error: silently swallowing it
+                    # left whole imports unresolved with no clue why.
+                    attempts.append(
+                        {
+                            "candidate": label,
+                            "reason": "parse-error",
+                            "error": f"{type(error).__name__}: {error}"[:300],
+                            "shape": _dump_shape(dump),
+                        }
+                    )
                     return None
-                return outcome if outcome[0] or outcome[1] else None
+                if outcome[0] or outcome[1]:
+                    attempts.append({"candidate": label, "reason": "resolved"})
+                    return outcome
+                attempts.append(
+                    {
+                        "candidate": label,
+                        "reason": "empty-components",
+                        "sections": len(outcome[0]),
+                        "scalar_components": len(outcome[1]),
+                        "shape": _dump_shape(dump),
+                    }
+                )
+                return None
 
             # Try every candidate dump, not just the first complete
             # one: retained dumps can be stale, partial, or being
@@ -1333,32 +1467,76 @@ def extract(
             # first complete-looking one left whole imports with
             # empty scalars while a resolving dump sat beside it.
             candidates = []
-            for candidate in (
-                folder / "dump",
-                existing_dump(stem),
-                existing_usable_dump(stem),
+            for label, candidate in (
+                ("own", folder / "dump"),
+                ("existing-complete", existing_dump(stem)),
+                ("existing-usable", existing_usable_dump(stem)),
             ):
-                if candidate is not None and candidate not in candidates:
-                    candidates.append(candidate)
-            for candidate in candidates:
-                outcome = attempt(candidate)
+                if candidate is not None and candidate not in [
+                    path for _label, path in candidates
+                ]:
+                    candidates.append((label, candidate))
+            for label, candidate in candidates:
+                outcome = attempt(candidate, label)
                 if outcome is not None:
                     if candidate == folder / "dump":
                         shutil.rmtree(resolve_path(folder), ignore_errors=True)
-                    return outcome
+                    return outcome, attempts
             if bundle is None:
-                return None
+                attempts.append({"candidate": "fresh", "reason": "no-bundle"})
+                return None, attempts
             # No candidate resolved: export the bundle directly,
-            # bypassing retained dumps and the shared export cache,
-            # and retry once.  A scenery bundle with no readable
+            # bypassing retained dumps and the shared export cache.
+            # One export shape is not trusted: a type-filtered,
+            # non-load-all dump can produce an empty/unreadable dump
+            # for a bundle whose components live in dependencies, so
+            # escalate through load-all and unfiltered shapes until
+            # one resolves.  The working shape is remembered for the
+            # remaining records.  A scenery bundle with no readable
             # components still records unresolved below instead of
             # aborting the whole import.
-            fresh = folder / "dump-fresh"
-            if fresh.exists():
-                shutil.rmtree(resolve_path(fresh))
+            shapes = [
+                ("fresh", ["-m", "dump", "-t", PREFAB_DUMP_TYPES]),
+                (
+                    "fresh-load-all",
+                    ["-m", "dump", "--load-all", "-t", PREFAB_DUMP_TYPES],
+                ),
+                ("fresh-load-all-all-types", ["-m", "dump", "--load-all"]),
+            ]
+            preferred = fresh_shape_preference["index"]
+            order = [preferred] + [
+                index for index in range(len(shapes)) if index != preferred
+            ]
             try:
-                run(["-m", "dump", "-t", PREFAB_DUMP_TYPES], fresh)
-                return attempt(fresh)
+                for index in order:
+                    label, options = shapes[index]
+                    fresh = folder / ("dump-" + label)
+                    if fresh.exists():
+                        shutil.rmtree(resolve_path(fresh))
+                    try:
+                        run(options, fresh)
+                    except Exception as error:
+                        attempts.append(
+                            {
+                                "candidate": label,
+                                "reason": "export-error",
+                                "error": (
+                                    f"{type(error).__name__}: {error}"
+                                )[:300],
+                                "assetstudio_log_tail": _log_tail(
+                                    work / (stem + ".log")
+                                ),
+                            }
+                        )
+                        continue
+                    outcome = attempt(fresh, label)
+                    if outcome is not None:
+                        fresh_shape_preference["index"] = index
+                        return outcome, attempts
+                    attempts[-1]["assetstudio_log_tail"] = _log_tail(
+                        work / (stem + ".log")
+                    )
+                return None, attempts
             finally:
                 shutil.rmtree(resolve_path(folder), ignore_errors=True)
 
@@ -1372,9 +1550,17 @@ def extract(
             # missing bundle does not preclude resolution from an
             # existing dump.
             with stem_lock(stem):
-                outcome = export_record(record, bundle)
+                outcome, attempts = export_record(record, bundle)
             if outcome is None:
                 unresolved.append(stem)
+                diagnostics.append(
+                    {
+                        "tech": tech,
+                        "stem": stem,
+                        "bundle": bundle.name if bundle else None,
+                        "attempts": attempts,
+                    }
+                )
                 continue
             parsed, values, texts = outcome
             sections.extend(parsed)
@@ -1396,14 +1582,16 @@ def extract(
             cached.write_text(
                 json.dumps(data, ensure_ascii=False) + "\n", encoding="utf-8"
             )
-        return tech, data
+        return tech, data, diagnostics
 
-    result = {"schema_version": 1, "extraction_version": 9, "by_tech": {}}
+    result = {"schema_version": 1, "extraction_version": 10, "by_tech": {}}
+    all_diagnostics = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        for completed, (tech, data) in enumerate(
+        for completed, (tech, data, diagnostics) in enumerate(
             pool.map(export, sorted(mapping.items())), 1
         ):
             result["by_tech"][tech] = data
+            all_diagnostics.extend(diagnostics)
             print(
                 json.dumps(
                     {
@@ -1423,16 +1611,47 @@ def extract(
         for stem in data.get("unresolved_prefabs", [])
     )
     if unresolved:
-        print(
+        # Reason histogram + bounded samples: the next failure log
+        # must show whether bundles were missing, dumps unusable,
+        # components empty, or parsing errored, and what a fresh
+        # export actually produced -- not just a count.
+        reasons = {}
+        fresh_attempted = 0
+        for diagnostic in all_diagnostics:
+            for attempt in diagnostic["attempts"]:
+                key = f"{attempt['candidate']}:{attempt['reason']}"
+                reasons[key] = reasons.get(key, 0) + 1
+                if attempt["candidate"].startswith("fresh"):
+                    fresh_attempted += 1
+        samples = []
+        seen_reasons = set()
+        for diagnostic in all_diagnostics:
+            final = diagnostic["attempts"][-1]["reason"]
+            if final in seen_reasons and len(samples) >= 4:
+                continue
+            seen_reasons.add(final)
+            samples.append(diagnostic)
+            if len(samples) >= 12:
+                break
+        report = {
+            "event": "prefab-unresolved",
+            "count": len(unresolved),
+            "prefabs": unresolved,
+            "bundles_found": len(prefab_bundles),
+            "records": sum(len(records) for records in mapping.values()),
+            "fresh_retry_attempted": fresh_attempted,
+            "reasons": reasons,
+            "samples": samples,
+        }
+        (work / "prefab-unresolved-diagnostics.json").write_text(
             json.dumps(
-                {
-                    "event": "prefab-unresolved",
-                    "count": len(unresolved),
-                    "prefabs": unresolved,
-                }
-            ),
-            flush=True,
+                {**report, "diagnostics": all_diagnostics},
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
         )
+        print(json.dumps(report, ensure_ascii=False), flush=True)
     status("Writing Encyclopedia object statistics", 0.94)
     (output / "encyclopedia-prefab-data.json").write_text(
         json.dumps(result, ensure_ascii=False) + "\n", encoding="utf-8"

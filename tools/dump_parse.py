@@ -52,7 +52,9 @@ def dump_scalar(text, key, indent=r"\t", floats=True, json_values=False):
     and anything else stays a string. Missing fields return None.
     """
     match = re.search(
-        r"^" + indent + r"\w+ " + re.escape(key) + r" = (.*)$", text, re.M
+        r"^" + indent + r"(?:\w+ )?" + re.escape(key) + r" = (.*)$",
+        text,
+        re.M,
     )
     if not match:
         return None

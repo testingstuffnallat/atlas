@@ -50,7 +50,8 @@ def component_rows(text):
         while path and path[-1][0] >= level:
             path.pop()
         m = re.match(
-            r"(?:bool|UInt8|SInt\d+|UInt\d+|int|float|double|string) (\w+) = (.*)", line
+            r"(?:(?:bool|UInt8|SInt\d+|UInt\d+|int|float|double|string) )?(\w+) = (.*)",
+            line,
         )
         if m:
             key, value = m.groups()

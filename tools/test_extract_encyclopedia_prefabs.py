@@ -125,7 +125,7 @@ class CompleteExistingDumpTests(unittest.TestCase):
                     existing=root / "existing",
                 )
 
-            self.assertEqual(result["extraction_version"], 9)
+            self.assertEqual(result["extraction_version"], 10)
             scalars = result["by_tech"]["TreeType"]["scalars"]
             self.assertEqual(scalars["Eatable"]["foodValue"], 20)
             self.assertEqual(scalars["GrowingPlant"]["growthDuration"], 400)
@@ -350,6 +350,30 @@ class IncompleteDumpTests(unittest.TestCase):
             self.assertFalse(
                 (Path(tmp) / "work/parsed-prefabs/Coral.json").exists()
             )
+            # Diagnostics name the failure shape, not just the count:
+            # bundle found, fresh retry attempted, dumps unusable.
+            report = json.loads(
+                (
+                    Path(tmp)
+                    / "work/prefab-unresolved-diagnostics.json"
+                ).read_text(encoding="utf-8")
+            )
+            self.assertEqual(report["bundles_found"], 1)
+            # All three fresh-export shapes are attempted before a
+            # scenery bundle is recorded unresolved.
+            self.assertEqual(report["fresh_retry_attempted"], 3)
+            self.assertEqual(report["reasons"]["fresh:unusable-dump"], 1)
+            self.assertEqual(
+                report["reasons"]["fresh-load-all:unusable-dump"], 1
+            )
+            sample = report["samples"][0]
+            self.assertEqual(
+                sample["bundle"],
+                "coral_reef_purple_mushrooms_01_01.prefab_x.bundle",
+            )
+            self.assertEqual(
+                sample["attempts"][-1]["shape"]["exported_files"], 0
+            )
 
     def test_incomplete_existing_dump_is_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -419,6 +443,41 @@ class IncompleteDumpTests(unittest.TestCase):
                 data = result["by_tech"][tech]
                 self.assertEqual(data["scalars"]["Eatable"]["foodValue"], 20)
                 self.assertNotIn("unresolved_prefabs", data)
+
+    def test_fresh_retry_escalates_to_load_all(self):
+        # A type-filtered non-load-all dump can be empty for a
+        # bundle whose components live in dependencies; the retry
+        # must escalate export shapes instead of recording every
+        # such prefab unresolved.
+        def behaviour(destination):
+            if destination.name != "dump-fresh-load-all":
+                return
+            (destination / "assets.xml").write_text(
+                "<Assets>"
+                "<Asset><Name>authored_plant</Name><Type>GameObject</Type>"
+                "<PathID>1</PathID><Source>CAB-plant</Source></Asset>"
+                "<Asset><Name>Eatable</Name><Type>MonoBehaviour</Type>"
+                "<PathID>2</PathID><Source>CAB-plant</Source></Asset>"
+                "</Assets>",
+                encoding="utf-8",
+            )
+            (destination / "1.txt").write_text(
+                "GameObject Base\n", encoding="utf-8"
+            )
+            (destination / "2.txt").write_text(
+                "MonoBehaviour Base\n\tfloat foodValue = 20\n",
+                encoding="utf-8",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.run_extract(
+                Path(tmp),
+                [("authored_plant", "TreeType")],
+                export_behaviour=behaviour,
+            )
+            data = result["by_tech"]["TreeType"]
+            self.assertEqual(data["scalars"]["Eatable"]["foodValue"], 20)
+            self.assertNotIn("unresolved_prefabs", data)
 
     def test_dump_usable_rejects_missing_and_corrupt_index(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -514,6 +573,24 @@ class ResolutionRobustnessTests(unittest.TestCase):
             )
             (dump / "primary-source").write_text(
                 "CAB-plant\n", encoding="utf-8"
+            )
+            _s, scalars, _d = read_components(
+                dump, "TreeType", 9, prefab_name="authored_plant"
+            )
+            self.assertEqual(scalars["Eatable"]["foodValue"], 20)
+
+    def test_untyped_fields_and_lowercase_types_resolve(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dump = self.dump(
+                Path(tmp),
+                [
+                    self.row("authored_plant", "gameObject", 1, "CAB-plant"),
+                    self.row("Eatable", "monoBehaviour", 2, "CAB-plant"),
+                ],
+                {
+                    "1.txt": "GameObject Base\n",
+                    "2.txt": "MonoBehaviour Base\n\tfoodValue = 20\n",
+                },
             )
             _s, scalars, _d = read_components(
                 dump, "TreeType", 9, prefab_name="authored_plant"
