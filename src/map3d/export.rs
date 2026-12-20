@@ -634,7 +634,7 @@ impl Queue {
                 painter.rect_stroke(
                     current,
                     0.,
-                    egui::Stroke::new(2., current_border),
+                    egui::Stroke::new(2_f32, current_border),
                     egui::StrokeKind::Inside,
                 );
             }

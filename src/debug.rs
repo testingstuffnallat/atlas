@@ -256,14 +256,14 @@ pub(crate) fn paint_map_render(
         let width = if section.state == TileState::Loading {
             2.5
         } else {
-            1.25
+            1.25_f32
         };
         for i in 0..4 {
             painter.line_segment([points[i], points[(i + 1) % 4]], Stroke::new(width, colour));
         }
         if section.state == TileState::Failed {
-            painter.line_segment([points[0], points[2]], Stroke::new(1.25, colour));
-            painter.line_segment([points[1], points[3]], Stroke::new(1.25, colour));
+            painter.line_segment([points[0], points[2]], Stroke::new(1.25_f32, colour));
+            painter.line_segment([points[1], points[3]], Stroke::new(1.25_f32, colour));
         }
         let order_label = section
             .order
@@ -311,7 +311,7 @@ pub(crate) fn paint_map_render(
         for dir in [Vec2::X, Vec2::Y] {
             painter.line_segment(
                 [focus - dir * 9., focus + dir * 9.],
-                Stroke::new(1.5, colour),
+                Stroke::new(1.5_f32, colour),
             );
         }
         if let Some(edge) = project([
@@ -321,7 +321,7 @@ pub(crate) fn paint_map_render(
         ]) {
             let radius = focus.distance(edge);
             if radius > 12. && radius < rect.width().max(rect.height()) * 1.5 {
-                painter.circle_stroke(focus, radius, Stroke::new(1., colour));
+                painter.circle_stroke(focus, radius, Stroke::new(1_f32, colour));
             }
         }
     }
@@ -388,7 +388,7 @@ pub(crate) fn paint_map_render(
     painter.rect_stroke(
         legend,
         4.,
-        Stroke::new(1., Color32::from_rgb(90, 130, 155)),
+        Stroke::new(1_f32, Color32::from_rgb(90, 130, 155)),
         eframe::egui::StrokeKind::Inside,
     );
     for (i, line) in lines.iter().enumerate() {

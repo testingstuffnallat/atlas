@@ -242,11 +242,13 @@ fn saved_selection() -> (
         let maps = pick("maps");
         let mut textures: std::collections::BTreeSet<String> =
             pick("textures").intersection(&maps).cloned().collect();
-        // Selections saved before the texture default existed carry
-        // no version and an empty texture set the user never chose;
-        // migrate those once. Versioned saves respect an empty set.
+        // Selections saved before this game's texture default
+        // existed carry no version and an empty texture set the user
+        // never chose; migrate those once. Versioned saves, and
+        // games where textures were always the default, respect an
+        // empty set as a deliberate choice.
         if saved["version"].as_u64().unwrap_or(0) < 2
-            && crate::game_profile::capabilities().default_map_textures
+            && crate::game_profile::capabilities().migrate_empty_texture_selection
             && textures.is_empty()
         {
             textures = maps.clone();
@@ -1195,6 +1197,11 @@ mod tests {
     #[test]
     fn initial_checklist_mesh_texture_dependency_is_interactive() {
         let mut setup = Setup::new(None);
+        // Seed the fresh-install selection explicitly: Setup::new
+        // reads the saved selection from the real state folder, and
+        // ambient state on the test machine must not decide this.
+        setup.setup_maps = ["mini2-2m".into()].into_iter().collect();
+        setup.setup_textures = ["mini2-2m".into()].into_iter().collect();
         let ctx = egui::Context::default();
         let render = |setup: &mut Setup, events| {
             ctx.run(

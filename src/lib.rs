@@ -56,6 +56,11 @@ pub struct Capabilities {
     pub default_map_profile: &'static str,
     /// Fresh setup selections include terrain textures by default.
     pub default_map_textures: bool,
+    /// Unversioned saved selections with no textures predate this
+    /// game's texture default, so migrate them to textures on once.
+    /// Where textures were always the default, an empty unversioned
+    /// set was a deliberate choice and is respected.
+    pub migrate_empty_texture_selection: bool,
     /// TerrainProbe variant subfolder, when it is not the default build.
     pub terrain_probe_subdir: Option<&'static str>,
     /// Default macOS Steam install path relative to the home folder.
@@ -86,6 +91,7 @@ impl Capabilities {
         world_folder: "",
         default_map_profile: "",
         default_map_textures: false,
+        migrate_empty_texture_selection: false,
         terrain_probe_subdir: None,
         mac_steam_app: None,
         executables: ["", ""],
@@ -170,7 +176,8 @@ impl Game {
                 void_biome: "void",
                 world_folder: "Build18",
                 default_map_profile: "mini2-2m",
-                default_map_textures: false,
+                default_map_textures: true,
+                migrate_empty_texture_selection: false,
                 terrain_probe_subdir: None,
                 mac_steam_app: None,
                 executables: ["Subnautica.exe", "SubnauticaZero.exe"],
@@ -200,6 +207,7 @@ impl Game {
                 world_folder: "Expansion",
                 default_map_profile: "full-4m",
                 default_map_textures: true,
+                migrate_empty_texture_selection: true,
                 terrain_probe_subdir: Some("below-zero"),
                 mac_steam_app: Some(
                     "Library/Application Support/Steam/steamapps/common/SubnauticaZero/SubnauticaZero.app",
@@ -1452,6 +1460,13 @@ mod capability_tests {
         let sn = Game::Subnautica.capabilities();
         let bz = Game::BelowZero.capabilities();
         assert!(sn.save_files && sn.map_3d && sn.object_renders && sn.scanner_terrain);
+        // Fresh setup selections include textures for both games;
+        // only Below Zero migrates an unversioned empty texture set,
+        // because its texture default arrived after selections were
+        // first saved.
+        assert!(sn.default_map_textures && bz.default_map_textures);
+        assert!(!sn.migrate_empty_texture_selection);
+        assert!(bz.migrate_empty_texture_selection);
         assert!(!bz.save_files && !bz.map_3d && !bz.object_renders && !bz.scanner_terrain);
         assert!(Game::Subnautica.requires_file("aurora-shape.json"));
         assert!(!Game::BelowZero.requires_file("aurora-shape.json"));
