@@ -852,6 +852,7 @@ def extract(
     enttech,
     enum_path,
     assetstudio,
+    schema_probe,
     dotnet,
     work,
     output,
@@ -1083,7 +1084,15 @@ def extract(
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    for k in ["game", "enttech", "enum", "assetstudio", "work", "output"]:
+    for k in [
+        "game",
+        "enttech",
+        "enum",
+        "assetstudio",
+        "schema-probe",
+        "work",
+        "output",
+    ]:
         p.add_argument("--" + k, type=Path, required=True)
     p.add_argument(
         "--tech-types", help="Optional comma-separated developer fixture subset"
@@ -1096,6 +1105,7 @@ def main():
         a.enttech,
         a.enum,
         a.assetstudio,
+        a.schema_probe,
         a.dotnet,
         a.work,
         a.output,

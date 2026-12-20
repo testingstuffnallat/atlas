@@ -3278,6 +3278,9 @@ class Importer:
             self.build / "evidence/TechType.cs",
             "--assetstudio",
             self.args.assetstudio,
+            "--schema-probe",
+            self.args.schema_probe
+            or HERE / "SchemaProbe/published/SchemaProbe.dll",
             "--dotnet",
             self.args.dotnet,
             "--work",

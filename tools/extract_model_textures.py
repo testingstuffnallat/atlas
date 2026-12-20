@@ -7,6 +7,7 @@ previewed; game-specific animated shaders are not run.
 """
 
 import hashlib, json
+from pathlib import Path
 
 
 def material_bindings(assets, links, surface, model, bykey=None):
