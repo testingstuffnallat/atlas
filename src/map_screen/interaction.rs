@@ -69,7 +69,11 @@ impl Atlas {
                 // single non-collapsible, non-resizable row stuck to
                 // the bottom of the left pane, separated by a
                 // full-width line.
-                let goto_height = 46.0;
+                // Separator, breathing room above/below, and one
+                // control row at the current text size.
+                let goto_height = crate::ui_polish::row_height(ui)
+                    + crate::ui_polish::SPACE_SM * 2.0
+                    + crate::ui_polish::SPACE_MD;
                 let scroll_height = (ui.available_height() - goto_height).max(0.0);
                 ui.allocate_ui(egui::vec2(ui.available_width(), scroll_height), |ui| {
                 crate::ui_polish::sidebar_scroll_pill(ui, "controls_scroll", false, |ui| {
@@ -114,36 +118,78 @@ impl Atlas {
                                                 5.0,
                                                 pin.color32(),
                                             );
-                                            ui.add(
-                                                egui::Label::new(&pin.name).truncate(),
-                                            );
+                                            // Clicking the name selects the
+                                            // marker (same Object Data as a
+                                            // map click); no separate Select
+                                            // button.
+                                            if ui
+                                                .add(
+                                                    egui::Label::new(&pin.name)
+                                                        .truncate()
+                                                        .sense(egui::Sense::click()),
+                                                )
+                                                .on_hover_text("Select")
+                                                .clicked()
+                                            {
+                                                self.pick = Some(Pick::Pin(index));
+                                                self.revealed_pin = Some(index);
+                                                self.inspect_entity = None;
+                                            }
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
-                                                    if ui
-                                                        .small_button("\u{2715}")
-                                                        .on_hover_text("Remove")
-                                                        .clicked()
-                                                    {
+                                                    // Icons are drawn, not font
+                                                    // glyphs: the multiplication
+                                                    // and target symbols are not
+                                                    // in egui's bundled font and
+                                                    // rendered as missing-glyph
+                                                    // boxes.
+                                                    let size = egui::vec2(22.0, 22.0);
+                                                    let remove_button = ui
+                                                        .add_sized(
+                                                            size,
+                                                            egui::Button::new(""),
+                                                        )
+                                                        .on_hover_text("Remove");
+                                                    let rect = remove_button
+                                                        .rect
+                                                        .shrink(6.0);
+                                                    let stroke = egui::Stroke::new(
+                                                        1.5_f32,
+                                                        crate::ui_polish::TEXT,
+                                                    );
+                                                    ui.painter().line_segment(
+                                                        [rect.left_top(), rect.right_bottom()],
+                                                        stroke,
+                                                    );
+                                                    ui.painter().line_segment(
+                                                        [rect.left_bottom(), rect.right_top()],
+                                                        stroke,
+                                                    );
+                                                    if remove_button.clicked() {
                                                         remove = Some(index);
                                                     }
-                                                    if ui
-                                                        .small_button("\u{2316}")
-                                                        .on_hover_text("Show")
-                                                        .clicked()
-                                                    {
+                                                    let show_button = ui
+                                                        .add_sized(
+                                                            size,
+                                                            egui::Button::new(""),
+                                                        )
+                                                        .on_hover_text("Show");
+                                                    let centre = show_button.rect.center();
+                                                    ui.painter().circle_stroke(
+                                                        centre,
+                                                        5.0,
+                                                        stroke,
+                                                    );
+                                                    ui.painter().circle_filled(
+                                                        centre,
+                                                        1.5,
+                                                        crate::ui_polish::TEXT,
+                                                    );
+                                                    if show_button.clicked() {
                                                         self.show_markers = true;
                                                         self.center = pin.position;
                                                         self.zoom = 5.0;
-                                                    }
-                                                    if ui
-                                                        .selectable_label(selected, "\u{25ce}")
-                                                        .on_hover_text("Select")
-                                                        .clicked()
-                                                    {
-                                                        self.pick = Some(Pick::Pin(index));
-                                                        self.revealed_pin = Some(index);
-                                                        self.inspect_entity = None;
                                                     }
                                                 },
                                             );
@@ -165,22 +211,52 @@ impl Atlas {
                                 let old_layer = self.layer;
                                 let old_mode = self.small_caves;
                                 let old_cave = self.cave_step;
+                                let names = maps::small_cave_names_for(&self.meta);
+                                // Height Slice is its own mode beside
+                                // Small Caves, not a dropdown entry:
+                                // cave_step == names.len() encodes it
+                                // in saved view state.
+                                let height_slice =
+                                    self.small_caves && self.cave_step >= names.len();
                                 ui.horizontal(|ui| {
-                                    ui.selectable_value(&mut self.small_caves, false, "Biomes");
-                                    ui.selectable_value(&mut self.small_caves, true, "Small Caves");
+                                    if ui
+                                        .selectable_label(!self.small_caves, "Biomes")
+                                        .clicked()
+                                    {
+                                        self.small_caves = false;
+                                    }
+                                    if ui
+                                        .selectable_label(
+                                            self.small_caves && !height_slice,
+                                            "Small Caves",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.small_caves = true;
+                                        if self.cave_step >= names.len() {
+                                            self.cave_step = 0;
+                                        }
+                                    }
+                                    if ui
+                                        .selectable_label(height_slice, "Height Slice")
+                                        .clicked()
+                                    {
+                                        self.small_caves = true;
+                                        self.cave_step = names.len();
+                                    }
                                 });
                                 if self.small_caves {
-                                    let names = maps::small_cave_names_for(&self.meta);
+                                    if !height_slice {
                                     crate::ui_polish::combo_box(
                                         ui,
                                         "small_caves_selector",
-                                        names.get(self.cave_step).copied().unwrap_or("Height Slice"),
+                                        names.get(self.cave_step).copied().unwrap_or(""),
                                         |ui| {
                                             for (index, name) in names.iter().enumerate() {
                                                 ui.selectable_value(&mut self.cave_step, index, *name);
                                             }
-                                            ui.selectable_value(&mut self.cave_step, names.len(), "Height Slice");
-                                        }).response.on_hover_text("Named cave outlines combine game meshes with authored cave/deep spawn tags. Boundaries outside directly tagged batches are sampled estimates. Height slice separates overlapping spaces.");
+                                        }).response.on_hover_text("Named cave outlines combine game meshes with authored cave/deep spawn tags. Boundaries outside directly tagged batches are sampled estimates.");
+                                    }
                                     self.layer = derive_map_layer(true, self.biome_step, self.cave_step, names.len());
                                     if self.layer == MapLayer::SmallCaves
                                         && (old_layer != MapLayer::SmallCaves
@@ -532,8 +608,19 @@ impl Atlas {
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                     ui.separator();
+                    ui.add_space(crate::ui_polish::SPACE_SM);
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = crate::ui_polish::SPACE_XS;
+                        // One padding scale for the whole row: gaps
+                        // between controls, text inset inside the
+                        // fields, and button padding all match, and
+                        // every control shares the row height so the
+                        // fields and buttons line up.
+                        ui.spacing_mut().item_spacing.x = crate::ui_polish::SPACE_SM;
+                        ui.spacing_mut().button_padding = egui::vec2(
+                            crate::ui_polish::SPACE_MD,
+                            crate::ui_polish::SPACE_XS,
+                        );
+                        let row_height = crate::ui_polish::row_height(ui);
                         ui.label("Goto");
                         let reserved = ui.painter().layout_no_wrap(
                             "Goto".to_owned(),
@@ -550,10 +637,13 @@ impl Atlas {
                         let mut submit = false;
                         for (index, hint) in ["X", "Y"].into_iter().enumerate() {
                             let field = ui.add_sized(
-                                [field_width, ui.spacing().interact_size.y],
+                                [field_width, row_height],
                                 egui::TextEdit::singleline(&mut self.goto_text[index])
                                     .hint_text(hint)
-                                    .margin(egui::Margin::symmetric(6, 3)),
+                                    .margin(egui::Margin::symmetric(
+                                        crate::ui_polish::SPACE_SM as i8,
+                                        crate::ui_polish::SPACE_XS as i8,
+                                    )),
                             );
                             submit |= field.lost_focus()
                                 && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -563,7 +653,12 @@ impl Atlas {
                             self.goto_text[1].trim().parse::<f32>(),
                         ];
                         let valid = parsed.iter().all(|v| matches!(v, Ok(v) if v.is_finite()));
-                        let go = ui.add_enabled(valid, egui::Button::new("Go"));
+                        let go = ui.add_enabled_ui(valid, |ui| {
+                            ui.add_sized(
+                                [crate::ui_polish::button_width(ui, "Go"), row_height],
+                                egui::Button::new("Go"),
+                            )
+                        }).inner;
                         if !valid {
                             go.clone()
                                 .on_disabled_hover_text("Enter both coordinates first.");
@@ -576,16 +671,22 @@ impl Atlas {
                             self.center = self.goto;
                             self.zoom = 5.0;
                         }
-                        let clear = ui.add_enabled(
-                            self.goto_marker.is_some(),
-                            egui::Button::new("Clear"),
-                        );
+                        let clear = ui.add_enabled_ui(self.goto_marker.is_some(), |ui| {
+                            ui.add_sized(
+                                [
+                                    crate::ui_polish::button_width(ui, "Clear"),
+                                    row_height,
+                                ],
+                                egui::Button::new("Clear"),
+                            )
+                        }).inner;
                         if self.goto_marker.is_none() {
                             clear.on_disabled_hover_text("No marker is set. Use Go first.");
                         } else if clear.clicked() {
                             self.goto_marker = None;
                         }
                     });
+                    ui.add_space(crate::ui_polish::SPACE_SM);
                     },
                 );
             });

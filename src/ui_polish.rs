@@ -952,6 +952,17 @@ pub fn map_caption(
     );
     painter.galley(rect.min, galley, TEXT);
 }
+/// X/Z only, no depth/elevation: player-placed markers are map
+/// annotations, not surveyed objects.
+pub fn coordinates_xz(ui: &mut egui::Ui, p: [f32; 2]) {
+    ui.horizontal_wrapped(|ui| {
+        for (axis, value) in ["X", "Z"].into_iter().zip(p) {
+            ui.label(RichText::new(axis).small().color(MUTED));
+            ui.label(RichText::new(format!("{value:.1}")).monospace());
+        }
+    });
+}
+
 pub fn coordinates(ui: &mut egui::Ui, p: [f32; 3]) {
     ui.horizontal_wrapped(|ui| {
         for (axis, value) in ["X", "Y", "Z"].into_iter().zip(p) {

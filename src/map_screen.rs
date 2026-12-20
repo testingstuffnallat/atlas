@@ -1556,7 +1556,7 @@ impl Atlas {
                 ui.add(egui::DragValue::new(&mut pin.position[1]).prefix("Z "));
             });
             let pos = [pin.position[0], pin.height.unwrap_or(0.0), pin.position[1]];
-            crate::ui_polish::coordinates(ui, pos);
+            crate::ui_polish::coordinates_xz(ui, pin.position);
             let mut remove = false;
             ui.horizontal(|ui| {
                 if ui.button("Copy Coordinates").clicked() {
