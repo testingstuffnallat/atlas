@@ -382,6 +382,28 @@ def validate_terrain_colours(data, workers=None):
     materials = doc.get("materials", [])
     if not materials or len(materials) > 256:
         raise ValueError("Invalid terrain material palette")
+    material_types = {
+        material.get("type") for material in materials if isinstance(material, dict)
+    }
+    if (
+        len(material_types) != len(materials)
+        or not material_types - {0}
+        or any(
+            not isinstance(kind, int) or not 0 <= kind <= 255
+            for kind in material_types
+        )
+    ):
+        raise ValueError("Terrain material palette has no usable materials")
+    if not set(types) <= material_types:
+        raise ValueError("Terrain vertex references a missing material")
+    if sum(1 for kind in types if kind) * 20 < len(types):
+        # Type zero draws nothing; publishing a near-empty sample would
+        # leave the map toggle enabled but blank instead of failing
+        # the import. Legitimate samples map roughly half their vertices.
+        raise ValueError(
+            "Terrain textures contain almost no material data; "
+            "the material sampling found no source terrain"
+        )
     # The renderer also validates shader parameters; reject external texture paths before activation.
     for material in materials:
         if material is None:
@@ -430,6 +452,10 @@ def validate_terrain_colours(data, workers=None):
                     "vertex_count"
                 ] != tile["vertices"]:
                     raise ValueError("Truncated terrain tile material bindings")
+                if not set((folder / relative).read_bytes()) <= material_types:
+                    raise ValueError(
+                        "Terrain tile vertex references a missing material"
+                    )
                 reports.append(report)
                 jobs.append(
                     (data / "mesh3d" / tile["file"], tile.get("compression"), True)
@@ -2043,6 +2069,18 @@ class Importer:
             if materials_ready
             else self.terrain_colour_materials()
         )
+        # A standalone section import has no tiled_mesh flag, but the
+        # retained setup mesh is tiled and needs per-tile bindings.
+        tiled = getattr(self.args, "tiled_mesh", False)
+        if not tiled:
+            try:
+                tiled = bool(
+                    json.loads(
+                        (data / "mesh3d/index.json").read_text(encoding="utf-8-sig")
+                    ).get("tiles")
+                )
+            except (OSError, ValueError, AttributeError):
+                tiled = False
         self.run(
             [
                 self.args.dotnet,
@@ -2052,7 +2090,7 @@ class Importer:
                 metadata or data / "metadata.json",
                 *(
                     ["--materials-folder", data / "mesh3d"]
-                    if getattr(self.args, "tiled_mesh", False)
+                    if tiled
                     else ["--materials", data / "mesh3d/terrain.bin"]
                 ),
             ],
@@ -3212,7 +3250,15 @@ class Importer:
 
             cloned = self._publish_phase("retain unchanged files", clone)
             removed = []
-            if any(job["skip_textures"] and job["key"] == "map" for job in jobs):
+            # Replacing the mesh without resampling colours would publish
+            # bindings for the old geometry; drop them instead of
+            # leaving an enabled-but-blank terrain toggle.
+            if any(
+                job["skip_textures"] and job["key"] == "map" for job in jobs
+            ) or (
+                any(job["ids"] & {"terrain", "mesh3d"} for job in jobs)
+                and not any("terrain-colours" in job["ids"] for job in jobs)
+            ):
                 removed.append("terrain-colours")
                 sections.remove_tree(ready / "terrain-colours", ignore_errors=True)
 
@@ -3618,11 +3664,14 @@ class Importer:
         proxy.stage = self.stage
         proxy.log = self.log
         try:
+            # Setup rebuilds the first profile unconditionally; extra
+            # selected profiles must refresh too, not keep a stale
+            # pre-fix import that profile.json still calls ready.
             map_profiles.execute(
                 proxy,
                 option["id"],
                 "all" if textured else "mesh",
-                "import",
+                "reimport",
             )
             after = (
                 (proxy_target / "profile.json").read_bytes()

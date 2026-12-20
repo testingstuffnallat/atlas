@@ -81,6 +81,7 @@ pub struct Viewer {
     receiver: Option<mpsc::Receiver<Result<Mesh, String>>>,
     terrain_receiver: Option<mpsc::Receiver<TerrainLoad>>,
     terrain_started: bool,
+    terrain_failed: bool,
     gpu: Option<Arc<Mutex<Gpu>>>,
     camera: Camera,
     bounds: [f32; 6],
@@ -131,6 +132,7 @@ impl Viewer {
             receiver: None,
             terrain_receiver: None,
             terrain_started: false,
+            terrain_failed: false,
             gpu: None,
             camera: Camera::default(),
             bounds: [-2048.0, -1800.0, -2048.0, 2048.0, 160.0, 2048.0],
@@ -220,7 +222,7 @@ impl Viewer {
                                         if source == "mini2" {
                                             "Mini2"
                                         } else {
-                                            "Full mesh"
+                                            "Full Mesh"
                                         },
                                         cell
                                     )
@@ -464,6 +466,7 @@ impl Viewer {
         self.receiver = None;
         self.terrain_receiver = None;
         self.terrain_started = false;
+        self.terrain_failed = false;
         self.started = false;
         self.status = None;
         self.invalidated = true;
@@ -584,9 +587,36 @@ impl Viewer {
                 Err(error) => self.status = Some(error),
             }
         }
+        // Surface a missing dataset instead of silently falling back to
+        // the depth map: the toggle can be enabled from a different root
+        // than the one rendering reads.
+        if atlas.is_some_and(|a| a.terrain_colours) {
+            if !self.root.join("mesh3d/terrain.bin").is_file() {
+                self.status = Some(
+                    "Terrain textures: no terrain mesh in the selected map import. Reimport this map with textures."
+                        .into(),
+                );
+            } else if !self.root.join("terrain-colours/index.json").is_file() {
+                self.status = Some(
+                    "Terrain textures: not imported for the selected map. Reimport this map with textures."
+                        .into(),
+                );
+            }
+        } else {
+            // Allow a retry after toggling off and on again.
+            self.terrain_failed = false;
+            if self
+                .status
+                .as_deref()
+                .is_some_and(|status| status.starts_with("Terrain textures:"))
+            {
+                self.status = None;
+            }
+        }
         // Decode/upload optional assets only after colours are requested; retain them
         // across later toggles. The geometry and encyclopedia previews load independently.
         if !self.terrain_started
+            && !self.terrain_failed
             && atlas.is_some_and(|a| a.terrain_colours)
             && self.root.join("terrain-colours/index.json").is_file()
             && let Some(gpu) = &self.gpu
@@ -616,7 +646,8 @@ impl Viewer {
             if let (Some(gpu), Some(gl)) = (&self.gpu, frame.gl()) {
                 if let Err(e) = result.and_then(|data| gpu.lock().unwrap().attach_terrain(gl, data))
                 {
-                    self.status = Some(format!("Terrain colours: {e}"));
+                    self.terrain_failed = true;
+                    self.status = Some(format!("Terrain textures: {e}"));
                 }
                 ctx.request_repaint();
             }
@@ -830,6 +861,14 @@ impl Viewer {
         {
             return false;
         }
+        // Full-detail mode skips the overview draw; until the first tile
+        // lands there is nothing to show, so keep the 2D fallback.
+        if self.gpu.as_ref().is_some_and(|g| {
+            let g = g.lock().unwrap();
+            g.full_detail && g.tiles.is_empty()
+        }) {
+            return false;
+        }
         let Some(gl) = frame.gl() else {
             return false;
         };
@@ -988,16 +1027,16 @@ impl Viewer {
             let panel_rect = ui.max_rect();
             if let Some(gpu) = self.gpu.clone() {
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Reset view").clicked() {
+                    if ui.button("Reset View").clicked() {
                         self.reset();
                     }
-                    if ui.button("Top view").clicked() {
+                    if ui.button("Top View").clicked() {
                         self.camera.pitch = 1.5;
                         self.camera.yaw = std::f32::consts::PI;
                     }
                     let mut fp = self.camera.first_person;
                     ui.selectable_value(&mut fp, false, "Orbit");
-                    ui.selectable_value(&mut fp, true, "First person");
+                    ui.selectable_value(&mut fp, true, "First Person");
                     if fp != self.camera.first_person {
                         self.camera.set_first_person(fp);
                     }
@@ -1010,7 +1049,7 @@ impl Viewer {
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut self.cave_cutaway, "Cave opening");
+                    ui.checkbox(&mut self.cave_cutaway, "Cave Opening");
                     if self.cave_cutaway {
                         ui.add(
                             egui::Slider::new(&mut self.cut_radius, 20.0..=600.0)
@@ -1018,20 +1057,20 @@ impl Viewer {
                                 .suffix(" m"),
                         );
                     }
-                    ui.checkbox(&mut self.cutaway, "Height cut");
+                    ui.checkbox(&mut self.cutaway, "Height Cut");
                     if self.cutaway {
                         ui.add(
                             egui::Slider::new(
                                 &mut self.cut_height,
                                 self.bounds[1]..=self.bounds[4],
                             )
-                            .text("Hide above")
+                            .text("Hide Above")
                             .suffix(" m"),
                         );
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Focus selected cave").clicked()
+                    if ui.button("Focus Selected Cave").clicked()
                         && let Some(a) = atlas.as_deref()
                     {
                         self.focus_cave(a);
@@ -1257,7 +1296,7 @@ impl Viewer {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(a) = atlas.as_deref()
-                        && ui.button("Export map PNG").clicked()
+                        && ui.button("Export Map PNG").clicked()
                     {
                         self.request_export(a);
                     }
@@ -1285,7 +1324,7 @@ impl Viewer {
                     if ui.button("Import 3D terrain…").clicked() {
                         import = true;
                     }
-                    if self.started && ui.button("Retry loading").clicked() {
+                    if self.started && ui.button("Retry Loading").clicked() {
                         self.reload();
                     }
                 }

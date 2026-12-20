@@ -161,7 +161,7 @@ impl SidebarWidths {
 /// ten short entries never need a wider panel. 192 keeps the same
 /// usable text width the old 210 default had once the nested
 /// resizable-section scrollbar inset is gone, so the longest entry
-/// ("Base locations") still fits on one line at the default text
+/// ("Base Locations") still fits on one line at the default text
 /// size; larger text truncates with hover recovery, as list rows do.
 pub const NAV_SIDEBAR_WIDTH: f32 = 192.0;
 pub const LIST_SIDEBAR: SidebarWidths = SidebarWidths {
@@ -418,7 +418,7 @@ pub fn search_clear_button(ui: &mut egui::Ui, search: &mut String) -> bool {
     if search.is_empty() {
         return false;
     }
-    let cleared = icon_button(ui, "\u{00d7}", "Clear search").clicked();
+    let cleared = icon_button(ui, "\u{00d7}", "Clear Search").clicked();
     if cleared {
         search.clear();
     }
@@ -448,10 +448,10 @@ pub fn search_keyboard(ctx: &egui::Context, search: &mut String, response: &egui
 /// headers stay user-controlled.
 pub fn expand_collapse_all(ui: &mut egui::Ui, open: &mut Option<bool>) {
     ui.horizontal(|ui| {
-        if ui.small_button("Expand all").clicked() {
+        if ui.small_button("Expand All").clicked() {
             *open = Some(true);
         }
-        if ui.small_button("Collapse all").clicked() {
+        if ui.small_button("Collapse All").clicked() {
             *open = Some(false);
         }
     });
@@ -1393,18 +1393,18 @@ mod tests {
                         loading_row(ui, "Loading tools data…");
                         error_label(ui, "Something failed");
                         stat_grid(ui, "test-stats", |ui| {
-                            ui.weak("Energy per item");
+                            ui.weak("Energy per Item");
                             ui.label("500 power");
                             ui.end_row();
                         });
                         selectable_frame(ui, true, ROW_FILL, 5., |ui| {
                             ui.label("Selected row");
                         });
-                        combo_box(ui, "test-combo", "Whole plan", |ui| {
+                        combo_box(ui, "test-combo", "Whole Plan", |ui| {
                             ui.selectable_value(&mut choice, 1, "Base 1");
                         });
-                        labelled_combo_box(ui, "Terrain source", "Scanner mesh (Mini2)", |ui| {
-                            ui.selectable_value(&mut choice, 2, "Full-resolution terrain");
+                        labelled_combo_box(ui, "Terrain source", "Scanner Mesh (Mini2)", |ui| {
+                            ui.selectable_value(&mut choice, 2, "Full-Resolution Terrain");
                         });
                     });
                 },
@@ -1427,7 +1427,7 @@ mod tests {
             "No matching items.",
             "Loading tools data…",
             "Something failed",
-            "Whole plan",
+            "Whole Plan",
             "Terrain source",
         ] {
             assert!(texts.contains(&expected), "missing {expected}: {texts:?}");
@@ -1458,11 +1458,11 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    egui::Window::new("Load base plan")
+                    egui::Window::new("Load Base Plan")
                         .collapsible(false)
                         .resizable(false)
                         .show(ctx, |ui| {
-                            let response = combo_box(ui, "dialog-combo", "Whole plan", |ui| {
+                            let response = combo_box(ui, "dialog-combo", "Whole Plan", |ui| {
                                 ui.label("Base 1");
                             });
                             widths.push(response.response.rect.width());
@@ -1585,9 +1585,9 @@ mod tests {
                             slider(
                                 ui,
                                 egui::Slider::new(&mut depth, 0.0..=2000.0)
-                                    .text("Base depth")
+                                    .text("Base Depth")
                                     .suffix(" m"),
-                                "Base depth",
+                                "Base Depth",
                                 "2000 m",
                             );
                             card(ui, |ui| {
@@ -1693,7 +1693,7 @@ mod tests {
                         resizable_section_enabled(
                             ui,
                             "test-disabled",
-                            "Save data",
+                            "Save Data",
                             120.,
                             60.,
                             true,
@@ -2031,9 +2031,9 @@ mod tests {
                         ui.ctx()
                             .data_mut(|data| data.insert_persisted(old_id, 500f32));
                         resizable_section(ui, "test-old", "Crafting", 320., 80., |ui| {
-                            ui.label("Entire section");
+                            ui.label("Entire Section");
                             ui.label("Recipes");
-                            ui.label("Item icons");
+                            ui.label("Item Icons");
                         });
                         ui.label("next section marker");
                     });
@@ -2100,9 +2100,9 @@ mod tests {
                                 slider(
                                     ui,
                                     egui::Slider::new(&mut depth, 0.0..=2000.0)
-                                        .text("Base depth")
+                                        .text("Base Depth")
                                         .suffix(" m"),
-                                    "Base depth",
+                                    "Base Depth",
                                     "2000 m",
                                 );
                                 // The Base Planning header-row shape:
@@ -2192,7 +2192,7 @@ mod tests {
         }
         assert!(output.shapes.iter().any(|shape| matches!(
             &shape.shape,
-            egui::Shape::Text(text) if text.galley.text().contains("Base depth")
+            egui::Shape::Text(text) if text.galley.text().contains("Base Depth")
         )));
     }
 
@@ -2256,7 +2256,7 @@ mod tests {
                 },
                 |ctx| {
                     assert_eq!(
-                        confirm_window(ctx, "Remove all?", "Body", "Remove all"),
+                        confirm_window(ctx, "Remove all?", "Body", "Remove All"),
                         None
                     );
                 },
@@ -2273,7 +2273,7 @@ mod tests {
                 })
                 .unwrap_or_else(|| panic!("{label} not rendered"))
         };
-        assert!(x_of("Cancel") < x_of("Remove all"));
+        assert!(x_of("Cancel") < x_of("Remove All"));
     }
 
     #[test]

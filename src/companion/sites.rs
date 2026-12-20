@@ -318,7 +318,7 @@ impl Dashboard {
             } else if pick.clicked() {
                 *action = Some(Action::PickSite)
             }
-            let add = ui.add_enabled(self.sites.len() < 4, egui::Button::new("Add coordinates"));
+            let add = ui.add_enabled(self.sites.len() < 4, egui::Button::new("Add Coordinates"));
             if self.sites.len() >= 4 {
                 add.on_disabled_hover_text("Four sites is the comparison limit. Remove one first.");
             } else if add.clicked() {
@@ -332,7 +332,7 @@ impl Dashboard {
             {
                 let use_player = ui.add_enabled(
                     self.sites.len() < 4,
-                    egui::Button::new("Use player location"),
+                    egui::Button::new("Use Player Location"),
                 );
                 if self.sites.len() >= 4 {
                     use_player.on_disabled_hover_text(
@@ -343,7 +343,7 @@ impl Dashboard {
                     changed = true
                 }
             }
-            ui.label("Search radius");
+            ui.label("Search Radius");
             changed |= crate::ui_polish::slider(
                 ui,
                 egui::Slider::new(&mut self.site_radius, 50.0..=1000.).suffix(" m"),
@@ -392,7 +392,7 @@ impl Dashboard {
         ui.horizontal(|ui| {
             let compare = ui.add_enabled(
                 atlas.is_some() && !self.sites.is_empty() && self.site_receiver.is_none(),
-                egui::Button::new("Compare sites"),
+                egui::Button::new("Compare Sites"),
             );
             if atlas.is_none() {
                 compare.on_disabled_hover_text("Import a map first.");
@@ -475,7 +475,7 @@ impl Dashboard {
                                 MUTED
                             },
                         );
-                        if ui.small_button("Find on map").clicked() {
+                        if ui.small_button("Find on Map").clicked() {
                             *action = Some(Action::Map {
                                 tech: None,
                                 position: Some(result.site.position),
@@ -505,7 +505,7 @@ impl Dashboard {
                                     if drops.is_empty() {
                                         if ui
                                             .small_button(&heading)
-                                            .on_hover_text("Find on map")
+                                            .on_hover_text("Find on Map")
                                             .clicked()
                                         {
                                             *action = Some(Action::Map {
@@ -518,7 +518,7 @@ impl Dashboard {
                                             .id_salt(("resource-yield", &result.site.name, tech))
                                             .default_open(true)
                                             .show(ui, |ui| {
-                                                if ui.small_button("Find on map").clicked() {
+                                                if ui.small_button("Find on Map").clicked() {
                                                     *action = Some(Action::Map {
                                                         tech: Some(tech.clone()),
                                                         position: Some(result.site.position),
@@ -534,7 +534,7 @@ impl Dashboard {
                                     }
                                 }
                                 ui.separator();
-                                ui.strong("Expected materials");
+                                ui.strong("Expected Materials");
                                 for (_, name, count) in &result.materials {
                                     ui.label(format!("{name} × {}", floor_count(*count)));
                                 }

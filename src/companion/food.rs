@@ -33,7 +33,7 @@ impl Dashboard {
         self.farm.people = 1; // Preserve old share-file schema while planning for one player.
         if self.food_mode == 0 {
             ui.horizontal(|ui| {
-                ui.label("Food age");
+                ui.label("Food Age");
                 crate::ui_polish::slider(
                     ui,
                     egui::Slider::new(&mut self.age, 0.0..=120.).suffix(" min"),
@@ -183,12 +183,12 @@ impl Dashboard {
                         ui.strong(&food.name);
                         crate::ui_polish::stat_grid(ui, "food-statistics", |ui| {
                             for (label, value) in [
-                                ("Fresh food", amount(food.food, "")),
-                                ("Fresh water", amount(food.water, "")),
-                                ("Growth time", duration(food.growth_seconds)),
-                                ("Fruit interval", duration(food.fruit_interval)),
+                                ("Fresh Food", amount(food.food, "")),
+                                ("Fresh Water", amount(food.water, "")),
+                                ("Growth Time", duration(food.growth_seconds)),
+                                ("Fruit Interval", duration(food.fruit_interval)),
                                 (
-                                    "Fruit capacity",
+                                    "Fruit Capacity",
                                     food.fruit_capacity
                                         .map(|n| n.to_string())
                                         .unwrap_or_else(|| "Unknown".into()),
@@ -226,7 +226,7 @@ impl Dashboard {
                                     || food.growth_seconds.is_some();
                                 if matches!(
                                     label,
-                                    "Growth time" | "Fruit interval" | "Fruit capacity" | "Habitat"
+                                    "Growth Time" | "Fruit Interval" | "Fruit Capacity" | "Habitat"
                                 ) && !crop
                                 {
                                     continue;
@@ -239,7 +239,7 @@ impl Dashboard {
                                 ui.end_row();
                             }
                         });
-                        egui::CollapsingHeader::new("More statistics").show(ui, |ui| {
+                        egui::CollapsingHeader::new("More Statistics").show(ui, |ui| {
                             if let Some(v) = food.stomach_volume {
                                 ui.label(format!("Stomach volume: {v:.1}"));
                             }
@@ -295,7 +295,7 @@ impl Dashboard {
                                 },
                             );
                         }
-                        if ui.small_button("Find on map").clicked() {
+                        if ui.small_button("Find on Map").clicked() {
                             *action = Some(Action::Map {
                                 tech: Some(map_tech(food).to_owned()),
                                 position: None,
@@ -350,15 +350,15 @@ impl Dashboard {
             ],
         );
         card(ui, |ui| {
-            ui.strong("Trip supplies");
+            ui.strong("Trip Supplies");
             ui.horizontal(|ui| {
-                ui.label("Starting food");
+                ui.label("Starting Food");
                 ui.add(egui::DragValue::new(&mut self.starting_food).range(0.0..=200.));
                 ui.label("Water");
                 ui.add(egui::DragValue::new(&mut self.starting_water).range(0.0..=100.));
             });
             if let Some(s) = save
-                && ui.button("Use player condition").clicked()
+                && ui.button("Use Player Condition").clicked()
             {
                 self.starting_food = s["condition"]["Food"]
                     .as_f64()
@@ -427,7 +427,7 @@ impl Dashboard {
         let mut water_total = 0.;
         let mut incomplete = false;
         card(ui, |ui| {
-            ui.strong("Harvest plan");
+            ui.strong("Harvest Plan");
             let chosen = self.farm.crops.clone();
             for (tech, count) in chosen.into_iter().filter(|(_, n)| *n > 0) {
                 let Some(crop) = data.guide.foods.iter().find(|f| f.tech == tech) else {

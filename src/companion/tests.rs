@@ -139,7 +139,7 @@ fn navigation_and_food_views_are_interactive() {
     click(&mut d, &ctx, &root, p);
     assert_eq!(d.food_mode, 1);
     let (out, _) = frame(&mut d, &ctx, &root, vec![]);
-    position(&out, "Harvest plan");
+    position(&out, "Harvest Plan");
     d.garden_hours = 12.;
     d.farm.hours = 2.;
     let p = position(&out, "Food");
@@ -149,7 +149,7 @@ fn navigation_and_food_views_are_interactive() {
     assert_eq!(d.food_mode, 0);
     assert_eq!(d.garden_hours, 12.);
     assert_eq!(d.farm.hours, 2.);
-    position(&out, "Base locations");
+    position(&out, "Base Locations");
     position(&out, "Renewables");
     position(&out, "Base sharing");
     let p = position(&out, "Completion");
@@ -169,7 +169,7 @@ fn completion_marks_and_single_file_preview_do_not_apply_the_plan() {
     d.view = View::Completion;
     frame(&mut d, &ctx, &root, vec![]);
     let (out, _) = frame(&mut d, &ctx, &root, vec![]);
-    let p = position(&out, "Data boxes");
+    let p = position(&out, "Data Boxes");
     click(&mut d, &ctx, &root, p);
     let (out, _) = frame(&mut d, &ctx, &root, vec![]);
     let title = position(&out, "Test data box");
@@ -192,7 +192,7 @@ fn completion_marks_and_single_file_preview_do_not_apply_the_plan() {
     d.share_path = file.display().to_string();
     frame(&mut d, &ctx, &root, vec![]);
     let (out, _) = frame(&mut d, &ctx, &root, vec![]);
-    let p = position(&out, "Load plan file");
+    let p = position(&out, "Load Plan File");
     assert!(click(&mut d, &ctx, &root, p).is_none());
     assert_eq!(d.shared.as_ref().unwrap().name, "Shared test");
     let (out, _) = frame(&mut d, &ctx, &root, vec![]);
@@ -327,13 +327,13 @@ fn tools_sidebar_is_fixed_width_and_entries_fit() {
             "Library",
             "Food",
             "Garden",
-            "Base locations",
+            "Base Locations",
             "Blueprints",
-            "Reactor fuel",
+            "Reactor Fuel",
             "Completion",
             "Progression",
             "Renewables",
-            "Saved bases",
+            "Saved Bases",
             "Base sharing",
         ] {
             let (pos, galley_size, truncated) = out

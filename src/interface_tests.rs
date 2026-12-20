@@ -116,7 +116,7 @@ fn loaded_category_expansion_preserves_visible_independent_checkboxes() {
     atlas.set_save(Some(std::sync::Arc::new(
         serde_json::json!({"map_objects":[object.clone(),object]}),
     )));
-    for label in ["Save data", "Loaded slots", "Fauna"] {
+    for label in ["Save Data", "Loaded Slots", "Fauna"] {
         let output = frame(&mut atlas, &ctx, vec![]);
         let pos = text_position(&output, label);
         click(&mut atlas, &ctx, pos);
@@ -352,7 +352,7 @@ fn top_tabs_switch_screens_and_preserve_map_state() {
         ("Encyclopedia", AppScreen::Encyclopedia),
         ("Crafting", AppScreen::Crafting),
         ("Events", AppScreen::Events),
-        ("Import data", AppScreen::GameData),
+        ("Import Data", AppScreen::GameData),
         ("Saves", AppScreen::Saves),
         ("Settings", AppScreen::Settings),
         ("Map", AppScreen::Map),
@@ -444,7 +444,7 @@ fn real_ui_go_pin_placement_and_clear_selection() {
     atlas.pins.clear();
     atlas.goto = [120.0, -350.0];
     let output = frame(&mut atlas, &ctx, vec![]);
-    let disclosure = text_position(&output, "Go to");
+    let disclosure = text_position(&output, "Go To");
     click(&mut atlas, &ctx, disclosure);
     let output = frame(&mut atlas, &ctx, vec![]);
     let go = text_position(&output, "Go");
@@ -452,7 +452,7 @@ fn real_ui_go_pin_placement_and_clear_selection() {
     assert_eq!(atlas.goto_marker, Some([120.0, -350.0]));
     assert_eq!(atlas.center, [120.0, -350.0]);
     let output = frame(&mut atlas, &ctx, vec![]);
-    let clear_hitmarker = text_position(&output, "Clear marker");
+    let clear_hitmarker = text_position(&output, "Clear Marker");
     click(&mut atlas, &ctx, clear_hitmarker);
     assert!(atlas.goto_marker.is_none());
     assert_eq!(atlas.center, [120.0, -350.0]);
@@ -475,7 +475,7 @@ fn real_ui_go_pin_placement_and_clear_selection() {
     click(&mut atlas, &ctx, markers);
     atlas.selected.insert(0);
     let output = frame(&mut atlas, &ctx, vec![]);
-    let clear = text_position(&output, "Clear selection");
+    let clear = text_position(&output, "Clear Selection");
     click(&mut atlas, &ctx, clear);
     assert!(atlas.selected.is_empty());
     assert_eq!(atlas.pins.len(), 1);
@@ -528,7 +528,7 @@ fn side_panels_can_be_hidden_and_reopened() {
     click(&mut atlas, &ctx, toggle);
     assert!(atlas.left_open);
     let output = frame(&mut atlas, &ctx, vec![]);
-    text_position(&output, "Clear selection");
+    text_position(&output, "Clear Selection");
 }
 #[test]
 #[cfg_attr(
@@ -543,7 +543,7 @@ fn map_modes_keep_main_biomes_separate_from_small_caves_and_slice() {
     let mut atlas = Atlas::from_context(&ctx);
     ctx.style_mut(|s| s.animation_time = 0.0);
     let output = frame(&mut atlas, &ctx, vec![]);
-    let caves = text_position(&output, "Small caves");
+    let caves = text_position(&output, "Small Caves");
     click(&mut atlas, &ctx, caves);
     assert!(atlas.small_caves);
     assert_eq!(atlas.layer, 7);
@@ -567,7 +567,7 @@ fn map_modes_keep_main_biomes_separate_from_small_caves_and_slice() {
     // Drive the same mode transition used by a slider change.
     atlas.small_caves = false;
     let output = frame(&mut atlas, &ctx, vec![]);
-    let caves = text_position(&output, "Small caves");
+    let caves = text_position(&output, "Small Caves");
     click(&mut atlas, &ctx, caves);
     assert_eq!(atlas.maps[7].names[0], "Sparse Reef Deep");
     atlas.cave_step = maps::small_cave_names().len();
@@ -600,7 +600,7 @@ fn shared_type_filter_controls_allow_multiple_and_clear_to_all() {
     let mut atlas = Atlas::from_context(&ctx);
     ctx.style_mut(|s| s.animation_time = 0.0);
     let output = frame(&mut atlas, &ctx, vec![]);
-    let header = text_position(&output, "Type filters");
+    let header = text_position(&output, "Object Filters");
     click(&mut atlas, &ctx, header);
     let output = frame(&mut atlas, &ctx, vec![]);
     let scannable = text_position(&output, "Scannable");
@@ -623,7 +623,7 @@ fn shared_type_filter_controls_allow_multiple_and_clear_to_all() {
         }
     }
     let output = frame(&mut atlas, &ctx, vec![]);
-    let clear = text_position(&output, "Clear filters");
+    let clear = text_position(&output, "Clear Filters");
     click(&mut atlas, &ctx, clear);
     assert!(atlas.filters.selected.is_empty());
     assert!(atlas.meta.types.iter().all(|e| atlas.filters.matches(e)));
@@ -641,7 +641,7 @@ fn small_caves_dropdown_selects_a_named_region() {
     let mut atlas = Atlas::from_context(&ctx);
     ctx.style_mut(|s| s.animation_time = 0.0);
     let output = frame(&mut atlas, &ctx, vec![]);
-    let mode = text_position(&output, "Small caves");
+    let mode = text_position(&output, "Small Caves");
     click(&mut atlas, &ctx, mode);
     let output = frame(&mut atlas, &ctx, vec![]);
     let dropdown = text_position(&output, "Grand Reef Deep");

@@ -392,6 +392,11 @@ def extract(a):
         )
         rec["cap_border"] = floats.get("_CapBorderBlendRange", 0.1)
         records.append(rec)
+    if len(records) < 2:
+        raise ValueError(
+            "Terrain palette contains no filled materials; "
+            "no terrain textures can be shown for this game"
+        )
     if any(p is None for p in required.values()):
         raise ValueError("A terrain albedo dependency bundle is missing")
     status("Decoding terrain textures", 0.55)

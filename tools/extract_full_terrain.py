@@ -250,8 +250,17 @@ def extract(args):
                         generator["condition"].wait()
                 if stopping.is_set():
                     return
-                generator["process"].stdin.write("next\n")
-                generator["process"].stdin.flush()
+                try:
+                    generator["process"].stdin.write("next\n")
+                    generator["process"].stdin.flush()
+                except OSError as error:
+                    # The mesher died between batches; on Windows the
+                    # write surfaces as OSError (errno 22) before the
+                    # exit is observed on its output stream.
+                    raise RuntimeError(
+                        "Terrain helper failed (stopped accepting "
+                        f"batch credits: {error}); see the import log above."
+                    ) from error
                 credit_at = time.perf_counter()
         except Exception as error:  # surfaced to the coordinator in batch order
             if not stopping.is_set():
@@ -625,8 +634,17 @@ def extract(args):
                     consumer.stdin.write(str(mesh) + "\n")
                     consumer.stdin.flush()
                 except OSError as error:
+                    # Consumer death races its acknowledgement stream:
+                    # whichever is observed first reports it. On Windows
+                    # writing to the dead consumer's stdin raises OSError
+                    # (errno 22) instead of BrokenPipeError.
+                    status = consumer.poll()
+                    detail = (
+                        f"exit {status}" if status is not None else str(error)
+                    )
                     raise RuntimeError(
-                        f"Terrain consumer {name} stopped accepting batches."
+                        f"Terrain consumer {name} stopped accepting "
+                        f"batches ({detail}); see the import log above."
                     ) from error
             next_worker = (worker + 1) % workers
             advance_cursor()

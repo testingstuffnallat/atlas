@@ -299,22 +299,22 @@ impl Encyclopedia {
                         // A one-frame override updates each header's own persistent state.
                         let mut panel_open = (query_changed && !query.is_empty()).then_some(true);
                         ui.horizontal(|ui| {
-                            if ui.small_button("Expand all").clicked() {
+                            if ui.small_button("Expand All").clicked() {
                                 all_keys(&self.tree, &mut self.open);
                                 panel_open = Some(true);
                             }
-                            if ui.small_button("Collapse all").clicked() {
+                            if ui.small_button("Collapse All").clicked() {
                                 self.open.clear();
                                 panel_open = Some(false);
                             }
                         });
-                        ui.checkbox(&mut self.show_unused, "Show unused entries");
+                        ui.checkbox(&mut self.show_unused, "Show Unused Entries");
                         let pda_matches = &matches.pda;
                         let reference_matches = &matches.reference;
                         crate::ui_polish::resizable_section_state(
                             ui,
                             "encyclopedia-pda",
-                            "PDA entries",
+                            "PDA Entries",
                             crate::ui_polish::SECTION_HEIGHT_LG,
                             crate::ui_polish::SECTION_MIN_HEIGHT,
                             true,
@@ -337,7 +337,7 @@ impl Encyclopedia {
                         crate::ui_polish::resizable_section_state(
                             ui,
                             "encyclopedia-reference",
-                            "Game reference",
+                            "Game Reference",
                             crate::ui_polish::SECTION_HEIGHT_MD,
                             crate::ui_polish::SECTION_MIN_HEIGHT,
                             false,
@@ -352,7 +352,7 @@ impl Encyclopedia {
                                 for node in &self.tree {
                                     let nodes = match node {
                                         Node::Category { name, children, .. }
-                                            if name.eq_ignore_ascii_case("Game reference") =>
+                                            if name.eq_ignore_ascii_case("Game Reference") =>
                                         {
                                             children.as_slice()
                                         }
@@ -486,7 +486,7 @@ impl Encyclopedia {
                             acquisition_ui(ui, &entry.details.acquisition, self.display.file_paths);
                             sections_ui(ui, &entry.details.sections, self.display);
                             if self.display.tech_name && !entry.details.techtypes.is_empty() {
-                                egui::CollapsingHeader::new("Technical details").show(ui, |ui| {
+                                egui::CollapsingHeader::new("Technical Details").show(ui, |ui| {
                                     ui.label(entry.details.techtypes.join(", "));
                                 });
                             }
@@ -515,7 +515,7 @@ impl Encyclopedia {
                         if ui.selectable_label(self.fit, "Fit").clicked() {
                             self.fit = true;
                         }
-                        if ui.button("Actual size").clicked() {
+                        if ui.button("Actual Size").clicked() {
                             self.fit = false;
                             self.zoom = 1.0;
                         }
@@ -1252,7 +1252,7 @@ mod tests {
         let mut app = Encyclopedia::new(std::env::temp_dir().join("atlas-no-search-inputs"));
         app.entries = vec![
             entry("Fish", &["Life"]),
-            entry("tech:Knife", &["Game reference", "Tools"]),
+            entry("tech:Knife", &["Game Reference", "Tools"]),
             entry("REMOVED", &[]),
         ];
         app.rebuild_search_index();
@@ -1298,7 +1298,7 @@ mod tests {
         let out = render(&mut app, &ctx, vec![]);
         assert!(labels(&out).iter().any(|(t, _)| t == "Normal"));
         assert!(!labels(&out).iter().any(|(t, _)| t == "REMOVED"));
-        click_label(&mut app, &ctx, "Show unused entries");
+        click_label(&mut app, &ctx, "Show Unused Entries");
         let out = render(&mut app, &ctx, vec![]);
         assert!(labels(&out).iter().any(|(t, _)| t == "REMOVED"));
         assert_eq!(app.entries.len(), 2);
@@ -1353,17 +1353,17 @@ mod tests {
         app.error = None;
         app.entries = vec![
             entry("Fish", &["Life"]),
-            entry("tech:Knife", &["Game reference", "Tools"]),
+            entry("tech:Knife", &["Game Reference", "Tools"]),
         ];
         app.tree = build_tree(&app.entries);
         app.rebuild_search_index();
         render(&mut app, &ctx, vec![]);
         let out = render(&mut app, &ctx, vec![]);
         let text = labels(&out);
-        assert!(text.iter().any(|(s, _)| s == "PDA entries"));
-        assert!(text.iter().any(|(s, _)| s == "Game reference"));
+        assert!(text.iter().any(|(s, _)| s == "PDA Entries"));
+        assert!(text.iter().any(|(s, _)| s == "Game Reference"));
         assert!(!text.iter().any(|(s, _)| s == "tech:Knife"));
-        click_label(&mut app, &ctx, "Expand all");
+        click_label(&mut app, &ctx, "Expand All");
         let out = render(&mut app, &ctx, vec![]);
         let text = labels(&out);
         assert!(text.iter().any(|(s, _)| s == "Life"));
@@ -1374,7 +1374,7 @@ mod tests {
         assert!(text.iter().any(|(s, _)| s == "Life"));
         assert!(!text.iter().any(|(s, _)| s == "Fish"));
         assert!(text.iter().any(|(s, _)| s == "tech:Knife"), "{text:?}");
-        click_label(&mut app, &ctx, "Collapse all");
+        click_label(&mut app, &ctx, "Collapse All");
         let out = render(&mut app, &ctx, vec![]);
         assert!(!labels(&out).iter().any(|(s, _)| s == "tech:Knife"));
     }
@@ -1733,7 +1733,7 @@ mod tests {
     fn game_reference_entries_without_pda_text_receive_stats() {
         let fixture = Fixture::new();
         std::fs::write(fixture.0.join("encyclopedia.json"), r#"{"schema_version":1,"entries":[{"id":"Fish","title":"Fish","category":[],"body":"Entry"}]}"#).unwrap();
-        std::fs::write(fixture.0.join("encyclopedia-details.json"), r#"{"schema_version":1,"extra_entries":[{"id":"tech:Knife","title":"Knife","category":["Game reference","Tools"],"body":"","image":null}],"entries":{"tech:Knife":{"sections":[{"title":"Tool","rows":[{"label":"Damage","value":"Synthetic value","source":"Test rule"}]}]}}}"#).unwrap();
+        std::fs::write(fixture.0.join("encyclopedia-details.json"), r#"{"schema_version":1,"extra_entries":[{"id":"tech:Knife","title":"Knife","category":["Game Reference","Tools"],"body":"","image":null}],"entries":{"tech:Knife":{"sections":[{"title":"Tool","rows":[{"label":"Damage","value":"Synthetic value","source":"Test rule"}]}]}}}"#).unwrap();
         let mut app = Encyclopedia::new(fixture.0.clone());
         assert_eq!(app.entries.len(), 2);
         assert!(app.details_status.is_none());

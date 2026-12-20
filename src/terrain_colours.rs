@@ -240,10 +240,14 @@ pub fn load(root: &Path, nv: usize, ni: usize) -> Result<Data, String> {
     if types.iter().any(|t| !seen[*t as usize]) {
         return Err("Terrain vertex references a missing material.".into());
     }
-    if types.iter().all(|t| *t == 0) {
+    let mapped = types.iter().filter(|t| **t != 0).count();
+    if mapped * 20 < types.len() {
         // Type zero means unavailable source terrain and draws nothing;
-        // accepting it would blank the map and hide the 2D fallback.
-        return Err("Terrain textures contain no material data; reimport terrain textures.".into());
+        // a near-empty sample would blank the map and hide the 2D
+        // fallback. Legitimate samples map roughly half their vertices.
+        return Err(
+            "Terrain textures contain almost no material data; reimport terrain textures.".into(),
+        );
     }
     Ok(Data {
         types,
@@ -336,7 +340,14 @@ impl TileMaterials {
         {
             return Err("Invalid detail material type size or path".into());
         }
-        Ok(Some(std::fs::read(path).map_err(|e| e.to_string())?))
+        let types = std::fs::read(path).map_err(|e| e.to_string())?;
+        if types.iter().all(|t| *t == 0) {
+            // A blank tile would stencil-clip the overview in LOD mode
+            // and draw nothing in full-detail mode; dropping it keeps
+            // the overview visible and records the failure.
+            return Err("Detail terrain tile contains no material data".into());
+        }
+        Ok(Some(types))
     }
 }
 pub fn load_tile_types(

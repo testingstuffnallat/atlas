@@ -400,7 +400,7 @@ impl Queue {
                     &crate::estimates::remaining(job.started, job.progress),
                     |ui| {
                         cancel = ui.button("Cancel").clicked();
-                        if ui.button("View queue").clicked() {
+                        if ui.button("View Queue").clicked() {
                             self.open = true;
                         }
                         ui.label(format!("{} in queue", self.pending.len()));
@@ -409,9 +409,9 @@ impl Queue {
             });
         } else if !self.history.is_empty() {
             egui::TopBottomPanel::bottom("png_export_progress").show(ctx, |ui| {
-                crate::status_bar::row(ui, false, "PNG exports", 1., &self.history[0], "", |ui| {
+                crate::status_bar::row(ui, false, "PNG Exports", 1., &self.history[0], "", |ui| {
                     dismiss = ui.button("Close").clicked();
-                    if ui.button("View queue").clicked() {
+                    if ui.button("View Queue").clicked() {
                         self.open = true;
                     }
                     ui.label(format!("{} in queue", self.pending.len()));
@@ -479,11 +479,11 @@ impl Queue {
                                     .into_iter()
                                     .find(|o| o.id == job.options.profile)
                                     .map(|o| o.label)
-                                    .unwrap_or_else(|| "Current map".into());
+                                    .unwrap_or_else(|| "Current Map".into());
                                 let layer = if job.layer < LAYER_NAMES.len() {
                                     LAYER_NAMES[job.layer]
                                 } else {
-                                    "Small cave"
+                                    "Small Cave"
                                 };
                                 ui.weak(format!("{detail}, {layer}"));
                             }
@@ -491,14 +491,14 @@ impl Queue {
                     );
                     if !self.pending.is_empty()
                         && ui
-                            .add(crate::ui_polish::danger_button("Clear waiting exports"))
+                            .add(crate::ui_polish::danger_button("Clear Waiting Exports"))
                             .clicked()
                     {
                         self.pending.clear();
                     }
                     if !self.history.is_empty() {
                         ui.separator();
-                        ui.strong("Recent results");
+                        ui.strong("Recent Results");
                         for message in &self.history {
                             ui.label(message);
                         }
@@ -600,7 +600,7 @@ impl Viewer {
                 .copied()
                 .unwrap_or("Cave")
         } else if atlas.layer == 6 {
-            "Height slice"
+            "Height Slice"
         } else {
             LAYER_NAMES[atlas.layer]
         };
@@ -634,10 +634,10 @@ impl Viewer {
         let mut close = false;
         let mut start = None;
         let render_ui = |ui: &mut egui::Ui| {
-            ui.heading("Export map PNG");
+            ui.heading("Export Map PNG");
             match &mut state {
                 ExportState::Destination(path) => {
-                    ui.label("Save PNG to");
+                    ui.label("Save PNG To");
                     crate::ui_polish::path_field(ui, path, 0.0, None);
                     let core = assets::loaded_directory().unwrap_or(&self.root);
                     let statuses = crate::map_imports::statuses(core);
@@ -647,7 +647,7 @@ impl Viewer {
                     crate::ui_polish::labelled_combo_box(
                         ui,
                         "Resolution",
-                        selected.map(|s| s.label.as_str()).unwrap_or("Selected map"),
+                        selected.map(|s| s.label.as_str()).unwrap_or("Selected Map"),
                         |ui| {
                             for status in &statuses {
                                 if status.id == "legacy" && !status.mesh_ready {
@@ -673,37 +673,37 @@ impl Viewer {
                     );
                     ui.horizontal_wrapped(|ui| {
                         ui.checkbox(&mut self.export_options.grid, "Gridlines (100 m)");
-                        ui.checkbox(&mut self.export_options.subgrid, "Sub-gridlines (20 m)");
-                        ui.checkbox(&mut self.export_options.biome, "Biome colour");
-                        ui.checkbox(&mut self.export_options.borders, "Biome borders");
-                        ui.checkbox(&mut self.export_options.texture, "Terrain textures");
-                        ui.checkbox(&mut self.export_options.depth, "Terrain depth");
-                        ui.checkbox(&mut self.export_options.floating_island, "Render floating island");
-                        ui.checkbox(&mut self.export_options.fast_png, "Fast PNG compression").on_hover_text("Faster lossless encoding, with larger files. Disable for smaller PNG files.");
+                        ui.checkbox(&mut self.export_options.subgrid, "Sub-Gridlines (20 m)");
+                        ui.checkbox(&mut self.export_options.biome, "Biome Colour");
+                        ui.checkbox(&mut self.export_options.borders, "Biome Borders");
+                        ui.checkbox(&mut self.export_options.texture, "Terrain Textures");
+                        ui.checkbox(&mut self.export_options.depth, "Terrain Depth");
+                        ui.checkbox(&mut self.export_options.floating_island, "Render Floating Island");
+                        ui.checkbox(&mut self.export_options.fast_png, "Fast PNG Compression").on_hover_text("Faster lossless encoding, with larger files. Disable for smaller PNG files.");
                         ui.checkbox(&mut self.export_options.aurora, "Aurora");
                     });
                     if atlas.object_renders_enabled {
-                        ui.collapsing("Object renders", |ui| {
+                        ui.collapsing("Object Renders", |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui.checkbox(&mut self.export_options.wrecks, "Wrecks");
                                 ui.checkbox(&mut self.export_options.lifepods, "Lifepods");
-                                ui.checkbox(&mut self.export_options.props, "Static props");
+                                ui.checkbox(&mut self.export_options.props, "Static Props");
                                 ui.checkbox(
                                     &mut self.export_options.object_textures,
-                                    "Object model textures",
+                                    "Object Model Textures",
                                 );
-                                ui.checkbox(&mut self.export_options.alien, "Alien bases");
+                                ui.checkbox(&mut self.export_options.alien, "Alien Bases");
                                 if self.export_options.alien {
                                     ui.checkbox(
                                         &mut self.export_options.alien_texture,
-                                        "Alien model textures",
+                                        "Alien Model Textures",
                                     );
                                 }
-                                ui.checkbox(&mut self.export_options.degasi, "Degasi bases");
+                                ui.checkbox(&mut self.export_options.degasi, "Degasi Bases");
                                 if self.export_options.degasi {
                                     ui.checkbox(
                                         &mut self.export_options.degasi_texture,
-                                        "Degasi model textures",
+                                        "Degasi Model Textures",
                                     );
                                 }
                             });
@@ -739,12 +739,12 @@ impl Viewer {
                             ui.selectable_value(
                                 &mut self.export_options.exploded,
                                 false,
-                                "Before explosion",
+                                "Before Explosion",
                             );
                             ui.selectable_value(
                                 &mut self.export_options.exploded,
                                 true,
-                                "After explosion",
+                                "After Explosion",
                             );
                         });
                     }
@@ -777,7 +777,7 @@ impl Viewer {
                                 if self.export_queue.active.is_some()
                                     || !self.export_queue.pending.is_empty()
                                 {
-                                    "Add to queue"
+                                    "Add to Queue"
                                 } else {
                                     "Export"
                                 },

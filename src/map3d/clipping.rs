@@ -47,12 +47,12 @@ mod tests {
                     egui::SidePanel::left("left")
                         .exact_width(300.)
                         .show(ctx, |ui| {
-                            ui.label("Left sidebar");
+                            ui.label("Left Sidebar");
                         });
                     egui::SidePanel::right("right")
                         .exact_width(300.)
                         .show(ctx, |ui| {
-                            ui.label("Right sidebar");
+                            ui.label("Right Sidebar");
                         });
                     egui::CentralPanel::default().show(ctx, |ui| {
                         view.controls(ui);

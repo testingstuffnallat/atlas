@@ -29,6 +29,12 @@ class Profiles(unittest.TestCase):
         self.assertEqual(profiles.BY_ID["full-third"]["detail_denominator"], 3)
         self.assertEqual(profiles.BY_ID["mini2-1m"]["raster_resolution"], 4096)
 
+    def test_all_excludes_mini2_for_below_zero(self):
+        ids = [o["id"] for o in profiles.selected("all", "below-zero")]
+        self.assertTrue(ids)
+        self.assertTrue(all(i.startswith("full-") for i in ids))
+        self.assertEqual(len(profiles.selected("all")), 9)
+
     def test_coexist_and_delete(self):
         a = self.make("mini2-4m")
         b = self.make("full-half")

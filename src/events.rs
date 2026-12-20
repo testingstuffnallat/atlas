@@ -185,10 +185,10 @@ impl Events {
                     groups.values().map(Vec::len).sum::<usize>()
                 ));
                 ui.horizontal(|ui| {
-                    if ui.small_button("Expand all").clicked() {
+                    if ui.small_button("Expand All").clicked() {
                         self.closed.clear();
                     }
-                    if ui.small_button("Collapse all").clicked() {
+                    if ui.small_button("Collapse All").clicked() {
                         self.closed.extend(groups.keys().cloned());
                     }
                 });
@@ -330,7 +330,7 @@ impl Events {
                     }
                     if !event.conditions.is_empty() {
                         crate::ui_polish::card(ui, |ui| {
-                            ui.strong("Conditions and prerequisites");
+                            ui.strong("Conditions and Prerequisites");
                             for (i, condition) in event.conditions.iter().enumerate() {
                                 if i > 0 {
                                     ui.separator();
@@ -399,7 +399,7 @@ impl Events {
                     crate::ui_polish::resizable_section_state(
                         ui,
                         "event-game-data",
-                        "Technical details",
+                        "Technical Details",
                         crate::ui_polish::SECTION_HEIGHT_MD,
                         crate::ui_polish::SECTION_MIN_HEIGHT,
                         false,
@@ -415,7 +415,7 @@ impl Events {
                                 ui.label(&event.source);
                             }
                             if !event.code.is_empty() {
-                                ui.collapsing("Extracted trigger code", |ui| {
+                                ui.collapsing("Extracted Trigger Code", |ui| {
                                     ui.add(
                                         egui::Label::new(RichText::new(&event.code).monospace())
                                             .wrap(),
@@ -766,7 +766,7 @@ mod tests {
         assert_eq!(
             labels
                 .iter()
-                .filter(|label| **label == "Conditions and prerequisites")
+                .filter(|label| **label == "Conditions and Prerequisites")
                 .count(),
             1
         );

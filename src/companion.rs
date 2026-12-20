@@ -46,13 +46,13 @@ impl View {
             Self::Food => "Food",
             Self::Garden => "Garden",
             Self::Completion => "Completion",
-            Self::Sites => "Base locations",
+            Self::Sites => "Base Locations",
             Self::Timeline => "Progression",
             Self::Resources => "Renewables",
-            Self::SaveBases => "Saved bases",
+            Self::SaveBases => "Saved Bases",
             Self::Sharing => "Base sharing",
             Self::Blueprints => "Blueprints",
-            Self::Fuel => "Reactor fuel",
+            Self::Fuel => "Reactor Fuel",
         }
     }
 }
@@ -129,7 +129,7 @@ impl Default for Dashboard {
             starting_food: 100.,
             starting_water: 100.,
             resource_filter: "supported".into(),
-            completion_group: "PDA entries".into(),
+            completion_group: "PDA Entries".into(),
             only_missing: false,
             include_unknown: false,
             manual: Default::default(),
@@ -331,7 +331,7 @@ impl Dashboard {
         ui.horizontal_wrapped(|ui| {
             for (key, name) in [
                 ("", "All"),
-                ("supported", "Known methods"),
+                ("supported", "Known Methods"),
                 ("grow", "Growable"),
                 ("regrow", "Regrowing"),
                 ("breeding", "Breeding"),
@@ -368,7 +368,7 @@ impl Dashboard {
                         self.item_icon(ui, data, root, &r.tech, &r.category);
                         let reserved = crate::ui_polish::text_width(ui, &pretty(&r.category))
                             + crate::ui_polish::BADGE_HORIZONTAL_PADDING
-                            + crate::ui_polish::small_button_width(ui, "Find on map")
+                            + crate::ui_polish::small_button_width(ui, "Find on Map")
                             + ui.spacing().item_spacing.x * 2.0;
                         crate::ui_polish::truncated_label(
                             ui,
@@ -385,7 +385,7 @@ impl Dashboard {
                                 ACCENT
                             },
                         );
-                        if ui.small_button("Find on map").clicked() {
+                        if ui.small_button("Find on Map").clicked() {
                             *action = Some(Action::Map {
                                 tech: Some(r.tech.clone()),
                                 position: None,
@@ -403,7 +403,7 @@ impl Dashboard {
                                     |ui| {
                                         for (key, value) in &r.statistics {
                                             let name = match key.as_str() {
-                                                "growth_seconds" => "Growth time".into(),
+                                                "growth_seconds" => "Growth Time".into(),
                                                 "maturity_seconds" => "Time to maturity".into(),
                                                 "interval_seconds"
                                                 | "breeding_interval_seconds" => "Interval".into(),
@@ -470,7 +470,7 @@ impl Dashboard {
         metrics(
             ui,
             &[
-                ("Base pieces", rooms.to_string()),
+                ("Base Pieces", rooms.to_string()),
                 ("Interiors", pieces.to_string()),
                 (
                     "Depth",
@@ -499,7 +499,7 @@ impl Dashboard {
                     self.confirm_replace_base = false;
                 }
                 if ui
-                    .add(crate::ui_polish::danger_button("Replace current plan"))
+                    .add(crate::ui_polish::danger_button("Replace Current Plan"))
                     .clicked()
                 {
                     self.confirm_replace_base = false;

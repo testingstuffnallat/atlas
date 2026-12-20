@@ -715,7 +715,7 @@ impl Planner {
                 &format!(
                     "Remove all {pieces} pieces from the current plan? You can undo this with Ctrl/Cmd+Z."
                 ),
-                "Remove all",
+                "Remove All",
             ) {
                 Some(true) => {
                     self.confirm_remove_all = false;
@@ -801,7 +801,7 @@ impl Planner {
                 if response.clicked() {
                     self.renaming_base = Some((base_id, name.clone()));
                 }
-                response.on_hover_text("Rename base");
+                response.on_hover_text("Rename Base");
                 if ui
                     .add_sized(
                         [
@@ -927,7 +927,7 @@ impl Planner {
         let mut open = true;
         let mut save = false;
         let mut cancel = false;
-        egui::Window::new("Rename base")
+        egui::Window::new("Rename Base")
             .id(egui::Id::new("planner-rename-base"))
             .collapsible(false)
             .resizable(false)
@@ -1247,7 +1247,7 @@ impl Planner {
         crate::ui_polish::resizable_section(
             ui,
             "base-components",
-            "Base components",
+            "Base Components",
             crate::ui_polish::SECTION_HEIGHT_MD,
             crate::ui_polish::SECTION_MIN_HEIGHT,
             |ui| self.component_tree(ui),
@@ -1271,16 +1271,16 @@ impl Planner {
         crate::ui_polish::resizable_section(
             ui,
             "base-structural",
-            "Structural integrity",
+            "Structural Integrity",
             crate::ui_polish::SECTION_HEIGHT_SM,
             crate::ui_polish::SECTION_MIN_HEIGHT,
             |ui| {
                 self.dirty |= crate::ui_polish::slider(
                     ui,
                     egui::Slider::new(&mut self.plan.depth, 0.0..=2000.0)
-                        .text("Base depth")
+                        .text("Base Depth")
                         .suffix(" m"),
-                    "Base depth",
+                    "Base Depth",
                     "2000 m",
                 )
                 .changed();
@@ -1992,9 +1992,9 @@ impl Planner {
                         crate::ui_polish::ACCENT,
                     );
                 }
-                ui.checkbox(&mut self.show_ghost, "Placement preview");
-                ui.checkbox(&mut self.show_icons, "Show icons");
-                ui.checkbox(&mut self.view.textures, "Base textures");
+                ui.checkbox(&mut self.show_ghost, "Placement Preview");
+                ui.checkbox(&mut self.show_icons, "Show Icons");
+                ui.checkbox(&mut self.view.textures, "Base Textures");
                 ui.checkbox(&mut self.view.transparency, "Transparency");
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Layer");
@@ -2007,12 +2007,12 @@ impl Planner {
                 {
                     self.rotate_selection();
                 }
-                if ui.button("Deselect catalogue piece").clicked() {
+                if ui.button("Deselect Catalogue Piece").clicked() {
                     self.selected_piece = None;
                 }
                 let remove_selected = ui.add_enabled(
                     !self.selected_ids.is_empty(),
-                    crate::ui_polish::danger_button("Remove selected"),
+                    crate::ui_polish::danger_button("Remove Selected"),
                 );
                 if self.selected_ids.is_empty() {
                     remove_selected
@@ -2683,7 +2683,7 @@ mod tests {
                 |ctx| {
                     app.sidebars(ctx);
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        ui.label("3D canvas");
+                        ui.label("3D Canvas");
                     });
                 },
             );
@@ -2809,7 +2809,7 @@ mod tests {
                 |ctx| {
                     app.sidebars(ctx);
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        ui.label("3D canvas");
+                        ui.label("3D Canvas");
                     });
                 },
             )
@@ -2851,10 +2851,10 @@ mod tests {
         // Options, Base plans and Catalogue are three separate
         // sections, each with its own drag divider.
         let options = text_pos(&output, "Options").expect("Options header");
-        let plans = text_pos(&output, "Base plans").expect("Base plans header");
+        let plans = text_pos(&output, "Base Plans").expect("Base plans header");
         let catalogue = text_pos(&output, "Catalogue").expect("Catalogue header");
         assert!(options.y < plans.y && plans.y < catalogue.y);
-        assert!(text_pos(&output, "Placement preview").is_some());
+        assert!(text_pos(&output, "Placement Preview").is_some());
         // Base plans still starts closed, as before the split.
         assert!(text_pos(&output, "Save whole plan…").is_none());
         let lines = dividers(&output);
@@ -2886,7 +2886,7 @@ mod tests {
         );
         draw(&mut app, &ctx, vec![]);
         let output = draw(&mut app, &ctx, vec![]);
-        let plans_open = text_pos(&output, "Base plans").unwrap();
+        let plans_open = text_pos(&output, "Base Plans").unwrap();
         let catalogue_open = text_pos(&output, "Catalogue").unwrap();
         assert!(text_pos(&output, "Save whole plan…").is_some());
         assert!(
@@ -2922,7 +2922,7 @@ mod tests {
             }],
         );
         let output = draw(&mut app, &ctx, vec![]);
-        let plans_dragged = text_pos(&output, "Base plans").unwrap();
+        let plans_dragged = text_pos(&output, "Base Plans").unwrap();
         assert!(
             plans_dragged.y > plans_open.y + 35.,
             "Options drag: {} -> {}",

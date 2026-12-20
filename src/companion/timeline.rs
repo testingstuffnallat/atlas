@@ -251,7 +251,7 @@ impl Dashboard {
             ui,
             &[
                 (
-                    "Recorded goals",
+                    "Recorded Goals",
                     stat(
                         data.events
                             .iter()
@@ -433,7 +433,7 @@ impl Dashboard {
                             if let Some(item) = c
                                 .strip_prefix("Add ")
                                 .and_then(|s| s.split_once(" to inventory").map(|(item, _)| item))
-                                && ui.small_button("Find on map").clicked()
+                                && ui.small_button("Find on Map").clicked()
                             {
                                 *action = Some(Action::Map {
                                     tech: Some(item.into()),
@@ -444,7 +444,7 @@ impl Dashboard {
                     });
                     if let Some(effects) = event["effects"].as_array().filter(|v| !v.is_empty()) {
                         card(ui, |ui| {
-                            ui.strong("What changes");
+                            ui.strong("What Changes");
                             for effect in effects.iter().filter_map(Value::as_str) {
                                 ui.label(effect_name(data, &rules, effect));
                             }

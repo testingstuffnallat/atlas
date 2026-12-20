@@ -134,14 +134,14 @@ impl Saves {
                 );
             }
             let refresh_button =
-                ui.add_enabled(self.receiver.is_none(), egui::Button::new("Refresh save"));
+                ui.add_enabled(self.receiver.is_none(), egui::Button::new("Refresh Save"));
             if self.receiver.is_some() {
                 refresh_button
                     .clone()
                     .on_disabled_hover_text("Already reading the save…");
             }
             refresh = refresh_button.clicked();
-            manage = ui.button("Save details").clicked();
+            manage = ui.button("Save Details").clicked();
         }
         if refresh {
             self.refresh(ui.ctx());
@@ -170,7 +170,7 @@ impl Saves {
             ui.add_enabled_ui(self.receiver.is_none() && self.picker.is_none(), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let reserved = crate::ui_polish::button_width(ui, "Choose save…")
-                        + crate::ui_polish::button_width(ui, "Load / refresh")
+                        + crate::ui_polish::button_width(ui, "Load / Refresh")
                         + crate::ui_polish::button_width(ui, "Unload")
                         + ui.spacing().item_spacing.x * 3.0;
                     crate::ui_polish::path_field(ui, &mut self.folder, reserved, None);
@@ -180,7 +180,7 @@ impl Saves {
                             ctx.clone(),
                         ));
                     }
-                    let load = ui.add_enabled(!self.folder.trim().is_empty(), egui::Button::new("Load / refresh")); if self.folder.trim().is_empty() { load.on_disabled_hover_text("Choose a save folder first."); } else if load.clicked() { self.read(ctx); }
+                    let load = ui.add_enabled(!self.folder.trim().is_empty(), egui::Button::new("Load / Refresh")); if self.folder.trim().is_empty() { load.on_disabled_hover_text("Choose a save folder first."); } else if load.clicked() { self.read(ctx); }
                     if ui.button("Unload").clicked() { self.snapshot = None; self.loaded = None; self.error = None; }
                 });
             });
@@ -215,13 +215,13 @@ impl Saves {
             // open-set: searching forces matching sections open without
             // touching the set, so clearing restores them exactly.
             let sections: Vec<(&str, &str, Vec<String>)> = [
-                ("encyclopedia", "Discovered encyclopedia"),
-                ("pda_log", "Recorded PDA messages"),
+                ("encyclopedia", "Discovered Encyclopedia"),
+                ("pda_log", "Recorded PDA Messages"),
                 ("pending_radio", "Queued radio messages"),
-                ("scheduled", "Scheduled goals"),
-                ("completed_goals", "Completed goals"),
+                ("scheduled", "Scheduled Goals"),
+                ("completed_goals", "Completed Goals"),
                 ("scanned_tech", "Completed scans (internal IDs)"),
-                ("partial_scans", "Partial scans"),
+                ("partial_scans", "Partial Scans"),
                 ("known_tech", "Additional unlocked technology (internal IDs)"),
                 ("analyzed_tech", "Analysed technology (internal IDs)"),
             ]
@@ -376,7 +376,7 @@ pub fn coverage_ui(ui: &mut egui::Ui, save: &Value) {
         ui.weak("All saved records read.");
     }
     if let Some(warnings) = coverage["warnings"].as_array().filter(|w| !w.is_empty()) {
-        ui.collapsing("Read details", |ui| {
+        ui.collapsing("Read Details", |ui| {
             for warning in warnings {
                 ui.label(warning.as_str().unwrap_or_default());
             }

@@ -15,9 +15,15 @@ SEED = ("metadata.json", "biomes.bin", "slots.bin", "cave-batches.json")
 MAP_FILES = ("metadata.json", "biomes.bin", *sections.files("terrain"))
 
 
-def selected(identity):
+def selected(identity, game="subnautica"):
     if identity == "all":
-        return OPTIONS
+        # Below Zero has no Mini2 imports; the global actions must not
+        # fail on catalogue entries the panel never offered.
+        return [
+            option
+            for option in OPTIONS
+            if game != "below-zero" or option["source"] == "full"
+        ]
     if identity not in BY_ID:
         raise ValueError("Unknown map profile: " + identity)
     return [BY_ID[identity]]
@@ -152,7 +158,7 @@ def deduplicate_textures(folder, pool):
 def execute(importer, identity, part="all", action="import"):
     from import_game import validate_view_mesh, validate_terrain_colours, emit
 
-    options = selected(identity)
+    options = selected(identity, getattr(importer, "identity", "subnautica"))
     if getattr(importer, "identity", "subnautica") == "below-zero" and any(
         option["source"] != "full" for option in options
     ):

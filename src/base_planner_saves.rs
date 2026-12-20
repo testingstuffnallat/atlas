@@ -405,7 +405,7 @@ impl Planner {
         crate::ui_polish::resizable_section_state(
             ui,
             "base-plans-section",
-            "Base plans",
+            "Base Plans",
             crate::ui_polish::SECTION_HEIGHT_MD,
             crate::ui_polish::SECTION_MIN_HEIGHT,
             false,
@@ -414,7 +414,7 @@ impl Planner {
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Save whole plan…").clicked() {
                         self.library
-                            .begin_save("My base plan".into(), self.snapshot(None));
+                            .begin_save("My Base Plan".into(), self.snapshot(None));
                     }
                     if ui.button("Refresh").clicked() {
                         self.library.refresh();
@@ -427,10 +427,10 @@ impl Planner {
                 for path in self.library.files.clone() {
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if plan_icon(ui, true).on_hover_text("Delete plan").clicked() {
+                            if plan_icon(ui, true).on_hover_text("Delete Plan").clicked() {
                                 self.library.delete = Some(path.clone());
                             }
-                            if plan_icon(ui, false).on_hover_text("Rename plan").clicked() {
+                            if plan_icon(ui, false).on_hover_text("Rename Plan").clicked() {
                                 self.library.rename = Some((
                                     path.clone(),
                                     path.file_stem()
@@ -595,7 +595,7 @@ impl Planner {
             let mut open = true;
             let mut apply = false;
             let mut cancel = false;
-            egui::Window::new("Rename base plan")
+            egui::Window::new("Rename Base Plan")
                 .collapsible(false)
                 .resizable(false)
                 .open(&mut open)
@@ -662,7 +662,7 @@ impl Planner {
             let mut open = true;
             let mut save = false;
             let mut cancel = false;
-            egui::Window::new("Save base plan")
+            egui::Window::new("Save Base Plan")
                 .collapsible(false)
                 .resizable(false)
                 .open(&mut open)
@@ -709,7 +709,7 @@ impl Planner {
             let mut open = true;
             let mut action = None;
             let mut cancel = false;
-            egui::Window::new("Load base plan")
+            egui::Window::new("Load Base Plan")
                 .collapsible(false)
                 .resizable(false)
                 .open(&mut open)
@@ -719,9 +719,9 @@ impl Planner {
                     let selected = draft
                         .base
                         .and_then(|b| draft.plan.base_names.get(&b).cloned())
-                        .unwrap_or_else(|| "Whole plan".into());
+                        .unwrap_or_else(|| "Whole Plan".into());
                     crate::ui_polish::combo_box(ui, "saved-base-selection", selected, |ui| {
-                        ui.selectable_value(&mut draft.base, None, "Whole plan");
+                        ui.selectable_value(&mut draft.base, None, "Whole Plan");
                         for (index, (id, _)) in groups.iter().enumerate() {
                             let name = draft
                                 .plan
@@ -744,7 +744,7 @@ impl Planner {
                                 draft.confirm_replace = false;
                             }
                             if ui
-                                .add(crate::ui_polish::danger_button("Replace current plan"))
+                                .add(crate::ui_polish::danger_button("Replace Current Plan"))
                                 .clicked()
                             {
                                 action = Some(true);

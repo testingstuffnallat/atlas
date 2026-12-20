@@ -12,12 +12,12 @@ struct CategoryNode {
 // Preserve the imported game menu hierarchy rather than deriving categories from item names.
 fn category_path(item: &Item) -> Vec<&str> {
     if item.legacy {
-        return vec!["Legacy recipes", &item.category];
+        return vec!["Legacy Recipes", &item.category];
     }
     match item.category.as_str() {
-        "Raw materials" => vec!["Raw materials"],
-        "Cooked Food" => vec!["Fabricator", "Food", "Cooked food"],
-        "Cured Food" => vec!["Fabricator", "Food", "Cured food"],
+        "Raw materials" => vec!["Raw Materials"],
+        "Cooked Food" => vec!["Fabricator", "Food", "Cooked Food"],
+        "Cured Food" => vec!["Fabricator", "Food", "Cured Food"],
         "Water" => vec!["Fabricator", "Water"],
         "Basic Materials" | "Advanced Materials" | "Electronics" => {
             vec!["Fabricator", "Resources", &item.category]
@@ -571,7 +571,7 @@ impl Crafting {
                             if self.use_inventory && available {
                                 ui.horizontal(|ui| {
                                     ui.checkbox(&mut self.player_stock, "Player");
-                                    ui.checkbox(&mut self.storage_stock, "Storage / vehicles");
+                                    ui.checkbox(&mut self.storage_stock, "Storage / Vehicles");
                                 });
                             }
                             if self.snapshot.is_some() && !available {
@@ -588,7 +588,7 @@ impl Crafting {
                                 import_icons = ui.button("Import item icons…").clicked();
                             }
                             ui.horizontal(|ui| {
-                                ui.checkbox(&mut self.show_icons, "Show icons");
+                                ui.checkbox(&mut self.show_icons, "Show Icons");
                                 let reset = ui.add_enabled(
                                     !self.plan.selected.is_empty()
                                         || !self.plan.gathered.is_empty(),
@@ -611,8 +611,8 @@ impl Crafting {
                                 &mut self.search,
                                 "Search items or categories…",
                             );
-                            ui.checkbox(&mut self.selected_only, "Show selected only");
-                            ui.checkbox(&mut self.show_legacy, "Show legacy recipes");
+                            ui.checkbox(&mut self.selected_only, "Show Selected Only");
+                            ui.checkbox(&mut self.show_legacy, "Show Legacy Recipes");
                         },
                     );
                     let query = crate::ui_polish::normalised_query(&self.search);
@@ -702,7 +702,7 @@ impl Crafting {
                 if use_stock{
                     ui.label("Remaining to gather / craft after allocating owned items once across the whole plan.");
                     crate::ui_polish::resizable_section_state(
-                        ui, "crafting-supplies", "Available supplies and storage locations",
+                        ui, "crafting-supplies", "Available Supplies and Storage Locations",
                         crate::ui_polish::SECTION_HEIGHT_MD, crate::ui_polish::SECTION_MIN_HEIGHT, false, None, |ui|{
                         for (id,locations) in &self.stock_locations{if let Some(item)=self.catalog.items.get(id){ui.collapsing(format!("{} × {}",item.name,self.stock[id]),|ui|{
                             for (owner,count) in locations{

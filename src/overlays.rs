@@ -163,7 +163,7 @@ impl Overlays {
             let mut properties = BTreeMap::from([
                 ("Teleporter identifier".into(), arch.identifier.clone()),
                 (
-                    "Location source".into(),
+                    "Location Source".into(),
                     if arch.endpoint_only {
                         "Authored warp destination (exit point)"
                     } else {
@@ -517,7 +517,7 @@ impl Overlays {
     }
     pub fn controls(&mut self, ui: &mut egui::Ui) {
         ui.add_enabled_ui(!self.features.brine_pools.is_empty(), |ui| {
-            let brine = ui.checkbox(&mut self.brine, "Brine pools");
+            let brine = ui.checkbox(&mut self.brine, "Brine Pools");
             if self.features.brine_pools.is_empty() {
                 brine.on_disabled_hover_text(
                     "Import World features in Import data to show brine pools.",
@@ -528,7 +528,7 @@ impl Overlays {
         });
 
         if self.hazards_available {
-            ui.checkbox(&mut self.radiation,"Radiation leak radius").on_hover_text("Horizontal reach at all depths; actual exposure varies. Does not read your save.");
+            ui.checkbox(&mut self.radiation,"Radiation Leak Radius").on_hover_text("Horizontal reach at all depths; actual exposure varies. Does not read your save.");
             if self.radiation {
                 crate::ui_polish::slider(
                     ui,
@@ -552,7 +552,7 @@ impl Overlays {
                     }
                 });
             }
-            ui.checkbox(&mut self.explosion, "Explosion damage zone")
+            ui.checkbox(&mut self.explosion, "Explosion Damage Zone")
                 .on_hover_text(format!(
                     "One-time {} m damage sphere at all depths; the {} m force wave is not drawn.",
                     self.hazards.explosion.damage_radius, self.hazards.explosion.force_radius

@@ -78,7 +78,7 @@ impl Atlas {
                             },
                         );
                         crate::ui_polish::resizable_section_state(
-                            ui, "map-goto", "Go to", crate::ui_polish::SECTION_HEIGHT_SM, crate::ui_polish::SECTION_MIN_HEIGHT, false, None, |ui| {
+                            ui, "map-goto", "Go To", crate::ui_polish::SECTION_HEIGHT_SM, crate::ui_polish::SECTION_MIN_HEIGHT, false, None, |ui| {
                                 ui.label("X / Z");
                                 ui.horizontal(|ui| {
                                     ui.add(egui::DragValue::new(&mut self.goto[0]));
@@ -88,30 +88,30 @@ impl Atlas {
                                         self.center = self.goto;
                                         self.zoom = 5.0;
                                     }
-                                    let clear = ui.add_enabled(self.goto_marker.is_some(), egui::Button::new("Clear marker")); if self.goto_marker.is_none() { clear.on_disabled_hover_text("No marker is set. Use Go first."); } else if clear.clicked() { self.goto_marker = None; }
+                                    let clear = ui.add_enabled(self.goto_marker.is_some(), egui::Button::new("Clear Marker")); if self.goto_marker.is_none() { clear.on_disabled_hover_text("No marker is set. Use Go first."); } else if clear.clicked() { self.goto_marker = None; }
                                 });
                             },
                         );
                         crate::ui_polish::resizable_section_state(
-                            ui, "map-layer", "Map layer", crate::ui_polish::SECTION_HEIGHT_LG, crate::ui_polish::SECTION_MIN_HEIGHT, true, None, |ui| {
+                            ui, "map-layer", "Map", crate::ui_polish::SECTION_HEIGHT_LG, crate::ui_polish::SECTION_MIN_HEIGHT, true, None, |ui| {
                                 let old_layer = self.layer;
                                 let old_mode = self.small_caves;
                                 let old_cave = self.cave_step;
                                 ui.horizontal(|ui| {
                                     ui.selectable_value(&mut self.small_caves, false, "Biomes");
-                                    ui.selectable_value(&mut self.small_caves, true, "Small caves");
+                                    ui.selectable_value(&mut self.small_caves, true, "Small Caves");
                                 });
                                 if self.small_caves {
                                     let names = maps::small_cave_names_for(&self.meta);
                                     crate::ui_polish::combo_box(
                                         ui,
                                         "small_caves_selector",
-                                        names.get(self.cave_step).copied().unwrap_or("Height slice"),
+                                        names.get(self.cave_step).copied().unwrap_or("Height Slice"),
                                         |ui| {
                                             for (index, name) in names.iter().enumerate() {
                                                 ui.selectable_value(&mut self.cave_step, index, *name);
                                             }
-                                            ui.selectable_value(&mut self.cave_step, names.len(), "Height slice");
+                                            ui.selectable_value(&mut self.cave_step, names.len(), "Height Slice");
                                         }).response.on_hover_text("Named cave outlines combine game meshes with authored cave/deep spawn tags. Boundaries outside directly tagged batches are sampled estimates. Height slice separates overlapping spaces.");
                                     self.layer = if self.cave_step == names.len() { 6 } else { 7 };
                                     if self.layer == 7
@@ -189,24 +189,24 @@ impl Atlas {
                                 }
                                 if view.is_none(){self.planning.controls(ui,&self.meta);}
                                 ui.collapsing("Options", |ui| {
-                                    ui.checkbox(&mut self.depth_view, "Terrain depth");
-                                    ui.checkbox(&mut self.biome_map, "Biome map");
+                                    ui.checkbox(&mut self.depth_view, "Terrain Depth");
+                                    ui.checkbox(&mut self.biome_map, "Biome Map");
                                     let available = self.map_data_root.join("terrain-colours/index.json").is_file();
-                                    let terrain = ui.add_enabled(available, egui::Checkbox::new(&mut self.terrain_colours, "Terrain textures"));
+                                    let terrain = ui.add_enabled(available, egui::Checkbox::new(&mut self.terrain_colours, "Terrain Textures"));
                                     if available { terrain.on_hover_text("Show the game's ground textures in both maps."); } else { terrain.on_disabled_hover_text("Import Terrain textures in Import data."); }
-                                    if !self.meta.is_below_zero() { ui.checkbox(&mut self.render_floating_island, "Render floating island"); }
-                                    ui.checkbox(&mut self.terrain_lod, "Distance-based terrain LOD")
+                                    if !self.meta.is_below_zero() { ui.checkbox(&mut self.render_floating_island, "Render Floating Island"); }
+                                    ui.checkbox(&mut self.terrain_lod, "Distance-Based Terrain LOD")
                                         .on_hover_text("Turn off to load and render every tile at the selected import’s full detail in both maps. This can use substantially more memory and take longer to load.");
-                                    ui.checkbox(&mut self.biome_borders, "Biome borders");
+                                    ui.checkbox(&mut self.biome_borders, "Biome Borders");
                                     if ui.checkbox(&mut self.only_current_layer, "Only display objects in current layer").changed() { self.reset_map_selection(); }
                                     self.dirty |= ui
-                                        .checkbox(&mut self.placed, "Object placements")
+                                        .checkbox(&mut self.placed, "Object Placements")
                                         .changed();
                                     self.dirty |= ui
-                                        .checkbox(&mut self.spawn, "Possible spawn slots")
+                                        .checkbox(&mut self.spawn, "Possible Spawn Slots")
                                         .changed();
                                     ui.add_enabled_ui(self.spawn, |ui| {
-                                        let all_slots = ui.checkbox(&mut self.all_slots, "All slots");
+                                        let all_slots = ui.checkbox(&mut self.all_slots, "All Slots");
                                         if !self.spawn { all_slots.clone().on_disabled_hover_text("Enable Possible spawn slots first."); }
                                         self.dirty |= all_slots.changed();
                                     });
@@ -222,19 +222,19 @@ impl Atlas {
                                     }
                                 });
                                 if self.object_renders_enabled {
-                                  ui.collapsing("Object renders", |ui| {
-                                    ui.checkbox(&mut self.alien_bases,"Alien bases");
+                                  ui.collapsing("Object Renders", |ui| {
+                                    ui.checkbox(&mut self.alien_bases,"Alien Bases");
                                     if self.alien_bases {ui.checkbox(&mut self.alien_base_textures,"Alien base model textures");}
-                                    ui.checkbox(&mut self.degasi_bases,"Degasi bases");
+                                    ui.checkbox(&mut self.degasi_bases,"Degasi Bases");
                                     if self.degasi_bases {ui.checkbox(&mut self.degasi_base_textures,"Degasi base model textures");}
                                     if (self.alien_bases||self.degasi_bases)&&!storage::data_dir().join("base-models/index.json").is_file(){ui.weak("Import Alien and Degasi base models in Import data.");}
                                     if let Some(error)=&self.base_models.error {ui.weak(error);}
                                     if self.base_models.records().iter().any(|r| r.dataset=="base-models" && r.material_version<3) {ui.weak("Replace Alien and Degasi base models in Import data to refresh geometry and 2D projections.");}
-                                    ui.checkbox(&mut self.aurora_texture,"Aurora model textures");
+                                    ui.checkbox(&mut self.aurora_texture,"Aurora Model Textures");
                                     ui.checkbox(&mut self.render_wrecks, "Wrecks");
                                     ui.checkbox(&mut self.render_lifepods, "Lifepods");
-                                    ui.checkbox(&mut self.render_props, "Static props");
-                                    ui.checkbox(&mut self.object_textures, "Object model textures");
+                                    ui.checkbox(&mut self.render_props, "Static Props");
+                                    ui.checkbox(&mut self.object_textures, "Object Model Textures");
                                     if (self.render_wrecks || self.render_lifepods || self.render_props) && !storage::data_dir().join("object-models/index.json").is_file() {ui.weak("Import wreck, lifepod and static prop models in Import data.");}
                                 });
                                 }
@@ -249,8 +249,8 @@ impl Atlas {
                                         // button wraps beneath Before.
                                         ui.horizontal_wrapped(|ui| {
                                             for (value, label) in [
-                                                (false, "Before explosion"),
-                                                (true, "After explosion"),
+                                                (false, "Before Explosion"),
+                                                (true, "After Explosion"),
                                             ] {
                                                 if ui
                                                     .add(
@@ -268,11 +268,11 @@ impl Atlas {
                                         });
                                     }
                                     }
-                                    ui.checkbox(&mut self.crater_outline, if self.meta.is_below_zero() { "Outline world edge" } else { "Outline crater" });
+                                    ui.checkbox(&mut self.crater_outline, if self.meta.is_below_zero() { "Outline World Edge" } else { "Outline Crater" });
                                     if !self.meta.is_below_zero() {
                                     ui.checkbox(&mut self.start_area, "Lifepod 5 start area");
                                     self.dirty |= ui
-                                        .checkbox(&mut self.lifepods, "Wrecked lifepods")
+                                        .checkbox(&mut self.lifepods, "Wrecked Lifepods")
                                         .changed();
                                     }
                                     if self.alien_arches_enabled {self.overlays.arch_controls(ui);}
@@ -280,62 +280,10 @@ impl Atlas {
                                 });
                             },
                         );
-                        crate::ui_polish::resizable_section_enabled(
-                            ui, "map-save-data", "Save data", crate::ui_polish::SECTION_HEIGHT_MD, crate::ui_polish::SECTION_MIN_HEIGHT, false, None,
-                            self.save.is_some(),
-                            Some("load a save first"),
-                            |ui| {
-                            let active = self.save.is_some();
-                            ui.add_enabled_ui(active, |ui| {
-                                ui.checkbox(&mut self.save_player, "Player");
-                                ui.checkbox(&mut self.save_lifepod, "Lifepod");
-                                ui.checkbox(&mut self.save_vehicles, "Vehicles");
-                                ui.checkbox(&mut self.save_bases, "Base parts");
-                                ui.checkbox(&mut self.save_storage, "Storage");
-                                ui.checkbox(&mut self.locators_across_layers, "Player / vehicles across layers");
-                                ui.checkbox(&mut self.save_radiation, "Current radiation radius");
-                                ui.collapsing("Loaded slots", |ui| {
-                                    crate::ui_polish::search_field_secondary(ui, &mut self.loaded_search, "Search loaded objects…");
-                                    let query = crate::ui_polish::normalised_query(&self.loaded_search);
-                                    for (category, rows) in &self.loaded_groups {
-                                        let rows: BTreeMap<_, _> = rows.iter()
-                                            .filter(|(key, (name, _))| loaded_matches(&query, category, key, name))
-                                            .map(|(key, value)| (key.clone(), value.clone())).collect();
-                                        if rows.is_empty() { continue; }
-                                        let color = Kind::ALL.iter().find(|kind|kind.label()==category).map(|kind|kind_color(*kind)).unwrap_or_else(||kind_color(Kind::Other));
-                                        let id = ui.make_persistent_id(("loaded_category", category));
-                                        let mut toggle = false;
-                                        let mut header = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
-                                            .show_header(ui, |ui| {
-                                                let mut all = rows.keys().all(|key| self.selected_loaded_types.contains(key));
-                                                let (changed, clicked) = right_check(ui, category, &mut all, color, false, "Click name to expand or collapse; checkbox shows or hides all loaded types in this category");
-                                                toggle = clicked;
-                                                if changed { for key in rows.keys() { if all { self.selected_loaded_types.insert(key.clone()); } else { self.selected_loaded_types.remove(key); } } }
-                                            });
-                                        if toggle { header.toggle(); }
-                                        header.body(|ui| {
-                                            for (key, (name,count)) in &rows {
-                                                ui.push_id(key, |ui| {
-                                                    let mut checked = self.selected_loaded_types.contains(key);
-                                                    let (changed, clicked) = right_check(ui, &format!("{name} ({count})"), &mut checked, color, false, "Click name or checkbox to show or hide loaded objects of this type");
-                                                    if changed || clicked {
-                                                        if clicked && !changed { checked = !checked; }
-                                                        if checked { self.selected_loaded_types.insert(key.clone()); } else { self.selected_loaded_types.remove(key); }
-                                                    }
-                                                });
-                                            }
-                                        });
-                                    }
-                                });
-                                if let Some(save) = &self.save { saves::coverage_ui(ui, save); }
-                                ui.weak("Loaded types start unchecked. Category controls above also apply.");
-                            });
-                            },
-                        );
                         self.filter_panel(ui);
                         crate::ui_polish::resizable_section_state(
                             ui, "map-objects", "Objects", crate::ui_polish::SECTION_HEIGHT_XL, crate::ui_polish::SECTION_MIN_HEIGHT, true, None, |ui| {
-                                if ui.button("Clear selection").clicked() {
+                                if ui.button("Clear Selection").clicked() {
                                     self.selected.clear();
                                     self.selected_biome = None;
                                     self.highlight = None;
@@ -395,10 +343,62 @@ impl Atlas {
                                 }
                                 self.object_categories_expand = None;
                                 ui.weak(format!("{matching_types} matching object types"));
-                                ui.collapsing("Unfilled possible slots", |ui| {
+                                ui.collapsing("Unfilled Possible Slots", |ui| {
                                     ui.add_enabled_ui(self.save.is_some(), |ui| { let slots = ui.checkbox(&mut self.save_slots, "Show saved slot locations"); if self.save.is_none() { slots.on_disabled_hover_text("Load a save in Saves first."); } });
                                     if let Some(save) = &self.save { ui.label(format!("{} cached possible slots", crate::format::grouped(save["slots"].as_array().map_or(0, Vec::len)))); }
                                 });
+                            },
+                        );
+                        crate::ui_polish::resizable_section_enabled(
+                            ui, "map-save-data", "Save Data", crate::ui_polish::SECTION_HEIGHT_MD, crate::ui_polish::SECTION_MIN_HEIGHT, false, None,
+                            self.save.is_some(),
+                            Some("load a save first"),
+                            |ui| {
+                            let active = self.save.is_some();
+                            ui.add_enabled_ui(active, |ui| {
+                                ui.checkbox(&mut self.save_player, "Player");
+                                ui.checkbox(&mut self.save_lifepod, "Lifepod");
+                                ui.checkbox(&mut self.save_vehicles, "Vehicles");
+                                ui.checkbox(&mut self.save_bases, "Base Parts");
+                                ui.checkbox(&mut self.save_storage, "Storage");
+                                ui.checkbox(&mut self.locators_across_layers, "Player / vehicles across layers");
+                                ui.checkbox(&mut self.save_radiation, "Current Radiation Radius");
+                                ui.collapsing("Loaded Slots", |ui| {
+                                    crate::ui_polish::search_field_secondary(ui, &mut self.loaded_search, "Search loaded objects…");
+                                    let query = crate::ui_polish::normalised_query(&self.loaded_search);
+                                    for (category, rows) in &self.loaded_groups {
+                                        let rows: BTreeMap<_, _> = rows.iter()
+                                            .filter(|(key, (name, _))| loaded_matches(&query, category, key, name))
+                                            .map(|(key, value)| (key.clone(), value.clone())).collect();
+                                        if rows.is_empty() { continue; }
+                                        let color = Kind::ALL.iter().find(|kind|kind.label()==category).map(|kind|kind_color(*kind)).unwrap_or_else(||kind_color(Kind::Other));
+                                        let id = ui.make_persistent_id(("loaded_category", category));
+                                        let mut toggle = false;
+                                        let mut header = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
+                                            .show_header(ui, |ui| {
+                                                let mut all = rows.keys().all(|key| self.selected_loaded_types.contains(key));
+                                                let (changed, clicked) = right_check(ui, category, &mut all, color, false, "Click name to expand or collapse; checkbox shows or hides all loaded types in this category");
+                                                toggle = clicked;
+                                                if changed { for key in rows.keys() { if all { self.selected_loaded_types.insert(key.clone()); } else { self.selected_loaded_types.remove(key); } } }
+                                            });
+                                        if toggle { header.toggle(); }
+                                        header.body(|ui| {
+                                            for (key, (name,count)) in &rows {
+                                                ui.push_id(key, |ui| {
+                                                    let mut checked = self.selected_loaded_types.contains(key);
+                                                    let (changed, clicked) = right_check(ui, &format!("{name} ({count})"), &mut checked, color, false, "Click name or checkbox to show or hide loaded objects of this type");
+                                                    if changed || clicked {
+                                                        if clicked && !changed { checked = !checked; }
+                                                        if checked { self.selected_loaded_types.insert(key.clone()); } else { self.selected_loaded_types.remove(key); }
+                                                    }
+                                                });
+                                            }
+                                        });
+                                    }
+                                });
+                                if let Some(save) = &self.save { saves::coverage_ui(ui, save); }
+                                ui.weak("Loaded types start unchecked. Category controls above also apply.");
+                            });
                             },
                         );
                 });
@@ -421,7 +421,7 @@ impl Atlas {
                     crate::ui_polish::resizable_section_state(
                         ui,
                         "map-object-data",
-                        "Object data",
+                        "Object Data",
                         crate::ui_polish::SECTION_HEIGHT_LG,
                         crate::ui_polish::SECTION_MIN_HEIGHT,
                         true,
@@ -439,7 +439,7 @@ impl Atlas {
                     crate::ui_polish::resizable_section_state(
                         ui,
                         "map-marker-colors",
-                        "Marker colours",
+                        "Marker Colours",
                         crate::ui_polish::SECTION_HEIGHT_MD,
                         crate::ui_polish::SECTION_MIN_HEIGHT,
                         false,
@@ -467,7 +467,7 @@ impl Atlas {
                     crate::ui_polish::resizable_section_state(
                         ui,
                         "map-biome-legend",
-                        "Biome legend",
+                        "Biome Legend",
                         crate::ui_polish::SECTION_HEIGHT_MD,
                         crate::ui_polish::SECTION_MIN_HEIGHT,
                         false,
@@ -1175,7 +1175,7 @@ impl Atlas {
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some((viewer, _)) = terrain_view.as_mut()
-                        && ui.button("Export map PNG").clicked()
+                        && ui.button("Export Map PNG").clicked()
                     {
                         viewer.request_export(self);
                     }
@@ -1193,7 +1193,7 @@ impl Atlas {
                         .on_hover_text(status);
                     });
                 });
-                if !self.terrain_lod
+                if (!self.terrain_lod || self.terrain_colours)
                     && let Some((viewer, _)) = terrain_view.as_ref()
                     && !viewer.detail_status().is_empty()
                 {

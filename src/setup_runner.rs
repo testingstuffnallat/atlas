@@ -36,11 +36,11 @@ pub(super) enum ImportMode {
 impl ImportMode {
     pub(super) fn title(&self) -> &'static str {
         match self {
-            Self::Profile(_) => "Map imports",
-            Self::Section(_) => "Import data",
-            Self::Full => "Set up Atlas",
-            Self::Encyclopedia => "Import encyclopedia",
-            Self::Crafting => "Import crafting recipes",
+            Self::Profile(_) => "Map Imports",
+            Self::Section(_) => "Import Data",
+            Self::Full => "Set Up Atlas",
+            Self::Encyclopedia => "Import Encyclopedia",
+            Self::Crafting => "Import Crafting Recipes",
             Self::Events => "Import radio messages and events",
         }
     }

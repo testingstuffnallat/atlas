@@ -1184,13 +1184,13 @@ impl Atlas {
         crate::ui_polish::resizable_section_state(
             ui,
             "map-type-filters",
-            "Type filters",
+            "Object Filters",
             crate::ui_polish::SECTION_HEIGHT_MD,
             crate::ui_polish::SECTION_MIN_HEIGHT,
             false,
             None,
             |ui| {
-                if ui.button("Clear filters").clicked() {
+                if ui.button("Clear Filters").clicked() {
                     self.filters.selected.clear();
                     self.dirty = true;
                     self.inventory_layer = usize::MAX;
@@ -1289,7 +1289,7 @@ impl Atlas {
         }
     }
     pub(crate) fn tech_panel(&mut self, ui: &mut egui::Ui) {
-        egui::CollapsingHeader::new("Technical details")
+        egui::CollapsingHeader::new("Technical Details")
             .default_open(false)
             .show(ui, |ui| {
                 if self.inspect_entity.is_none()
@@ -1300,7 +1300,7 @@ impl Atlas {
                     for (key, value) in &site.properties {
                         ui.label(format!("{key}: {value}"));
                     }
-                    if self.names.show_paths {ui.collapsing("Object identifiers", |ui| {
+                    if self.names.show_paths {ui.collapsing("Object Identifiers", |ui| {
                         ui.label(egui::RichText::new(&site.prefab).small().weak());
                     });}
                     return;
@@ -1387,7 +1387,7 @@ impl Atlas {
                 if let Some(site) = self.overlays.sites.iter().find(|site| site.prefab == e.prefab) {
                     for (key, value) in &site.properties { ui.label(format!("{key}: {value}")); }
                 }
-                if self.names.show_prefab || self.names.show_paths {ui.collapsing("Object identifiers",|ui| {
+                if self.names.show_prefab || self.names.show_paths {ui.collapsing("Object Identifiers",|ui| {
                     if self.names.show_paths {ui.label(egui::RichText::new(&e.prefab).small().weak());}
                     if self.names.show_prefab {ui.label(egui::RichText::new(&e.id).small().weak());}
                 });}
@@ -1403,18 +1403,18 @@ impl Atlas {
             crate::ui_polish::coordinates(ui, [x, y, z]);
             let key = site.visit_key();
             let mut seen = self.visited.contains(&key);
-            if ui.checkbox(&mut seen, "Visited / collected").changed() {
+            if ui.checkbox(&mut seen, "Visited / Collected").changed() {
                 if seen {
                     self.visited.insert(key);
                 } else {
                     self.visited.remove(&key);
                 }
             }
-            if ui.button("Copy coordinates").clicked() {
+            if ui.button("Copy Coordinates").clicked() {
                 ui.ctx().copy_text(format!("{x:.1} {y:.1} {z:.1}"));
             }
             if self.names.show_paths {
-                ui.collapsing("Technical details", |ui| {
+                ui.collapsing("Technical Details", |ui| {
                     ui.label(egui::RichText::new(&site.source).small().weak());
                     ui.label(egui::RichText::new(&site.prefab).small().weak());
                 });
@@ -1498,7 +1498,7 @@ impl Atlas {
                 }
             }
             if self.names.show_prefab {
-                ui.collapsing("Technical details", |ui| {
+                ui.collapsing("Technical Details", |ui| {
                     if let Some(id) = object["id"].as_str() {
                         ui.label(format!("Object ID: {id}"));
                     }
@@ -1516,7 +1516,7 @@ impl Atlas {
                 .and_then(|v| v["slots"].as_array())
                 .and_then(|v| v.get(i))
         {
-            ui.heading("Loaded possible slot");
+            ui.heading("Loaded Possible Slot");
             ui.label(format!(
                 "Slot type {}, biome {}",
                 slot["slot_type"], slot["biome"]
@@ -1546,7 +1546,7 @@ impl Atlas {
             }
             Pick::Slot(i) => {
                 let s = self.slots[i];
-                ui.heading("Possible spawn slot");
+                ui.heading("Possible Spawn Slot");
                 ui.label(
                     self.meta
                         .slot_biomes
@@ -1570,19 +1570,19 @@ impl Atlas {
         };
         crate::ui_polish::coordinates(ui, pos);
         let mut seen = self.visited.contains(&key);
-        if ui.checkbox(&mut seen, "Visited / collected").changed() {
+        if ui.checkbox(&mut seen, "Visited / Collected").changed() {
             if seen {
                 self.visited.insert(key);
             } else {
                 self.visited.remove(&key);
             }
         }
-        if ui.button("Copy coordinates").clicked() {
+        if ui.button("Copy Coordinates").clicked() {
             ui.ctx()
                 .copy_text(format!("{:.1} {:.1} {:.1}", pos[0], pos[1], pos[2]));
         }
         if self.names.show_paths {
-            ui.collapsing("Technical details", |ui| {
+            ui.collapsing("Technical Details", |ui| {
                 ui.label(
                     egui::RichText::new(format!("Build18/{}", self.meta.sources[source]))
                         .small()

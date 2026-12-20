@@ -547,7 +547,8 @@ for line in sys.stdin:
                 side_effect=self.launch_scripts(args.depth_rasterizer),
             ):
                 with self.assertRaisesRegex(
-                    RuntimeError, "Terrain helper failed|exited before"
+                    RuntimeError,
+                    "Terrain helper failed|exited before|stopped accepting batches",
                 ):
                     extract(args)
             self.assertEqual(list(args.work.iterdir()), [])

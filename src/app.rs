@@ -496,6 +496,12 @@ impl DistributionApp {
                     Ok(()) => {
                         self.map_error = None;
                         self.atlas = Some(Atlas::from_context(ctx));
+                        // A fresh Atlas starts on the core root while the
+                        // viewer may still point at the selected profile;
+                        // re-apply the selection so the terrain toggle
+                        // availability and rendering read the same root.
+                        let selected = self.selected_map_profile.clone();
+                        self.select_profile(ctx, &selected);
                     }
                     Err(error) => self.map_error = Some(error),
                 }
@@ -540,15 +546,19 @@ impl DistributionApp {
             self.map_choices = Some(
                 map_imports::available(&storage::data_dir())
                     .into_iter()
-                    .filter(|s| s.id != "legacy")
+                    // Keep the core map selectable when it has a mesh;
+                    // hiding it made its terrain textures unreachable
+                    // once a texture-less profile existed.
+                    .filter(|s| s.id != "legacy" || s.mesh_ready)
                     .collect(),
             );
         }
         let choices = self.map_choices.clone().unwrap_or_default();
         let mut selected = self.selected_map_profile.clone();
         {
-            ui.weak("Map import");
+            ui.weak("Map Import");
             if selected == "legacy"
+                && !choices.iter().any(|s| s.id == "legacy")
                 && let Some(first) = choices.first()
             {
                 selected = first.id.clone();
@@ -557,7 +567,7 @@ impl DistributionApp {
                 .iter()
                 .find(|s| s.id == selected)
                 .map(|s| s.label.as_str())
-                .unwrap_or("No map imports");
+                .unwrap_or("No Map Imports");
             egui::ComboBox::from_id_salt("selected_map_profile")
                 .selected_text(label)
                 .show_ui(ui, |ui| {
@@ -568,7 +578,7 @@ impl DistributionApp {
             if let Some(error) = &self.map_error {
                 crate::ui_polish::error_label(ui, error);
             }
-            if ui.button("Manage map imports").clicked() {
+            if ui.button("Manage Map Imports").clicked() {
                 self.screen = AppScreen::GameData;
             }
         }
@@ -598,7 +608,7 @@ impl DistributionApp {
                     // Panel toggles and Fit map pinned to the right of
                     // the same toolbar row (was a separate third bar).
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Fit map").clicked() {
+                        if ui.button("Fit Map").clicked() {
                             atlas.center = [0.0, 0.0];
                             atlas.zoom = 1.0;
                             self.map3d.reset();
@@ -679,7 +689,7 @@ impl DistributionApp {
                 crate::ui_polish::resizable_section_state(
                     ui,
                     "settings-mcp",
-                    "AI control (MCP)",
+                    "AI Control (MCP)",
                     crate::ui_polish::SECTION_HEIGHT_SM,
                     crate::ui_polish::SECTION_MIN_HEIGHT,
                     false,
@@ -717,7 +727,7 @@ impl DistributionApp {
                 crate::ui_polish::resizable_section_state(
                     ui,
                     "settings-storage",
-                    "Import data storage",
+                    "Import Data Storage",
                     crate::ui_polish::SECTION_HEIGHT_MD,
                     crate::ui_polish::SECTION_MIN_HEIGHT,
                     false,
@@ -738,17 +748,17 @@ impl DistributionApp {
                         crate::ui_polish::slider(
                             ui,
                             egui::Slider::new(&mut self.marker_scale, 0.5..=3.0)
-                                .text("Map marker size")
+                                .text("Map Marker Size")
                                 .suffix("×"),
-                            "Map marker size",
+                            "Map Marker Size",
                             "3.00×",
                         );
                         if crate::ui_polish::slider(
                             ui,
                             egui::Slider::new(&mut self.text_size, 14.0..=26.0)
                                 .step_by(1.0)
-                                .text("Text size"),
-                            "Text size",
+                                .text("Text Size"),
+                            "Text Size",
                             "26",
                         )
                         .changed()
@@ -760,15 +770,15 @@ impl DistributionApp {
                 crate::ui_polish::resizable_section_state(
                     ui,
                     "settings-object-info",
-                    "Object information",
+                    "Object Information",
                     crate::ui_polish::SECTION_HEIGHT_SM,
                     crate::ui_polish::SECTION_MIN_HEIGHT,
                     false,
                     sections_open,
                     |ui| {
-                        ui.checkbox(&mut self.display.tech_name, "Show internal name");
-                        ui.checkbox(&mut self.display.tech_id, "Show internal ID");
-                        ui.checkbox(&mut self.display.prefab_info, "Show prefab information");
+                        ui.checkbox(&mut self.display.tech_name, "Show Internal Name");
+                        ui.checkbox(&mut self.display.tech_id, "Show Internal ID");
+                        ui.checkbox(&mut self.display.prefab_info, "Show Prefab Information");
                         ui.checkbox(&mut self.display.file_paths, "Show object file paths");
                     },
                 );
@@ -813,11 +823,11 @@ impl DistributionApp {
                         ui.label("Base Planning: large-room partitions are currently disabled.");
                         if game_profile::active() == game_profile::Game::Subnautica {
                             ui.checkbox(&mut self.unfinished.map_3d, "3D Map");
-                            ui.checkbox(&mut self.unfinished.object_renders, "Object renders");
+                            ui.checkbox(&mut self.unfinished.object_renders, "Object Renders");
                         }
-                        ui.checkbox(&mut self.unfinished.alien_arches, "Alien arches");
+                        ui.checkbox(&mut self.unfinished.alien_arches, "Alien Arches");
                         if ui
-                            .checkbox(&mut self.unfinished.mcp, "AI control (MCP)")
+                            .checkbox(&mut self.unfinished.mcp, "AI Control (MCP)")
                             .changed()
                             && !self.unfinished.mcp
                         {
@@ -959,7 +969,7 @@ impl DistributionApp {
                     if game_profile::active() == game_profile::Game::Subnautica {
                         self.navigation_tab(ui, AppScreen::Saves, "Saves");
                     }
-                    self.navigation_tab(ui, AppScreen::GameData, "Import data");
+                    self.navigation_tab(ui, AppScreen::GameData, "Import Data");
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         for (screen, name) in
                             primary_tabs(game_profile::active(), self.unfinished.map_3d)
@@ -1195,7 +1205,7 @@ impl eframe::App for DistributionApp {
                             if let Some(error) = &self.map_error {
                                 ui.label(error);
                             }
-                            if ui.button("Open import data").clicked() {
+                            if ui.button("Open Import Data").clicked() {
                                 self.screen = AppScreen::GameData;
                             }
                         }

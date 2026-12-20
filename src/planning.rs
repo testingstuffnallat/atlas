@@ -351,7 +351,7 @@ impl Tools {
                 ui,
                 match page {
                     ToolPage::Blueprints => "Blueprints",
-                    ToolPage::Fuel => "Reactor fuel",
+                    ToolPage::Fuel => "Reactor Fuel",
                 },
             );
             if let Some(error) = &reference.error {
@@ -610,7 +610,7 @@ impl Tools {
                             .range(0.0..=100000.)
                             .speed(0.05),
                     );
-                    if ui.button("Use base plan").clicked() {
+                    if ui.button("Use Base Plan").clicked() {
                         self.load = base_load as f64;
                     }
                     ui.label("Hours");
@@ -668,7 +668,7 @@ impl Tools {
                 ui.add_space(10.);
                 crate::ui_polish::stat_grid(ui, "fuel-statistics", |ui| {
                     for (name, value) in [
-                        ("Energy per item", crate::format::power(*energy)),
+                        ("Energy per Item", crate::format::power(*energy)),
                         (
                             "Duration",
                             crate::format::duration_seconds(self.hours * 3600.),
@@ -728,7 +728,7 @@ fn blueprint_ui(
     action: &mut Option<Action>,
 ) {
     if !seen.insert(tech.into()) {
-        ui.weak("Prerequisite cycle");
+        ui.weak("Prerequisite Cycle");
         return;
     }
     let known = data.known(save, tech);
@@ -757,14 +757,14 @@ fn blueprint_ui(
                             data.name(source),
                             route.seconds.unwrap_or(0.)
                         ));
-                        if ui.button("Find on map".to_owned()).clicked() {
+                        if ui.button("Find on Map".to_owned()).clicked() {
                             *action = Some(Action::Map(source.into()));
                         }
                     }
                     "analysis" => {
                         let source = route.tech.as_str();
                         ui.label(format!("Acquire / analyse {}", data.name(source)));
-                        if ui.button("Find on map").clicked() {
+                        if ui.button("Find on Map").clicked() {
                             *action = Some(Action::Map(source.into()));
                         }
                     }
@@ -773,7 +773,7 @@ fn blueprint_ui(
                             "Find data box: {}",
                             route.name.as_deref().unwrap_or("Data box")
                         ));
-                        if ui.button("Find on map").clicked() {
+                        if ui.button("Find on Map").clicked() {
                             *action = Some(Action::Map(format!("site:{}", route.id.as_str())));
                         }
                     }
@@ -895,13 +895,13 @@ impl MapTools {
                 ui.weak("Import the Tools section in Import data.");
                 return;
             }
-            ui.checkbox(&mut self.enabled, "Show scanner coverage");
+            ui.checkbox(&mut self.enabled, "Show Scanner Coverage");
             if ui.button("Place scanner on map").clicked() {
                 self.placing = true;
             }
             if self.placing {
                 ui.label("Click a position on the 2D map.");
-                if ui.button("Cancel placement").clicked() {
+                if ui.button("Cancel Placement").clicked() {
                     self.placing = false
                 }
             }
@@ -1049,7 +1049,7 @@ impl MapTools {
             ));
         });
         egui::CollapsingHeader::new("Temperature").show(ui,|ui|{
-   ui.checkbox(&mut self.temperature,"Temperature overlay")
+   ui.checkbox(&mut self.temperature,"Temperature Overlay")
        .on_hover_text("Estimated water temperature at this layer's terrain height. Local heat sources and Perlin variation are excluded.");
    crate::ui_polish::slider(ui, egui::Slider::new(&mut self.hour,0.0..=24.).text("Time of day"), "Time of day", "24.00");
    crate::ui_polish::slider(ui, egui::Slider::new(&mut self.opacity,0.1..=0.9).text("Opacity"), "Opacity", "0.90");

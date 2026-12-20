@@ -239,12 +239,24 @@ fn saved_selection() -> (
                 .unwrap_or_default()
         };
         let maps = pick("maps");
-        let textures: std::collections::BTreeSet<String> =
+        let mut textures: std::collections::BTreeSet<String> =
             pick("textures").intersection(&maps).cloned().collect();
+        // Selections saved before the Below Zero texture default existed
+        // carry no version and an empty texture set the user never chose;
+        // migrate those once. Versioned saves respect an empty set.
+        if saved["version"].as_u64().unwrap_or(0) < 2
+            && crate::game_profile::active() == crate::game_profile::Game::BelowZero
+            && textures.is_empty()
+        {
+            textures = maps.clone();
+        }
         return (maps, textures);
     }
     if crate::game_profile::active() == crate::game_profile::Game::BelowZero {
-        (["full-4m".into()].into_iter().collect(), Default::default())
+        (
+            ["full-4m".into()].into_iter().collect(),
+            ["full-4m".into()].into_iter().collect(),
+        )
     } else {
         (
             ["mini2-2m".into()].into_iter().collect(),
@@ -367,6 +379,7 @@ impl Setup {
         crate::persistence::save(
             &crate::game_profile::state_dir().join("setup-selection.json"),
             &serde_json::json!({
+                "version": 2,
                 "maps": self.setup_maps,
                 "textures": self.setup_textures,
             }),
@@ -403,6 +416,7 @@ impl Setup {
                         crate::persistence::save(
                             &crate::game_profile::state_dir().join("setup-selection.json"),
                             &serde_json::json!({
+                                "version": 2,
                                 "maps": self.setup_maps,
                                 "textures": self.setup_textures,
                             }),
@@ -670,7 +684,7 @@ impl Setup {
         let steps = self.steps();
         let done = steps.iter().filter(|(_, state, _)| state == "done").count();
         ui.horizontal(|ui| {
-            ui.strong("Overall import");
+            ui.strong("Overall Import");
             if !steps.is_empty() {
                 ui.weak(format!(
                     "step {} of {}",
@@ -769,14 +783,14 @@ impl Setup {
     /// Log fills whatever vertical space remains; sticks to the newest line.
     fn log_ui(&self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            ui.strong("Import log");
+            ui.strong("Import Log");
             if ui.small_button("Copy").clicked() {
                 ui.ctx().copy_text(self.full_log_text());
             }
-            if ui.small_button("Copy path").clicked() {
+            if ui.small_button("Copy Path").clicked() {
                 ui.ctx().copy_text(self.log_file.display().to_string());
             }
-            if ui.small_button("Open log folder").clicked() {
+            if ui.small_button("Open Log Folder").clicked() {
                 open_folder(self.log_file.parent().unwrap_or(&self.log_file));
             }
         });
@@ -960,7 +974,7 @@ impl Setup {
                     if matches!(self.mode, ImportMode::Full) {
                         ui.separator(); ui.strong("Maps");
                         ui.weak("Select one or more meshes. Textures are optional and require the matching mesh.");
-                        for (source, heading) in [("mini2", "Mini2"), ("full", "Full mesh")] {
+                        for (source, heading) in [("mini2", "Mini2"), ("full", "Full Mesh")] {
                             if crate::game_profile::active() == crate::game_profile::Game::BelowZero && source == "mini2" { continue; }
                             ui.label(heading);
                             for option in crate::map_imports::options().into_iter().filter(|o| o.source == source) {
@@ -983,7 +997,7 @@ impl Setup {
                                 ui.weak(crate::estimates::range(bytes, time));
                             }
                         }
-                        ui.separator(); ui.strong("Other data");
+                        ui.separator(); ui.strong("Other Data");
                         for (key, label) in [("encyclopedia", "Encyclopedia entries, images, models and textures"),
                             ("crafting", "Crafting recipes and icons"), ("base-planner", "Base Planning catalogue, rules and models"), ("planning", "Blueprint, scanner, temperature and fuel rules"), ("field-guide", "Farming, food and resource renewal"), ("aurora-models", "Aurora models and textures"), ("base-models", "Alien and Degasi base models"), ("object-models", "Wreck, lifepod and static prop models"), ("event-entries", "Events and radio message entries"), ("audio", "Event/radio audio and music")] {
                             if crate::game_profile::active() == crate::game_profile::Game::BelowZero && matches!(key, "aurora-models" | "base-models" | "object-models") { continue; }
@@ -999,10 +1013,10 @@ impl Setup {
                         crate::ui_polish::labelled_combo_box(
                             ui,
                             "Terrain source",
-                            if self.terrain_full { "Full-resolution terrain" } else { "Scanner mesh (Mini2)" },
+                            if self.terrain_full { "Full-Resolution Terrain" } else { "Scanner Mesh (Mini2)" },
                             |ui| {
-                                if crate::game_profile::active() == crate::game_profile::Game::Subnautica { ui.selectable_value(&mut self.terrain_full, false, "Scanner mesh (Mini2)"); }
-                                ui.selectable_value(&mut self.terrain_full, true, "Full-resolution terrain");
+                                if crate::game_profile::active() == crate::game_profile::Game::Subnautica { ui.selectable_value(&mut self.terrain_full, false, "Scanner Mesh (Mini2)"); }
+                                ui.selectable_value(&mut self.terrain_full, true, "Full-Resolution Terrain");
                             });
                         if !matches!(&self.mode, ImportMode::Section(key) if key == "mesh3d") {
                         crate::ui_polish::labelled_combo_box(
@@ -1032,7 +1046,7 @@ impl Setup {
                         },
                         " plus Python packages)"
                     ));
-                    ui.collapsing("Tool locations", |ui| {
+                    ui.collapsing("Tool Locations", |ui| {
                         ui.label("Leave AssetStudio and .NET blank to use the private tools cache or an installed runtime.");
                         // Explicit measured label column, not a Grid:
                         // grid columns bootstrap from the previous
@@ -1051,7 +1065,7 @@ impl Setup {
                     let action = match &self.mode {
                         ImportMode::Profile(request) if request.action == "delete" => "Delete selected map data",
                         ImportMode::Profile(_) => "Start selected map import",
-                        _ => "Import data",
+                        _ => "Import Data",
                     };
                     if let ImportMode::Profile(request) = &self.mode {
                         let label = crate::map_imports::options().into_iter().find(|o| o.id == request.id).map(|o| o.label).unwrap_or_else(|| "All map imports".into());
@@ -1348,8 +1362,8 @@ fn step_label(name: &str) -> String {
         }
         "extract_tech_info.py" => "Tech information",
         "build_entity_identifiers.py" => "Entity identifiers",
-        "extract_full_terrain.py" => "Full-resolution terrain",
-        "build_small_caves.py" => "Small caves",
+        "extract_full_terrain.py" => "Full-Resolution Terrain",
+        "build_small_caves.py" => "Small Caves",
         "extract_world_features.py" => "World features",
         "extract_startmask.py" => "Lifepod area",
         "extract_aurora_shape.py" | "extract_aurora_hazards.py" => "Aurora",
@@ -1427,11 +1441,11 @@ mod progress_tests {
                 .unwrap_or_else(|| panic!("missing {name}: {texts:?}"))
         };
         // Hierarchy: overall, then active steps, then current operation, then log.
-        let overall = find("Overall import").1;
+        let overall = find("Overall Import").1;
         let encyclopedia = find("Encyclopedia entries").1;
         let recipes = find("Crafting recipes").1;
         let operation = find("Current operation").1;
-        let log = find("Import log").1;
+        let log = find("Import Log").1;
         assert!(overall.y < encyclopedia.y && encyclopedia.y < recipes.y);
         assert!(recipes.y < operation.y && operation.y < log.y);
         assert!(texts.iter().any(|(t, _, _)| t.contains("1 step complete")));
@@ -1488,7 +1502,7 @@ mod progress_tests {
             })
             .collect();
         for name in [
-            "Overall import",
+            "Overall Import",
             "Preparing…",
             "Current operation",
             "Working…",
@@ -1677,7 +1691,7 @@ print(json.dumps({"event":"timing","message":"Total importer time: 12m 34s"}))
                 .any(|t| t.contains("latest 1000 of 1500 lines")),
             "{texts:?}"
         );
-        assert!(texts.iter().any(|t| t == "Open log folder"));
+        assert!(texts.iter().any(|t| t == "Open Log Folder"));
         let _ = std::fs::remove_file(&path);
     }
 

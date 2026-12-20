@@ -56,7 +56,7 @@ pub fn options() -> Vec<OptionRecord> {
 pub fn statuses(root: &Path) -> Vec<Status> {
     let mut statuses = vec![Status {
         id: "legacy".into(),
-        label: "Existing map".into(),
+        label: "Existing Map".into(),
         source: "legacy".into(),
         mesh_ready: root.join("mesh3d/index.json").is_file(),
         textures_ready: root.join("terrain-colours/index.json").is_file(),
@@ -118,7 +118,7 @@ pub fn panel(ui: &mut egui::Ui, root: &Path, busy: bool) -> Option<Request> {
             .ctx()
             .data_mut(|data| data.get_temp::<bool>(background_id))
             .unwrap_or(false);
-        ui.checkbox(&mut background, "Import in background").on_hover_text("Queue imports using the last selected Subnautica installation. Continue using any tab while they run.");
+        ui.checkbox(&mut background, "Import in Background").on_hover_text("Queue imports using the last selected Subnautica installation. Continue using any tab while they run.");
         ui.ctx()
             .data_mut(|data| data.insert_temp(background_id, background));
         let part_id = ui.id().with("map_import_global_part");
@@ -143,8 +143,8 @@ pub fn panel(ui: &mut egui::Ui, root: &Path, busy: bool) -> Option<Request> {
                     }
                 });
             for (action, label) in [
-                ("import", "Import all missing"),
-                ("reimport", "Reimport all"),
+                ("import", "Import All Missing"),
+                ("reimport", "Reimport All"),
                 ("delete", "Delete all\u{2026}"),
             ] {
                 let button = if action == "delete" {
@@ -190,7 +190,7 @@ pub fn panel(ui: &mut egui::Ui, root: &Path, busy: bool) -> Option<Request> {
                 for (width, title) in
                     widths
                         .into_iter()
-                        .zip(["Source / detail", "Mesh", "Textures", "Saved size"])
+                        .zip(["Source / Detail", "Mesh", "Textures", "Saved Size"])
                 {
                     crate::ui_polish::left_label(ui, width, egui::RichText::new(title).strong());
                 }

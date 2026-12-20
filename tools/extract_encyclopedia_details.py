@@ -321,7 +321,7 @@ def build(
                 {
                     "id": key,
                     "title": names.get(tech, human(tech)),
-                    "category": ["Game reference", category],
+                    "category": ["Game Reference", category],
                     "body": "",
                     "image": None,
                 }

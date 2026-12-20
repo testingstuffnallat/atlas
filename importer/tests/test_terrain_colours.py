@@ -19,13 +19,13 @@ class TerrainColourTests(unittest.TestCase):
         (root / "terrain-colours").mkdir()
         mesh = b"ATLAS3D1" + struct.pack("<II6f6f3I", 1, 3, *([0.0] * 12), 0, 0, 0)
         (root / "mesh3d/terrain.bin").write_bytes(mesh)
-        (root / "terrain-colours/vertex-types.bin").write_bytes(b"\0")
+        (root / "terrain-colours/vertex-types.bin").write_bytes(b"\1")
         index = dict(
             version=1,
             vertex_count=1,
             index_count=3,
             source_mesh_sha256=hashlib.sha256(mesh).hexdigest(),
-            materials=[dict(type=0)],
+            materials=[dict(type=0), dict(type=1)],
         )
         (root / "terrain-colours/index.json").write_text(json.dumps(index))
         return index
@@ -39,6 +39,14 @@ class TerrainColourTests(unittest.TestCase):
             struct.pack_into("<f", mesh, 40, 1.0)
             (root / "mesh3d/terrain.bin").write_bytes(mesh)
             with self.assertRaisesRegex(ValueError, "another mesh"):
+                validate_terrain_colours(root)
+
+    def test_rejects_all_unavailable_material_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.fixture(root)
+            (root / "terrain-colours/vertex-types.bin").write_bytes(b"\0")
+            with self.assertRaisesRegex(ValueError, "no material data"):
                 validate_terrain_colours(root)
 
     def test_texture_path_must_stay_inside_media_directory(self):

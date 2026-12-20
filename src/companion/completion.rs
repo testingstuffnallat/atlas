@@ -20,11 +20,11 @@ impl Dashboard {
     ) {
         ui.horizontal_wrapped(|ui| {
             for group in [
-                "PDA entries",
+                "PDA Entries",
                 "Blueprints",
                 "Story & radio",
                 "PDAs",
-                "Data boxes",
+                "Data Boxes",
             ] {
                 ui.selectable_value(&mut self.completion_group, group.into(), group);
             }
@@ -32,13 +32,13 @@ impl Dashboard {
         if save.is_none() {
             ui.weak("Load a save for recorded progress, or mark items manually.");
         }
-        if matches!(self.completion_group.as_str(), "PDA entries" | "Blueprints") {
-            ui.checkbox(&mut self.include_unknown,"Include unverified entries").on_hover_text("Includes database records without a recovered unlock route or active crafting recipe. Some may be unused.");
+        if matches!(self.completion_group.as_str(), "PDA Entries" | "Blueprints") {
+            ui.checkbox(&mut self.include_unknown,"Include Unverified Entries").on_hover_text("Includes database records without a recovered unlock route or active crafting recipe. Some may be unused.");
         }
         let group = self.completion_group.clone();
         let mut rows = Vec::new();
         match group.as_str() {
-            "PDA entries" => {
+            "PDA Entries" => {
                 for e in &data.entries {
                     let id = label(e, "id");
                     let recorded =
@@ -150,7 +150,7 @@ impl Dashboard {
         }
         if rows.is_empty() {
             if !self.include_unknown
-                && ((group == "PDA entries" && !data.entries.is_empty())
+                && ((group == "PDA Entries" && !data.entries.is_empty())
                     || (group == "Blueprints" && !rules.blueprints.is_empty()))
             {
                 ui.weak("No verified routes are available. Include unverified entries or import Encyclopedia statistics and crafting recipes.");
@@ -160,7 +160,7 @@ impl Dashboard {
                 ui,
                 "Import this reference data to start tracking.",
                 match group.as_str() {
-                    "PDA entries" => "encyclopedia-entries",
+                    "PDA Entries" => "encyclopedia-entries",
                     "Blueprints" => "planning",
                     "Story & radio" => "event-entries",
                     _ => "sites",
@@ -180,7 +180,7 @@ impl Dashboard {
             ui,
             &[
                 ("Recorded", recorded.to_string()),
-                ("Manually marked", marked.to_string()),
+                ("Manually Marked", marked.to_string()),
                 ("Remaining", (total - done).to_string()),
             ],
         );
@@ -192,7 +192,7 @@ impl Dashboard {
             crate::ui_polish::BAR_HEIGHT,
             Some(ACCENT),
         );
-        ui.horizontal(|ui|{ui.checkbox(&mut self.only_missing,"Show remaining only");if group=="Data boxes"{ui.weak("Visited checkmarks are manual; an unlocked blueprint does not prove a particular box was opened.");}});
+        ui.horizontal(|ui|{ui.checkbox(&mut self.only_missing,"Show Remaining Only");if group=="Data Boxes"{ui.weak("Visited checkmarks are manual; an unlocked blueprint does not prove a particular box was opened.");}});
         self.search(ui, "Search progress…");
         let query = crate::ui_polish::normalised_query(&self.search);
         let searching = !query.is_empty();
@@ -329,7 +329,7 @@ impl Dashboard {
                                         if (row.position.is_some() || row.tech.is_some())
                                             && ui
                                                 .small_button("Map")
-                                                .on_hover_text("Find on map")
+                                                .on_hover_text("Find on Map")
                                                 .clicked()
                                         {
                                             *action = Some(Action::Map {

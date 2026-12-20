@@ -224,12 +224,12 @@ impl View {
     }
     pub fn controls(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Reset view").clicked() {
+            if ui.button("Reset View").clicked() {
                 self.reset();
             }
             let mut first = self.camera.first_person;
             ui.selectable_value(&mut first, false, "Orbit");
-            ui.selectable_value(&mut first, true, "First person");
+            ui.selectable_value(&mut first, true, "First Person");
             if first != self.camera.first_person {
                 self.camera.set_first_person(first);
             }
@@ -279,7 +279,7 @@ impl View {
                         ("Right / middle drag, Orbit", "Pan the camera"),
                         ("Shift + left drag, Orbit", "Pan the camera"),
                         ("Mouse wheel, Orbit", "Zoom in / out"),
-                        ("Left drag, First person", "Look around"),
+                        ("Left drag, First person", "Look Around"),
                         (
                             "W / A / S / D",
                             "Move the camera forward / left / back / right",

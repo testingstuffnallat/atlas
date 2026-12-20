@@ -127,7 +127,7 @@ mod tests {
                         "~10s remaining",
                         |ui| {
                             ui.button("Cancel").clicked();
-                            ui.button("View queue").clicked();
+                            ui.button("View Queue").clicked();
                         },
                     );
                 });
@@ -147,7 +147,7 @@ mod tests {
         let progress = find("50%");
         let info = find("Map detail information");
         let eta = find("~10s remaining");
-        let view = find("View queue");
+        let view = find("View Queue");
         let cancel = find("Cancel");
         assert!(
             status.x < progress.x

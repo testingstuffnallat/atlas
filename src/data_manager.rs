@@ -124,8 +124,8 @@ impl Snapshot {
             .and_then(|manifest| manifest.terrain)
             .and_then(|terrain| {
                 let source = match terrain.source.as_deref() {
-                    Some("CompiledOctreesCache/LOD0") => "Full-resolution terrain",
-                    Some("WorldMeshes/Mini2") => "Scanner mesh (Mini2)",
+                    Some("CompiledOctreesCache/LOD0") => "Full-Resolution Terrain",
+                    Some("WorldMeshes/Mini2") => "Scanner Mesh (Mini2)",
                     _ => "Terrain",
                 };
                 terrain
@@ -351,12 +351,12 @@ impl Manager {
         self.refresh_status(ctx, root);
         let mut action = None;
         egui::CentralPanel::default().show(ctx, |ui| {
-            crate::ui_polish::page_header(ui, "Import data");
+            crate::ui_polish::page_header(ui, "Import Data");
             ui.horizontal(|ui| {
                 ui.weak(root.display().to_string());
                 let refresh = ui.add_enabled(
                     self.status_receiver.is_none(),
-                    egui::Button::new("Refresh sizes"),
+                    egui::Button::new("Refresh Sizes"),
                 );
                 if self.status_receiver.is_some() {
                     refresh
@@ -392,7 +392,7 @@ impl Manager {
             let mut sections_open = None;
             crate::ui_polish::expand_collapse_all(ui, &mut sections_open);
             crate::ui_polish::central_scroll(ui, "import-data-scroll", |ui| {
-                if let Some(a) = self.row(ui, root, "all", "All import data", &[]) {
+                if let Some(a) = self.row(ui, root, "all", "All Import Data", &[]) {
                     action = Some(a)
                 }
                 // Display names match the tabs; internal group names
@@ -416,7 +416,7 @@ impl Manager {
                         sections_open,
                         |ui| {
                             let key = group.to_lowercase();
-                            if let Some(a) = self.row(ui, root, &key, "Entire section", &[]) {
+                            if let Some(a) = self.row(ui, root, &key, "Entire Section", &[]) {
                                 action = Some(a)
                             }
                             for part in parts().into_iter().filter(|p| p.group == group) {
@@ -432,7 +432,7 @@ impl Manager {
                         crate::ui_polish::resizable_section_state(
                             ui,
                             "game-data-map-imports",
-                            "Map imports",
+                            "Map Imports",
                             crate::ui_polish::SECTION_HEIGHT_LG,
                             crate::ui_polish::SECTION_MIN_HEIGHT,
                             true,
@@ -454,7 +454,7 @@ impl Manager {
    ui.label(format!("Delete {label} ({})?",amount(self.cached_status(root,&key).1)));ui.label("Saved plans, markers and checklists are kept.");
    if affects_map(&key){ui.label("The map will be unavailable until its missing sections are imported again.");}
    ui.horizontal(|ui|{if ui.button("Cancel").clicked(){self.confirm=None;}
-let delete=ui.add_enabled(!self.imports_busy, crate::ui_polish::danger_button("Delete data"));if self.imports_busy{delete.on_disabled_hover_text("Wait for the current import to finish.");}else if delete.clicked(){self.confirm=None;action=Some(Action::Delete(key));}});
+let delete=ui.add_enabled(!self.imports_busy, crate::ui_polish::danger_button("Delete Data"));if self.imports_busy{delete.on_disabled_hover_text("Wait for the current import to finish.");}else if delete.clicked(){self.confirm=None;action=Some(Action::Delete(key));}});
   });
         }
         if self.worker.is_some() {
@@ -582,7 +582,7 @@ mod tests {
             output
                 .shapes
                 .iter()
-                .any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="Expand all"))
+                .any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="Expand All"))
         );
         manager.confirm = Some(("recipes".into(), "Recipes".into()));
         let _ = ctx.run(Default::default(), |ctx| {
@@ -595,7 +595,7 @@ mod tests {
             output
                 .shapes
                 .iter()
-                .any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="Delete data"))
+                .any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="Delete Data"))
         );
         assert!(root.join("recipes.json").exists());
         std::fs::remove_dir_all(root).unwrap();
@@ -649,7 +649,7 @@ mod tests {
                 .find(|(text, ..)| text == wanted)
                 .unwrap_or_else(|| panic!("{wanted:?} not rendered: {texts:?}"))
         };
-        // The "All import data" status is a single line starting well
+        // The "All Import Data" status is a single line starting well
         // past the old narrow label column.
         let partial = texts
             .iter()

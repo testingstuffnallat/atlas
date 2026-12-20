@@ -67,7 +67,7 @@ impl Dashboard {
                         .desired_width(ui.available_width()),
                 );
                 ui.weak("One file containing base designs only. No game assets or save data.");
-                metrics(ui, &[("Base pieces", pieces.to_string())]);
+                metrics(ui, &[("Base Pieces", pieces.to_string())]);
             });
             card(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -117,7 +117,7 @@ impl Dashboard {
                     ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 }
                 ui.horizontal(|ui| {
-                    let export = ui.add_enabled(pieces > 0, egui::Button::new("Export base plan"));
+                    let export = ui.add_enabled(pieces > 0, egui::Button::new("Export Base Plan"));
                     if pieces == 0 {
                         export
                             .clone()
@@ -133,7 +133,7 @@ impl Dashboard {
                             },
                         );
                     }
-                    if ui.button("Load plan file").clicked() {
+                    if ui.button("Load Plan File").clicked() {
                         self.read_shared();
                     }
                 });
@@ -147,7 +147,7 @@ impl Dashboard {
                     metrics(
                         ui,
                         &[
-                            ("Base pieces", count("placements")),
+                            ("Base Pieces", count("placements")),
                             ("Interior pieces", count("attachments")),
                         ],
                     );
@@ -157,7 +157,7 @@ impl Dashboard {
                     // Replace current plan paths.
                     ui.horizontal(|ui| {
                         ui.selectable_value(&mut self.replace, false, "Add to current plan");
-                        ui.selectable_value(&mut self.replace, true, "Replace current plan");
+                        ui.selectable_value(&mut self.replace, true, "Replace Current Plan");
                     });
                     if self.replace && self.confirm_replace_base {
                         ui.colored_label(
