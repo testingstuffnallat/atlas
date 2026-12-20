@@ -52,6 +52,10 @@ class MeshDepthTests(unittest.TestCase):
                     self.assertEqual(value, -56)
                 else:
                     self.assertTrue(math.isnan(value))
+                # Each width writes six full depth planes (384 MiB at
+                # 4096); keeping every width until the end needs about
+                # half a gigabyte of temp space for no extra coverage.
+                shutil.rmtree(out)
             result = subprocess.run(
                 [
                     str(binary),

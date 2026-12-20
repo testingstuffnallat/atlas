@@ -314,6 +314,7 @@ fn top_tabs_switch_screens_and_preserve_map_state() {
         events: events::Events::new(std::env::temp_dir().join("atlas-no-events")),
         text_size: 18.0,
         marker_scale: 1.0,
+        show_temperature: false,
         preferences: Default::default(),
         display: Default::default(),
         unfinished: Unfinished {
@@ -681,7 +682,7 @@ fn starts_without_selected_objects_or_overlays() {
     assert!(atlas.selected.is_empty());
     assert!(atlas.visible_objects.is_empty() && atlas.visible_slots.is_empty());
     assert!(atlas.selected_biome.is_none() && atlas.inspect_entity.is_none());
-    assert!(!atlas.start_area && !atlas.lifepods);
+    assert!(!atlas.start_area && !atlas.show_temperature);
     assert!(atlas.aurora_visible && atlas.biome_map);
     assert!(!atlas.biome_borders);
     assert!(atlas.overlays.none_selected());

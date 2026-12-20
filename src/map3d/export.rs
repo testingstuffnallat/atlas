@@ -1171,83 +1171,101 @@ impl Queue {
             let mut cancel_active = false;
             egui::Window::new("PNG export queue")
                 .open(&mut open)
-                .default_width(620.)
+                .resizable(true)
+                // Explicit default height plus scrolling content:
+                // with width only, egui auto-sizes the height to the
+                // full content (preview + queue list), so dragging
+                // the window shorter snapped straight back.
+                .default_size([620., 720.])
+                .min_size([360., 240.])
                 .show(ctx, |ui| {
-                    if let Some(job) = &self.active {
-                        ui.strong("Exporting");
-                        ui.horizontal(|ui| {
-                            ui.label(job.destination.display().to_string());
-                            cancel_active = ui.button("Cancel").clicked();
-                        });
-                        crate::ui_polish::bar_row(
-                            ui,
-                            None,
-                            Some(job.progress),
-                            &format!("{}%", (job.progress.clamp(0., 1.) * 100.) as usize),
-                            crate::ui_polish::BAR_HEIGHT,
-                        );
-                        ui.weak(crate::estimates::remaining(job.started, job.progress));
-                    }
-                    self.preview_ui(ui, ctx);
-                    ui.separator();
-                    ui.strong(format!("{} in queue", self.pending.len()));
-                    crate::ui_polish::bounded_list_scroll(
-                        ui,
-                        "png-export-queue",
-                        Some(crate::ui_polish::scaled_height(ui, 260.)),
-                        |ui| {
-                            for (index, job) in self.pending.iter().enumerate() {
+                    egui::ScrollArea::vertical()
+                        .id_salt("png-export-queue-window")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if let Some(job) = &self.active {
+                                ui.strong("Exporting");
                                 ui.horizontal(|ui| {
-                                    let destination =
-                                        format!("{}. {}", index + 1, job.destination.display());
-                                    let width = (ui.available_width()
-                                        - crate::ui_polish::small_button_width(ui, "Remove")
-                                        - ui.spacing().item_spacing.x)
-                                        .max(60.0);
-                                    crate::ui_polish::truncated_label(
-                                        ui,
-                                        width,
-                                        egui::RichText::new(&destination),
-                                        &destination,
-                                    );
-                                    if ui
-                                        .add(crate::ui_polish::danger_small_button("Remove"))
-                                        .clicked()
-                                    {
-                                        remove = Some(index);
-                                    }
+                                    ui.label(job.destination.display().to_string());
+                                    cancel_active = ui.button("Cancel").clicked();
                                 });
-                                let detail = crate::map_imports::options()
-                                    .into_iter()
-                                    .find(|o| o.id == job.options.profile)
-                                    .map(|o| o.label)
-                                    .unwrap_or_else(|| "Current Map".into());
-                                let layer = if job.layer_name.is_empty() {
-                                    "Map"
-                                } else {
-                                    &job.layer_name
-                                };
-                                ui.weak(format!(
-                                    "{detail}, {layer}, {} sampling",
-                                    scale_label(job.options.sampling_scale)
-                                ));
+                                crate::ui_polish::bar_row(
+                                    ui,
+                                    None,
+                                    Some(job.progress),
+                                    &format!("{}%", (job.progress.clamp(0., 1.) * 100.) as usize),
+                                    crate::ui_polish::BAR_HEIGHT,
+                                );
+                                ui.weak(crate::estimates::remaining(job.started, job.progress));
                             }
-                        },
-                    );
-                    if !self.pending.is_empty()
-                        && ui
-                            .add(crate::ui_polish::danger_button("Clear Waiting Exports"))
-                            .clicked()
-                    {
-                        self.pending.clear();
-                    }
-                    if !self.history.is_empty() {
-                        ui.separator();
-                        ui.strong("Recent Results");
-                        for message in &self.history {
-                            ui.label(message);
-                        }
-                    }
+                            self.preview_ui(ui, ctx);
+                            ui.separator();
+                            ui.strong(format!("{} in queue", self.pending.len()));
+                            crate::ui_polish::bounded_list_scroll(
+                                ui,
+                                "png-export-queue",
+                                Some(crate::ui_polish::scaled_height(ui, 260.)),
+                                |ui| {
+                                    for (index, job) in self.pending.iter().enumerate() {
+                                        ui.horizontal(|ui| {
+                                            let destination = format!(
+                                                "{}. {}",
+                                                index + 1,
+                                                job.destination.display()
+                                            );
+                                            let width = (ui.available_width()
+                                                - crate::ui_polish::small_button_width(
+                                                    ui, "Remove",
+                                                )
+                                                - ui.spacing().item_spacing.x)
+                                                .max(60.0);
+                                            crate::ui_polish::truncated_label(
+                                                ui,
+                                                width,
+                                                egui::RichText::new(&destination),
+                                                &destination,
+                                            );
+                                            if ui
+                                                .add(crate::ui_polish::danger_small_button(
+                                                    "Remove",
+                                                ))
+                                                .clicked()
+                                            {
+                                                remove = Some(index);
+                                            }
+                                        });
+                                        let detail = crate::map_imports::options()
+                                            .into_iter()
+                                            .find(|o| o.id == job.options.profile)
+                                            .map(|o| o.label)
+                                            .unwrap_or_else(|| "Current Map".into());
+                                        let layer = if job.layer_name.is_empty() {
+                                            "Map"
+                                        } else {
+                                            &job.layer_name
+                                        };
+                                        ui.weak(format!(
+                                            "{detail}, {layer}, {} sampling",
+                                            scale_label(job.options.sampling_scale)
+                                        ));
+                                    }
+                                },
+                            );
+                            if !self.pending.is_empty()
+                                && ui
+                                    .add(crate::ui_polish::danger_button("Clear Waiting Exports"))
+                                    .clicked()
+                            {
+                                self.pending.clear();
+                            }
+                            if !self.history.is_empty() {
+                                ui.separator();
+                                ui.strong("Recent Results");
+                                for message in &self.history {
+                                    ui.label(message);
+                                }
+                            }
+                        });
                 });
             self.open = open;
             if let Some(index) = remove {
@@ -1382,6 +1400,7 @@ impl Viewer {
             return;
         }
         self.export_options = Options {
+            grid: atlas.grid,
             biome: atlas.biome_map,
             depth: atlas.depth_view,
             borders: atlas.biome_borders,
@@ -1490,70 +1509,29 @@ impl Viewer {
                         },
                     );
                     ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(&mut self.export_options.grid, "Gridlines (100 m)");
-                        ui.checkbox(&mut self.export_options.subgrid, "Sub-Gridlines (20 m)");
-                        ui.checkbox(&mut self.export_options.biome, "Biome Colour");
-                        ui.checkbox(&mut self.export_options.borders, "Biome Borders");
+                        ui.checkbox(&mut self.export_options.biome, "Biome Map");
+                        ui.checkbox(&mut self.export_options.depth, "Depth Map");
                         ui.checkbox(&mut self.export_options.texture, "Terrain Textures");
-                        ui.checkbox(&mut self.export_options.depth, "Terrain Depth");
-                        ui.checkbox(&mut self.export_options.trim_map_edge, "Trim Map Edge")
-                            .on_hover_text("Cut off terrain texture and mesh outside the world, crater or void edge.");
                         ui.checkbox(&mut self.export_options.smooth_edges, "Smooth Edges")
                             .on_hover_text("Smooth crater, world and biome edges instead of raster stair-steps. Also smooths the Trim Map Edge cut.");
+                        ui.checkbox(&mut self.export_options.trim_map_edge, "Trim Map Edge")
+                            .on_hover_text("Cut off terrain texture and mesh outside the world, crater or void edge.");
                         if atlas.meta.capabilities().floating_island {
                             ui.checkbox(&mut self.export_options.floating_island, "Render Floating Island");
                         }
-                        ui.checkbox(&mut self.export_options.fast_png, "Fast PNG Compression").on_hover_text("Faster lossless encoding, with larger files. Disable for smaller PNG files.");
+                        ui.checkbox(
+                            &mut self.export_options.only_current_layer,
+                            "Only Display Objects in Current Layer",
+                        );
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut self.export_options.grid, "Gridlines (100 m)");
+                        ui.checkbox(&mut self.export_options.subgrid, "Sub-Gridlines (20 m)");
+                        ui.checkbox(&mut self.export_options.borders, "Biome Borders");
                         if atlas.meta.capabilities().aurora {
                             ui.checkbox(&mut self.export_options.aurora, "Aurora");
                         }
                     });
-                    if atlas.object_renders_enabled {
-                        ui.collapsing("Object Renders", |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.checkbox(&mut self.export_options.wrecks, "Wrecks");
-                                ui.checkbox(&mut self.export_options.lifepods, "Lifepods");
-                                ui.checkbox(&mut self.export_options.props, "Static Props");
-                                ui.checkbox(
-                                    &mut self.export_options.object_textures,
-                                    "Object Model Textures",
-                                );
-                                ui.checkbox(&mut self.export_options.alien, "Alien Bases");
-                                if self.export_options.alien {
-                                    ui.checkbox(
-                                        &mut self.export_options.alien_texture,
-                                        "Alien Model Textures",
-                                    );
-                                }
-                                ui.checkbox(&mut self.export_options.degasi, "Degasi Bases");
-                                if self.export_options.degasi {
-                                    ui.checkbox(
-                                        &mut self.export_options.degasi_texture,
-                                        "Degasi Model Textures",
-                                    );
-                                }
-                            });
-                            if (self.export_options.alien || self.export_options.degasi)
-                                && !core.join("base-models/index.json").is_file()
-                            {
-                                ui.weak(
-                                    "Import Alien and Degasi base models in Import data first.",
-                                );
-                            }
-                            if atlas.meta.capabilities().aurora {
-                                ui.checkbox(
-                                    &mut self.export_options.model,
-                                    "Aurora model textures (otherwise translucent fill)",
-                                );
-                            }
-                            if atlas.meta.capabilities().aurora
-                                && self.export_options.model
-                                && !core.join("aurora-models/index.json").is_file()
-                            {
-                                ui.weak("Import Aurora models and textures in Import data first.");
-                            }
-                        });
-                    }
                     if atlas.meta.capabilities().aurora && self.export_options.aurora {
                         ui.horizontal(|ui| {
                             ui.label("Aurora:");
@@ -1569,6 +1547,54 @@ impl Viewer {
                             );
                         });
                     }
+                    if atlas.object_renders_enabled {
+                        ui.collapsing("Object Renders", |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(&mut self.export_options.alien, "Alien Bases");
+                                if self.export_options.alien {
+                                    ui.checkbox(
+                                        &mut self.export_options.alien_texture,
+                                        "Alien Model Textures",
+                                    );
+                                }
+                                ui.checkbox(&mut self.export_options.degasi, "Degasi Bases");
+                                if self.export_options.degasi {
+                                    ui.checkbox(
+                                        &mut self.export_options.degasi_texture,
+                                        "Degasi Model Textures",
+                                    );
+                                }
+                                if atlas.meta.capabilities().aurora {
+                                    ui.checkbox(
+                                        &mut self.export_options.model,
+                                        "Aurora Model Textures",
+                                    )
+                                    .on_hover_text("Otherwise translucent fill.");
+                                }
+                                ui.checkbox(&mut self.export_options.wrecks, "Wrecks");
+                                ui.checkbox(&mut self.export_options.lifepods, "Lifepods");
+                                ui.checkbox(&mut self.export_options.props, "Static Props");
+                                ui.checkbox(
+                                    &mut self.export_options.object_textures,
+                                    "Object Model Textures",
+                                );
+                            });
+                            if (self.export_options.alien || self.export_options.degasi)
+                                && !core.join("base-models/index.json").is_file()
+                            {
+                                ui.weak(
+                                    "Import Alien and Degasi base models in Import data first.",
+                                );
+                            }
+                            if atlas.meta.capabilities().aurora
+                                && self.export_options.model
+                                && !core.join("aurora-models/index.json").is_file()
+                            {
+                                ui.weak("Import Aurora models and textures in Import data first.");
+                            }
+                        });
+                    }
+                    ui.checkbox(&mut self.export_options.fast_png, "Fast PNG Compression").on_hover_text("Faster lossless encoding, with larger files. Disable for smaller PNG files.");
                     crate::ui_polish::labelled_combo_box(
                         ui,
                         "Sampling Scale",

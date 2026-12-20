@@ -507,7 +507,7 @@ impl Overlays {
     }
     pub fn arch_controls(&mut self, ui: &mut egui::Ui) {
         ui.add_enabled_ui(!self.features.arches.is_empty(), |ui| {
-            let arches = ui.checkbox(&mut self.arches, "Alien arches and links");
+            let arches = ui.checkbox(&mut self.arches, "Alien Arches and Links");
             if self.features.arches.is_empty() {
                 arches.on_disabled_hover_text(
                     "Import World features in Import data to show alien arches.",
@@ -515,7 +515,7 @@ impl Overlays {
             }
         });
     }
-    pub fn controls(&mut self, ui: &mut egui::Ui) {
+    pub fn brine_controls(&mut self, ui: &mut egui::Ui) {
         ui.add_enabled_ui(!self.features.brine_pools.is_empty(), |ui| {
             let brine = ui.checkbox(&mut self.brine, "Brine Pools");
             if self.features.brine_pools.is_empty() {
@@ -526,9 +526,10 @@ impl Overlays {
                 brine.on_hover_text("Green is acidic, blue is not.");
             }
         });
-
+    }
+    pub fn hazard_controls(&mut self, ui: &mut egui::Ui) {
         if self.hazards_available {
-            ui.checkbox(&mut self.radiation,"Radiation Leak Radius").on_hover_text("Horizontal reach at all depths; actual exposure varies. Does not read your save.");
+            ui.checkbox(&mut self.radiation,"Radiation Radius").on_hover_text("Horizontal reach at all depths; actual exposure varies. Does not read your save.");
             if self.radiation {
                 crate::ui_polish::slider(
                     ui,
@@ -552,21 +553,25 @@ impl Overlays {
                     }
                 });
             }
-            ui.checkbox(&mut self.explosion, "Explosion Damage Zone")
+            ui.checkbox(&mut self.explosion, "Explosion Damage Radius")
                 .on_hover_text(format!(
                     "One-time {} m damage sphere at all depths; the {} m force wave is not drawn.",
                     self.hazards.explosion.damage_radius, self.hazards.explosion.force_radius
                 ));
         }
+    }
+    pub fn treader_controls(&mut self, ui: &mut egui::Ui) {
         if self.routes_available {
-            ui.checkbox(&mut self.treaders, "Sea Treader paths")
+            ui.checkbox(&mut self.treaders, "Sea Treader Path")
                 .on_hover_text("Route waypoints, traversed back and forth. Surface layer.");
         }
+    }
+    pub fn vehicle_controls(&mut self, ui: &mut egui::Ui) {
         if !self.build_available {
             ui.weak("Vehicle Bay placement depends on live obstacle clearance.");
         }
         if self.build_available {
-            ui.checkbox(&mut self.build_area, "Vehicle Bay exclusion zone")
+            ui.checkbox(&mut self.build_area, "Vehicle Bay Exclusion Zone")
                 .on_hover_text(
                     "Red is excluded for Cyclops and rocket spawns; Seamoth and Prawn bypass this.",
                 );

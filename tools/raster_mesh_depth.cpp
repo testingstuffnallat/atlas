@@ -18,7 +18,15 @@ using namespace std;
 using V = terrain_vertex;
 static int W = 1024;
 static const float missing = numeric_limits<float>::quiet_NaN();
-static long long key(int x, int y, int z) { return ((long long)x << 40) | ((long long)y << 20) | z; }
+// Far-layer batch y can be negative, and left-shifting a negative
+// signed value is undefined behaviour, so pack masked fields into an
+// unsigned key. Batch x/z are 0..25 and 20 bits of y covers batch
+// heights far beyond any authored terrain.
+static uint64_t key(int x, int y, int z) {
+ return (uint64_t(uint32_t(x) & 0xfffff) << 40) |
+        (uint64_t(uint32_t(y) & 0xfffff) << 20) |
+        uint64_t(uint32_t(z) & 0xfffff);
+}
 // JSON escaping keeps acknowledgment paths exact even for unusual filenames.
 static string jsonPath(const string &value) {
  ostringstream out; out << '"'; for (unsigned char c : value) {
@@ -45,7 +53,7 @@ int main(int argc, char **argv) {
  // tags with batch x/z outside 0..25 can never match a pixel and are dropped.
  constexpr int batchXZ = 26, batchYMin = -32, batchYCount = 64;
  vector<int8_t> layers(batchXZ * batchYCount * batchXZ, -1);
- unordered_map<long long, int> farLayers;
+ unordered_map<uint64_t, int> farLayers;
  ifstream tags(argv[2]); if (!tags) { cerr << "Unreadable layer tags"; return 4; } int x, y, z, l;
  while (tags >> x >> y >> z >> l) {
   if (l < 0 || l >= 6) { cerr << "Invalid layer"; return 5; }

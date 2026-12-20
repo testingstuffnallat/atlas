@@ -167,6 +167,9 @@ pub(crate) struct DistributionApp {
     pub(crate) events: events::Events,
     pub(crate) text_size: f32,
     pub(crate) marker_scale: f32,
+    /// Show the map Temperature section. Off by default; hiding it
+    /// also forces the temperature overlay off.
+    pub(crate) show_temperature: bool,
     /// Preferences exactly as loaded, so saving can preserve keys this
     /// build does not know about instead of dropping them.
     pub(crate) preferences: serde_json::Value,
@@ -438,6 +441,7 @@ impl DistributionApp {
             events: events::Events::new_lazy(data),
             text_size,
             marker_scale,
+            show_temperature: preferences["show_temperature"].as_bool().unwrap_or(false),
             display: serde_json::from_value(preferences["display"].clone()).unwrap_or_default(),
             preferences,
             unfinished,
@@ -460,7 +464,7 @@ impl DistributionApp {
         }
     }
     pub(crate) fn save_preferences(&self) {
-        let mut known = serde_json::json!({"text_size":self.text_size,"marker_scale":self.marker_scale,"display":self.display,"unfinished":self.unfinished,"selected_map_profile":self.selected_map_profile});
+        let mut known = serde_json::json!({"text_size":self.text_size,"marker_scale":self.marker_scale,"show_temperature":self.show_temperature,"display":self.display,"unfinished":self.unfinished,"selected_map_profile":self.selected_map_profile});
         // Only write the atlas-owned toggles when an atlas actually
         // loaded. Writing defaults for a failed load used to reset a
         // stored false to true; leaving the keys out of `known` keeps
@@ -929,6 +933,15 @@ impl DistributionApp {
                             "Map Marker Size",
                             "3.00×",
                         );
+                        if ui
+                            .checkbox(&mut self.show_temperature, "Show Temperature in Map")
+                            .on_hover_text("Show the Temperature section under the map options. Turning this off also turns the temperature overlay off.")
+                            .changed()
+                            && !self.show_temperature
+                            && let Some(atlas) = &mut self.atlas
+                        {
+                            atlas.planning.disable_temperature();
+                        }
                         if crate::ui_polish::slider(
                             ui,
                             egui::Slider::new(&mut self.text_size, 14.0..=26.0)
@@ -1417,6 +1430,12 @@ impl eframe::App for DistributionApp {
             // instead of this frame loop clearing independent toggles.
             if !atlas.alien_arches_enabled {
                 atlas.overlays.disable_arches();
+            }
+            atlas.show_temperature = self.show_temperature;
+            if !atlas.show_temperature {
+                // Hidden section, hidden overlay: never render
+                // temperature behind controls the user cannot see.
+                atlas.planning.disable_temperature();
             }
         }
         self.encyclopedia.display = self.display;

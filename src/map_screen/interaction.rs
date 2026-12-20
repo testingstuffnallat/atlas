@@ -65,6 +65,13 @@ impl Atlas {
             .default_width(360.0)
             .width_range(crate::ui_polish::LIST_SIDEBAR.range())
             .show_animated(ctx, self.left_open, |ui| {
+                // Go To is pinned below the scrolling sections: a
+                // single non-collapsible, non-resizable row stuck to
+                // the bottom of the left pane, separated by a
+                // full-width line.
+                let goto_height = 46.0;
+                let scroll_height = (ui.available_height() - goto_height).max(0.0);
+                ui.allocate_ui(egui::vec2(ui.available_width(), scroll_height), |ui| {
                 crate::ui_polish::sidebar_scroll_pill(ui, "controls_scroll", false, |ui| {
                         crate::ui_polish::resizable_section_state(
                             ui, "map-markers", "Markers", crate::ui_polish::SECTION_HEIGHT_SM, crate::ui_polish::SECTION_MIN_HEIGHT, false, None, |ui| {
@@ -96,21 +103,6 @@ impl Atlas {
                             if let Some(index) = remove {
                                 self.pins.remove(index);
                             }
-                            },
-                        );
-                        crate::ui_polish::resizable_section_state(
-                            ui, "map-goto", "Go To", crate::ui_polish::SECTION_HEIGHT_SM, crate::ui_polish::SECTION_MIN_HEIGHT, false, None, |ui| {
-                                ui.label("X / Z");
-                                ui.horizontal(|ui| {
-                                    ui.add(egui::DragValue::new(&mut self.goto[0]));
-                                    ui.add(egui::DragValue::new(&mut self.goto[1]));
-                                    if ui.button("Go").clicked() {
-                                        self.goto_marker = Some(self.goto);
-                                        self.center = self.goto;
-                                        self.zoom = 5.0;
-                                    }
-                                    let clear = ui.add_enabled(self.goto_marker.is_some(), egui::Button::new("Clear Marker")); if self.goto_marker.is_none() { clear.on_disabled_hover_text("No marker is set. Use Go first."); } else if clear.clicked() { self.goto_marker = None; }
-                                });
                             },
                         );
                         crate::ui_polish::resizable_section_state(
@@ -218,16 +210,13 @@ impl Atlas {
                                 if view_changed {
                                     self.reset_map_selection();
                                 }
-                                if view.is_none(){self.planning.controls(ui,&self.meta);}
                                 ui.collapsing("Options", |ui| {
-                                    let mut toggles_changed = ui.checkbox(&mut self.depth_view, "Terrain Depth").changed();
-                                    toggles_changed |= ui.checkbox(&mut self.biome_map, "Biome Map").changed();
+                                    let mut toggles_changed = ui.checkbox(&mut self.biome_map, "Biome Map").changed();
+                                    toggles_changed |= ui.checkbox(&mut self.depth_view, "Depth Map").changed();
                                     let available = self.map_data_root.join("terrain-colours/index.json").is_file();
                                     let terrain = ui.add_enabled(available, egui::Checkbox::new(&mut self.terrain_colours, "Terrain Textures"));
                                     toggles_changed |= terrain.changed();
                                     if available { terrain.on_hover_text("Show the game's ground textures in both maps."); } else { terrain.on_disabled_hover_text("Import Terrain textures in Import data."); }
-                                    ui.checkbox(&mut self.trim_map_edge, "Trim Map Edge")
-                                        .on_hover_text("Cut off terrain texture and mesh outside the world, crater or void edge.");
                                     let mut smooth_edges = self.smooth_edges;
                                     if ui.checkbox(&mut smooth_edges, "Smooth Edges")
                                         .on_hover_text("Smooth crater, world and biome edges instead of showing raster stair-steps. Also smooths the Trim Map Edge cut.")
@@ -235,9 +224,10 @@ impl Atlas {
                                     {
                                         self.set_smooth_edges(ctx, smooth_edges);
                                     }
-                                    if self.meta.capabilities().floating_island { ui.checkbox(&mut self.render_floating_island, "Render Floating Island"); }
-                                    toggles_changed |= ui.checkbox(&mut self.terrain_lod, "Distance-Based Terrain LOD")
-                                        .on_hover_text("Turn off to load and render every tile at the selected import’s full detail in both maps. This can use substantially more memory and take longer to load.")
+                                    ui.checkbox(&mut self.trim_map_edge, "Trim Map Edge")
+                                        .on_hover_text("Cut off terrain texture and mesh outside the world, crater or void edge.");
+                                    toggles_changed |= ui.checkbox(&mut self.terrain_lod, "Terrain LOD")
+                                        .on_hover_text("Distance-based level of detail. Turn off to load and render every tile at the selected import’s full detail in both maps. This can use substantially more memory and take longer to load.")
                                         .changed();
                                     if toggles_changed {
                                         crate::runtime_log::event("map.toggles", || {
@@ -252,7 +242,6 @@ impl Atlas {
                                             })
                                         });
                                     }
-                                    ui.checkbox(&mut self.group_list, "Group Object List");
                                     if ui
                                         .checkbox(
                                             &mut self.group_markers,
@@ -262,28 +251,21 @@ impl Atlas {
                                     {
                                         self.marker_grid = 0.0;
                                     }
-                                    if ui.checkbox(&mut self.only_current_layer, "Only display objects in current layer").changed() { self.reset_map_selection(); }
+                                    if self.meta.capabilities().floating_island { ui.checkbox(&mut self.render_floating_island, "Render Floating Island"); }
+                                    if ui.checkbox(&mut self.only_current_layer, "Only Display Objects in Current Layer").changed() { self.reset_map_selection(); }
                                 });
-                                if self.object_renders_enabled {
-                                  ui.collapsing("Object Renders", |ui| {
-                                    ui.checkbox(&mut self.alien_bases,"Alien Bases");
-                                    if self.alien_bases {ui.checkbox(&mut self.alien_base_textures,"Alien base model textures");}
-                                    ui.checkbox(&mut self.degasi_bases,"Degasi Bases");
-                                    if self.degasi_bases {ui.checkbox(&mut self.degasi_base_textures,"Degasi base model textures");}
-                                    if (self.alien_bases||self.degasi_bases)&&!storage::data_dir().join("base-models/index.json").is_file(){ui.weak("Import Alien and Degasi base models in Import data.");}
-                                    if let Some(error)=&self.base_models.error {ui.weak(error);}
-                                    if self.base_models.records().iter().any(|r| r.dataset=="base-models" && r.material_version<3) {ui.weak("Replace Alien and Degasi base models in Import data to refresh geometry and 2D projections.");}
-                                    if self.meta.capabilities().aurora { ui.checkbox(&mut self.aurora_texture,"Aurora Model Textures"); }
-                                    ui.checkbox(&mut self.render_wrecks, "Wrecks");
-                                    ui.checkbox(&mut self.render_lifepods, "Lifepods");
-                                    ui.checkbox(&mut self.render_props, "Static Props");
-                                    ui.checkbox(&mut self.object_textures, "Object Model Textures");
-                                    if (self.render_wrecks || self.render_lifepods || self.render_props) && !storage::data_dir().join("object-models/index.json").is_file() {ui.weak("Import wreck, lifepod and static prop models in Import data.");}
-                                });
-                                }
                                 ui.collapsing("Overlays", |ui| {
-                                    ui.checkbox(&mut self.biome_borders, "Biome Borders");
                                     ui.checkbox(&mut self.grid, "Grid");
+                                    ui.checkbox(&mut self.biome_borders, "Biome Borders");
+                                    ui.checkbox(&mut self.crater_outline, self.meta.capabilities().world_edge_label);
+                                    self.overlays.hazard_controls(ui);
+                                    self.overlays.treader_controls(ui);
+                                    if self.meta.capabilities().lifepod_start {
+                                        ui.checkbox(&mut self.start_area, "Lifepod 5 Start Area");
+                                    }
+                                    self.overlays.vehicle_controls(ui);
+                                    self.overlays.brine_controls(ui);
+                                    if self.alien_arches_enabled {self.overlays.arch_controls(ui);}
                                     if self.meta.capabilities().aurora {
                                     ui.checkbox(&mut self.aurora_visible, "Aurora");
                                     if self.aurora_visible
@@ -313,16 +295,30 @@ impl Atlas {
                                         });
                                     }
                                     }
-                                    ui.checkbox(&mut self.crater_outline, self.meta.capabilities().world_edge_label);
-                                    if self.meta.capabilities().lifepod_start {
-                                    ui.checkbox(&mut self.start_area, "Lifepod 5 start area");
-                                    self.dirty |= ui
-                                        .checkbox(&mut self.lifepods, "Wrecked Lifepods")
-                                        .changed();
-                                    }
-                                    if self.alien_arches_enabled {self.overlays.arch_controls(ui);}
-                                    self.overlays.controls(ui);
                                 });
+                                if self.object_renders_enabled {
+                                  ui.collapsing("Object Renders", |ui| {
+                                    ui.checkbox(&mut self.alien_bases,"Alien Bases");
+                                    if self.alien_bases {ui.checkbox(&mut self.alien_base_textures,"Alien base model textures");}
+                                    ui.checkbox(&mut self.degasi_bases,"Degasi Bases");
+                                    if self.degasi_bases {ui.checkbox(&mut self.degasi_base_textures,"Degasi base model textures");}
+                                    if (self.alien_bases||self.degasi_bases)&&!storage::data_dir().join("base-models/index.json").is_file(){ui.weak("Import Alien and Degasi base models in Import data.");}
+                                    if let Some(error)=&self.base_models.error {ui.weak(error);}
+                                    if self.base_models.records().iter().any(|r| r.dataset=="base-models" && r.material_version<3) {ui.weak("Replace Alien and Degasi base models in Import data to refresh geometry and 2D projections.");}
+                                    if self.meta.capabilities().aurora { ui.checkbox(&mut self.aurora_texture,"Aurora Model Textures"); }
+                                    ui.checkbox(&mut self.render_wrecks, "Wrecks");
+                                    ui.checkbox(&mut self.render_lifepods, "Lifepods");
+                                    ui.checkbox(&mut self.render_props, "Static Props");
+                                    ui.checkbox(&mut self.object_textures, "Object Model Textures");
+                                    if (self.render_wrecks || self.render_lifepods || self.render_props) && !storage::data_dir().join("object-models/index.json").is_file() {ui.weak("Import wreck, lifepod and static prop models in Import data.");}
+                                });
+                                }
+                                if view.is_none(){
+                                    self.planning.scanner_controls(ui,&self.meta);
+                                    if self.show_temperature {
+                                        self.planning.temperature_controls(ui,&self.meta);
+                                    }
+                                }
                             },
                         );
                         self.filter_panel(ui);
@@ -470,6 +466,49 @@ impl Atlas {
                             },
                         );
                         }
+                });
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Goto");
+                    let field_width = ((ui.available_width() - 92.0) / 2.0).max(48.0);
+                    let mut submit = false;
+                    for (index, hint) in ["X", "Y"].into_iter().enumerate() {
+                        let field = ui.add_sized(
+                            [field_width, ui.spacing().interact_size.y],
+                            egui::TextEdit::singleline(&mut self.goto_text[index])
+                                .hint_text(hint),
+                        );
+                        submit |= field.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    }
+                    let parsed = [
+                        self.goto_text[0].trim().parse::<f32>(),
+                        self.goto_text[1].trim().parse::<f32>(),
+                    ];
+                    let valid = parsed.iter().all(|v| matches!(v, Ok(v) if v.is_finite()));
+                    let go = ui.add_enabled(valid, egui::Button::new("Go"));
+                    if !valid {
+                        go.clone()
+                            .on_disabled_hover_text("Enter both coordinates first.");
+                    }
+                    if (go.clicked() || (submit && valid))
+                        && let [Ok(x), Ok(y)] = parsed
+                    {
+                        self.goto = [x, y];
+                        self.goto_marker = Some(self.goto);
+                        self.center = self.goto;
+                        self.zoom = 5.0;
+                    }
+                    let clear = ui.add_enabled(
+                        self.goto_marker.is_some(),
+                        egui::Button::new("Clear"),
+                    );
+                    if self.goto_marker.is_none() {
+                        clear.on_disabled_hover_text("No marker is set. Use Go first.");
+                    } else if clear.clicked() {
+                        self.goto_marker = None;
+                    }
                 });
             });
         egui::SidePanel::right("inspector")

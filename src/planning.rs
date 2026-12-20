@@ -950,9 +950,14 @@ impl MapTools {
         self.enabled = true;
         self.dirty = true;
     }
-    pub fn controls(&mut self, ui: &mut egui::Ui, meta: &atlas_core::Metadata) {
+    /// Force the temperature overlay off, used when its section is
+    /// hidden from Settings so nothing renders behind hidden controls.
+    pub fn disable_temperature(&mut self) {
+        self.temperature = false;
+    }
+    pub fn scanner_controls(&mut self, ui: &mut egui::Ui, meta: &atlas_core::Metadata) {
         let data = load(&crate::storage::data_dir(), ui.ctx());
-        egui::CollapsingHeader::new("Scanner Room coverage").show(ui, |ui| {
+        egui::CollapsingHeader::new("Scanner Room Coverage").show(ui, |ui| {
             if data.scan_rules(0, 0).is_none() {
                 ui.weak("Import the Tools section in Import data.");
                 return;
@@ -1110,6 +1115,9 @@ impl MapTools {
                 (self.counts.0 as f64 + self.counts.1 + 1e-7).floor() as u64
             ));
         });
+    }
+    pub fn temperature_controls(&mut self, ui: &mut egui::Ui, meta: &atlas_core::Metadata) {
+        let data = load(&crate::storage::data_dir(), ui.ctx());
         egui::CollapsingHeader::new("Temperature").show(ui,|ui|{
    ui.checkbox(&mut self.temperature,"Temperature Overlay")
        .on_hover_text("Estimated water temperature at this layer's terrain height. Local heat sources and Perlin variation are excluded.");

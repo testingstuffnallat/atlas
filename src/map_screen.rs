@@ -120,7 +120,6 @@ pub(crate) struct Atlas {
     pub(crate) biome_borders: bool,
     pub(crate) hover_biome: Option<usize>,
     pub(crate) hover_highlight: Option<egui::TextureHandle>,
-    pub(crate) group_list: bool,
     pub(crate) group_markers: bool,
     pub(crate) inspect_entity: Option<usize>,
     pub(crate) tech_info: serde_json::Value,
@@ -150,7 +149,7 @@ pub(crate) struct Atlas {
     pub(crate) aurora_models: aurora::Projections,
     pub(crate) aurora_shape: Footprint,
     pub(crate) overlays: overlays::Overlays,
-    pub(crate) lifepods: bool,
+    pub(crate) show_temperature: bool,
     pub(crate) selected_biome: Option<usize>,
     pub(crate) biome_inventory: Inventory,
     pub(crate) inventory_range: [f32; 2],
@@ -179,6 +178,7 @@ pub(crate) struct Atlas {
     pub(crate) center: [f32; 2],
     pub(crate) zoom: f32,
     pub(crate) goto: [f32; 2],
+    pub(crate) goto_text: [String; 2],
     pub(crate) pick: Option<Pick>,
     pub(crate) visible_objects: Vec<usize>,
     pub(crate) visible_slots: Vec<usize>,
@@ -588,7 +588,6 @@ impl Atlas {
             biome_borders: false,
             hover_biome: None,
             hover_highlight: None,
-            group_list: true,
             group_markers: false,
             inspect_entity: None,
             tech_info: serde_json::from_str(assets::text("tech-info.json"))
@@ -621,7 +620,7 @@ impl Atlas {
             aurora_shape: assets::optional_bytes("aurora-shape.json")
                 .and_then(|b| serde_json::from_slice(b).ok())
                 .unwrap_or_default(),
-            lifepods: false,
+            show_temperature: false,
             selected_biome: None,
             biome_inventory,
             inventory_range: [MAP_DEPTH_MIN_Y, MAP_DEPTH_MAX_Y],
@@ -648,6 +647,7 @@ impl Atlas {
             center: [0.0, 0.0],
             zoom: 1.0,
             goto: [0.0, 0.0],
+            goto_text: [String::new(), String::new()],
             pick: None,
             visible_objects: Vec::new(),
             visible_slots: Vec::new(),
@@ -974,11 +974,9 @@ impl Atlas {
             .filter(|(i, p)| {
                 self.in_layer(self.objects[*i].position, self.object_layers[*i], None)
                     && depth(p.position)
-                    && ((self.placed
+                    && (self.placed
                         && self.selected.contains(&p.entity)
                         && self.filters.matches(&self.meta.types[p.entity]))
-                        || (self.lifepods
-                            && self.meta.types[p.entity].prefab.contains("/EscapePod_")))
             })
             .map(|(i, _)| i)
             .collect();
@@ -1229,12 +1227,6 @@ impl Atlas {
         scope: &str,
         open: bool,
     ) {
-        if !self.group_list {
-            for row in rows {
-                self.list_row(ui, row);
-            }
-            return;
-        }
         let mut selected = ids.iter().all(|i| self.selected.contains(i));
         let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
             ui.ctx(),
