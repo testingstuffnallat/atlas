@@ -227,15 +227,21 @@ impl Encyclopedia {
     /// Returns true when the user requests extraction from their installation.
     #[cfg(test)]
     pub fn ui(&mut self, ctx: &egui::Context) -> bool {
-        self.show(ctx, None)
+        self.show(ctx, None, false)
     }
-    pub fn ui_with_frame(&mut self, ctx: &egui::Context, frame: &eframe::Frame) -> bool {
-        self.show(ctx, frame.gl())
+    pub fn ui_with_frame(
+        &mut self,
+        ctx: &egui::Context,
+        frame: &eframe::Frame,
+        curve_previews: bool,
+    ) -> bool {
+        self.show(ctx, frame.gl(), curve_previews)
     }
     fn show(
         &mut self,
         ctx: &egui::Context,
         _gl: Option<&std::sync::Arc<eframe::glow::Context>>,
+        curve_previews: bool,
     ) -> bool {
         self.ensure_loaded();
         let mut import = false;
@@ -484,7 +490,7 @@ impl Encyclopedia {
                         ui.add_space(crate::ui_polish::SPACE_MD);
                         ui.push_id(&entry.id, |ui| {
                             acquisition_ui(ui, &entry.details.acquisition, self.display.file_paths);
-                            sections_ui(ui, &entry.details.sections, self.display);
+                            sections_ui(ui, &entry.details.sections, self.display, curve_previews);
                             if self.display.tech_name && !entry.details.techtypes.is_empty() {
                                 egui::CollapsingHeader::new("Technical Details").show(ui, |ui| {
                                     ui.label(entry.details.techtypes.join(", "));
@@ -772,39 +778,23 @@ fn sections_ui(
     ui: &mut egui::Ui,
     sections: &[DetailSection],
     display: crate::identifiers::DisplayOptions,
+    curve_previews: bool,
 ) {
     for (index, section) in sections.iter().enumerate() {
         egui::CollapsingHeader::new(&section.title)
             .id_salt(("entry_details", index))
             .default_open(true)
             .show(ui, |ui| {
-                crate::ui_polish::stat_grid_capped(
-                    ui,
-                    ("entry_detail_rows", index),
-                    (ui.available_width() - 24.0) * 0.5,
-                    |ui| {
-                        for row in &section.rows {
-                            if !display.allows_field(&row.label, &row.value) {
-                                continue;
-                            }
-                            let response = ui.label(RichText::new(&row.label).weak());
-                            if let Some(source) = row.source.as_ref().filter(|_| display.file_paths)
-                            {
-                                response.on_hover_text(source);
-                            }
-                            let friendly = crate::format::friendly_script_refs(&row.value);
-                            let response = ui.label(&friendly);
-                            if friendly != row.value {
-                                response.on_hover_text(&row.value);
-                            } else if let Some(source) =
-                                row.source.as_ref().filter(|_| display.file_paths)
-                            {
-                                response.on_hover_text(source);
-                            }
-                            ui.end_row();
-                        }
-                    },
-                );
+                let rows: Vec<_> = section
+                    .rows
+                    .iter()
+                    .filter(|row| display.allows_field(&row.label, &row.value))
+                    .collect();
+                if curve_previews {
+                    detail_rows_with_curves(ui, &rows, display.file_paths, index);
+                } else {
+                    detail_rows_grid(ui, &rows, display.file_paths, index);
+                }
                 for note in &section.notes {
                     ui.add_space(5.0);
                     let friendly = crate::format::friendly_script_refs(&note.text);
@@ -821,6 +811,283 @@ fn sections_ui(
                 }
             });
         ui.add_space(crate::ui_polish::SPACE_SM);
+    }
+}
+
+fn detail_rows_grid(
+    ui: &mut egui::Ui,
+    rows: &[&DetailRow],
+    show_paths: bool,
+    section_index: usize,
+) {
+    crate::ui_polish::stat_grid_capped(
+        ui,
+        ("entry_detail_rows", section_index),
+        (ui.available_width() - 24.0) * 0.5,
+        |ui| {
+            for row in rows {
+                detail_row(ui, row, show_paths);
+            }
+        },
+    );
+}
+
+fn detail_row(ui: &mut egui::Ui, row: &DetailRow, show_paths: bool) {
+    let response = ui.label(RichText::new(&row.label).weak());
+    if let Some(source) = row.source.as_ref().filter(|_| show_paths) {
+        response.on_hover_text(source);
+    }
+    let friendly = crate::format::friendly_script_refs(&row.value);
+    let response = ui.label(&friendly);
+    if friendly != row.value {
+        response.on_hover_text(&row.value);
+    } else if let Some(source) = row.source.as_ref().filter(|_| show_paths) {
+        response.on_hover_text(source);
+    }
+    ui.end_row();
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct CurveKey {
+    time: f32,
+    value: f32,
+    in_slope: f32,
+    out_slope: f32,
+    weighted_mode: u32,
+    in_weight: f32,
+    out_weight: f32,
+}
+
+fn curve_field(label: &str) -> Option<(String, &'static str)> {
+    let parts: Vec<_> = label.split(" / ").map(str::trim).collect();
+    let field = parts.last()?.to_ascii_lowercase();
+    let field = match field.as_str() {
+        "time" => "time",
+        "value" => "value",
+        "in slope" => "in_slope",
+        "out slope" => "out_slope",
+        "weighted mode" => "weighted_mode",
+        "in weight" => "in_weight",
+        "out weight" => "out_weight",
+        _ => return None,
+    };
+    let curve_end = parts.iter().position(|part| *part == "m_Curve")?;
+    let curve = parts[..=curve_end]
+        .iter()
+        .filter(|part| {
+            !(part.starts_with('[')
+                && part.ends_with(']')
+                && part[1..part.len() - 1].parse::<usize>().is_ok())
+        })
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" / ");
+    Some((curve, field))
+}
+
+fn curve_keys(rows: &[&DetailRow]) -> Vec<CurveKey> {
+    let mut keys = Vec::new();
+    for row in rows {
+        let Some((_, field)) = curve_field(&row.label) else {
+            continue;
+        };
+        let Ok(value) = row.value.parse::<f32>() else {
+            continue;
+        };
+        if !value.is_finite() {
+            continue;
+        }
+        if field == "time" || keys.is_empty() {
+            keys.push(CurveKey::default());
+        }
+        let key = keys.last_mut().expect("a curve field creates its key");
+        match field {
+            "time" => key.time = value,
+            "value" => key.value = value,
+            "in_slope" => key.in_slope = value,
+            "out_slope" => key.out_slope = value,
+            "weighted_mode" => key.weighted_mode = value.max(0.0) as u32,
+            "in_weight" => key.in_weight = value,
+            "out_weight" => key.out_weight = value,
+            _ => {}
+        }
+    }
+    keys
+}
+
+fn curve_segment(a: CurveKey, b: CurveKey, t: f32) -> (f32, f32) {
+    let duration = b.time - a.time;
+    let out_weight = if a.weighted_mode & 2 != 0 {
+        a.out_weight
+    } else {
+        1.0 / 3.0
+    };
+    let in_weight = if b.weighted_mode & 1 != 0 {
+        b.in_weight
+    } else {
+        1.0 / 3.0
+    };
+    let u = 1.0 - t;
+    let time = u.powi(3) * a.time
+        + 3.0 * u * u * t * (a.time + duration * out_weight)
+        + 3.0 * u * t * t * (b.time - duration * in_weight)
+        + t.powi(3) * b.time;
+    let value = u.powi(3) * a.value
+        + 3.0 * u * u * t * (a.value + duration * out_weight * a.out_slope)
+        + 3.0 * u * t * t * (b.value - duration * in_weight * b.in_slope)
+        + t.powi(3) * b.value;
+    (time, value)
+}
+
+fn detail_rows_with_curves(
+    ui: &mut egui::Ui,
+    rows: &[&DetailRow],
+    show_paths: bool,
+    section_index: usize,
+) {
+    let mut index = 0;
+    while index < rows.len() {
+        let Some((curve, _)) = curve_field(&rows[index].label) else {
+            crate::ui_polish::stat_grid_capped(
+                ui,
+                ("entry_detail_rows", section_index, index),
+                (ui.available_width() - 24.0) * 0.5,
+                |ui| detail_row(ui, rows[index], show_paths),
+            );
+            index += 1;
+            continue;
+        };
+        let start = index;
+        while index < rows.len()
+            && curve_field(&rows[index].label).is_some_and(|(path, _)| path == curve)
+        {
+            index += 1;
+        }
+        let curve_rows = &rows[start..index];
+        let keys = curve_keys(curve_rows);
+        egui::Frame::group(ui.style())
+            .inner_margin(8.0)
+            .show(ui, |ui| {
+                ui.strong(&curve);
+                ui.horizontal_top(|ui| {
+                    let available = ui.available_width();
+                    let attributes_width = (available * 0.58).max(180.0).min(available);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(attributes_width, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            crate::ui_polish::stat_grid_capped(
+                                ui,
+                                ("entry_curve_rows", section_index, start),
+                                (attributes_width - 16.0).max(80.0),
+                                |ui| {
+                                    for row in curve_rows {
+                                        detail_row(ui, row, show_paths);
+                                    }
+                                },
+                            );
+                        },
+                    );
+                    let graph_width = (ui.available_width() - 8.0).max(120.0);
+                    let (rect, _) = ui
+                        .allocate_exact_size(egui::vec2(graph_width, 132.0), egui::Sense::hover());
+                    paint_curve_preview(ui, rect, &keys);
+                });
+            });
+        ui.add_space(crate::ui_polish::SPACE_SM);
+    }
+}
+
+fn paint_curve_preview(ui: &egui::Ui, rect: egui::Rect, keys: &[CurveKey]) {
+    use egui::{Color32, Pos2, Stroke};
+
+    let painter = ui.painter_at(rect);
+    let visuals = ui.visuals();
+    painter.rect_filled(rect, 3.0, visuals.extreme_bg_color);
+    painter.rect_stroke(
+        rect,
+        3.0,
+        Stroke::new(1.0_f32, visuals.widgets.noninteractive.bg_stroke.color),
+        egui::StrokeKind::Inside,
+    );
+    if keys.is_empty() {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "No curve keys",
+            egui::FontId::proportional(12.0),
+            visuals.weak_text_color(),
+        );
+        return;
+    }
+
+    let left = rect.left() + 8.0;
+    let right = rect.right() - 8.0;
+    let top = rect.top() + 8.0;
+    let bottom = rect.bottom() - 8.0;
+    let min_time = keys
+        .iter()
+        .map(|key| key.time)
+        .fold(f32::INFINITY, f32::min);
+    let max_time = keys
+        .iter()
+        .map(|key| key.time)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let mut values: Vec<f32> = keys.iter().map(|key| key.value).collect();
+    for pair in keys.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        for sample in 1..16 {
+            let t = sample as f32 / 16.0;
+            values.push(curve_segment(a, b, t).1);
+        }
+    }
+    let min_value = values.iter().copied().fold(f32::INFINITY, f32::min);
+    let max_value = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let value_padding = ((max_value - min_value) * 0.08).max(0.05);
+    let min_value = min_value - value_padding;
+    let max_value = max_value + value_padding;
+    let point = |time: f32, value: f32| {
+        Pos2::new(
+            if max_time > min_time {
+                egui::lerp(left..=right, (time - min_time) / (max_time - min_time))
+            } else {
+                (left + right) * 0.5
+            },
+            egui::lerp(bottom..=top, (value - min_value) / (max_value - min_value)),
+        )
+    };
+    let grid = Color32::from_gray(65);
+    for fraction in [0.25, 0.5, 0.75] {
+        let x = egui::lerp(left..=right, fraction);
+        let y = egui::lerp(top..=bottom, fraction);
+        painter.line_segment(
+            [Pos2::new(x, top), Pos2::new(x, bottom)],
+            Stroke::new(0.5_f32, grid),
+        );
+        painter.line_segment(
+            [Pos2::new(left, y), Pos2::new(right, y)],
+            Stroke::new(0.5_f32, grid),
+        );
+    }
+    let color = visuals.selection.bg_fill;
+    for pair in keys.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        let duration = b.time - a.time;
+        if duration <= 0.0 {
+            continue;
+        }
+        let mut previous = point(a.time, a.value);
+        for sample in 1..=32 {
+            let t = sample as f32 / 32.0;
+            let (time, value) = curve_segment(a, b, t);
+            let current = point(time, value);
+            painter.line_segment([previous, current], Stroke::new(2.0_f32, color));
+            previous = current;
+        }
+    }
+    for key in keys {
+        painter.circle_filled(point(key.time, key.value), 3.5, color);
     }
 }
 
@@ -1154,6 +1421,53 @@ fn rich_text(body: &str, ui: &egui::Ui) -> egui::text::LayoutJob {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn curve_key_parser_groups_indexed_animation_curve_fields() {
+        let rows: Vec<_> = [
+            ("pitchMultiplier / m_Curve / [0] / Time", "0"),
+            ("pitchMultiplier / m_Curve / [0] / Value", "0"),
+            ("pitchMultiplier / m_Curve / [0] / Out slope", "1"),
+            ("pitchMultiplier / m_Curve / [0] / Weighted mode", "0"),
+            ("pitchMultiplier / m_Curve / [1] / Time", "1"),
+            ("pitchMultiplier / m_Curve / [1] / Value", "1"),
+            ("pitchMultiplier / m_Curve / [1] / In slope", "1"),
+        ]
+        .into_iter()
+        .map(|(label, value)| DetailRow {
+            label: label.into(),
+            value: value.into(),
+            source: None,
+        })
+        .collect();
+        let refs: Vec<_> = rows.iter().collect();
+
+        assert_eq!(
+            curve_field(&rows[0].label)
+                .as_ref()
+                .map(|(path, _)| path.as_str()),
+            Some("pitchMultiplier / m_Curve")
+        );
+        assert_eq!(
+            curve_keys(&refs),
+            vec![
+                CurveKey {
+                    time: 0.0,
+                    value: 0.0,
+                    out_slope: 1.0,
+                    weighted_mode: 0,
+                    ..Default::default()
+                },
+                CurveKey {
+                    time: 1.0,
+                    value: 1.0,
+                    in_slope: 1.0,
+                    ..Default::default()
+                },
+            ]
+        );
+        assert!(curve_field("Health / Value").is_none());
+    }
+
     fn labels(output: &egui::FullOutput) -> Vec<(String, egui::Pos2)> {
         fn collect(shape: &egui::Shape, result: &mut Vec<(String, egui::Pos2)>) {
             match shape {

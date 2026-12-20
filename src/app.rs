@@ -1249,6 +1249,13 @@ impl DistributionApp {
                             .checkbox(&mut self.debug.small_export_sections, "Smaller Export Sections")
                             .on_hover_text("Render PNG exports in smaller sections so completed parts appear in the export preview sooner. Overlapping terrain meshes are rendered more often, so the export can take longer overall.")
                             .changed();
+                        changed |= ui
+                            .checkbox(
+                                &mut self.debug.encyclopedia_curve_previews,
+                                "Encyclopedia Curve Previews",
+                            )
+                            .on_hover_text("Show debug graphs for serialized animation curves in PDA and Game Reference details.")
+                            .changed();
                         if self.debug.small_export_sections {
                             ui.colored_label(
                                 egui::Color32::LIGHT_YELLOW,
@@ -1318,11 +1325,12 @@ impl DistributionApp {
                         });
                         if ui.button("Copy Debug Summary").clicked() {
                             ui.ctx().copy_text(format!(
-                                "Atlas {}\nGame: {}\nResource Monitor: {}\nSmaller Export Sections: {}\nRuntime Log: {} ({})\nExport Progress View: {}\nMap Render Debug: {}\nApp folder: {}\nMap import: {}",
+                                "Atlas {}\nGame: {}\nResource Monitor: {}\nSmaller Export Sections: {}\nEncyclopedia Curve Previews: {}\nRuntime Log: {} ({})\nExport Progress View: {}\nMap Render Debug: {}\nApp folder: {}\nMap import: {}",
                                 env!("CARGO_PKG_VERSION"),
                                 game_profile::active().label(),
                                 self.debug.resource_monitor,
                                 self.debug.small_export_sections,
+                                self.debug.encyclopedia_curve_previews,
                                 self.debug.runtime_log,
                                 log_path.display(),
                                 self.debug.export_view.label(),
@@ -1739,7 +1747,11 @@ impl eframe::App for DistributionApp {
                 }
             }
             AppScreen::Encyclopedia => {
-                if self.encyclopedia.ui_with_frame(ctx, frame) {
+                if self.encyclopedia.ui_with_frame(
+                    ctx,
+                    frame,
+                    self.debug.encyclopedia_curve_previews,
+                ) {
                     self.open_setup(setup::Setup::encyclopedia_import());
                 }
             }
