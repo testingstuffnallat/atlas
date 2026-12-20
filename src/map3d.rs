@@ -1245,6 +1245,8 @@ impl Viewer {
                             position: [p[0], p[2]],
                             height: Some(p[1]),
                         });
+                        a.pick = Some(Pick::Pin(a.pins.len() - 1));
+                        a.inspect_entity = None;
                         a.placing_pin = false;
                     }
                 } else {

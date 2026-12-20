@@ -247,16 +247,21 @@ impl Scene {
                 }
             }
         }
-        for pin in &a.pins {
+        for (index, pin) in a.pins.iter().enumerate() {
+            let selected = matches!(a.pick, Some(Pick::Pin(i)) if i == index);
             scene.point(
                 [
                     pin.position[0],
                     pin.height.unwrap_or_else(|| terrain_y(pin.position)),
                     pin.position[1],
                 ],
-                crate::ui_polish::GOLD,
-                -12.0,
-                None,
+                if selected {
+                    crate::ui_polish::ACCENT
+                } else {
+                    crate::ui_polish::GOLD
+                },
+                if selected { -16.0 } else { -12.0 },
+                Some(Pick::Pin(index)),
             );
         }
         if let Some(p) = a.goto_marker {

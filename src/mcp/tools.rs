@@ -723,6 +723,7 @@ fn execute(
                 return Err("Markers changed: read atlas_markers before editing".into());
             }
             let old = atlas.pins.clone();
+            let old_pick = atlas.pick;
             if name == "atlas_marker_add" {
                 if atlas.pins.len() >= 10000 {
                     return Err("Marker limit reached".into());
@@ -738,13 +739,14 @@ fn execute(
                 if index >= atlas.pins.len() {
                     return Err("Unknown marker index".into());
                 }
-                atlas.pins.remove(index);
+                atlas.remove_pin(index);
             }
             if let Err(e) = crate::persistence::write_json(
                 &game_profile::state_dir().join("markers.json"),
                 &atlas.pins,
             ) {
                 atlas.pins = old;
+                atlas.pick = old_pick;
                 return Err(e);
             }
             markers(app)

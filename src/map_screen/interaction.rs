@@ -90,6 +90,11 @@ impl Atlas {
                                         if let Some(y)=pin.height.as_mut(){ui.add(egui::DragValue::new(y).prefix("Y "));}
                                     });
                                     ui.horizontal(|ui| {
+                                        let selected = matches!(self.pick, Some(Pick::Pin(i)) if i == index);
+                                        if ui.selectable_label(selected, "Select").clicked() {
+                                            self.pick = Some(Pick::Pin(index));
+                                            self.inspect_entity = None;
+                                        }
                                         if ui.button("Show").clicked() {
                                             self.center = pin.position;
                                             self.zoom = 5.0;
@@ -101,7 +106,7 @@ impl Atlas {
                                 });
                             }
                             if let Some(index) = remove {
-                                self.pins.remove(index);
+                                self.remove_pin(index);
                             }
                             },
                         );
@@ -1019,6 +1024,18 @@ impl Atlas {
                         );
                     }
                 }
+                // Custom markers are drawn on top, so they win ties
+                // against object/slot/save markers underneath.
+                if let Some(mouse) = mouse {
+                    for (i, pin) in self.pins.iter().enumerate() {
+                        let tip = screen(pin.position[0], pin.position[1]);
+                        let head = tip - Vec2::new(0.0, 10.0);
+                        let d = mouse.distance_sq(tip).min(mouse.distance_sq(head));
+                        if d < 144.0 && nearest.is_none_or(|(old, _)| d <= old) {
+                            nearest = Some((d, Pick::Pin(i)));
+                        }
+                    }
+                }
                 if response.clicked() && self.placing_site {
                     if let Some(mouse) = mouse {
                         let xz = unproject([(mouse - mid).x, (mouse - mid).y], self.center, scale);
@@ -1049,13 +1066,15 @@ impl Atlas {
                             position,
                             height: None,
                         });
+                        self.pick = Some(Pick::Pin(self.pins.len() - 1));
+                        self.inspect_entity = None;
                         self.placing_pin = false;
                     }
                 } else if response.clicked() {
                     self.pick = nearest.map(|(_, p)| p);
                     match self.pick {
                         Some(Pick::Object(i)) => self.inspect_entity = Some(self.objects[i].entity),
-                        Some(Pick::Site(_)) => self.inspect_entity = None,
+                        Some(Pick::Pin(_)) | Some(Pick::Site(_)) => self.inspect_entity = None,
                         _ => {}
                     }
                     if let Some(mouse) = mouse {
@@ -1070,22 +1089,39 @@ impl Atlas {
                     }
                     ctx.request_repaint();
                 }
-                for pin in &self.pins {
+                for (index, pin) in self.pins.iter().enumerate() {
+                    let selected = matches!(self.pick, Some(Pick::Pin(i)) if i == index);
                     let p = screen(pin.position[0], pin.position[1]);
                     let head = p - Vec2::new(0.0, 10.0);
                     painter.add(egui::Shape::convex_polygon(
                         vec![p, head + Vec2::new(-5.0, 1.0), head + Vec2::new(5.0, 1.0)],
-                        crate::ui_polish::GOLD,
+                        if selected {
+                            crate::ui_polish::ACCENT
+                        } else {
+                            crate::ui_polish::GOLD
+                        },
                         Stroke::NONE,
                     ));
-                    painter.circle_filled(head, 6.0, crate::ui_polish::GOLD);
+                    painter.circle_filled(
+                        head,
+                        if selected { 7.5 } else { 6.0 },
+                        if selected {
+                            crate::ui_polish::ACCENT
+                        } else {
+                            crate::ui_polish::GOLD
+                        },
+                    );
                     painter.circle_filled(head, 2.3, crate::ui_polish::PANEL_FILL);
                     painter.text(
                         head + Vec2::new(9.0, 0.0),
                         egui::Align2::LEFT_CENTER,
                         &pin.name,
                         egui::TextStyle::Small.resolve(ui.style()),
-                        crate::ui_polish::GOLD,
+                        if selected {
+                            crate::ui_polish::ACCENT
+                        } else {
+                            crate::ui_polish::GOLD
+                        },
                     );
                 }
                 if let Some(p) = self.goto_marker {
@@ -1121,6 +1157,12 @@ impl Atlas {
                 }
                 if let Some(pick) = self.pick {
                     let p = match pick {
+                        Pick::Pin(i) => match self.pins.get(i) {
+                            Some(pin) => {
+                                [pin.position[0], pin.height.unwrap_or(0.0), pin.position[1]]
+                            }
+                            None => [0.0; 3],
+                        },
                         Pick::Object(i) => self.objects[i].position,
                         Pick::Slot(i) => self.slots[i].position,
                         Pick::Site(i) => self.overlays.sites[i].position_xyz,

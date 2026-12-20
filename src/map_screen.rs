@@ -46,13 +46,21 @@ pub(crate) const MAP_SLOT: Color32 = Color32::from_rgb(130, 180, 224);
 pub(crate) const MAP_VISITED: Color32 = Color32::from_rgb(140, 155, 165);
 pub(crate) const MAP_CRATER: Color32 = Color32::from_rgb(170, 185, 195);
 pub(crate) const MAP_GRID: Color32 = Color32::from_rgb(70, 90, 100);
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Pick {
+    Pin(usize),
     Object(usize),
     Slot(usize),
     Site(usize),
     SaveObject(usize),
     SaveSlot(usize),
+}
+pub(crate) fn pick_after_pin_removal(pick: Option<Pick>, removed: usize) -> Option<Pick> {
+    match pick {
+        Some(Pick::Pin(i)) if i == removed => None,
+        Some(Pick::Pin(i)) if i > removed => Some(Pick::Pin(i - 1)),
+        other => other,
+    }
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CustomPin {
@@ -655,6 +663,14 @@ impl Atlas {
             visited,
             status: String::new(),
         }
+    }
+    /// Remove a marker, keeping the selection on the same marker.
+    pub(crate) fn remove_pin(&mut self, index: usize) {
+        if index >= self.pins.len() {
+            return;
+        }
+        self.pins.remove(index);
+        self.pick = pick_after_pin_removal(self.pick, index);
     }
     /// Rebuild the loaded-object index only when a new immutable snapshot arrives.
     // Rebuild save-derived indexes only when the snapshot or naming mode changes.
@@ -1497,6 +1513,42 @@ impl Atlas {
 
     // Dispatch by the picked source so inventories and properties stay with their actual owner.
     pub(crate) fn details(&mut self, ui: &mut egui::Ui) {
+        if let Some(Pick::Pin(i)) = self.pick {
+            let Some(pin) = self.pins.get_mut(i) else {
+                self.pick = None;
+                ui.label("Select a marker to inspect it.");
+                return;
+            };
+            ui.heading(pin.name.clone());
+            crate::ui_polish::badge(ui, "Marker", crate::ui_polish::MUTED);
+            ui.text_edit_singleline(&mut pin.name);
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut pin.position[0]).prefix("X "));
+                if let Some(y) = pin.height.as_mut() {
+                    ui.add(egui::DragValue::new(y).prefix("Y "));
+                }
+                ui.add(egui::DragValue::new(&mut pin.position[1]).prefix("Z "));
+            });
+            let pos = [pin.position[0], pin.height.unwrap_or(0.0), pin.position[1]];
+            crate::ui_polish::coordinates(ui, pos);
+            let mut remove = false;
+            ui.horizontal(|ui| {
+                if ui.button("Copy Coordinates").clicked() {
+                    ui.ctx()
+                        .copy_text(format!("{:.1} {:.1} {:.1}", pos[0], pos[1], pos[2]));
+                }
+                if ui
+                    .add(crate::ui_polish::danger_small_button("Remove"))
+                    .clicked()
+                {
+                    remove = true;
+                }
+            });
+            if remove {
+                self.remove_pin(i);
+            }
+            return;
+        }
         if let Some(Pick::Site(i)) = self.pick {
             let site = &self.overlays.sites[i];
             ui.heading(self.site_name(site));
@@ -1629,7 +1681,7 @@ impl Atlas {
             return;
         };
         let (pos, source, key) = match pick {
-            Pick::Site(_) | Pick::SaveObject(_) | Pick::SaveSlot(_) => {
+            Pick::Pin(_) | Pick::Site(_) | Pick::SaveObject(_) | Pick::SaveSlot(_) => {
                 unreachable!("Saved marker details handled above")
             }
             Pick::Object(i) => {
@@ -1737,7 +1789,10 @@ impl eframe::App for Atlas {
 
 #[cfg(test)]
 mod search_index_tests {
-    use super::{MapLayer, group_haystack, kind_color, parallel_map, resolve_biome_layer};
+    use super::{
+        MapLayer, Pick, group_haystack, kind_color, parallel_map, pick_after_pin_removal,
+        resolve_biome_layer,
+    };
     #[test]
     fn biome_layers_resolve_to_themselves() {
         // Regression: companion show-on-map set biome_step = layer - 1,
@@ -1752,6 +1807,22 @@ mod search_index_tests {
         for layer in [6, 7, 99, usize::MAX] {
             assert_eq!(resolve_biome_layer(layer), None);
         }
+    }
+    #[test]
+    fn marker_selection_follows_removal() {
+        assert_eq!(pick_after_pin_removal(Some(Pick::Pin(1)), 1), None);
+        assert_eq!(
+            pick_after_pin_removal(Some(Pick::Pin(2)), 0),
+            Some(Pick::Pin(1))
+        );
+        assert_eq!(
+            pick_after_pin_removal(Some(Pick::Pin(0)), 2),
+            Some(Pick::Pin(0))
+        );
+        assert_eq!(
+            pick_after_pin_removal(Some(Pick::Object(3)), 0),
+            Some(Pick::Object(3))
+        );
     }
     #[test]
     fn category_palette_is_muted_and_distinguishable() {
