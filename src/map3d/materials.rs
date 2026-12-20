@@ -283,8 +283,13 @@ pub(crate) fn model_surface_folder_known(
         let start = batch.start as usize;
         let end = start + batch.count as usize;
         for uv in &mut surface.uv[start..end] {
-            for i in 0..2 {
-                uv[i] = uv[i] * material.scale[i] + material.offset[i];
+            for (value, scale, offset) in uv
+                .iter_mut()
+                .zip(material.scale)
+                .zip(material.offset)
+                .map(|((value, scale), offset)| (value, scale, offset))
+            {
+                *value = *value * scale + offset;
             }
             uv[1] = 1. - uv[1];
         }

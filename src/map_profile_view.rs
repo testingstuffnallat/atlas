@@ -71,6 +71,7 @@ impl Atlas {
         self.meta.width = meta.width;
         self.meta.height = meta.height;
         self.map_biomes = biomes;
+        self.trim_texture = None;
         self.map_data_root = root.to_path_buf();
         self.maps = views;
         self.cave_intervals = caves;

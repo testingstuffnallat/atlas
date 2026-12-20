@@ -107,6 +107,8 @@ pub(crate) struct Atlas {
     pub(crate) biome_map: bool,
     pub(crate) terrain_colours: bool,
     pub(crate) terrain_lod: bool,
+    pub(crate) trim_map_edge: bool,
+    pub(crate) trim_texture: Option<egui::TextureHandle>,
     pub(crate) render_floating_island: bool,
     pub(crate) floating_island_bounds: Option<[f32; 4]>,
     pub(crate) alternate_surface: Option<maps::MapView>,
@@ -585,6 +587,8 @@ impl Atlas {
             biome_map: true,
             terrain_colours: false,
             terrain_lod: true,
+            trim_map_edge: false,
+            trim_texture: None,
             render_floating_island: true,
             floating_island_bounds: None,
             alternate_surface: None,
@@ -1055,6 +1059,32 @@ impl Atlas {
     pub(crate) fn select_biome(&mut self, ctx: &egui::Context, region: Option<usize>) {
         self.selected_biome = region;
         self.highlight = self.highlight_texture(ctx, region, 55);
+    }
+    /// Opaque map-background outside the world edge, transparent
+    /// inside: drawn over the terrain raster/textures for Trim Map
+    /// Edge, under borders and markers.
+    pub(crate) fn trim_mask_texture(&mut self, ctx: &egui::Context) -> egui::TextureId {
+        if self.trim_texture.is_none() {
+            let inside = maps::trim_inside(&self.meta, &self.map_biomes);
+            let mut pixels = Vec::with_capacity(self.meta.width * self.meta.height);
+            for y in (0..self.meta.height).rev() {
+                for x in 0..self.meta.width {
+                    pixels.push(
+                        if inside.get(y * self.meta.width + x).copied().unwrap_or(true) {
+                            Color32::TRANSPARENT
+                        } else {
+                            crate::ui_polish::TEXT_EDIT_FILL
+                        },
+                    );
+                }
+            }
+            self.trim_texture = Some(ctx.load_texture(
+                "Trim Map Edge",
+                egui::ColorImage::new([self.meta.width, self.meta.height], pixels),
+                egui::TextureOptions::NEAREST,
+            ));
+        }
+        self.trim_texture.as_ref().unwrap().id()
     }
     pub(crate) fn highlight_texture(
         &self,

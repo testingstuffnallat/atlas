@@ -224,6 +224,8 @@ impl Atlas {
                                     let terrain = ui.add_enabled(available, egui::Checkbox::new(&mut self.terrain_colours, "Terrain Textures"));
                                     toggles_changed |= terrain.changed();
                                     if available { terrain.on_hover_text("Show the game's ground textures in both maps."); } else { terrain.on_disabled_hover_text("Import Terrain textures in Import data."); }
+                                    ui.checkbox(&mut self.trim_map_edge, "Trim Map Edge")
+                                        .on_hover_text("Cut off terrain texture and mesh outside the world, crater or void edge.");
                                     if self.meta.capabilities().floating_island { ui.checkbox(&mut self.render_floating_island, "Render Floating Island"); }
                                     toggles_changed |= ui.checkbox(&mut self.terrain_lod, "Distance-Based Terrain LOD")
                                         .on_hover_text("Turn off to load and render every tile at the selected import’s full detail in both maps. This can use substantially more memory and take longer to load.")
@@ -638,6 +640,15 @@ impl Atlas {
                 if let Some(image) = image.filter(|_| !textured) {
                     painter.image(
                         image,
+                        Rect::from_min_max(screen(minx, maxz), screen(maxx, minz)),
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+                if self.trim_map_edge && (textured || image.is_some()) {
+                    let mask = self.trim_mask_texture(ctx);
+                    painter.image(
+                        mask,
                         Rect::from_min_max(screen(minx, maxz), screen(maxx, minz)),
                         Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                         Color32::WHITE,

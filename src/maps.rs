@@ -5,12 +5,38 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
-fn void_biome(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "void" | "watervoid" | "tundravoid" | "worldedge"
-    )
+/// A biome naming the area outside the playable world: Subnautica's
+/// Void, Below Zero's waterVoid/tundraVoid, and any future *Void
+/// variant. Authored terrain mesh and biome rectangles both extend
+/// into these cells; they are not part of the map proper.
+pub(crate) fn void_biome(name: &str) -> bool {
+    let normalized: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    normalized.ends_with("void") || normalized == "worldedge"
 }
+
+/// Per-cell inside/outside mask for Trim Map Edge, from the surface
+/// biome grid. A grid with no void biome trims nothing.
+pub(crate) fn trim_inside(meta: &Metadata, biomes: &[u8]) -> Vec<bool> {
+    if biomes.len() != meta.width.saturating_mul(meta.height)
+        || !meta.biomes.iter().any(|name| void_biome(name))
+    {
+        return vec![true; biomes.len()];
+    }
+    biomes
+        .iter()
+        .map(|b| {
+            !meta
+                .biomes
+                .get(*b as usize)
+                .is_some_and(|name| void_biome(name))
+        })
+        .collect()
+}
+
 pub struct MapView {
     pub names: Vec<String>,
     pub regions: Vec<u16>,
@@ -1605,5 +1631,23 @@ mod tests {
                     .all(|r| *r == REGION_NONE || (*r as usize) < map.names.len())
             );
         }
+    }
+
+    #[test]
+    fn trim_inside_cuts_void_biomes_for_both_games() {
+        for void in ["void", "waterVoid", "tundraVoid", "arcticVoid"] {
+            let mut meta = relief_metadata(2);
+            meta.biomes = vec!["safeShallows".into(), void.into()];
+            assert_eq!(
+                trim_inside(&meta, &[0, 1, 1, 0]),
+                vec![true, false, false, true],
+                "{void}"
+            );
+        }
+        // No void biome in the grid: nothing is trimmed.
+        let mut meta = relief_metadata(2);
+        meta.biomes = vec!["safeShallows".into()];
+        assert_eq!(trim_inside(&meta, &[0, 0, 0, 0]), vec![true; 4]);
+        assert!(void_biome("waterVoid") && !void_biome("voidShallows"));
     }
 }

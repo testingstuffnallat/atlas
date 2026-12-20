@@ -1078,6 +1078,7 @@ impl Viewer {
         let range = [-10000.0, 10000.0];
         let relief = atlas.depth_view;
         let biome = atlas.biome_map;
+        let trim_map_edge = atlas.trim_map_edge;
         painter.add(egui::PaintCallback {
             rect,
             callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
@@ -1095,6 +1096,7 @@ impl Viewer {
                         relief,
                         terrain: true,
                         terrain_colours: true,
+                        trim_map_edge,
                         range,
                         scene: &Scene::default(),
                         pick: None,
@@ -1406,6 +1408,7 @@ impl Viewer {
                 let biome = atlas.as_deref().is_none_or(|a| a.biome_map);
                 let relief = atlas.as_deref().is_none_or(|a| a.depth_view);
                 let terrain_colours = atlas.as_deref().is_some_and(|a| a.terrain_colours);
+                let trim_map_edge = atlas.as_deref().is_some_and(|a| a.trim_map_edge);
                 let terrain = atlas
                     .as_deref()
                     .is_none_or(|a| a.biome_map || a.depth_view || a.terrain_colours);
@@ -1436,6 +1439,7 @@ impl Viewer {
                                 relief,
                                 terrain,
                                 terrain_colours,
+                                trim_map_edge,
                                 range,
                                 scene: &scene,
                                 pick,

@@ -248,7 +248,7 @@ class PackagingTests(unittest.TestCase):
             for folder in ["tools", "importer", "distribution", "assets", "docs"]:
                 p.copy_sources(p.ROOT / folder, out / folder, native=True)
             files = {
-                str(f.relative_to(out)) for f in out.rglob("*") if f.is_file()
+                f.relative_to(out).as_posix() for f in out.rglob("*") if f.is_file()
             }
             for excluded in [
                 "docs/BELOW_ZERO_SUPPORT.md",

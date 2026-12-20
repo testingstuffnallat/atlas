@@ -1,5 +1,6 @@
 """Cache-key recipes: code closure, binaries, relative identities."""
 
+import os
 import sys
 import tempfile
 import unittest
@@ -53,6 +54,14 @@ class CacheKeyTests(unittest.TestCase):
             self.assertEqual(cache_key.code_digest([root / "a.py"]), before)
             (root / "a.py").write_text("VALUE = 2\n")
             self.assertNotEqual(cache_key.code_digest([root / "a.py"]), before)
+            # A same-size edit with the mtime restored (coarse
+            # timestamp granularity) still changes the digest: code
+            # files are hashed by content, never by stat memo.
+            stat = (root / "a.py").stat()
+            value_two = cache_key.code_digest([root / "a.py"])
+            (root / "a.py").write_text("VALUE = 3\n")
+            os.utime(root / "a.py", ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            self.assertNotEqual(cache_key.code_digest([root / "a.py"]), value_two)
             # A missing entry is a distinct state, not a match.
             self.assertNotEqual(
                 cache_key.code_digest([root / "gone.py"]), before

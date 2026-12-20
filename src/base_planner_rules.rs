@@ -1559,20 +1559,10 @@ pub fn partition_visual(
     let max: [i32; 3] =
         std::array::from_fn(|i| owner.grid_cells.iter().map(|c| c[i]).max().unwrap_or(0));
     let door_rotation = match mask {
-        3 => {
-            if cell[2] < (max[2] + 2) / 2 {
-                2
-            } else {
-                0
-            }
-        }
-        12 => {
-            if cell[0] >= (max[0] + 2) / 2 {
-                1
-            } else {
-                3
-            }
-        }
+        3 if cell[2] < (max[2] + 2) / 2 => 2,
+        3 => 0,
+        12 if cell[0] >= (max[0] + 2) / 2 => 1,
+        12 => 3,
         _ => 0,
     };
     Some(PartitionVisual {

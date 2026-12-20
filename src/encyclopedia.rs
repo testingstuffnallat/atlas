@@ -1547,7 +1547,6 @@ mod tests {
         assert!(render(click()));
         // A second click closes it again; selection remains independent.
         assert!(!render(click()));
-        drop(render);
         assert!(open.is_empty());
         assert!(selected.is_none());
     }

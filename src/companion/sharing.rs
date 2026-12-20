@@ -209,10 +209,10 @@ fn base_only(mut plan: SharedPlan) -> Result<SharedPlan, String> {
             plan.game_id
         ));
     }
-    if !plan
+    if plan
         .base
         .as_ref()
-        .is_some_and(|b| b["placements"].as_array().is_some_and(|v| !v.is_empty()))
+        .is_none_or(|b| b["placements"].as_array().is_none_or(|v| v.is_empty()))
     {
         return Err("This file contains no base design.".into());
     }

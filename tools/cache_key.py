@@ -38,17 +38,25 @@ _CODE_SUFFIXES = {".py", ".cpp", ".h", ".cs", ".json"}
 _digest_memo = {}
 
 
-def file_digest(path):
-    """SHA-256 of a file's bytes, or None when it cannot be read."""
+def file_digest(path, use_memo=True):
+    """SHA-256 of a file's bytes, or None when it cannot be read.
+
+    Memoisation keys on size/mtime, which cannot distinguish a
+    same-size edit inside the filesystem's timestamp granularity.
+    Callers hashing small files whose exact contents matter (code)
+    pass use_memo=False and always hash the bytes.
+    """
     path = Path(path)
-    try:
-        stat = path.stat()
-    except OSError:
-        return None
-    memo_key = (str(path), stat.st_size, stat.st_mtime_ns)
-    cached = _digest_memo.get(memo_key)
-    if cached is not None:
-        return cached
+    memo_key = None
+    if use_memo:
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        memo_key = (str(path), stat.st_size, stat.st_mtime_ns)
+        cached = _digest_memo.get(memo_key)
+        if cached is not None:
+            return cached
     digest = hashlib.sha256()
     try:
         with path.open("rb") as stream:
@@ -57,7 +65,8 @@ def file_digest(path):
     except OSError:
         return None
     value = digest.hexdigest()
-    _digest_memo[memo_key] = value
+    if memo_key is not None:
+        _digest_memo[memo_key] = value
     return value
 
 
@@ -109,15 +118,17 @@ def _imports_and_literals(path):
     """Local-module import names, third-party names and file literals."""
     path = Path(path)
     try:
-        stat = path.stat()
-        memo_key = (str(path), stat.st_size, stat.st_mtime_ns)
+        source = path.read_bytes()
     except OSError:
-        memo_key = None
-    if memo_key is not None and memo_key in _parse_memo:
+        return set(), set(), set()
+    # Keyed by content, not stat: a same-size edit within the
+    # filesystem's timestamp granularity must not serve a stale parse.
+    memo_key = hashlib.sha256(source).hexdigest()
+    if memo_key in _parse_memo:
         return _parse_memo[memo_key]
     try:
-        tree = ast.parse(path.read_text(encoding="utf-8-sig"))
-    except (OSError, SyntaxError, UnicodeDecodeError):
+        tree = ast.parse(source.decode("utf-8-sig"))
+    except (SyntaxError, UnicodeDecodeError):
         return set(), set(), set()
     imports, literals = set(), set()
     for node in ast.walk(tree):
@@ -129,8 +140,7 @@ def _imports_and_literals(path):
             if Path(node.value).suffix in _CODE_SUFFIXES:
                 literals.add(Path(node.value).name)
     result = (imports, literals, set())
-    if memo_key is not None:
-        _parse_memo[memo_key] = result
+    _parse_memo[memo_key] = result
     return result
 
 
@@ -219,7 +229,7 @@ def code_digest(entry_paths, search_dirs=None, exclude=()):
     files, third_party = code_closure(entry_paths, search_dirs, exclude)
     payload = {
         "files": [
-            [path.name, file_digest(path)] for path in files
+            [path.name, file_digest(path, use_memo=False)] for path in files
         ],
         "runtime": runtime_identity(third_party),
     }

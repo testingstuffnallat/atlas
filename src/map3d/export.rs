@@ -29,6 +29,7 @@ pub(super) struct Options {
     degasi_texture: bool,
     only_current_layer: bool,
     floating_island: bool,
+    trim_map_edge: bool,
     depth: bool,
     exploded: bool,
     fast_png: bool,
@@ -127,6 +128,7 @@ impl Default for Options {
             degasi_texture: false,
             only_current_layer: true,
             floating_island: true,
+            trim_map_edge: false,
             depth: true,
             exploded: true,
             fast_png: true,
@@ -451,6 +453,7 @@ pub fn run_export_worker(path: Option<PathBuf>) -> eframe::Result {
             atlas.object_renders_enabled = config.options.object_renders();
             atlas.only_current_layer = config.options.only_current_layer;
             atlas.render_floating_island = config.options.floating_island;
+            atlas.trim_map_edge = config.options.trim_map_edge;
             atlas.update_floating_island_bounds();
             atlas.update_floating_island_depth(&cc.egui_ctx);
             atlas.aurora_exploded = config.options.exploded;
@@ -742,6 +745,7 @@ impl Viewer {
             only_current_layer: atlas.only_current_layer,
             floating_island: atlas.meta.capabilities().floating_island
                 && atlas.render_floating_island,
+            trim_map_edge: atlas.trim_map_edge,
             texture: atlas.terrain_colours,
             sampling_scale: self.export_options.sampling_scale,
             ..Default::default()
@@ -832,6 +836,8 @@ impl Viewer {
                         ui.checkbox(&mut self.export_options.borders, "Biome Borders");
                         ui.checkbox(&mut self.export_options.texture, "Terrain Textures");
                         ui.checkbox(&mut self.export_options.depth, "Terrain Depth");
+                        ui.checkbox(&mut self.export_options.trim_map_edge, "Trim Map Edge")
+                            .on_hover_text("Cut off terrain texture and mesh outside the world, crater or void edge.");
                         if atlas.meta.capabilities().floating_island {
                             ui.checkbox(&mut self.export_options.floating_island, "Render Floating Island");
                         }
@@ -1354,6 +1360,7 @@ impl Job {
                 relief: atlas.depth_view,
                 terrain: true,
                 terrain_colours: self.options.texture,
+                trim_map_edge: self.options.trim_map_edge,
                 range: [-10000., 10000.],
                 scene: &Scene::default(),
                 pick: None,

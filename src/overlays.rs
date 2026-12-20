@@ -593,8 +593,8 @@ impl Overlays {
                     continue;
                 };
                 if !(self.feature_in_layer(arch.position_xyz, self.arch_layers[i], layer, range)
-                    && visible(arch.position_xyz))
-                    && !self.features.arches.iter().enumerate().any(|(j, a)| {
+                    && visible(arch.position_xyz)
+                    || self.features.arches.iter().enumerate().any(|(j, a)| {
                         a.identifier == arch.identifier
                             && self.feature_in_layer(
                                 a.position_xyz,
@@ -602,7 +602,7 @@ impl Overlays {
                                 layer,
                                 range,
                             )
-                    })
+                    }))
                 {
                     continue;
                 }

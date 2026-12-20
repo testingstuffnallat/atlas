@@ -8,6 +8,7 @@ pub(crate) struct RenderOptions<'a> {
     pub(crate) relief: bool,
     pub(crate) terrain: bool,
     pub(crate) terrain_colours: bool,
+    pub(crate) trim_map_edge: bool,
     pub(crate) range: [f32; 2],
     pub(crate) scene: &'a Scene,
     pub(crate) pick: Option<(Pick, [i32; 2], f32)>,
@@ -63,6 +64,7 @@ pub(crate) fn terrain_resolve_program(
 pub(crate) struct AuthoredUniforms {
     pub(crate) biome: Option<glow::UniformLocation>,
     pub(crate) floor_view: Option<glow::UniformLocation>,
+    pub(crate) trim_edge: Option<glow::UniformLocation>,
     pub(crate) cut: Option<glow::UniformLocation>,
     pub(crate) opening: Option<glow::UniformLocation>,
     pub(crate) range: Option<glow::UniformLocation>,
@@ -80,6 +82,7 @@ impl AuthoredUniforms {
             Self {
                 biome: gl.get_uniform_location(program, "u_biome"),
                 floor_view: gl.get_uniform_location(program, "u_floor_view"),
+                trim_edge: gl.get_uniform_location(program, "u_trim_edge"),
                 cut: gl.get_uniform_location(program, "u_cut"),
                 opening: gl.get_uniform_location(program, "u_opening"),
                 range: gl.get_uniform_location(program, "u_range"),
@@ -131,6 +134,8 @@ pub(crate) struct Gpu {
     pub(crate) floor_clip_enabled: bool,
     pub(crate) floor_origin: [f32; 2],
     pub(crate) floor_span: f32,
+    pub(crate) trim_mask: glow::Texture,
+    pub(crate) trim_enabled: bool,
     pub(crate) aurora: [Option<Box<Gpu>>; 2],
     pub(crate) structures: std::collections::HashMap<String, Box<Gpu>>,
     pub(crate) model_textures: std::collections::HashMap<String, glow::Texture>,
@@ -290,7 +295,7 @@ impl Gpu {
                 ),
                 (
                     glow::FRAGMENT_SHADER,
-                    "uniform sampler2D u_floor_clip; uniform float u_floor_view; uniform vec2 u_floor_origin; uniform float u_floor_span; in float v_material_weight; uniform sampler2D u_cap_texture; uniform vec2 u_has_terrain_tex; uniform vec2 u_side_scale; uniform vec2 u_cap_scale; uniform vec2 u_side_offset; uniform vec2 u_cap_offset; uniform vec4 u_side_color; uniform vec4 u_cap_color; uniform vec2 u_cap_edge; uniform vec3 u_cap_params; in vec2 v_uv; uniform sampler2D u_texture; uniform float u_textured; uniform float u_alpha_mode;uniform float u_alpha_cutoff;uniform float u_premultiply; uniform vec4 u_tint; in vec3 v_pos; in vec3 v_normal; in vec3 v_color; uniform float u_cut; uniform vec3 u_eye; uniform vec3 u_target; uniform float u_opening; uniform float u_biome; uniform float u_relief; uniform vec2 u_range; out vec4 out_color; vec4 terrain_sample(vec3 n){vec3 an=abs(n);float am=max(max(an.x,an.y),an.z);vec3 w=am>0.0001?pow(an/am,vec3(2.0*u_cap_params.z)):vec3(0.333333);w/=dot(w,vec3(1.0));vec4 sx=u_has_terrain_tex.x>0.5?texture(u_texture,v_pos.yz*u_side_scale+u_side_offset):vec4(1.0);vec4 sz=u_has_terrain_tex.x>0.5?texture(u_texture,v_pos.yx*u_side_scale+u_side_offset):vec4(1.0);vec4 sy=u_has_terrain_tex.x>0.5?texture(u_texture,v_pos.xz*u_side_scale+u_side_offset):vec4(1.0);vec4 side=(sx*w.x+sy*w.y+sz*w.z)*u_side_color;vec4 cap=(u_has_terrain_tex.y>0.5?texture(u_cap_texture,v_pos.xz*u_cap_scale+u_cap_offset):vec4(1.0));float cap_alpha=cap.a;cap*=u_cap_color;float cw=u_cap_params.x< -1.5?0.0:(u_cap_params.x<0.0?smoothstep(u_cap_edge.x-u_cap_edge.y,u_cap_edge.x+u_cap_edge.y,n.y):1.0-clamp((clamp(1.0-(n.y+u_cap_params.y)*u_cap_params.x-cap_alpha,-1.0,1.0)+u_cap_edge.y)/(2.0*u_cap_edge.y),0.0,1.0));side.a=1.0;cap.a=1.0;return mix(side,cap,cw);} void main(){if(u_floor_view>0.5){vec2 uv=(v_pos.xz-u_floor_origin)/u_floor_span;if(any(lessThan(uv,vec2(0.0)))||any(greaterThanEqual(uv,vec2(1.0))))discard;float limit=texture(u_floor_clip,uv).r;if(limit< -9999.0||v_pos.y>limit)discard;}if(v_pos.y>u_cut || v_pos.y<u_range.x || v_pos.y>u_range.y)discard; vec3 axis=normalize(u_eye-u_target); vec3 rel=v_pos-u_target; float along=dot(rel,axis); if(u_opening>0.0 && along>8.0 && along<length(u_eye-u_target) && length(rel-axis*along)<u_opening)discard; vec3 n=v_normal/max(length(v_normal),0.0001);if(!gl_FrontFacing)n=-n;float light=0.48+0.52*max(dot(n,normalize(vec3(-0.5,1.0,0.4))),0.0);vec3 base=mix(vec3(0.68,0.78,0.80),v_color,u_biome);vec4 albedo=u_textured>2.5?vec4(0.0,0.0,0.0,1.0):(u_textured>1.5?terrain_sample(v_normal/max(length(v_normal),0.0001)):(u_textured>0.5?texture(u_texture,v_uv)*u_tint:(u_textured> -0.5?vec4(base,1.0):u_tint)));if(u_textured<1.5){if(u_alpha_mode<0.5)albedo.a=1.0;else if(u_alpha_mode<1.5){if(albedo.a<u_alpha_cutoff)discard;albedo.a=1.0;}else{if(albedo.a<0.001)discard;if(u_premultiply>0.5)albedo.rgb*=albedo.a;}}if(u_textured>1.5&&u_textured<2.5){albedo.rgb=mix(albedo.rgb,albedo.rgb*0.55+v_color*0.45,u_biome*0.25);}out_color=vec4(albedo.rgb*mix(1.0,light,u_relief*(u_textured>1.5&&u_textured<2.5?0.55:1.0))*(u_textured>1.5&&u_textured<2.5?v_material_weight:1.0),u_textured>2.5?0.0:(u_textured>1.5?v_material_weight:albedo.a));}",
+                    "uniform sampler2D u_trim_mask; uniform float u_trim_edge; uniform sampler2D u_floor_clip; uniform float u_floor_view; uniform vec2 u_floor_origin; uniform float u_floor_span; in float v_material_weight; uniform sampler2D u_cap_texture; uniform vec2 u_has_terrain_tex; uniform vec2 u_side_scale; uniform vec2 u_cap_scale; uniform vec2 u_side_offset; uniform vec2 u_cap_offset; uniform vec4 u_side_color; uniform vec4 u_cap_color; uniform vec2 u_cap_edge; uniform vec3 u_cap_params; in vec2 v_uv; uniform sampler2D u_texture; uniform float u_textured; uniform float u_alpha_mode;uniform float u_alpha_cutoff;uniform float u_premultiply; uniform vec4 u_tint; in vec3 v_pos; in vec3 v_normal; in vec3 v_color; uniform float u_cut; uniform vec3 u_eye; uniform vec3 u_target; uniform float u_opening; uniform float u_biome; uniform float u_relief; uniform vec2 u_range; out vec4 out_color; vec4 terrain_sample(vec3 n){vec3 an=abs(n);float am=max(max(an.x,an.y),an.z);vec3 w=am>0.0001?pow(an/am,vec3(2.0*u_cap_params.z)):vec3(0.333333);w/=dot(w,vec3(1.0));vec4 sx=u_has_terrain_tex.x>0.5?texture(u_texture,v_pos.yz*u_side_scale+u_side_offset):vec4(1.0);vec4 sz=u_has_terrain_tex.x>0.5?texture(u_texture,v_pos.yx*u_side_scale+u_side_offset):vec4(1.0);vec4 sy=u_has_terrain_tex.x>0.5?texture(u_texture,v_pos.xz*u_side_scale+u_side_offset):vec4(1.0);vec4 side=(sx*w.x+sy*w.y+sz*w.z)*u_side_color;vec4 cap=(u_has_terrain_tex.y>0.5?texture(u_cap_texture,v_pos.xz*u_cap_scale+u_cap_offset):vec4(1.0));float cap_alpha=cap.a;cap*=u_cap_color;float cw=u_cap_params.x< -1.5?0.0:(u_cap_params.x<0.0?smoothstep(u_cap_edge.x-u_cap_edge.y,u_cap_edge.x+u_cap_edge.y,n.y):1.0-clamp((clamp(1.0-(n.y+u_cap_params.y)*u_cap_params.x-cap_alpha,-1.0,1.0)+u_cap_edge.y)/(2.0*u_cap_edge.y),0.0,1.0));side.a=1.0;cap.a=1.0;return mix(side,cap,cw);} void main(){if(u_trim_edge>0.5){vec2 tuv=(v_pos.xz-u_floor_origin)/u_floor_span;if(any(lessThan(tuv,vec2(0.0)))||any(greaterThanEqual(tuv,vec2(1.0)))||texture(u_trim_mask,tuv).r<0.5)discard;}if(u_floor_view>0.5){vec2 uv=(v_pos.xz-u_floor_origin)/u_floor_span;if(any(lessThan(uv,vec2(0.0)))||any(greaterThanEqual(uv,vec2(1.0))))discard;float limit=texture(u_floor_clip,uv).r;if(limit< -9999.0||v_pos.y>limit)discard;}if(v_pos.y>u_cut || v_pos.y<u_range.x || v_pos.y>u_range.y)discard; vec3 axis=normalize(u_eye-u_target); vec3 rel=v_pos-u_target; float along=dot(rel,axis); if(u_opening>0.0 && along>8.0 && along<length(u_eye-u_target) && length(rel-axis*along)<u_opening)discard; vec3 n=v_normal/max(length(v_normal),0.0001);if(!gl_FrontFacing)n=-n;float light=0.48+0.52*max(dot(n,normalize(vec3(-0.5,1.0,0.4))),0.0);vec3 base=mix(vec3(0.68,0.78,0.80),v_color,u_biome);vec4 albedo=u_textured>2.5?vec4(0.0,0.0,0.0,1.0):(u_textured>1.5?terrain_sample(v_normal/max(length(v_normal),0.0001)):(u_textured>0.5?texture(u_texture,v_uv)*u_tint:(u_textured> -0.5?vec4(base,1.0):u_tint)));if(u_textured<1.5){if(u_alpha_mode<0.5)albedo.a=1.0;else if(u_alpha_mode<1.5){if(albedo.a<u_alpha_cutoff)discard;albedo.a=1.0;}else{if(albedo.a<0.001)discard;if(u_premultiply>0.5)albedo.rgb*=albedo.a;}}if(u_textured>1.5&&u_textured<2.5){albedo.rgb=mix(albedo.rgb,albedo.rgb*0.55+v_color*0.45,u_biome*0.25);}out_color=vec4(albedo.rgb*mix(1.0,light,u_relief*(u_textured>1.5&&u_textured<2.5?0.55:1.0))*(u_textured>1.5&&u_textured<2.5?v_material_weight:1.0),u_textured>2.5?0.0:(u_textured>1.5?v_material_weight:albedo.a));}",
                 ),
             ];
             let program = gl.create_program()?;
@@ -391,6 +396,25 @@ impl Gpu {
             }
             gl.bind_vertex_array(None);
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            let trim_mask = gl.create_texture()?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(trim_mask));
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::R8 as i32,
+                1,
+                1,
+                0,
+                glow::RED,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(&[255u8])),
+            );
+            for axis in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, axis, glow::NEAREST as i32);
+            }
+            for axis in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, axis, glow::CLAMP_TO_EDGE as i32);
+            }
             Ok(Self {
                 aurora: [None, None],
                 structures: Default::default(),
@@ -445,6 +469,8 @@ impl Gpu {
                 terrain_colours: None,
                 top_down: false,
                 floor_clip,
+                trim_mask,
+                trim_enabled: false,
                 floor_clip_enabled: false,
                 floor_origin: [0.0; 2],
                 floor_span: 4096.0,
@@ -457,6 +483,7 @@ impl Gpu {
         if self.view_key == Some(key) {
             return;
         }
+        self.trim_enabled = atlas.trim_map_edge;
         self.floor_clip_enabled = self.top_down && !atlas.layer.is_surface_or_land();
         self.floor_origin = [atlas.meta.origin[0], atlas.meta.origin[2]];
         self.floor_span = atlas.meta.world_size;
@@ -492,6 +519,29 @@ impl Gpu {
                 for axis in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T] {
                     gl.tex_parameter_i32(glow::TEXTURE_2D, axis, glow::CLAMP_TO_EDGE as i32);
                 }
+                gl.active_texture(glow::TEXTURE0);
+            }
+        }
+        if self.trim_enabled {
+            let mask: Vec<u8> = crate::maps::trim_inside(&atlas.meta, &atlas.map_biomes)
+                .iter()
+                .map(|inside| if *inside { 255 } else { 0 })
+                .collect();
+            // SAFETY: called with a current GL context; mask is width*height bytes.
+            unsafe {
+                gl.active_texture(glow::TEXTURE3);
+                gl.bind_texture(glow::TEXTURE_2D, Some(self.trim_mask));
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::R8 as i32,
+                    atlas.meta.width as i32,
+                    atlas.meta.height as i32,
+                    0,
+                    glow::RED,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(&mask)),
+                );
                 gl.active_texture(glow::TEXTURE0);
             }
         }
@@ -586,6 +636,7 @@ impl Gpu {
             for (location, value) in [
                 (uniforms.biome.as_ref(), 0.),
                 (uniforms.floor_view.as_ref(), 0.),
+                (uniforms.trim_edge.as_ref(), 0.),
                 (uniforms.cut.as_ref(), 10000.),
                 (uniforms.opening.as_ref(), 0.),
             ] {
@@ -842,6 +893,22 @@ impl Gpu {
             );
             gl.active_texture(glow::TEXTURE2);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.floor_clip));
+            gl.uniform_1_i32(
+                gl.get_uniform_location(self.program, "u_trim_mask")
+                    .as_ref(),
+                3,
+            );
+            gl.uniform_1_f32(
+                gl.get_uniform_location(self.program, "u_trim_edge")
+                    .as_ref(),
+                if options.trim_map_edge && self.trim_enabled {
+                    1.0
+                } else {
+                    0.0
+                },
+            );
+            gl.active_texture(glow::TEXTURE3);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.trim_mask));
             gl.active_texture(glow::TEXTURE0);
             let visibility = LoadPriority {
                 focus: options.eye,
@@ -1273,6 +1340,7 @@ impl Gpu {
                 gl.delete_program(self.resolve_program);
                 gl.delete_vertex_array(self.resolve_vao);
                 gl.delete_texture(self.floor_clip);
+                gl.delete_texture(self.trim_mask);
                 gl.delete_renderbuffer(self.depth);
             }
             for tile in self.export_tiles.drain(..) {
