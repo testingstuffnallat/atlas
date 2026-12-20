@@ -7,6 +7,7 @@ from asset_export_cache import ExportCache
 from extract_world import msg
 from game_profile import profile_for_game_root
 from fs_utils import ensure_dir
+from prefab_dump import dump_complete
 
 p = argparse.ArgumentParser()
 p.add_argument("game", type=Path)
@@ -47,7 +48,7 @@ def dump(items):
         stem = Path(path).stem.lower()
         dst = ROOT / "work" / folder / stem
         ensure_dir(dst.parent, parents=True, exist_ok=True)
-        if (dst / "assets.xml").exists() or (folder, stem) in seen:
+        if dump_complete(dst) or (folder, stem) in seen:
             continue
         seen.add((folder, stem))
         bundle = _by_stem.get(stem)
@@ -61,9 +62,11 @@ def dump(items):
                     "-m",
                     "dump",
                     "--load-all",
-                    # Consumers read only Transform and MonoBehaviour dumps.
+                    # GameObject assets keep the dump complete for
+                    # component extraction downstream; Transform and
+                    # MonoBehaviour serve the overlay consumers.
                     "-t",
-                    "transform,monoBehaviour",
+                    "gameObject,transform,monoBehaviour",
                     "-g",
                     "none",
                     "-f",

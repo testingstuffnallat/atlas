@@ -82,6 +82,26 @@ pub fn available(root: &Path) -> Vec<Status> {
         .filter(|s| s.id == "legacy" || s.mesh_ready)
         .collect()
 }
+/// Stored map-import selection wins. The legacy core map is only an
+/// internal fallback when no map import exists; it is not a dropdown
+/// choice, so a stored legacy selection migrates to the default map
+/// import, or the first imported map when the default is absent.
+pub fn default_selected(available: &[Status], stored: Option<&str>) -> String {
+    if let Some(stored) =
+        stored.filter(|id| *id != "legacy" && available.iter().any(|status| status.id == *id))
+    {
+        return stored.to_owned();
+    }
+    let default = crate::game_profile::capabilities().default_map_profile;
+    if available.iter().any(|status| status.id == default) {
+        return default.to_owned();
+    }
+    available
+        .iter()
+        .find(|status| status.id != "legacy")
+        .map(|status| status.id.clone())
+        .unwrap_or_else(|| "legacy".into())
+}
 pub fn root_for(root: &Path, id: &str) -> PathBuf {
     if options().iter().any(|option| option.id == id) {
         root.join("map-imports").join(id)
@@ -138,6 +158,93 @@ fn size_lines(option: &OptionRecord, status: &Status) -> (Option<String>, Option
         .map(|(bytes, seconds)| crate::estimates::range(bytes, seconds));
     (saved, estimate)
 }
+#[derive(Clone, Copy, Debug)]
+struct TableLayout {
+    gap: f32,
+    source: f32,
+    detail: f32,
+    pair: f32,
+    size: f32,
+    stack_buttons: bool,
+}
+impl TableLayout {
+    #[cfg(test)]
+    fn total(self) -> f32 {
+        self.source + self.detail + self.pair * 2.0 + self.size + self.gap * 4.0
+    }
+}
+/// Fit the table to the panel instead of giving Size a minimum width
+/// that pushes the whole section into horizontal scrolling. Size
+/// absorbs slack first, then the Import/Delete pairs stack, then
+/// Source/Detail truncate; the total never exceeds the available
+/// width at any usable panel size.
+fn table_layout(
+    available: f32,
+    mut source: f32,
+    mut detail: f32,
+    import: f32,
+    delete: f32,
+    status: f32,
+    spacing: f32,
+) -> TableLayout {
+    let available = available.max(0.0);
+    let gap = if available >= 560.0 {
+        16.0
+    } else if available >= 440.0 {
+        8.0
+    } else {
+        4.0
+    };
+    let mut pair = import + delete + spacing;
+    let mut stack_buttons = false;
+    let mut size = available - source - detail - pair * 2.0 - gap * 4.0;
+    if size < 96.0 {
+        stack_buttons = true;
+        pair = import.max(delete).max(status);
+        size = available - source - detail - pair * 2.0 - gap * 4.0;
+    }
+    if size < 56.0 {
+        let deficit = 56.0 - size;
+        let source_room = (source - 52.0).max(0.0);
+        let detail_room = (detail - 34.0).max(0.0);
+        let room = source_room + detail_room;
+        if room > 0.0 {
+            let shrink = deficit.min(room);
+            source -= shrink * source_room / room;
+            detail -= shrink * detail_room / room;
+            size = available - source - detail - pair * 2.0 - gap * 4.0;
+        }
+    }
+    if size < 40.0 {
+        pair = (pair - (40.0 - size) / 2.0).max(24.0);
+        size = available - source - detail - pair * 2.0 - gap * 4.0;
+    }
+    TableLayout {
+        gap,
+        source,
+        detail,
+        pair,
+        size: size.max(0.0),
+        stack_buttons,
+    }
+}
+fn action_button(
+    ui: &mut egui::Ui,
+    width: f32,
+    label: &str,
+    enabled: bool,
+    danger: bool,
+) -> egui::Response {
+    let button = if danger {
+        crate::ui_polish::danger_button(label)
+    } else {
+        egui::Button::new(label)
+    };
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.add_sized([width, crate::ui_polish::row_height(ui)], button.truncate())
+    })
+    .inner
+}
 pub fn panel(ui: &mut egui::Ui, root: &Path, busy: bool) -> Option<Request> {
     let mut request = None;
     {
@@ -145,6 +252,9 @@ pub fn panel(ui: &mut egui::Ui, root: &Path, busy: bool) -> Option<Request> {
             "Save each source and detail separately, then select a saved map from the map toolbar.",
         );
         ui.weak("Sub-metre settings retain finer smoothed surfaces; source voxels are 1 m. Height grids are capped at 1 m.");
+        if crate::game_profile::capabilities().scanner_terrain {
+            ui.weak("Mini2 maps contain considerably less detail than Full Mesh maps.");
+        }
         let core_ready = [
             "metadata.json",
             "biomes.bin",
@@ -222,17 +332,13 @@ pub fn panel(ui: &mut egui::Ui, root: &Path, busy: bool) -> Option<Request> {
         // A table with explicit column widths, not a grid: grid
         // columns bootstrap from the previous frame inside the
         // wrap-mode scroll areas and strand labels wrapping in a
-        // narrow left column (see data_manager rows). Source and
-        // Detail are measured from the catalogue, the mesh/textures
-        // button pairs are measured so they never wrap, and Size
-        // takes the slack so its estimate line wraps only when the
-        // window is genuinely narrow (the section then scrolls
-        // sideways rather than squeezing the buttons).
-        let gap = 16.0;
-        let pair_width = crate::ui_polish::button_width(ui, "Reimport")
-            + crate::ui_polish::button_width(ui, "Delete\u{2026}")
-            + ui.spacing().item_spacing.x;
+        // narrow left column (see data_manager rows). The layout
+        // fits the available width: Size takes the slack, and at
+        // narrow widths the button pairs stack instead of forcing
+        // the section to scroll sideways.
         let catalogue = options();
+        let import_width = crate::ui_polish::button_width(ui, "Reimport");
+        let delete_width = crate::ui_polish::button_width(ui, "Delete\u{2026}");
         let source_width = catalogue
             .iter()
             .map(|option| crate::ui_polish::text_width(ui, source_label(option)))
@@ -243,9 +349,22 @@ pub fn panel(ui: &mut egui::Ui, root: &Path, busy: bool) -> Option<Request> {
             .map(|option| crate::ui_polish::text_width(ui, &detail_label(option)))
             .fold(crate::ui_polish::text_width(ui, "Detail"), f32::max)
             + crate::ui_polish::TEXT_PAD;
-        let size_width =
-            (ui.available_width() - source_width - detail_width - pair_width * 2.0 - gap * 4.0)
-                .max(140.0);
+        let layout = table_layout(
+            // Two points of slack: an exactly-full row can still
+            // trip the section's horizontal scrollbar on rounding.
+            ui.available_width() - 2.0,
+            source_width,
+            detail_width,
+            import_width,
+            delete_width,
+            crate::ui_polish::text_width(ui, "Not imported") + crate::ui_polish::TEXT_PAD,
+            ui.spacing().item_spacing.x,
+        );
+        let gap = layout.gap;
+        let source_width = layout.source;
+        let detail_width = layout.detail;
+        let pair_width = layout.pair;
+        let size_width = layout.size;
         let widths = [
             source_width,
             detail_width,
@@ -298,11 +417,22 @@ pub fn panel(ui: &mut egui::Ui, root: &Path, busy: bool) -> Option<Request> {
                 ] {
                     ui.vertical(|ui| {
                         ui.set_width(pair_width);
-                        ui.label(if ready { "Imported" } else { "Not imported" });
-                        ui.horizontal(|ui| {
-                            let import = ui.add_enabled(
+                        crate::ui_polish::left_label(
+                            ui,
+                            pair_width,
+                            egui::RichText::new(if ready { "Imported" } else { "Not imported" }),
+                        );
+                        let mut buttons = |ui: &mut egui::Ui| {
+                            let import = action_button(
+                                ui,
+                                if layout.stack_buttons {
+                                    pair_width
+                                } else {
+                                    import_width
+                                },
+                                if ready { "Reimport" } else { "Import" },
                                 !busy && enabled,
-                                egui::Button::new(if ready { "Reimport" } else { "Import" }),
+                                false,
                             );
                             if busy {
                                 import.on_disabled_hover_text(
@@ -322,9 +452,16 @@ pub fn panel(ui: &mut egui::Ui, root: &Path, busy: bool) -> Option<Request> {
                                     action: if ready { "reimport" } else { "import" }.into(),
                                 });
                             }
-                            let delete = ui.add_enabled(
+                            let delete = action_button(
+                                ui,
+                                if layout.stack_buttons {
+                                    pair_width
+                                } else {
+                                    delete_width
+                                },
+                                "Delete\u{2026}",
                                 !busy && ready,
-                                crate::ui_polish::danger_button("Delete\u{2026}"),
+                                true,
                             );
                             if busy {
                                 delete.on_disabled_hover_text(
@@ -340,14 +477,19 @@ pub fn panel(ui: &mut egui::Ui, root: &Path, busy: bool) -> Option<Request> {
                                     action: "delete".into(),
                                 });
                             }
-                        });
+                        };
+                        if layout.stack_buttons {
+                            ui.vertical(|ui| buttons(ui));
+                        } else {
+                            ui.horizontal(|ui| buttons(ui));
+                        }
                     });
                 }
                 let (saved, estimate) = size_lines(option, &status);
                 ui.vertical(|ui| {
                     ui.set_width(size_width);
                     if let Some(saved) = &saved {
-                        ui.label(saved);
+                        ui.add(egui::Label::new(saved).wrap().halign(egui::Align::Min));
                     }
                     if let Some(estimate) = &estimate {
                         ui.add(
@@ -449,6 +591,49 @@ mod tests {
         let (saved, estimate) = size_lines(&option, &done);
         assert_eq!(saved.as_deref(), Some("4.0 KB"));
         assert_eq!(estimate, None, "finished import shows no estimate");
+    }
+    #[test]
+    fn default_selection_prefers_stored_then_default_import() {
+        let status = |id: &str| Status {
+            id: id.into(),
+            ..Default::default()
+        };
+        let available = vec![status("legacy"), status("full-1m"), status("mini2-2m")];
+        assert_eq!(default_selected(&available, None), "full-1m");
+        assert_eq!(
+            default_selected(&available, Some("mini2-2m")),
+            "mini2-2m",
+            "a stored choice is respected"
+        );
+        assert_eq!(
+            default_selected(&available, Some("legacy")),
+            "full-1m",
+            "stored legacy selection migrates to the default import"
+        );
+        assert_eq!(
+            default_selected(&[status("legacy"), status("mini2-2m")], Some("legacy")),
+            "mini2-2m",
+            "without the default, the first imported map is selected"
+        );
+        assert_eq!(
+            default_selected(&available[..1], None),
+            "legacy",
+            "no map imports keeps the internal core fallback"
+        );
+    }
+    #[test]
+    fn table_layout_never_exceeds_available_width() {
+        for available in [320.0, 360.0, 440.0, 520.0, 640.0, 900.0] {
+            let layout = table_layout(available, 76.0, 46.0, 72.0, 64.0, 82.0, 8.0);
+            assert!(
+                layout.total() <= available + 0.01,
+                "{available}: total {}",
+                layout.total()
+            );
+            assert!(layout.size >= 40.0, "{available}: size {}", layout.size);
+        }
+        assert!(table_layout(440.0, 76.0, 46.0, 72.0, 64.0, 82.0, 8.0).stack_buttons);
+        assert!(!table_layout(900.0, 76.0, 46.0, 72.0, 64.0, 82.0, 8.0).stack_buttons);
     }
     #[test]
     fn unknown_ids_cannot_escape_root() {

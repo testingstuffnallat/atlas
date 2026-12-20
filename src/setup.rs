@@ -212,7 +212,7 @@ pub struct Setup {
     show_options: bool,
 }
 /// Restore the last setup map/texture selection. Without this, reopening
-/// setup silently re-checked the default Mini2 2 m import even after the
+/// setup silently re-checked the default map import even after the
 /// user had unchecked it, so it imported again.
 fn saved_selection() -> (
     std::collections::BTreeSet<String>,
@@ -988,6 +988,9 @@ impl Setup {
                         for (source, heading) in [("mini2", "Mini2"), ("full", "Full Mesh")] {
                             if source == "mini2" && !crate::game_profile::capabilities().scanner_terrain { continue; }
                             ui.label(heading);
+                            if source == "mini2" {
+                                ui.weak("Mini2 maps contain considerably less detail than Full Mesh maps.");
+                            }
                             for option in crate::map_imports::options().into_iter().filter(|o| o.source == source) {
                                 ui.horizontal(|ui| {
                                     crate::ui_polish::truncated_label(ui, 180f32.min(ui.available_width() * 0.4), egui::RichText::new(&option.label), &option.label);

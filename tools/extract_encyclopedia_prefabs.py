@@ -13,6 +13,7 @@ from pathlib import Path
 from extract_encyclopedia_details import component_rows, scalar
 from game_layout import bundle_dir
 from fs_utils import ensure_dir, resolve_path
+from prefab_dump import PREFAB_DUMP_TYPES, dump_complete
 import cache_key
 
 
@@ -871,7 +872,11 @@ def extract(
     def existing_dump(stem):
         for root in existing_roots:
             candidate = root / stem
-            if (candidate / "assets.xml").is_file():
+            # A dump without GameObject assets cannot resolve prefabs
+            # that have no TechTag (mature plants especially), so it
+            # is not complete here however usable it is elsewhere;
+            # fall through to an own export instead of trusting it.
+            if dump_complete(candidate):
                 return candidate
         return None
 
@@ -960,13 +965,14 @@ def extract(
                 # the shared export cache (and the shared
                 # capability-prefabs work link) serves this stage
                 # instead of re-exporting every prefab all-types.
-                # read_components only reads MonoBehaviour dumps,
-                # as the --existing path already proved.
+                # GameObject assets are required: read_components
+                # resolves prefabs without a TechTag by their
+                # authored GameObject name.
                 options=[
                     "-m",
                     "dump",
                     "-t",
-                    "monoBehaviour",
+                    PREFAB_DUMP_TYPES,
                     "-g",
                     "none",
                     "-f",
@@ -995,10 +1001,12 @@ def extract(
         sections = []
         scalars = {}
         documents = {}
+        unresolved = []
         for record in records:
             stem = record["stem"]
             bundle = prefab_bundles.get(stem)
             if bundle is None:
+                unresolved.append(stem)
                 continue
             folder = work / stem
             ensure_dir(folder, parents=True, exist_ok=True)
@@ -1032,12 +1040,21 @@ def extract(
                         check=True,
                     )
 
-            if not use_old and not (folder / "dump/assets.xml").is_file():
-                run(["-m", "dump", "-t", "monoBehaviour"], folder / "dump")
+            if not use_old and not dump_complete(folder / "dump"):
+                # A stale narrow dump left by an earlier import must
+                # not merge into the fresh export.
+                if (folder / "dump").exists():
+                    shutil.rmtree(resolve_path(folder / "dump"))
+                run(["-m", "dump", "-t", PREFAB_DUMP_TYPES], folder / "dump")
             dump = old if use_old else folder / "dump"
             parsed, values, texts = read_components(
                 dump, tech, enum[tech], prefab_name=stem
             )
+            if not parsed and not values:
+                # No source resolved for this prefab: its components
+                # are missing from every downstream list. Record it
+                # instead of publishing the gap silently.
+                unresolved.append(stem)
             sections.extend(parsed)
             for k, v in values.items():
                 scalars.setdefault(k, {}).update(v)
@@ -1053,10 +1070,12 @@ def extract(
             scalars=scalars,
             documents=documents,
         )
+        if unresolved:
+            data["unresolved_prefabs"] = unresolved
         cached.write_text(json.dumps(data, ensure_ascii=False) + "\n", encoding="utf-8")
         return tech, data
 
-    result = {"schema_version": 1, "extraction_version": 6, "by_tech": {}}
+    result = {"schema_version": 1, "extraction_version": 7, "by_tech": {}}
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         for completed, (tech, data) in enumerate(
             pool.map(export, sorted(mapping.items())), 1
@@ -1075,6 +1094,22 @@ def extract(
                 ),
                 flush=True,
             )
+    unresolved = sorted(
+        stem
+        for data in result["by_tech"].values()
+        for stem in data.get("unresolved_prefabs", [])
+    )
+    if unresolved:
+        print(
+            json.dumps(
+                {
+                    "event": "prefab-unresolved",
+                    "count": len(unresolved),
+                    "prefabs": unresolved,
+                }
+            ),
+            flush=True,
+        )
     status("Writing Encyclopedia object statistics", 0.94)
     (output / "encyclopedia-prefab-data.json").write_text(
         json.dumps(result, ensure_ascii=False) + "\n", encoding="utf-8"

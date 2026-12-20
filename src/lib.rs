@@ -175,7 +175,7 @@ impl Game {
                 world_edge_label: "Outline Crater",
                 void_biome: "void",
                 world_folder: "Build18",
-                default_map_profile: "mini2-2m",
+                default_map_profile: "full-1m",
                 default_map_textures: true,
                 migrate_empty_texture_selection: false,
                 terrain_probe_subdir: None,
@@ -205,7 +205,7 @@ impl Game {
                 world_edge_label: "Outline World Edge",
                 void_biome: "waterVoid",
                 world_folder: "Expansion",
-                default_map_profile: "full-4m",
+                default_map_profile: "full-1m",
                 default_map_textures: true,
                 migrate_empty_texture_selection: true,
                 terrain_probe_subdir: Some("below-zero"),
@@ -1464,6 +1464,8 @@ mod capability_tests {
         // only Below Zero migrates an unversioned empty texture set,
         // because its texture default arrived after selections were
         // first saved.
+        assert_eq!(sn.default_map_profile, "full-1m");
+        assert_eq!(bz.default_map_profile, "full-1m");
         assert!(sn.default_map_textures && bz.default_map_textures);
         assert!(!sn.migrate_empty_texture_selection);
         assert!(bz.migrate_empty_texture_selection);

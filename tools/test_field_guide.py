@@ -115,6 +115,8 @@ class FieldGuideTests(unittest.TestCase):
                         "by_tech": {
                             "Fish": {
                                 "scalars": {
+                                    "Eatable": {"foodValue": 10},
+                                    "GrowingPlant": {"growthDuration": 100},
                                     "Fish_WaterParkCreatureData": {
                                         "daysToGrow": 2,
                                         "canBreed": True,
@@ -230,6 +232,16 @@ class FieldGuideTests(unittest.TestCase):
             self.assertEqual(rows["Fruit"]["plant_tech"], "Plant")
             self.assertEqual(rows["Fruit"]["growth_seconds"], 800)
             self.assertEqual(rows["Cutting"]["map_tech"], "Cluster")
+
+    def test_empty_food_coverage_fails_instead_of_publishing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "encyclopedia-prefab-data.json").write_text(
+                json.dumps({"by_tech": {"Plant": {"scalars": {}}}}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "no food or garden"):
+                extract(root, root, root / "output.json")
 
     def test_missing_reference_data_reports_import_requirement(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -428,6 +428,19 @@ def extract(context, code, output, tech_data=None):
                 source=["SeaTreaderSounds"],
             )
         )
+    # Both games have edible items and growable crops. Empty coverage
+    # means prefab component extraction failed upstream; publishing
+    # it would silently empty the Food and Garden lists.
+    if (
+        not foods
+        or not any(f["food"] is not None for f in foods)
+        or not any(f["growth_seconds"] is not None for f in foods)
+    ):
+        raise ValueError(
+            "Field guide extraction found no food or garden items in "
+            "the Encyclopedia prefab data. Reimport Encyclopedia game "
+            "data, then import the field guide again."
+        )
     result = dict(
         schema_version=1,
         foods=foods,

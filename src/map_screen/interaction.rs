@@ -69,11 +69,18 @@ impl Atlas {
                 // single non-collapsible, non-resizable row stuck to
                 // the bottom of the left pane, separated by a
                 // full-width line.
-                // Separator, breathing room above/below, and one
-                // control row at the current text size.
+                // Clean, even spacing: SPACE_SM above and below
+                // the separator bar, one control row at the current
+                // text size, and SPACE_SM below it (plus the panel
+                // frame's own margin) so the controls never sit
+                // flush with the window edge. Reserve the separator
+                // and vertical item spacing too: under-reserving
+                // clipped the bottom margin out of the allocated
+                // height.
                 let goto_height = crate::ui_polish::row_height(ui)
-                    + crate::ui_polish::SPACE_SM * 2.0
-                    + crate::ui_polish::SPACE_MD;
+                    + crate::ui_polish::SPACE_SM * 3.0
+                    + ui.spacing().item_spacing.y * 4.0
+                    + 1.0;
                 let scroll_height = (ui.available_height() - goto_height).max(0.0);
                 ui.allocate_ui(egui::vec2(ui.available_width(), scroll_height), |ui| {
                 crate::ui_polish::sidebar_scroll_pill(ui, "controls_scroll", false, |ui| {
@@ -158,13 +165,17 @@ impl Atlas {
                                                         1.5_f32,
                                                         crate::ui_polish::TEXT,
                                                     );
+                                                    let remove_stroke = egui::Stroke::new(
+                                                        1.5_f32,
+                                                        crate::ui_polish::RED,
+                                                    );
                                                     ui.painter().line_segment(
                                                         [rect.left_top(), rect.right_bottom()],
-                                                        stroke,
+                                                        remove_stroke,
                                                     );
                                                     ui.painter().line_segment(
                                                         [rect.left_bottom(), rect.right_top()],
-                                                        stroke,
+                                                        remove_stroke,
                                                     );
                                                     if remove_button.clicked() {
                                                         remove = Some(index);
@@ -607,19 +618,16 @@ impl Atlas {
                     egui::vec2(goto_width, ui.available_height()),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
+                    ui.add_space(crate::ui_polish::SPACE_SM);
                     ui.separator();
                     ui.add_space(crate::ui_polish::SPACE_SM);
                     ui.horizontal(|ui| {
-                        // One padding scale for the whole row: gaps
-                        // between controls, text inset inside the
-                        // fields, and button padding all match, and
-                        // every control shares the row height so the
-                        // fields and buttons line up.
+                        // Inside padding matches every other button
+                        // in the app: no button_padding override, and
+                        // the fields use the same inset. Every
+                        // control shares the row height so the fields
+                        // and buttons line up.
                         ui.spacing_mut().item_spacing.x = crate::ui_polish::SPACE_SM;
-                        ui.spacing_mut().button_padding = egui::vec2(
-                            crate::ui_polish::SPACE_MD,
-                            crate::ui_polish::SPACE_XS,
-                        );
                         let row_height = crate::ui_polish::row_height(ui);
                         ui.label("Goto");
                         let reserved = ui.painter().layout_no_wrap(
@@ -641,8 +649,8 @@ impl Atlas {
                                 egui::TextEdit::singleline(&mut self.goto_text[index])
                                     .hint_text(hint)
                                     .margin(egui::Margin::symmetric(
-                                        crate::ui_polish::SPACE_SM as i8,
-                                        crate::ui_polish::SPACE_XS as i8,
+                                        ui.spacing().button_padding.x as i8,
+                                        ui.spacing().button_padding.y as i8,
                                     )),
                             );
                             submit |= field.lost_focus()

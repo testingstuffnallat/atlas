@@ -3,6 +3,7 @@
 from pathlib import Path
 from game_layout import game_root, bundle_dir, find_bundle, dotnet
 from asset_export_cache import ExportCache
+from prefab_dump import dump_complete
 import argparse
 
 parser = argparse.ArgumentParser()
@@ -35,7 +36,7 @@ jobs = []
 for p in selected:
     stem = p.name.split(".prefab_")[0]
     dst = ROOT / "work/ion-prefabs" / stem
-    if (dst / "assets.xml").exists():
+    if dump_complete(dst):
         continue
     jobs.append(
         dict(
@@ -45,9 +46,11 @@ for p in selected:
                 "-m",
                 "dump",
                 "--load-all",
-                # Consumers read only Transform and MonoBehaviour dumps.
+                # GameObject assets keep the dump complete for
+                # component extraction downstream; Transform and
+                # MonoBehaviour serve the ion-cube consumers.
                 "-t",
-                "transform,monoBehaviour",
+                "gameObject,transform,monoBehaviour",
                 "-g",
                 "none",
                 "-f",

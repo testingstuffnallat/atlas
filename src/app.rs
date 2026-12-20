@@ -380,11 +380,8 @@ impl DistributionApp {
             }
         }
         let available = map_imports::available(&data);
-        let selected_map_profile = preferences["selected_map_profile"]
-            .as_str()
-            .filter(|id| available.iter().any(|status| status.id == *id))
-            .unwrap_or("legacy")
-            .to_owned();
+        let selected_map_profile =
+            map_imports::default_selected(&available, preferences["selected_map_profile"].as_str());
         let mut selected_map_profile = selected_map_profile;
         let selected_root = map_imports::root_for(&data, &selected_map_profile);
         if selected_map_profile != "legacy"
@@ -707,11 +704,15 @@ impl DistributionApp {
         self.map_choices = None;
         self.data_manager.invalidate();
         let core = storage::data_dir();
-        let still_available = map_imports::available(&core)
+        let available = map_imports::available(&core);
+        let still_available = available
             .iter()
             .any(|status| status.id == self.selected_map_profile);
-        if !still_available {
-            self.select_profile(ctx, "legacy");
+        if !still_available || self.selected_map_profile == "legacy" {
+            let selected = map_imports::default_selected(&available, None);
+            if selected != self.selected_map_profile {
+                self.select_profile(ctx, &selected);
+            }
         } else if id == "all" || id == self.selected_map_profile {
             let selected = self.selected_map_profile.clone();
             self.select_profile(ctx, &selected);
@@ -728,10 +729,9 @@ impl DistributionApp {
             self.map_choices = Some(
                 map_imports::available(&storage::data_dir())
                     .into_iter()
-                    // Keep the core map selectable when it has a mesh;
-                    // hiding it made its terrain textures unreachable
-                    // once a texture-less profile existed.
-                    .filter(|s| s.id != "legacy" || s.mesh_ready)
+                    // The legacy core map is an internal fallback,
+                    // not a selectable map import.
+                    .filter(|s| s.id != "legacy")
                     .collect(),
             );
         }
@@ -739,11 +739,8 @@ impl DistributionApp {
         let mut selected = self.selected_map_profile.clone();
         {
             ui.weak("Map Import");
-            if selected == "legacy"
-                && !choices.iter().any(|s| s.id == "legacy")
-                && let Some(first) = choices.first()
-            {
-                selected = first.id.clone();
+            if !choices.iter().any(|s| s.id == selected) {
+                selected = map_imports::default_selected(&choices, None);
             }
             let label = choices
                 .iter()

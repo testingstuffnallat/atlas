@@ -1,14 +1,17 @@
 import json
+import os
 import struct
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from extract_encyclopedia_prefabs import extract
 from extract_model_textures import material_bindings
+from prefab_dump import PREFAB_DUMP_TYPES, dump_complete
 
 
 class EncyclopediaPrefabExtractTests(unittest.TestCase):
@@ -47,6 +50,113 @@ class EncyclopediaPrefabExtractTests(unittest.TestCase):
             self.assertTrue(
                 (root / "output/encyclopedia-prefab-data.json").is_file()
             )
+
+
+class CompleteExistingDumpTests(unittest.TestCase):
+    def test_mature_plant_scalars_from_complete_existing_dump(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game = root / "game"
+            bundles = game / "StreamingAssets/aa/StandaloneWindows64"
+            bundles.mkdir(parents=True)
+            (bundles / "authored_plant.prefab_x.bundle").write_bytes(b"bundle")
+            unmanaged = game / "StreamingAssets/SNUnmanagedData"
+            unmanaged.mkdir(parents=True)
+
+            def entry(value):
+                raw = value.encode()
+                return bytes([len(raw)]) + raw
+
+            (unmanaged / "prefabs.db").write_bytes(
+                struct.pack("<i", 1)
+                + entry("id1")
+                + entry("World/authored_plant.prefab")
+            )
+            (game / "Managed").mkdir()
+            enttech = root / "EntTechData.txt"
+            enttech.write_text(
+                'string prefabName = "authored_plant"\n'
+                "SInt32 techType = 9\n",
+                encoding="utf-8",
+            )
+            enum_path = root / "TechType.cs"
+            enum_path.write_text("TreeType = 9,\n", encoding="utf-8")
+            assetstudio = root / "AssetStudio.dll"
+            assetstudio.write_bytes(b"assetstudio")
+            schema_probe = root / "SchemaProbe.dll"
+            schema_probe.write_bytes(b"schema-probe")
+            dump = root / "existing/authored_plant"
+            dump.mkdir(parents=True)
+            (dump / "assets.xml").write_text(
+                "<Assets>"
+                "<Asset><Name>authored_plant</Name><Type>GameObject</Type>"
+                "<PathID>1</PathID><Source>CAB-plant</Source></Asset>"
+                "<Asset><Name>Eatable</Name><Type>MonoBehaviour</Type>"
+                "<PathID>2</PathID><Source>CAB-plant</Source></Asset>"
+                "<Asset><Name>GrowingPlant</Name><Type>MonoBehaviour</Type>"
+                "<PathID>3</PathID><Source>CAB-plant</Source></Asset>"
+                "</Assets>",
+                encoding="utf-8",
+            )
+            (dump / "2.txt").write_text(
+                "MonoBehaviour Base\n\tfloat foodValue = 20\n"
+                "\tfloat waterValue = 5\n",
+                encoding="utf-8",
+            )
+            (dump / "3.txt").write_text(
+                "MonoBehaviour Base\n\tfloat growthDuration = 400\n",
+                encoding="utf-8",
+            )
+
+            # Another test module points ATLAS_BUNDLE_DIR at its own
+            # fixture at import time; this fixture is self-contained.
+            with mock.patch.dict(os.environ):
+                os.environ.pop("ATLAS_BUNDLE_DIR", None)
+                result = extract(
+                    game,
+                    enttech,
+                    enum_path,
+                    assetstudio,
+                    schema_probe,
+                    "dotnet",
+                    root / "work",
+                    root / "output",
+                    existing=root / "existing",
+                )
+
+            self.assertEqual(result["extraction_version"], 7)
+            scalars = result["by_tech"]["TreeType"]["scalars"]
+            self.assertEqual(scalars["Eatable"]["foodValue"], 20)
+            self.assertEqual(scalars["GrowingPlant"]["growthDuration"], 400)
+            self.assertNotIn(
+                "unresolved_prefabs", result["by_tech"]["TreeType"]
+            )
+
+
+class PrefabDumpCompletenessTests(unittest.TestCase):
+    def test_dump_types_include_game_objects(self):
+        # Prefabs without a TechTag resolve by authored GameObject
+        # name; a MonoBehaviour-only dump empties their scalars.
+        self.assertIn("gameObject", PREFAB_DUMP_TYPES.split(","))
+        self.assertIn("monoBehaviour", PREFAB_DUMP_TYPES.split(","))
+
+    def test_mono_only_dump_is_not_complete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dump = Path(tmp)
+            (dump / "assets.xml").write_text(
+                "<Assets><Asset><Name>Eatable</Name>"
+                "<Type>MonoBehaviour</Type></Asset></Assets>",
+                encoding="utf-8",
+            )
+            self.assertFalse(dump_complete(dump))
+            (dump / "assets.xml").write_text(
+                "<Assets><Asset><Name>authored_plant</Name>"
+                "<Type>GameObject</Type></Asset>"
+                "<Asset><Name>Eatable</Name>"
+                "<Type>MonoBehaviour</Type></Asset></Assets>",
+                encoding="utf-8",
+            )
+            self.assertTrue(dump_complete(dump))
 
 
 class ModelTextureBindingTests(unittest.TestCase):

@@ -1,8 +1,9 @@
-"""Read-only MonoBehaviour export for offline capability classification."""
+"""Read-only prefab export for offline capability classification."""
 
 from pathlib import Path
 from game_layout import game_root, bundle_dir, find_bundle, dotnet
 from asset_export_cache import ExportCache
+from prefab_dump import PREFAB_DUMP_TYPES, dump_complete
 import argparse, json
 from collections import Counter
 
@@ -30,7 +31,11 @@ def prepare(game, assetstudio, skip_stems=()):
             # would be wasted work and a poorer dump.
             counts["skipped"] += 1
         elif any(
-            (ROOT / "work" / folder / stem / "assets.xml").exists() for folder in roots
+            # Only a complete dump counts as existing: a retained
+            # MonoBehaviour-only dump cannot resolve prefabs without
+            # a TechTag downstream and must refresh once.
+            dump_complete(ROOT / "work" / folder / stem)
+            for folder in roots
         ):
             counts["existing"] += 1
         elif stem not in by_stem:
@@ -45,7 +50,7 @@ def prepare(game, assetstudio, skip_stems=()):
                         "-m",
                         "dump",
                         "-t",
-                        "monoBehaviour",
+                        PREFAB_DUMP_TYPES,
                         "-g",
                         "none",
                         "-f",
