@@ -23,14 +23,15 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
+#[derive(Clone)]
 struct Log {
-    file: Mutex<std::fs::File>,
+    file: Arc<Mutex<std::fs::File>>,
     started: Instant,
     path: PathBuf,
 }
@@ -74,7 +75,7 @@ fn open(path: &Path) -> Option<Log> {
     }
     match OpenOptions::new().create(true).append(true).open(path) {
         Ok(file) => Some(Log {
-            file: Mutex::new(file),
+            file: Arc::new(Mutex::new(file)),
             started: *STARTED.get_or_init(Instant::now),
             path: path.to_path_buf(),
         }),
@@ -138,8 +139,12 @@ pub fn event(name: &str, fields: impl FnOnce() -> serde_json::Value) {
     if !enabled() {
         return;
     }
-    let log = state().lock().unwrap();
-    let Some(log) = log.as_ref() else {
+    // Clone the handle and drop the state lock before building
+    // fields: a closure may legitimately query the log itself
+    // (app.start records log_path via path()), and holding the
+    // non-reentrant state mutex across it deadlocked startup
+    // whenever the persisted runtime log was enabled.
+    let Some(log) = state().lock().unwrap().clone() else {
         return;
     };
     let mut record = match fields() {
@@ -191,6 +196,27 @@ mod tests {
             parse(&["--mcp", "--log", "/tmp/atlas.log"]),
             Some(Some(PathBuf::from("/tmp/atlas.log")))
         );
+    }
+
+    #[test]
+    fn event_fields_may_query_the_log_without_deadlocking() {
+        // Regression: app.start's fields call path(); event used to
+        // hold the state lock across fields(), so any launch with
+        // the persisted runtime log enabled hung before the window
+        // opened, with an empty log file and no output.
+        let path =
+            std::env::temp_dir().join(format!("atlas-runtime-log-test-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert!(set_enabled(true, &path));
+        event(
+            "test.reentrant",
+            || serde_json::json!({"log_path": super::path().map(|p| p.display().to_string())}),
+        );
+        assert!(!set_enabled(false, &path));
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("test.reentrant"), "{written}");
+        assert!(written.contains("log_path"), "{written}");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
