@@ -34,6 +34,10 @@ pub(super) struct Options {
     depth: bool,
     exploded: bool,
     fast_png: bool,
+    /// Render in smaller sections so completed parts appear in the
+    /// export preview sooner and in finer pieces, at the cost of
+    /// re-rendering overlapping terrain meshes more often.
+    small_sections: bool,
     /// Output pixels per source map pixel, one of `SAMPLING_SCALES`.
     /// Rendering is per-output-pixel (mesh + triplanar texture
     /// sampling in the shader), so above 1 this genuinely resolves
@@ -108,6 +112,76 @@ fn scale_warning(scale: f32) -> Option<&'static str> {
 fn strip_height(size: usize) -> usize {
     (64 * 1024 * 1024 / (size.max(1) * 4)).clamp(32, 1024)
 }
+
+/// Section (block) size rendered at a time. The default streams
+/// wide strips; smaller sections finish sooner and in finer pieces
+/// for the live preview, but every section re-renders the terrain
+/// meshes overlapping it, so total export time can grow.
+fn block_size(size: usize, small_sections: bool) -> [usize; 2] {
+    if small_sections {
+        [1024, strip_height(size).min(512)]
+    } else {
+        [4096, strip_height(size)]
+    }
+}
+/// Side of the live preview composite the export worker maintains:
+/// completed sections downsampled into one small image, so the queue
+/// can show the actual finished parts without holding the full PNG.
+const PREVIEW_SIDE: usize = 384;
+
+fn preview_side(size: usize) -> usize {
+    size.clamp(1, PREVIEW_SIDE)
+}
+
+/// Downsample one completed section into the preview composite.
+/// `pixels` is the section's RGBA in GL row order (bottom row
+/// first); the section sits at (`x`, `y`) in north-up output
+/// pixels. Preview pixels whose centre falls in the section take
+/// the nearest source pixel, composited over the not-started
+/// colour so completed-but-transparent areas stay visible.
+/// Untouched preview pixels keep alpha 0: not completed yet.
+#[allow(clippy::too_many_arguments)]
+fn paint_preview(
+    preview: &mut [u8],
+    side: usize,
+    size: usize,
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    pixels: &[u8],
+) {
+    if side == 0 || size == 0 || width == 0 || height == 0 {
+        return;
+    }
+    let range = |start: usize, len: usize| {
+        let lo = ((start as f64 * side as f64 / size as f64) - 0.5).ceil();
+        let hi = (((start + len) as f64 * side as f64 / size as f64) - 0.5).ceil();
+        (lo.clamp(0., side as f64) as usize)..(hi.clamp(0., side as f64) as usize)
+    };
+    for py in range(y, height) {
+        let src_top = (((py as f64 + 0.5) * size as f64 / side as f64) as usize)
+            .saturating_sub(y)
+            .min(height - 1);
+        for px in range(x, width) {
+            let src_x = (((px as f64 + 0.5) * size as f64 / side as f64) as usize)
+                .saturating_sub(x)
+                .min(width - 1);
+            let src = ((height - 1 - src_top) * width + src_x) * 4;
+            let dst = (py * side + px) * 4;
+            if src + 4 > pixels.len() || dst + 4 > preview.len() {
+                continue;
+            }
+            let alpha = pixels[src + 3] as f32 / 255.;
+            for (c, base) in [16., 34., 48.].iter().enumerate() {
+                preview[dst + c] =
+                    (pixels[src + c] as f32 * alpha + base * (1. - alpha)).round() as u8;
+            }
+            preview[dst + 3] = 255;
+        }
+    }
+}
+
 impl Default for Options {
     fn default() -> Self {
         Self {
@@ -134,6 +208,7 @@ impl Default for Options {
             depth: true,
             exploded: true,
             fast_png: true,
+            small_sections: false,
             sampling_scale: 1.,
             large_acknowledged: false,
         }
@@ -219,6 +294,12 @@ pub(super) struct ExportVisual {
     pub(super) mesh_next: usize,
     pub(super) mesh_total: usize,
     pub(super) started: bool,
+    /// Live preview composite identity: side in pixels and a
+    /// revision that increments per completed section. The pixels
+    /// travel in `preview.rgba` beside `status.json`, written
+    /// before the status that references them.
+    pub(super) preview_side: usize,
+    pub(super) preview_revision: u64,
 }
 impl ExportVisual {
     fn phase(&self) -> &'static str {
@@ -260,6 +341,17 @@ fn export_layer_name(atlas: &Atlas) -> String {
 
 /// A child process owns all export decoding, PNG compression and OpenGL work.
 /// It never reads UI preferences or writes user markers/save selections.
+/// A preview composite read from the export worker.
+#[derive(Clone)]
+struct PreviewData {
+    /// Unique per export (the worker directory), so revisions from
+    /// different exports never collide in the texture cache.
+    id: String,
+    revision: u64,
+    side: usize,
+    pixels: Vec<u8>,
+}
+
 pub(super) struct Background {
     child: std::process::Child,
     directory: PathBuf,
@@ -267,6 +359,7 @@ pub(super) struct Background {
     progress: f32,
     message: String,
     visual: Option<ExportVisual>,
+    preview: Option<PreviewData>,
     started: std::time::Instant,
 }
 fn create_private_export_directory(directory: &Path) -> Result<(), String> {
@@ -322,6 +415,7 @@ impl Background {
                 progress: 0.,
                 message: "Preparing terrain…".into(),
                 visual: None,
+                preview: None,
                 started: std::time::Instant::now(),
             }),
             Err(e) => {
@@ -330,7 +424,7 @@ impl Background {
             }
         }
     }
-    fn poll(&mut self) -> Result<Option<String>, String> {
+    fn poll(&mut self, want_preview: bool) -> Result<Option<String>, String> {
         let status = std::fs::read(self.directory.join("status.json"))
             .ok()
             .and_then(|v| serde_json::from_slice::<serde_json::Value>(&v).ok());
@@ -342,6 +436,26 @@ impl Background {
             {
                 self.visual = Some(visual);
             }
+        }
+        // Only read the preview composite while the queue window is
+        // open; a later open catches up to the newest revision.
+        if want_preview
+            && let Some(visual) = self.visual
+            && visual.preview_side > 0
+            && visual.preview_side <= PREVIEW_SIDE
+            && self
+                .preview
+                .as_ref()
+                .is_none_or(|p| p.revision != visual.preview_revision)
+            && let Ok(pixels) = std::fs::read(self.directory.join("preview.rgba"))
+            && pixels.len() == visual.preview_side * visual.preview_side * 4
+        {
+            self.preview = Some(PreviewData {
+                id: self.directory.display().to_string(),
+                revision: visual.preview_revision,
+                side: visual.preview_side,
+                pixels,
+            });
         }
         if let Some(exit) = self.child.try_wait().map_err(|e| e.to_string())? {
             // Re-read after exit so a final status written between the earlier read
@@ -399,6 +513,12 @@ struct Worker {
     status: PathBuf,
     stopped: bool,
     status_updated: std::time::Instant,
+    /// Latest preview composite copied from the job, written beside
+    /// the status file. Kept here so the final section's preview
+    /// can still be written after the job itself is gone.
+    preview_pixels: Vec<u8>,
+    preview_revision: u64,
+    preview_written: u64,
 }
 impl eframe::App for Worker {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
@@ -408,6 +528,12 @@ impl eframe::App for Worker {
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         self.viewer.export_ui(ctx, frame, &mut self.atlas);
+        if let Some(ExportState::Rendering(job)) = &self.viewer.export
+            && job.preview_revision != self.preview_revision
+        {
+            self.preview_pixels.clone_from(&job.preview_pixels);
+            self.preview_revision = job.preview_revision;
+        }
         let (progress, message, finished, success, visual) = match &self.viewer.export {
             Some(ExportState::Rendering(job)) => (
                 job.progress(),
@@ -427,6 +553,18 @@ impl eframe::App for Worker {
         };
         // The parent tolerates an incomplete read; replace a small status file per update.
         if finished || self.status_updated.elapsed() >= std::time::Duration::from_millis(200) {
+            // Preview first, so a status never references a revision
+            // whose pixels are not on disk yet. Written via a
+            // temporary name and renamed, so reads are never torn.
+            if self.preview_revision != self.preview_written && !self.preview_pixels.is_empty() {
+                let preview = self.status.with_file_name("preview.rgba");
+                let temporary = self.status.with_file_name("preview.rgba.part");
+                if std::fs::write(&temporary, &self.preview_pixels).is_ok()
+                    && std::fs::rename(&temporary, &preview).is_ok()
+                {
+                    self.preview_written = self.preview_revision;
+                }
+            }
             let _ = std::fs::write(
                 &self.status,
                 serde_json::json!({"progress":progress,"message":message,"success":success,"visual":visual})
@@ -538,6 +676,9 @@ pub fn run_export_worker(path: Option<PathBuf>) -> eframe::Result {
                 status,
                 stopped: false,
                 status_updated: std::time::Instant::now() - std::time::Duration::from_secs(1),
+                preview_pixels: Vec::new(),
+                preview_revision: 0,
+                preview_written: 0,
             }))
         }),
     )
@@ -552,6 +693,10 @@ pub(super) struct Queue {
     history: std::collections::VecDeque<String>,
     open: bool,
     debug_view: bool,
+    /// Preview of the last successful export, kept so the finished
+    /// image stays visible in the queue after the worker exits.
+    last_preview: Option<PreviewData>,
+    preview_texture: Option<(String, u64, egui::TextureHandle)>,
 }
 impl Queue {
     fn contains(&self, path: &Path) -> bool {
@@ -569,12 +714,18 @@ impl Queue {
     }
     fn poll_with(&mut self, spawn: impl FnOnce(Configuration) -> Result<Background, String>) {
         if let Some(job) = &mut self.active {
-            let finished = match job.poll() {
-                Ok(Some(message)) => Some(message),
-                Err(error) => Some(error),
+            let finished = match job.poll(self.open) {
+                Ok(Some(message)) => Some((message, true)),
+                Err(error) => Some((error, false)),
                 Ok(None) => None,
             };
-            if let Some(message) = finished {
+            if let Some((message, success)) = finished {
+                if success
+                    && let Some(mut job) = self.active.take()
+                    && let Some(preview) = job.preview.take()
+                {
+                    self.last_preview = Some(preview);
+                }
                 self.active = None;
                 self.record(message);
             }
@@ -588,15 +739,67 @@ impl Queue {
             }
         }
     }
-    /// Export Progress View: a north-up square of the output image.
-    /// Completed sections are filled, waiting sections stay dark, and
-    /// only the section currently rendering gets a border.
-    fn debug_visual_ui(&self, ui: &mut egui::Ui) {
-        if !self.debug_view {
+    /// Live export preview: the actual completed parts of the
+    /// image, downsampled by the worker as each section finishes.
+    /// Incomplete areas stay dark. The Export Progress View debug
+    /// option adds the current-section border, legend and caption.
+    fn preview_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        // Borrowed, not cloned: the composite is ~0.6 MB and this
+        // runs every frame while the queue is open. Pixels are only
+        // cloned into a texture when the revision changes.
+        let preview = self
+            .active
+            .as_ref()
+            .and_then(|job| job.preview.as_ref())
+            .or_else(|| {
+                if self.active.is_none() {
+                    self.last_preview.as_ref()
+                } else {
+                    None
+                }
+            })
+            .map(|preview| (preview.id.clone(), preview.revision, preview.side));
+        if preview.is_none() && !self.debug_view {
             return;
         }
         ui.separator();
-        ui.strong("Export Progress View");
+        ui.strong(if self.debug_view {
+            "Export Progress View"
+        } else {
+            "Export Preview"
+        });
+        // Refresh the cached texture only when the preview changes.
+        if let Some((id, revision, side)) = &preview
+            && self
+                .preview_texture
+                .as_ref()
+                .is_none_or(|(cached_id, cached_revision, _)| {
+                    cached_id != id || cached_revision != revision
+                })
+            && let Some(pixels) = self
+                .active
+                .as_ref()
+                .and_then(|job| job.preview.as_ref())
+                .or(self.last_preview.as_ref())
+                .map(|preview| preview.pixels.clone())
+        {
+            let texture = ctx.load_texture(
+                "export-preview",
+                egui::ColorImage::from_rgba_unmultiplied([*side, *side], &pixels),
+                egui::TextureOptions::LINEAR,
+            );
+            self.preview_texture = Some((id.clone(), *revision, texture));
+        }
+        // Only draw the cached texture when it belongs to the
+        // current preview, never a previous export's image.
+        let current_texture = match (&preview, &self.preview_texture) {
+            (Some((id, revision, _)), Some((cached_id, cached_revision, texture)))
+                if id == cached_id && revision == cached_revision =>
+            {
+                Some(texture.clone())
+            }
+            _ => None,
+        };
         let visual = self.active.as_ref().and_then(|job| job.visual);
         let side = ui.available_width().clamp(180., 430.);
         let (response, painter) = ui.allocate_painter(egui::vec2(side, side), egui::Sense::hover());
@@ -615,10 +818,21 @@ impl Queue {
                     egui::vec2(w as f32 * scale, h as f32 * scale),
                 )
             };
-            for (x, y, w, h) in visual.completed_rects() {
-                painter.rect_filled(to_rect(x, y, w, h), 0., completed);
+            if let Some(texture) = &current_texture {
+                // Actual completed image; alpha 0 where unfinished.
+                painter.image(
+                    texture.id(),
+                    rect,
+                    egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)),
+                    egui::Color32::WHITE,
+                );
+            } else {
+                // No preview pixels yet: abstract completed area.
+                for (x, y, w, h) in visual.completed_rects() {
+                    painter.rect_filled(to_rect(x, y, w, h), 0., completed);
+                }
             }
-            if visual.width > 0 && visual.height > 0 && visual.y < visual.size {
+            if self.debug_view && visual.width > 0 && visual.height > 0 && visual.y < visual.size {
                 let current = to_rect(visual.x, visual.y, visual.width, visual.height);
                 painter.rect_filled(current, 0., current_fill);
                 // Mesh progress inside the current section, filled
@@ -643,7 +857,7 @@ impl Queue {
                 );
             }
             caption = format!(
-                "{} × {} pixels, {}, section at {}, {} ({} × {}), mesh {} / {}",
+                "{} × {} pixels, {}, section at {}, {} ({} × {}), mesh {} / {}. Preview shows completed parts only.",
                 visual.size,
                 visual.size,
                 visual.phase(),
@@ -655,7 +869,17 @@ impl Queue {
                 visual.mesh_total
             );
         } else if self.active.is_some() {
-            caption = "Preparing terrain textures, no section started yet".into();
+            caption = "Preparing terrain textures, no section completed yet".into();
+        } else if preview.is_some() {
+            if let Some(texture) = &current_texture {
+                painter.image(
+                    texture.id(),
+                    rect,
+                    egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)),
+                    egui::Color32::WHITE,
+                );
+            }
+            caption = "Last export finished".into();
         } else if !self.pending.is_empty() {
             caption = format!(
                 "{} waiting, none started",
@@ -666,6 +890,12 @@ impl Queue {
             caption = "Last export finished".into();
         } else {
             caption = "No export running or waiting".into();
+        }
+        if !self.debug_view {
+            if self.active.is_some() {
+                ui.weak("Completed parts of the export so far.");
+            }
+            return;
         }
         // Compass labels, matching the map: north is up.
         let font = egui::FontId::proportional(11.);
@@ -695,7 +925,6 @@ impl Queue {
         }
         ui.horizontal_wrapped(|ui| {
             for (colour, label) in [
-                (completed, "Completed"),
                 (current_border, "Current section"),
                 (not_started, "Not started"),
             ] {
@@ -704,6 +933,7 @@ impl Queue {
                 painter.rect_filled(swatch.rect, 2., colour);
                 ui.label(label);
             }
+            ui.label("Completed parts show the actual image");
         });
         if !caption.is_empty() {
             ui.weak(caption);
@@ -779,7 +1009,7 @@ impl Queue {
                         );
                         ui.weak(crate::estimates::remaining(job.started, job.progress));
                     }
-                    self.debug_visual_ui(ui);
+                    self.preview_ui(ui, ctx);
                     ui.separator();
                     ui.strong(format!("{} in queue", self.pending.len()));
                     crate::ui_polish::bounded_list_scroll(
@@ -877,6 +1107,9 @@ pub(super) struct Job {
     height: usize,
     started: bool,
     strip: Vec<u8>,
+    preview_side: usize,
+    preview_pixels: Vec<u8>,
+    preview_revision: u64,
     matrix: [f32; 16],
     options: Options,
     projection: Option<crate::aurora::Projection>,
@@ -929,6 +1162,7 @@ impl Viewer {
             smooth_edges: atlas.smooth_edges,
             texture: atlas.terrain_colours,
             sampling_scale: self.export_options.sampling_scale,
+            small_sections: self.export_options.small_sections,
             ..Default::default()
         };
         let core = assets::loaded_directory().unwrap_or(&self.root);
@@ -1025,10 +1259,18 @@ impl Viewer {
                             ui.checkbox(&mut self.export_options.floating_island, "Render Floating Island");
                         }
                         ui.checkbox(&mut self.export_options.fast_png, "Fast PNG Compression").on_hover_text("Faster lossless encoding, with larger files. Disable for smaller PNG files.");
+                        ui.checkbox(&mut self.export_options.small_sections, "Smaller Export Sections")
+                            .on_hover_text("Render in smaller sections so completed parts appear in the export preview sooner. Overlapping terrain meshes are rendered more often, so the export can take longer overall.");
                         if atlas.meta.capabilities().aurora {
                             ui.checkbox(&mut self.export_options.aurora, "Aurora");
                         }
                     });
+                    if self.export_options.small_sections {
+                        ui.colored_label(
+                            egui::Color32::LIGHT_YELLOW,
+                            "Smaller sections update the preview sooner, but overlapping terrain meshes are rendered more often, so total export time can increase.",
+                        );
+                    }
                     if atlas.object_renders_enabled {
                         ui.collapsing("Object Renders", |ui| {
                             ui.horizontal_wrapped(|ui| {
@@ -1388,6 +1630,8 @@ impl Job {
             mesh_next: self.next,
             mesh_total: self.candidates.len(),
             started: self.started,
+            preview_side: self.preview_side,
+            preview_revision: self.preview_revision,
         }
     }
     fn progress(&self) -> f32 {
@@ -1514,7 +1758,7 @@ impl Job {
             temporary,
             writer: Some(writer),
             materials,
-            block: [4096, strip_height(size)],
+            block: block_size(size, options.small_sections),
             index: index.tiles,
             candidates: Vec::new(),
             next: 0,
@@ -1525,6 +1769,9 @@ impl Job {
             height: 0,
             started: false,
             strip: Vec::new(),
+            preview_side: preview_side(size),
+            preview_pixels: vec![0; preview_side(size) * preview_side(size) * 4],
+            preview_revision: 0,
             matrix: [0.; 16],
             options,
             projection,
@@ -1902,6 +2149,17 @@ impl Job {
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
         }
         self.decorate(&mut pixels, atlas);
+        paint_preview(
+            &mut self.preview_pixels,
+            self.preview_side,
+            self.size,
+            self.x,
+            self.y,
+            self.width,
+            self.height,
+            &pixels,
+        );
+        self.preview_revision += 1;
         for row in 0..self.height {
             let dst = (row * self.size + self.x) * 4;
             let src = (self.height - 1 - row) * self.width * 4;
@@ -2101,6 +2359,16 @@ mod tests {
         assert_eq!(strip_height(65536), 256);
     }
     #[test]
+    fn smaller_sections_shrink_both_block_dimensions() {
+        assert_eq!(block_size(4096, false), [4096, 1024]);
+        assert_eq!(block_size(4096, true), [1024, 512]);
+        // Very wide exports already stream short strips; smaller
+        // sections only narrow them.
+        assert_eq!(block_size(65536, false), [4096, 256]);
+        assert_eq!(block_size(65536, true), [1024, 256]);
+        assert_eq!(block_size(1024, true), [1024, 512]);
+    }
+    #[test]
     fn export_visual_completed_area_follows_streaming_order() {
         let mid = ExportVisual {
             size: 4096,
@@ -2111,6 +2379,8 @@ mod tests {
             mesh_next: 3,
             mesh_total: 9,
             started: true,
+            preview_side: 384,
+            preview_revision: 2,
         };
         assert_eq!(
             mid.completed_rects(),
@@ -2134,6 +2404,51 @@ mod tests {
             "Resolving and encoding"
         );
         assert!(ExportVisual::default().completed_rects().is_empty());
+    }
+    #[test]
+    fn preview_paints_only_completed_sections_north_up() {
+        // 4x4 output, 4x4 preview: one preview pixel per output
+        // pixel. Complete the top-left 2x2 section; its pixels are
+        // GL bottom-up, so the first source row is the section's
+        // bottom (output row 1).
+        let mut preview = vec![0; 4 * 4 * 4];
+        let section: Vec<u8> = [
+            [30u8, 0, 0, 255],
+            [40, 0, 0, 255],
+            [10, 0, 0, 255],
+            [20, 0, 0, 255],
+        ]
+        .concat();
+        paint_preview(&mut preview, 4, 4, 0, 0, 2, 2, &section);
+        let red = |preview: &[u8], x: usize, y: usize| preview[(y * 4 + x) * 4];
+        let alpha = |preview: &[u8], x: usize, y: usize| preview[(y * 4 + x) * 4 + 3];
+        assert_eq!(
+            [
+                red(&preview, 0, 0),
+                red(&preview, 1, 0),
+                red(&preview, 0, 1),
+                red(&preview, 1, 1)
+            ],
+            [10, 20, 30, 40]
+        );
+        assert_eq!(alpha(&preview, 0, 0), 255);
+        // Everything outside the completed section stays untouched.
+        assert_eq!(alpha(&preview, 2, 0), 0);
+        assert_eq!(alpha(&preview, 0, 2), 0);
+        assert_eq!(alpha(&preview, 3, 3), 0);
+        // A later section fills its own area without clearing the first.
+        let strip: Vec<u8> = [[200u8, 0, 0, 128]].repeat(8).concat();
+        paint_preview(&mut preview, 4, 4, 0, 2, 4, 2, &strip);
+        assert_eq!(red(&preview, 0, 0), 10);
+        assert_eq!(alpha(&preview, 3, 3), 255);
+        // Semi-transparent completed pixels composite over the
+        // not-started colour instead of staying invisible.
+        assert_eq!(
+            red(&preview, 3, 3),
+            (200f32 * 128. / 255. + 16. * 127. / 255.).round() as u8
+        );
+        assert_eq!(preview_side(4096), PREVIEW_SIDE);
+        assert_eq!(preview_side(128), 128);
     }
     #[test]
     fn game_specific_export_options_gate_by_capability() {
