@@ -13,7 +13,12 @@ from pathlib import Path
 from extract_encyclopedia_details import component_rows, scalar
 from game_layout import bundle_dir
 from fs_utils import ensure_dir, resolve_path
-from prefab_dump import PREFAB_DUMP_TYPES, dump_complete, dump_usable
+from prefab_dump import (
+    PREFAB_DUMP_TYPES,
+    asset_file_stems,
+    dump_complete,
+    dump_usable,
+)
 import cache_key
 
 
@@ -76,17 +81,51 @@ def index(folder):
             (i, n, k, src, Path(p) if p else None)
             for i, n, k, src, p in json.loads(virtual.read_text(encoding="utf-8-sig"))
         ]
+    entries = [
+        (
+            int(asset.findtext("PathID")),
+            asset.findtext("Name"),
+            asset.findtext("Type"),
+            asset.findtext("Source"),
+        )
+        for asset in ET.parse(folder / "assets.xml").getroot()
+    ]
+    # Exported files are not always flat "<pathID>.txt" beside the
+    # list: batched and load-all dumps nest them under source folders
+    # and use "<name> @<pathID>.txt" or "<name>_#<pathID>.txt" naming
+    # (the other dump consumers already walk the tree for these).
+    # Looking only beside assets.xml resolved no components at all
+    # from such dumps, publishing empty scalars for every prefab.
+    by_stem = {}
+    for path in folder.rglob("*.txt"):
+        if path.is_file():
+            by_stem.setdefault(path.stem, []).append(path)
+    name_counts = {}
+    for _ident, name, _kind, _source in entries:
+        name_counts[name] = name_counts.get(name, 0) + 1
     rows = []
-    for asset in ET.parse(folder / "assets.xml").getroot():
-        ident = int(asset.findtext("PathID"))
-        name = asset.findtext("Name")
-        kind = asset.findtext("Type")
-        paths = [
-            folder / (str(ident) + ".txt"),
-            folder / (name + " @" + str(ident) + ".txt"),
+    for ident, name, kind, source in entries:
+        candidates = [
+            path
+            for stem in asset_file_stems(name, ident)
+            for path in by_stem.get(stem, [])
         ]
-        path = next((p for p in paths if p.is_file()), None)
-        rows.append((ident, name, kind, asset.findtext("Source"), path))
+        if not candidates and name and name_counts.get(name) == 1:
+            # Oldest dumps used plain "<name>.txt"; only trust it when
+            # the name identifies one listed asset unambiguously.
+            candidates = by_stem.get(name, [])
+        source_name = Path(source).name if source else None
+        candidates.sort(
+            key=lambda path: (
+                source_name is not None and path.parent.name != source_name,
+                path.parent != folder,
+                len(path.parts),
+                str(path),
+            )
+        )
+        rows.append(
+            (ident, name, kind, source, candidates[0] if candidates else None)
+        )
     return rows
 
 
@@ -1010,12 +1049,17 @@ def extract(
         cached = cache / (tech + ".json")
         if cached.is_file():
             data = json.loads(cached.read_text(encoding="utf-8-sig"))
-            data["prefab_count"] = len(records)
-            # Checkpoints from the removed model-preview mode may carry
-            # dangling model references; never republish them.
-            data.pop("model", None)
-            data.pop("model_status", None)
-            return tech, data
+            # A checkpoint with unresolved prefabs records a dump
+            # problem, not authored data: the fingerprint does not
+            # cover dump contents, so trusting it would keep serving
+            # empty scalars after the dumps are refreshed. Reparse.
+            if not data.get("unresolved_prefabs"):
+                data["prefab_count"] = len(records)
+                # Checkpoints from the removed model-preview mode may
+                # carry dangling model references; never republish them.
+                data.pop("model", None)
+                data.pop("model_status", None)
+                return tech, data
         sections = []
         scalars = {}
         documents = {}
@@ -1130,10 +1174,15 @@ def extract(
         )
         if unresolved:
             data["unresolved_prefabs"] = unresolved
-        cached.write_text(json.dumps(data, ensure_ascii=False) + "\n", encoding="utf-8")
+        else:
+            # Only fully resolved records are checkpointed; see the
+            # checkpoint read above.
+            cached.write_text(
+                json.dumps(data, ensure_ascii=False) + "\n", encoding="utf-8"
+            )
         return tech, data
 
-    result = {"schema_version": 1, "extraction_version": 7, "by_tech": {}}
+    result = {"schema_version": 1, "extraction_version": 8, "by_tech": {}}
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         for completed, (tech, data) in enumerate(
             pool.map(export, sorted(mapping.items())), 1

@@ -84,9 +84,8 @@ def survival_rules(folder):
 
 
 def extract(context, code, output, tech_data=None):
-    prefabs = read_json(context / "encyclopedia-prefab-data.json", {}).get(
-        "by_tech", {}
-    )
+    prefab_data = read_json(context / "encyclopedia-prefab-data.json", {})
+    prefabs = prefab_data.get("by_tech", {})
     if not prefabs:
         raise ValueError(
             "Import Encyclopedia game-reference data before food and replenishment rules."
@@ -436,10 +435,22 @@ def extract(context, code, output, tech_data=None):
         or not any(f["food"] is not None for f in foods)
         or not any(f["growth_seconds"] is not None for f in foods)
     ):
+        unresolved = sum(
+            len(record.get("unresolved_prefabs", []))
+            for record in prefabs.values()
+            if isinstance(record, dict)
+        )
         raise ValueError(
             "Field guide extraction found no food or garden items in "
-            "the Encyclopedia prefab data. Reimport Encyclopedia game "
-            "data, then import the field guide again."
+            "the Encyclopedia prefab data "
+            f"(extraction_version={prefab_data.get('extraction_version')}, "
+            f"prefabs={len(prefabs)}, unresolved_prefabs={unresolved}, "
+            f"foods={len(foods)}, "
+            f"food_values={sum(f['food'] is not None for f in foods)}, "
+            "growth_times="
+            f"{sum(f['growth_seconds'] is not None for f in foods)}). "
+            "Reimport Encyclopedia game data, then import the field "
+            "guide again."
         )
     result = dict(
         schema_version=1,

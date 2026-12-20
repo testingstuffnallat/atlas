@@ -9,7 +9,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from extract_encyclopedia_prefabs import extract
+from extract_encyclopedia_prefabs import extract, read_components
 from extract_model_textures import material_bindings
 from prefab_dump import PREFAB_DUMP_TYPES, dump_complete, dump_usable
 
@@ -98,6 +98,7 @@ class CompleteExistingDumpTests(unittest.TestCase):
                 "</Assets>",
                 encoding="utf-8",
             )
+            (dump / "1.txt").write_text("GameObject Base\n", encoding="utf-8")
             (dump / "2.txt").write_text(
                 "MonoBehaviour Base\n\tfloat foodValue = 20\n"
                 "\tfloat waterValue = 5\n",
@@ -124,7 +125,7 @@ class CompleteExistingDumpTests(unittest.TestCase):
                     existing=root / "existing",
                 )
 
-            self.assertEqual(result["extraction_version"], 7)
+            self.assertEqual(result["extraction_version"], 8)
             scalars = result["by_tech"]["TreeType"]["scalars"]
             self.assertEqual(scalars["Eatable"]["foodValue"], 20)
             self.assertEqual(scalars["GrowingPlant"]["growthDuration"], 400)
@@ -145,18 +146,68 @@ class PrefabDumpCompletenessTests(unittest.TestCase):
             dump = Path(tmp)
             (dump / "assets.xml").write_text(
                 "<Assets><Asset><Name>Eatable</Name>"
-                "<Type>MonoBehaviour</Type></Asset></Assets>",
+                "<Type>MonoBehaviour</Type><PathID>2</PathID>"
+                "<Source>CAB-plant</Source></Asset></Assets>",
+                encoding="utf-8",
+            )
+            (dump / "2.txt").write_text("MonoBehaviour Base\n", encoding="utf-8")
+            self.assertFalse(dump_complete(dump))
+            # A listed GameObject with no exported file is not
+            # complete either: type-filtered dumps still list the
+            # assets they filtered out.
+            (dump / "assets.xml").write_text(
+                "<Assets><Asset><Name>authored_plant</Name>"
+                "<Type>GameObject</Type><PathID>1</PathID>"
+                "<Source>CAB-plant</Source></Asset>"
+                "<Asset><Name>Eatable</Name>"
+                "<Type>MonoBehaviour</Type><PathID>2</PathID>"
+                "<Source>CAB-plant</Source></Asset></Assets>",
                 encoding="utf-8",
             )
             self.assertFalse(dump_complete(dump))
-            (dump / "assets.xml").write_text(
-                "<Assets><Asset><Name>authored_plant</Name>"
-                "<Type>GameObject</Type></Asset>"
-                "<Asset><Name>Eatable</Name>"
-                "<Type>MonoBehaviour</Type></Asset></Assets>",
-                encoding="utf-8",
+            nested = dump / "CAB-plant"
+            nested.mkdir()
+            (nested / "authored_plant @1.txt").write_text(
+                "GameObject Base\n", encoding="utf-8"
             )
             self.assertTrue(dump_complete(dump))
+
+    def test_nested_hash_named_dump_resolves_components(self):
+        # Batched/load-all dumps nest exported files under source
+        # folders with "<name>_#<pathID>.txt" naming; looking only
+        # flat beside assets.xml published empty scalars for every
+        # prefab, emptying the Food and Garden lists.
+        with tempfile.TemporaryDirectory() as tmp:
+            dump = Path(tmp) / "CAB-plant"
+            dump.mkdir(parents=True)
+            (Path(tmp) / "assets.xml").write_text(
+                "<Assets>"
+                "<Asset><Name>authored_plant</Name><Type>GameObject</Type>"
+                "<PathID>1</PathID><Source>CAB-plant</Source></Asset>"
+                "<Asset><Name>Eatable</Name><Type>MonoBehaviour</Type>"
+                "<PathID>2</PathID><Source>CAB-plant</Source></Asset>"
+                "<Asset><Name>GrowingPlant</Name><Type>MonoBehaviour</Type>"
+                "<PathID>3</PathID><Source>CAB-plant</Source></Asset>"
+                "</Assets>",
+                encoding="utf-8",
+            )
+            (dump / "authored_plant_#1.txt").write_text(
+                "GameObject Base\n", encoding="utf-8"
+            )
+            (dump / "Eatable_#2.txt").write_text(
+                "MonoBehaviour Base\n\tfloat foodValue = 20\n",
+                encoding="utf-8",
+            )
+            (dump / "GrowingPlant @3.txt").write_text(
+                "MonoBehaviour Base\n\tfloat growthDuration = 400\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(dump_complete(Path(tmp)))
+            _sections, scalars, _documents = read_components(
+                Path(tmp), "TreeType", 9, prefab_name="authored_plant"
+            )
+            self.assertEqual(scalars["Eatable"]["foodValue"], 20)
+            self.assertEqual(scalars["GrowingPlant"]["growthDuration"], 400)
 
 
 class ModelTextureBindingTests(unittest.TestCase):
@@ -293,6 +344,12 @@ class IncompleteDumpTests(unittest.TestCase):
                 result["by_tech"]["Coral"]["unresolved_prefabs"],
                 ["coral_reef_purple_mushrooms_01_01"],
             )
+            # Unresolved records are not checkpointed: the checkpoint
+            # fingerprint does not cover dump contents, so caching
+            # empty scalars would survive a dump refresh.
+            self.assertFalse(
+                (Path(tmp) / "work/parsed-prefabs/Coral.json").exists()
+            )
 
     def test_incomplete_existing_dump_is_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -344,6 +401,9 @@ class IncompleteDumpTests(unittest.TestCase):
                 "</Assets>",
                 encoding="utf-8",
             )
+            (destination / "1.txt").write_text(
+                "GameObject Base\n", encoding="utf-8"
+            )
             (destination / "2.txt").write_text(
                 "MonoBehaviour Base\n\tfloat foodValue = 20\n",
                 encoding="utf-8",
@@ -367,8 +427,19 @@ class IncompleteDumpTests(unittest.TestCase):
             (dump / "assets.xml").write_text("<Assets><Asset>", encoding="utf-8")
             self.assertFalse(dump_usable(dump))
             (dump / "assets.xml").write_text("<Assets></Assets>", encoding="utf-8")
-            self.assertTrue(dump_usable(dump))
+            self.assertFalse(dump_usable(dump))
             self.assertFalse(dump_complete(dump))
+            # Listed assets with no exported files parse to empty
+            # scalars; that is unusable, not a successful dump.
+            (dump / "assets.xml").write_text(
+                "<Assets><Asset><Name>Eatable</Name>"
+                "<Type>MonoBehaviour</Type><PathID>2</PathID>"
+                "<Source>CAB-plant</Source></Asset></Assets>",
+                encoding="utf-8",
+            )
+            self.assertFalse(dump_usable(dump))
+            (dump / "2.txt").write_text("MonoBehaviour Base\n", encoding="utf-8")
+            self.assertTrue(dump_usable(dump))
 
 
 if __name__ == "__main__":

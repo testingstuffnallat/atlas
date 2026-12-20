@@ -8,6 +8,16 @@ to a consumer that only reads components. Every stage that produces
 or reuses a prefab dump for component extraction must use these types
 and this completeness check, so a stale narrow dump is refreshed
 instead of silently yielding empty data on every reimport.
+
+The asset list alone does not prove completeness: AssetStudio can
+list assets it did not export (a type-filtered dump's list still
+names the filtered-out GameObjects, and batched splits retain listed
+assets with no exported file). Completeness therefore requires an
+exported GameObject file on disk, not just a listed one. Exported
+files are not always flat ``<pathID>.txt`` beside the list either:
+batched and load-all dumps nest them under source folders and use
+``<name> @<pathID>.txt`` or ``<name>_#<pathID>.txt`` naming, which
+the other dump consumers already handle by walking the tree.
 """
 
 import json
@@ -19,41 +29,111 @@ from pathlib import Path
 PREFAB_DUMP_TYPES = "gameObject,monoBehaviour"
 
 
-def dump_complete(folder):
-    """True when ``folder`` holds a dump with GameObject assets."""
+def asset_file_stems(name, ident):
+    """File stems an exported dump asset may use, most specific first."""
+    stems = [str(ident)]
+    if name:
+        stems += [f"{name} @{ident}", f"{name}_#{ident}"]
+    return stems
+
+
+def _entries(folder):
+    """(name, type, path_id, source) rows from ``assets.xml``, or None."""
     assets = Path(folder) / "assets.xml"
     if not assets.is_file():
-        return False
+        return None
     try:
-        return "<Type>GameObject</Type>" in assets.read_text(
-            encoding="utf-8-sig", errors="replace"
+        root = ET.parse(assets).getroot()
+    except (OSError, ET.ParseError):
+        return None
+    return [
+        (
+            entry.findtext("Name"),
+            entry.findtext("Type"),
+            entry.findtext("PathID"),
+            entry.findtext("Source"),
         )
-    except OSError:
+        for entry in root
+    ]
+
+
+def _exported_stems(folder):
+    return {
+        path.stem
+        for path in Path(folder).rglob("*.txt")
+        if path.is_file()
+    }
+
+
+def _file_present(folder, name, ident, stems=None):
+    folder = Path(folder)
+    variants = asset_file_stems(name, ident)
+    if any((folder / (stem + ".txt")).is_file() for stem in variants):
+        return True
+    if stems is None:
+        stems = _exported_stems(folder)
+    return any(stem in stems for stem in variants)
+
+
+def dump_complete(folder):
+    """True when ``folder`` holds a dump with exported GameObject assets."""
+    entries = _entries(folder)
+    if not entries:
         return False
+    game_objects = [
+        (name, ident)
+        for name, kind, ident, _source in entries
+        if kind == "GameObject" and ident is not None
+    ]
+    if not game_objects:
+        return False
+    if any(_file_present(folder, name, ident, stems=set()) for name, ident in game_objects):
+        return True
+    stems = _exported_stems(folder)
+    return any(
+        _file_present(folder, name, ident, stems=stems)
+        for name, ident in game_objects
+    )
 
 
 def dump_usable(folder):
-    """True when ``folder`` holds a readable asset index.
+    """True when ``folder`` holds a readable index with exported files.
 
     A bundle with no assets of the requested types exports an empty
     folder with no ``assets.xml`` at all (scenery bundles holding only
     meshes/materials do this). That is an incomplete dump, not a
     reason to abort the whole import: consumers check this before
     parsing and record the prefab unresolved instead. A corrupt or
-    truncated index is likewise unusable rather than fatal here.
+    truncated index is likewise unusable rather than fatal here, as
+    is an index listing assets none of which were exported: parsing
+    it would resolve no components and publish empty scalars.
     """
     folder = Path(folder)
     virtual = folder / "asset-index.json"
     if virtual.is_file():
         try:
-            return isinstance(json.loads(virtual.read_text(encoding="utf-8-sig")), list)
+            rows = json.loads(virtual.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             return False
-    assets = folder / "assets.xml"
-    if not assets.is_file():
+        if not isinstance(rows, list) or not rows:
+            return False
+        return any(
+            len(row) > 4 and row[4] and Path(row[4]).is_file()
+            for row in rows
+            if isinstance(row, (list, tuple))
+        )
+    entries = _entries(folder)
+    if not entries:
         return False
-    try:
-        ET.parse(assets)
-    except (OSError, ET.ParseError):
-        return False
-    return True
+    if any(
+        _file_present(folder, name, ident, stems=set())
+        for name, _kind, ident, _source in entries
+        if ident is not None
+    ):
+        return True
+    stems = _exported_stems(folder)
+    return any(
+        _file_present(folder, name, ident, stems=stems)
+        for name, _kind, ident, _source in entries
+        if ident is not None
+    )
