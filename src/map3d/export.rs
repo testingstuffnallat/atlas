@@ -442,6 +442,28 @@ fn create_private_export_directory(directory: &Path) -> Result<(), String> {
     builder.create(directory).map_err(|e| e.to_string())
 }
 
+/// Read the worker's preview composite, deriving its side from
+/// the file length. Used after the worker exits: the final status
+/// carries no visual, so its preview revision never reaches the
+/// parent through `status.json`, and without this read the last
+/// completed section is missing from the finished preview.
+fn read_preview_file(directory: &Path, revision: u64) -> Option<PreviewData> {
+    let pixels = std::fs::read(directory.join("preview.rgba")).ok()?;
+    if pixels.is_empty() || pixels.len() % 4 != 0 {
+        return None;
+    }
+    let side = (pixels.len() / 4).isqrt();
+    if side == 0 || side > PREVIEW_SIDE_FULL || side * side * 4 != pixels.len() {
+        return None;
+    }
+    Some(PreviewData {
+        id: directory.display().to_string(),
+        revision,
+        side,
+        pixels,
+    })
+}
+
 impl Background {
     fn spawn(config: Configuration) -> Result<Self, String> {
         Self::spawn_at(config, &std::env::current_exe().map_err(|e| e.to_string())?)
@@ -534,6 +556,19 @@ impl Background {
                 .and_then(|v| serde_json::from_slice::<serde_json::Value>(&v).ok());
             if let Some(message) = status.as_ref().and_then(|v| v["message"].as_str()) {
                 self.message = message.into();
+            }
+            // The final preview (including the last section) is on
+            // disk before the success status, but that status has
+            // no visual/revision, and the queue may have been
+            // closed while exporting. Always take the finished
+            // composite so the preview shows the whole image.
+            if status.as_ref().is_some_and(|v| v["success"] == true)
+                && let Some(preview) = read_preview_file(
+                    &self.directory,
+                    self.preview.as_ref().map_or(1, |p| p.revision + 1),
+                )
+            {
+                self.preview = Some(preview);
             }
             return if status.as_ref().is_some_and(|v| v["success"] == true) && exit.success() {
                 Ok(Some(self.message.clone()))
@@ -2851,6 +2886,76 @@ mod tests {
         assert_eq!(preparing_label(true), "Preparing terrain textures…");
         assert_eq!(preparing_label(false), "Preparing terrain…");
         assert_eq!(preview_side(128, true), 128);
+    }
+
+    #[test]
+    fn finished_export_preview_includes_the_last_section() {
+        // The worker writes the final preview, then a success
+        // status with no visual. The parent must still take that
+        // composite, even with the queue closed, or the finished
+        // preview misses its last section.
+        let directory = std::env::temp_dir().join(format!(
+            "atlas-preview-final-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("status.json"),
+            r#"{"progress":1,"message":"Saved x.png","success":true,"visual":null}"#,
+        )
+        .unwrap();
+        let complete = vec![200u8; 2 * 2 * 4];
+        std::fs::write(directory.join("preview.rgba"), &complete).unwrap();
+        #[cfg(windows)]
+        let child = std::process::Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .spawn()
+            .unwrap();
+        #[cfg(not(windows))]
+        let child = std::process::Command::new("true").spawn().unwrap();
+        let mut job = Background {
+            child,
+            directory: directory.clone(),
+            destination: directory.join("x.png"),
+            progress: 0.75,
+            message: String::new(),
+            visual: None,
+            // Stale composite from before the last section.
+            preview: Some(PreviewData {
+                id: directory.display().to_string(),
+                revision: 3,
+                side: 2,
+                pixels: vec![0; 2 * 2 * 4],
+            }),
+            texture: false,
+            started: std::time::Instant::now(),
+        };
+        // Queue closed (want_preview false) throughout.
+        let mut result = None;
+        for _ in 0..100 {
+            result = job.poll(false).unwrap();
+            if result.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(result.as_deref(), Some("Saved x.png"));
+        let preview = job.preview.as_ref().unwrap();
+        assert_eq!(preview.revision, 4);
+        assert_eq!(preview.side, 2);
+        assert_eq!(preview.pixels, complete);
+        drop(job);
+        // Torn or non-square composites are rejected.
+        let directory =
+            std::env::temp_dir().join(format!("atlas-preview-torn-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("preview.rgba"), [0u8; 12]).unwrap();
+        assert!(read_preview_file(&directory, 1).is_none());
+        let _ = std::fs::remove_dir_all(directory);
     }
     #[test]
     fn game_specific_export_options_gate_by_capability() {
