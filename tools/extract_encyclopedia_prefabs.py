@@ -74,7 +74,40 @@ def prefab_map(enttech, enum_path, prefabs):
     return mapping
 
 
+def _normalised_name(value):
+    return re.sub(r"[^0-9a-z]+", "", str(value or "").casefold())
+
+
+def _source_key(value):
+    return Path(str(value or "").replace("\\", "/")).name.casefold()
+
+
+def _containers(folder):
+    """Prefab container path -> serialized source, from ``assets.xml``.
+
+    The container is AssetStudio's authoritative record of which
+    serialized source holds a named prefab; name/TechTag matching is
+    only a fallback when no container was recorded.
+    """
+    assets = Path(folder) / "assets.xml"
+    if not assets.is_file():
+        return {}
+    try:
+        root = ET.parse(assets).getroot()
+    except (OSError, ET.ParseError):
+        return {}
+    result = {}
+    for asset in root:
+        container = (asset.findtext("Container") or "").replace("\\", "/")
+        source = asset.findtext("Source")
+        if container and source:
+            result.setdefault(container.casefold(), source)
+            result.setdefault(Path(container).stem.casefold(), source)
+    return result
+
+
 def index(folder):
+    folder = Path(folder)
     virtual = folder / "asset-index.json"
     if virtual.is_file():
         return [
@@ -94,12 +127,26 @@ def index(folder):
     # list: batched and load-all dumps nest them under source folders
     # and use "<name> @<pathID>.txt" or "<name>_#<pathID>.txt" naming
     # (the other dump consumers already walk the tree for these).
-    # Looking only beside assets.xml resolved no components at all
-    # from such dumps, publishing empty scalars for every prefab.
+    # Accept the other separator variants generically as well: the
+    # PathID token plus the asset name identifies the file whatever
+    # separator the producing AssetStudio build chose.
     by_stem = {}
-    for path in folder.rglob("*.txt"):
-        if path.is_file():
+    by_id = {}
+    for pattern in ("*.txt", "*.json"):
+        for path in folder.rglob(pattern):
+            if not path.is_file() or path.name in (
+                "asset-index.json",
+                "mesh-index.json",
+                "render-state.json",
+                "atlas-export-cache.json",
+            ):
+                continue
             by_stem.setdefault(path.stem, []).append(path)
+            match = re.search(r"(?:^|[^0-9])(-?\d+)$", path.stem) or re.match(
+                r"(-?\d+)(?:[^0-9]|$)", path.stem
+            )
+            if match:
+                by_id.setdefault(int(match[1]), []).append(path)
     name_counts = {}
     for _ident, name, _kind, _source in entries:
         name_counts[name] = name_counts.get(name, 0) + 1
@@ -110,15 +157,23 @@ def index(folder):
             for stem in asset_file_stems(name, ident)
             for path in by_stem.get(stem, [])
         ]
+        if not candidates:
+            candidates = [
+                path
+                for path in by_id.get(ident, [])
+                if not name
+                or _normalised_name(name) in _normalised_name(path.stem)
+                or _normalised_name(path.stem) == str(abs(ident))
+            ]
         if not candidates and name and name_counts.get(name) == 1:
-            # Oldest dumps used plain "<name>.txt"; only trust it when
-            # the name identifies one listed asset unambiguously.
             candidates = by_stem.get(name, [])
-        source_name = Path(source).name if source else None
+        source_name = _source_key(source)
         candidates.sort(
             key=lambda path: (
-                source_name is not None and path.parent.name != source_name,
+                bool(source_name)
+                and _source_key(path.parent.name) != source_name,
                 path.parent != folder,
+                path.suffix != ".txt",
                 len(path.parts),
                 str(path),
             )
@@ -129,75 +184,221 @@ def index(folder):
     return rows
 
 
-def prefab_root(assets, tech, numeric, prefab_name=None):
-    """Some generated identifiers/TechTags have no readable dump in this Unity build.
-    Resolve the same authored prefab by its root GameObject or typed gameplay component.
+def _game_object_pointer(text):
+    match = re.search(
+        r"PPtr<GameObject>\s+m_GameObject\s+int\s+m_FileID\s*=\s*0\s+"
+        r"SInt64\s+m_PathID\s*=\s*(-?\d+)",
+        text,
+    )
+    if match:
+        return int(match[1])
+    try:
+        document = json.loads(text)
+    except ValueError:
+        return None
+    if isinstance(document, dict):
+        pointer = document.get("m_GameObject")
+        if isinstance(pointer, dict) and pointer.get("m_FileID", 0) == 0:
+            try:
+                return int(pointer["m_PathID"])
+            except (KeyError, TypeError, ValueError):
+                return None
+    return None
+
+
+def _component_scalar(text, key):
+    value = scalar(text, key)
+    if value is not None:
+        return value
+    try:
+        document = json.loads(text)
+    except ValueError:
+        return None
+    return document.get(key) if isinstance(document, dict) else None
+
+
+def prefab_root(
+    assets, tech, numeric, prefab_name=None, class_id=None, containers=None
+):
+    """Resolve a prefab's root GameObject and serialized source.
+
+    Authoritative identities first: the PrefabIdentifier classId from
+    the prefab database and the AssetStudio container record.  Then
+    TechTag/Constructable, then authored GameObject names (normalised,
+    so ``small_plant`` matches ``SmallPlant``).  A dump holding one
+    serialized source -- the normal single-bundle capability/own dump
+    -- resolves to that source even when every name differs: its
+    components are that prefab's by construction.  Requiring a name
+    or TechTag match there left whole imports unresolved when the
+    dump naming/source shape changed.
     """
-    for ident, name, kind, src, path in assets:
+    readable = [
+        row
+        for row in assets
+        if row[2] == "MonoBehaviour" and row[4] and Path(row[4]).is_file()
+    ]
+    texts = {}
+
+    def text(row):
+        if row not in texts:
+            texts[row] = Path(row[4]).read_text(
+                errors="replace", encoding="utf-8-sig"
+            )
+        return texts[row]
+
+    if class_id:
+        for row in readable:
+            if row[1] == "PrefabIdentifier" and str(
+                _component_scalar(text(row), "classId")
+            ) == str(class_id):
+                return _game_object_pointer(text(row)), row[3]
+    container_source = None
+    if prefab_name and containers:
+        source = containers.get(str(prefab_name).casefold()) or next(
+            (
+                src
+                for container, src in containers.items()
+                if Path(container).stem.casefold()
+                == str(prefab_name).casefold()
+            ),
+            None,
+        )
+        if source is not None:
+            roots = [
+                row
+                for row in assets
+                if row[2] == "GameObject"
+                and _source_key(row[3]) == _source_key(source)
+                and _normalised_name(row[1])
+                in {_normalised_name(prefab_name), _normalised_name(tech)}
+            ]
+            if roots:
+                return roots[0][0], source
+            container_source = source
+    component_source = None
+    for row in readable:
+        _ident, name, _kind, src, _path = row
         if (
-            kind == "MonoBehaviour"
-            and path
-            and (
-                (
-                    name == "TechTag"
-                    and scalar(path.read_text(encoding="utf-8-sig"), "type") == numeric
-                )
-                or (
-                    name == "Constructable"
-                    and scalar(path.read_text(encoding="utf-8-sig"), "techType")
-                    == numeric
-                )
-                or name == tech
+            (
+                name == "TechTag"
+                and _component_scalar(text(row), "type") == numeric
             )
+            or (
+                name == "Constructable"
+                and _component_scalar(text(row), "techType") == numeric
+            )
+            or name == tech
         ):
-            m = re.search(
-                r"PPtr<GameObject> m_GameObject\s+int m_FileID = 0\s+SInt64 m_PathID = (-?\d+)",
-                path.read_text(encoding="utf-8-sig"),
+            root = _game_object_pointer(text(row))
+            if root is not None:
+                return root, src
+            # The component itself proves the source even when its
+            # GameObject pointer is not readable in this dump shape;
+            # keep it as a fallback below the GameObject name match,
+            # which can still supply the root for model building.
+            component_source = component_source or src
+    wanted = {
+        _normalised_name(value) for value in (tech, prefab_name) if value
+    }
+    matches = [
+        row
+        for row in assets
+        if row[2] == "GameObject" and _normalised_name(row[1]) in wanted
+    ]
+    if matches:
+        def component_count(source):
+            return sum(
+                1
+                for row in readable
+                if _source_key(row[3]) == _source_key(source)
             )
-            if m:
-                return int(m[1]), src
-    for ident, name, kind, src, path in assets:
-        if kind == "GameObject" and name.casefold() == tech.casefold():
-            return ident, src
-    # EntTechData is the authoritative name-to-TechType join. Mature plants
-    # often have no TechTag and their GameObject names differ from TechType.
-    if prefab_name:
-        sources = {
-            src
-            for _, name, kind, src, _ in assets
-            if kind == "GameObject" and name.casefold() == prefab_name.casefold()
-        }
-        if len(sources) == 1:
-            source = next(iter(sources))
-            for ident, name, kind, src, _ in assets:
-                if (
-                    src == source
-                    and kind == "GameObject"
-                    and name.casefold() == prefab_name.casefold()
-                ):
-                    return ident, src
+
+        matches.sort(key=lambda row: -component_count(row[3]))
+        return matches[0][0], matches[0][3]
+    if component_source is not None:
+        return None, component_source
+    if container_source is not None:
+        return None, container_source
+    sources = []
+    for row in readable:
+        if row[3] not in sources:
+            sources.append(row[3])
+    if len(sources) == 1:
+        return None, sources[0]
     return None, None
 
 
-def read_components(folder, tech, numeric, links=None, prefab_name=None):
+def _json_component(text):
+    """(rows, scalars) for a JSON-encoded MonoBehaviour dump."""
+    try:
+        document = json.loads(text)
+    except ValueError:
+        return [], {}
+    if not isinstance(document, dict):
+        return [], {}
+    rows = []
+    scalars = {}
+    for key, value in document.items():
+        if key.startswith("m_") or isinstance(value, (dict, list)):
+            continue
+        scalars[key] = value
+        rows.append({"label": key, "value": str(value)})
+    return rows, scalars
+
+
+def read_components(
+    folder, tech, numeric, links=None, prefab_name=None, class_id=None
+):
+    folder = Path(folder)
     assets = index(folder)
-    primary = (
-        (folder / "primary-source").read_text(encoding="utf-8-sig")
-        if (folder / "primary-source").is_file()
-        else None
-    )
+    primary = None
+    if (folder / "primary-source").is_file():
+        primary = (
+            (folder / "primary-source")
+            .read_text(encoding="utf-8-sig")
+            .strip()
+            or None
+        )
+    scoped = assets
+    if primary:
+        # primary-source records the source basename in model views
+        # while assets.xml may carry a fuller Source value (and the
+        # marker may carry a trailing newline); compare normalised,
+        # and never let a stale marker filter out every asset.
+        filtered = [
+            row for row in assets if _source_key(row[3]) == _source_key(primary)
+        ]
+        if filtered:
+            scoped = filtered
+    containers = _containers(folder)
     root, source = prefab_root(
-        [r for r in assets if r[3] == primary] if primary else assets,
+        scoped,
         tech,
         numeric,
         prefab_name,
+        class_id=class_id,
+        containers=containers,
     )
+    if source is None and scoped is not assets:
+        root, source = prefab_root(
+            assets,
+            tech,
+            numeric,
+            prefab_name,
+            class_id=class_id,
+            containers=containers,
+        )
     health_ids = set()
     for ident, name, kind, src, path in assets:
-        if name == "LiveMixin" and src == source and path:
+        if (
+            name == "LiveMixin"
+            and src == source
+            and path
+            and Path(path).is_file()
+        ):
             match = re.search(
                 r"PPtr<LiveMixinData> data\s+int m_FileID = (\d+)\s+SInt64 m_PathID = (-?\d+)",
-                path.read_text(encoding="utf-8-sig"),
+                Path(path).read_text(errors="replace", encoding="utf-8-sig"),
             )
             if match:
                 target = (
@@ -218,26 +419,34 @@ def read_components(folder, tech, numeric, links=None, prefab_name=None):
     for ident, name, kind, src, path in assets:
         if (
             kind != "MonoBehaviour"
-            or (src != source and (src, ident) not in health_ids)
+            or not name
+            or (
+                _source_key(src) != _source_key(source)
+                and (src, ident) not in health_ids
+            )
             or not path
+            or not Path(path).is_file()
             or excluded.match(name)
         ):
             continue
-        text = path.read_text(errors="replace", encoding="utf-8-sig").replace(
-            "\r\n", "\n"
-        )
+        text = Path(path).read_text(
+            errors="replace", encoding="utf-8-sig"
+        ).replace("\r\n", "\n")
         if text.lstrip().startswith("{"):
-            continue  # Native/MonoScript JSON is not component data.
-        rows = component_rows(text)
-        if not rows:
-            continue
+            rows, simple = _json_component(text)
+            if not rows:
+                continue
+        else:
+            rows = component_rows(text)
+            if not rows:
+                continue
+            simple = {
+                m[1]: scalar(text, m[1])
+                for m in re.finditer(r"^\s+(?:\w+) (\w+) = ", text, re.M)
+            }
         for row in rows:
             row["source"] = f"{tech} prefab / {name} @{ident}"
         sections.append({"title": f"{tech} — {name} defaults", "rows": rows})
-        simple = {
-            m[1]: scalar(text, m[1])
-            for m in re.finditer(r"^\t(?:\w+) (\w+) = ", text, re.M)
-        }
         scalars.setdefault(name, {}).update(simple)
         documents.setdefault(name, []).append(text)
     return sections, scalars, documents
@@ -958,7 +1167,9 @@ def extract(
     prefab_bundles = {}
     for bundle in bundle_paths:
         if ".prefab_" in bundle.name:
-            prefab_bundles.setdefault(bundle.name.split(".prefab_", 1)[0], bundle)
+            prefab_bundles.setdefault(
+                bundle.name.split(".prefab_", 1)[0].lower(), bundle
+            )
     cache = work / "parsed-prefabs"
     ensure_dir(cache, exist_ok=True)
     # Parsed-prefab checkpoints key on the producing code closure,
@@ -1064,11 +1275,10 @@ def extract(
         scalars = {}
         documents = {}
         unresolved = []
-        def export_record(stem, bundle):
+        def export_record(record, bundle):
+            stem = record["stem"]
             folder = work / stem
             ensure_dir(folder, parents=True, exist_ok=True)
-            old = existing_dump(stem)
-            use_old = old is not None
 
             def run(options, destination, source=None):
                 command = [
@@ -1097,70 +1307,76 @@ def extract(
                         check=True,
                     )
 
-            if not use_old and not dump_complete(folder / "dump"):
-                # A stale narrow dump left by an earlier import must
-                # not merge into the fresh export. Keep a usable one
-                # aside, though: if the fresh export produces nothing
-                # readable, the narrow dump is still the best evidence
-                # available for this prefab.
-                backup = folder / "dump-incomplete"
-                if backup.exists():
-                    shutil.rmtree(resolve_path(backup))
-                if dump_usable(folder / "dump"):
-                    (folder / "dump").replace(backup)
-                elif (folder / "dump").exists():
-                    shutil.rmtree(resolve_path(folder / "dump"))
-                run(["-m", "dump", "-t", PREFAB_DUMP_TYPES], folder / "dump")
-                if not dump_usable(folder / "dump") and backup.exists():
-                    if (folder / "dump").exists():
-                        shutil.rmtree(resolve_path(folder / "dump"))
-                    backup.replace(folder / "dump")
-                elif backup.exists():
-                    shutil.rmtree(resolve_path(backup))
-            dump = old if use_old else folder / "dump"
-            if not dump_usable(dump):
-                # The bundle exported no readable asset index (no
-                # assets of the requested types, as scenery bundles
-                # holding only meshes/materials do, or a truncated
-                # dump). One such prefab must not abort the whole
-                # import: fall back to any usable existing dump, else
-                # record the prefab unresolved.
-                fallback = existing_usable_dump(stem)
-                if fallback is None:
-                    if not use_old:
-                        shutil.rmtree(resolve_path(folder), ignore_errors=True)
+            def attempt(dump):
+                if dump is None or not dump_usable(dump):
                     return None
-                dump = fallback
-                use_old = True
+                try:
+                    outcome = read_components(
+                        dump,
+                        tech,
+                        enum[tech],
+                        prefab_name=stem,
+                        class_id=record.get("id"),
+                    )
+                except (OSError, ValueError, ET.ParseError):
+                    # A dump being materialised/replaced by a parallel
+                    # stage, or a truncated retained dump, must not
+                    # abort the import or mask a resolving candidate.
+                    return None
+                return outcome if outcome[0] or outcome[1] else None
+
+            # Try every candidate dump, not just the first complete
+            # one: retained dumps can be stale, partial, or being
+            # replaced by a parallel preparation stage (the shared
+            # capability-prefabs root is live-written by the map
+            # section while this stage reads it), and trusting the
+            # first complete-looking one left whole imports with
+            # empty scalars while a resolving dump sat beside it.
+            candidates = []
+            for candidate in (
+                folder / "dump",
+                existing_dump(stem),
+                existing_usable_dump(stem),
+            ):
+                if candidate is not None and candidate not in candidates:
+                    candidates.append(candidate)
+            for candidate in candidates:
+                outcome = attempt(candidate)
+                if outcome is not None:
+                    if candidate == folder / "dump":
+                        shutil.rmtree(resolve_path(folder), ignore_errors=True)
+                    return outcome
+            if bundle is None:
+                return None
+            # No candidate resolved: export the bundle directly,
+            # bypassing retained dumps and the shared export cache,
+            # and retry once.  A scenery bundle with no readable
+            # components still records unresolved below instead of
+            # aborting the whole import.
+            fresh = folder / "dump-fresh"
+            if fresh.exists():
+                shutil.rmtree(resolve_path(fresh))
             try:
-                return read_components(dump, tech, enum[tech], prefab_name=stem)
+                run(["-m", "dump", "-t", PREFAB_DUMP_TYPES], fresh)
+                return attempt(fresh)
             finally:
-                if not use_old:
-                    # No duplicated raw game exports retained in
-                    # completed cache.
-                    shutil.rmtree(resolve_path(folder), ignore_errors=True)
+                shutil.rmtree(resolve_path(folder), ignore_errors=True)
 
         for record in records:
             stem = record["stem"]
             bundle = prefab_bundles.get(stem)
-            if bundle is None:
-                unresolved.append(stem)
-                continue
             # Records sharing a stem (one prefab serving several
             # TechTypes) share its dump folder, which export_record
             # deletes when done; serialise them so one thread cannot
-            # delete or re-export a dump another is parsing.
+            # delete or re-export a dump another is parsing.  A
+            # missing bundle does not preclude resolution from an
+            # existing dump.
             with stem_lock(stem):
-                outcome = export_record(stem, bundle)
+                outcome = export_record(record, bundle)
             if outcome is None:
                 unresolved.append(stem)
                 continue
             parsed, values, texts = outcome
-            if not parsed and not values:
-                # No source resolved for this prefab: its components
-                # are missing from every downstream list. Record it
-                # instead of publishing the gap silently.
-                unresolved.append(stem)
             sections.extend(parsed)
             for k, v in values.items():
                 scalars.setdefault(k, {}).update(v)
@@ -1182,7 +1398,7 @@ def extract(
             )
         return tech, data
 
-    result = {"schema_version": 1, "extraction_version": 8, "by_tech": {}}
+    result = {"schema_version": 1, "extraction_version": 9, "by_tech": {}}
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         for completed, (tech, data) in enumerate(
             pool.map(export, sorted(mapping.items())), 1

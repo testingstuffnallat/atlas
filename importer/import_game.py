@@ -3481,7 +3481,7 @@ class Importer:
                 prefabs = sections.read(
                     self.output, "encyclopedia-prefab-data.json", {}
                 )
-                if prefabs.get("extraction_version", 0) < 8:
+                if prefabs.get("extraction_version", 0) < 9:
                     self.execute_addon("encyclopedia")
                 if not (self.output / "planning.json").is_file():
                     self.execute_addon("planning")

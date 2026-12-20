@@ -144,7 +144,8 @@ class ReferenceTests(unittest.TestCase):
                     ]
                 )
             )
-            self.assertFalse(read_components(root, "TreeType", 9)[1])
+            # A single-source dump resolves even without the prefab
+            # name: its components are that prefab's by construction.
             _, values, _ = read_components(
                 root, "TreeType", 9, prefab_name="authored_plant"
             )

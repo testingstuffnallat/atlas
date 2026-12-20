@@ -125,7 +125,7 @@ class CompleteExistingDumpTests(unittest.TestCase):
                     existing=root / "existing",
                 )
 
-            self.assertEqual(result["extraction_version"], 8)
+            self.assertEqual(result["extraction_version"], 9)
             scalars = result["by_tech"]["TreeType"]["scalars"]
             self.assertEqual(scalars["Eatable"]["foodValue"], 20)
             self.assertEqual(scalars["GrowingPlant"]["growthDuration"], 400)
@@ -440,6 +440,103 @@ class IncompleteDumpTests(unittest.TestCase):
             self.assertFalse(dump_usable(dump))
             (dump / "2.txt").write_text("MonoBehaviour Base\n", encoding="utf-8")
             self.assertTrue(dump_usable(dump))
+
+
+class ResolutionRobustnessTests(unittest.TestCase):
+    """668 unresolved prefabs / foods=0: resolution must not depend on
+    one dump naming/source shape or on the first complete-looking
+    retained dump (which a parallel stage may be replacing)."""
+
+    def dump(self, root, rows, files, extra=""):
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "assets.xml").write_text(
+            "<Assets>" + "".join(rows) + "</Assets>" + extra,
+            encoding="utf-8",
+        )
+        for name, text in files.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        return root
+
+    def row(self, name, kind, ident, source, container=None):
+        box = f"<Container>{container}</Container>" if container else ""
+        return (
+            f"<Asset><Name>{name}</Name><Type>{kind}</Type>"
+            f"<PathID>{ident}</PathID><Source>{source}</Source>{box}</Asset>"
+        )
+
+    def test_class_id_resolves_across_sources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dump = self.dump(
+                Path(tmp),
+                [
+                    self.row("Other", "GameObject", 1, "CAB-other"),
+                    self.row("PrefabIdentifier", "MonoBehaviour", 2, "CAB-plant"),
+                    self.row("Eatable", "MonoBehaviour", 3, "CAB-plant"),
+                    self.row("Eatable", "MonoBehaviour", 4, "CAB-other"),
+                ],
+                {
+                    "2.txt": (
+                        "MonoBehaviour Base\n"
+                        "\tPPtr<GameObject> m_GameObject\n"
+                        "\t\tint m_FileID = 0\n"
+                        "\t\tSInt64 m_PathID = 7\n"
+                        '\tstring classId = "abc-123"\n'
+                    ),
+                    "3.txt": "MonoBehaviour Base\n\tfloat foodValue = 20\n",
+                    "4.txt": "MonoBehaviour Base\n\tfloat foodValue = 99\n",
+                },
+            )
+            _s, scalars, _d = read_components(
+                dump, "TreeType", 9, prefab_name="authored_plant",
+                class_id="abc-123",
+            )
+            self.assertEqual(scalars["Eatable"]["foodValue"], 20)
+
+    def test_container_and_single_source_and_naming_variants(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dump = self.dump(
+                Path(tmp),
+                [
+                    self.row(
+                        "RenamedRoot", "GameObject", 1, "CAB-plant",
+                        container="World/authored_plant.prefab",
+                    ),
+                    self.row("Eatable", "MonoBehaviour", 2, "CAB-plant"),
+                ],
+                {
+                    "CAB-plant/RenamedRoot_1.txt": "GameObject Base\n",
+                    "CAB-plant/Eatable_2.txt": (
+                        "MonoBehaviour Base\n\tfloat foodValue = 20\n"
+                    ),
+                },
+            )
+            (dump / "primary-source").write_text(
+                "CAB-plant\n", encoding="utf-8"
+            )
+            _s, scalars, _d = read_components(
+                dump, "TreeType", 9, prefab_name="authored_plant"
+            )
+            self.assertEqual(scalars["Eatable"]["foodValue"], 20)
+
+    def test_dump_complete_requires_component_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dump = self.dump(
+                Path(tmp),
+                [
+                    self.row("authored_plant", "GameObject", 1, "CAB-plant"),
+                    self.row("Eatable", "MonoBehaviour", 2, "CAB-plant"),
+                ],
+                {"1.txt": "GameObject Base\n"},
+            )
+            # Partially materialised: list + GameObject, no components.
+            self.assertFalse(dump_complete(dump))
+            (dump / "2.txt").write_text(
+                "MonoBehaviour Base\n\tfloat foodValue = 20\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(dump_complete(dump))
 
 
 if __name__ == "__main__":

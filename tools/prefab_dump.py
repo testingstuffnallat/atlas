@@ -33,7 +33,14 @@ def asset_file_stems(name, ident):
     """File stems an exported dump asset may use, most specific first."""
     stems = [str(ident)]
     if name:
-        stems += [f"{name} @{ident}", f"{name}_#{ident}"]
+        stems += [
+            f"{name} @{ident}",
+            f"{name}_#{ident}",
+            f"{name}_{ident}",
+            f"{name}-{ident}",
+            f"{ident}_{name}",
+            f"{ident}-{name}",
+        ]
     return stems
 
 
@@ -60,15 +67,21 @@ def _entries(folder):
 def _exported_stems(folder):
     return {
         path.stem
-        for path in Path(folder).rglob("*.txt")
+        for pattern in ("*.txt", "*.json")
+        for path in Path(folder).rglob(pattern)
         if path.is_file()
+        and path.name not in ("asset-index.json", "mesh-index.json")
     }
 
 
 def _file_present(folder, name, ident, stems=None):
     folder = Path(folder)
     variants = asset_file_stems(name, ident)
-    if any((folder / (stem + ".txt")).is_file() for stem in variants):
+    if any(
+        (folder / (stem + suffix)).is_file()
+        for stem in variants
+        for suffix in (".txt", ".json")
+    ):
         return True
     if stems is None:
         stems = _exported_stems(folder)
@@ -87,12 +100,25 @@ def dump_complete(folder):
     ]
     if not game_objects:
         return False
-    if any(_file_present(folder, name, ident, stems=set()) for name, ident in game_objects):
-        return True
+    mono_behaviours = [
+        (name, ident)
+        for name, kind, ident, _source in entries
+        if kind == "MonoBehaviour" and ident is not None
+    ]
+    # A partially materialised/split dump can contain the asset list
+    # and a GameObject file while every component file is missing;
+    # trusting it resolves no prefab.  Completeness needs exported
+    # component evidence as well as the GameObject identity.
     stems = _exported_stems(folder)
     return any(
         _file_present(folder, name, ident, stems=stems)
         for name, ident in game_objects
+    ) and (
+        not mono_behaviours
+        or any(
+            _file_present(folder, name, ident, stems=stems)
+            for name, ident in mono_behaviours
+        )
     )
 
 
