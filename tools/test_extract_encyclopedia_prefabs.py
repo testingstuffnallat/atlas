@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from extract_encyclopedia_prefabs import extract
 from extract_model_textures import material_bindings
-from prefab_dump import PREFAB_DUMP_TYPES, dump_complete
+from prefab_dump import PREFAB_DUMP_TYPES, dump_complete, dump_usable
 
 
 class EncyclopediaPrefabExtractTests(unittest.TestCase):
@@ -209,6 +209,166 @@ class ModelTextureBindingTests(unittest.TestCase):
                 result["materials"][0]["texture_source"], "CAB-textures"
             )
             self.assertEqual(result["materials"][0]["texture_id"], "42")
+
+
+class IncompleteDumpTests(unittest.TestCase):
+    """A bundle with no GameObject/MonoBehaviour assets exports an
+    empty dump folder with no assets.xml (the coral-reef scenery
+    prefab in the import log). That must record the prefab unresolved
+    or fall back to an incomplete existing dump, never abort."""
+
+    def run_extract(self, root, stems, existing=None, export_behaviour=None):
+        game = root / "game"
+        bundles = game / "StreamingAssets/aa/StandaloneWindows64"
+        bundles.mkdir(parents=True)
+        unmanaged = game / "StreamingAssets/SNUnmanagedData"
+        unmanaged.mkdir(parents=True)
+
+        def entry(value):
+            raw = value.encode()
+            return bytes([len(raw)]) + raw
+
+        db = struct.pack("<i", len(stems))
+        enttech_lines = []
+        enum_lines = []
+        for i, (stem, tech) in enumerate(stems):
+            (bundles / f"{stem}.prefab_x.bundle").write_bytes(b"bundle")
+            db += entry(f"id{i}") + entry(f"World/{stem}.prefab")
+            enttech_lines.append(
+                f'string prefabName = "{stem}"\nSInt32 techType = {9 + i}\n'
+            )
+            enum_lines.append(f"{tech} = {9 + i},\n")
+        (unmanaged / "prefabs.db").write_bytes(db)
+        (game / "Managed").mkdir()
+        enttech = root / "EntTechData.txt"
+        enttech.write_text("".join(enttech_lines), encoding="utf-8")
+        enum_path = root / "TechType.cs"
+        enum_path.write_text("".join(enum_lines), encoding="utf-8")
+        assetstudio = root / "AssetStudio.dll"
+        assetstudio.write_bytes(b"assetstudio")
+        schema_probe = root / "SchemaProbe.dll"
+        schema_probe.write_bytes(b"schema-probe")
+
+        def fake_export(destination):
+            destination.mkdir(parents=True, exist_ok=True)
+            if export_behaviour is not None:
+                export_behaviour(destination)
+
+        class FakeCache:
+            def __init__(self, *args):
+                pass
+
+            def export_many(self, jobs):
+                for job in jobs:
+                    fake_export(Path(job["destination"]))
+
+        def fake_run(command, **kwargs):
+            fake_export(Path(command[command.index("-o") + 1]))
+
+        with mock.patch.dict(os.environ):
+            os.environ.pop("ATLAS_BUNDLE_DIR", None)
+            with mock.patch(
+                "asset_export_cache.ExportCache", FakeCache
+            ), mock.patch(
+                "extract_encyclopedia_prefabs.subprocess.run", fake_run
+            ):
+                return extract(
+                    game,
+                    enttech,
+                    enum_path,
+                    assetstudio,
+                    schema_probe,
+                    "dotnet",
+                    root / "work",
+                    root / "output",
+                    existing=existing,
+                )
+
+    def test_empty_export_records_unresolved_instead_of_crashing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.run_extract(
+                Path(tmp), [("coral_reef_purple_mushrooms_01_01", "Coral")]
+            )
+            self.assertEqual(
+                result["by_tech"]["Coral"]["unresolved_prefabs"],
+                ["coral_reef_purple_mushrooms_01_01"],
+            )
+
+    def test_incomplete_existing_dump_is_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dump = root / "existing/authored_plant"
+            dump.mkdir(parents=True)
+            # MonoBehaviour-only: not complete, but the TechTag still
+            # resolves the prefab root and its scalars.
+            (dump / "assets.xml").write_text(
+                "<Assets>"
+                "<Asset><Name>TechTag</Name><Type>MonoBehaviour</Type>"
+                "<PathID>2</PathID><Source>CAB-plant</Source></Asset>"
+                "<Asset><Name>Eatable</Name><Type>MonoBehaviour</Type>"
+                "<PathID>3</PathID><Source>CAB-plant</Source></Asset>"
+                "</Assets>",
+                encoding="utf-8",
+            )
+            (dump / "2.txt").write_text(
+                "MonoBehaviour Base\n"
+                "\tPPtr<GameObject> m_GameObject\n"
+                "\t\tint m_FileID = 0\n"
+                "\t\tSInt64 m_PathID = 1\n"
+                "\tSInt32 type = 9\n",
+                encoding="utf-8",
+            )
+            (dump / "3.txt").write_text(
+                "MonoBehaviour Base\n\tfloat foodValue = 20\n",
+                encoding="utf-8",
+            )
+            result = self.run_extract(
+                root,
+                [("authored_plant", "TreeType")],
+                existing=root / "existing",
+            )
+            data = result["by_tech"]["TreeType"]
+            self.assertEqual(data["scalars"]["Eatable"]["foodValue"], 20)
+            self.assertNotIn("unresolved_prefabs", data)
+
+    def test_shared_stem_across_tech_types(self):
+        # One prefab serving two TechTypes shares its dump folder;
+        # both must resolve despite the folder being deleted after use.
+        def complete_dump(destination):
+            (destination / "assets.xml").write_text(
+                "<Assets>"
+                "<Asset><Name>shared_plant</Name><Type>GameObject</Type>"
+                "<PathID>1</PathID><Source>CAB-plant</Source></Asset>"
+                "<Asset><Name>Eatable</Name><Type>MonoBehaviour</Type>"
+                "<PathID>2</PathID><Source>CAB-plant</Source></Asset>"
+                "</Assets>",
+                encoding="utf-8",
+            )
+            (destination / "2.txt").write_text(
+                "MonoBehaviour Base\n\tfloat foodValue = 20\n",
+                encoding="utf-8",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.run_extract(
+                Path(tmp),
+                [("shared_plant", "TreeType"), ("shared_plant", "BushType")],
+                export_behaviour=complete_dump,
+            )
+            for tech in ("TreeType", "BushType"):
+                data = result["by_tech"][tech]
+                self.assertEqual(data["scalars"]["Eatable"]["foodValue"], 20)
+                self.assertNotIn("unresolved_prefabs", data)
+
+    def test_dump_usable_rejects_missing_and_corrupt_index(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dump = Path(tmp)
+            self.assertFalse(dump_usable(dump))
+            (dump / "assets.xml").write_text("<Assets><Asset>", encoding="utf-8")
+            self.assertFalse(dump_usable(dump))
+            (dump / "assets.xml").write_text("<Assets></Assets>", encoding="utf-8")
+            self.assertTrue(dump_usable(dump))
+            self.assertFalse(dump_complete(dump))
 
 
 if __name__ == "__main__":

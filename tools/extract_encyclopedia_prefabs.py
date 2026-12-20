@@ -13,7 +13,7 @@ from pathlib import Path
 from extract_encyclopedia_details import component_rows, scalar
 from game_layout import bundle_dir
 from fs_utils import ensure_dir, resolve_path
-from prefab_dump import PREFAB_DUMP_TYPES, dump_complete
+from prefab_dump import PREFAB_DUMP_TYPES, dump_complete, dump_usable
 import cache_key
 
 
@@ -880,6 +880,24 @@ def extract(
                 return candidate
         return None
 
+    def existing_usable_dump(stem):
+        # Best-effort fallback: an incomplete (e.g. MonoBehaviour-only)
+        # dump still resolves prefabs carrying a TechTag, so it beats
+        # recording the prefab unresolved when a fresh export of its
+        # bundle produces no usable dump at all.
+        for root in existing_roots:
+            candidate = root / stem
+            if dump_usable(candidate):
+                return candidate
+        return None
+
+    stem_locks = {}
+    stem_locks_guard = threading.Lock()
+
+    def stem_lock(stem):
+        with stem_locks_guard:
+            return stem_locks.setdefault(stem, threading.Lock())
+
     mapping = prefab_map(
         enttech,
         enum_path,
@@ -1002,12 +1020,7 @@ def extract(
         scalars = {}
         documents = {}
         unresolved = []
-        for record in records:
-            stem = record["stem"]
-            bundle = prefab_bundles.get(stem)
-            if bundle is None:
-                unresolved.append(stem)
-                continue
+        def export_record(stem, bundle):
             folder = work / stem
             ensure_dir(folder, parents=True, exist_ok=True)
             old = existing_dump(stem)
@@ -1042,14 +1055,63 @@ def extract(
 
             if not use_old and not dump_complete(folder / "dump"):
                 # A stale narrow dump left by an earlier import must
-                # not merge into the fresh export.
-                if (folder / "dump").exists():
+                # not merge into the fresh export. Keep a usable one
+                # aside, though: if the fresh export produces nothing
+                # readable, the narrow dump is still the best evidence
+                # available for this prefab.
+                backup = folder / "dump-incomplete"
+                if backup.exists():
+                    shutil.rmtree(resolve_path(backup))
+                if dump_usable(folder / "dump"):
+                    (folder / "dump").replace(backup)
+                elif (folder / "dump").exists():
                     shutil.rmtree(resolve_path(folder / "dump"))
                 run(["-m", "dump", "-t", PREFAB_DUMP_TYPES], folder / "dump")
+                if not dump_usable(folder / "dump") and backup.exists():
+                    if (folder / "dump").exists():
+                        shutil.rmtree(resolve_path(folder / "dump"))
+                    backup.replace(folder / "dump")
+                elif backup.exists():
+                    shutil.rmtree(resolve_path(backup))
             dump = old if use_old else folder / "dump"
-            parsed, values, texts = read_components(
-                dump, tech, enum[tech], prefab_name=stem
-            )
+            if not dump_usable(dump):
+                # The bundle exported no readable asset index (no
+                # assets of the requested types, as scenery bundles
+                # holding only meshes/materials do, or a truncated
+                # dump). One such prefab must not abort the whole
+                # import: fall back to any usable existing dump, else
+                # record the prefab unresolved.
+                fallback = existing_usable_dump(stem)
+                if fallback is None:
+                    if not use_old:
+                        shutil.rmtree(resolve_path(folder), ignore_errors=True)
+                    return None
+                dump = fallback
+                use_old = True
+            try:
+                return read_components(dump, tech, enum[tech], prefab_name=stem)
+            finally:
+                if not use_old:
+                    # No duplicated raw game exports retained in
+                    # completed cache.
+                    shutil.rmtree(resolve_path(folder), ignore_errors=True)
+
+        for record in records:
+            stem = record["stem"]
+            bundle = prefab_bundles.get(stem)
+            if bundle is None:
+                unresolved.append(stem)
+                continue
+            # Records sharing a stem (one prefab serving several
+            # TechTypes) share its dump folder, which export_record
+            # deletes when done; serialise them so one thread cannot
+            # delete or re-export a dump another is parsing.
+            with stem_lock(stem):
+                outcome = export_record(stem, bundle)
+            if outcome is None:
+                unresolved.append(stem)
+                continue
+            parsed, values, texts = outcome
             if not parsed and not values:
                 # No source resolved for this prefab: its components
                 # are missing from every downstream list. Record it
@@ -1060,10 +1122,6 @@ def extract(
                 scalars.setdefault(k, {}).update(v)
             for k, v in texts.items():
                 documents.setdefault(k, []).extend(v)
-            if not use_old:
-                shutil.rmtree(
-                    resolve_path(folder)
-                )  # No duplicated raw game exports retained in completed cache.
         data = dict(
             prefab_count=len(records),
             sections=sections,
