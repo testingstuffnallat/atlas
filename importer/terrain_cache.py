@@ -40,6 +40,7 @@ class TerrainCache:
         )
         inputs = dict(
             version=VERSION,
+            game=getattr(importer, "identity", "subnautica"),
             source=kind,
             mesh_only=mesh_only,
             resolution=None if mesh_only else width,
@@ -51,6 +52,12 @@ class TerrainCache:
         tools = importer.build / "tools"
         names = ["build_view_mesh.cpp", "terrain_mesh_io.h", "extract_full_terrain.py"]
         inputs["driver"] = digest(Path(__file__).with_name("import_game.py"))
+        inputs["cache_driver"] = digest(Path(__file__))
+        # game_world carries the Below Zero layer and small-cave mapping
+        # build_small_caves uses; a mapping fix must invalidate terrain.
+        game_world = tools / "game_world.py"
+        if game_world.is_file():
+            inputs["game_world"] = digest(game_world)
         if getattr(importer.args, "tiled_mesh", False):
             inputs["profile_driver"] = digest(
                 Path(__file__).with_name("map_profiles.py")

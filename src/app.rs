@@ -41,6 +41,7 @@ pub(crate) struct Unfinished {
     pub(crate) map_3d: bool,
     pub(crate) object_renders: bool,
     pub(crate) alien_arches: bool,
+    pub(crate) mcp: bool,
 }
 /// Coordinates independent screens and app-wide import/preferences state.
 pub(crate) struct DistributionApp {
@@ -200,8 +201,15 @@ impl DistributionApp {
             .filter(|v| v.is_finite())
             .unwrap_or(1.0)
             .clamp(0.5, 3.0) as f32;
-        let unfinished: Unfinished =
+        let mut unfinished: Unfinished =
             serde_json::from_value(preferences["unfinished"].clone()).unwrap_or_default();
+        let ai_control = crate::mcp::Config::load();
+        if ai_control.enabled {
+            // MCP is unfinished and its settings are hidden until enabled
+            // there, but an already enabled setup (including --enable-mcp)
+            // must never keep running with its controls hidden.
+            unfinished.mcp = true;
+        }
         apply_atlas_theme(ctx, text_size);
         let data = storage::data_dir();
         // Read and parse the manifest once, with a size cap; it is small
@@ -273,7 +281,7 @@ impl DistributionApp {
                 AppScreen::Map
             };
         Self {
-            ai_control: crate::mcp::Config::load(),
+            ai_control,
             ai_control_status: String::new(),
             atlas,
             map3d: map3d::Viewer::new(selected_root),
@@ -667,6 +675,7 @@ impl DistributionApp {
                 let mut sections_open = None;
                 crate::ui_polish::expand_collapse_all(ui, &mut sections_open);
                 ui.add_space(crate::ui_polish::SPACE_LG);
+                if self.unfinished.mcp {
                 crate::ui_polish::resizable_section_state(
                     ui,
                     "settings-mcp",
@@ -704,6 +713,7 @@ impl DistributionApp {
                         }
                     },
                 );
+                }
                 crate::ui_polish::resizable_section_state(
                     ui,
                     "settings-storage",
@@ -806,6 +816,17 @@ impl DistributionApp {
                             ui.checkbox(&mut self.unfinished.object_renders, "Object renders");
                         }
                         ui.checkbox(&mut self.unfinished.alien_arches, "Alien arches");
+                        if ui
+                            .checkbox(&mut self.unfinished.mcp, "AI control (MCP)")
+                            .changed()
+                            && !self.unfinished.mcp
+                        {
+                            // Hiding the MCP settings also stops AI control,
+                            // so nothing keeps running behind hidden controls.
+                            self.ai_control.enabled = false;
+                            self.ai_control.allow_changes = false;
+                            self.ai_control.save();
+                        }
                     },
                 );
                 crate::ui_polish::resizable_section_state(

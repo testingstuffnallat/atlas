@@ -46,9 +46,6 @@
     "requires": [
       "metadata.json",
       "cave-batches.json"
-    ],
-    "games": [
-      "subnautica"
     ]
   },
   {

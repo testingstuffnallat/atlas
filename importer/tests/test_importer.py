@@ -64,6 +64,27 @@ class ImporterTests(unittest.TestCase):
                 {"source_assembly_sha256": "old"},
             )
 
+    def test_below_zero_setup_rejects_mini2_map_imports(self):
+        obj = object.__new__(module.Importer)
+        obj.identity = "below-zero"
+        with self.assertRaisesRegex(ValueError, "Mini2 map imports"):
+            obj.execute_setup("mini2-2m", "")
+        import map_profiles
+
+        fake = type(
+            "Fake",
+            (),
+            {
+                "identity": "below-zero",
+                "output": Path("/nonexistent"),
+                "scratch": Path("/nonexistent"),
+                "args": argparse.Namespace(),
+                "check_cancel": lambda self: None,
+            },
+        )()
+        with self.assertRaisesRegex(ValueError, "Mini2 map imports"):
+            map_profiles.execute(fake, "mini2-2m")
+
     def test_wrong_game_layout_fails_before_tools(self):
         with tempfile.TemporaryDirectory() as temp:
             with self.assertRaises(ValueError):

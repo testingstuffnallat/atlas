@@ -35,13 +35,14 @@ Initial setup needs an internet connection, free disk space, and time to process
 
 ### Opening Atlas on macOS
 
-Atlas is not notarized by Apple. If macOS says it cannot verify the app, first confirm you downloaded it from this page. Move it to Applications, then run this in Terminal:
-
-```sh
-xattr -dr com.apple.quarantine "/Applications/Atlas.app"
-```
-
-Then open Atlas again. If it is elsewhere, replace the path with its actual location. This removes the downloaded-file quarantine flag for that copy of Atlas; it does not sign or notarize it.
+> [!WARNING]
+> Atlas is not notarized by Apple. If macOS says it cannot verify the app, first confirm you downloaded it from this page. Move it to Applications, then run this in Terminal:
+>
+> ```sh
+> xattr -dr com.apple.quarantine "/Applications/Atlas.app"
+> ```
+>
+> Then open Atlas again. If it is elsewhere, replace the path with its actual location. This removes the downloaded-file quarantine flag for that copy of Atlas; it does not sign or notarize it.
 
 ### What import executes
 

@@ -96,7 +96,10 @@ are resolved within PDAData's source serialized file, rather than by name alone.
 
 ## Crafting and Events
 
-Full imports also generate `recipes.json` and `events.json`. `--crafting-only` and `--events-only` atomically add or replace one tab's data in an existing cache; these modes are mutually exclusive with `--encyclopedia-only`. The selected game assembly must match the map import, and unrelated map/encyclopedia files are preserved. SchemaProbe reads CraftData and requested story types as metadata without executing game code. Full-terrain import is different: TerrainProbe loads game assemblies and calls the game voxel mesher in-process, and event-audio import loads the native FMOD library, so a modded installation should be treated as code execution during import.
+Full imports also generate `recipes.json` and `events.json`. `--crafting-only` and `--events-only` atomically add or replace one tab's data in an existing cache; these modes are mutually exclusive with `--encyclopedia-only`. The selected game assembly must match the map import, and unrelated map/encyclopedia files are preserved. SchemaProbe reads CraftData and requested story types as metadata without executing game code.
+
+> [!WARNING]
+> Full-terrain import loads game assemblies and calls the game voxel mesher in-process, and event-audio import loads the native FMOD library, so a modded installation should be treated as code execution during import.
 
 Recipe definitions come from TechData and CraftData. Radio transcripts come from PDAData and localization. Event conditions and effects come from the serialized goal tables and selected runtime implementations. Unresolved initiating triggers and coverage limits remain explicit in the exported event reference.
 

@@ -802,10 +802,15 @@ impl Atlas {
         self.hover_highlight = None;
         self.pick = None;
     }
+    /// The floating island is Subnautica-only; a stored preference must
+    /// never clip Below Zero land, where the toggle is not even shown.
+    pub(crate) fn floating_island_enabled(&self) -> bool {
+        self.render_floating_island || self.meta.is_below_zero()
+    }
     /// Locate the southwest landmass from imported terrain, rather than clipping
     /// the Mountain Island or the seafloor beneath the Floating Island.
     pub(crate) fn update_floating_island_depth(&mut self, ctx: &egui::Context) {
-        if self.surface_has_island == self.render_floating_island {
+        if self.surface_has_island == self.floating_island_enabled() {
             return;
         }
         self.update_floating_island_bounds();
@@ -822,7 +827,7 @@ impl Atlas {
         }
         if let Some(alternate) = &mut self.alternate_surface {
             std::mem::swap(&mut self.maps[1], alternate);
-            self.surface_has_island = self.render_floating_island;
+            self.surface_has_island = self.floating_island_enabled();
         }
     }
 

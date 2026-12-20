@@ -152,11 +152,19 @@ def deduplicate_textures(folder, pool):
 def execute(importer, identity, part="all", action="import"):
     from import_game import validate_view_mesh, validate_terrain_colours, emit
 
+    options = selected(identity)
+    if getattr(importer, "identity", "subnautica") == "below-zero" and any(
+        option["source"] != "full" for option in options
+    ):
+        raise ValueError(
+            "Mini2 map imports are not available for Below Zero; "
+            "choose a Full Mesh map import."
+        )
     core = importer.output
     fingerprint = hashlib.sha256(
         (importer.scratch / "source-fingerprint.json").read_bytes()
     ).hexdigest()
-    for option in selected(identity):
+    for option in options:
         importer.check_cancel()
         importer.args.terrain_source = option["source"]
         importer.args.terrain_resolution = option["raster_resolution"]

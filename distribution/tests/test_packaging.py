@@ -63,12 +63,10 @@ class PackagingTests(unittest.TestCase):
             ):
                 (source / name).write_bytes(b"fixture")
             resolved = p.prepare_terrain(str(source), None)
-            p.copy_terrain_helper(resolved, root / "package")
-            self.assertEqual(
-                sorted(x.name for x in (root / "package").iterdir()),
-                sorted(p.TERRAIN_HELPER_FILES),
-            )
-            p.audit_tree(root / "package")
+            # A Subnautica-only helper must not package: Below Zero terrain
+            # needs its own variant beside it.
+            with self.assertRaisesRegex(p.SetupError, "Below Zero TerrainProbe"):
+                p.copy_terrain_helper(resolved, root / "package")
 
     def test_below_zero_terrain_variant_excludes_game_dependencies(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -477,7 +477,15 @@ def copy_terrain_helper(source, target):
     for variant in (None, "below-zero"):
         selected = source if variant is None else source / variant
         if variant is not None and not selected.exists():
-            continue
+            # Below Zero terrain is full-mesh only and needs its own helper
+            # variant; shipping without it breaks BZ terrain silently.
+            raise SetupError(
+                "Missing Below Zero TerrainProbe variant: "
+                + str(selected)
+                + ". Publish importer/TerrainProbe with "
+                "-p:GameProfile=BelowZero into that folder, or supply a "
+                "complete --terrain-probe-dir."
+            )
         if not all((selected / name).is_file() for name in TERRAIN_HELPER_FILES):
             raise SetupError("Incomplete terrain helper variant: " + str(selected))
         destination = target if variant is None else target / variant

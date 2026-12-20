@@ -39,6 +39,14 @@ class TerrainCacheTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(name.encode())
 
+    def test_game_identity_separates_cache_keys(self):
+        with tempfile.TemporaryDirectory() as folder:
+            obj = self.fixture(Path(folder))
+            obj.identity = "subnautica"
+            sn = TerrainCache(obj, True, 2048).key
+            obj.identity = "below-zero"
+            self.assertNotEqual(TerrainCache(obj, True, 2048).key, sn)
+
     def test_restore_is_exact_and_uses_independent_files(self):
         with tempfile.TemporaryDirectory() as folder:
             obj = self.fixture(Path(folder))

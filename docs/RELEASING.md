@@ -23,7 +23,8 @@ Update the package version in Cargo.toml and Cargo.lock, commit, and push a matc
 
 ## Redistribution checks
 
-The package audit rejects known game datasets, assemblies, media, caches and saves. Do not weaken it to accommodate an import. Game content must remain on the user's machine.
+> [!CAUTION]
+> The package audit rejects known game datasets, assemblies, media, caches and saves. Do not weaken it to accommodate an import. Game content must remain on the user's machine, and game assemblies must never be uploaded to a runner or release.
 
 Each package must contain:
 

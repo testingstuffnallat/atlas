@@ -911,6 +911,10 @@ class Importer:
             )
         self.identity = identity
         if identity == "below-zero":
+            # Below Zero has no Mini2 scanner meshes; the CLI default is
+            # mini2, so force the full-terrain path instead of failing
+            # later looking for world-mesh bundles that do not exist.
+            args.terrain_source = "full"
             helper = (
                 getattr(args, "terrain_probe", None)
                 or HERE / "TerrainProbe/published/TerrainProbe.dll"
@@ -3910,6 +3914,13 @@ class Importer:
         )
         if textured - requested:
             raise ValueError("Textures require a selected matching mesh")
+        if getattr(self, "identity", "subnautica") == "below-zero" and any(
+            map_profiles.BY_ID[name]["source"] != "full" for name in requested
+        ):
+            raise ValueError(
+                "Mini2 map imports are not available for Below Zero; "
+                "choose a Full Mesh map import."
+            )
         extra = set(filter(None, addons.split(",")))
         if getattr(self, "identity", "subnautica") == "below-zero" and extra & {
             "aurora-models",

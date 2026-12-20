@@ -142,6 +142,19 @@ class DataManagerTests(unittest.TestCase):
                 manage_data.delete(root, "recipes")
             self.assertEqual((root / "recipes.json").read_bytes(), before)
 
+    def test_below_zero_mesh_section_is_available_for_terrain_textures(self):
+        # Terrain textures sample mesh3d/terrain.bin in both games, so the
+        # internal mesh section must not be Subnautica-only: excluding it
+        # dropped mesh3d from Below Zero map cache entries and publishing.
+        self.assertEqual(
+            [p["key"] for p in sections.selected("mesh3d", "below-zero")],
+            ["mesh3d"],
+        )
+        self.assertIn(
+            "mesh3d",
+            [p["key"] for p in sections.selected("map", "below-zero")],
+        )
+
     def test_fresh_below_zero_map_supplies_internal_mesh_before_texture_check(self):
         import argparse
         import import_game

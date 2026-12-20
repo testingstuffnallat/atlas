@@ -240,6 +240,11 @@ pub fn load(root: &Path, nv: usize, ni: usize) -> Result<Data, String> {
     if types.iter().any(|t| !seen[*t as usize]) {
         return Err("Terrain vertex references a missing material.".into());
     }
+    if types.iter().all(|t| *t == 0) {
+        // Type zero means unavailable source terrain and draws nothing;
+        // accepting it would blank the map and hide the 2D fallback.
+        return Err("Terrain textures contain no material data; reimport terrain textures.".into());
+    }
     Ok(Data {
         types,
         materials: index.materials,
@@ -700,6 +705,18 @@ mod tests {
         let index = serde_json::json!({"version":1,"vertex_count":3,"index_count":3,"geometry_signature":signature(b"mesh one"),"materials":[{"type":1,"color":[0.2,0.3,0.4,1.0]}]});
         std::fs::write(root.join("terrain-colours/index.json"), index.to_string()).unwrap();
         assert!(load(&root, 3, 3).is_ok());
+        std::fs::write(root.join("terrain-colours/vertex-types.bin"), [0, 0, 0]).unwrap();
+        let index = serde_json::json!({"version":1,"vertex_count":3,"index_count":3,"geometry_signature":signature(b"mesh one"),"materials":[{"type":0,"color":[0.2,0.3,0.4,1.0]}]});
+        std::fs::write(root.join("terrain-colours/index.json"), index.to_string()).unwrap();
+        assert!(
+            load(&root, 3, 3)
+                .err()
+                .unwrap()
+                .contains("no material data")
+        );
+        std::fs::write(root.join("terrain-colours/vertex-types.bin"), [1, 1, 1]).unwrap();
+        let index = serde_json::json!({"version":1,"vertex_count":3,"index_count":3,"geometry_signature":signature(b"mesh one"),"materials":[{"type":1,"color":[0.2,0.3,0.4,1.0]}]});
+        std::fs::write(root.join("terrain-colours/index.json"), index.to_string()).unwrap();
         std::fs::write(root.join("mesh3d/terrain.bin"), b"mesh two").unwrap();
         assert!(load(&root, 3, 3).err().unwrap().contains("signature"));
         std::fs::remove_dir_all(root).unwrap();

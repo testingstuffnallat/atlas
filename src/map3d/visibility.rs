@@ -18,7 +18,7 @@ pub(crate) struct ViewKey {
 impl ViewKey {
     pub(crate) fn of(a: &Atlas) -> Self {
         Self {
-            floating_island: a.render_floating_island,
+            floating_island: a.floating_island_enabled(),
             layer: a.layer,
             cave: a.cave_step,
             height: if a.layer == 6 {
@@ -35,7 +35,7 @@ impl ViewKey {
 pub(crate) fn terrain_in_view(a: &Atlas, p: V3) -> bool {
     // Restrict the cut to the isolated landmass and its shallow underside;
     // retain the Grand Reef terrain below it and all other islands.
-    if !a.render_floating_island
+    if !a.floating_island_enabled()
         && p[1] > -100.0
         && a.floating_island_bounds
             .is_some_and(|b| p[0] >= b[0] && p[2] >= b[1] && p[0] <= b[2] && p[2] <= b[3])

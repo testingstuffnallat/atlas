@@ -10,7 +10,8 @@
 
 Atlas contains a map, encyclopedia, crafting calculator, base planner and a few smaller tools, all built from data imported out of your own game installation. The program download does not include any assets so it all must be imported on first launch. All game and save data is read only
 
-Below Zero works for the 2D map, encyclopedia, crafting, base planning, events and tools. Below Zero saves, the 3D map and map object renders are not enabled yet.
+> [!NOTE]
+> Below Zero works for the 2D map, encyclopedia, crafting, base planning, events and tools. Below Zero saves, the 3D map and map object renders are not enabled yet.
 
 <p align="center">
   <img src="docs/screenshots/Map-Object.png" alt="Atlas map coloured by biome, with data box locations shown and one selected" width="100%">
@@ -65,13 +66,14 @@ Below Zero works for the 2D map, encyclopedia, crafting, base planning, events a
 3. Choose what to import. A lower-detail map imports much faster, with terrain taking longer. Setup may download extraction tools, pinned by version and checksum. Any other imports not selected on startup can be imported later.
 4. Import runs in the background, with progress at the bottom of the window. First setup needs internet, disk space and can take some time. After that, Atlas works offline.
 
-Atlas is not notarized by Apple, so macOS may refuse to open it. If you downloaded it from here, move it to Applications and run:
-
-```sh
-xattr -dr com.apple.quarantine "/Applications/Atlas.app"
-```
-
-That only removes the quarantine flag from your copy, it does not sign the app.
+> [!WARNING]
+> Atlas is not notarized by Apple, so macOS may refuse to open it. If you downloaded it from here, move it to Applications and run:
+>
+> ```sh
+> xattr -dr com.apple.quarantine "/Applications/Atlas.app"
+> ```
+>
+> That only removes the quarantine flag from your copy, it does not sign the app.
 
 ## Using Atlas
 
@@ -102,7 +104,8 @@ Off by default, enabled individually under **Settings → Unfinished**: the **3D
 
 ### What import runs
 
-Importing is not just reading files. Full-terrain import loads game assemblies in a helper and calls the game's own voxel mesher, so game code can run. Audio import loads the game's native FMOD library. Only import from an installation you trust, treat a modded install as code execution.
+> [!WARNING]
+> Importing is not just reading files. Full-terrain import loads game assemblies in a helper and calls the game's own voxel mesher, so game code can run. Audio import loads the game's native FMOD library. Only import from an installation you trust, treat a modded install as code execution.
 
 ## Troubleshooting
 
