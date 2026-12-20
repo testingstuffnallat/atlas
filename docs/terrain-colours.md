@@ -42,7 +42,11 @@ actually carries. A material with only a cap texture shows that texture on
 slopes too, and degenerate values from unused properties (near-black colours,
 scales that would sample one texel or mip-average flat, implausible cap
 angles) are repaired on import and again on load, so already-imported
-datasets are fixed without a reimport.
+datasets are fixed without a reimport. Authored high blend sharpness
+(values around 67 occur), wide cap borders and derived cap thresholds
+above 1 are legitimate game values and are preserved; triplanar weights
+are normalised before the sharpness power so diagonal slopes keep their
+side texture at any sharpness.
 
 The preview does not reproduce the game's lighting, normal maps, specular effects,
 emission or animated lava. Blending between different voxel materials uses mesh

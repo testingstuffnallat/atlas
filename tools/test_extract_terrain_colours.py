@@ -9,6 +9,8 @@ sys.path.insert(0, str(Path(__file__).parent))
 from extract_terrain_colours import (
     COLOR_PROPERTIES,
     TEXTURE_PROPERTIES,
+    clamp_cap_border,
+    clamp_sharpness,
     first_present,
     repair_colour,
     usable_scale,
@@ -45,6 +47,14 @@ class RepairTests(unittest.TestCase):
         self.assertEqual(usable_scale(-0.02, 0.1), -0.02)
         for degenerate in (None, 0.0, 0.0001, 50.0):
             self.assertEqual(usable_scale(degenerate, 0.1), 0.1)
+
+    def test_authored_sharpness_and_border_survive(self):
+        self.assertEqual(clamp_sharpness(67.3), 67.3)
+        self.assertEqual(clamp_sharpness(None), 2.0)
+        self.assertEqual(clamp_sharpness(-2.0), 0.05)
+        self.assertEqual(clamp_cap_border(1.0), 1.0)
+        self.assertEqual(clamp_cap_border(None), 0.1)
+        self.assertEqual(clamp_cap_border(3.0), 1.0)
 
     def test_repair_colour(self):
         self.assertEqual(repair_colour([0.0, 0.0, 0.0, 1.0]), [1.0, 1.0, 1.0, 1.0])

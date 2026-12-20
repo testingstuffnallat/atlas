@@ -62,6 +62,12 @@ pub struct Material {
     pub cap_border_offset: f32,
     #[serde(default = "blend_sharpness")]
     pub blend_sharpness: f32,
+    /// Shader property names recorded by the importer, for diagnostics.
+    /// Older imports may not carry them.
+    #[serde(default)]
+    pub texture_properties: Vec<String>,
+    #[serde(default)]
+    pub color_properties: Vec<String>,
 }
 #[derive(Deserialize)]
 struct Index {
@@ -134,7 +140,7 @@ pub fn signature(data: &[u8]) -> String {
 /// to a flat colour at map zoom), and a colour whose brightest channel is
 /// under 0.03 crushes any texture to uniform near-black. Extreme cap
 /// parameters are likewise clamped or dropped: a border outside
-/// [0.005, 0.5] or an angle outside (0, 8] cannot describe the slope
+/// [0.005, 1.0] or an angle outside (0, 8] cannot describe the slope
 /// transition the shader implements (an angle in degrees, for example,
 /// would make the cap vanish on every slope), so the angle falls back to
 /// the threshold transition. Returns a note per repair for diagnostics.
@@ -191,7 +197,7 @@ fn sanitise_materials(materials: &mut [Material]) -> Vec<String> {
                 }
             }
         }
-        let border = m.cap_border.clamp(0.005, 0.5);
+        let border = m.cap_border.clamp(0.005, 1.0);
         if border != m.cap_border {
             repairs.push(format!(
                 "type {kind}: cap_border {} -> {border}",
@@ -199,7 +205,10 @@ fn sanitise_materials(materials: &mut [Material]) -> Vec<String> {
             ));
             m.cap_border = border;
         }
-        let sharpness = m.blend_sharpness.clamp(0.05, 16.0);
+        // Authored sharpness reaches about 67 in some games; the shader
+        // normalises triplanar weights before the power, so high values
+        // are safe and must not be flattened to a softer blend.
+        let sharpness = m.blend_sharpness.clamp(0.05, 128.0);
         if sharpness != m.blend_sharpness {
             repairs.push(format!(
                 "type {kind}: blend_sharpness {} -> {sharpness}",
@@ -208,7 +217,9 @@ fn sanitise_materials(materials: &mut [Material]) -> Vec<String> {
             m.blend_sharpness = sharpness;
         }
         m.cap_border_offset = m.cap_border_offset.clamp(-2.0, 2.0);
-        if !(-1.0..=1.0).contains(&m.cap_threshold) {
+        // The threshold is derived as -offset + 0.5/angle, which
+        // legitimately exceeds 1 for large negative offsets.
+        if !(-1.0..=2.0).contains(&m.cap_threshold) {
             repairs.push(format!(
                 "type {kind}: cap_threshold {} -> 0.5",
                 m.cap_threshold
@@ -442,6 +453,11 @@ fn material_diagnostics(
         let stride = (total / 65_536).max(1);
         let (mut rgb, mut alpha, mut alpha_min, mut alpha_max, mut count) =
             ([0f64; 3], 0f64, 255u8, 0u8, 0usize);
+        // RGB split by alpha band distinguishes premultiplied or
+        // black-transparent texels (dark RGB where alpha is low) from
+        // alpha used as a height/blend mask over ordinary albedo.
+        let (mut low_rgb, mut low_count, mut high_rgb, mut high_count) =
+            ([0f64; 3], 0usize, [0f64; 3], 0usize);
         for px in img.pixels().step_by(stride) {
             for i in 0..3 {
                 rgb[i] += px[i] as f64;
@@ -450,14 +466,32 @@ fn material_diagnostics(
             alpha_min = alpha_min.min(px[3]);
             alpha_max = alpha_max.max(px[3]);
             count += 1;
+            let (band, band_count) = if px[3] < 64 {
+                (&mut low_rgb, &mut low_count)
+            } else if px[3] >= 192 {
+                (&mut high_rgb, &mut high_count)
+            } else {
+                continue;
+            };
+            for i in 0..3 {
+                band[i] += px[i] as f64;
+            }
+            *band_count += 1;
         }
         let n = count.max(1) as f64;
+        let band_mean = |band: [f64; 3], band_count: usize| {
+            (band_count > 0)
+                .then(|| band.map(|v| (v / band_count as f64 / 255.0 * 1000.0).round() / 1000.0))
+        };
         serde_json::json!({
             "size": [img.width(), img.height()],
             "mean_rgb": rgb.map(|v| (v / n / 255.0 * 1000.0).round() / 1000.0),
             "alpha_mean": (alpha / n / 255.0 * 1000.0).round() / 1000.0,
             "alpha_min": alpha_min,
             "alpha_max": alpha_max,
+            "low_alpha_fraction": (low_count as f64 / n * 1000.0).round() / 1000.0,
+            "mean_rgb_low_alpha": band_mean(low_rgb, low_count),
+            "mean_rgb_high_alpha": band_mean(high_rgb, high_count),
         })
     };
     serde_json::json!({
@@ -482,6 +516,8 @@ fn material_diagnostics(
                 "blend_sharpness": m.blend_sharpness,
                 "side_image": stats(side_texture_name(m)),
                 "cap_image": stats(cap_texture_name(m)),
+                "texture_properties": m.texture_properties,
+                "color_properties": m.color_properties,
             })
         }).collect::<Vec<_>>(),
     })
@@ -1043,7 +1079,10 @@ mod tests {
             {"type": 4, "main": "d.png", "cap_angle": 0.0},
             {"type": 5, "main": "e.png", "color": [0.2, 0.1, 0.05, 1.0],
              "scale": [0.02, 0.02], "cap_angle": 1.5, "cap_border": 0.1,
-             "blend_sharpness": 2.0}
+             "blend_sharpness": 2.0},
+            {"type": 6, "side": "f.png", "cap": "g.png",
+             "cap_angle": 5.0, "cap_border": 1.0, "cap_threshold": 1.14,
+             "cap_border_offset": -1.0, "blend_sharpness": 67.3}
         ]))
         .unwrap();
         sanitise_materials(&mut materials);
@@ -1055,13 +1094,20 @@ mod tests {
         // Angle in degrees / zero angle: threshold transition instead.
         assert_eq!(materials[0].cap_angle, None);
         assert_eq!(materials[1].cap_angle, None);
-        assert_eq!(materials[0].cap_border, 0.5);
+        assert_eq!(materials[0].cap_border, 1.0);
         assert_eq!(materials[0].cap_threshold, 0.5);
         assert_eq!(materials[0].cap_border_offset, 2.0);
         assert_eq!(materials[0].blend_sharpness, 0.05);
         // Legitimate dark tint and parameters are untouched.
         assert_eq!(materials[2].color, [0.2, 0.1, 0.05, 1.0]);
         assert_eq!(materials[2].cap_angle, Some(1.5));
+        // Authored high sharpness, wide cap border and a derived
+        // threshold above 1 are legitimate game values, not degenerate
+        // unused properties; clamping them softened the triplanar and
+        // cap transitions the game authored.
+        assert_eq!(materials[3].blend_sharpness, 67.3);
+        assert_eq!(materials[3].cap_border, 1.0);
+        assert_eq!(materials[3].cap_threshold, 1.14);
     }
 
     #[test]

@@ -55,6 +55,21 @@ def usable_scale(value, fallback):
     return fallback
 
 
+def clamp_sharpness(value):
+    """Authored triplanar sharpness, clamped only against nonsense.
+
+    Some games author values around 67; the shader normalises its
+    triplanar weights before the sharpness power, so high values are
+    safe and flattening them would soften the authored blend.
+    """
+    return min(max(value if value is not None else 2.0, 0.05), 128.0)
+
+
+def clamp_cap_border(value):
+    """Authored cap border softness; values up to 1.0 occur in game data."""
+    return min(max(value if value is not None else 0.1, 0.005), 1.0)
+
+
 def repair_colour(colour):
     """Neutral white for a near-black multiplier; clamped otherwise.
 
@@ -425,7 +440,7 @@ def extract(a):
             "color": color(props, COLOR_PROPERTIES["color"]),
             "side_color": color(props, COLOR_PROPERTIES["side_color"]),
             "cap_color": color(props, COLOR_PROPERTIES["cap_color"]),
-            "blend_sharpness": min(max(sharpness if sharpness is not None else 2.0, 0.05), 16.0),
+            "blend_sharpness": clamp_sharpness(sharpness),
             "properties": floats,
             "texture_properties": sorted(envs),
             "color_properties": sorted(
@@ -476,7 +491,7 @@ def extract(a):
             rec["cap_threshold"] = -rec["cap_border_offset"] + 0.5 / angle
         else:
             rec["cap_threshold"] = 0.5
-        rec["cap_border"] = min(max(border if border is not None else 0.1, 0.005), 0.5)
+        rec["cap_border"] = clamp_cap_border(border)
         records.append(rec)
     if len(records) < 2:
         raise ValueError(
