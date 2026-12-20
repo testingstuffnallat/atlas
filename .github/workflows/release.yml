@@ -14,7 +14,12 @@ concurrency:
   group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 jobs:
+  # Test gate: no package is built, let alone published, from a tag
+  # whose commit has not passed the full Python and Rust suites.
+  test:
+    uses: ./.github/workflows/tests.yml
   build:
+    needs: test
     strategy:
       fail-fast: false
       matrix:
@@ -47,6 +52,7 @@ jobs:
           dotnet-version: '8.0.x'
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
+          toolchain: '1.95'
           components: rust-docs
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Enable Windows C++ tools
@@ -66,6 +72,9 @@ jobs:
         run: |
           codesign --force --deep --sign - outputs/Atlas.app
           ditto -c -k --keepParent outputs/Atlas.app outputs/Atlas-${{ matrix.platform }}.zip
+          # The audit hash was computed before signing and would never
+          # match the shipped binary; record the signed executable.
+          python -c "import hashlib, json, pathlib; audit = pathlib.Path('outputs/release-audit.json'); report = json.loads(audit.read_text()); exe = pathlib.Path('outputs/Atlas.app/Contents/MacOS/Atlas'); report['executable_sha256'] = hashlib.sha256(exe.read_bytes()).hexdigest(); report['codesigned'] = 'ad-hoc'; audit.write_text(json.dumps(report, indent=2) + chr(10))"
       - name: Record checksums and audit
         run: |
           python -c "import hashlib,pathlib; p=pathlib.Path('outputs/Atlas-${{ matrix.platform }}.zip'); p.with_suffix('.zip.sha256').write_text(hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.name+'\n')"
@@ -100,11 +109,27 @@ jobs:
       - name: Publish completed release
         shell: bash
         run: |
-          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+          # Strict version tag: v<major>.<minor>.<patch> with an
+          # optional -prerelease suffix. Anything else is a mistake,
+          # not a prerelease by hyphen-counting.
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Release tag '$RELEASE_TAG' is not v<major>.<minor>.<patch>[-prerelease]" >&2
+            exit 1
+          fi
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            # Never overwrite a published release's assets in place:
+            # --clobber let a re-run silently replace downloads users
+            # may already have checksummed. Reuse only an empty draft.
+            state=$(gh release view "$RELEASE_TAG" --json isDraft,assets --jq 'if .isDraft and (.assets | length) == 0 then "empty-draft" else "exists" end')
+            if [[ "$state" != "empty-draft" ]]; then
+              echo "Release $RELEASE_TAG already exists with assets or is published; refusing to overwrite it. Delete it or use a new version tag." >&2
+              exit 1
+            fi
+          else
             gh release create "$RELEASE_TAG" --verify-tag --draft --title "Atlas $RELEASE_TAG" --notes "Downloads: macOS Apple Silicon (osx-arm64), macOS Intel (osx-x64), Linux x64, and Windows x64. Extract the complete ZIP before running Atlas. No game assets are included; select your installed Subnautica folder on first launch. Builds are unsigned (macOS uses an ad-hoc signature). Linux requires desktop OpenGL, ALSA, and X11 or Wayland libraries. These packages are built on their native operating systems; game import and interactive UI workflows have not been verified on Windows or Linux."
           fi
-          gh release upload "$RELEASE_TAG" downloads/* --clobber
-          if [[ "$RELEASE_TAG" == *-* ]]; then
+          gh release upload "$RELEASE_TAG" downloads/*
+          if [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+- ]]; then
             gh release edit "$RELEASE_TAG" --draft=false --prerelease --latest=false
           else
             gh release edit "$RELEASE_TAG" --draft=false --latest

@@ -3,6 +3,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # The release workflow calls this as its test gate: a tag must not
+  # build or publish from a commit that has not passed these tests.
+  workflow_call:
 permissions:
   contents: read
 concurrency:
@@ -13,16 +16,25 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-15, windows-2022]
+        # Every release platform family, plus linux-arm64, which the
+        # catalog/bootstrap support: macos-15-intel covers the Intel
+        # release build that previously was never tested.
+        os: [ubuntu-22.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2022]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
       - name: Install Python test dependencies
-        run: python -m pip install --disable-pip-version-check numpy shapely pillow
+        # Versions come from the tool catalog, the same pins bootstrap
+        # installs for users, instead of floating latest.
+        run: >-
+          python -c "import json, subprocess, sys;
+          pkgs = json.load(open('distribution/tool-catalog.json'))['python_packages'];
+          subprocess.check_call([sys.executable, '-m', 'pip', 'install',
+          '--disable-pip-version-check'] + [k + '==' + v for k, v in pkgs.items()])"
       - name: Importer tests
         run: python -m unittest discover -s importer/tests -v
       - name: Distribution tests
@@ -35,16 +47,20 @@ jobs:
       matrix:
         include:
           - os: ubuntu-22.04
+          - os: ubuntu-24.04-arm
           - os: macos-15
+          - os: macos-15-intel
           - os: windows-2022
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
+          # Matches rust-version in Cargo.toml instead of floating stable.
+          toolchain: '1.95'
           components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install Linux build libraries
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libasound2-dev pkg-config
