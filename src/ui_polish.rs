@@ -1058,6 +1058,68 @@ pub fn bounded_list_scroll<R>(
     .inner
 }
 
+/// Virtualised variant of `bounded_list_scroll` for long card lists:
+/// only the visible rows are laid out, the viewport fills the height
+/// actually available, and the content width is pinned clear of the
+/// scrollbar so a row can never widen the pane frame by frame.
+///
+/// `row_height` is the exact height each row renders at, excluding
+/// the gap between rows: egui adds `item_spacing.y` itself, so rows
+/// must not add their own space after themselves. Declaring a taller
+/// row than the card that renders inflates the scroll extent and
+/// leaves a blank band below the last items, so callers derive the
+/// height from the card contents and allocate exactly that height.
+pub fn bounded_virtual_list_scroll<R>(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    row_height: f32,
+    total_rows: usize,
+    content: impl FnOnce(&mut egui::Ui, std::ops::Range<usize>) -> R,
+) -> R {
+    let viewport_width = ui.available_width();
+    let mut area = egui::ScrollArea::both()
+        .id_salt(id)
+        .auto_shrink([false, false])
+        .max_width(viewport_width);
+    if ui.available_height().is_finite() {
+        area = area.max_height(ui.available_height());
+    }
+    area.show_rows(ui, row_height, total_rows, |ui, range| {
+        let width = (viewport_width - SCROLLBAR_INSET).max(24.);
+        ui.set_width(width);
+        ui.set_max_width(width);
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+        content(ui, range)
+    })
+    .inner
+}
+
+/// One row allocated at exactly `height`, full available width.
+/// `allocate_ui_with_layout` shrinks to its contents, which breaks
+/// virtualised lists that position rows from a declared height;
+/// this reserves the exact rect first, then lays the contents out
+/// inside it. Contents taller than `height` overflow visibly rather
+/// than silently shifting every following row.
+pub fn exact_height_row<R>(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    height: f32,
+    content: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), height));
+    // Not `scope_builder`: it advances the parent cursor to the
+    // child's used rect, undoing the exact reservation above. The
+    // stable id keeps widget ids inside the row from shifting as a
+    // virtualised list scrolls different rows into view.
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(id)
+            .max_rect(rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    content(&mut child)
+}
+
 /// Bounded scroll for a central (bottom-right) pane: content width is
 /// pinned clear of the scrollbar and the last rows can scroll clear of
 /// the floating game switcher pill (item 16). Left panels use
@@ -1789,6 +1851,74 @@ mod tests {
             (640.0 - list_row_right - expected_gap).abs() < 1.0,
             "list row ends at {list_row_right}, gap {}",
             640.0 - list_row_right
+        );
+    }
+
+    #[test]
+    fn virtual_list_rows_stride_exactly_and_width_stays_pinned() {
+        // Rows render at exactly the declared height; the only gap is
+        // item_spacing.y, which egui adds itself. A taller declared
+        // height would inflate the scroll extent and strand a blank
+        // band below the last row.
+        let ctx = egui::Context::default();
+        let mut tops: Vec<f32> = Vec::new();
+        let mut rights: Vec<f32> = Vec::new();
+        let mut spacing_y = 0.0_f32;
+        for width in [640.0_f32, 640.0, 320.0, 320.0] {
+            tops.clear();
+            rights.clear();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 400.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        bounded_virtual_list_scroll(
+                            ui,
+                            "test-virtual-list",
+                            40.0,
+                            100,
+                            |ui, range| {
+                                spacing_y = ui.spacing().item_spacing.y;
+                                for i in range {
+                                    exact_height_row(ui, i, 40.0, |ui| {
+                                        tops.push(ui.max_rect().top());
+                                        rights.push(ui.max_rect().right());
+                                        ui.label(format!(
+                                            "Row {i} with a long name that truncates"
+                                        ));
+                                    });
+                                }
+                            },
+                        );
+                    });
+                },
+            );
+        }
+        // After shrinking, rows fit the narrow pane instead of keeping
+        // the width they had at 640px.
+        assert!(
+            rights.iter().all(|right| *right <= 320.0),
+            "rows escaped the shrunken pane: {rights:?}"
+        );
+        assert!(tops.len() > 5, "only {} rows laid out", tops.len());
+        for pair in tops.windows(2) {
+            let stride = pair[1] - pair[0];
+            assert!(
+                (stride - (40.0 + spacing_y)).abs() < 0.5,
+                "row stride {stride}, tops {tops:?}"
+            );
+        }
+        // The list fills the pane height: the last visible row starts
+        // within one stride of the bottom, not cut off above it.
+        let last_top = *tops.last().unwrap();
+        assert!(
+            last_top + 40.0 > 400.0 - (40.0 + spacing_y),
+            "list cut off above the bottom: last row top {last_top}"
         );
     }
 

@@ -49,6 +49,15 @@ fn frame(
     path: &Path,
     events: Vec<egui::Event>,
 ) -> (egui::FullOutput, Option<Action>) {
+    frame_sized(d, ctx, path, events, egui::vec2(1400., 950.))
+}
+fn frame_sized(
+    d: &mut Dashboard,
+    ctx: &egui::Context,
+    path: &Path,
+    events: Vec<egui::Event>,
+    size: egui::Vec2,
+) -> (egui::FullOutput, Option<Action>) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     loop {
         d.cache.get(path, ctx);
@@ -63,10 +72,7 @@ fn frame(
     let mut action = None;
     let out = ctx.run(
         egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                Pos2::ZERO,
-                egui::vec2(1400., 950.),
-            )),
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, size)),
             events,
             time: Some(ctx.input(|i| i.time) + 1.0 / 60.0),
             ..Default::default()
@@ -383,4 +389,173 @@ fn tools_sidebar_is_fixed_width_and_entries_fit() {
             );
         }
     }
+}
+
+#[test]
+fn food_and_garden_lists_fill_height_and_scroll_to_last_item() {
+    let root = fixture();
+    // Sixty long-named items in both modes, so the list must scroll
+    // and names must truncate instead of widening the pane.
+    let foods: Vec<Value> = (0..60)
+        .map(|i| {
+            serde_json::json!({
+                "tech": format!("Food{i}"),
+                "name": format!("Very long food item name number {i} that truncates"),
+                "food": 20, "water": 5, "growth_seconds": 5400,
+                "land": i % 2 == 0, "water_crop": i % 2 == 1,
+                "decomposes": true, "decay_rate": 0.01
+            })
+        })
+        .collect();
+    std::fs::write(
+        root.join("field-guide.json"),
+        serde_json::json!({"schema_version":1,"foods":foods,"resources":[],
+            "survival":{"food_per_second":0.04,"water_per_second":0.06,"decay_floor":-25}})
+        .to_string(),
+    )
+    .unwrap();
+    for (size, text_size) in [
+        (egui::vec2(1400., 950.), 18.0_f32),
+        (egui::vec2(900., 520.), 26.0),
+    ] {
+        for view in [View::Food, View::Garden] {
+            let ctx = egui::Context::default();
+            ctx.style_mut(|s| s.animation_time = 0.);
+            crate::apply_atlas_theme(&ctx, text_size);
+            let mut d = Dashboard {
+                manual_path: root.join("completion.json"),
+                ..Default::default()
+            };
+            d.view = view;
+            frame_sized(&mut d, &ctx, &root, vec![], size);
+            let (out, _) = frame_sized(&mut d, &ctx, &root, vec![], size);
+            // Nothing paints past the window width.
+            for shape in &out.shapes {
+                if let egui::Shape::Text(t) = &shape.shape {
+                    assert!(
+                        t.pos.x + t.galley.size().x <= size.x + 1.0,
+                        "{:?} escapes {size:?} at {text_size}pt",
+                        t.galley.text()
+                    );
+                }
+            }
+            // Cards stride evenly and the visible list reaches the
+            // bottom of the window instead of cutting off above it.
+            let mut cards: Vec<egui::Rect> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r)
+                        if (r.fill == crate::ui_polish::CARD_FILL
+                            || r.fill == crate::ui_polish::SELECTED_FILL)
+                            && r.rect.width() > 200.0
+                            && r.rect.width() < size.x * 0.75
+                            && r.rect.height() < 140.0 =>
+                    {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .collect();
+            cards.sort_by(|a, b| a.top().total_cmp(&b.top()));
+            cards.dedup_by(|a, b| (a.top() - b.top()).abs() < 1.0);
+            assert!(cards.len() > 2, "only {} cards at {size:?}", cards.len());
+            let stride = cards[1].top() - cards[0].top();
+            for pair in cards.windows(2) {
+                assert!(
+                    ((pair[1].top() - pair[0].top()) - stride).abs() < 1.0,
+                    "uneven card stride at {size:?} {text_size}pt: {cards:?}"
+                );
+                assert!(
+                    (pair[0].height() - (stride - crate::ui_polish::ITEM_SPACING.y)).abs() < 1.0,
+                    "card height {} vs stride {stride}",
+                    pair[0].height()
+                );
+            }
+            let last_bottom = cards.last().unwrap().bottom();
+            assert!(
+                last_bottom > size.y - stride,
+                "list cut off above the bottom at {size:?} {text_size}pt: \
+                 last card bottom {last_bottom}, window height {}",
+                size.y
+            );
+            // Clicking a card name still selects it inside the
+            // exact-height row.
+            let name_pos = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t)
+                        if t.galley
+                            .text()
+                            .starts_with("Very long food item name number 1") =>
+                    {
+                        Some(t.pos + egui::vec2(10., 5.))
+                    }
+                    _ => None,
+                })
+                .expect("second card name");
+            for pressed in [true, false] {
+                frame_sized(
+                    &mut d,
+                    &ctx,
+                    &root,
+                    vec![
+                        egui::Event::PointerMoved(name_pos),
+                        egui::Event::PointerButton {
+                            pos: name_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    size,
+                );
+            }
+            assert_eq!(d.selected, "Food1", "card click at {size:?} {text_size}pt");
+            // Scroll to the end: the final item is reachable and its
+            // card sits at the bottom with no blank band below it.
+            let hover = Pos2::new(cards[0].center().x, size.y * 0.6);
+            let mut out = out;
+            for _ in 0..6 {
+                out = frame_sized(
+                    &mut d,
+                    &ctx,
+                    &root,
+                    vec![
+                        egui::Event::PointerMoved(hover),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: egui::vec2(0., -4000.),
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    size,
+                )
+                .0;
+            }
+            let last_name = "Very long food item name number 59 that truncates";
+            let last_pos = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t)
+                        if t.galley
+                            .text()
+                            .starts_with("Very long food item name number 59") =>
+                    {
+                        Some(t.pos)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("last item {last_name} not reachable at {size:?}"));
+            assert!(
+                last_pos.y > size.y - stride * 2.0 && last_pos.y < size.y,
+                "last item at y={} in window height {} at {size:?} {text_size}pt",
+                last_pos.y,
+                size.y
+            );
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
