@@ -112,6 +112,15 @@
   </div>
   <p class="note">Latest release. <a href="https://github.com/testingstuffnallat/atlas/releases">All releases, including betas and checksums</a>.</p>
 
+  <div class="warning">
+    <p><strong>macOS:</strong> Atlas is not notarized by Apple, so macOS may
+    refuse to open it. If you downloaded it from here, move it to Applications
+    and run:</p>
+    <pre><code>xattr -dr com.apple.quarantine "/Applications/Atlas.app"</code></pre>
+    <p>That only removes the quarantine flag from your copy, it does not sign
+    the app.</p>
+  </div>
+  
   <figure>
     <img loading="lazy" decoding="async" src="screenshots/Map-Object.png" alt="Atlas map coloured by biome, with data box locations shown and one selected">
   </figure>
@@ -155,14 +164,6 @@
   map imports much faster, with terrain taking longer. Any other imports not
   selected on startup can be imported later. First setup needs internet, disk
   space and can take some time. After that, Atlas works offline.</p>
-  <div class="warning">
-    <p><strong>macOS:</strong> Atlas is not notarized by Apple, so macOS may
-    refuse to open it. If you downloaded it from here, move it to Applications
-    and run:</p>
-    <pre><code>xattr -dr com.apple.quarantine "/Applications/Atlas.app"</code></pre>
-    <p>That only removes the quarantine flag from your copy, it does not sign
-    the app.</p>
-  </div>
 
   <footer>
     <p>Source code, build instructions and documentation are on
