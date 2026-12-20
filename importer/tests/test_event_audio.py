@@ -163,6 +163,21 @@ class EventAudioTests(unittest.TestCase):
             self.assertEqual(out.read_bytes(), wav.read_bytes())
             cache.store("event:/silent", None)
             self.assertEqual(cache.lookup("event:/silent", out), (True, None))
+            # A silent cue is a negative result with a bounded TTL,
+            # not a permanent verdict.
+            import time as time_module
+
+            later = time_module.time() + audio.UNAVAILABLE_TTL_SECONDS + 1
+            self.assertEqual(
+                cache.lookup("event:/silent", out, now=later), (False, None)
+            )
+            # Legacy markers without a timestamp re-probe once.
+            for marker in (root / "cache").glob("*.json"):
+                record = json.loads(marker.read_text())
+                if record.get("unavailable"):
+                    record.pop("stored_at", None)
+                    marker.write_text(json.dumps(record))
+            self.assertEqual(cache.lookup("event:/silent", out), (False, None))
             self.assertEqual(cache.lookup("event:/missing", out), (False, None))
             # Corrupt cached audio is a miss, never served.
             cached = next((root / "cache").glob("*.wav"))

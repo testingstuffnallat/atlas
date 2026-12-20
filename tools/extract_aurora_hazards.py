@@ -7,17 +7,13 @@ AssetStudio procedure. No web, save simulation or game file modification.
 from pathlib import Path
 from game_layout import game_root, bundle_dir, find_bundle, dotnet
 import argparse, json, re, hashlib, math
+from dump_parse import numeric_scalar
 
 BASE = Path(__file__).resolve().parents[1]
 
 
 def scalar(text, key):
-    m = re.search(
-        r"^\s*(?:float|SInt32) " + re.escape(key) + r" = ([-\d.eE]+)", text, re.M
-    )
-    if not m:
-        raise ValueError(key)
-    return float(m.group(1))
+    return numeric_scalar(text, key, types=("float", "SInt32"), required=True)
 
 
 # Select by component fields as well as name: exports can contain duplicate or unrelated scripts.
@@ -55,13 +51,14 @@ def world_transform(file, transforms):
         t = transforms[t["m_Father"]["m_PathID"]]
         chain.append(t)
         matrix = local_matrix(t) @ matrix
-    assert [t["m_GameObject"]["Name"] for t in chain][-2:] == [
+    if not ([t["m_GameObject"]["Name"] for t in chain][-2:] == [
         "Aurora",
         "__LIGHTMAPPED_PREFAB__",
     ] or [t["m_GameObject"]["Name"] for t in chain] == [
         "Aurora",
         "__LIGHTMAPPED_PREFAB__",
-    ]
+    ]):
+        raise ValueError('Unexpected game data: [t["m_GameObject"]["Name"] for t in chain][-2:] == [\n        "Aurora",\n        "__LIGHTMAPPED_PREFAB__",\n    ] or [t["m_GameObject"]["Name"] for t in chain] == [\n        "Aurora",\n        "__LIGHTMAPPED_PREFAB__",\n    ]')
     return matrix[:3, 3].tolist(), [
         dict(
             name=t["m_GameObject"]["Name"],
@@ -113,7 +110,8 @@ def main():
         text = file.read_text(encoding="utf-8-sig")
         if re.search(r"m_GameObject\s+int m_FileID = 0\s+SInt64 m_PathID = 18\b", text):
             spawn_files.append(file)
-    assert len(spawn_files) == 1
+    if not (len(spawn_files) == 1):
+        raise ValueError('Unexpected game data: len(spawn_files) == 1')
     spawn = spawn_files[0].read_text(encoding="utf-8-sig")
     for value in [
         "usePrefabTransformAsLocal = False",
@@ -121,8 +119,10 @@ def main():
         "keepScale = True",
         "int m_FileID = 1\n\t\tSInt64 m_PathID = 656",
     ]:
-        assert value in spawn
-    assert prefab["m_Name"] == "RadiationDamage" and prefab["m_PathID"] == 656
+        if not (value in spawn):
+            raise ValueError('Unexpected game data: value in spawn')
+    if not (prefab["m_Name"] == "RadiationDamage" and prefab["m_PathID"] == 656):
+        raise ValueError('Unexpected game data: prefab["m_Name"] == "RadiationDamage" and prefab["m_PathID"] == 656')
     source = (BASE / "evidence/hazards-CrashedShipExploder.cs").read_text(
         encoding="utf-8-sig"
     )
@@ -131,7 +131,8 @@ def main():
         r"AddExplosion\(base.transform.position, timeMonitor.Get\(\), (\d+)f, (\d+)f",
         source,
     )
-    assert call and force
+    if not (call and force):
+        raise ValueError('Unexpected game data: call and force')
     bundle = find_bundle(a.game, "aurora.unity_")
     assembly = a.game / "Managed/Assembly-CSharp.dll"
     radiation = dict(

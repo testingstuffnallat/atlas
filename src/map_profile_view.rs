@@ -1,5 +1,5 @@
 //! Switch only terrain datasets; object catalogues and user selections remain shared.
-use crate::{Atlas, Metadata, classify_layer, egui, maps};
+use crate::{Atlas, MapLayer, Metadata, classify_layer, egui, maps};
 use std::path::Path;
 
 impl Atlas {
@@ -18,7 +18,7 @@ impl Atlas {
             .checked_mul(meta.height)
             .filter(|n| *n > 0 && *n <= 4096 * 4096)
             .ok_or("Unsupported map dimensions")?;
-        if meta.is_below_zero() != self.meta.is_below_zero()
+        if meta.game() != self.meta.game()
             || meta.origin != self.meta.origin
             || meta.world_size != self.meta.world_size
             || meta.biomes != self.meta.biomes
@@ -39,14 +39,14 @@ impl Atlas {
         let caves = maps::CaveIntervals::load_from(root, &meta)?;
         let mut views = maps::load_profile(ctx, &meta, &self.batches, &caves, &biomes, root)?;
         views.push(caves.view(ctx, &meta, &self.batches, self.cave_height));
-        if self.layer == 7 {
+        if self.layer == MapLayer::SmallCaves {
             views.push(caves.small_view(ctx, &meta, &self.batches, self.cave_step));
         }
         let crater = maps::crater_outline_from(&meta, &biomes);
         let classify = |position, tag: Option<&str>| {
             let layer = classify_layer(&meta, &self.batches, position, tag);
-            if layer == 1 && caves.small_group(&meta, position, tag).is_some() {
-                7
+            if layer == MapLayer::Surface && caves.small_group(&meta, position, tag).is_some() {
+                MapLayer::SmallCaves
             } else {
                 layer
             }

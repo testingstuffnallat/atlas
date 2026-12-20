@@ -230,7 +230,7 @@ def extract_rules(evidence_dir, prefab_data, built_components=None, base_source=
             "standard_cell_capacity": scalar(cell, "Battery", "_capacity"),
             "source": "Charger.Update; prefab chargeSpeed/slotDefinitions; standard cell prefab capacity",
         }
-    return {
+    rules = {
         "schema_version": 1,
         "integrity": {
             "initial_strength": constant(code("BaseHullStrength"), "InitialStrength"),
@@ -248,6 +248,34 @@ def extract_rules(evidence_dir, prefab_data, built_components=None, base_source=
             for p in sorted(evidence_dir.glob("*.cs"))
         },
     }
+    validate_rules(rules)
+    return rules
+
+
+def validate_rules(rules):
+    """Refuse empty placement/power rules instead of shipping them.
+
+    Individual unknown values stay null (see module docstring), but the
+    hull-strength tables and the energy section are the core of the
+    planner totals: if they could not be read from the game evidence,
+    every total would silently be wrong, so extraction must fail.
+    """
+    integrity = rules.get("integrity") if isinstance(rules, dict) else None
+    energy = rules.get("energy") if isinstance(rules, dict) else None
+    if (
+        not isinstance(rules, dict)
+        or rules.get("schema_version") != 1
+        or not isinstance(integrity, dict)
+        or not integrity.get("cell")
+        or not integrity.get("face")
+        or not isinstance(energy, dict)
+        or not energy
+    ):
+        raise ValueError(
+            "Base planner rules are empty or incomplete; refusing to "
+            "publish a catalog without placement/power rules"
+        )
+    return rules
 
 
 def partition_door_offsets(base):

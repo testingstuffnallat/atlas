@@ -3,6 +3,7 @@
 import argparse, hashlib, json, shutil, uuid
 from pathlib import Path
 import data_sections as sections
+from game_profile import legacy_profile
 
 
 # Edit a staged copy and repair media links before swapping directories; retain rollback on activation failure.
@@ -11,7 +12,7 @@ def delete(root, key):
     if not root.is_dir():
         return
     manifest = sections.read(root, "manifest.json", {})
-    owned = sections.files(key, manifest.get("game_id", "subnautica"))
+    owned = sections.files(key, legacy_profile(manifest.get("game_id")))
     ready = root.parent / (root.name + ".delete-" + uuid.uuid4().hex)
     backup = root.parent / (root.name + ".delete-backup-" + uuid.uuid4().hex)
     try:

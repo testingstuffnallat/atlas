@@ -2,6 +2,7 @@ import importlib.util
 from pathlib import Path
 import sys
 import tempfile
+import zipfile
 import unittest
 
 BASE = Path(__file__).resolve().parents[1]
@@ -62,11 +63,12 @@ class PackagingTests(unittest.TestCase):
                 "UnityEngine.dll",
             ):
                 (source / name).write_bytes(b"fixture")
-            resolved = p.prepare_terrain(str(source), None)
             # A Subnautica-only helper must not package: Below Zero terrain
-            # needs its own variant beside it.
+            # needs its own variant beside it. Both entry points refuse it.
             with self.assertRaisesRegex(p.SetupError, "Below Zero TerrainProbe"):
-                p.copy_terrain_helper(resolved, root / "package")
+                p.prepare_terrain(str(source), None)
+            with self.assertRaisesRegex(p.SetupError, "Below Zero TerrainProbe"):
+                p.copy_terrain_helper(source, root / "package")
 
     def test_below_zero_terrain_variant_excludes_game_dependencies(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -90,6 +92,77 @@ class PackagingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(p.SetupError):
                 p.prepare_terrain(tmp, None)
+
+    def _managed(self, root, name):
+        managed = root / name
+        managed.mkdir(parents=True)
+        for assembly in p.TERRAIN_BUILD_REFERENCES:
+            (managed / assembly).write_bytes(b"fixture")
+        return managed
+
+    def test_prepare_terrain_builds_both_variants_from_scratch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            commands = []
+
+            def fake_run(command, check):
+                commands.append(command)
+                output = Path(command[command.index("-o") + 1])
+                output.mkdir(parents=True, exist_ok=True)
+                for name in p.TERRAIN_HELPER_FILES + ("TerrainProbe.pdb",):
+                    (output / name).write_bytes(b"authored fixture")
+
+            published = p.prepare_terrain(
+                None,
+                str(self._managed(root, "Subnautica/Managed")),
+                str(self._managed(root, "SubnauticaZero/Managed")),
+                published_dir=root / "published",
+                run=fake_run,
+            )
+            self.assertEqual(len(commands), 2)
+            self.assertFalse(any("GameProfile" in arg for arg in commands[0]))
+            self.assertIn("-p:GameProfile=BelowZero", commands[1])
+            self.assertTrue(
+                commands[1][commands[1].index("-o") + 1].endswith("below-zero")
+            )
+            # Symbols from either build are stripped, never packaged.
+            self.assertEqual(list(published.rglob("*.pdb")), [])
+            p.copy_terrain_helper(published, root / "package")
+            self.assertEqual(
+                sorted(x.name for x in (root / "package/below-zero").iterdir()),
+                sorted(p.TERRAIN_HELPER_FILES),
+            )
+
+    def test_prepare_terrain_reports_missing_below_zero_before_building(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            commands = []
+            with self.assertRaisesRegex(p.SetupError, "--below-zero-managed"):
+                p.prepare_terrain(
+                    None,
+                    str(self._managed(root, "Subnautica/Managed")),
+                    None,
+                    published_dir=root / "published",
+                    run=lambda command, check: commands.append(command),
+                )
+            self.assertEqual(commands, [])
+
+    def test_packaged_readme_is_root_readme_with_absolute_screenshots(self):
+        text = p.packaged_readme()
+        self.assertIn(
+            "https://github.com/testingstuffnallat/atlas/releases/latest/download/",
+            text,
+        )
+        self.assertNotIn("atlas-downloads", text)
+        self.assertNotIn('src="docs/screenshots/', text)
+        self.assertIn(
+            "https://raw.githubusercontent.com/testingstuffnallat/atlas/main/"
+            "docs/screenshots/Map-Object.png",
+            text,
+        )
+        # Links to files that ship beside the packaged README stay relative.
+        self.assertIn("](docs/BASE_BUILDING_RULES.md)", text)
+        self.assertFalse((p.ROOT / "distribution/PUBLIC_README.md").exists())
 
     def test_rejects_embedded_game_dataset(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -125,6 +198,76 @@ class PackagingTests(unittest.TestCase):
                 [str(f.relative_to(root / "out")) for f in (root / "out").rglob("*")],
                 ["authored.py"],
             )
+
+    def test_audit_is_case_insensitive_and_catalog_derived(self):
+        for relative in [
+            "Metadata.json",
+            "depth-surface.BIN",
+            "ASSEMBLY-CSHARP.DLL",
+            "UnityEngine.PhysicsModule.dll",
+            # Catalog-owned names the old hand list missed:
+            "base-planner-models/model.json",
+            "crafting-icons/icon.json",
+            "CellsCache/batch.bin",
+            # Only the bundled Python runtime may carry images:
+            "runtime/map.png",
+            "resources/runtime/encyclopedia.png",
+        ]:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"fixture")
+                with self.assertRaises(p.SetupError, msg=relative):
+                    p.audit_tree(Path(tmp))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "resources/runtime/python/lib/icon.png"
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"fixture")
+            p.audit_tree(Path(tmp))
+
+    def test_audit_scans_helpers_and_archive_members_for_sentinels(self):
+        sentinel = p.BINARY_SENTINELS[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "SchemaProbe.dll").write_bytes(b"x" + sentinel)
+            with self.assertRaises(p.SetupError):
+                p.audit_tree(Path(tmp))
+        with tempfile.TemporaryDirectory() as tmp:
+            with zipfile.ZipFile(Path(tmp) / "source.zip", "w") as archive:
+                archive.writestr("crate/data.json", sentinel)
+            with self.assertRaises(p.SetupError):
+                p.audit_tree(Path(tmp))
+        # Authored source may contain the literal (fixtures, audit code).
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "maps.rs").write_bytes(sentinel)
+            report = p.audit_tree(Path(tmp))
+            self.assertFalse(report["game_data_present"])
+
+    def test_native_package_excludes_maintainer_only_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            for folder in ["tools", "importer", "distribution", "assets", "docs"]:
+                p.copy_sources(p.ROOT / folder, out / folder, native=True)
+            files = {
+                str(f.relative_to(out)) for f in out.rglob("*") if f.is_file()
+            }
+            for excluded in [
+                "docs/BELOW_ZERO_SUPPORT.md",
+                "docs/MAINTAINERS.md",
+                "assets/base-plan-benchmark.json",
+                "distribution/package_release.py",
+            ]:
+                self.assertNotIn(excluded, files)
+            self.assertFalse(
+                any(f.startswith("distribution/licenses/") for f in files)
+            )
+            for kept in [
+                "distribution/bootstrap_tools.py",
+                "distribution/tool-catalog.json",
+                "docs/BASE_BUILDING_RULES.md",
+                "assets/atlas-icon.png",
+            ]:
+                self.assertIn(kept, files)
+            p.audit_tree(out)
 
 
 if __name__ == "__main__":

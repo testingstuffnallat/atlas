@@ -3,28 +3,10 @@
 from pathlib import Path
 from game_layout import game_root, bundle_dir, find_bundle, dotnet
 import json, subprocess, collections, struct, os
-from game_world import BZ_SMALL_CAVES, bz_small_group
+from game_world import bz_small_group
+from game_profile import profile_from_metadata
 
 BASE = Path(__file__).resolve().parents[1]
-NAMES = [
-    "Grand Reef Deep",
-    "Sparse Reef Deep",
-    "Safe Shallows Caves",
-    "Kelp Forest Caves",
-    "Grassy Plateaus Caves",
-    "Mushroom Forest Caves",
-    "Bulb Zone Caves",
-    "Underwater Islands Caves",
-    "Grand Reef Caves",
-    "Sparse Reef Caves",
-    "Blood Kelp Caves",
-    "Mountains Caves",
-    "Mountain Island Caves",
-    "Dunes Caves",
-    "Sea Treader Caves",
-]
-
-
 # Normalize authored biome tags into the named small-cave groups presented by the UI.
 def group(name):
     n = name.lower()
@@ -67,9 +49,9 @@ if __name__ == "__main__":
         else BASE / "data/metadata.json"
     )
     metadata = json.loads(metadata_path.read_text(encoding="utf-8-sig"))
-    below_zero = metadata.get("game_id") == "below-zero"
-    selected_group = bz_small_group if below_zero else group
-    selected_names = BZ_SMALL_CAVES if below_zero else NAMES
+    profile = profile_from_metadata(metadata)
+    selected_group = bz_small_group if profile.small_cave_grouping == "generic" else group
+    selected_names = list(profile.small_cave_names)
     temporary = BASE / "work/small-cave-slot-groups.tsv"
     temporary.write_text(
         "".join(
@@ -81,7 +63,7 @@ if __name__ == "__main__":
     tags = BASE / "work/small-cave-batches.tsv"
     tags.write_text(
         "".join(
-            f"{' '.join(map(str, b['batch']))} {0 if below_zero else 1 if b['biome'].lower() == 'deepgrandreef' else 255 if b['layer'] else 0}\n"
+            f"{' '.join(map(str, b['batch']))} {1 if profile.grand_reef_deep_tag and b['biome'].lower() == 'deepgrandreef' else 255 if profile.grand_reef_deep_tag and b['layer'] else 0}\n"
             for b in json.loads(
                 (BASE / "data/cave-batches.json").read_text(encoding="utf-8-sig")
             )
@@ -109,7 +91,7 @@ if __name__ == "__main__":
         [str(binary), str(BASE / "data"), str(temporary), str(tags)],
         check=True,
         env=dict(
-            os.environ, ATLAS_CAVE_GROUPING="generic" if below_zero else "subnautica"
+            os.environ, ATLAS_CAVE_GROUPING=profile.small_cave_grouping
         ),
     )
     counts = collections.Counter((BASE / "data/small-cave-groups.bin").read_bytes())

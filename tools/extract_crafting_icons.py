@@ -15,7 +15,7 @@ import struct
 import xml.etree.ElementTree as ET
 from PIL import Image
 from addressables_catalog import load as load_catalog
-from asset_export_cache import ExportCache, managed_fingerprint
+from asset_export_cache import ExportCache
 from fs_utils import ensure_dir
 
 
@@ -178,7 +178,6 @@ def main():
         config["dotnet"],
         config["assetstudio"],
         a.game / "Managed",
-        extra_fingerprint=managed_fingerprint(a.game / "Managed"),
     )
     cache.export(
         stages,

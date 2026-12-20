@@ -297,3 +297,52 @@ impl Planner {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rules::Placement;
+
+    fn placement(id: u64) -> Placement {
+        Placement {
+            id,
+            tech: "BaseRoom".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn content_changed_ignores_identical_plans_and_detects_each_field() {
+        let base = Plan::default();
+        assert!(!content_changed(&base, &base.clone()));
+
+        let mut changed = base.clone();
+        changed.placements.push(placement(1));
+        assert!(content_changed(&base, &changed));
+
+        let mut changed = base.clone();
+        changed.depth = 100.0;
+        assert!(content_changed(&base, &changed));
+
+        let mut changed = base.clone();
+        changed.daylight = 0.5;
+        assert!(content_changed(&base, &changed));
+
+        let mut changed = base.clone();
+        changed.base_names.insert(1, "Home".into());
+        assert!(content_changed(&base, &changed));
+
+        let mut changed = base.clone();
+        changed.gathered.insert("Titanium".into());
+        assert!(content_changed(&base, &changed));
+    }
+
+    #[test]
+    fn history_defaults_empty_and_bounds_are_named() {
+        let history = History::default();
+        assert!(history.undo.is_empty());
+        assert!(history.redo.is_empty());
+        assert!(history.clipboard.is_none());
+        assert_eq!(HISTORY_LIMIT, 100);
+    }
+}

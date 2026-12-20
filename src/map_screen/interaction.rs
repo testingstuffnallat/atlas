@@ -1,5 +1,21 @@
 //! Map panels, picking and interactive rendering.
 use super::*;
+pub(crate) fn derive_map_layer(
+    small_caves: bool,
+    biome_step: MapLayer,
+    cave_step: usize,
+    small_cave_count: usize,
+) -> MapLayer {
+    if small_caves {
+        if cave_step == small_cave_count {
+            MapLayer::HeightSlice
+        } else {
+            MapLayer::SmallCaves
+        }
+    } else {
+        MapLayer::from_index(biome_step.index().clamp(1, 5)).unwrap_or(MapLayer::Surface)
+    }
+}
 impl Atlas {
     pub(crate) fn interface(&mut self, ctx: &egui::Context) {
         self.interface_shared(ctx, None);
@@ -18,14 +34,19 @@ impl Atlas {
         view: Option<(&mut map3d::Viewer, &eframe::Frame)>,
         mut terrain_view: Option<(&mut map3d::Viewer, &eframe::Frame)>,
     ) -> bool {
-        if self.aurora_visible && self.aurora_texture && self.layer <= 1 {
+        if self.object_renders_enabled
+            && self.aurora_visible
+            && self.aurora_texture
+            && self.layer.is_surface_or_land()
+        {
             self.aurora_models.ensure(ctx, self.aurora_exploded);
         }
-        if self.alien_bases
-            || self.degasi_bases
-            || self.render_wrecks
-            || self.render_lifepods
-            || self.render_props
+        if self.object_renders_enabled
+            && (self.alien_bases
+                || self.degasi_bases
+                || self.render_wrecks
+                || self.render_lifepods
+                || self.render_props)
         {
             self.base_models.poll(ctx);
             let ids: Vec<_> = self
@@ -113,9 +134,9 @@ impl Atlas {
                                             }
                                             ui.selectable_value(&mut self.cave_step, names.len(), "Height Slice");
                                         }).response.on_hover_text("Named cave outlines combine game meshes with authored cave/deep spawn tags. Boundaries outside directly tagged batches are sampled estimates. Height slice separates overlapping spaces.");
-                                    self.layer = if self.cave_step == names.len() { 6 } else { 7 };
-                                    if self.layer == 7
-                                        && (old_layer != 7
+                                    self.layer = derive_map_layer(true, self.biome_step, self.cave_step, names.len());
+                                    if self.layer == MapLayer::SmallCaves
+                                        && (old_layer != MapLayer::SmallCaves
                                             || old_mode != self.small_caves
                                             || old_cave != self.cave_step)
                                     {
@@ -128,49 +149,57 @@ impl Atlas {
                                         if self.maps.len() == 7 {
                                             self.maps.push(view);
                                         } else {
-                                            self.maps[7] = view;
+                                            self.maps[MapLayer::SmallCaves.index()] = view;
                                         }
                                     }
                                 } else {
-                                    // Surface includes land; preserve the dataset indices for caves.
-                                    self.biome_step = self.biome_step.clamp(1, 5);
+                                    // Surface includes land. The slider is
+                                    // numeric; the step itself is a layer.
+                                    let mut step = self.biome_step.index().clamp(1, 5);
+                                    self.biome_step =
+                                        derive_map_layer(false, self.biome_step, self.cave_step, 0);
                                     ui.horizontal_wrapped(|ui| {
                                         ui.strong(self.meta.layer_name(self.biome_step));
-                                        ui.weak(format!(
-                                            "layer {} of 5",
-                                            self.biome_step
-                                        ));
+                                        ui.weak(format!("layer {step} of 5"));
                                     });
                                     crate::ui_polish::slider(
                                         ui,
-                                        egui::Slider::new(&mut self.biome_step, 1..=5)
+                                        egui::Slider::new(&mut step, 1..=5)
                                             .integer()
                                             .step_by(1.0)
                                             .show_value(false),
                                         "",
                                         "",
                                     );
-                                    self.layer = self.biome_step;
+                                    self.biome_step = MapLayer::from_index(step)
+                                        .unwrap_or(MapLayer::Surface);
+                                    self.layer = derive_map_layer(
+                                        false,
+                                        self.biome_step,
+                                        self.cave_step,
+                                        0,
+                                    );
                                 }
                                 let view_changed = old_layer != self.layer
                                     || old_mode != self.small_caves
                                     || old_cave != self.cave_step;
-                                if self.layer == 6 {
+                                if self.layer == MapLayer::HeightSlice {
+                                    let cave_y_sample = format!("{} m", MAP_DEPTH_MIN_Y as i32);
                                     let changed = crate::ui_polish::slider(
                                         ui,
                                         egui::Slider::new(
                                             &mut self.cave_height,
-                                            -2200.0..=150.0,
+                                            MAP_DEPTH_MIN_Y..=CAVE_HEIGHT_MAX_Y,
                                         )
                                         .step_by(5.0)
                                         .text("Cave Y")
                                         .suffix(" m"),
                                         "Cave Y",
-                                        "-2200 m",
+                                        &cave_y_sample,
                                     )
                                     .changed();
                                     if changed || view_changed {
-                                        self.maps[6] = self.cave_intervals.view(
+                                        self.maps[MapLayer::HeightSlice.index()] = self.cave_intervals.view(
                                             ctx,
                                             &self.meta,
                                             &self.batches,
@@ -181,8 +210,8 @@ impl Atlas {
                                         self.reset_map_selection();
                                     }
                                 } else if view_changed {
-                                    self.min_y = -2200.0;
-                                    self.max_y = 200.0;
+                                    self.min_y = MAP_DEPTH_MIN_Y;
+                                    self.max_y = MAP_DEPTH_MAX_Y;
                                 }
                                 if view_changed {
                                     self.reset_map_selection();
@@ -195,7 +224,7 @@ impl Atlas {
                                     let terrain = ui.add_enabled(available, egui::Checkbox::new(&mut self.terrain_colours, "Terrain Textures"));
                                     toggles_changed |= terrain.changed();
                                     if available { terrain.on_hover_text("Show the game's ground textures in both maps."); } else { terrain.on_disabled_hover_text("Import Terrain textures in Import data."); }
-                                    if !self.meta.is_below_zero() { ui.checkbox(&mut self.render_floating_island, "Render Floating Island"); }
+                                    if self.meta.capabilities().floating_island { ui.checkbox(&mut self.render_floating_island, "Render Floating Island"); }
                                     toggles_changed |= ui.checkbox(&mut self.terrain_lod, "Distance-Based Terrain LOD")
                                         .on_hover_text("Turn off to load and render every tile at the selected import’s full detail in both maps. This can use substantially more memory and take longer to load.")
                                         .changed();
@@ -203,7 +232,7 @@ impl Atlas {
                                         crate::runtime_log::event("map.toggles", || {
                                             serde_json::json!({
                                                 "root": self.map_data_root.display().to_string(),
-                                                "layer": self.layer,
+                                                "layer": self.layer.index(),
                                                 "depth_view": self.depth_view,
                                                 "biome_map": self.biome_map,
                                                 "terrain_colours": self.terrain_colours,
@@ -235,6 +264,11 @@ impl Atlas {
                                     {
                                         self.marker_grid = 0.0;
                                     }
+                                    ui.checkbox(&mut self.group_list, "Group Object List");
+                                    self.dirty |= ui
+                                        .checkbox(&mut self.landmarks, "Landmarks")
+                                        .changed();
+                                    ui.checkbox(&mut self.hover_tooltip, "Hover Tooltip");
                                 });
                                 if self.object_renders_enabled {
                                   ui.collapsing("Object Renders", |ui| {
@@ -245,7 +279,7 @@ impl Atlas {
                                     if (self.alien_bases||self.degasi_bases)&&!storage::data_dir().join("base-models/index.json").is_file(){ui.weak("Import Alien and Degasi base models in Import data.");}
                                     if let Some(error)=&self.base_models.error {ui.weak(error);}
                                     if self.base_models.records().iter().any(|r| r.dataset=="base-models" && r.material_version<3) {ui.weak("Replace Alien and Degasi base models in Import data to refresh geometry and 2D projections.");}
-                                    ui.checkbox(&mut self.aurora_texture,"Aurora Model Textures");
+                                    if self.meta.capabilities().aurora { ui.checkbox(&mut self.aurora_texture,"Aurora Model Textures"); }
                                     ui.checkbox(&mut self.render_wrecks, "Wrecks");
                                     ui.checkbox(&mut self.render_lifepods, "Lifepods");
                                     ui.checkbox(&mut self.render_props, "Static Props");
@@ -254,7 +288,7 @@ impl Atlas {
                                 });
                                 }
                                 ui.collapsing("Overlays", |ui| {
-                                    if !self.meta.is_below_zero() {
+                                    if self.meta.capabilities().aurora {
                                     ui.checkbox(&mut self.aurora_visible, "Aurora");
                                     if self.aurora_visible
                                         && !self.aurora_shape.intact_polygons.is_empty()
@@ -283,8 +317,8 @@ impl Atlas {
                                         });
                                     }
                                     }
-                                    ui.checkbox(&mut self.crater_outline, if self.meta.is_below_zero() { "Outline World Edge" } else { "Outline Crater" });
-                                    if !self.meta.is_below_zero() {
+                                    ui.checkbox(&mut self.crater_outline, self.meta.capabilities().world_edge_label);
+                                    if self.meta.capabilities().lifepod_start {
                                     ui.checkbox(&mut self.start_area, "Lifepod 5 start area");
                                     self.dirty |= ui
                                         .checkbox(&mut self.lifepods, "Wrecked Lifepods")
@@ -358,12 +392,19 @@ impl Atlas {
                                 }
                                 self.object_categories_expand = None;
                                 ui.weak(format!("{matching_types} matching object types"));
+                                if self.meta.capabilities().save_files {
                                 ui.collapsing("Unfilled Possible Slots", |ui| {
                                     ui.add_enabled_ui(self.save.is_some(), |ui| { let slots = ui.checkbox(&mut self.save_slots, "Show saved slot locations"); if self.save.is_none() { slots.on_disabled_hover_text("Load a save in Saves first."); } });
                                     if let Some(save) = &self.save { ui.label(format!("{} cached possible slots", crate::format::grouped(save["slots"].as_array().map_or(0, Vec::len)))); }
                                 });
+                                }
                             },
                         );
+                        // No Save Data section at all where save files
+                        // are not supported: a permanently disabled
+                        // section telling the user to load a save in a
+                        // tab that does not exist is a dead end.
+                        if self.meta.capabilities().save_files {
                         crate::ui_polish::resizable_section_enabled(
                             ui, "map-save-data", "Save Data", crate::ui_polish::SECTION_HEIGHT_MD, crate::ui_polish::SECTION_MIN_HEIGHT, false, None,
                             self.save.is_some(),
@@ -416,6 +457,7 @@ impl Atlas {
                             });
                             },
                         );
+                        }
                 });
             });
         egui::SidePanel::right("inspector")
@@ -463,10 +505,12 @@ impl Atlas {
                             for k in Kind::ALL {
                                 ui.colored_label(kind_color(k), k.label());
                             }
-                            ui.colored_label(
-                                map_category::LIFEPOD,
-                                "Lifepod 5 possible start area",
-                            );
+                            if self.meta.capabilities().lifepod_start {
+                                ui.colored_label(
+                                    map_category::LIFEPOD,
+                                    "Lifepod 5 possible start area",
+                                );
+                            }
                             ui.colored_label(crate::overlays::ARCH_COLOR, "Alien arches and links");
                             ui.colored_label(crate::overlays::BRINE_COLOR, "Acidic brine");
                             ui.colored_label(crate::overlays::BLUE_BRINE_COLOR, "Non-acidic brine");
@@ -488,7 +532,8 @@ impl Atlas {
                         false,
                         None,
                         |ui| {
-                            for (i, name) in self.maps[self.layer].names.iter().enumerate() {
+                            for (i, name) in self.maps[self.layer.index()].names.iter().enumerate()
+                            {
                                 ui.colored_label(color(i), name);
                             }
                         },
@@ -558,7 +603,12 @@ impl Atlas {
                     .hover_pos()
                     .and_then(|pos| {
                         let p = unproject([(pos - mid).x, (pos - mid).y], self.center, scale);
-                        region_at(&self.meta, &self.maps[self.layer].regions, p[0], p[1])
+                        region_at(
+                            &self.meta,
+                            &self.maps[self.layer.index()].regions,
+                            p[0],
+                            p[1],
+                        )
                     })
                     .filter(|r| Some(*r) != self.selected_biome);
                 if hovered != self.hover_biome {
@@ -573,12 +623,13 @@ impl Atlas {
                 self.update_floating_island_depth(ctx);
                 let image = if self.depth_view {
                     Some(if self.biome_map {
-                        self.maps[self.layer].depth.id()
+                        self.maps[self.layer.index()].depth.id()
                     } else {
-                        self.maps[self.layer].neutral_depth(ctx, &self.meta)
+                        self.maps[self.layer.index()].neutral_depth(ctx, &self.meta)
                     })
                 } else {
-                    self.biome_map.then(|| self.maps[self.layer].biome.id())
+                    self.biome_map
+                        .then(|| self.maps[self.layer.index()].biome.id())
                 };
                 let textured = self.terrain_colours
                     && terrain_view.as_mut().is_some_and(|(viewer, frame)| {
@@ -592,7 +643,7 @@ impl Atlas {
                         Color32::WHITE,
                     );
                 }
-                for segment in self.maps[self.layer]
+                for segment in self.maps[self.layer.index()]
                     .borders
                     .iter()
                     .filter(|_| self.biome_borders)
@@ -629,7 +680,7 @@ impl Atlas {
                         Color32::WHITE,
                     );
                 }
-                if self.start_area && self.layer == 1 {
+                if self.start_area && self.layer == MapLayer::Surface {
                     painter.image(
                         self.start_texture.id(),
                         Rect::from_min_max(screen(minx, maxz), screen(maxx, minz)),
@@ -643,15 +694,16 @@ impl Atlas {
                     screen,
                     scale,
                     &self.meta,
-                    &self.maps[self.layer],
+                    &self.maps[self.layer.index()],
                     self.layer,
                     &self.objects,
                     &self.slots,
                 );
                 self.overlays.marker_scale = self.marker_scale;
                 self.overlays.paint(&painter, screen, scale, self.layer);
-                if self.aurora_visible && self.layer <= 1 {
-                    let textured = self.aurora_texture
+                if self.aurora_visible && self.layer.is_surface_or_land() {
+                    let textured = self.object_renders_enabled
+                        && self.aurora_texture
                         && self
                             .aurora_models
                             .paint(&painter, self.aurora_exploded, screen);
@@ -717,7 +769,7 @@ impl Atlas {
                     mouse,
                     (self.layer, [self.min_y, self.max_y]),
                     &self.visited,
-                    |p| self.layer < 6 || self.in_layer(p, self.layer, None),
+                    |p| !self.layer.is_major() || self.in_layer(p, self.layer, None),
                 );
                 let mut nearest: Option<(f32, Pick)> =
                     site_nearest.map(|(d, i)| (d, Pick::Site(i)));
@@ -911,7 +963,12 @@ impl Atlas {
                     && let Some(mouse) = mouse
                 {
                     let p = unproject([(mouse - mid).x, (mouse - mid).y], self.center, scale);
-                    let region = region_at(&self.meta, &self.maps[self.layer].regions, p[0], p[1]);
+                    let region = region_at(
+                        &self.meta,
+                        &self.maps[self.layer.index()].regions,
+                        p[0],
+                        p[1],
+                    );
                     let slot = self
                         .draw_slots
                         .iter()
@@ -925,7 +982,7 @@ impl Atlas {
                     response.clone().on_hover_ui_at_pointer(|ui| {
                         ui.heading(
                             region
-                                .map(|r| self.maps[self.layer].names[r].as_str())
+                                .map(|r| self.maps[self.layer.index()].names[r].as_str())
                                 .unwrap_or("No biome at this point"),
                         );
                         if let Some((_, Pick::Site(i))) = nearest {
@@ -973,7 +1030,7 @@ impl Atlas {
                     if let Some(mouse) = mouse {
                         let xz = unproject([(mouse - mid).x, (mouse - mid).y], self.center, scale);
                         let y = map_index(&self.meta, xz[0], xz[1])
-                            .and_then(|i| self.maps[self.layer].heights.get(i))
+                            .and_then(|i| self.maps[self.layer.index()].heights.get(i))
                             .copied()
                             .filter(|v| v.is_finite())
                             .unwrap_or(0.);
@@ -984,7 +1041,7 @@ impl Atlas {
                     if let Some(mouse) = mouse {
                         let xz = unproject([(mouse - mid).x, (mouse - mid).y], self.center, scale);
                         let height = map_index(&self.meta, xz[0], xz[1])
-                            .and_then(|i| self.maps[self.layer].heights.get(i))
+                            .and_then(|i| self.maps[self.layer.index()].heights.get(i))
                             .copied()
                             .filter(|h| h.is_finite())
                             .unwrap_or(0.);
@@ -1010,8 +1067,12 @@ impl Atlas {
                     }
                     if let Some(mouse) = mouse {
                         let pos = unproject([(mouse - mid).x, (mouse - mid).y], self.center, scale);
-                        let region =
-                            region_at(&self.meta, &self.maps[self.layer].regions, pos[0], pos[1]);
+                        let region = region_at(
+                            &self.meta,
+                            &self.maps[self.layer.index()].regions,
+                            pos[0],
+                            pos[1],
+                        );
                         self.select_biome(ctx, region);
                     }
                     ctx.request_repaint();
@@ -1170,7 +1231,7 @@ impl Atlas {
                         font.clone(),
                     );
                     if let Some(h) = map_index(&self.meta, p[0], p[1])
-                        .map(|i| self.maps[self.layer].heights[i])
+                        .map(|i| self.maps[self.layer.index()].heights[i])
                         .filter(|h| h.is_finite())
                     {
                         let label = if h > 0.0 {
@@ -1233,5 +1294,48 @@ impl Atlas {
             });
         });
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::derive_map_layer;
+    use crate::MapLayer;
+
+    #[test]
+    fn biome_mode_clamps_step_into_dataset_layers() {
+        assert_eq!(derive_map_layer(false, MapLayer::Surface, 0, 0).index(), 1);
+        assert_eq!(
+            derive_map_layer(false, MapLayer::from_index(3).unwrap(), 0, 0).index(),
+            3
+        );
+        assert_eq!(
+            derive_map_layer(false, MapLayer::from_index(5).unwrap(), 0, 0).index(),
+            5
+        );
+        assert_eq!(
+            derive_map_layer(false, MapLayer::SmallCaves, 0, 0).index(),
+            5
+        );
+    }
+
+    #[test]
+    fn small_caves_mode_uses_named_layer_then_height_slice() {
+        assert_eq!(
+            derive_map_layer(true, MapLayer::Surface, 0, 10),
+            MapLayer::SmallCaves
+        );
+        assert_eq!(
+            derive_map_layer(true, MapLayer::Surface, 9, 10),
+            MapLayer::SmallCaves
+        );
+        assert_eq!(
+            derive_map_layer(true, MapLayer::Surface, 10, 10),
+            MapLayer::HeightSlice
+        );
+        assert_eq!(
+            derive_map_layer(true, MapLayer::Surface, 0, 0),
+            MapLayer::HeightSlice
+        );
     }
 }

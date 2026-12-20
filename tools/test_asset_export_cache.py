@@ -11,7 +11,14 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from asset_export_cache import ExportCache, _manifest, _stat_fingerprint, _unique_dir
+from asset_export_cache import (
+    ExportCache,
+    _manifest,
+    _stat_fingerprint,
+    _unique_dir,
+    cache_key,
+    managed_fingerprint,
+)
 
 
 def fake_assetstudio(calls, ambiguous=False, layout=None):
@@ -365,6 +372,45 @@ class BatchSplitSalvageTests(unittest.TestCase):
         self.assertEqual(len(calls), 4)
         self.assertFalse(cache._batching)
         self.assertTrue(any("no assets.xml" in m for m in messages), messages)
+
+class LoadAllKeyTests(unittest.TestCase):
+    def test_load_all_keys_siblings_and_catalog_only_when_load_all(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            bundles = root / "aa/StandaloneWindows64"
+            bundles.mkdir(parents=True)
+            source = bundles / "alpha.prefab_abc.bundle"
+            source.write_bytes(b"alpha")
+            sibling = bundles / "beta.bundle"
+            sibling.write_bytes(b"beta")
+            (root / "aa/catalog.json").write_text("{}")
+            load_all = ["-m", "dump", "--load-all"]
+            plain = ["-m", "dump"]
+            before = cache_key(source, load_all)
+            plain_before = cache_key(source, plain)
+            sibling.write_bytes(b"beta-updated")
+            self.assertNotEqual(cache_key(source, load_all), before)
+            self.assertEqual(cache_key(source, plain), plain_before)
+            before = cache_key(source, load_all)
+            (root / "aa/catalog.json").write_text('{"changed": true}')
+            self.assertNotEqual(cache_key(source, load_all), before)
+            # resources.assets beside a scene source is a sibling too.
+            scene = root / "level1"
+            scene.write_bytes(b"scene")
+            (root / "resources.assets").write_bytes(b"res")
+            scene_key = cache_key(scene, load_all)
+            (root / "resources.assets").write_bytes(b"res-updated")
+            self.assertNotEqual(cache_key(scene, load_all), scene_key)
+
+    def test_managed_fingerprint_covers_every_dll(self):
+        with tempfile.TemporaryDirectory() as t:
+            managed = Path(t)
+            (managed / "Assembly-CSharp.dll").write_bytes(b"a")
+            (managed / "FMODUnity.dll").write_bytes(b"b")
+            before = managed_fingerprint(managed)
+            (managed / "FMODUnity.dll").write_bytes(b"b-updated")
+            self.assertNotEqual(managed_fingerprint(managed), before)
+
 
 if __name__ == "__main__":
     unittest.main()

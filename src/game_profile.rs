@@ -1,44 +1,17 @@
 //! Active game identity. Screens are replaced in the same viewport on a profile switch.
-use std::path::{Path, PathBuf};
+//!
+//! The game type and its capability model live in `atlas_core` so
+//! imported-data validation and the GUI read the same definitions;
+//! this module only owns which game is active and the switcher UI.
+use std::path::PathBuf;
 use std::sync::{
     OnceLock,
     atomic::{AtomicU8, Ordering},
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Game {
-    #[default]
-    Subnautica,
-    BelowZero,
-}
-impl Game {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Subnautica => "Subnautica",
-            Self::BelowZero => "Below Zero",
-        }
-    }
-    pub fn id(self) -> &'static str {
-        match self {
-            Self::Subnautica => "subnautica",
-            Self::BelowZero => "below-zero",
-        }
-    }
-    pub fn state_at(self, home: &Path) -> PathBuf {
-        match self {
-            Self::Subnautica => home.to_owned(),
-            Self::BelowZero => home.join("games/below-zero"),
-        }
-    }
-    pub fn storage_file(self) -> &'static str {
-        match self {
-            Self::Subnautica => "storage.json",
-            Self::BelowZero => "storage-below-zero.json",
-        }
-    }
-}
-fn read(home: &Path) -> Game {
+pub use atlas_core::{Capabilities, Game};
+
+fn read(home: &std::path::Path) -> Game {
     std::fs::read(home.join("active-game.json"))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
@@ -46,18 +19,20 @@ fn read(home: &Path) -> Game {
 }
 fn selection() -> &'static AtomicU8 {
     static GAME: OnceLock<AtomicU8> = OnceLock::new();
-    GAME.get_or_init(|| AtomicU8::new(read(&crate::setup::app_dir()) as u8))
+    GAME.get_or_init(|| AtomicU8::new(read(&crate::setup::app_dir()).index() as u8))
 }
 pub fn active() -> Game {
-    if selection().load(Ordering::Acquire) == Game::BelowZero as u8 {
-        Game::BelowZero
-    } else {
-        Game::Subnautica
-    }
+    Game::ALL
+        .into_iter()
+        .find(|game| game.index() as u8 == selection().load(Ordering::Acquire))
+        .unwrap_or_default()
+}
+pub fn capabilities() -> Capabilities {
+    active().capabilities()
 }
 pub fn activate(game: Game) {
-    selection().store(game as u8, Ordering::Release);
-    atlas_core::assets::select_profile(game == Game::BelowZero);
+    selection().store(game.index() as u8, Ordering::Release);
+    atlas_core::assets::select_profile(game);
 }
 pub fn state_dir() -> PathBuf {
     active().state_at(&crate::setup::app_dir())
@@ -219,10 +194,7 @@ pub fn switch_ui(
                         painter.text(
                             rect.center(),
                             egui::Align2::CENTER_CENTER,
-                            match game {
-                                Game::Subnautica => "SN",
-                                Game::BelowZero => "BZ",
-                            },
+                            game.short_label(),
                             egui::FontId::proportional(15.0),
                             text_color,
                         );
@@ -299,14 +271,16 @@ fn draw_import_glyph(painter: &eframe::egui::Painter, rect: eframe::egui::Rect, 
     painter.line_segment([tray.left_bottom(), tray.right_bottom()], stroke);
     painter.line_segment([tray.right_bottom(), tray.right_top()], stroke);
 }
-/// Unlabelled caches belong to the legacy original-game format only.
+/// Unlabelled caches belong to the legacy original-game format only;
+/// an unknown game id is rejected rather than treated as Subnautica.
 pub fn validate_manifest(value: &serde_json::Value, game: Game) -> Result<(), String> {
-    let id = value["game_id"].as_str().unwrap_or("subnautica");
-    if id == game.id() {
+    let owner = Game::from_legacy_id(value["game_id"].as_str())?;
+    if owner == game {
         Ok(())
     } else {
         Err(format!(
-            "This data belongs to {id}. Choose the matching game with the switcher at the bottom-right of Atlas."
+            "This data belongs to {}. Choose the matching game with the switcher at the bottom-right of Atlas.",
+            owner.label()
         ))
     }
 }
@@ -423,7 +397,7 @@ mod tests {
     }
     #[test]
     fn profiles_preserve_legacy_paths_and_isolate_new_state() {
-        let home = Path::new("/example/Atlas");
+        let home = std::path::Path::new("/example/Atlas");
         assert_eq!(Game::Subnautica.state_at(home), home);
         assert_eq!(
             Game::BelowZero.state_at(home),
@@ -443,5 +417,9 @@ mod tests {
         let bz = serde_json::json!({"game_id":"below-zero"});
         assert!(validate_manifest(&bz, Game::BelowZero).is_ok());
         assert!(validate_manifest(&bz, Game::Subnautica).is_err());
+        // Unknown ids fail closed for every game, never as Subnautica.
+        let unknown = serde_json::json!({"game_id":"subnautica-2"});
+        assert!(validate_manifest(&unknown, Game::Subnautica).is_err());
+        assert!(validate_manifest(&unknown, Game::BelowZero).is_err());
     }
 }

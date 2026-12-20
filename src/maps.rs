@@ -75,14 +75,10 @@ pub fn load(
     batches: &BTreeMap<[i32; 3], String>,
     caves: &CaveIntervals,
 ) -> Vec<MapView> {
-    let datasets: [&[u8]; 6] = [
-        atlas_core::assets::bytes("depth-islands.bin"),
-        atlas_core::assets::bytes("depth-surface.bin"),
-        atlas_core::assets::bytes("depth-jellyshroom.bin"),
-        atlas_core::assets::bytes("depth-lost-river.bin"),
-        atlas_core::assets::bytes("depth-ilz.bin"),
-        atlas_core::assets::bytes("depth-lava-lakes.bin"),
-    ];
+    let datasets: Vec<&[u8]> = MapLayer::MAJOR
+        .into_iter()
+        .map(|layer| atlas_core::assets::bytes(layer.storage_file().unwrap_or_default()))
+        .collect();
     load_datasets(
         ctx,
         meta,
@@ -103,14 +99,10 @@ pub fn load_profile(
 ) -> Result<Vec<MapView>, String> {
     let pixels = profile_pixels(meta)?;
     let mut bytes = Vec::new();
-    for name in [
-        "depth-islands.bin",
-        "depth-surface.bin",
-        "depth-jellyshroom.bin",
-        "depth-lost-river.bin",
-        "depth-ilz.bin",
-        "depth-lava-lakes.bin",
-    ] {
+    for name in MapLayer::MAJOR
+        .into_iter()
+        .filter_map(MapLayer::storage_file)
+    {
         let path = root.join(name);
         if std::fs::metadata(&path).map_err(|e| e.to_string())?.len() != pixels as u64 * 4 {
             return Err(format!(
@@ -134,7 +126,7 @@ fn load_datasets(
     if biomes.len() != pixels || biomes.iter().any(|b| *b as usize >= meta.biomes.len()) {
         return Err("Profile biomes do not match map dimensions or biome names".into());
     }
-    if datasets.len() != 6 || datasets.iter().any(|b| b.len() != pixels * 4) {
+    if datasets.len() != MapLayer::MAJOR.len() || datasets.iter().any(|b| b.len() != pixels * 4) {
         return Err("Profile depth rasters do not match map dimensions".into());
     }
     if datasets.iter().any(|b| {
@@ -154,8 +146,8 @@ fn load_datasets(
     let prepared: Vec<PreparedView> = std::thread::scope(|scope| {
         datasets
             .iter()
-            .enumerate()
-            .map(|(layer, bytes)| {
+            .zip(MapLayer::MAJOR)
+            .map(|(bytes, layer)| {
                 scope.spawn(move || {
                     let mut heights: Vec<f32> = bytes
                         .as_chunks::<4>()
@@ -164,7 +156,7 @@ fn load_datasets(
                         .map(|b| f32::from_le_bytes(*b))
                         .collect();
                     assert_eq!(heights.len(), meta.width * meta.height);
-                    if layer >= 2 {
+                    if layer.is_deep() {
                         for (i, height) in heights.iter_mut().enumerate() {
                             if !height.is_finite() {
                                 continue;
@@ -182,32 +174,32 @@ fn load_datasets(
                             }
                         }
                     }
-                    let mut names: Vec<String> = if layer == 1 {
+                    let mut names: Vec<String> = if layer == MapLayer::Surface {
                         meta.biomes.clone()
-                    } else if layer == 0 {
+                    } else if layer == MapLayer::Land {
                         vec!["Land".into()]
                     } else {
                         batches
                             .values()
-                            .filter(|name| cave_layer(name) == Some(layer))
+                            .filter(|name| meta.cave_layer(name) == Some(layer))
                             .cloned()
                             .collect::<BTreeSet<_>>()
                             .into_iter()
                             .collect()
                     };
-                    if layer > 1 {
-                        names.push(meta.layer_name(layer).into());
+                    if layer.is_deep() {
+                        names.push(meta.layer_name(layer));
                     }
                     let mut regions = vec![REGION_NONE; heights.len()];
                     for (i, h) in heights.iter().enumerate() {
-                        if layer == 1 {
+                        if layer == MapLayer::Surface {
                             regions[i] = biomes[i] as u16;
                             continue;
                         }
                         if !h.is_finite() {
                             continue;
                         }
-                        if layer == 0 {
+                        if layer == MapLayer::Land {
                             regions[i] = 0;
                             continue;
                         }
@@ -458,7 +450,7 @@ pub fn without_floating_island(
     render(
         ctx,
         meta,
-        1,
+        MapLayer::Surface,
         surface.names.clone(),
         surface.regions.clone(),
         heights,
@@ -466,7 +458,7 @@ pub fn without_floating_island(
 }
 
 struct PreparedView {
-    layer: usize,
+    layer: MapLayer,
     names: Vec<String>,
     regions: Vec<u16>,
     heights: Vec<f32>,
@@ -476,6 +468,13 @@ struct PreparedView {
 }
 impl PreparedView {
     fn upload(self, ctx: &egui::Context, meta: &Metadata) -> MapView {
+        // Small-cave views share one layer; the group name keeps
+        // their texture names distinct.
+        let label = format!(
+            "{} {}",
+            self.layer.id(),
+            self.names.first().map(String::as_str).unwrap_or_default()
+        );
         MapView {
             neutral: None,
             borders: self.borders,
@@ -483,12 +482,12 @@ impl PreparedView {
             regions: self.regions,
             heights: self.heights,
             biome: ctx.load_texture(
-                format!("Biomes {}", self.layer),
+                format!("Biomes {label}"),
                 egui::ColorImage::new([meta.width, meta.height], self.bio),
                 egui::TextureOptions::NEAREST,
             ),
             depth: ctx.load_texture(
-                format!("Depth {}", self.layer),
+                format!("Depth {label}"),
                 egui::ColorImage::new([meta.width, meta.height], self.depth),
                 egui::TextureOptions::LINEAR,
             ),
@@ -498,7 +497,7 @@ impl PreparedView {
 fn render(
     ctx: &egui::Context,
     meta: &Metadata,
-    layer: usize,
+    layer: MapLayer,
     names: Vec<String>,
     regions: Vec<u16>,
     heights: Vec<f32>,
@@ -507,7 +506,7 @@ fn render(
 }
 fn prepare_view(
     meta: &Metadata,
-    layer: usize,
+    layer: MapLayer,
     names: Vec<String>,
     regions: Vec<u16>,
     heights: Vec<f32>,
@@ -629,7 +628,7 @@ impl CaveIntervals {
         index: usize,
         xz: [f32; 2],
         upper_surface: f32,
-        layer: usize,
+        layer: MapLayer,
     ) -> Option<[f32; 2]> {
         chamber_floor(self.column(index), upper_surface, |p| {
             [p[0] + 1.0, (p[0] + p[1]) * 0.5, p[1] - 1.0]
@@ -637,7 +636,7 @@ impl CaveIntervals {
                 .any(|y| {
                     batches
                         .get(&batch_at(meta, [xz[0], *y, xz[1]]))
-                        .and_then(|name| cave_layer(name))
+                        .and_then(|name| meta.cave_layer(name))
                         == Some(layer)
                 })
         })
@@ -742,7 +741,7 @@ impl CaveIntervals {
         if groups
             .iter()
             .chain(surface_groups)
-            .any(|g| *g as usize > SMALL_CAVES.len())
+            .any(|g| *g as usize > MAX_SMALL_CAVE_GROUPS)
         {
             return Err("Invalid profile small cave group".into());
         }
@@ -928,36 +927,22 @@ impl CaveIntervals {
                 }
             }
         }
-        render(ctx, meta, 6, names, regions, heights)
+        render(ctx, meta, MapLayer::HeightSlice, names, regions, heights)
     }
 }
 
-const SMALL_CAVES: [&str; 15] = [
-    "Grand Reef Deep",
-    "Sparse Reef Deep",
-    "Safe Shallows Caves",
-    "Kelp Forest Caves",
-    "Grassy Plateaus Caves",
-    "Mushroom Forest Caves",
-    "Bulb Zone Caves",
-    "Underwater Islands Caves",
-    "Grand Reef Caves",
-    "Sparse Reef Caves",
-    "Blood Kelp Caves",
-    "Mountains Caves",
-    "Mountain Island Caves",
-    "Dunes Caves",
-    "Sea Treader Caves",
-];
+/// Most small-cave groups any game defines (group ids are 1-based).
+const MAX_SMALL_CAVE_GROUPS: usize = 15;
+/// This game's small-cave group names: recorded names when present,
+/// otherwise the game's own list, never another game's.
 pub fn small_cave_names_for(meta: &Metadata) -> Vec<&str> {
-    if meta.small_cave_names.is_empty() {
-        SMALL_CAVES.to_vec()
-    } else {
-        meta.small_cave_names.iter().map(String::as_str).collect()
+    if !meta.small_cave_names.is_empty() {
+        return meta.small_cave_names.iter().map(String::as_str).collect();
     }
-}
-pub fn small_cave_names() -> &'static [&'static str] {
-    &SMALL_CAVES
+    match meta.game() {
+        Ok(game) => game.small_cave_names().to_vec(),
+        Err(_) => Vec::new(),
+    }
 }
 fn small_slot_group(name: &str) -> usize {
     let n = name.to_ascii_lowercase();
@@ -1063,7 +1048,7 @@ impl CaveIntervals {
         render(
             ctx,
             meta,
-            index + 7,
+            MapLayer::SmallCaves,
             vec![names[index].into()],
             regions,
             heights,
@@ -1152,6 +1137,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let mut meta = Metadata {
             game_id: String::new(),
+            layers: Vec::new(),
             layer_names: Vec::new(),
             small_cave_names: Vec::new(),
             width: 2,
@@ -1350,9 +1336,9 @@ mod tests {
         let cave = CaveIntervals::load();
         let groups = atlas_core::assets::bytes("small-cave-groups.bin");
         assert_eq!(groups.len(), cave.pairs.len());
-        assert_eq!(small_cave_names()[0], "Grand Reef Deep");
-        assert_eq!(small_cave_names()[1], "Sparse Reef Deep");
-        for index in 0..small_cave_names().len() {
+        assert_eq!(meta.small_cave_names()[0], "Grand Reef Deep");
+        assert_eq!(meta.small_cave_names()[1], "Sparse Reef Deep");
+        for index in 0..meta.small_cave_names().len() {
             let j = groups
                 .iter()
                 .position(|g| *g as usize == index + 1)
@@ -1379,7 +1365,7 @@ mod tests {
         for index in [0, 1, 3] {
             let view = cave.small_view(&ctx, &meta, &batches, index);
             assert!(view.heights.iter().any(|h| h.is_finite()));
-            assert_eq!(view.names, vec![small_cave_names()[index]]);
+            assert_eq!(view.names, vec![meta.small_cave_names()[index].clone()]);
             assert!(!view.borders.is_empty());
         }
     }

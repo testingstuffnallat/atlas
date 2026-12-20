@@ -92,14 +92,20 @@ impl Cache {
         state.data
     }
 }
+pub(crate) const SUPPORTED_GUIDE_SCHEMA_VERSION: u32 = 1;
 fn validate(index: usize, value: &Value) -> Result<(), String> {
     if value.is_null() {
         return Ok(());
     }
     match index {
-        0 => serde_json::from_value::<Guide>(value.clone())
-            .map(|_| ())
-            .map_err(|e| e.to_string()),
+        0 => {
+            let guide: Guide = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+            crate::reference_cache::check_schema_version(
+                "field-guide.json",
+                guide.schema_version,
+                SUPPORTED_GUIDE_SCHEMA_VERSION,
+            )
+        }
         7 if value.is_array() => Ok(()),
         7 => Err("Expected a recipe list".into()),
         _ if value.is_object() => Ok(()),
@@ -107,11 +113,16 @@ fn validate(index: usize, value: &Value) -> Result<(), String> {
     }
 }
 fn assemble(values: &[Arc<Value>], revisions: &[u64]) -> Result<Knowledge, String> {
-    let guide = if values[0].is_null() {
+    let guide: Guide = if values[0].is_null() {
         Guide::default()
     } else {
         serde_json::from_value((*values[0]).clone()).map_err(|e| e.to_string())?
     };
+    crate::reference_cache::check_schema_version(
+        "field-guide.json",
+        guide.schema_version,
+        SUPPORTED_GUIDE_SCHEMA_VERSION,
+    )?;
     let list = |index: usize, key: &str| values[index][key].as_array().cloned().unwrap_or_default();
     let solar = values[4]["rules"]["energy"]["solar"].clone();
     let details = &values[6];
@@ -231,6 +242,26 @@ mod tests {
         println!(
             "reference initial UI handoff: {handoff_us:.3} us; file reads and parsing completed on worker"
         );
+    }
+    #[test]
+    fn future_field_guide_schema_is_rejected_but_absent_means_not_imported() {
+        assert!(validate(0, &serde_json::json!({"schema_version": 1})).is_ok());
+        assert!(validate(0, &serde_json::json!({})).is_ok());
+        assert!(validate(0, &Value::Null).is_ok());
+        let error = validate(0, &serde_json::json!({"schema_version": 2})).unwrap_err();
+        assert!(error.contains("field-guide.json"), "{error}");
+        let values: Vec<Arc<Value>> = (0..8)
+            .map(|index| {
+                Arc::new(if index == 0 {
+                    serde_json::json!({"schema_version": 2})
+                } else if index == 7 {
+                    serde_json::json!([])
+                } else {
+                    serde_json::json!({})
+                })
+            })
+            .collect();
+        assert!(assemble(&values, &[0; 8]).is_err());
     }
     #[test]
     fn missing_survival_rates_remain_unknown() {

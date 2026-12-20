@@ -11,6 +11,24 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 static NEXT: AtomicU64 = AtomicU64::new(1);
+/// Gate an imported dataset's schema version. Version 0 (or an absent
+/// field, which deserializes to 0) means "not imported yet" and is
+/// allowed so the UI can offer the import; a version newer than this
+/// build understands is rejected instead of being read as if its
+/// fields still meant the same thing.
+pub(crate) fn check_schema_version(
+    dataset: &str,
+    version: u32,
+    supported: u32,
+) -> Result<(), String> {
+    if version > supported {
+        Err(format!(
+            "{dataset} uses schema version {version}, newer than this build supports ({supported}). Re-import it with this build or update Atlas."
+        ))
+    } else {
+        Ok(())
+    }
+}
 #[derive(Clone, PartialEq)]
 struct Stamp {
     modified: Option<SystemTime>,
@@ -223,6 +241,14 @@ mod tests {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+    #[test]
+    fn schema_version_gate_allows_absent_and_current_but_rejects_future() {
+        assert!(check_schema_version("planning.json", 0, 1).is_ok());
+        assert!(check_schema_version("planning.json", 1, 1).is_ok());
+        let error = check_schema_version("planning.json", 2, 1).unwrap_err();
+        assert!(error.contains("planning.json"), "{error}");
+        assert!(error.contains("version 2"), "{error}");
     }
     #[test]
     fn refresh_is_incremental_and_invalid_files_keep_the_last_valid_value() {

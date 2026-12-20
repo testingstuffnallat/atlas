@@ -46,10 +46,7 @@ pub fn options() -> Vec<OptionRecord> {
                 .expect("Authored map options")
         })
         .iter()
-        .filter(|o| {
-            crate::game_profile::active() == crate::game_profile::Game::Subnautica
-                || o.source == "full"
-        })
+        .filter(|o| crate::game_profile::capabilities().scanner_terrain || o.source == "full")
         .cloned()
         .collect()
 }
@@ -118,7 +115,7 @@ pub fn panel(ui: &mut egui::Ui, root: &Path, busy: bool) -> Option<Request> {
             .ctx()
             .data_mut(|data| data.get_temp::<bool>(background_id))
             .unwrap_or(false);
-        ui.checkbox(&mut background, "Import in Background").on_hover_text("Queue imports using the last selected Subnautica installation. Continue using any tab while they run.");
+        ui.checkbox(&mut background, "Import in Background").on_hover_text("Queue imports using the last selected game installation. Continue using any tab while they run.");
         ui.ctx()
             .data_mut(|data| data.insert_temp(background_id, background));
         let part_id = ui.id().with("map_import_global_part");

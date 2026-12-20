@@ -157,14 +157,15 @@ pub fn normalize_game(input: &Path) -> Result<PathBuf, String> {
             "Select an installed Subnautica or Below Zero game folder or application.".to_owned()
         })?;
     let worlds = root.join("StreamingAssets/SNUnmanagedData");
-    let found = [
-        (crate::game_profile::Game::Subnautica, "Build18"),
-        (crate::game_profile::Game::BelowZero, "Expansion"),
-    ]
-    .into_iter()
-    .filter(|(_, world)| worlds.join(world).join("biomeMap.bin").is_file())
-    .map(|(game, _)| game)
-    .collect::<Vec<_>>();
+    let found = crate::game_profile::Game::ALL
+        .into_iter()
+        .filter(|game| {
+            worlds
+                .join(game.capabilities().world_folder)
+                .join("biomeMap.bin")
+                .is_file()
+        })
+        .collect::<Vec<_>>();
     if found.len() != 1 || found[0] != crate::game_profile::active() {
         return Err(format!(
             "Select your {} installation, or switch games with the switcher at the bottom-right of Atlas.",
@@ -241,28 +242,27 @@ fn saved_selection() -> (
         let maps = pick("maps");
         let mut textures: std::collections::BTreeSet<String> =
             pick("textures").intersection(&maps).cloned().collect();
-        // Selections saved before the Below Zero texture default existed
-        // carry no version and an empty texture set the user never chose;
+        // Selections saved before the texture default existed carry
+        // no version and an empty texture set the user never chose;
         // migrate those once. Versioned saves respect an empty set.
         if saved["version"].as_u64().unwrap_or(0) < 2
-            && crate::game_profile::active() == crate::game_profile::Game::BelowZero
+            && crate::game_profile::capabilities().default_map_textures
             && textures.is_empty()
         {
             textures = maps.clone();
         }
         return (maps, textures);
     }
-    if crate::game_profile::active() == crate::game_profile::Game::BelowZero {
-        (
-            ["full-4m".into()].into_iter().collect(),
-            ["full-4m".into()].into_iter().collect(),
-        )
-    } else {
-        (
-            ["mini2-2m".into()].into_iter().collect(),
-            ["mini2-2m".into()].into_iter().collect(),
-        )
-    }
+    let capabilities = crate::game_profile::capabilities();
+    let default = capabilities.default_map_profile.to_owned();
+    (
+        [default.clone()].into_iter().collect(),
+        if capabilities.default_map_textures {
+            [default].into_iter().collect()
+        } else {
+            Default::default()
+        },
+    )
 }
 impl Setup {
     pub fn new(error: Option<String>) -> Self {
@@ -283,18 +283,27 @@ impl Setup {
                         })
                 })
                 .unwrap_or_else(|| {
-                    if cfg!(target_os = "macos") && crate::game_profile::active() == crate::game_profile::Game::BelowZero {
-                        std::env::var_os("HOME").map(PathBuf::from)
-                            .map(|home| home.join("Library/Application Support/Steam/steamapps/common/SubnauticaZero/SubnauticaZero.app"))
-                            .filter(|p| p.is_dir()).map(|p| p.display().to_string()).unwrap_or_default()
-                    } else { String::new() }
+                    if cfg!(target_os = "macos") {
+                        crate::game_profile::capabilities()
+                            .mac_steam_app
+                            .and_then(|relative| {
+                                std::env::var_os("HOME")
+                                    .map(PathBuf::from)
+                                    .map(|home| home.join(relative))
+                            })
+                            .filter(|p| p.is_dir())
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    }
                 }),
             mode: ImportMode::Full,
             python: python_default(&resources()),
             assetstudio: String::new(),
             dotnet: String::new(),
             terrain_resolution: 2048,
-            terrain_full: crate::game_profile::active() == crate::game_profile::Game::BelowZero,
+            terrain_full: !crate::game_profile::capabilities().scanner_terrain,
             setup_maps: saved_selection().0,
             setup_textures: saved_selection().1,
             setup_sections: [
@@ -975,7 +984,7 @@ impl Setup {
                         ui.separator(); ui.strong("Maps");
                         ui.weak("Select one or more meshes. Textures are optional and require the matching mesh.");
                         for (source, heading) in [("mini2", "Mini2"), ("full", "Full Mesh")] {
-                            if crate::game_profile::active() == crate::game_profile::Game::BelowZero && source == "mini2" { continue; }
+                            if source == "mini2" && !crate::game_profile::capabilities().scanner_terrain { continue; }
                             ui.label(heading);
                             for option in crate::map_imports::options().into_iter().filter(|o| o.source == source) {
                                 ui.horizontal(|ui| {
@@ -998,9 +1007,9 @@ impl Setup {
                             }
                         }
                         ui.separator(); ui.strong("Other Data");
-                        for (key, label) in [("encyclopedia", "Encyclopedia entries, images, models and textures"),
+                        for (key, label) in [("encyclopedia", "Encyclopedia entries, images and details"),
                             ("crafting", "Crafting recipes and icons"), ("base-planner", "Base Planning catalogue, rules and models"), ("planning", "Blueprint, scanner, temperature and fuel rules"), ("field-guide", "Farming, food and resource renewal"), ("aurora-models", "Aurora models and textures"), ("base-models", "Alien and Degasi base models"), ("object-models", "Wreck, lifepod and static prop models"), ("event-entries", "Events and radio message entries"), ("audio", "Event/radio audio and music")] {
-                            if crate::game_profile::active() == crate::game_profile::Game::BelowZero && matches!(key, "aurora-models" | "base-models" | "object-models") { continue; }
+                            if !crate::data_manager::part_available(key) { continue; }
                             let mut selected = self.setup_sections.contains(key);
                             if ui.checkbox(&mut selected, label).changed() {
                                 if selected { self.setup_sections.insert(key.into());if key=="field-guide"{self.setup_sections.insert("encyclopedia".into());self.setup_sections.insert("planning".into());}
@@ -1015,7 +1024,7 @@ impl Setup {
                             "Terrain source",
                             if self.terrain_full { "Full-Resolution Terrain" } else { "Scanner Mesh (Mini2)" },
                             |ui| {
-                                if crate::game_profile::active() == crate::game_profile::Game::Subnautica { ui.selectable_value(&mut self.terrain_full, false, "Scanner Mesh (Mini2)"); }
+                                if crate::game_profile::capabilities().scanner_terrain { ui.selectable_value(&mut self.terrain_full, false, "Scanner Mesh (Mini2)"); }
                                 ui.selectable_value(&mut self.terrain_full, true, "Full-Resolution Terrain");
                             });
                         if !matches!(&self.mode, ImportMode::Section(key) if key == "mesh3d") {
@@ -1378,7 +1387,7 @@ fn step_label(name: &str) -> String {
         "extract_crafting_icons.py" => "Crafting icons",
         "extract_events.py" => "Events and radio entries",
         "extract_event_audio.py" => "Event and radio audio",
-        "extract_encyclopedia_prefabs.py" => "Encyclopedia models",
+        "extract_encyclopedia_prefabs.py" => "Encyclopedia statistics",
         "extract_encyclopedia_details.py" => "Encyclopedia details",
         "extract_field_guide.py" => "Field guide",
         other => return other.trim_end_matches(".py").replace('_', " "),

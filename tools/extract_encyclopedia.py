@@ -8,17 +8,9 @@ PDAData's serialized Source file; unrelated same-number textures are rejected.
 
 from pathlib import Path
 import argparse, hashlib, json, re, shutil, xml.etree.ElementTree as ET
+from dump_parse import jsonc
 from fs_utils import ensure_dir
 
-
-def jsonc(path):
-    text = path.read_text(encoding="utf-8-sig")
-    text = re.sub(
-        r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/',
-        lambda m: "" if m[0].startswith(("//", "/*")) else m[0],
-        text,
-    )
-    return json.loads(text, strict=False)
 
 
 def entries_from_dump(text):

@@ -1,6 +1,15 @@
 //! Map state, saved-object indexes and inspection.
 use super::*;
 mod interaction;
+/// Full-depth Y range (metres) the map inventory/filter covers: below the
+/// deepest authored terrain to above the surface. One definition so the
+/// inventory range, the view-change reset and the restored-view clamp
+/// cannot drift apart.
+pub(crate) const MAP_DEPTH_MIN_Y: f32 = -2200.0;
+pub(crate) const MAP_DEPTH_MAX_Y: f32 = 200.0;
+/// Highest Y the small-caves height slice can be centred on; distinct from
+/// MAP_DEPTH_MAX_Y because cave slices sit below the surface.
+pub(crate) const CAVE_HEIGHT_MAX_Y: f32 = 150.0;
 /// Muted map-category palette. These are categorical data colours
 /// (one hue per object kind, also used as legend label colours), so
 /// they are exempt from the chrome palette — but desaturated toward
@@ -73,8 +82,8 @@ pub(crate) struct Atlas {
     pub(crate) save_regular_indices: Vec<usize>,
     pub(crate) save_entity_indices: Vec<Option<usize>>,
     pub(crate) save_marker_colors: Vec<Color32>,
-    pub(crate) save_object_layers: Vec<usize>,
-    pub(crate) save_slot_layers: Vec<usize>,
+    pub(crate) save_object_layers: Vec<MapLayer>,
+    pub(crate) save_slot_layers: Vec<MapLayer>,
     pub(crate) loaded_name_mode: u8,
     pub(crate) locators_across_layers: bool,
     pub(crate) save_radiation: bool,
@@ -93,7 +102,7 @@ pub(crate) struct Atlas {
     pub(crate) objects: Vec<Placement>,
     pub(crate) slots: Vec<Slot>,
     pub(crate) maps: Vec<maps::MapView>,
-    pub(crate) layer: usize,
+    pub(crate) layer: MapLayer,
     pub(crate) depth_view: bool,
     pub(crate) biome_map: bool,
     pub(crate) terrain_colours: bool,
@@ -112,12 +121,12 @@ pub(crate) struct Atlas {
     pub(crate) inspect_entity: Option<usize>,
     pub(crate) tech_info: serde_json::Value,
     pub(crate) highlight: Option<egui::TextureHandle>,
-    pub(crate) object_layers: Vec<usize>,
-    pub(crate) slot_layers: Vec<usize>,
+    pub(crate) object_layers: Vec<MapLayer>,
+    pub(crate) slot_layers: Vec<MapLayer>,
     pub(crate) draw_objects: Vec<usize>,
     pub(crate) draw_slots: Vec<usize>,
     pub(crate) marker_grid: f32,
-    pub(crate) inventory_layer: usize,
+    pub(crate) inventory_layer: Option<MapLayer>,
     pub(crate) start_texture: egui::TextureHandle,
     pub(crate) start_area: bool,
     pub(crate) object_renders_enabled: bool,
@@ -155,7 +164,7 @@ pub(crate) struct Atlas {
     pub(crate) left_open: bool,
     pub(crate) right_open: bool,
     pub(crate) small_caves: bool,
-    pub(crate) biome_step: usize,
+    pub(crate) biome_step: MapLayer,
     pub(crate) cave_step: usize,
     pub(crate) placed: bool,
     pub(crate) spawn: bool,
@@ -279,6 +288,17 @@ pub(crate) fn landmark(e: &Entity) -> bool {
     .iter()
     .any(|s| p.contains(s))
 }
+/// Resolve a requested map layer to a main biome layer, or `None` if it
+/// is not one. Layer 0 (land/ice) resolves to the surface layer, which
+/// includes land; layers 6 (height slice) and 7 (small caves) are modes
+/// of their own, not biome layers.
+pub(crate) fn resolve_biome_layer(requested: usize) -> Option<MapLayer> {
+    match requested {
+        0 => Some(MapLayer::Surface),
+        1..=5 => MapLayer::from_index(requested),
+        _ => None,
+    }
+}
 pub(crate) fn state_path() -> Option<std::path::PathBuf> {
     Some(game_profile::state_dir().join("visited.json"))
 }
@@ -399,14 +419,17 @@ impl Atlas {
         let mut maps = maps::load(ctx, &meta, &batches, &cave_intervals);
         let crater_lines = maps::crater_outline(&meta);
         maps.push(cave_intervals.view(ctx, &meta, &batches, -100.0));
+        // Corrupt pins/visited are backed up and reported by load_state,
+        // not silently emptied and overwritten on exit.
         let pins = state_path()
-            .and_then(|p| std::fs::read(p.with_file_name("markers.json")).ok())
-            .and_then(|v| serde_json::from_slice(&v).ok())
+            .map(|p| persistence::load_state(&p.with_file_name("markers.json"), Vec::new()))
             .unwrap_or_default();
         let classify = |position, tag: Option<&str>| {
             let layer = classify_layer(&meta, &batches, position, tag);
-            if layer == 1 && cave_intervals.small_group(&meta, position, tag).is_some() {
-                7
+            if layer == MapLayer::Surface
+                && cave_intervals.small_group(&meta, position, tag).is_some()
+            {
+                MapLayer::SmallCaves
             } else {
                 layer
             }
@@ -439,23 +462,23 @@ impl Atlas {
         let layer_objects: Vec<_> = objects
             .iter()
             .enumerate()
-            .filter(|(i, _)| object_layers[*i] == 1)
+            .filter(|(i, _)| object_layers[*i] == MapLayer::Surface)
             .map(|(_, p)| *p)
             .collect();
         let layer_slots: Vec<_> = slots
             .iter()
             .enumerate()
-            .filter(|(i, _)| slot_layers[*i] == 1)
+            .filter(|(i, _)| slot_layers[*i] == MapLayer::Surface)
             .map(|(_, p)| *p)
             .collect();
         let biome_inventory = inventory_for_regions(
             &meta,
-            &maps[1].regions,
-            &maps[1].names,
+            &maps[MapLayer::Surface.index()].regions,
+            &maps[MapLayer::Surface.index()].names,
             &layer_objects,
             &layer_slots,
-            -2200.0,
-            200.0,
+            MAP_DEPTH_MIN_Y,
+            MAP_DEPTH_MAX_Y,
         );
         let mut group: BTreeMap<(Kind, String), Vec<usize>> = BTreeMap::new();
         for (i, e) in meta.types.iter().enumerate() {
@@ -492,12 +515,11 @@ impl Atlas {
             })
             .collect();
         let mut visited = state_path()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|v| serde_json::from_slice(&v).ok())
+            .map(|p| persistence::load_state(&p, BTreeSet::new()))
             .unwrap_or_default();
         let mut overlays = overlays::Overlays::new(ctx, &meta, &batches);
         overlays.link_placements(&meta, &objects, &mut visited);
-        let original_game = !meta.is_below_zero();
+        let capabilities = meta.capabilities();
         let names = identifiers::Names::load();
         let group_search = groups
             .iter()
@@ -558,7 +580,7 @@ impl Atlas {
             objects,
             slots,
             maps,
-            layer: 1,
+            layer: MapLayer::Surface,
             depth_view: true,
             biome_map: true,
             terrain_colours: false,
@@ -583,7 +605,7 @@ impl Atlas {
             draw_objects: Vec::new(),
             draw_slots: Vec::new(),
             marker_grid: 0.0,
-            inventory_layer: 1,
+            inventory_layer: Some(MapLayer::Surface),
             start_texture,
             start_area: false,
             object_renders_enabled: false,
@@ -598,7 +620,7 @@ impl Atlas {
             alien_base_textures: false,
             degasi_base_textures: false,
             base_models: Default::default(),
-            aurora_visible: original_game,
+            aurora_visible: capabilities.aurora,
             aurora_exploded: true,
             aurora_texture: false,
             aurora_models: Default::default(),
@@ -608,7 +630,7 @@ impl Atlas {
             lifepods: false,
             selected_biome: None,
             biome_inventory,
-            inventory_range: [-2200.0, 200.0],
+            inventory_range: [MAP_DEPTH_MIN_Y, MAP_DEPTH_MAX_Y],
             groups,
             group_search,
             object_counts: counts,
@@ -621,7 +643,7 @@ impl Atlas {
             left_open: true,
             right_open: true,
             small_caves: false,
-            biome_step: 1,
+            biome_step: MapLayer::Surface,
             cave_step: 0,
             placed: true,
             spawn: true,
@@ -757,15 +779,15 @@ impl Atlas {
         }
         self.save = save;
     }
-    pub(crate) fn saved_layer(&self, position: [f32; 3], tag: Option<&str>) -> usize {
+    pub(crate) fn saved_layer(&self, position: [f32; 3], tag: Option<&str>) -> MapLayer {
         let layer = classify_layer(&self.meta, &self.batches, position, tag);
-        if layer == 1
+        if layer == MapLayer::Surface
             && self
                 .cave_intervals
                 .small_group(&self.meta, position, tag)
                 .is_some()
         {
-            7
+            MapLayer::SmallCaves
         } else {
             layer
         }
@@ -785,7 +807,7 @@ impl Atlas {
     pub(crate) fn saved_position_visible(
         &self,
         position: [f32; 3],
-        layer: usize,
+        layer: MapLayer,
         kind: &str,
     ) -> bool {
         position[1] >= self.min_y
@@ -793,19 +815,36 @@ impl Atlas {
             && ((self.locators_across_layers && matches!(kind, "Player" | "Vehicle"))
                 || self.in_layer(position, layer, None))
     }
+    /// Show a main biome layer (1–5; 0 is land, which the surface layer
+    /// already includes). `layer` and `biome_step` must stay equal: the
+    /// map GUI re-derives `layer = biome_step` every frame, so setting
+    /// only one (or an off-by-one step) silently shows another layer.
+    /// Returns false, changing nothing, for the height-slice/small-cave
+    /// layers (6/7) and anything out of range.
+    pub(crate) fn set_biome_layer(&mut self, requested: MapLayer) -> bool {
+        let layer = match requested {
+            MapLayer::Land => MapLayer::Surface,
+            layer if layer.is_biome() => layer,
+            _ => return false,
+        };
+        self.small_caves = false;
+        self.biome_step = layer;
+        self.layer = layer;
+        true
+    }
     pub(crate) fn reset_map_selection(&mut self) {
         self.dirty = true;
-        self.inventory_layer = usize::MAX;
+        self.inventory_layer = None;
         self.selected_biome = None;
         self.highlight = None;
         self.hover_biome = None;
         self.hover_highlight = None;
         self.pick = None;
     }
-    /// The floating island is Subnautica-only; a stored preference must
-    /// never clip Below Zero land, where the toggle is not even shown.
+    /// A stored preference must never clip land in a game with no
+    /// floating island, where the toggle is not even shown.
     pub(crate) fn floating_island_enabled(&self) -> bool {
-        self.render_floating_island || self.meta.is_below_zero()
+        self.render_floating_island || !self.meta.capabilities().floating_island
     }
     /// Locate the southwest landmass from imported terrain, rather than clipping
     /// the Mountain Island or the seafloor beneath the Floating Island.
@@ -820,13 +859,13 @@ impl Atlas {
             self.alternate_surface = Some(maps::without_floating_island(
                 ctx,
                 &self.meta,
-                &self.maps[1],
+                &self.maps[MapLayer::Surface.index()],
                 &self.cave_intervals,
                 bounds,
             ));
         }
         if let Some(alternate) = &mut self.alternate_surface {
-            std::mem::swap(&mut self.maps[1], alternate);
+            std::mem::swap(&mut self.maps[MapLayer::Surface.index()], alternate);
             self.surface_has_island = self.floating_island_enabled();
         }
     }
@@ -842,7 +881,7 @@ impl Atlas {
             f32::NEG_INFINITY,
             f32::NEG_INFINITY,
         ];
-        for (i, height) in self.maps[0].heights.iter().enumerate() {
+        for (i, height) in self.maps[MapLayer::Land.index()].heights.iter().enumerate() {
             if !height.is_finite() || *height < 0.0 {
                 continue;
             }
@@ -862,16 +901,16 @@ impl Atlas {
     pub(crate) fn in_layer(
         &self,
         position: [f32; 3],
-        layer: usize,
+        layer: MapLayer,
         slot_tag: Option<&str>,
     ) -> bool {
         if !self.only_current_layer {
             return true;
         }
-        if self.layer == 6 {
+        if self.layer == MapLayer::HeightSlice {
             self.cave_intervals
                 .contains(&self.meta, position, self.cave_height)
-        } else if self.layer == 7 {
+        } else if self.layer == MapLayer::SmallCaves {
             self.cave_intervals.contains_small(
                 &self.meta,
                 &self.batches,
@@ -880,12 +919,14 @@ impl Atlas {
                 slot_tag,
             )
         } else {
-            self.layer == layer || self.layer == 1 && layer == 0
+            self.layer == layer || self.layer == MapLayer::Surface && layer == MapLayer::Land
         }
     }
     // Recompute filtered visibility after selection, layer, or capability changes.
     pub(crate) fn refresh(&mut self) {
-        if self.inventory_range != [self.min_y, self.max_y] || self.inventory_layer != self.layer {
+        if self.inventory_range != [self.min_y, self.max_y]
+            || self.inventory_layer != Some(self.layer)
+        {
             let objects: Vec<_> = self
                 .objects
                 .iter()
@@ -911,7 +952,7 @@ impl Atlas {
                 })
                 .map(|(_, p)| *p)
                 .collect();
-            let map = &self.maps[self.layer];
+            let map = &self.maps[self.layer.index()];
             self.biome_inventory = inventory_for_regions_matching(
                 &self.meta,
                 &map.regions,
@@ -922,7 +963,7 @@ impl Atlas {
                 |i| self.filters.matches(&self.meta.types[i]),
             );
             self.inventory_range = [self.min_y, self.max_y];
-            self.inventory_layer = self.layer;
+            self.inventory_layer = Some(self.layer);
         }
         let depth = |p: [f32; 3]| p[1] >= self.min_y && p[1] <= self.max_y;
         self.overlays.select_prefabs(
@@ -1022,7 +1063,7 @@ impl Atlas {
         alpha: u8,
     ) -> Option<egui::TextureHandle> {
         region.map(|selected| {
-            let map = &self.maps[self.layer];
+            let map = &self.maps[self.layer.index()];
             let pixels = (0..self.meta.height)
                 .rev()
                 .flat_map(|y| {
@@ -1193,7 +1234,7 @@ impl Atlas {
                 if ui.button("Clear Filters").clicked() {
                     self.filters.selected.clear();
                     self.dirty = true;
-                    self.inventory_layer = usize::MAX;
+                    self.inventory_layer = None;
                 }
                 {
                     for (key, label) in filters::TypeFilters::options() {
@@ -1227,7 +1268,7 @@ impl Atlas {
                                 self.filters.selected.remove(key);
                             }
                             self.dirty = true;
-                            self.inventory_layer = usize::MAX;
+                            self.inventory_layer = None;
                         }
                     }
                 }
@@ -1239,7 +1280,7 @@ impl Atlas {
             ui.weak("Select a biome.");
             return;
         };
-        ui.colored_label(color(b), &self.maps[self.layer].names[b]);
+        ui.colored_label(color(b), &self.maps[self.layer.index()].names[b]);
         let mut categories: Vec<_> = self.biome_inventory[b]
             .iter()
             .map(|(kind, entries)| {
@@ -1636,7 +1677,22 @@ impl eframe::App for Atlas {
 
 #[cfg(test)]
 mod search_index_tests {
-    use super::{group_haystack, kind_color, parallel_map};
+    use super::{MapLayer, group_haystack, kind_color, parallel_map, resolve_biome_layer};
+    #[test]
+    fn biome_layers_resolve_to_themselves() {
+        // Regression: companion show-on-map set biome_step = layer - 1,
+        // and the GUI re-derives layer = biome_step, landing one layer
+        // too shallow (Lost River shown as Jellyshroom).
+        for layer in MapLayer::BIOME {
+            assert_eq!(resolve_biome_layer(layer.index()), Some(layer));
+        }
+        // Land is part of the surface layer; slice/caves are not biome
+        // layers and out-of-range values must never reach maps[layer.index()].
+        assert_eq!(resolve_biome_layer(0), Some(MapLayer::Surface));
+        for layer in [6, 7, 99, usize::MAX] {
+            assert_eq!(resolve_biome_layer(layer), None);
+        }
+    }
     #[test]
     fn category_palette_is_muted_and_distinguishable() {
         let colours: Vec<_> = atlas_core::Kind::ALL

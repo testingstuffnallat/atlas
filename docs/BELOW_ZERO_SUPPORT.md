@@ -1,5 +1,7 @@
 # Full Below Zero support: investigation and implementation design
 
+> Historical design document, kept for the investigation evidence. Below Zero support has since shipped (see the status list below and the README for current behaviour); statements in future tense describe the plan at the time, not current limitations.
+
 Reviewed 8 November 2026 against Atlas and both installed managed macOS builds.
 The analysis below records the investigation before implementation.
 
@@ -38,7 +40,7 @@ accept data that existing viewers and calculations interpret incorrectly.
 ## Evidence and scope
 
 Selected Below Zero application:
-`/Users/user/Library/Application Support/Steam/steamapps/common/SubnauticaZero/SubnauticaZero.app`.
+the maintainer's Steam `SubnauticaZero.app` install.
 Both installations were read-only. Exports are private under
 `artefacts/below-zero-review/`, which remains ignored by Git. Tools used: REA
 6.5.0, ILSpy CLI 11.2, existing SchemaProbe and AssetStudioModCLI 0.19.0.

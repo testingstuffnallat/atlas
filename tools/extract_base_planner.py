@@ -27,8 +27,10 @@ from extract_encyclopedia_prefabs import (
 )
 from model_bundle_cache import BundleCache, batches as _bundle_batches
 from game_layout import bundle_dir
+from game_profile import profile_for_game_root, profile_from_metadata
 from addressables_catalog import load as load_catalog
 from base_planner_textures import write_bindings, combine_materials, export_textures
+from base_planner_rules import apply_rules
 from base_planner_skin import prepare_skin as _prepare_skin
 from fs_utils import ensure_dir, resolve_path
 
@@ -930,12 +932,9 @@ def _extract(args):
                 stderr=subprocess.STDOUT,
             )
 
-    below_zero = (
-        game / "StreamingAssets/SNUnmanagedData/Expansion/biomeMap.bin"
-    ).is_file()
-    extra_types = (
-        ["BaseRechargePlatform", "BaseControlRoom", "Dockable"] if below_zero else []
-    )
+    profile = profile_for_game_root(game)
+    below_zero = profile.pointer_reference
+    extra_types = list(profile.base_planner_extra_types)
     decompile_types = [
         "uGUI_BuilderMenu",
         "KnownTech",
@@ -1644,11 +1643,11 @@ def _extract(args):
     event_path = getattr(args, "events", None)
     if event_path is None and args.data:
         event_path = args.data / "events.json"
-    if below_zero and event_path and event_path.is_file():
+    if profile.events_before_planning and event_path and event_path.is_file():
         events = json.loads(event_path.read_text(encoding="utf-8-sig"))
-        if events.get("game_id") != "below-zero" or events.get("story_version") != 2:
+        if profile_from_metadata(events).id != profile.id or events.get("story_version") != 2:
             raise ValueError(
-                "Base Planning needs the selected Below Zero story dataset"
+                f"Base Planning needs the selected {profile.label} story dataset"
             )
         for event in events.get("events", []):
             for grant in event.get("blueprint_unlocks", []):
@@ -2391,23 +2390,20 @@ def _extract(args):
         status("Preparing base model textures", 0.82)
         texture_thread = threading.Thread(target=textures, daemon=True)
         texture_thread.start()
-    rules = {}
+    # Rules are required, not optional: any failure here (missing module,
+    # unreadable evidence, empty tables) fails the stage instead of
+    # publishing a catalog whose placement/power totals are silently
+    # empty. The texture thread is still joined before raising.
     try:
-        import base_planner_rules
-
-        if hasattr(base_planner_rules, "apply_rules"):
-            rules = base_planner_rules.apply_rules(
-                pieces, base, prefabs, evidence, args, built_components
-            )
-    except ImportError:
-        pass
-    if texture_thread is not None:
-        texture_thread.join()
-        if texture_error:
-            raise texture_error[0]
+        rules = apply_rules(pieces, base, prefabs, evidence, args, built_components)
+    finally:
+        if texture_thread is not None:
+            texture_thread.join()
+    if texture_error:
+        raise texture_error[0]
     result = dict(
         schema_version=1,
-        game_id="below-zero" if below_zero else "subnautica",
+        game_id=profile.id,
         cell_size=size,
         pieces=pieces,
         recipes=recipes,

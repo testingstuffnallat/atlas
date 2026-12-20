@@ -5,6 +5,7 @@ import argparse, json, re, hashlib
 from pathlib import Path
 from base_planner_rules import numeric, constant, depth_curve
 from extract_encyclopedia_details import scanner_records
+from dump_parse import numeric_scalar
 from extract_recipes import jsonc
 from import_status import status
 
@@ -34,10 +35,7 @@ def extract(evidence, dump, language, output, context=None):
         return "\n".join(texts.get(name, []))
 
     def scalar(text, field):
-        m = re.search(
-            r"^\s*(?:float|double) " + re.escape(field) + r" = ([-+\d.eE]+)", text, re.M
-        )
-        return float(m[1]) if m else None
+        return numeric_scalar(text, field)
 
     status("Reading blueprint prerequisites and scan requirements", 0.1)
     selections = list(dump.rglob("selected-pda.json"))

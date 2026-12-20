@@ -6,12 +6,14 @@ Return the JSON table representation used by Atlas's dependency resolvers.
 """
 
 import base64
+import hashlib
 import json
 import os
 import struct
 import uuid
 from pathlib import Path
 from fs_utils import ensure_dir
+import cache_key
 
 LIMIT = 128 * 1024 * 1024
 
@@ -100,24 +102,33 @@ def load(path):
     Crafting icons, encyclopedia prefabs and base-planner each parse
     the same aa/catalog in separate processes, now concurrently. When
     the importer sets ATLAS_CATALOG_CACHE, the first parse is cached
-    there keyed by the source path/size/mtime and later processes read
+    there keyed by the source content hash and decoder code, and
+    later processes read
     the decoded JSON instead of re-decoding. Any cache problem falls
     back to decoding the source; the game files stay read-only.
     """
     path = Path(path)
     cache = os.environ.get("ATLAS_CATALOG_CACHE")
+    with path.open("rb") as file:
+        data = file.read(LIMIT + 1)
     fingerprint = None
     if cache:
+        # Content-hash key, not path/size/mtime: a same-size catalog
+        # rewritten within mtime resolution, or a moved install,
+        # must neither serve a stale parse nor miss needlessly.  The
+        # decoder code is part of the key for the same reason.
+        fingerprint = [
+            path.name,
+            hashlib.sha256(data).hexdigest(),
+            cache_key.code_digest([Path(__file__)]),
+        ]
         try:
-            stat = path.stat()
-            fingerprint = [str(path.resolve()), stat.st_size, stat.st_mtime_ns]
             saved = json.loads(Path(cache).read_text(encoding="utf-8"))
             if saved.get("fingerprint") == fingerprint:
                 return saved["catalog"]
         except (OSError, ValueError, KeyError, TypeError):
-            fingerprint = fingerprint  # decode below, then try to store
-    with path.open("rb") as file:
-        catalog = decode(file.read(LIMIT + 1))
+            pass  # decode below, then try to store
+    catalog = decode(data)
     if cache and fingerprint is not None:
         try:
             target = Path(cache)

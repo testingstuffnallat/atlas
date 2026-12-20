@@ -105,9 +105,10 @@ pub struct Candidate {
 }
 
 /// Older catalogs inferred these components from generic ghost flags, which
-/// are not their final Base face/module types. Normalize the authored TechType
-/// identities before UI/rules consume them; numeric hull values still come from
-/// the imported Base.FaceHullStrength table.
+/// are not their final Base face/module types, and left the fields below
+/// empty. Repair only those empty fields before UI/rules consume them;
+/// imported values win. Numeric hull values still come from the imported
+/// Base.FaceHullStrength table.
 pub fn normalize_piece(piece: &mut Piece) {
     // These authored corridor shapes have removable top/bottom inserts. Earlier
     // imports exposed only horizontal sockets, making vertical tubes impossible.
@@ -135,21 +136,35 @@ pub fn normalize_piece(piece: &mut Piece) {
         "BaseWaterPark" => Some(("module", "center", "WaterPark")),
         _ => None,
     };
+    // Fill only what an older catalog left empty. Values a current import
+    // actually supplied are evidence from the game and are never stomped
+    // by these authored fallbacks.
     if let Some((kind, occupancy, face)) = spec {
-        piece.kind = kind.into();
-        piece.occupancy = occupancy.into();
+        if piece.kind.is_empty() {
+            piece.kind = kind.into();
+        }
+        if piece.occupancy.is_empty() {
+            piece.occupancy = occupancy.into();
+        }
         piece
             .extra
-            .insert("face_type".into(), serde_json::Value::String(face.into()));
+            .entry("face_type".into())
+            .or_insert_with(|| serde_json::Value::String(face.into()));
+        if piece.allowed_on.is_empty() {
+            if matches!(occupancy, "partition" | "partition_door") {
+                piece.allowed_on = vec!["LargeRoom".into(), "LargeRoomRotated".into()];
+            } else if piece.key() == "BaseWaterPark" {
+                piece.allowed_on =
+                    vec!["Room".into(), "LargeRoom".into(), "LargeRoomRotated".into()];
+            }
+        }
         if matches!(occupancy, "partition" | "partition_door") {
-            piece.allowed_on = vec!["LargeRoom".into(), "LargeRoomRotated".into()];
             // The planner's rotation chooses a partition face; the construction
             // ghost's rotationEnabled flag does not govern this cell tool.
             piece
                 .extra
-                .insert("rotation_count".into(), serde_json::json!(4));
-        } else if piece.key() == "BaseWaterPark" {
-            piece.allowed_on = vec!["Room".into(), "LargeRoom".into(), "LargeRoomRotated".into()];
+                .entry("rotation_count".into())
+                .or_insert_with(|| serde_json::json!(4));
         }
     }
 }
@@ -1933,6 +1948,56 @@ mod tests {
                 .collect(),
             ..Default::default()
         }
+    }
+    #[test]
+    fn normalize_piece_repairs_empty_legacy_fields_but_keeps_imported_values() {
+        // Legacy catalog: everything the fallback knows about is empty.
+        let mut legacy = Piece {
+            tech: "BasePartition".into(),
+            ..Default::default()
+        };
+        normalize_piece(&mut legacy);
+        assert_eq!(legacy.kind, "module");
+        assert_eq!(legacy.occupancy, "partition");
+        assert_eq!(legacy.extra["face_type"], "Partition");
+        assert_eq!(legacy.allowed_on, ["LargeRoom", "LargeRoomRotated"]);
+        assert_eq!(legacy.extra["rotation_count"], 4);
+
+        // Current import: supplied values are evidence and must survive,
+        // even where they differ from the authored fallback.
+        let mut imported = Piece {
+            tech: "BasePartition".into(),
+            kind: "imported_kind".into(),
+            occupancy: "imported_occupancy".into(),
+            allowed_on: vec!["ImportedRoom".into()],
+            ..Default::default()
+        };
+        imported
+            .extra
+            .insert("face_type".into(), serde_json::json!("ImportedFace"));
+        imported
+            .extra
+            .insert("rotation_count".into(), serde_json::json!(2));
+        normalize_piece(&mut imported);
+        assert_eq!(imported.kind, "imported_kind");
+        assert_eq!(imported.occupancy, "imported_occupancy");
+        assert_eq!(imported.extra["face_type"], "ImportedFace");
+        assert_eq!(imported.allowed_on, ["ImportedRoom"]);
+        assert_eq!(imported.extra["rotation_count"], 2);
+
+        // Mixed: only the empty fields are repaired.
+        let mut water_park = Piece {
+            tech: "BaseWaterPark".into(),
+            kind: "imported_kind".into(),
+            ..Default::default()
+        };
+        normalize_piece(&mut water_park);
+        assert_eq!(water_park.kind, "imported_kind");
+        assert_eq!(water_park.occupancy, "center");
+        assert_eq!(
+            water_park.allowed_on,
+            ["Room", "LargeRoom", "LargeRoomRotated"]
+        );
     }
     #[test]
     fn cell_validation_rejects_rounded_occupancy_that_does_not_match_render_geometry() {

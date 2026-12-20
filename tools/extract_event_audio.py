@@ -9,6 +9,8 @@ from import_status import status
 import argparse, array, concurrent.futures, ctypes as c, hashlib, json, os, re, shutil, struct, sys, time, uuid, wave
 from pathlib import Path
 from fs_utils import ensure_dir
+import cache_key
+from game_profile import profile_from_metadata
 
 
 def raw_event(data):
@@ -94,9 +96,8 @@ def discover(folder, document, bank_events=()):
         if not any(t["source_event"] == event for t in tracks):
             tracks.append(track)
 
-    pda_prefix = (
-        "PDADataV2 @" if document.get("game_id") == "below-zero" else "PDAData @"
-    )
+    profile = profile_from_metadata(document)
+    pda_prefix = profile.pda_prefix
     for candidates in texts.values():
         for file, text in candidates:
             if file.name.startswith(pda_prefix):
@@ -175,7 +176,7 @@ def discover(folder, document, bank_events=()):
                                 record["conditions"].append(fact)
                         add(record, event, file.name + ": loopingEmitter")
                 continue
-            if typename not in types or document.get("game_id") == "below-zero":
+            if typename not in types or not profile.event_audio_world_types:
                 continue
             tracks = [
                 (field, sound(pid, group(file)))
@@ -740,21 +741,27 @@ def audible(file):
 # fingerprint, so a reimport of the same game version does not re-render
 # every event (each render reloads every FMOD bank into a fresh system,
 # because the WAV-writer output file is bound at system initialisation).
-RENDER_VERSION = 1
+# A silent cue is a negative result: it can mean a genuinely silent
+# event, or a parameter/library problem a later fix resolves.  Cache
+# it only for a bounded time so it is re-probed occasionally instead
+# of being served forever; audible renders stay keyed by fingerprint
+# with no expiry.
+UNAVAILABLE_TTL_SECONDS = 7 * 24 * 60 * 60
 
 
 def audio_fingerprint(renderer):
-    def stat(path):
-        info = Path(path).stat()
-        return [Path(path).name, info.st_size, info.st_mtime_ns]
-
-    payload = [
-        RENDER_VERSION,
-        renderer.version,
-        stat(renderer.library_path),
-        [stat(path) for path in renderer.bank_files],
-    ]
-    return hashlib.sha256(json.dumps(payload).encode()).hexdigest()[:32]
+    # Key on the rendering code closure (a probe/trim fix must
+    # re-render), the FMOD library identity and every bank read --
+    # not a manual render version.
+    payload = {
+        "code": cache_key.code_digest([Path(__file__)]),
+        "version": renderer.version,
+        "library": cache_key.stat_identity(renderer.library_path),
+        "banks": [
+            cache_key.stat_identity(path) for path in renderer.bank_files
+        ],
+    }
+    return cache_key.payload_digest(payload)[:32]
 
 
 class AudioCache:
@@ -788,7 +795,7 @@ class AudioCache:
         temporary.write_text(json.dumps(events) + "\n", encoding="utf-8")
         os.replace(temporary, path)
 
-    def lookup(self, event, destination):
+    def lookup(self, event, destination, now=None):
         """Return (found, exported-or-None); copy the cached WAV out."""
         wav, marker = self._paths(event)
         if not marker.is_file():
@@ -798,7 +805,11 @@ class AudioCache:
             if record.get("event") != event:
                 return False, None
             if record.get("unavailable"):
-                return True, None
+                stored_at = record.get("stored_at")
+                if stored_at is None:
+                    return False, None  # legacy marker: re-probe once
+                age = (time.time() if now is None else now) - stored_at
+                return (True, None) if age < UNAVAILABLE_TTL_SECONDS else (False, None)
             if not wav.is_file() or not audible(wav):
                 return False, None
             shutil.copy2(wav, destination)
@@ -815,7 +826,12 @@ class AudioCache:
         temporary = marker.with_suffix(".tmp-" + uuid.uuid4().hex)
         temporary.write_text(
             json.dumps(
-                dict(event=event, exported=exported, unavailable=exported is None)
+                dict(
+                    event=event,
+                    exported=exported,
+                    unavailable=exported is None,
+                    stored_at=time.time(),
+                )
             )
             + "\n",
             encoding="utf-8",

@@ -1,6 +1,86 @@
 //! Atomic writes for user preferences and progress. Failures are shown before exit.
-use std::{io::Write, path::Path, sync::Mutex};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 static ERRORS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static NOTICES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+fn notice(message: String) {
+    eprintln!("{message}");
+    NOTICES.lock().unwrap().push(message);
+}
+/// Drain user-visible notices recorded while loading state (for example a
+/// corrupt file backed up at startup), so the app can show them in-window
+/// instead of only in the exit dialog.
+pub fn take_notices() -> Vec<String> {
+    std::mem::take(&mut *NOTICES.lock().unwrap())
+}
+/// Move a state file that could not be loaded aside, untouched, so the
+/// defaults that replace it in memory can never overwrite the only copy.
+/// The backup sits beside the original as `<name>.corrupt-<unix time>`.
+fn backup_unreadable(path: &Path) -> Result<PathBuf, String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "state".into());
+    for suffix in 0..100 {
+        let backup = path.with_file_name(if suffix == 0 {
+            format!("{name}.corrupt-{stamp}")
+        } else {
+            format!("{name}.corrupt-{stamp}-{suffix}")
+        });
+        if backup.exists() {
+            continue;
+        }
+        return std::fs::rename(path, &backup)
+            .or_else(|_| std::fs::copy(path, &backup).map(|_| ()))
+            .map(|_| backup)
+            .map_err(|e| e.to_string());
+    }
+    Err("too many existing backups".into())
+}
+/// Load one piece of persisted user state.
+///
+/// A missing file is a first run and yields `fallback` quietly. A file
+/// that exists but cannot be read or parsed is backed up beside the
+/// original (see `backup_unreadable`) and reported through
+/// `take_notices`/`report_errors`, instead of being silently replaced
+/// with defaults and then overwritten on exit.
+pub fn load_state<T: serde::de::DeserializeOwned>(path: &Path, fallback: T) -> T {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return fallback,
+        Err(error) => {
+            report_unreadable(path, &error.to_string());
+            return fallback;
+        }
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(error) => {
+            report_unreadable(path, &error.to_string());
+            fallback
+        }
+    }
+}
+fn report_unreadable(path: &Path, error: &str) {
+    match backup_unreadable(path) {
+        Ok(backup) => notice(format!(
+            "{} could not be loaded ({error}). The original was kept as {} and defaults are being used, so nothing was overwritten.",
+            path.display(),
+            backup.display()
+        )),
+        Err(backup_error) => notice(format!(
+            "{} could not be loaded ({error}), and it could not be backed up either ({backup_error}). Defaults are being used; the original file was left in place.",
+            path.display()
+        )),
+    }
+}
 pub fn save(path: &Path, value: &impl serde::Serialize) {
     if let Err(error) = write_json(path, value) {
         ERRORS
@@ -73,13 +153,23 @@ fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 pub fn report_errors() {
     let errors = std::mem::take(&mut *ERRORS.lock().unwrap());
-    if errors.is_empty() {
+    // Notices the app did not already show in-window (for example a
+    // corrupt state file backed up during a later profile switch).
+    let notices = take_notices();
+    if errors.is_empty() && notices.is_empty() {
         return;
     }
-    let message = format!(
-        "Atlas could not save some changes. Existing saved files were preserved.\n\n{}",
-        errors.join("\n")
-    );
+    let mut sections = Vec::new();
+    if !notices.is_empty() {
+        sections.push(notices.join("\n"));
+    }
+    if !errors.is_empty() {
+        sections.push(format!(
+            "Atlas could not save some changes. Existing saved files were preserved.\n\n{}",
+            errors.join("\n")
+        ));
+    }
+    let message = sections.join("\n\n");
     eprintln!("{message}");
     crate::dialogs::show_error(&message);
 }
@@ -101,6 +191,67 @@ mod tests {
         std::fs::create_dir(&blocked).unwrap();
         assert!(write_bytes(&blocked, b"replacement").is_err());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("atlas-{name}-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+    #[test]
+    fn corrupt_state_is_backed_up_not_overwritten() {
+        let dir = temp_dir("corrupt-state");
+        let path = dir.join("crafting.json");
+        std::fs::write(&path, b"{\"selected\": {\"peeper\": 2}").unwrap();
+        let loaded: Vec<String> = load_state(&path, vec!["default".into()]);
+        assert_eq!(loaded, ["default"]);
+        // The corrupt original survives byte-for-byte beside the state
+        // file, so the defaults saved on exit cannot destroy it.
+        assert!(!path.exists());
+        let backups: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert!(
+            backups[0]
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("crafting.json.corrupt-"),
+            "{backups:?}"
+        );
+        assert_eq!(
+            std::fs::read(&backups[0]).unwrap(),
+            b"{\"selected\": {\"peeper\": 2}"
+        );
+        assert!(
+            take_notices()
+                .iter()
+                .any(|n| n.contains("crafting.json") && n.contains("corrupt-")),
+            "corrupt load must be reported, not silent"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn missing_and_valid_state_load_quietly() {
+        let dir = temp_dir("valid-state");
+        let path = dir.join("visited.json");
+        let loaded: Vec<String> = load_state(&path, vec!["default".into()]);
+        assert_eq!(loaded, ["default"]);
+        assert!(!path.exists(), "missing state must not create a backup");
+        std::fs::write(&path, b"[\"kelp\"]").unwrap();
+        let loaded: Vec<String> = load_state(&path, Vec::new());
+        assert_eq!(loaded, ["kelp"]);
+        assert_eq!(std::fs::read(&path).unwrap(), b"[\"kelp\"]");
+        assert!(
+            take_notices().iter().all(|n| !n.contains("visited.json")),
+            "valid/missing state must not raise a notice"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]

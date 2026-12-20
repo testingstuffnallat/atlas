@@ -128,6 +128,11 @@ fn main() -> eframe::Result {
         "Atlas",
         eframe::NativeOptions {
             viewport,
+            // egui memory (panel widths/heights, section open state,
+            // scroll positions) and window geometry persist here, in
+            // Atlas's own app directory, instead of resetting every
+            // launch or landing in eframe's platform default folder.
+            persistence_path: Some(setup::app_dir().join("egui-state.ron")),
             ..Default::default()
         },
         Box::new(|cc| Ok(Box::new(mcp::Application::new(cc)))),

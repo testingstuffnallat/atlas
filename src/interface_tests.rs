@@ -147,16 +147,16 @@ fn saved_markers_follow_depth_controls_and_refresh_names_without_a_new_save() {
     }
     let ctx = egui::Context::default();
     let mut atlas = Atlas::from_context(&ctx);
-    atlas.layer = 4;
+    atlas.layer = MapLayer::DeepCaves;
     atlas.min_y = -100.0;
     atlas.max_y = 0.0;
-    assert!(!atlas.saved_position_visible([0.0, -20.0, 0.0], 1, "Loaded Slots"));
-    assert!(!atlas.saved_position_visible([0.0, -200.0, 0.0], 4, "Loaded Slots"));
-    assert!(atlas.saved_position_visible([0.0, -20.0, 0.0], 4, "Loaded Slots"));
+    assert!(!atlas.saved_position_visible([0.0, -20.0, 0.0], MapLayer::Surface, "Loaded Slots"));
+    assert!(!atlas.saved_position_visible([0.0, -200.0, 0.0], MapLayer::DeepCaves, "Loaded Slots"));
+    assert!(atlas.saved_position_visible([0.0, -20.0, 0.0], MapLayer::DeepCaves, "Loaded Slots"));
     atlas.locators_across_layers = true;
-    assert!(atlas.saved_position_visible([0.0, -20.0, 0.0], 1, "Player"));
+    assert!(atlas.saved_position_visible([0.0, -20.0, 0.0], MapLayer::Surface, "Player"));
     atlas.locators_across_layers = false;
-    assert!(!atlas.saved_position_visible([0.0, -20.0, 0.0], 1, "Player"));
+    assert!(!atlas.saved_position_visible([0.0, -20.0, 0.0], MapLayer::Surface, "Player"));
     atlas.save_storage = false;
     assert!(!atlas.saved_kind_enabled("Storage"));
     let entity = &atlas.meta.types[0];
@@ -314,6 +314,7 @@ fn top_tabs_switch_screens_and_preserve_map_state() {
         events: events::Events::new(std::env::temp_dir().join("atlas-no-events")),
         text_size: 18.0,
         marker_scale: 1.0,
+        preferences: Default::default(),
         display: Default::default(),
         unfinished: Unfinished {
             map_3d: true,
@@ -422,12 +423,12 @@ fn object_layer_toggle_is_shared_across_surface_and_cave_modes() {
     let ctx = egui::Context::default();
     let mut atlas = Atlas::from_context(&ctx);
     assert!(atlas.only_current_layer);
-    atlas.layer = 1;
-    assert!(!atlas.in_layer([0., -900., 0.], 3, None));
+    atlas.layer = MapLayer::Surface;
+    assert!(!atlas.in_layer([0., -900., 0.], MapLayer::MidCaves, None));
     atlas.only_current_layer = false;
-    assert!(atlas.in_layer([0., -900., 0.], 3, None));
-    atlas.layer = 7;
-    assert!(atlas.in_layer([0., 100., 0.], 0, None));
+    assert!(atlas.in_layer([0., -900., 0.], MapLayer::MidCaves, None));
+    atlas.layer = MapLayer::SmallCaves;
+    assert!(atlas.in_layer([0., 100., 0.], MapLayer::Land, None));
 }
 #[test]
 #[cfg_attr(
@@ -546,8 +547,11 @@ fn map_modes_keep_main_biomes_separate_from_small_caves_and_slice() {
     let caves = text_position(&output, "Small Caves");
     click(&mut atlas, &ctx, caves);
     assert!(atlas.small_caves);
-    assert_eq!(atlas.layer, 7);
-    assert_eq!(atlas.maps[7].names[0], "Grand Reef Deep");
+    assert_eq!(atlas.layer, MapLayer::SmallCaves);
+    assert_eq!(
+        atlas.maps[MapLayer::SmallCaves.index()].names[0],
+        "Grand Reef Deep"
+    );
     let orange = atlas
         .meta
         .types
@@ -569,22 +573,25 @@ fn map_modes_keep_main_biomes_separate_from_small_caves_and_slice() {
     let output = frame(&mut atlas, &ctx, vec![]);
     let caves = text_position(&output, "Small Caves");
     click(&mut atlas, &ctx, caves);
-    assert_eq!(atlas.maps[7].names[0], "Sparse Reef Deep");
-    atlas.cave_step = maps::small_cave_names().len();
+    assert_eq!(
+        atlas.maps[MapLayer::SmallCaves.index()].names[0],
+        "Sparse Reef Deep"
+    );
+    atlas.cave_step = atlas.meta.small_cave_names().len();
     frame(&mut atlas, &ctx, vec![]);
-    assert_eq!(atlas.layer, 6);
+    assert_eq!(atlas.layer, MapLayer::HeightSlice);
     let output = frame(&mut atlas, &ctx, vec![]);
     let biomes = text_position(&output, "Biomes");
     click(&mut atlas, &ctx, biomes);
     assert!(!atlas.small_caves);
-    assert_eq!(atlas.layer, 1);
+    assert_eq!(atlas.layer, MapLayer::Surface);
     assert!(
         !atlas
             .visible_objects
             .iter()
             .any(|i| atlas.objects[*i].entity == orange)
     );
-    assert_eq!(atlas.biome_step, 1);
+    assert_eq!(atlas.biome_step, MapLayer::Surface);
     assert_eq!(atlas.min_y, -2200.0);
 }
 #[test]
@@ -650,7 +657,10 @@ fn small_caves_dropdown_selects_a_named_region() {
     let region = text_position(&output, "Sparse Reef Deep");
     click(&mut atlas, &ctx, region);
     assert_eq!(atlas.cave_step, 1);
-    assert_eq!(atlas.maps[7].names[0], "Sparse Reef Deep");
+    assert_eq!(
+        atlas.maps[MapLayer::SmallCaves.index()].names[0],
+        "Sparse Reef Deep"
+    );
 }
 #[test]
 #[cfg_attr(
@@ -755,16 +765,19 @@ fn below_zero_import_renders_each_major_2d_layer() {
     assets::load_directory(std::path::Path::new(&root)).unwrap();
     let ctx = egui::Context::default();
     let mut atlas = Atlas::from_context(&ctx);
-    assert!(atlas.meta.is_below_zero());
+    assert_eq!(atlas.meta.game(), Ok(crate::game_profile::Game::BelowZero));
     assert!(!atlas.aurora_visible);
-    assert_eq!(atlas.meta.layer_name(0), "Land and ice");
-    assert_eq!(atlas.meta.layer_name(4), "Crystal Caves");
+    assert_eq!(atlas.meta.layer_name(MapLayer::Land), "Land and ice");
+    assert_eq!(atlas.meta.layer_name(MapLayer::DeepCaves), "Crystal Caves");
     assert!(!atlas.objects.is_empty() && !atlas.slots.is_empty());
-    for layer in 0..6 {
+    for layer in MapLayer::MAJOR {
         atlas.layer = layer;
         atlas.dirty = true;
         atlas.refresh();
         let output = frame(&mut atlas, &ctx, vec![]);
-        assert!(!output.shapes.is_empty(), "empty Below Zero layer {layer}");
+        assert!(
+            !output.shapes.is_empty(),
+            "empty Below Zero layer {layer:?}"
+        );
     }
 }

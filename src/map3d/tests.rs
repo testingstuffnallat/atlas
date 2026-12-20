@@ -648,13 +648,13 @@ fn local_terrain_gpu_renders_full_map() {
             let ctx = egui::Context::default();
             let mut atlas = Atlas::from_context(&ctx);
             for (layer, name) in [
-                (2, "jellyshroom"),
-                (3, "lost-river"),
-                (4, "ilz"),
-                (5, "lava-lakes"),
-                (6, "height-slice"),
-                (7, "small-cave"),
-                (7, "kelp-cave"),
+                (MapLayer::ShallowCaves, "jellyshroom"),
+                (MapLayer::MidCaves, "lost-river"),
+                (MapLayer::DeepCaves, "ilz"),
+                (MapLayer::DeepestCaves, "lava-lakes"),
+                (MapLayer::HeightSlice, "height-slice"),
+                (MapLayer::SmallCaves, "small-cave"),
+                (MapLayer::SmallCaves, "kelp-cave"),
             ] {
                 if let Ok(filter) = std::env::var("ATLAS_CAVE_GPU_FILTER")
                     && !filter.split(',').any(|selected| selected == name)
@@ -662,7 +662,7 @@ fn local_terrain_gpu_renders_full_map() {
                     continue;
                 }
                 atlas.layer = layer;
-                if layer == 7 {
+                if layer == MapLayer::SmallCaves {
                     atlas.cave_step = if name == "kelp-cave" { 3 } else { 0 };
                     let view = atlas.cave_intervals.small_view(
                         &ctx,
@@ -673,7 +673,7 @@ fn local_terrain_gpu_renders_full_map() {
                     if atlas.maps.len() == 7 {
                         atlas.maps.push(view);
                     } else {
-                        atlas.maps[7] = view;
+                        atlas.maps[MapLayer::SmallCaves.index()] = view;
                     }
                 }
                 gpu.top_down = true;
@@ -768,7 +768,7 @@ fn local_terrain_gpu_renders_full_map() {
                     let x = center[0] + ((i % 1024) as f32 + 0.5 - 512.) * span / 1024.;
                     let z = center[1] + ((i / 1024) as f32 + 0.5 - 512.) * span / 1024.;
                     if let Some(index) = map_index(&atlas.meta, x, z) {
-                        let floor = atlas.maps[layer].heights[index];
+                        let floor = atlas.maps[layer.index()].heights[index];
                         let mut cut = atlas.cave_intervals.floor_cut(index, floor);
                         // GPU interpolation can choose the neighbouring texel when a
                         // fragment falls within a few millimetres of a grid edge.
@@ -809,7 +809,7 @@ fn local_terrain_gpu_renders_full_map() {
                                     let j = zz as usize * atlas.meta.width + xx as usize;
                                     let other = atlas
                                         .cave_intervals
-                                        .floor_cut(j, atlas.maps[layer].heights[j]);
+                                        .floor_cut(j, atlas.maps[layer.index()].heights[j]);
                                     if other.is_finite() {
                                         cut = if cut.is_finite() {
                                             cut.max(other)
@@ -1005,13 +1005,13 @@ fn surface_mesh_keeps_cliffs_and_roofs_in_cave_tagged_batches() {
         return;
     }
     let mut atlas = Atlas::from_context(&egui::Context::default());
-    atlas.layer = 1;
+    atlas.layer = MapLayer::Surface;
     // A synthetic cliff crosses the viewer's clustering cells. Its low side must
     // survive even when a vertex shifts onto the upper raster cell.
-    atlas.maps[1].heights.fill(-20.0);
+    atlas.maps[MapLayer::Surface.index()].heights.fill(-20.0);
     let x = atlas.meta.width / 2;
     let z = atlas.meta.height / 2;
-    atlas.maps[1].heights[z * atlas.meta.width + x + 1] = -100.0;
+    atlas.maps[MapLayer::Surface.index()].heights[z * atlas.meta.width + x + 1] = -100.0;
     let p = [
         atlas.meta.origin[0] + (x as f32 + 0.5) * atlas.meta.world_size / atlas.meta.width as f32,
         -95.0,
@@ -1034,9 +1034,14 @@ fn selected_layer_removes_overburden_and_unrelated_cave_geometry() {
     }
     let ctx = egui::Context::default();
     let mut atlas = Atlas::from_context(&ctx);
-    atlas.layer = 2;
+    atlas.layer = MapLayer::ShallowCaves;
     let mut cave = None;
-    for (i, h) in atlas.maps[2].heights.iter().enumerate().step_by(3) {
+    for (i, h) in atlas.maps[MapLayer::ShallowCaves.index()]
+        .heights
+        .iter()
+        .enumerate()
+        .step_by(3)
+    {
         if !h.is_finite() {
             continue;
         }
@@ -1055,13 +1060,13 @@ fn selected_layer_removes_overburden_and_unrelated_cave_geometry() {
     let p = cave.expect("Imported Jellyshroom floor must remain visible");
     assert!(!terrain_in_view(&atlas, [p[0], 200.0, p[2]]));
     assert!(!terrain_in_view(&atlas, [p[0], -1500.0, p[2]]));
-    atlas.layer = 0;
+    atlas.layer = MapLayer::Land;
     assert!(!terrain_in_view(&atlas, p));
-    atlas.layer = 1;
+    atlas.layer = MapLayer::Surface;
     // Cave geometry is occluded by the complete surface shell rather than deleted.
     assert!(terrain_in_view(&atlas, p));
     let first = ViewKey::of(&atlas);
-    atlas.layer = 6;
+    atlas.layer = MapLayer::HeightSlice;
     atlas.cave_height = -200.0;
     let second = ViewKey::of(&atlas);
     atlas.cave_height = -500.0;
@@ -1179,7 +1184,7 @@ fn scene_uses_shared_selection_and_cave_occupancy() {
             assert!(atlas.visible_objects.contains(&i));
         }
     }
-    atlas.layer = 2;
+    atlas.layer = MapLayer::ShallowCaves;
     let mut viewer = Viewer::new(PathBuf::new());
     viewer.focus_cave(&atlas);
     assert!(

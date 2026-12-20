@@ -1,5 +1,5 @@
 //! Optional authored geometry and point overlays, independent of object selection.
-use atlas_core::{Metadata, Placement, classify_layer};
+use atlas_core::{MapLayer, Metadata, Placement, classify_layer};
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -123,7 +123,7 @@ pub struct Overlays {
     pub marker_scale: f32,
     selected_prefabs: BTreeSet<String>,
     pub sites: Vec<Site>,
-    site_layers: Vec<usize>,
+    site_layers: Vec<MapLayer>,
     radiation: bool,
     radiation_radius: f32,
     explosion: bool,
@@ -137,8 +137,8 @@ pub struct Overlays {
     build_map: BuildMap,
     build_texture: egui::TextureHandle,
     features: WorldFeatures,
-    arch_layers: Vec<usize>,
-    brine_layers: Vec<usize>,
+    arch_layers: Vec<MapLayer>,
+    brine_layers: Vec<MapLayer>,
     arches: bool,
     brine: bool,
 }
@@ -339,13 +339,13 @@ impl Overlays {
     pub(crate) fn append_3d(
         &self,
         scene: &mut crate::map3d::Scene,
-        layer: usize,
+        layer: MapLayer,
         range: [f32; 2],
-        visible: impl Fn([f32; 3], usize) -> bool,
+        visible: impl Fn([f32; 3], MapLayer) -> bool,
     ) {
         for (i, site) in self.sites.iter().enumerate() {
             if !self.site_enabled(site)
-                || (layer < 6 && self.site_layers[i] != layer)
+                || (layer.is_major() && self.site_layers[i] != layer)
                 || !visible(site.position_xyz, self.site_layers[i])
                 || site.position_xyz[1] < range[0]
                 || site.position_xyz[1] > range[1]
@@ -373,28 +373,28 @@ impl Overlays {
                 Some(crate::Pick::Site(i)),
             );
         }
-        if self.radiation && layer <= 1 {
+        if self.radiation && layer.is_surface_or_land() {
             scene.sphere(
                 self.hazards.radiation.center_xyz,
                 self.radiation_radius,
                 crate::ui_polish::GREEN,
             );
         }
-        if self.explosion && layer <= 1 {
+        if self.explosion && layer.is_surface_or_land() {
             scene.sphere(
                 self.hazards.explosion.center_xyz,
                 self.hazards.explosion.damage_radius,
                 EXPLOSION_COLOR,
             );
         }
-        if self.treaders && layer == 1 {
+        if self.treaders && layer == MapLayer::Surface {
             for route in &self.routes.paths {
                 for p in route.points_xyz.windows(2) {
                     scene.line(p[0], p[1], TREADER_COLORS[0]);
                 }
             }
         }
-        if self.build_area && layer == 1 {
+        if self.build_area && layer == MapLayer::Surface {
             let mask = atlas_core::assets::bytes("mvb-placement-mask.bin");
             let m = &self.build_map;
             // Trace the actual exclusion-mask boundary on the water plane.
@@ -489,11 +489,11 @@ impl Overlays {
     fn feature_in_layer(
         &self,
         position: [f32; 3],
-        known: usize,
-        layer: usize,
+        known: MapLayer,
+        layer: MapLayer,
         range: [f32; 2],
     ) -> bool {
-        (layer >= 6 || known == layer) && position[1] >= range[0] && position[1] <= range[1]
+        (!layer.is_major() || known == layer) && position[1] >= range[0] && position[1] <= range[1]
     }
     fn site_enabled(&self, site: &Site) -> bool {
         match site.kind.as_str() {
@@ -582,7 +582,7 @@ impl Overlays {
         painter: &egui::Painter,
         screen: impl Fn(f32, f32) -> Pos2,
         mouse: Option<Pos2>,
-        view: (usize, [f32; 2]),
+        view: (MapLayer, [f32; 2]),
         visited: &BTreeSet<String>,
         visible: impl Fn([f32; 3]) -> bool,
     ) -> (Option<(f32, usize)>, usize, BTreeSet<usize>) {
@@ -659,7 +659,7 @@ impl Overlays {
                 _ => continue,
             };
             if !self.site_enabled(site)
-                || (layer < 6 && self.site_layers[i] != layer)
+                || (layer.is_major() && self.site_layers[i] != layer)
                 || !visible(site.position_xyz)
                 || site.position_xyz[1] < range[0]
                 || site.position_xyz[1] > range[1]
@@ -721,9 +721,9 @@ impl Overlays {
         painter: &egui::Painter,
         screen: impl Fn(f32, f32) -> Pos2,
         scale: f32,
-        layer: usize,
+        layer: MapLayer,
     ) {
-        if self.build_area && layer == 1 {
+        if self.build_area && layer == MapLayer::Surface {
             let [x, z] = self.build_map.origin_xz;
             let span = self.build_map.world_size;
             painter.image(
@@ -733,7 +733,7 @@ impl Overlays {
                 Color32::WHITE,
             );
         }
-        if layer <= 1 {
+        if layer.is_surface_or_land() {
             for (enabled, pos, radius, color) in [
                 (
                     self.radiation,
@@ -757,7 +757,7 @@ impl Overlays {
                 painter.circle_stroke(point, r, Stroke::new(1.4_f32, color));
             }
         }
-        if self.treaders && layer == 1 {
+        if self.treaders && layer == MapLayer::Surface {
             for (index, route) in self.routes.paths.iter().enumerate() {
                 let color = if index == 0 {
                     TREADER_COLORS[0]
@@ -837,12 +837,12 @@ mod tests {
                     let (_, painter) =
                         ui.allocate_painter(egui::vec2(580.0, 580.0), egui::Sense::hover());
                     let screen = |x: f32, z: f32| Pos2::new(300.0 + x * 0.14, 300.0 - z * 0.14);
-                    overlays.paint(&painter, screen, 0.14, 1);
+                    overlays.paint(&painter, screen, 0.14, MapLayer::Surface);
                     let (_, count, _) = overlays.paint_sites(
                         &painter,
                         screen,
                         None,
-                        (1, [-2200.0, 200.0]),
+                        (MapLayer::Surface, [-2200.0, 200.0]),
                         &BTreeSet::new(),
                         |_| true,
                     );

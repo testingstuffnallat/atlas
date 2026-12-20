@@ -190,8 +190,16 @@ class ExtractionSecurityTests(unittest.TestCase):
     def test_action_references_are_commit_pinned(self):
         import re
 
-        text = (BASE.parent / ".github/workflows/release.yml").read_text()
-        refs = re.findall(r"uses: ([^\s]+)", text)
+        text = "".join(
+            (BASE.parent / ".github/workflows" / name).read_text()
+            for name in ("release.yml", "tests.yml")
+        )
+        # The reusable-workflow call is a local path, not an action ref.
+        refs = [
+            ref
+            for ref in re.findall(r"uses: ([^\s]+)", text)
+            if not ref.startswith("./")
+        ]
         self.assertTrue(refs)
         self.assertTrue(all(re.fullmatch(r"[^@]+@[0-9a-f]{40}", ref) for ref in refs))
 
@@ -213,6 +221,7 @@ class CompilerDiscoveryTests(unittest.TestCase):
             system="Windows",
             env={},
             which=lambda name: "/usr/bin/clang++" if name == "clang++" else None,
+            probe=lambda compiler: True,
         )
         self.assertEqual(compiler, "/usr/bin/clang++")
         self.assertEqual(overlay, {})
@@ -433,3 +442,149 @@ class HelperStalenessTests(unittest.TestCase):
             self.assertTrue(b.helper_needs_build(helper, source))
             os.utime(helper, (3000, 3000))
             self.assertFalse(b.helper_needs_build(helper, source))
+
+
+class StaleHelperTests(unittest.TestCase):
+    def test_stamp_detects_source_change_despite_mtimes(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            source = root / "Program.cs"
+            source.write_text("v1")
+            published = root / "published"
+            published.mkdir()
+            helper = published / "Helper.dll"
+            helper.write_bytes(b"dll")
+            b.write_helper_stamp(published, [source])
+            self.assertFalse(b.helper_stale([helper], [source]))
+            source.write_text("v2")
+            # Even with the helper touched newer, the stamp wins.
+            os.utime(helper, (source.stat().st_atime + 100,) * 2)
+            self.assertTrue(b.helper_stale([helper], [source]))
+
+    def test_mtime_fallback_without_stamp(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            source = root / "Program.cs"
+            source.write_text("v1")
+            helper = root / "Helper.dll"
+            helper.write_bytes(b"dll")
+            os.utime(helper, (1000, 1000))
+            os.utime(source, (2000, 2000))
+            self.assertTrue(b.helper_stale([helper], [source]))
+            os.utime(helper, (3000, 3000))
+            self.assertFalse(b.helper_stale([helper], [source]))
+            # No source (packaged layout): shipped helper is trusted.
+            self.assertFalse(b.helper_stale([helper], []))
+
+    def test_stale_published_terrain_probe_is_not_reused(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t) / "atlas"
+            (root / "importer/TerrainProbe").mkdir(parents=True)
+            (root / "importer/TerrainProbe/TerrainProbe.csproj").write_text(
+                "<Project/>"
+            )
+            for relative in b.TERRAIN_PROBE_FILES:
+                path = root / "importer/TerrainProbe/published" / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"old helper")
+                os.utime(path, (1000, 1000))
+            source = root / "importer/TerrainProbe/Program.cs"
+            source.write_text("// newer source")
+            os.utime(source, (2000, 2000))
+            with self.assertRaisesRegex(b.SetupError, "republish_terrain_probe"):
+                b.ensure_terrain_probe(root, Path(t) / "cache", False, b.Reporter())
+
+    def test_shared_helper_sets_and_platforms(self):
+        self.assertEqual(len(b.TERRAIN_PROBE_FILES), 6)
+        self.assertIn("below-zero/TerrainProbe.dll", b.TERRAIN_PROBE_FILES)
+        self.assertTrue(set(b.SCHEMA_PROBE_REQUIRED) <= set(b.SCHEMA_PROBE_FILES))
+        self.assertEqual(
+            set(b.SUPPORTED_PLATFORMS),
+            set(b.CATALOG["python"]["runtimes"])
+            & set(b.CATALOG["dotnet"]["runtimes"]),
+        )
+
+
+class BootstrapFallbackTests(unittest.TestCase):
+    def test_broken_path_compiler_is_skipped(self):
+        compiler, _ = b.find_cpp_compiler(
+            system="Linux",
+            env={},
+            which=lambda name: {"g++": "/broken/g++", "c++": "/usr/bin/c++"}.get(name),
+            probe=lambda compiler: compiler == "/usr/bin/c++",
+        )
+        self.assertEqual(compiler, "/usr/bin/c++")
+
+    def test_version_sort_is_numeric(self):
+        names = [Path("14.9"), Path("14.40.33807"), Path("14.39")]
+        self.assertEqual(
+            [p.name for p in sorted(names, key=b.version_key, reverse=True)],
+            ["14.40.33807", "14.39", "14.9"],
+        )
+
+    def test_stale_setup_lock_is_broken_fresh_lock_blocks(self):
+        with tempfile.TemporaryDirectory() as t:
+            cache = Path(t)
+            lock = cache / ".setup-lock"
+            lock.mkdir()
+            owner = lock / "owner.json"
+            owner.write_text("{}")
+            os.utime(owner, (1000, 1000))
+            acquired, stop = b._acquire_setup_lock(
+                cache, b.Reporter(), timeout=5, stale_after=60
+            )
+            stop.set()
+            self.assertTrue((acquired / "owner.json").is_file())
+            # The fresh lock we now hold blocks a second acquirer.
+            with self.assertRaises(b.SetupError):
+                b._acquire_setup_lock(
+                    cache, b.Reporter(), timeout=0.2, stale_after=3600
+                )
+
+    def test_download_discards_complete_part_on_416(self):
+        import urllib.error
+
+        payload = b"tool-bytes"
+        entry = {
+            "url": "https://github.com/example/tool.zip",
+            "filename": "tool.zip",
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }
+        with tempfile.TemporaryDirectory() as t:
+            cache = Path(t)
+            (cache / "tool.zip.part").write_bytes(payload)
+            calls = []
+
+            class Response:
+                status = 200
+                headers = {"Content-Length": str(len(payload))}
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def __init__(self):
+                    self.sent = False
+
+                def read(self, size):
+                    if self.sent:
+                        return b""
+                    self.sent = True
+                    return payload
+
+            class Opener:
+                def open(self, request, timeout=60):
+                    if request.headers.get("Range"):
+                        raise urllib.error.HTTPError(
+                            request.full_url, 416, "range", None, None
+                        )
+                    calls.append(request)
+                    return Response()
+
+            with mock.patch.object(
+                b.urllib.request, "build_opener", return_value=Opener()
+            ), mock.patch.object(b.time, "sleep", lambda seconds: None):
+                result = b.download(entry, cache, b.Reporter())
+            self.assertEqual(result.read_bytes(), payload)

@@ -51,21 +51,25 @@ def load_scene(root):
             continue
         p = root / (record.findtext("Name") + ".txt")
         d = json.loads(p.read_text(encoding="utf-8-sig"))
-        assert d["type"] == typ and d["m_PathID"] == int(record.findtext("PathID"))
+        if not (d["type"] == typ and d["m_PathID"] == int(record.findtext("PathID"))):
+            raise ValueError('Unexpected game data: d["type"] == typ and d["m_PathID"] == int(record.findtext("PathID"))')
         if typ == "Transform":
-            assert d["m_Father"]["m_FileID"] == 0 and d["m_GameObject"]["m_FileID"] == 0
+            if not (d["m_Father"]["m_FileID"] == 0 and d["m_GameObject"]["m_FileID"] == 0):
+                raise ValueError('Unexpected game data: d["m_Father"]["m_FileID"] == 0 and d["m_GameObject"]["m_FileID"] == 0')
             transforms[d["m_PathID"]] = d
             go = d["m_GameObject"]
             objects[go["m_PathID"]] = dict(m_Name=go["Name"], m_Transform=d)
         else:
-            assert d["m_GameObject"]["m_FileID"] == 0
+            if not (d["m_GameObject"]["m_FileID"] == 0):
+                raise ValueError('Unexpected game data: d["m_GameObject"]["m_FileID"] == 0')
             filters.append(d)
     return transforms, filters, objects
 
 
 def mesh_transform(mesh_name, transforms, filters, objects):
     matches = [f for f in filters if f["m_Mesh"].get("Name") == mesh_name]
-    assert len(matches) == 1, (mesh_name, len(matches))
+    if not (len(matches) == 1):
+        raise ValueError((mesh_name, len(matches)))
     f = matches[0]
     g = objects[f["m_GameObject"]["m_PathID"]]
     t = g["m_Transform"]
@@ -75,7 +79,8 @@ def mesh_transform(mesh_name, transforms, filters, objects):
         t = transforms[t["m_Father"]["m_PathID"]]
         chain.append(t)
         matrix = local_matrix(t) @ matrix
-    assert any(t["m_GameObject"]["Name"] == "Aurora" for t in chain)
+    if not (any(t["m_GameObject"]["Name"] == "Aurora" for t in chain)):
+        raise ValueError('Unexpected game data: any(t["m_GameObject"]["Name"] == "Aurora" for t in chain)')
     return (
         matrix,
         [
@@ -181,7 +186,8 @@ def main():
         for name, id in names:
             matrix, chain, f = mesh_transform(name, ts, fs, gs)
             if state == "exploded":
-                assert any(t["name"] == "starship_exploded_02" for t in chain)
+                if not (any(t["name"] == "starship_exploded_02" for t in chain)):
+                    raise ValueError('Unexpected game data: any(t["name"] == "starship_exploded_02" for t in chain)')
             mesh = a.meshes / f"{name} @{id}.obj"
             if not mesh.exists():
                 mesh = a.extra_meshes / f"{name} @{id}.obj"

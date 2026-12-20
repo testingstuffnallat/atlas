@@ -6,6 +6,7 @@ No web, terrain inference or live save state is used. Requires Pillow.
 
 from pathlib import Path
 from game_layout import game_root, bundle_dir, find_bundle, dotnet
+from game_world import origin as world_origin
 import json, re, hashlib, shutil, argparse
 
 parser = argparse.ArgumentParser()
@@ -37,7 +38,8 @@ source = []
 for name in ["TreaderPath1", "TreaderPath2"]:
     p = next(ROUTES.rglob(name + ".txt"))
     v = values(p)
-    assert v
+    if not (v):
+        raise ValueError('Unexpected game data: v')
     paths.append(
         dict(
             name=name,
@@ -105,9 +107,12 @@ def point(id):
         q, path = trans[parent]
         source.append(path)
         chain.append(q["m_GameObject"]["Name"])
-        assert all(q["m_LocalPosition"][k] == 0 for k in "XYZ")
-        assert all(q["m_LocalScale"][k] == 1 for k in "XYZ")
-        assert [q["m_LocalRotation"][k] for k in "XYZW"] == [0, 0, 0, 1]
+        if not (all(q["m_LocalPosition"][k] == 0 for k in "XYZ")):
+            raise ValueError('Unexpected game data: all(q["m_LocalPosition"][k] == 0 for k in "XYZ")')
+        if not (all(q["m_LocalScale"][k] == 1 for k in "XYZ")):
+            raise ValueError('Unexpected game data: all(q["m_LocalScale"][k] == 1 for k in "XYZ")')
+        if not ([q["m_LocalRotation"][k] for k in "XYZW"] == [0, 0, 0, 1]):
+            raise ValueError('Unexpected game data: [q["m_LocalRotation"][k] for k in "XYZW"] == [0, 0, 0, 1]')
         parent = q["m_Father"]["m_PathID"]
     return dict(
         offset_xyz=vec("m_LocalPosition"),
@@ -125,7 +130,7 @@ meta = dict(
     width=w,
     height=h,
     world_size=4096,
-    origin_xz=[-2048, -2048],
+    origin_xz=[world_origin(GAME)[0], world_origin(GAME)[2]],
     pixel_metres=8,
     mask_orientation="row0-maxZ",
     valid_pixels=sum(mask),

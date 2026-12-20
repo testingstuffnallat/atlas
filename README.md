@@ -115,7 +115,7 @@ For map or terrain-texture problems, launch Atlas with `--log` to record structu
 
 ## Build from source
 
-You need [Rust](https://rustup.rs/). No game files are needed to compile, but a source build still needs a data import before it can show game content, and first import needs a C++17 compiler (terrain helpers) and the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) (SchemaProbe). Packaged releases include those prebuilt.
+You need [Rust](https://rustup.rs/) and Python 3.10–3.13. No game files are needed to compile, but a source build still needs a data import before it can show game content, and first import needs a C++17 compiler (terrain helpers) and the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) (SchemaProbe). Packaged releases include those prebuilt and bundle their own Python.
 
 ```sh
 cargo build --release --locked   # binary in target/release/
@@ -134,7 +134,7 @@ cargo test --locked
 <details>
 <summary>Republishing TerrainProbe</summary>
 
-Full-terrain import uses TerrainProbe, a small helper built against the game's assemblies. Source builds normally download the pinned helper automatically on first import, so you only need this after changing TerrainProbe's source (or if that download is stale). An existing `importer/TerrainProbe/published/` is used as-is and never refreshed automatically, so republish after pulling TerrainProbe changes.
+Full-terrain import uses TerrainProbe, a small helper built against the game's assemblies. Source builds normally download the pinned helper automatically on first import, so you only need this after changing TerrainProbe's source (or if that download is stale). An existing `importer/TerrainProbe/published/` is checked against the TerrainProbe source (hash stamp, then modification time): a stale helper is re-downloaded when the pinned helper matches the source, and otherwise import stops and tells you to republish rather than silently using the old helper.
 
 You need the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) and the game installed. The script finds the Subnautica and SubnauticaZero Steam installs (only those exact game folders, never other Unity games), builds both profiles, and checks the outputs:
 

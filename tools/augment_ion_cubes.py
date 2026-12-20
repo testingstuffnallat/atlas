@@ -8,7 +8,7 @@ from pathlib import Path
 from game_layout import game_root, bundle_dir, find_bundle, dotnet
 import json, re, struct, hashlib
 import extract_world as w
-from augment_object_catalog import database
+from augment_object_catalog import database, require_prefabs
 from extract_overlay_sites import load_dump, local_point, goid
 
 BASE = Path(__file__).resolve().parents[1]
@@ -47,7 +47,8 @@ def templates():
                 point = local_point(transforms, gt[goid(s)], gt[root])
                 targets.append((match[1], point, p.name))
                 used.add(p)
-        assert len(targets) == 1, (stem, len(targets))
+        if not (len(targets) == 1):
+            raise ValueError((stem, len(targets)))
         # Keep each transform contributing to the authored local coordinate as evidence.
         used.update(folder / (str(t) + ".txt") for t in transforms)
         out[cid] = targets
@@ -57,7 +58,16 @@ def templates():
 def run():
     meta = json.loads((BASE / "data/metadata.json").read_text(encoding="utf-8-sig"))
     prefabs = database()
+    require_prefabs(
+        prefabs,
+        {CUBE: "ion cube", DEPOSIT: "ion cube deposit", **ROOTS},
+    )
     ids = {e["id"]: i for i, e in enumerate(meta["types"])}
+    if CUBE not in ids:
+        raise ValueError(
+            f"metadata.json has no type for the ion cube classId ({CUBE}); "
+            "run the world extraction before augmenting ion cubes"
+        )
     records = list(
         struct.iter_unpack("<fffII", (BASE / "data/objects.bin").read_bytes())
     )
@@ -85,7 +95,7 @@ def run():
                 if not o["parent"] and o["trs"]:
                     p, q, s = o["trs"]
                     o["trs"] = (
-                        [v * 160 + off for v, off in zip(batch, [-2048, -3040, -2048])],
+                        [v * 160 + off for v, off in zip(batch, w.ORIGIN)],
                         q,
                         s,
                     )
@@ -133,7 +143,8 @@ def run():
                     if size:
                         ingest(b[p : p + size], source)
                     p += size
-            assert p == len(b)
+            if not (p == len(b)):
+                raise ValueError('Unexpected game data: p == len(b)')
     for stem in ROOTS.values():
         used.update((bundle_dir(w.GAME)).glob(stem + ".prefab_*.bundle"))
     for path in [

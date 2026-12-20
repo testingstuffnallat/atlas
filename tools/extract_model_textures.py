@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
-"""Import preview albedo textures independently of immutable model geometry.
+"""UV/material bindings for imported model geometry.
 
-New geometry imports retain UV/material bindings. Older geometry needs a one-time
-binding recovery; the recovered mesh must match byte-for-byte before it is used.
-Only base colour/alpha is previewed; game-specific animated shaders are not run.
+Shared by the base-planner, Aurora and structure model extractors, which
+retain bindings beside their geometry. Only base colour/alpha is
+previewed; game-specific animated shaders are not run.
 """
 
-import argparse, hashlib, json, os, shutil, struct, subprocess, sys
-from pathlib import Path
-from fs_utils import ensure_dir
+import hashlib, json
 
 
 def material_bindings(assets, links, surface, model, bykey=None):
@@ -102,138 +100,3 @@ def material_bindings(assets, links, surface, model, bykey=None):
         "materials": materials,
         "batches": batches,
     }
-
-
-def extract(a):
-    from extract_encyclopedia_prefabs import extract as recover, stage_bundle
-    from game_layout import bundle_dir
-
-    ensure_dir(a.output, parents=True, exist_ok=True)
-    ensure_dir(a.work, parents=True, exist_ok=True)
-    prefabs = json.loads(
-        (a.data / "encyclopedia-prefab-data.json").read_text(encoding="utf-8-sig")
-    )["by_tech"]
-    from model_bundle_cache import TextureCache
-
-    models = {}
-    missing = set()
-    for tech, record in prefabs.items():
-        name = (
-            record.get("model")
-            or "encyclopedia-models/"
-            + hashlib.sha256(tech.encode()).hexdigest()[:24]
-            + ".bin"
-        )
-        model = a.data / name
-        if not model.is_file():
-            continue
-        binding = model.with_suffix(".materials.json")
-        models[tech] = (model, binding)
-        if not binding.is_file():
-            missing.add(tech)
-    recovered = {}
-    scratch = a.work / "bindings"
-    if missing:
-        # Recover all legacy bindings together, sharing source-bundle loads.
-        recovered = recover(
-            a.game,
-            a.enttech,
-            a.enum,
-            a.assetstudio,
-            a.dotnet,
-            scratch / "work",
-            scratch / "data",
-            True,
-            None,
-            missing,
-            a.schema_probe,
-        )["by_tech"]
-    documents = {}
-    required_bundles = set()
-    required_ids = set()
-    for tech, (model, binding) in models.items():
-        if not binding.is_file():
-            ref = recovered.get(tech, {}).get("model")
-            if not ref:
-                continue
-            binding = (scratch / "data" / ref).with_suffix(".materials.json")
-        doc = json.loads(binding.read_text(encoding="utf-8-sig"))
-        if doc["mesh_sha256"] != hashlib.sha256(model.read_bytes()).hexdigest():
-            print(
-                json.dumps(
-                    {
-                        "event": "texture",
-                        "techtype": tech,
-                        "status": "Geometry changed; reimport this model to recover textures",
-                    }
-                ),
-                flush=True,
-            )
-            continue
-        documents[tech] = (model, doc)
-        required_bundles.update(doc.get("bundles", []))
-        required_ids.update(
-            m["texture_id"] for m in doc["materials"] if m.get("texture_id")
-        )
-    cache = TextureCache(
-        a.work / "texture-batches",
-        bundle_dir(a.game),
-        a.assetstudio,
-        a.dotnet,
-        a.game / "Managed",
-    )
-    cache.prepare(required_bundles, required_ids)
-    results = {}
-    copied = {}
-    for completed, (tech, (model, doc)) in enumerate(documents.items(), 1):
-        for material in doc["materials"]:
-            ident = material.get("texture_id")
-            source = material.get("texture_source")
-            image = cache.find(ident, source) if ident else None
-            if image:
-                if image not in copied:
-                    target = hashlib.sha256(image.read_bytes()).hexdigest() + ".png"
-                    if not (a.output / target).exists():
-                        shutil.copy2(image, a.output / target)
-                    copied[image] = target
-                material["texture"] = copied[image]
-        target = model.stem + ".json"
-        (a.output / target).write_text(
-            json.dumps(doc, separators=(",", ":")) + "\n", encoding="utf-8"
-        )
-        results[model.stem] = target
-        print(
-            json.dumps(
-                {
-                    "event": "texture",
-                    "techtype": tech,
-                    "completed": completed,
-                    "total": len(documents),
-                }
-            ),
-            flush=True,
-        )
-    (a.output.parent / "encyclopedia-textures.json").write_text(
-        json.dumps({"schema_version": 1, "models": results}) + "\n", encoding="utf-8"
-    )
-
-
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    for name in (
-        "game",
-        "data",
-        "output",
-        "work",
-        "enttech",
-        "enum",
-        "assetstudio",
-        "schema-probe",
-    ):
-        p.add_argument("--" + name, type=Path, required=True)
-    p.add_argument("--dotnet", default="dotnet")
-    extract(p.parse_args())
-
-
-if __name__ == "__main__":
-    main()

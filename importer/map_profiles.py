@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib, json, os, shutil, time, uuid
 from pathlib import Path
 import data_sections as sections
+from game_profile import profile_for_id
 
 OPTIONS = json.loads(
     (
@@ -12,17 +13,20 @@ OPTIONS = json.loads(
 )
 BY_ID = {option["id"]: option for option in OPTIONS}
 SEED = ("metadata.json", "biomes.bin", "slots.bin", "cave-batches.json")
-MAP_FILES = ("metadata.json", "biomes.bin", *sections.files("terrain"))
+# Terrain file ownership is the same for every game in the catalog.
+MAP_FILES = ("metadata.json", "biomes.bin", *sections.files("terrain", "subnautica"))
 
 
-def selected(identity, game="subnautica"):
+def selected(identity, game):
+    profile = game if hasattr(game, "scanner_terrain") else profile_for_id(game)
     if identity == "all":
-        # Below Zero has no Mini2 imports; the global actions must not
-        # fail on catalogue entries the panel never offered.
+        # Games without scanner terrain have no Mini2 imports; the
+        # global actions must not fail on catalogue entries the panel
+        # never offered.
         return [
             option
             for option in OPTIONS
-            if game != "below-zero" or option["source"] == "full"
+            if profile.scanner_terrain or option["source"] == "full"
         ]
     if identity not in BY_ID:
         raise ValueError("Unknown map profile: " + identity)
@@ -115,7 +119,10 @@ def describe(folder, option, fingerprint=None):
 
 
 def delete(root, identity, part="all"):
-    for option in selected(identity):
+    # Deletion is not filtered by game: "all" must also remove
+    # profiles the current game could not have imported.
+    options = OPTIONS if identity == "all" else selected(identity, "subnautica")
+    for option in options:
         target = Path(root) / "map-imports" / option["id"]
         if not target.exists():
             continue
@@ -158,12 +165,12 @@ def deduplicate_textures(folder, pool):
 def execute(importer, identity, part="all", action="import"):
     from import_game import validate_view_mesh, validate_terrain_colours, emit
 
-    options = selected(identity, getattr(importer, "identity", "subnautica"))
-    if getattr(importer, "identity", "subnautica") == "below-zero" and any(
+    options = selected(identity, importer.profile)
+    if not importer.profile.scanner_terrain and any(
         option["source"] != "full" for option in options
     ):
         raise ValueError(
-            "Mini2 map imports are not available for Below Zero; "
+            f"Mini2 map imports are not available for {importer.profile.label}; "
             "choose a Full Mesh map import."
         )
     core = importer.output

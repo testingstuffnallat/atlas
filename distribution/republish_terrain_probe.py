@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Republish TerrainProbe locally from the installed Subnautica games.
 
-Source builds use importer/TerrainProbe/published/ as-is and never refresh
-it, so after pulling TerrainProbe source changes, run this from anywhere:
+Source builds check importer/TerrainProbe/published/ against its source
+(stamp hash, then mtime) and refuse a stale helper, so after pulling
+TerrainProbe source changes, run this from anywhere:
 
     python3 distribution/republish_terrain_probe.py
 
@@ -57,11 +58,15 @@ REQUIRED_ASSEMBLIES = (
     "UnityEngine.dll",
 )
 
-EXPECTED_OUTPUT = (
-    "TerrainProbe.dll",
-    "TerrainProbe.deps.json",
-    "TerrainProbe.runtimeconfig.json",
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bootstrap_tools import (  # noqa: E402
+    HELPER_STAMP_NAME,
+    TERRAIN_HELPER_FILES,
+    helper_source_files,
+    write_helper_stamp,
 )
+
+EXPECTED_OUTPUT = TERRAIN_HELPER_FILES
 
 # Some SDKs emit debug symbols next to the dll despite the publish flags
 # below. They are authored build output, not game assemblies, so strip
@@ -244,7 +249,9 @@ def clean_output(output: Path) -> None:
 
 def verify_output(output: Path, game: dict) -> None:
     present = sorted(
-        child.name for child in output.iterdir() if child.name != "below-zero"
+        child.name
+        for child in output.iterdir()
+        if child.name not in ("below-zero", HELPER_STAMP_NAME)
     ) if output.is_dir() else []
     if present != sorted(EXPECTED_OUTPUT):
         raise SystemExit(
@@ -351,6 +358,10 @@ def main(argv: list[str] | None = None) -> int:
                 failures.append(str(error))
     if failures:
         raise SystemExit("\n".join(failures))
+    if not missing:
+        # Stamp only a complete pair: a skipped variant may still be
+        # stale, and the stamp must not claim otherwise.
+        write_helper_stamp(PUBLISHED, helper_source_files(PROJECT))
     print("Done. Source builds will use the republished helper on next import.")
     return 0
 

@@ -243,7 +243,7 @@ impl Encyclopedia {
             egui::CentralPanel::default().show(ctx, |ui| {
                 crate::ui_polish::page_header(ui, "Encyclopedia");
                 ui.label(error);
-                ui.label("Import the encyclopedia from your installed Subnautica game to read entries and view their images.");
+                ui.label(format!("Import the encyclopedia from your installed {} game to read entries and view their images.", crate::game_profile::active().label()));
                 import = ui.button("Import encyclopedia…").clicked();
             });
             return import;

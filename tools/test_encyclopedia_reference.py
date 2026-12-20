@@ -16,7 +16,6 @@ from extract_encyclopedia_prefabs import (
     build_model,
     dependency_index,
     prefab_dependencies,
-    has_external_mesh,
     stage_bundle,
     read_components,
 )
@@ -101,16 +100,6 @@ class ReferenceTests(unittest.TestCase):
             destination.unlink()
             self.assertEqual(source.read_bytes(), b"bundle")
 
-    def test_only_external_meshes_need_dependency_export(self):
-        with tempfile.TemporaryDirectory() as t:
-            root = Path(t)
-            dump, _ = self.fixture(root)
-            self.assertFalse(has_external_mesh(dump))
-            path = dump / "3.txt"
-            doc = json.loads(path.read_text())
-            doc["m_Mesh"]["m_FileID"] = 1
-            path.write_text(json.dumps(doc))
-            self.assertTrue(has_external_mesh(dump))
 
     def test_shared_batch_does_not_join_foreign_health_by_numeric_id(self):
         with tempfile.TemporaryDirectory() as t:

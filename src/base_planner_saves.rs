@@ -168,7 +168,16 @@ impl Library {
             .into_owned();
         let (name, plan) = if value.get("format").is_some() {
             let saved: SavedPlan = serde_json::from_value(value).map_err(|e| e.to_string())?;
-            if saved.format != "atlas-base-plan" || saved.version != 1 {
+            if saved.format != "atlas-base-plan" {
+                return Err("Unsupported base plan format.".into());
+            }
+            if saved.version > 1 {
+                return Err(format!(
+                    "This base plan uses format version {}, newer than this build supports (1). Update Atlas to open it.",
+                    saved.version
+                ));
+            }
+            if saved.version != 1 {
                 return Err("Unsupported base plan format.".into());
             }
             (saved.name, saved.plan)
@@ -262,6 +271,47 @@ fn plan_icon(ui: &mut egui::Ui, trash: bool) -> egui::Response {
         line([-3., 6.], [3., 6.]);
     }
     response
+}
+
+/// Large-room partitions cannot be placed yet. Every load path suspends
+/// them into `disabled_partitions` (kept in the plan, excluded from
+/// materials/energy totals); that must never happen silently, so all
+/// paths share this count and notice.
+pub(super) fn is_partition(tech: &str) -> bool {
+    matches!(tech, "BasePartition" | "BasePartitionDoor")
+}
+pub(super) fn suspended_partition_count(plan: &Plan) -> usize {
+    plan.disabled_partitions.len()
+        + plan
+            .attachments
+            .iter()
+            .filter(|a| is_partition(&a.tech))
+            .count()
+}
+pub(super) fn partition_notice(count: usize) -> Option<String> {
+    (count > 0).then(|| {
+        format!(
+            "{count} large-room partition{} suspended: partition placement is disabled, so {} kept in the plan but excluded from materials and energy totals.",
+            if count == 1 { "" } else { "s" },
+            if count == 1 { "it is" } else { "they are" },
+        )
+    })
+}
+/// Move partition attachments into `disabled_partitions`; returns how
+/// many were newly suspended.
+pub(super) fn suspend_partitions(plan: &mut Plan) -> usize {
+    let mut suspended = Vec::new();
+    plan.attachments.retain(|a| {
+        if is_partition(&a.tech) {
+            suspended.push(a.clone());
+            false
+        } else {
+            true
+        }
+    });
+    let count = suspended.len();
+    plan.disabled_partitions.extend(suspended);
+    count
 }
 
 pub(super) fn validate(plan: &Plan) -> Result<(), String> {
@@ -796,5 +846,221 @@ impl Planner {
                 self.library.load = Some(draft);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rules::{Attachment, Placement};
+
+    fn placement(id: u64, base_id: u64) -> Placement {
+        Placement {
+            id,
+            base_id,
+            tech: "BaseRoom".into(),
+            ..Default::default()
+        }
+    }
+
+    fn plan_with(placements: Vec<Placement>) -> Plan {
+        Plan {
+            placements: placements.into(),
+            ..Default::default()
+        }
+    }
+
+    fn write_temp(name: &str, contents: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("atlas-saves-tests-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{name}.json"));
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    #[test]
+    fn legacy_bare_plan_reads_with_file_stem_name() {
+        let path = write_temp(
+            "legacy-base",
+            r#"{"placements":[{"id":1,"tech":"BaseRoom"}],"depth":42}"#,
+        );
+        let (name, plan) = Library::read_plan(&path).unwrap();
+        assert_eq!(name, "legacy-base");
+        assert_eq!(plan.placements.len(), 1);
+        assert_eq!(plan.depth, 42.0);
+        // Legacy files predate daylight; they were made at full daylight.
+        assert_eq!(plan.daylight, 1.0);
+    }
+
+    #[test]
+    fn future_saved_plan_version_is_rejected_with_update_message() {
+        let path = write_temp(
+            "future",
+            r#"{"format":"atlas-base-plan","version":2,"name":"Future","plan":{"placements":[]}}"#,
+        );
+        let error = Library::read_plan(&path).err().unwrap();
+        assert!(error.contains("format version 2"), "{error}");
+        assert!(error.contains("Update Atlas"), "{error}");
+    }
+
+    #[test]
+    fn unsupported_and_non_plan_files_are_rejected() {
+        for (name, contents, expected) in [
+            (
+                "wrong-format",
+                r#"{"format":"other","version":1,"name":"X","plan":{"placements":[]}}"#,
+                "Unsupported base plan format.",
+            ),
+            (
+                "version-zero",
+                r#"{"format":"atlas-base-plan","version":0,"name":"X","plan":{"placements":[]}}"#,
+                "Unsupported base plan format.",
+            ),
+            (
+                "not-a-plan",
+                r#"{"hello":true}"#,
+                "This file is not a base plan.",
+            ),
+        ] {
+            let path = write_temp(name, contents);
+            assert_eq!(Library::read_plan(&path).err().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn validate_rejects_duplicates_and_dangling_attachments() {
+        assert!(validate(&plan_with(vec![placement(1, 10), placement(2, 10)])).is_ok());
+        // Duplicate placement id.
+        assert!(validate(&plan_with(vec![placement(1, 10), placement(1, 10)])).is_err());
+        // Zero id and empty tech.
+        assert!(validate(&plan_with(vec![placement(0, 10)])).is_err());
+        let mut empty_tech = placement(1, 10);
+        empty_tech.tech.clear();
+        assert!(validate(&plan_with(vec![empty_tech])).is_err());
+        // Attachment reusing a placement id, and one with a missing parent.
+        let mut plan = plan_with(vec![placement(1, 10)]);
+        plan.attachments = vec![Attachment {
+            id: 1,
+            parent_id: 1,
+            tech: "Locker".into(),
+            ..Default::default()
+        }]
+        .into();
+        assert!(validate(&plan).is_err());
+        plan.attachments = vec![Attachment {
+            id: 2,
+            parent_id: 99,
+            tech: "Locker".into(),
+            ..Default::default()
+        }]
+        .into();
+        assert!(validate(&plan).is_err());
+        // Out-of-range daylight.
+        let mut plan = plan_with(vec![placement(1, 10)]);
+        plan.daylight = 1.5;
+        assert!(validate(&plan).is_err());
+    }
+
+    #[test]
+    fn groups_use_base_id_and_legacy_zero_stays_separate() {
+        let pieces: &[rules::Piece] = &[];
+        // Legacy plan: every base_id is 0, so nothing is merged by
+        // membership and each piece keys its own group.
+        let legacy = plan_with(vec![placement(1, 0), placement(2, 0)]);
+        assert_eq!(groups(&legacy, pieces), vec![(1, vec![1]), (2, vec![2])]);
+        // Shared base_id groups together under that id; a different base
+        // and a legacy piece stay apart.
+        let plan = plan_with(vec![
+            placement(1, 10),
+            placement(2, 10),
+            placement(3, 20),
+            placement(4, 0),
+        ]);
+        assert_eq!(
+            groups(&plan, pieces),
+            vec![(10, vec![1, 2]), (20, vec![3]), (4, vec![4])]
+        );
+    }
+
+    #[test]
+    fn subset_keeps_names_attachments_and_clears_gathered() {
+        let pieces: &[rules::Piece] = &[];
+        let mut plan = plan_with(vec![placement(1, 10), placement(2, 10), placement(3, 20)]);
+        plan.attachments = vec![
+            Attachment {
+                id: 4,
+                parent_id: 1,
+                tech: "Locker".into(),
+                ..Default::default()
+            },
+            Attachment {
+                id: 5,
+                parent_id: 3,
+                tech: "Locker".into(),
+                ..Default::default()
+            },
+        ]
+        .into();
+        plan.base_names = BTreeMap::from([(10, "Home".to_owned())]).into();
+        plan.gathered = BTreeSet::from(["Titanium".to_owned()]).into();
+
+        let copy = subset(&plan, Some(&[1, 2]), pieces);
+        assert_eq!(copy.placements.len(), 2);
+        assert_eq!(
+            copy.attachments.iter().map(|a| a.id).collect::<Vec<_>>(),
+            vec![4]
+        );
+        assert_eq!(copy.base_names.get(&10).map(String::as_str), Some("Home"));
+        assert!(copy.gathered.is_empty());
+
+        // Unnamed bases get a generated name in a whole-plan snapshot.
+        let whole = subset(&plan, None, pieces);
+        assert_eq!(whole.base_names.get(&10).map(String::as_str), Some("Home"));
+        assert_eq!(
+            whole.base_names.get(&20).map(String::as_str),
+            Some("Base 2")
+        );
+    }
+
+    fn attachment(id: u64, tech: &str) -> Attachment {
+        Attachment {
+            id,
+            parent_id: 1,
+            tech: tech.into(),
+            wall_slot: None,
+            charging: false,
+            temperature: 75.,
+        }
+    }
+
+    #[test]
+    fn partitions_are_suspended_with_a_visible_count() {
+        let mut plan = Plan {
+            attachments: vec![
+                attachment(2, "BasePartition"),
+                attachment(3, "BasePartitionDoor"),
+                attachment(4, "Fabricator"),
+            ]
+            .into(),
+            disabled_partitions: vec![attachment(5, "BasePartition")].into(),
+            ..Default::default()
+        };
+        assert_eq!(suspended_partition_count(&plan), 3);
+        assert_eq!(suspend_partitions(&mut plan), 2);
+        assert_eq!(plan.attachments.len(), 1);
+        assert_eq!(plan.disabled_partitions.len(), 3);
+        let notice = partition_notice(suspended_partition_count(&plan)).unwrap();
+        assert!(
+            notice.contains("3 large-room partitions suspended"),
+            "{notice}"
+        );
+        assert!(notice.contains("excluded from materials and energy totals"));
+        assert!(partition_notice(0).is_none());
+        assert!(
+            partition_notice(1)
+                .unwrap()
+                .contains("1 large-room partition suspended")
+        );
     }
 }

@@ -2,7 +2,7 @@
 
 from pathlib import Path
 from game_layout import game_root, bundle_dir, find_bundle, dotnet
-from asset_export_cache import ExportCache, managed_fingerprint
+from asset_export_cache import ExportCache
 import argparse, json
 from collections import Counter
 
@@ -65,7 +65,6 @@ def prepare(game, assetstudio, skip_stems=()):
             dotnet(),
             assetstudio,
             game / "Managed",
-            extra_fingerprint=managed_fingerprint(game / "Managed"),
         )
         cache.export_many(jobs)
         counts["exported"] += len(jobs)

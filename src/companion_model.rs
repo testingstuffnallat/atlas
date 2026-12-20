@@ -76,9 +76,8 @@ impl SharedPlan {
         if self.format != "atlas-plan" || self.version != 1 {
             return Err("Unsupported Atlas plan version.".into());
         }
-        if !matches!(self.game_id.as_str(), "subnautica" | "below-zero") {
-            return Err("Unknown game in Atlas plan.".into());
-        }
+        atlas_core::Game::from_id(&self.game_id)
+            .map_err(|_| "Unknown game in Atlas plan.".to_string())?;
         if self.name.trim().is_empty() || self.name.len() > 256 {
             return Err("Give the plan a name of at most 256 characters.".into());
         }

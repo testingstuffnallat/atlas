@@ -14,9 +14,6 @@ import time
 import uuid
 from data_sections import ensure_dir
 
-VERSION = 1
-
-
 def digest(path):
     with Path(path).open("rb") as stream:
         value = hashlib.sha256()
@@ -39,8 +36,8 @@ class TerrainCache:
             )
         )
         inputs = dict(
-            version=VERSION,
-            game=getattr(importer, "identity", "subnautica"),
+            game=getattr(getattr(importer, "profile", None), "id", None)
+            or getattr(importer, "identity", "subnautica"),
             source=kind,
             mesh_only=mesh_only,
             resolution=None if mesh_only else width,
@@ -51,7 +48,16 @@ class TerrainCache:
         )
         tools = importer.build / "tools"
         names = ["build_view_mesh.cpp", "terrain_mesh_io.h", "extract_full_terrain.py"]
-        inputs["driver"] = digest(Path(__file__).with_name("import_game.py"))
+        # The importer driver is hashed as the map section's reachable
+        # method/tool closure, not whole import_game.py: editing an
+        # unrelated stage must not discard cached terrain.  A bare
+        # stand-in importer (tests) falls back to the whole file.
+        stage_code = getattr(importer, "stage_code_digest", None)
+        inputs["driver"] = (
+            stage_code("map")
+            if callable(stage_code)
+            else digest(Path(__file__).with_name("import_game.py"))
+        )
         inputs["cache_driver"] = digest(Path(__file__))
         # game_world carries the Below Zero layer and small-cave mapping
         # build_small_caves uses; a mapping fix must invalidate terrain.
@@ -131,7 +137,7 @@ class TerrainCache:
         if not mesh_only:
             import data_sections
 
-            self.required += data_sections.files("terrain")
+            self.required += data_sections.files("terrain", importer.profile)
         self.extras = (
             []
             if mesh_only

@@ -3,11 +3,11 @@ use super::*;
 /// Vertex colours use the same palettes and game-derived biome fields as the 2D map.
 pub(crate) fn biome_color(a: &Atlas, p: V3) -> V3 {
     let layer = classify_layer(&a.meta, &a.batches, p, None);
-    let c = if layer >= 2 {
+    let c = if layer.is_deep() {
         let name = a.batches.get(&batch_at(&a.meta, p));
         let i = name
-            .and_then(|n| a.maps[layer].names.iter().position(|v| v == n))
-            .unwrap_or(a.maps[layer].names.len().saturating_sub(1));
+            .and_then(|n| a.maps[layer.index()].names.iter().position(|v| v == n))
+            .unwrap_or(a.maps[layer.index()].names.len().saturating_sub(1));
         color(i)
     } else if let Some(group) = a.cave_intervals.small_group(&a.meta, p, None) {
         color(group + 4)
@@ -184,12 +184,12 @@ impl Scene {
             if x < 0.0 || z < 0.0 || x >= a.meta.width as f32 || z >= a.meta.height as f32 {
                 return None;
             }
-            let h = a.maps[a.layer].heights[z as usize * a.meta.width + x as usize];
+            let h = a.maps[a.layer.index()].heights[z as usize * a.meta.width + x as usize];
             h.is_finite().then_some(h + 3.0)
         };
         let terrain_y = |p| terrain_height(p).unwrap_or(0.0);
-        if a.aurora_visible && a.layer <= 1 {
-            if a.aurora_texture {
+        if a.aurora_visible && a.layer.is_surface_or_land() {
+            if a.object_renders_enabled && a.aurora_texture {
                 scene.aurora = Some(a.aurora_exploded);
             } else {
                 for triangle in a.aurora_shape.triangles(a.aurora_exploded) {
@@ -235,7 +235,7 @@ impl Scene {
             }
         }
         if a.biome_borders {
-            for segment in &a.maps[a.layer].borders {
+            for segment in &a.maps[a.layer.index()].borders {
                 let p = crate::maps::contour_world(&a.meta, segment[0]);
                 let q = crate::maps::contour_world(&a.meta, segment[1]);
                 if let (Some(py), Some(qy)) = (terrain_height(p), terrain_height(q))
@@ -276,7 +276,7 @@ impl Scene {
                 scene.line([-2048.0, 0.0, n], [2048.0, 0.0, n], crate::MAP_GRID);
             }
         }
-        if a.start_area && a.layer == 1 {
+        if a.start_area && a.layer == MapLayer::Surface {
             let mask = assets::bytes("lifepod-start-mask.bin");
             // RandomStart is its own north-first 512px mask, independent of terrain resolution.
             let side = (mask.len() as f64).sqrt() as usize;

@@ -216,14 +216,13 @@ def run(args):
 
     # Batched AssetStudio loads shared with the other prefab stages; the
     # dump options match prepare_overlay_sites.py so exports are reused.
-    from asset_export_cache import ExportCache, managed_fingerprint
+    from asset_export_cache import ExportCache
 
     cache = ExportCache(
         args.work.parent / "asset-export-cache",
         args.dotnet,
         args.assetstudio,
         args.game / "Managed",
-        extra_fingerprint=managed_fingerprint(args.game / "Managed"),
     )
     by_stem = {}
     for bundle in bundles.glob("*.prefab_*.bundle"):
@@ -321,7 +320,7 @@ def run(args):
                 if not obj["parent"] and obj["trs"]:
                     _, q, s = obj["trs"]
                     obj["trs"] = (
-                        [v * 160 + off for v, off in zip(batch, [-2048, -3040, -2048])],
+                        [v * 160 + off for v, off in zip(batch, world.ORIGIN)],
                         q,
                         s,
                     )

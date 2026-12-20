@@ -20,7 +20,9 @@ from extract_encyclopedia_prefabs import (
 from extract_aurora_models import preview
 from model_bundle_cache import BundleCache, TextureCache
 from game_layout import bundle_dir
+from game_world import world_dir
 from fs_utils import ensure_dir
+import cache_key
 
 
 def facility(path):
@@ -152,7 +154,7 @@ def placements(game, data, targets):
                 if not obj["parent"] and obj["trs"]:
                     _, q, s = obj["trs"]
                     obj["trs"] = (
-                        [v * 160 + off for v, off in zip(batch, [-2048, -3040, -2048])],
+                        [v * 160 + off for v, off in zip(batch, world.ORIGIN)],
                         q,
                         s,
                     )
@@ -169,7 +171,7 @@ def placements(game, data, targets):
                 )
             )
 
-    build = game / "StreamingAssets/SNUnmanagedData/Build18"
+    build = world_dir(game)
     for source in sorted(sources):
         blob = (build / source).read_bytes()
         if source.startswith("BatchObjectsCache/"):
@@ -344,6 +346,25 @@ def extract(a):
         all_types[cid] = dict(id=cid, prefab=path.decode())
     if offset != len(blob):
         raise ValueError("Incomplete prefab database")
+    # Template checkpoints key on the producing code closure, the
+    # AssetStudio/SchemaProbe binaries and dotnet behind the bundle
+    # dumps, and the catalog/prefab-database/Managed inputs -- not a
+    # manual template version string.
+    template_code = cache_key.payload_digest(
+        {
+            "code": cache_key.code_digest([Path(__file__)]),
+            "assetstudio": cache_key.binary_digest(a.assetstudio),
+            "schema_probe": cache_key.binary_digest(a.schema_probe),
+            "dotnet": cache_key.dotnet_identity(a.dotnet),
+            "catalog": cache_key.file_digest(
+                a.game / "StreamingAssets/aa/catalog.json"
+            ),
+            "prefabs_db": cache_key.file_digest(
+                a.game / "StreamingAssets/SNUnmanagedData/prefabs.db"
+            ),
+            "managed": cache_key.managed_identity(a.game / "Managed"),
+        }
+    )
     templates = {}
     omitted = []
     textures = set()
@@ -394,21 +415,15 @@ def extract(a):
         model = a.work / (cid + ".bin")
         checkpoint = a.work / (cid + ".template.json")
         uv_file = a.work / (cid + ".uv.npy")
-        fingerprint = hashlib.sha256(
-            json.dumps(
+        fingerprint = cache_key.payload_digest(
+            [
+                template_code,
                 [
-                    "structure-template-5-visible-renderers",
-                    [
-                        (
-                            n,
-                            (bundle_dir(a.game) / n).stat().st_size,
-                            (bundle_dir(a.game) / n).stat().st_mtime_ns,
-                        )
-                        for n in dependencies[cid]
-                    ],
-                ]
-            ).encode()
-        ).hexdigest()
+                    cache_key.stat_identity(bundle_dir(a.game) / n, n)
+                    for n in dependencies[cid]
+                ],
+            ]
+        )
         saved = (
             json.loads(checkpoint.read_text(encoding="utf-8-sig"))
             if checkpoint.is_file()
@@ -801,7 +816,7 @@ def extract(a):
                 material_version=3,
                 models=models,
                 omitted=omitted,
-                source="World instances and parent TRS from Build18; authored prefab renderers, UVs and albedo. Static poses, highest visible top projection; no animated shaders or web data.",
+                source="World instances and parent TRS from the selected world (Build18/Expansion); authored prefab renderers, UVs and albedo. Static poses, highest visible top projection; no animated shaders or web data.",
             ),
             indent=2,
         ),

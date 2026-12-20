@@ -2,7 +2,7 @@
 
 from pathlib import Path
 from game_layout import game_root, bundle_dir, find_bundle, dotnet
-from asset_export_cache import ExportCache, managed_fingerprint
+from asset_export_cache import ExportCache
 import argparse
 
 parser = argparse.ArgumentParser()
@@ -65,7 +65,6 @@ if jobs:
         dotnet(),
         args.assetstudio,
         base / "Managed",
-        extra_fingerprint=managed_fingerprint(base / "Managed"),
     )
     cache.export_many(jobs)
 print("Dumped", len(selected))

@@ -13,7 +13,7 @@ import subprocess
 import sys
 import zipfile
 
-from bootstrap_tools import CATALOG, Reporter, download, unpack
+from bootstrap_tools import CATALOG, TERRAIN_PROBE_FILES, Reporter, download, unpack
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -48,14 +48,7 @@ def main():
     archive = tools / manifest["asset"]
     if hashlib.sha256(archive.read_bytes()).hexdigest() != manifest["sha256"]:
         raise RuntimeError("TerrainProbe helper checksum mismatch")
-    allowed = {
-        "TerrainProbe.dll",
-        "TerrainProbe.deps.json",
-        "TerrainProbe.runtimeconfig.json",
-        "below-zero/TerrainProbe.dll",
-        "below-zero/TerrainProbe.deps.json",
-        "below-zero/TerrainProbe.runtimeconfig.json",
-    }
+    allowed = TERRAIN_PROBE_FILES
     terrain = tools / "terrain-probe"
     terrain.mkdir(exist_ok=True)
     with zipfile.ZipFile(archive) as z:

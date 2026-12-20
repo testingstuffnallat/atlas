@@ -18,12 +18,12 @@ from extract_base_planner import catalog_order, enumeration, cell_dimensions
 class PlannerOwnershipTests(unittest.TestCase):
     def test_independent_section_deletion_preserves_other_tabs(self):
         self.assertEqual(
-            set(data_sections.files("base-planner")),
+            set(data_sections.files("base-planner", "subnautica")),
             {"base-planner.json", "base-planner-models"},
         )
         self.assertEqual(
-            data_sections.selected("base planning"),
-            data_sections.selected("base-planner"),
+            data_sections.selected("base planning", "subnautica"),
+            data_sections.selected("base-planner", "subnautica"),
         )
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "data"
@@ -51,6 +51,11 @@ class PlannerOwnershipTests(unittest.TestCase):
             (root / "base-planner-models/room.bin").write_bytes(raw)
             doc = {
                 "schema_version": 1,
+                "rules": {
+                    "schema_version": 1,
+                    "integrity": {"cell": {"Room": -2}, "face": {"Window": -3}},
+                    "energy": {"solar": {"rate": 6}},
+                },
                 "pieces": [
                     {
                         "mesh": "base-planner-models/room.bin",
@@ -81,6 +86,17 @@ class PlannerOwnershipTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Invalid base-planner asset path"):
                 validate_base_planner(root)
 
+    def test_validator_rejects_empty_rules(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for rules in (None, {}, {"schema_version": 1, "integrity": {}, "energy": {}}):
+                doc = {"schema_version": 1, "pieces": [{"tech": "Room"}]}
+                if rules is not None:
+                    doc["rules"] = rules
+                (root / "base-planner.json").write_text(json.dumps(doc))
+                with self.assertRaisesRegex(ValueError, "rules are empty"):
+                    validate_base_planner(root)
+
     def test_texture_validation_confines_paths_and_matches_geometry(self):
         import hashlib
         from PIL import Image
@@ -99,6 +115,14 @@ class PlannerOwnershipTests(unittest.TestCase):
                 json.dumps(
                     {
                         "schema_version": 1,
+                        "rules": {
+                            "schema_version": 1,
+                            "integrity": {
+                                "cell": {"Room": -2},
+                                "face": {"Window": -3},
+                            },
+                            "energy": {"solar": {"rate": 6}},
+                        },
                         "pieces": [{"mesh": "base-planner-models/room.bin"}],
                     }
                 )

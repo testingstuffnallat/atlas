@@ -1,5 +1,5 @@
 //! Local, validated game-data cache. No game content is embedded in this crate.
-use crate::{CatalogEntry, CaveBatch, Metadata, placements, slots};
+use crate::{CatalogEntry, CaveBatch, Game, MapLayer, Metadata, placements, slots};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,11 +49,8 @@ struct Store {
 // screen replacement, and repeated toggles do not accumulate more copies.
 static STORES: [OnceLock<Store>; 2] = [OnceLock::new(), OnceLock::new()];
 static ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-pub fn select_profile(below_zero: bool) {
-    ACTIVE.store(
-        usize::from(below_zero),
-        std::sync::atomic::Ordering::Release,
-    );
+pub fn select_profile(game: Game) {
+    ACTIVE.store(game.index(), std::sync::atomic::Ordering::Release);
 }
 fn store() -> &'static OnceLock<Store> {
     &STORES[ACTIVE.load(std::sync::atomic::Ordering::Acquire)]
@@ -149,22 +146,16 @@ fn read_directory(directory: &Path) -> Result<Store, String> {
         #[serde(default)]
         game_id: String,
     }
-    let below_zero = std::fs::File::open(directory.join("metadata.json"))
+    // Identity decides which files are required, so it is resolved
+    // before anything is read: legacy unlabelled data is the original
+    // game, an unknown id fails closed instead of inheriting its files.
+    let identity = std::fs::File::open(directory.join("metadata.json"))
         .ok()
         .and_then(|f| serde_json::from_reader::<_, WorldIdentity>(std::io::BufReader::new(f)).ok())
-        .is_some_and(|m| m.game_id == "below-zero");
+        .map(|m| m.game_id);
+    let game = Game::from_legacy_id(identity.as_deref())?;
     for &name in REQUIRED_FILES.iter().chain(["world-features.json"].iter()) {
-        if below_zero
-            && matches!(
-                name,
-                "lifepod-start-mask.bin"
-                    | "aurora-shape.json"
-                    | "aurora-hazards.json"
-                    | "sea-treader-paths.json"
-                    | "mvb-placement.json"
-                    | "mvb-placement-mask.bin"
-            )
-        {
+        if !game.requires_file(name) {
             continue;
         }
         if name == "world-features.json" && !directory.join(name).exists() {
@@ -322,10 +313,36 @@ fn validate_files(files: &BTreeMap<String, Box<[u8]>>) -> Result<(), String> {
         validate_world_features(&json::<Value>(files, "world-features.json")?)?;
     }
     let meta: Metadata = json(files, "metadata.json")?;
+    meta.game()?;
     fail(
         meta.layer_names.is_empty()
-            || meta.layer_names.len() == 6 && meta.layer_names.iter().all(|n| !n.is_empty()),
+            || meta.layer_names.len() == MapLayer::MAJOR.len()
+                && meta.layer_names.iter().all(|n| !n.is_empty()),
         "Invalid imported map layer names",
+    )?;
+    // Importer-supplied layer definitions, when present, must be the
+    // six major layers in storage order with bounded tag matchers.
+    fail(
+        meta.layers.is_empty()
+            || meta.layers.len() == MapLayer::MAJOR.len()
+                && meta
+                    .layers
+                    .iter()
+                    .zip(MapLayer::MAJOR)
+                    .all(|(definition, layer)| {
+                        definition.id == layer.id()
+                            && definition.storage == layer.storage_file().unwrap_or_default()
+                            && !definition.name.is_empty()
+                            && definition.name.len() <= 128
+                            && definition.biome_prefixes.len() <= 16
+                            && definition.biome_contains.len() <= 16
+                            && definition
+                                .biome_prefixes
+                                .iter()
+                                .chain(&definition.biome_contains)
+                                .all(|tag| !tag.is_empty() && tag.len() <= 64)
+                    }),
+        "Invalid imported map layer definitions",
     )?;
     fail(
         meta.small_cave_names.len() <= 15 && meta.small_cave_names.iter().all(|n| !n.is_empty()),
@@ -347,13 +364,10 @@ fn validate_files(files: &BTreeMap<String, Box<[u8]>>) -> Result<(), String> {
             && !meta.sources.is_empty()
             && !meta.biomes.is_empty()
             && meta.biomes.len() <= 256
-            && meta.biomes.iter().any(|s| {
-                if meta.is_below_zero() {
-                    s == "waterVoid"
-                } else {
-                    s == "void"
-                }
-            }),
+            && meta
+                .biomes
+                .iter()
+                .any(|s| s == meta.capabilities().void_biome),
         "Incomplete imported metadata",
     )?;
     let ids: BTreeSet<_> = meta.types.iter().map(|e| e.id.as_str()).collect();

@@ -16,6 +16,7 @@ import import_game
 class SetupSelection(unittest.TestCase):
     def worker(self, root):
         worker = import_game.Importer.__new__(import_game.Importer)
+        worker.identity = "subnautica"
         worker.args = SimpleNamespace(keep_work=True)
         worker.output = root / "data"
         worker.output.mkdir()

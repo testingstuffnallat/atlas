@@ -131,7 +131,13 @@ impl Planner {
         if plan.placements.len() + plan.attachments.len() > 2000 {
             return Err("AI edits are limited to 2000 components per request".into());
         }
-        if !plan.disabled_partitions.is_empty() {
+        if !plan.disabled_partitions.is_empty()
+            || plan
+                .attachments
+                .iter()
+                .any(|a| super::saves::is_partition(&a.tech))
+        {
+            // Reject rather than silently suspending them on apply.
             return Err("Large-room partitions remain disabled".into());
         }
         let validation_started = std::time::Instant::now();

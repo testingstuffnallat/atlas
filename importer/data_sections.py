@@ -1,7 +1,11 @@
 """Authored dataset ownership and metadata links for independent cache updates."""
 
 import json
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+from game_profile import GameProfile, profile_for_id
 
 # This catalog mirrors distribution/data-sections.json, which the Rust manager embeds.
 # Keep keys, groups, prerequisites, and owned files aligned across both consumers.
@@ -19,12 +23,19 @@ GROUPS = {
 }
 
 
+def _profile(game):
+    # Callers must name the game (profile or id); there is no default,
+    # so a forgotten identity cannot silently mean Subnautica.
+    return game if isinstance(game, GameProfile) else profile_for_id(game)
+
+
 # Use the authored ownership catalog as the single source of truth for import and deletion boundaries.
-def selected(key, game="subnautica"):
+def selected(key, game):
+    profile = _profile(game)
     available = [
         part
         for part in CATALOG
-        if game in part.get("games", ["subnautica", "below-zero"])
+        if profile.id in part.get("games", ["subnautica", "below-zero"])
     ]
     if key == "all":
         return available
@@ -32,11 +43,11 @@ def selected(key, game="subnautica"):
         return [p for p in available if p["group"] == GROUPS[key]]
     parts = [p for p in available if p["key"] == key]
     if not parts:
-        raise ValueError("Dataset is unavailable for " + game + ": " + key)
+        raise ValueError("Dataset is unavailable for " + profile.id + ": " + key)
     return parts
 
 
-def files(key, game="subnautica"):
+def files(key, game):
     return [name for part in selected(key, game) for name in part["files"]]
 
 
@@ -542,53 +553,25 @@ def is_link_dir(path):
     return bool(attributes & 0x400)
 
 
-def resolve_path(path):
-    """Resolve links in the existing part of ``path``.
+def _load_fs_utils():
+    """The one ensure_dir/resolve_path implementation (tools/fs_utils.py).
 
-    The non-existent tail is appended unchanged, so the result names
-    the same location without passing through a symlink or junction.
-    Keep in sync with ``tools/fs_utils.py``.
+    Importer and tools are sibling folders in both source and packaged
+    layouts, so load it by path instead of keeping a second copy that
+    must be kept in sync by hand.
     """
-    import os
+    import importlib.util
 
-    path = Path(path)
-    tail = []
-    current = path
-    while not current.exists() and not current.is_symlink():
-        if current.parent == current:
-            break
-        tail.append(current.name)
-        current = current.parent
-    resolved = Path(os.path.realpath(current))
-    for name in reversed(tail):
-        resolved = resolved / name
-    return resolved
+    path = Path(__file__).resolve().parents[1] / "tools/fs_utils.py"
+    spec = importlib.util.spec_from_file_location("atlas_fs_utils", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
-def ensure_dir(path, parents=False, exist_ok=False):
-    """``Path.mkdir`` that works through Windows junctions.
-
-    Creating a directory through a junction path can raise
-    ``FileExistsError`` (WinError 183) even with ``exist_ok=True``
-    and even for names that do not exist, so creation happens below
-    the resolved real path instead. Semantics otherwise match
-    ``mkdir``. Keep in sync with ``tools/fs_utils.py``.
-    """
-    resolved = resolve_path(path)
-    if resolved.is_dir():
-        if exist_ok:
-            return resolved
-        raise FileExistsError(17, "File exists", str(path))
-    try:
-        resolved.mkdir(parents=parents, exist_ok=exist_ok)
-    except FileExistsError:
-        resolved = resolve_path(path)
-        if resolved.is_dir():
-            if exist_ok:
-                return resolved
-            raise
-        resolved.mkdir(parents=parents, exist_ok=exist_ok)
-    return resolved
+_fs_utils = _load_fs_utils()
+resolve_path = _fs_utils.resolve_path
+ensure_dir = _fs_utils.ensure_dir
 
 
 def link_dir(source, destination, runner=None, platform=None):
@@ -918,10 +901,8 @@ def cleanup_import_work(scratch, build, defer=True, logger=None):
     prune(scratch, {"build", "source-fingerprint.json", "import.log", ".atlas-trash"})
     prune(build, {"work", "data"})
     prune(work, keep_work)
-    prune(
-        work / "encyclopedia-prefabs",
-        {"bundle-cache", "parsed-prefabs", "parsed-models"},
-    )
-    prune(work / "encyclopedia-textures", {"texture-batches", "bindings"})
-    # Cached parsed records point at these immutable geometry outputs on reimport.
-    prune(data, {"encyclopedia-models", "encyclopedia-prefab-data.json"})
+    prune(work / "encyclopedia-prefabs", {"parsed-prefabs"})
+    prune(work / "encyclopedia-textures", set())
+    # Only the prefab statistics survive; stale encyclopedia model
+    # previews from the removed feature are cleaned up here.
+    prune(data, {"encyclopedia-prefab-data.json"})

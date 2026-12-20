@@ -95,7 +95,7 @@ pub struct Viewer {
     cave_cutaway: bool,
     cut_radius: f32,
     speed: f32,
-    last_layer: Option<(usize, usize)>,
+    last_layer: Option<(MapLayer, usize)>,
     pick_result: Arc<Mutex<Option<Hit>>>,
     hover: Option<V3>,
     last_goto: Option<([f32; 2], f32)>,
@@ -284,7 +284,7 @@ impl Viewer {
                     "top_down": key.1,
                     "palette_loaded": key.2,
                     "full_detail": key.3,
-                    "layer": key.0.map(|k| k.layer),
+                    "layer": key.0.map(|k| k.layer.index()),
                     "tiles_cleared": g.tiles.len(),
                     "tile_index": self.tile_index.len(),
                 })
@@ -547,7 +547,7 @@ impl Viewer {
         };
     }
     fn focus_cave(&mut self, atlas: &Atlas) {
-        let map = &atlas.maps[atlas.layer];
+        let map = &atlas.maps[atlas.layer.index()];
         let mut sum = [0.0; 3];
         let mut count = 0.0;
         for (i, h) in map.heights.iter().enumerate().step_by(8) {
@@ -819,9 +819,10 @@ impl Viewer {
         }
         let state = atlas.aurora_exploded;
         if self.gpu.is_some()
+            && atlas.object_renders_enabled
             && atlas.aurora_visible
             && atlas.aurora_texture
-            && atlas.layer <= 1
+            && atlas.layer.is_surface_or_land()
             && !self.aurora_attempted[usize::from(state)]
             && self.aurora_receiver.is_none()
         {
@@ -973,7 +974,7 @@ impl Viewer {
                 serde_json::json!({
                     "decision": decision,
                     "root": self.root.display().to_string(),
-                    "layer": atlas.layer,
+                    "layer": atlas.layer.index(),
                     "biome_map": atlas.biome_map,
                     "depth_view": atlas.depth_view,
                     "terrain_colours": atlas.terrain_colours,
@@ -1014,7 +1015,7 @@ impl Viewer {
                 [
                     center[0],
                     map_index(&atlas.meta, center[0], center[1])
-                        .and_then(|i| atlas.maps[atlas.layer].heights.get(i).copied())
+                        .and_then(|i| atlas.maps[atlas.layer.index()].heights.get(i).copied())
                         .filter(|h| h.is_finite())
                         .unwrap_or(0.),
                     center[1],
@@ -1136,7 +1137,8 @@ impl Viewer {
                         _ => None,
                     };
                     if let Some(p) = result.position {
-                        let region = region_at(&a.meta, &a.maps[a.layer].regions, p[0], p[2]);
+                        let region =
+                            region_at(&a.meta, &a.maps[a.layer.index()].regions, p[0], p[2]);
                         a.select_biome(ctx, region);
                         if result.focus {
                             self.camera.target = p;
@@ -1168,7 +1170,7 @@ impl Viewer {
                 && let Some(a) = atlas.as_deref()
                 && let Some(index) = map_index(&a.meta, focus[0], focus[2])
             {
-                let floor = a.maps[a.layer].heights[index];
+                let floor = a.maps[a.layer.index()].heights[index];
                 if floor.is_finite() {
                     focus[1] = floor;
                 }
@@ -1326,7 +1328,7 @@ impl Viewer {
                 if let Some(a) = atlas.as_deref() {
                     let layer = (a.layer, a.cave_step);
                     if self.last_layer != Some(layer) {
-                        if a.layer >= 2 {
+                        if !a.layer.is_surface_or_land() {
                             self.focus_cave(a);
                         } else {
                             self.reset();
@@ -1349,7 +1351,9 @@ impl Viewer {
                     .is_some_and(|a| a.cave_intervals.encloses(&a.meta, self.camera.eye()));
                 let opening = if self.cave_cutaway
                     && !inside
-                    && atlas.as_deref().is_some_and(|a| a.layer >= 2)
+                    && atlas
+                        .as_deref()
+                        .is_some_and(|a| !a.layer.is_surface_or_land())
                 {
                     self.cut_radius
                 } else {

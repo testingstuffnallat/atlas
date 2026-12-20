@@ -3,7 +3,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 import map_profiles as profiles
+from game_profile import profile_for_id
 
 
 class Profiles(unittest.TestCase):
@@ -33,7 +35,7 @@ class Profiles(unittest.TestCase):
         ids = [o["id"] for o in profiles.selected("all", "below-zero")]
         self.assertTrue(ids)
         self.assertTrue(all(i.startswith("full-") for i in ids))
-        self.assertEqual(len(profiles.selected("all")), 9)
+        self.assertEqual(len(profiles.selected("all", "subnautica")), 9)
 
     def test_coexist_and_delete(self):
         a = self.make("mini2-4m")
@@ -99,6 +101,7 @@ class Profiles(unittest.TestCase):
             (folder / "terrain.bin").write_bytes(str(calls[-1]).encode())
 
         worker = SimpleNamespace(
+            profile=profile_for_id("subnautica"),
             output=self.root,
             scratch=work,
             build=work / "build",

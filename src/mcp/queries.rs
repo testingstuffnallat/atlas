@@ -205,7 +205,7 @@ pub fn locations(app: &DistributionApp, args: &Value) -> Result<Value, String> {
                    expected: f64,
                    source: usize,
                    spawn: Option<u32>,
-                   layer: usize,
+                   layer: atlas_core::MapLayer,
                    id: String,
                    probability: Option<f64>,
                    group: Option<u32>,
@@ -255,7 +255,10 @@ pub fn locations(app: &DistributionApp, args: &Value) -> Result<Value, String> {
                 1.,
                 o.source,
                 None,
-                *atlas.object_layers.get(i).unwrap_or(&1),
+                *atlas
+                    .object_layers
+                    .get(i)
+                    .unwrap_or(&atlas_core::MapLayer::Surface),
                 format!("object:{i:012}"),
                 None,
                 None,
@@ -278,7 +281,10 @@ pub fn locations(app: &DistributionApp, args: &Value) -> Result<Value, String> {
                             p * c.count as f64,
                             s.source,
                             Some(s.biome),
-                            *atlas.slot_layers.get(i).unwrap_or(&1),
+                            *atlas
+                                .slot_layers
+                                .get(i)
+                                .unwrap_or(&atlas_core::MapLayer::Surface),
                             format!("slot:{i:012}:{j:06}"),
                             Some(p),
                             Some(c.count),
@@ -343,7 +349,7 @@ pub fn biomes(app: &DistributionApp, args: &Value) -> Result<Value, String> {
         })
         .collect();
     Ok(
-        json!({"game":game_profile::active().id(),"source":"metadata.json + biomes.bin","biomes":rows,"layers":atlas.maps.iter().enumerate().map(|(i,_)|json!({"id":i,"name":atlas.meta.layer_name(i)})).collect::<Vec<_>>(),"regions":atlas.maps.iter().enumerate().flat_map(|(layer,m)|m.names.iter().filter(|name|matches_text(name,&query)).map(move|name|json!({"id":format!("layer{layer}:{}",super::reports::norm(name)),"name":name,"layer":layer,"layer_name":atlas.meta.layer_name(layer),"attribution_method":"layer_region_raster"}))).collect::<Vec<_>>(),"spawn_biomes":atlas.meta.slot_biomes.iter().filter(|(_,name)|matches_text(name,&query)).map(|(id,name)|json!({"id":id,"name":name})).collect::<Vec<_>>(),"limitations":"Raster biome boundaries are horizontal samples. Use location/temperature tools and inspect the chosen site; this does not validate base support or collision."}),
+        json!({"game":game_profile::active().id(),"source":"metadata.json + biomes.bin","biomes":rows,"layers":atlas.maps.iter().enumerate().filter_map(|(i,_)|atlas_core::MapLayer::from_index(i).map(|layer|json!({"id":layer.index(),"name":atlas.meta.layer_name(layer)}))).collect::<Vec<_>>(),"regions":atlas.maps.iter().enumerate().filter_map(|(i,m)|atlas_core::MapLayer::from_index(i).map(|layer|(layer,m))).flat_map(|(layer,m)|m.names.iter().filter(|name|matches_text(name,&query)).map(move|name|json!({"id":format!("layer{}:{}",layer.index(),super::reports::norm(name)),"name":name,"layer":layer.index(),"layer_name":atlas.meta.layer_name(layer),"attribution_method":"layer_region_raster"}))).collect::<Vec<_>>(),"spawn_biomes":atlas.meta.slot_biomes.iter().filter(|(_,name)|matches_text(name,&query)).map(|(id,name)|json!({"id":id,"name":name})).collect::<Vec<_>>(),"limitations":"Raster biome boundaries are horizontal samples. Use location/temperature tools and inspect the chosen site; this does not validate base support or collision."}),
     )
 }
 pub fn crafting(args: &Value) -> Result<Value, String> {

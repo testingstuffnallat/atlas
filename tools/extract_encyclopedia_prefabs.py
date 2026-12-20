@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
-"""Extract authoritative EntTechData prefab defaults and optional static model previews.
+"""Extract authoritative EntTechData prefab defaults.
 
 AssetStudio resolves the selected game's bundles. Prefab-to-TechType mapping comes
-from EntTechData, not filename guesses. Models contain only root-hierarchy visible
-mesh geometry in its authored bind/rest pose; animation, materials and textures are
-not simulated. Every generated asset stays in the user's cache.
+from EntTechData, not filename guesses. The shared build_model helper below also
+serves the base-planner, Aurora and structure model extractors; encyclopedia
+entries themselves carry no model previews.
 """
 
 from import_status import status
 import argparse, base64, concurrent.futures, hashlib, json, math, os, re, shutil, struct, subprocess, threading, xml.etree.ElementTree as ET
 from pathlib import Path
-from addressables_catalog import load as load_catalog
 from extract_encyclopedia_details import component_rows, scalar
 from game_layout import bundle_dir
 from fs_utils import ensure_dir, resolve_path
+import cache_key
 
 
 def varint(data, offset):
@@ -273,18 +273,6 @@ def stage_bundle(source, destination):
         shutil.copy2(source, destination)
 
 
-def has_external_mesh(folder):
-    """Runtime-generated objects have no mesh reference worth resolving in shared bundles."""
-    for _, _, kind, _, path in index(folder):
-        if kind not in ("MeshFilter", "SkinnedMeshRenderer") or not path:
-            continue
-        try:
-            mesh = json.loads(path.read_text(encoding="utf-8-sig")).get("m_Mesh", {})
-        except (ValueError, OSError):
-            continue
-        if mesh.get("m_PathID") and mesh.get("m_FileID", 0):
-            return True
-    return False
 
 
 def source_links(folder, document):
@@ -867,11 +855,8 @@ def extract(
     dotnet,
     work,
     output,
-    models=False,
     existing=None,
     tech_types=None,
-    schema_probe=None,
-    batch_models=True,
 ):
     # Existing dumps may live in several roots (capability/poi/ion);
     # first root with a complete dump for a stem wins.
@@ -902,8 +887,6 @@ def extract(
             r"^\s*(\w+)\s*=\s*(\d+)", enum_path.read_text(encoding="utf-8-sig"), re.M
         )
     }
-    catalog = load_catalog(game / "StreamingAssets/aa/catalog.json")
-    dependencies = dependency_index(catalog) if models else None
     bundles = bundle_dir(game)
     ensure_dir(work, parents=True, exist_ok=True)
     ensure_dir(output, parents=True, exist_ok=True)
@@ -913,116 +896,89 @@ def extract(
     for bundle in bundle_paths:
         if ".prefab_" in bundle.name:
             prefab_bundles.setdefault(bundle.name.split(".prefab_", 1)[0], bundle)
-    cache = work / ("parsed-models" if models else "parsed-prefabs")
+    cache = work / "parsed-prefabs"
     ensure_dir(cache, exist_ok=True)
-    fingerprint = hashlib.sha256(
-        b"encyclopedia-prefab-format-6"
-        + enttech.read_bytes()
-        + enum_path.read_bytes()
-        + json.dumps(
-            [(p.name, p.stat().st_size, p.stat().st_mtime_ns) for p in bundle_paths]
-        ).encode()
-        + str(models).encode()
-    ).hexdigest()
+    # Parsed-prefab checkpoints key on the producing code closure,
+    # the AssetStudio/SchemaProbe binaries and dotnet that produced
+    # the dumps being parsed, and every input read (EntTech/enum
+    # evidence, prefab database, catalog, Managed assemblies, bundle
+    # stats) -- not a manual format string someone must remember to
+    # bump after a parser fix.
+    fingerprint = cache_key.payload_digest(
+        {
+            "code": cache_key.code_digest([Path(__file__)]),
+            "assetstudio": cache_key.binary_digest(assetstudio),
+            "schema_probe": cache_key.binary_digest(schema_probe),
+            "dotnet": cache_key.dotnet_identity(dotnet),
+            "enttech": cache_key.file_digest(enttech),
+            "enum": cache_key.file_digest(enum_path),
+            "prefabs_db": cache_key.file_digest(
+                game / "StreamingAssets/SNUnmanagedData/prefabs.db"
+            ),
+            "catalog": [
+                cache_key.file_digest(game / "StreamingAssets/aa" / name)
+                for name in ("catalog.json", "catalog.bin")
+            ],
+            "managed": cache_key.managed_identity(game / "Managed"),
+            "bundles": [
+                cache_key.stat_identity(path) for path in bundle_paths
+            ],
+            "models": False,
+        }
+    )
     marker = cache / "fingerprint"
     if not marker.is_file() or marker.read_text(encoding="utf-8-sig") != fingerprint:
         shutil.rmtree(resolve_path(cache))
         ensure_dir(cache)
         marker.write_text(fingerprint, encoding="utf-8")
-    batch_cache = None
-    dependency_names = {}
-    if models and schema_probe and batch_models:
-        from model_bundle_cache import BundleCache
-
-        pending = []
-        planned = []
-        for tech, records in mapping.items():
-            checkpoint = cache / (tech + ".json")
-            data = (
-                json.loads(checkpoint.read_text(encoding="utf-8-sig"))
-                if checkpoint.is_file()
-                else None
-            )
-            complete = data is not None and (
-                not data.get("model") or (output / data["model"]).is_file()
-            )
-            for record in records:
-                try:
-                    names = prefab_dependencies(catalog, record["prefab"], dependencies)
-                except ValueError:
-                    names = []
-                primary = prefab_bundles.get(record["stem"])
-                if primary is not None:
-                    names = sorted(set([*names, primary.name]))
-                dependency_names[record["prefab"]] = names
-                planned.extend(names)
-                if not complete:
-                    pending.extend(names)
-        if pending:
-            batch_cache = BundleCache(
-                work / "bundle-cache",
-                bundles,
-                assetstudio,
-                dotnet,
-                game / "Managed",
-                schema_probe,
-            )
-            batch_cache.prepare(pending, planned)
-
-    # Non-batched model mode still dumps one prefab per TechType record.
     # Pre-export every needed dump in batched AssetStudio loads (shared
     # cache with the other prefab stages) instead of one process per tech.
-    from asset_export_cache import ExportCache, managed_fingerprint
+    from asset_export_cache import ExportCache
 
     export_cache = ExportCache(
         work.parent / "asset-export-cache",
         dotnet,
         assetstudio,
         game / "Managed",
-        extra_fingerprint=managed_fingerprint(game / "Managed"),
     )
-    if batch_cache is None:
-        dump_jobs = {}
-        for tech, records in mapping.items():
-            checkpoint = cache / (tech + ".json")
-            if checkpoint.is_file():
-                data = json.loads(checkpoint.read_text(encoding="utf-8-sig"))
-                if not data.get("model") or (output / data["model"]).is_file():
-                    continue
-            for record in records:
-                stem = record["stem"]
-                bundle = prefab_bundles.get(stem)
-                if bundle is None or stem in dump_jobs:
-                    continue
-                if not models and existing_dump(stem) is not None:
-                    continue
-                dump_jobs[stem] = dict(
-                    source=bundle,
-                    destination=work / stem / "dump",
-                    # Identical to the capability-prefab dump, so
-                    # the shared export cache (and the shared
-                    # capability-prefabs work link) serves this stage
-                    # instead of re-exporting every prefab all-types.
-                    # read_components only reads MonoBehaviour dumps,
-                    # as the --existing path already proved.
-                    options=[
-                        "-m",
-                        "dump",
-                        "-t",
-                        "monoBehaviour",
-                        "-g",
-                        "none",
-                        "-f",
-                        "pathID",
-                        "--export-asset-list",
-                        "xml",
-                        "-r",
-                    ],
-                    stem=stem,
-                    log=work / (stem + ".log"),
-                )
-        if dump_jobs:
-            export_cache.export_many(list(dump_jobs.values()))
+    dump_jobs = {}
+    for tech, records in mapping.items():
+        if (cache / (tech + ".json")).is_file():
+            continue
+        for record in records:
+            stem = record["stem"]
+            bundle = prefab_bundles.get(stem)
+            if bundle is None or stem in dump_jobs:
+                continue
+            if existing_dump(stem) is not None:
+                continue
+            dump_jobs[stem] = dict(
+                source=bundle,
+                destination=work / stem / "dump",
+                # Identical to the capability-prefab dump, so
+                # the shared export cache (and the shared
+                # capability-prefabs work link) serves this stage
+                # instead of re-exporting every prefab all-types.
+                # read_components only reads MonoBehaviour dumps,
+                # as the --existing path already proved.
+                options=[
+                    "-m",
+                    "dump",
+                    "-t",
+                    "monoBehaviour",
+                    "-g",
+                    "none",
+                    "-f",
+                    "pathID",
+                    "--export-asset-list",
+                    "xml",
+                    "-r",
+                ],
+                stem=stem,
+                log=work / (stem + ".log"),
+            )
+    if dump_jobs:
+        export_cache.export_many(list(dump_jobs.values()))
 
     def export(item):
         tech, records = item
@@ -1030,66 +986,23 @@ def extract(
         if cached.is_file():
             data = json.loads(cached.read_text(encoding="utf-8-sig"))
             data["prefab_count"] = len(records)
-            if not data.get("model") or (output / data["model"]).is_file():
-                return tech, data
+            # Checkpoints from the removed model-preview mode may carry
+            # dangling model references; never republish them.
+            data.pop("model", None)
+            data.pop("model_status", None)
+            return tech, data
         sections = []
         scalars = {}
         documents = {}
-        model = None
-        model_status = None
         for record in records:
             stem = record["stem"]
             bundle = prefab_bundles.get(stem)
             if bundle is None:
                 continue
-            folder = (
-                (work / "views" / tech / stem)
-                if batch_cache is not None
-                else work / stem
-            )
+            folder = work / stem
             ensure_dir(folder, parents=True, exist_ok=True)
-            if batch_cache is not None:
-                names = dependency_names.get(record["prefab"], [])
-                links = batch_cache.view(names, folder, record["prefab"])
-                resolved_links = source_links(folder, links)
-                parsed, values, texts = read_components(
-                    folder, tech, enum[tech], resolved_links, prefab_name=stem
-                )
-                sections.extend(parsed)
-                for k, v in values.items():
-                    scalars.setdefault(k, {}).update(v)
-                for k, v in texts.items():
-                    documents.setdefault(k, []).extend(v)
-                if model is None:
-                    name = hashlib.sha256(tech.encode()).hexdigest()[:24] + ".bin"
-                    path = output / "encyclopedia-models" / name
-                    appearance = {}
-                    try:
-                        details = build_model(
-                            folder,
-                            folder,
-                            tech,
-                            enum[tech],
-                            path,
-                            resolved_links,
-                            appearance,
-                        )
-                    except ValueError as error:
-                        details = None
-                        model_status = str(error)
-                        if path.exists():
-                            path.unlink()
-                    if details:
-                        model = "encyclopedia-models/" + name
-                        appearance["bundles"] = names
-                        path.with_suffix(".materials.json").write_text(
-                            json.dumps(appearance, separators=(",", ":")) + "\n",
-                            encoding="utf-8",
-                        )
-                shutil.rmtree(resolve_path(folder))
-                continue
             old = existing_dump(stem)
-            use_old = not models and old is not None
+            use_old = old is not None
 
             def run(options, destination, source=None):
                 command = [
@@ -1129,110 +1042,6 @@ def extract(
                 scalars.setdefault(k, {}).update(v)
             for k, v in texts.items():
                 documents.setdefault(k, []).extend(v)
-            if models and model is None:
-                # Single-bundle mesh export, but cached across reimports.
-                export_cache.export(
-                    bundle,
-                    folder / "meshes",
-                    [
-                        "-t",
-                        "mesh",
-                        "-g",
-                        "none",
-                        "-f",
-                        "pathID",
-                        "--export-asset-list",
-                        "xml",
-                        "-r",
-                    ],
-                    log=work / (stem + ".log"),
-                )
-                name = hashlib.sha256(tech.encode()).hexdigest()[:24] + ".bin"
-                path = output / "encyclopedia-models" / name
-                appearance = {}
-                try:
-                    details = build_model(
-                        dump,
-                        folder / "meshes",
-                        tech,
-                        enum[tech],
-                        path,
-                        appearance=appearance,
-                    )
-                except ValueError as error:
-                    details = None
-                    model_status = str(error)
-                    if path.exists():
-                        path.unlink()
-                if schema_probe and (
-                    (details is None and has_external_mesh(dump))
-                    or appearance.get("unresolved")
-                ):
-                    try:
-                        stages = folder / "dependencies"
-                        ensure_dir(stages, exist_ok=True)
-                        for dependency in prefab_dependencies(
-                            catalog, record["prefab"], dependencies
-                        ):
-                            stage_bundle(bundles / dependency, stages / dependency)
-                        run(
-                            ["-m", "dump", "--load-all"],
-                            folder / "resolved-dump",
-                            stages,
-                        )
-                        run(["-t", "mesh"], folder / "resolved-meshes", stages)
-                        mapping_file = folder / "sources.json"
-                        with (work / (stem + ".log")).open(
-                            "a", encoding="utf-8"
-                        ) as log:
-                            subprocess.run(
-                                [
-                                    str(dotnet),
-                                    str(schema_probe),
-                                    "--asset-references",
-                                    str(assetstudio.parent / "AssetStudio.dll"),
-                                    str(mapping_file),
-                                    str(stages),
-                                ],
-                                env=dict(os.environ, DOTNET_ROLL_FORWARD="Major"),
-                                stdout=log,
-                                stderr=log,
-                                check=True,
-                            )
-                        try:
-                            details = build_model(
-                                folder / "resolved-dump",
-                                folder / "resolved-meshes",
-                                tech,
-                                enum[tech],
-                                path,
-                                source_links(
-                                    folder / "resolved-dump",
-                                    json.loads(
-                                        mapping_file.read_text(encoding="utf-8-sig")
-                                    ),
-                                ),
-                                appearance,
-                            )
-                        except ValueError as error:
-                            details = None
-                            model_status = str(error)
-                    except (ValueError, subprocess.CalledProcessError) as error:
-                        model_status = "Shared model unavailable: " + str(error)
-                        if path.exists():
-                            path.unlink()
-                if details:
-                    model = "encyclopedia-models/" + name
-                    try:
-                        appearance["bundles"] = prefab_dependencies(
-                            catalog, record["prefab"], dependencies
-                        )
-                    except ValueError:
-                        appearance["bundles"] = [bundle.name]
-                    path.with_suffix(".materials.json").write_text(
-                        json.dumps(appearance, separators=(",", ":")) + "\n",
-                        encoding="utf-8",
-                    )
             if not use_old:
                 shutil.rmtree(
                     resolve_path(folder)
@@ -1242,10 +1051,7 @@ def extract(
             sections=sections,
             scalars=scalars,
             documents=documents,
-            **({"model": model} if model else {}),
         )
-        if model_status:
-            data["model_status"] = model_status
         cached.write_text(json.dumps(data, ensure_ascii=False) + "\n", encoding="utf-8")
         return tech, data
 
@@ -1260,7 +1066,6 @@ def extract(
                     {
                         "event": "prefab",
                         "techtype": tech,
-                        "models": models,
                         "completed": completed,
                         "total": len(mapping),
                         "script_fraction": 0.05
@@ -1269,24 +1074,6 @@ def extract(
                 ),
                 flush=True,
             )
-    if models:
-        media = output / "encyclopedia-models"
-        ensure_dir(media, exist_ok=True)
-        if tech_types is None:
-            wanted = {
-                Path(v["model"]).stem
-                for v in result["by_tech"].values()
-                if v.get("model")
-            }
-            for path in media.iterdir():
-                stem = (
-                    path.name.removesuffix(".materials.json")
-                    if path.name.endswith(".materials.json")
-                    else path.stem
-                )
-                if path.is_file() and stem not in wanted:
-                    path.unlink()
-
     status("Writing Encyclopedia object statistics", 0.94)
     (output / "encyclopedia-prefab-data.json").write_text(
         json.dumps(result, ensure_ascii=False) + "\n", encoding="utf-8"
@@ -1298,12 +1085,10 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for k in ["game", "enttech", "enum", "assetstudio", "work", "output"]:
         p.add_argument("--" + k, type=Path, required=True)
-    p.add_argument("--schema-probe", type=Path)
     p.add_argument(
         "--tech-types", help="Optional comma-separated developer fixture subset"
     )
     p.add_argument("--dotnet", default="dotnet")
-    p.add_argument("--models", action="store_true")
     p.add_argument("--existing", type=Path, action="append")
     a = p.parse_args()
     extract(
@@ -1314,10 +1099,8 @@ def main():
         a.dotnet,
         a.work,
         a.output,
-        a.models,
         a.existing,
         set(a.tech_types.split(",")) if a.tech_types else None,
-        a.schema_probe,
     )
 
 

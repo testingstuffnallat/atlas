@@ -8,24 +8,12 @@ runtime rules. No table in this source contains copied game values or game text.
 from import_status import status
 import argparse, collections, hashlib, json, re, math
 from pathlib import Path
+from dump_parse import dump_scalar
 from extract_encyclopedia import jsonc, entries_from_dump
 
 
 def scalar(text, name):
-    found = re.search(r"^\s*(?:\w+) " + re.escape(name) + r" = (.*)$", text, re.M)
-    if not found:
-        return None
-    raw = found[1].strip()
-    if raw in ("True", "False"):
-        return raw == "True"
-    try:
-        return json.loads(raw)
-    except ValueError:
-        try:
-            value = float(raw.rstrip("f"))
-            return value if math.isfinite(value) else raw
-        except ValueError:
-            return raw
+    return dump_scalar(text, name, indent=r"\s*", json_values=True)
 
 
 def human(name):

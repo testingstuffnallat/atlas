@@ -4,7 +4,7 @@ This guide describes how Atlas is divided up and the contracts that keep importe
 
 ## Application structure
 
-- `src/main.rs` owns the eframe application, top-level tabs, and the map interaction loop. `Atlas` is the map screen and holds temporary UI state such as the selected objects, map center, zoom, and custom pins. `DistributionApp` owns each tab and routes global actions, including save-location navigation.
+- `src/main.rs` declares modules and selects the entry point. `src/app.rs` (`DistributionApp`) coordinates navigation, imports and preferences and owns each tab. `src/map_screen.rs` (`Atlas`) owns map state and temporary UI state such as the selected objects, map center, zoom, and custom pins; its `interaction` module draws the map panels and handles picking. This matches `docs/ARCHITECTURE.md`.
 - `src/maps.rs`, `src/overlays.rs`, `src/identifiers.rs`, and `src/filters.rs` provide map geometry and the map's extracted object data. `src/lib.rs` and `src/assets.rs` validate and load the imported map cache. Map data is cached globally for a session; replacing it requires the restart flow in Import data.
 - `src/encyclopedia.rs`, `src/crafting.rs`, `src/events.rs`, and `src/saves.rs` each own one non-map screen. Keep screen-specific selection and search state inside that screen. Shared save state is passed as an `Arc<serde_json::Value>` snapshot; screens must not independently reread the save folder.
 - `src/crafting_model.rs` builds the recipe graph and material plan. It is intentionally separate from egui rendering so recipe expansion, quantity arithmetic, and checklist completion can be reasoned about independently.
@@ -60,7 +60,7 @@ Condition checks in `saves.rs` recognize the exact predicate wording emitted by 
 
 ## Reference and world-feature extraction
 
-`extract_encyclopedia_prefabs.py` joins `EntTechData` to `prefabs.db`, resolves typed components or native prefab roots when generated TechTags are unreadable, and retains gameplay component defaults. Optional model extraction resolves renderer mesh pointers in serialized-file scope, follows Addressables dependency buckets, and asks SchemaProbe's `--asset-references` mode for the external file table. AssetStudio is loaded from the downloaded tool directory via reflection; it is not bundled into SchemaProbe. Static models use `ATLAS3D1`. Unresolved pointers are not joined by coincidental path IDs. Parsed prefab checkpoints are tied to tool source and input bundle identities.
+`extract_encyclopedia_prefabs.py` joins `EntTechData` to `prefabs.db`, resolves typed components or native prefab roots when generated TechTags are unreadable, and retains gameplay component defaults. Its shared `build_model` helper resolves renderer mesh pointers in serialized-file scope for the base-planner, Aurora and structure model extractors; encyclopedia entries carry no model previews. Static models use `ATLAS3D1`. Unresolved pointers are not joined by coincidental path IDs. Parsed prefab checkpoints are tied to tool source and input bundle identities.
 
 `extract_encyclopedia_details.py` joins these records to PDA entries, scanner tables, default/analysis/compound technology unlocks, recipes, story effects and literal encyclopedia grants discovered by Cecil. Defaults are distinct from runtime rules; Warper melee uses its evaluated attack curve, while spawner settings remain separately labelled. Base integrity uses named cell/face tables and the game's depth expression, not a fabricated universal per-part total. Encyclopedia reference data contains statistics and acquisition rules; model viewing and model imports are no longer part of Encyclopedia.
 
@@ -131,7 +131,10 @@ Keep these separate to avoid deleting the parent when removing interior items.
 equipment stays with its base. User names are stored by base identity.
 
 Unsupported partitions are retained in `disabled_partitions`, excluded from
-rendering and calculations, and removed when their parent is removed. The
+rendering and calculations, and removed when their parent is removed. Every
+load path (saved plan, shared plan, paste, workspace) suspends them through
+the same helper and surfaces a visible count notice; MCP edits containing
+partitions are rejected instead of silently suspending them. The
 charging master switch updates existing chargers and applies to newly placed
 chargers. Room support assemblies and foundation-specific bottoms are separate
 imported mesh parts; dome attachments suppress the normal ceiling parts.

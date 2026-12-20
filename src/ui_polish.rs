@@ -192,11 +192,24 @@ pub fn row_height(ui: &egui::Ui) -> f32 {
     (line + ui.spacing().button_padding.y * 2.0 + 2.0).max(ui.spacing().interact_size.y)
 }
 
-/// Scale a height designed at the 14pt default text size to the current
-/// setting, for rows whose content is more than one line (cards, nav).
+/// Text size the `scaled_height` call-site constants were designed at.
+/// This is deliberately NOT the app's default text size (18pt, see
+/// app.rs): heights therefore scale by 18/14 at the default setting.
+/// Changing this divisor would shrink every scaled height in the GUI, so
+/// it is named and documented rather than "fixed" to 18.
+pub const SCALED_HEIGHT_DESIGN_TEXT_SIZE: f32 = 14.0;
+/// Largest text size the settings slider offers; scaled heights stop
+/// growing past it so rows cannot balloon at accessibility sizes.
+pub const MAX_TEXT_SIZE: f32 = 26.0;
+
+/// Scale a height designed at `SCALED_HEIGHT_DESIGN_TEXT_SIZE` to the
+/// current setting, for rows whose content is more than one line
+/// (cards, nav).
 pub fn scaled_height(ui: &egui::Ui, at_default_text: f32) -> f32 {
     let body = egui::TextStyle::Body.resolve(ui.style()).size;
-    at_default_text * (body / 14.0).clamp(1.0, 26.0 / 14.0)
+    at_default_text
+        * (body / SCALED_HEIGHT_DESIGN_TEXT_SIZE)
+            .clamp(1.0, MAX_TEXT_SIZE / SCALED_HEIGHT_DESIGN_TEXT_SIZE)
 }
 
 /// Width of a list pane in a list/detail split at the current width.

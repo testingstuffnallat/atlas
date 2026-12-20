@@ -133,3 +133,18 @@ class SharedParseCacheTests(unittest.TestCase):
                 doc["m_InternalIds"] = ["b.bundle", "c.bundle"]
                 source.write_text(json.dumps(doc))
                 self.assertEqual(load(source), doc)
+                # Same size and mtime, different bytes: the content
+                # hash must still invalidate the shared parse.
+                stat = source.stat()
+                doc["m_InternalIds"] = ["x.bundle", "y.bundle"]
+                source.write_text(json.dumps(doc))
+                os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+                self.assertEqual(load(source), doc)
+                # A moved install with identical bytes still hits.
+                moved = root / "elsewhere/catalog.json"
+                moved.parent.mkdir()
+                moved.write_bytes(source.read_bytes())
+                with patch(
+                    "addressables_catalog.decode", side_effect=AssertionError
+                ):
+                    self.assertEqual(load(moved), doc)

@@ -8,6 +8,8 @@ from types import SimpleNamespace
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+from game_profile import profile_for_id
 from terrain_cache import TerrainCache
 import data_sections
 
@@ -25,6 +27,7 @@ class TerrainCacheTests(unittest.TestCase):
         (root / "source.bundle").write_bytes(b"game fixture")
         (root / "exporter.dll").write_bytes(b"exporter")
         return SimpleNamespace(
+            profile=profile_for_id("subnautica"),
             build=root / "build",
             bundles=root,
             args=SimpleNamespace(
@@ -42,9 +45,8 @@ class TerrainCacheTests(unittest.TestCase):
     def test_game_identity_separates_cache_keys(self):
         with tempfile.TemporaryDirectory() as folder:
             obj = self.fixture(Path(folder))
-            obj.identity = "subnautica"
             sn = TerrainCache(obj, True, 2048).key
-            obj.identity = "below-zero"
+            obj.profile = profile_for_id("below-zero")
             self.assertNotEqual(TerrainCache(obj, True, 2048).key, sn)
 
     def test_restore_is_exact_and_uses_independent_files(self):

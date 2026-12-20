@@ -117,10 +117,9 @@ impl Crafting {
     }
     fn with_loading(data_dir: PathBuf, state_dir: PathBuf, load: bool) -> Self {
         let state_file = state_dir.join("crafting.json");
-        let plan = std::fs::read(&state_file)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        // Corrupt plan is backed up and reported, not silently replaced
+        // with an empty plan that save-on-exit then writes over it.
+        let plan = crate::persistence::load_state(&state_file, Plan::default());
         let mut app = Self {
             snapshot: None,
             use_inventory: false,

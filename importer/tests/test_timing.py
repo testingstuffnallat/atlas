@@ -53,7 +53,6 @@ class LogMarkerTests(unittest.TestCase):
         (imp.build / "data").mkdir(parents=True)
         imp.source_token = "game-v1"
         imp.identity = "subnautica"
-        imp._code_fp = "code-v1"
         imp.completed = 0
         return imp
 

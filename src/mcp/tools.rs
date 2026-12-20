@@ -233,7 +233,7 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool(
             "atlas_map_view",
-            "Focus the live 2D map at world XYZ; choose layer and resource filter. Does not add a marker or change game files.",
+            "Focus the live 2D map at world XYZ; choose layer (0 land/surface to 5, deepest) and resource filter. Does not add a marker or change game files.",
             json!({"game":game(),"position":position(),"layer":integer(0,5),"query":text(),"zoom":number(0.05,200.)}),
             &["game"],
             false,
@@ -510,6 +510,26 @@ fn screen_id(screen: AppScreen) -> &'static str {
         AppScreen::Settings => "settings",
     }
 }
+/// Validate an `atlas_map_view` layer argument before anything mutates.
+///
+/// The schema already bounds layer to 0–5, but the handler must not trust
+/// that: it used to assign `atlas.layer` unchecked, so an out-of-range
+/// value panicked the next frame at `maps[layer.index()]`, and even a valid layer
+/// was overwritten because `biome_step` was left unchanged. Returns the
+/// resolved biome layer (0, land, resolves to the surface layer).
+fn map_view_layer(args: &Value) -> Result<Option<atlas_core::MapLayer>, String> {
+    let Some(value) = args.get("layer") else {
+        return Ok(None);
+    };
+    value
+        .as_u64()
+        .and_then(|layer| usize::try_from(layer).ok())
+        .and_then(crate::map_screen::resolve_biome_layer)
+        .map(Some)
+        .ok_or_else(|| {
+            "layer must be an integer from 0 (land, shown on the surface layer) to 5".to_string()
+        })
+}
 fn markers(app: &DistributionApp) -> Result<Value, String> {
     let a = app.atlas.as_ref().ok_or("Load a map first")?;
     Ok(
@@ -579,7 +599,7 @@ fn execute(
                 .ok_or("parent_id must be an integer")?,
         ),
         "atlas_status" => Ok(
-            json!({"application":"Atlas","version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),"game":game_profile::active().id(),"screen":screen_id(app.screen),"data_directory":storage::data_dir(),"map_loaded":app.atlas.is_some(),"map_reload_required":app.map_restart,"busy":app.switching_busy(),"ai_control":{"enabled":app.ai_control.enabled,"allow_changes":app.ai_control.allow_changes},"map_error":app.map_error,"profile_error":app.profile_error,"imports":std::iter::once(&app.setup).chain(app.background_imports.iter()).map(|s|s.mcp_status()).collect::<Vec<_>>(),"deferred_below_zero":["save files","3D world map","Map object renders"]}),
+            json!({"application":"Atlas","version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),"game":game_profile::active().id(),"screen":screen_id(app.screen),"data_directory":storage::data_dir(),"map_loaded":app.atlas.is_some(),"map_reload_required":app.map_restart,"busy":app.switching_busy(),"ai_control":{"enabled":app.ai_control.enabled,"allow_changes":app.ai_control.allow_changes},"map_error":app.map_error,"profile_error":app.profile_error,"imports":std::iter::once(&app.setup).chain(app.background_imports.iter()).map(|s|s.mcp_status()).collect::<Vec<_>>(),"deferred_features":game_profile::capabilities().deferred_features()}),
         ),
         "atlas_switch_game" => {
             if app.switching_busy() {
@@ -596,10 +616,14 @@ fn execute(
         "atlas_open_screen" => {
             expected_game(args)?;
             let screen = string(args, "screen")?;
-            if game_profile::active() == game_profile::Game::BelowZero
-                && matches!(screen, "saves" | "map3d")
+            let capabilities = game_profile::capabilities();
+            if (screen == "saves" && !capabilities.save_files)
+                || (screen == "map3d" && !capabilities.map_3d)
             {
-                return Err("That screen is deferred for Below Zero".into());
+                return Err(format!(
+                    "That screen is deferred for {}",
+                    game_profile::active().label()
+                ));
             }
             if screen == "map3d" && !app.unfinished.map_3d {
                 return Err("Enable the experimental 3D Map in Atlas Settings first".into());
@@ -651,14 +675,18 @@ fn execute(
         }
         "atlas_map_view" => {
             expected_game(args)?;
+            // Reject a bad layer before moving the map, not after.
+            let layer = map_view_layer(args)?;
             let atlas = app.atlas.as_mut().ok_or("Load a map first")?;
             if let Some(p) = args.get("position") {
                 let p = point(p)?;
                 atlas.center = [p[0], p[2]];
                 atlas.cave_height = p[1];
             }
-            if let Some(layer) = args["layer"].as_u64() {
-                atlas.layer = layer as usize
+            if let Some(layer) = layer {
+                // Sets biome_step and leaves small-caves mode too, so the
+                // GUI does not overwrite the layer on the next frame.
+                atlas.set_biome_layer(layer);
             }
             if let Some(z) = args["zoom"].as_f64() {
                 atlas.zoom = z as f32
@@ -685,7 +713,7 @@ fn execute(
             app.show_setup = false;
             app.screen = AppScreen::Map;
             Ok(
-                json!({"center_xz":atlas.center,"layer":atlas.layer,"layer_name":atlas.meta.layer_name(atlas.layer),"zoom":atlas.zoom}),
+                json!({"center_xz":atlas.center,"layer":atlas.layer.index(),"layer_name":atlas.meta.layer_name(atlas.layer),"zoom":atlas.zoom}),
             )
         }
         "atlas_markers" => markers(app),
@@ -893,6 +921,36 @@ mod tests {
         }
         assert!(!requires_write("atlas_base_apply", &json!({"apply":false})));
         assert!(requires_write("atlas_base_apply", &json!({"apply":true})));
+    }
+    #[test]
+    fn map_view_layer_is_validated_and_resolved() {
+        assert_eq!(map_view_layer(&json!({})).unwrap(), None);
+        // Land resolves to the surface layer that includes it; the
+        // handler reports the resolved layer back to the caller.
+        assert_eq!(
+            map_view_layer(&json!({"layer": 0})).unwrap(),
+            Some(atlas_core::MapLayer::Surface)
+        );
+        for layer in atlas_core::MapLayer::BIOME {
+            assert_eq!(
+                map_view_layer(&json!({"layer": layer.index()})).unwrap(),
+                Some(layer)
+            );
+        }
+        // Slice/cave modes, out-of-range and non-integer layers are
+        // rejected here, never assigned to atlas.layer to panic the GUI
+        // at maps[layer.index()] on the next frame.
+        for bad in [
+            json!({"layer": 6}),
+            json!({"layer": 7}),
+            json!({"layer": 99}),
+            json!({"layer": -1}),
+            json!({"layer": 1.5}),
+            json!({"layer": "3"}),
+            json!({"layer": null}),
+        ] {
+            assert!(map_view_layer(&bad).is_err(), "{bad}");
+        }
     }
     #[test]
     fn tool_names_are_unique_and_mutations_have_game_guards() {

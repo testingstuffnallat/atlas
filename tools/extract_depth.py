@@ -7,6 +7,7 @@ Use --meshes /existing/obj/folder to reuse a previous AssetStudio export.
 
 from pathlib import Path
 from game_layout import game_root, bundle_dir, find_bundle, dotnet
+from game_world import origin as world_origin
 import argparse, subprocess, os, json, hashlib, struct, math
 from fs_utils import ensure_dir
 
@@ -30,7 +31,8 @@ if not a.meshes:
         check=True,
     )
 meshes = sorted(meshdir.rglob("Chunk-*.obj"))
-assert meshes, "No terrain OBJ meshes"
+if not (meshes):
+    raise ValueError("No terrain OBJ meshes")
 manifest = a.work / "mesh-list.txt"
 manifest.write_text(
     "\n".join(str(p.resolve()) for p in meshes) + "\n", encoding="utf-8"
@@ -66,7 +68,7 @@ report.update(
     height=1024,
     format="float32 little endian, row0 minimum Z",
     pixel_metres=4,
-    world_origin_xz=[-2048, -2048],
+    world_origin_xz=[world_origin(a.game)[0], world_origin(a.game)[2]],
     unknown="NaN",
     layers={},
 )

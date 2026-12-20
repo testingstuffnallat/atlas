@@ -26,14 +26,32 @@ fn catalog() -> &'static [Part] {
             .expect("Authored dataset catalog")
     })
 }
+/// Whether a setup section key is offered for the active game, per
+/// the authored catalog's games list. Keys with no catalog part are
+/// setup-only groupings and stay available.
+pub fn part_available(key: &str) -> bool {
+    match catalog().iter().find(|p| p.key == key) {
+        Some(part) => {
+            part.games.is_empty()
+                || part
+                    .games
+                    .iter()
+                    .any(|g| atlas_core::Game::from_id(g) == Ok(crate::game_profile::active()))
+        }
+        None => true,
+    }
+}
 pub fn parts() -> Vec<&'static Part> {
     catalog()
         .iter()
         .filter(|p| {
+            // An empty games list means every game; a listed id must
+            // parse and match, so a typo hides the part instead of
+            // offering it for the wrong game.
             p.games.is_empty()
                 || p.games
                     .iter()
-                    .any(|g| g == crate::game_profile::active().id())
+                    .any(|g| atlas_core::Game::from_id(g) == Ok(crate::game_profile::active()))
         })
         .collect()
 }

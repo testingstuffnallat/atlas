@@ -20,9 +20,23 @@ class ScriptProgressTests(unittest.TestCase):
         self.assertEqual(events[-1]["script_progress"], 1.0)
 
     def test_encyclopedia_plan_contains_statistics_without_models(self):
-        scripts = plan(argparse.Namespace(section="encyclopedia"))
+        scripts = plan(argparse.Namespace(section="encyclopedia"), "subnautica")
         self.assertIn("extract_encyclopedia.py", scripts)
         self.assertNotIn("extract_model_textures.py", scripts)
+
+    def test_below_zero_plan_excludes_subnautica_only_scripts(self):
+        scripts = plan(argparse.Namespace(), "below-zero")
+        self.assertNotIn("prepare_ion_cubes.py", scripts)
+        self.assertNotIn("augment_ion_cubes.py", scripts)
+        self.assertNotIn("extract_startmask.py", scripts)
+        self.assertNotIn("extract_aurora_shape.py", scripts)
+        original = plan(argparse.Namespace(), "subnautica")
+        self.assertIn("augment_ion_cubes.py", original)
+        self.assertIn("extract_startmask.py", original)
+
+    def test_plan_rejects_unknown_game(self):
+        with self.assertRaises(ValueError):
+            plan(argparse.Namespace(), "subnautica-2")
 
     def test_model_imports_are_not_available_in_catalog(self):
         from data_sections import CATALOG

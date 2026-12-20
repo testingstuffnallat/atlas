@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from base_planner_rules import apply_rules, numeric, depth_curve
+from base_planner_rules import apply_rules, numeric, depth_curve, validate_rules
 
 
 class BaseRuleExtractionTests(unittest.TestCase):
@@ -82,7 +82,10 @@ class BaseRuleExtractionTests(unittest.TestCase):
             (evidence / "Charger.cs").write_text(
                 "if (powerConsumer.IsPowered()) { ConsumePower(); }"
             )
-            source = "enum CellType : byte { Empty } enum FaceType : byte { None } void SetPowered() {}"
+            source = """enum CellType : byte { Empty, Room } enum FaceType : byte { None, Window }
+            float[] CellHullStrength = new float[2] {0f, -2f};
+            float[] FaceHullStrength = new float[2] {0f, -3f};
+            void SetPowered() {}"""
             pieces = [{"tech": "BatteryCharger"}, {"tech": "SolarPanel"}]
             rules = apply_rules(pieces, source, {}, evidence)
             self.assertTrue(rules["energy"]["room_power_control"])
@@ -90,6 +93,16 @@ class BaseRuleExtractionTests(unittest.TestCase):
             self.assertIsNone(rules["energy"]["moonpool"]["standard_vehicle_capacity"])
             self.assertTrue(pieces[0]["power"]["room_power_controlled"])
             self.assertFalse(pieces[1]["power"]["room_power_controlled"])
+
+    def test_empty_rules_fail_instead_of_shipping(self):
+        with tempfile.TemporaryDirectory() as d:
+            # No Base evidence at all: hull tables cannot be read, so
+            # extraction must fail rather than emit empty rules.
+            with self.assertRaisesRegex(ValueError, "rules are empty"):
+                apply_rules([], "", {}, Path(d))
+        for rules in (None, {}, {"schema_version": 1, "integrity": {"cell": {}, "face": {}}, "energy": {}}):
+            with self.assertRaisesRegex(ValueError, "rules are empty"):
+                validate_rules(rules)
 
     def test_weighted_curve_is_explicitly_unsupported(self):
         doc = "AnimationCurve depthCurve\n\t\t[0]\n\t\tfloat time = 0\n\t\tfloat value = 0\n\t\tfloat inSlope = 1\n\t\tfloat outSlope = 1\n\t\tint weightedMode = 1"

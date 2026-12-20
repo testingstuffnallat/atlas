@@ -11,7 +11,8 @@ import sys
 from PIL import Image
 
 image = Image.open(sys.argv[1]).convert("RGBA")
-assert image.size == (512, 512)
+if not (image.size == (512, 512)):
+    raise ValueError('Unexpected game data: image.size == (512, 512)')
 mask = bytes(1 if p[1] > 127 else 0 for p in image.getdata())
 out = Path(__file__).resolve().parents[1] / "data/lifepod-start-mask.bin"
 out.write_bytes(mask)

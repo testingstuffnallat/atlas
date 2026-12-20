@@ -29,9 +29,119 @@ fn primary_tabs(
         (AppScreen::Events, "Events"),
     ]
     .into_iter()
-    .filter(move |(screen, _)| {
-        *screen != AppScreen::Map3d || map_3d && game == game_profile::Game::Subnautica
-    })
+    .filter(move |(screen, _)| *screen != AppScreen::Map3d || map_3d && game.capabilities().map_3d)
+}
+
+/// Preferences schema this build writes. Files without the key are the
+/// original flat layout (version 0) and migrate by stamping the version
+/// on the next save; every key keeps its meaning, so nothing is lost.
+pub(crate) const PREFERENCES_SCHEMA_VERSION: u64 = 1;
+
+/// Version of a stored preferences object: `Some(0)` for the legacy
+/// unversioned layout, `None` for a version this build cannot interpret
+/// (a future schema, or a non-numeric hand edit).
+pub(crate) fn preferences_version(stored: &serde_json::Value) -> Option<u64> {
+    match stored.get("schema_version") {
+        None => Some(0),
+        Some(value) => value.as_u64().filter(|v| *v <= PREFERENCES_SCHEMA_VERSION),
+    }
+}
+
+/// Overlay the preference keys this build owns onto the loaded object,
+/// preserving unknown keys (from a newer build, or hand edits) instead of
+/// dropping them on every save. Returns `None` when the stored file uses
+/// a schema this build does not understand: it must be left untouched
+/// rather than rewritten with this build's keys stamped over it.
+pub(crate) fn merged_preferences(
+    stored: &serde_json::Value,
+    known: serde_json::Value,
+) -> Option<serde_json::Value> {
+    preferences_version(stored)?;
+    let mut merged = stored.as_object().cloned().unwrap_or_default();
+    if let Some(known) = known.as_object() {
+        for (key, value) in known {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    merged.insert(
+        "schema_version".into(),
+        serde_json::json!(PREFERENCES_SCHEMA_VERSION),
+    );
+    Some(serde_json::Value::Object(merged))
+}
+
+/// Map view state worth restoring next launch: which layer/cave slice,
+/// where the map was centred, and scanner placements. Session-only
+/// before, unlike pins/plans which already persisted.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct MapViewState {
+    pub(crate) biome_step: usize,
+    pub(crate) small_caves: bool,
+    pub(crate) cave_step: usize,
+    pub(crate) cave_height: f32,
+    pub(crate) center: [f32; 2],
+    pub(crate) zoom: f32,
+    pub(crate) scanners: serde_json::Value,
+}
+impl MapViewState {
+    /// Clamp a restored view to ranges the controls themselves enforce,
+    /// so a hand-edited or stale file cannot put the map somewhere the
+    /// GUI could never reach (or index a layer that does not exist).
+    pub(crate) fn sanitized(mut self) -> Self {
+        self.biome_step = self.biome_step.clamp(1, 5);
+        self.cave_step = self.cave_step.min(64);
+        if !self.cave_height.is_finite() {
+            self.cave_height = -100.0;
+        }
+        self.cave_height = self.cave_height.clamp(MAP_DEPTH_MIN_Y, CAVE_HEIGHT_MAX_Y);
+        for axis in &mut self.center {
+            if !axis.is_finite() {
+                *axis = 0.0;
+            }
+            *axis = axis.clamp(-10000.0, 10000.0);
+        }
+        if !self.zoom.is_finite() || self.zoom <= 0.0 {
+            self.zoom = 1.0;
+        }
+        self.zoom = self.zoom.clamp(0.4, 150.0);
+        self
+    }
+    pub(crate) fn capture(atlas: &Atlas) -> Self {
+        Self {
+            biome_step: atlas.biome_step.index(),
+            small_caves: atlas.small_caves,
+            cave_step: atlas.cave_step,
+            cave_height: atlas.cave_height,
+            center: atlas.center,
+            zoom: atlas.zoom,
+            scanners: atlas.planning.scanners_value(),
+        }
+    }
+    pub(crate) fn apply(&self, atlas: &mut Atlas) {
+        let view = self.clone().sanitized();
+        atlas.biome_step = MapLayer::from_index(view.biome_step).unwrap_or(MapLayer::Surface);
+        atlas.small_caves = view.small_caves;
+        // cave_step indexes the small-cave names plus the height slice;
+        // clamp against this game's list, not a bare constant.
+        atlas.cave_step = view
+            .cave_step
+            .min(maps::small_cave_names_for(&atlas.meta).len());
+        atlas.cave_height = view.cave_height;
+        atlas.center = view.center;
+        atlas.zoom = view.zoom;
+        atlas.layer = if atlas.small_caves {
+            if atlas.cave_step == maps::small_cave_names_for(&atlas.meta).len() {
+                MapLayer::HeightSlice
+            } else {
+                MapLayer::SmallCaves
+            }
+        } else {
+            atlas.biome_step
+        };
+        atlas.planning.restore_scanners(&view.scanners);
+        atlas.dirty = true;
+    }
 }
 
 /// Experimental viewers stay opt-in, including for preferences created by older builds.
@@ -57,6 +167,9 @@ pub(crate) struct DistributionApp {
     pub(crate) events: events::Events,
     pub(crate) text_size: f32,
     pub(crate) marker_scale: f32,
+    /// Preferences exactly as loaded, so saving can preserve keys this
+    /// build does not know about instead of dropping them.
+    pub(crate) preferences: serde_json::Value,
     pub(crate) display: identifiers::DisplayOptions,
     pub(crate) unfinished: Unfinished,
     pub(crate) screen: AppScreen,
@@ -100,16 +213,17 @@ impl DistributionApp {
                                 .maps
                                 .iter()
                                 .enumerate()
-                                .filter(|(i, _)| *i > 0 && *i < 6)
+                                .filter(|(i, _)| *i > 0 && *i < MapLayer::MAJOR.len())
                                 .filter_map(|(i, m)| {
                                     let h = *m.heights.get(index)?;
-                                    h.is_finite().then_some((i, (h - p[1]).abs()))
+                                    h.is_finite()
+                                        .then_some((MapLayer::from_index(i)?, (h - p[1]).abs()))
                                 })
                                 .min_by(|a, b| a.1.total_cmp(&b.1))
                         {
-                            atlas.layer = layer;
-                            atlas.small_caves = false;
-                            atlas.biome_step = layer.saturating_sub(1);
+                            // biome_step must equal layer: the map GUI
+                            // re-derives layer from it every frame.
+                            atlas.set_biome_layer(layer);
                             atlas.reset_map_selection();
                         }
                     }
@@ -187,10 +301,16 @@ impl DistributionApp {
     pub(crate) fn from_context(ctx: &egui::Context) -> Self {
         game_profile::activate(game_profile::active());
         apply_atlas_theme(ctx, 18.0);
-        let preferences = std::fs::read(game_profile::state_dir().join("preferences.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .unwrap_or_default();
+        // A corrupt preferences file is backed up and reported by
+        // load_state, never silently replaced and overwritten on exit.
+        // Loading as a map also rejects valid JSON that is not an object.
+        let preferences = serde_json::Value::Object(persistence::load_state(
+            &game_profile::state_dir().join("preferences.json"),
+            serde_json::Map::new(),
+        ));
+        let preferences_notice = preferences_version(&preferences).is_none().then(|| {
+            "preferences.json uses a newer settings format than this build understands, so it was left untouched and defaults are being used. Settings changed now will not be saved.".to_owned()
+        });
         let text_size = preferences["text_size"]
             .as_f64()
             .filter(|v| v.is_finite())
@@ -244,6 +364,11 @@ impl DistributionApp {
             atlas.render_floating_island = preferences["render_floating_island"]
                 .as_bool()
                 .unwrap_or(true);
+            if let Ok(view) =
+                serde_json::from_value::<MapViewState>(preferences["map_view"].clone())
+            {
+                view.apply(atlas);
+            }
         }
         let available = map_imports::available(&data);
         let selected_map_profile = preferences["selected_map_profile"]
@@ -269,10 +394,10 @@ impl DistributionApp {
         }
         let show_setup = !data.join("manifest.json").is_file();
         let initial_screen =
-            if game_profile::active() == game_profile::Game::BelowZero && atlas.is_none() {
+            if game_profile::capabilities().setup_first_without_data && atlas.is_none() {
                 AppScreen::GameData
             } else if unfinished.map_3d
-                && game_profile::active() == game_profile::Game::Subnautica
+                && game_profile::capabilities().map_3d
                 && atlas.is_none()
                 && data.join("mesh3d/terrain.bin").is_file()
             {
@@ -280,20 +405,36 @@ impl DistributionApp {
             } else {
                 AppScreen::Map
             };
+        // Construct the state-owning screens before draining load
+        // notices, so a corrupt planner/crafting/pins file is reported
+        // in-window at startup alongside any map error.
+        let crafting = crafting::Crafting::new_lazy(data.clone(), game_profile::state_dir());
+        let base_planner = base_planner::Planner::new_lazy(data.clone(), game_profile::state_dir());
+        let mut notices = persistence::take_notices();
+        if let Some(notice) = preferences_notice {
+            notices.push(notice);
+        }
+        if !notices.is_empty() {
+            error = Some(match error {
+                Some(existing) => format!("{existing}\n{}", notices.join("\n")),
+                None => notices.join("\n"),
+            });
+        }
         Self {
             ai_control,
             ai_control_status: String::new(),
             atlas,
             map3d: map3d::Viewer::new(selected_root),
             encyclopedia: encyclopedia::Encyclopedia::new_lazy(data.clone()),
-            crafting: crafting::Crafting::new_lazy(data.clone(), game_profile::state_dir()),
+            crafting,
             planning_tools: Default::default(),
             companion: Default::default(),
-            base_planner: base_planner::Planner::new_lazy(data.clone(), game_profile::state_dir()),
+            base_planner,
             events: events::Events::new_lazy(data),
             text_size,
             marker_scale,
             display: serde_json::from_value(preferences["display"].clone()).unwrap_or_default(),
+            preferences,
             unfinished,
             screen: initial_screen,
             setup: setup::Setup::new(error.clone()),
@@ -311,10 +452,22 @@ impl DistributionApp {
         }
     }
     pub(crate) fn save_preferences(&self) {
-        persistence::save(
-            &game_profile::state_dir().join("preferences.json"),
-            &serde_json::json!({"text_size":self.text_size,"marker_scale":self.marker_scale,"display":self.display,"unfinished":self.unfinished,"selected_map_profile":self.selected_map_profile,"render_floating_island":self.atlas.as_ref().is_none_or(|a| a.render_floating_island),"terrain_lod":self.atlas.as_ref().is_none_or(|a| a.terrain_lod)}),
-        );
+        let mut known = serde_json::json!({"text_size":self.text_size,"marker_scale":self.marker_scale,"display":self.display,"unfinished":self.unfinished,"selected_map_profile":self.selected_map_profile});
+        // Only write the atlas-owned toggles when an atlas actually
+        // loaded. Writing defaults for a failed load used to reset a
+        // stored false to true; leaving the keys out of `known` keeps
+        // whatever was loaded (merged_preferences preserves them).
+        if let Some(atlas) = &self.atlas {
+            known["render_floating_island"] = serde_json::json!(atlas.render_floating_island);
+            known["terrain_lod"] = serde_json::json!(atlas.terrain_lod);
+            known["map_view"] = serde_json::json!(MapViewState::capture(atlas));
+        }
+        // A preferences file from a newer schema is never rewritten by
+        // this build (merged_preferences returns None); the user was
+        // told at startup that settings would not be saved.
+        if let Some(merged) = merged_preferences(&self.preferences, known) {
+            persistence::save(&game_profile::state_dir().join("preferences.json"), &merged);
+        }
     }
     // Refresh independent tabs after import; an already loaded map may require a restart.
     pub(crate) fn open_setup(&mut self, next: setup::Setup) {
@@ -834,8 +987,10 @@ impl DistributionApp {
                     sections_open,
                     |ui| {
                         ui.label("Base Planning: large-room partitions are currently disabled.");
-                        if game_profile::active() == game_profile::Game::Subnautica {
+                        if game_profile::capabilities().map_3d {
                             ui.checkbox(&mut self.unfinished.map_3d, "3D Map");
+                        }
+                        if game_profile::capabilities().object_renders {
                             ui.checkbox(&mut self.unfinished.object_renders, "Object Renders");
                         }
                         ui.checkbox(&mut self.unfinished.alien_arches, "Alien Arches");
@@ -901,7 +1056,7 @@ impl DistributionApp {
                 .map(|(screen, _)| screen)
                 .collect();
         screens.push(AppScreen::GameData);
-        if game_profile::active() == game_profile::Game::Subnautica {
+        if game_profile::capabilities().save_files {
             screens.push(AppScreen::Saves);
         }
         screens.push(AppScreen::Settings);
@@ -979,7 +1134,7 @@ impl DistributionApp {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     self.navigation_tab(ui, AppScreen::Settings, "Settings");
-                    if game_profile::active() == game_profile::Game::Subnautica {
+                    if game_profile::capabilities().save_files {
                         self.navigation_tab(ui, AppScreen::Saves, "Saves");
                     }
                     self.navigation_tab(ui, AppScreen::GameData, "Import Data");
@@ -1123,28 +1278,15 @@ impl eframe::App for DistributionApp {
             atlas.set_save(self.saves.snapshot.clone());
             atlas.update_floating_island_bounds();
             atlas.update_floating_island_depth(ctx);
-            atlas.object_renders_enabled = self.unfinished.object_renders
-                && game_profile::active() == game_profile::Game::Subnautica;
+            atlas.object_renders_enabled =
+                self.unfinished.object_renders && game_profile::capabilities().object_renders;
             atlas.alien_arches_enabled = self.unfinished.alien_arches;
-            if !atlas.object_renders_enabled {
-                // Turning an experimental feature off also stops its active
-                // renders; hidden controls must never leave objects enabled.
-                atlas.alien_bases = false;
-                atlas.degasi_bases = false;
-                atlas.alien_base_textures = false;
-                atlas.degasi_base_textures = false;
-                atlas.render_wrecks = false;
-                atlas.render_lifepods = false;
-                atlas.render_props = false;
-                atlas.object_textures = false;
-                atlas.aurora_texture = false;
-            }
+            // Object-render toggles keep their values while the feature
+            // is off; consumption sites gate on object_renders_enabled
+            // instead of this frame loop clearing independent toggles.
             if !atlas.alien_arches_enabled {
                 atlas.overlays.disable_arches();
             }
-            atlas.group_list = true;
-            atlas.landmarks = false;
-            atlas.hover_tooltip = false;
         }
         self.encyclopedia.display = self.display;
         self.events.display = self.display;
@@ -1486,6 +1628,72 @@ mod game_parity_tests {
         assert_eq!(ctx.style().visuals.panel_fill, crate::ui_polish::PANEL_FILL);
     }
     #[test]
+    fn saving_preferences_preserves_unknown_keys_and_unloaded_toggles() {
+        let stored = serde_json::json!({
+            "text_size": 18.0,
+            "render_floating_island": false,
+            "terrain_lod": false,
+            "from_a_newer_build": {"nested": [1, 2]}
+        });
+        // Atlas failed to load, so save_preferences omits the atlas-owned
+        // toggles from `known`; they must survive, along with unknown keys.
+        let merged = merged_preferences(
+            &stored,
+            serde_json::json!({"text_size": 20.0, "marker_scale": 1.5}),
+        )
+        .expect("legacy unversioned preferences migrate");
+        assert_eq!(merged["text_size"], 20.0);
+        assert_eq!(merged["marker_scale"], 1.5);
+        assert_eq!(merged["render_floating_island"], false);
+        assert_eq!(merged["terrain_lod"], false);
+        assert_eq!(
+            merged["from_a_newer_build"]["nested"],
+            serde_json::json!([1, 2])
+        );
+        // The legacy flat layout migrates by stamping the version; all
+        // existing keys above kept their values.
+        assert_eq!(merged["schema_version"], PREFERENCES_SCHEMA_VERSION);
+    }
+    #[test]
+    fn future_or_invalid_preferences_are_never_rewritten() {
+        for stored in [
+            serde_json::json!({"schema_version": PREFERENCES_SCHEMA_VERSION + 1, "text_size": 20.0}),
+            serde_json::json!({"schema_version": "one", "text_size": 20.0}),
+            serde_json::json!({"schema_version": -1}),
+        ] {
+            assert_eq!(preferences_version(&stored), None, "{stored}");
+            assert!(
+                merged_preferences(&stored, serde_json::json!({"text_size": 18.0})).is_none(),
+                "future preferences must be left untouched: {stored}"
+            );
+        }
+        assert_eq!(preferences_version(&serde_json::json!({})), Some(0));
+        assert_eq!(
+            preferences_version(&serde_json::json!({"schema_version": 1})),
+            Some(1)
+        );
+    }
+    #[test]
+    fn restored_map_view_is_clamped_to_reachable_ranges() {
+        let view: MapViewState = serde_json::from_value(serde_json::json!({
+            "biome_step": 99, "small_caves": true, "cave_step": 9999,
+            "cave_height": -99999.0, "center": [1e9, -1e9], "zoom": 1e9
+        }))
+        .unwrap();
+        let view = view.sanitized();
+        assert_eq!(view.biome_step, 5);
+        assert_eq!(view.cave_step, 64);
+        assert_eq!(view.cave_height, -2200.0);
+        assert_eq!(view.center, [10000.0, -10000.0]);
+        assert_eq!(view.zoom, 150.0);
+        // Missing/garbage fields fall back instead of failing the load.
+        let view: MapViewState = serde_json::from_value(serde_json::json!({"zoom": -3.0})).unwrap();
+        let view = view.sanitized();
+        assert_eq!(view.biome_step, 1);
+        assert_eq!(view.zoom, 1.0);
+        assert_eq!(view.center, [0.0, 0.0]);
+    }
+    #[test]
     fn collapsing_headers_have_no_indent_guide_line() {
         let ctx = egui::Context::default();
         apply_atlas_theme(&ctx, 18.0);
@@ -1528,7 +1736,10 @@ mod in_window_switch_tests {
         let ctx = egui::Context::default();
         game_profile::activate(game_profile::Game::Subnautica);
         let mut app = DistributionApp::from_context(&ctx);
-        assert!(!app.atlas.as_ref().unwrap().meta.is_below_zero());
+        assert_eq!(
+            app.atlas.as_ref().unwrap().meta.game(),
+            Ok(game_profile::Game::Subnautica)
+        );
         let original_root = storage::data_dir();
         let original_catalog = atlas_core::catalog();
         for game in [
@@ -1555,8 +1766,8 @@ mod in_window_switch_tests {
                         app.profile_error
                     ))
                     .meta
-                    .is_below_zero(),
-                game == game_profile::Game::BelowZero
+                    .game(),
+                Ok(game)
             );
             assert_eq!(
                 assets::loaded_directory(),

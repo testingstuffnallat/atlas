@@ -457,11 +457,11 @@ impl Gpu {
         if self.view_key == Some(key) {
             return;
         }
-        self.floor_clip_enabled = self.top_down && atlas.layer >= 2;
+        self.floor_clip_enabled = self.top_down && !atlas.layer.is_surface_or_land();
         self.floor_origin = [atlas.meta.origin[0], atlas.meta.origin[2]];
         self.floor_span = atlas.meta.world_size;
         if self.floor_clip_enabled {
-            let cuts: Vec<u8> = atlas.maps[atlas.layer]
+            let cuts: Vec<u8> = atlas.maps[atlas.layer.index()]
                 .heights
                 .iter()
                 .enumerate()

@@ -41,16 +41,19 @@ def local_point(transforms, tid, root):
     v = [0.0, 0.0, 0.0]
     seen = set()
     while tid != root:
-        assert tid not in seen
+        if not (tid not in seen):
+            raise ValueError('Unexpected game data: tid not in seen')
         seen.add(tid)
         t = transforms[tid]
-        assert t["m_Father"]["m_FileID"] == 0
+        if not (t["m_Father"]["m_FileID"] == 0):
+            raise ValueError('Unexpected game data: t["m_Father"]["m_FileID"] == 0')
         q = [t["m_LocalRotation"][k] for k in "XYZW"]
         scale = [t["m_LocalScale"][k] for k in "XYZ"]
         p = [t["m_LocalPosition"][k] for k in "XYZ"]
         v = [a + b for a, b in zip(w.rotate(q, [a * b for a, b in zip(v, scale)]), p)]
         tid = t["m_Father"]["m_PathID"]
-        assert tid
+        if not (tid):
+            raise ValueError('Unexpected game data: tid')
     return v
 
 
@@ -58,16 +61,16 @@ def load_dump(folder):
     if not (folder / "assets.xml").exists():
         return None
     xml = list(ET.parse(folder / "assets.xml").getroot())
-    assert len({e.findtext("Source") for e in xml}) == 1, (
-        "Path IDs must be source-scoped"
-    )
+    if not (len({e.findtext("Source") for e in xml}) == 1):
+        raise ValueError("Path IDs must be source-scoped")
     transforms = {}
     monos = []
     for e in xml:
         p = folder / (e.findtext("PathID") + ".txt")
         if e.findtext("Type") == "Transform":
             t = json.loads(p.read_text(encoding="utf-8-sig"))
-            assert t["m_GameObject"]["m_FileID"] == 0
+            if not (t["m_GameObject"]["m_FileID"] == 0):
+                raise ValueError('Unexpected game data: t["m_GameObject"]["m_FileID"] == 0')
             transforms[t["m_PathID"]] = t
         elif e.findtext("Type") == "MonoBehaviour":
             monos.append((e.findtext("Name"), p.read_text(encoding="utf-8-sig"), p))
@@ -256,7 +259,8 @@ def run():
                     if n:
                         ingest(b[p : p + n], src)
                     p += n
-            assert p == len(b)
+            if not (p == len(b)):
+                raise ValueError('Unexpected game data: p == len(b)')
     # Avoid double pins where serialized standalone and prefab-expanded anchors coincide.
     dedup = {}
     for s in sites:

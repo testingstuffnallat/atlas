@@ -2,15 +2,10 @@
 
 from pathlib import Path
 from game_layout import game_root, bundle_dir, find_bundle, dotnet
-from game_world import (
-    world_dir,
-    origin,
-    is_below_zero,
-    SN_LAYERS,
-    BZ_LAYERS,
-    BZ_SMALL_CAVES,
-)
+from game_profile import profile_for_game_root
+from game_world import origin, world_dir
 import struct, json, re, math, collections, hashlib, os, sys, time
+from dump_parse import jsonc
 from fs_utils import ensure_dir
 
 GAME = game_root()
@@ -191,7 +186,8 @@ def decode_tree(b, source):
     p = 0
     h, p = msg(b, p)
     h = fields(h)
-    assert one(h, 1) == 1369164567 and one(h, 2) == 4
+    if not (one(h, 1) == 1369164567 and one(h, 2) == 4):
+        raise ValueError('Unexpected game data: one(h, 1) == 1369164567 and one(h, 2) == 4')
     h, p = msg(b, p)
     count = one(fields(h), 1)
     objects = {}
@@ -227,18 +223,10 @@ def decode_tree(b, source):
             elif typ == "EntitySlot":
                 o["slot"] = fields(m)
         objects[o["id"]] = o
-    assert p == len(b), (p, len(b))
+    if not (p == len(b)):
+        raise ValueError((p, len(b)))
     return objects
 
-
-def jsonc(path):
-    s = path.read_text(encoding="utf-8-sig")
-    s = re.sub(
-        r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/',
-        lambda m: "" if m[0].startswith(("//", "/*")) else m[0],
-        s,
-    )
-    return json.loads(s, strict=False)
 
 
 def enum(path):
@@ -250,6 +238,12 @@ def enum(path):
     }
 
 
+# Placed objects with these classIds are dropped from the point catalog.
+# Their identity is unknown (no comment or test recorded why they were
+# excluded, and guessing a prefab stem would risk excluding the wrong
+# thing), so instead of silently skipping them, _ingest_tree counts them
+# per classId in stats and run() resolves them against prefabs.db into
+# extraction-report.json, where a human can identify them from real data.
 _EXCLUDED_CIDS = {
     "55d7ab35-de97-4d95-af6c-ac8d03bb54ca",
     "a73f17b9-2607-467a-95b9-b24bd0f65e69",
@@ -281,7 +275,9 @@ def _ingest_tree(b, src, origin, result):
             continue
         if not o["parent"]:
             result["anchors"].append([src, *pos])
-        if o["cid"] and o["cid"] not in _EXCLUDED_CIDS:
+        if o["cid"] in _EXCLUDED_CIDS:
+            result["stats"]["excluded_cid:" + o["cid"]] += 1
+        elif o["cid"]:
             result["points"].append(
                 [o["cid"], *[round(v, 3) for v in pos], src, o["id"]]
             )
@@ -314,8 +310,11 @@ def _ingest_tree(b, src, origin, result):
 
 
 def _process_file(job):
-    """Decode one cache file; partial results survive a mid-file error,
-    matching the previous serial behaviour."""
+    """Decode one cache file, collecting its error instead of raising.
+
+    Every file is attempted so one corrupt batch cannot hide others, but
+    run() refuses to publish anything when any file failed: partial
+    results are diagnostic only, never a map."""
     folder, path, origin = job
     src = folder + "/" + Path(path).name
     result = dict(
@@ -328,7 +327,8 @@ def _process_file(job):
         else:
             m, p = msg(b, 0)
             h = fields(m)
-            assert one(h, 1) in (9, 10)
+            if not (one(h, 1) in (9, 10)):
+                raise ValueError('Unexpected game data: one(h, 1) in (9, 10)')
             for _ in range(one(h, 2)):
                 m, p = msg(b, p)
                 f = fields(m)
@@ -337,13 +337,44 @@ def _process_file(job):
                     if n:
                         _ingest_tree(b[p : p + n], src, origin, result)
                     p += n
-            assert p == len(b)
+            if not (p == len(b)):
+                raise ValueError('Unexpected game data: p == len(b)')
         result["stats"][folder + "_ok"] += 1
-    except Exception as e:  # noqa: BLE001 - reported in extraction report
-        result["error"] = [src, str(e)]
+    except Exception as e:  # noqa: BLE001 - fatal in run(), see above
+        result["error"] = [
+            src,
+            f"{type(e).__name__}: {e}" if str(e) else type(e).__name__,
+        ]
     result["stats"] = dict(result["stats"])
     return result
 
+
+
+def check_decode_complete(file_count, errors, placed_objects, slot_count):
+    """Fail loudly instead of publishing a partial or empty map.
+
+    Per-object unresolved positions stay counted in the report (logic-only
+    authored objects legitimately have no transform), but a file that
+    could not be decoded at all means whole batches of objects/slots are
+    missing, and an empty result means the wrong world was read.
+    """
+    if not file_count:
+        raise ValueError(
+            "No BatchObjectsCache/CellsCache files found; refusing to "
+            "publish an empty map"
+        )
+    if errors:
+        shown = "; ".join(f"{src}: {error}" for src, error in errors[:5])
+        raise ValueError(
+            f"World decode failed for {len(errors)} of {file_count} files; "
+            f"refusing to publish a partial map. First failures: {shown}"
+        )
+    if not placed_objects or not slot_count:
+        raise ValueError(
+            "World decode produced "
+            f"{placed_objects} placed objects and {slot_count} slots; "
+            "refusing to publish an empty map"
+        )
 
 
 def run():
@@ -360,7 +391,8 @@ def run():
         k, p = msg(b, p)
         v, p = msg(b, p)
         prefabs[k.decode()] = v.decode()
-    assert p == len(b)
+    if not (p == len(b)):
+        raise ValueError('Unexpected game data: p == len(b)')
     world = {}
     for block in (
         (BASE / "evidence/WorldEntityData.txt")
@@ -428,7 +460,11 @@ def run():
                 # map() preserves job order, so merging below is identical
                 # to the serial decode regardless of completion order.
                 results = list(pool.map(_process_file, jobs, chunksize=16))
-        except Exception:
+        except Exception as error:  # noqa: BLE001 - serial retry below
+            print(
+                f"World decode worker pool failed ({error}); retrying serially",
+                file=sys.stderr,
+            )
             results = None
     if results is None:
         results = [_process_file(job) for job in jobs]
@@ -444,20 +480,46 @@ def run():
             stats["placed_objects"] += 1
         if result["error"]:
             errors.append(result["error"])
+    try:
+        check_decode_complete(len(jobs), errors, len(points), len(slots))
+    except ValueError:
+        # Keep the full per-file report for diagnosis, but write no map
+        # outputs: the importer must see this stage fail.
+        (OUT / "extraction-report.json").write_text(
+            json.dumps(
+                dict(
+                    stats=stats,
+                    files=len(jobs),
+                    slots=len(slots),
+                    types=len(types),
+                    errors=errors,
+                    root_anchor_samples=anchors[:8],
+                ),
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        raise
     # Biome grid format verified in BiomeMapData.LoadIndexData.
     grid = (BUILD / "biomeMap.bin").read_bytes()
     w, h = grid[-2] * 64, grid[-1] * 64
-    assert len(grid) == w * h + 2
+    if not (len(grid) == w * h + 2):
+        raise ValueError('Unexpected game data: len(grid) == w * h + 2')
     (OUT / "biomes.bin").write_bytes(grid[:-2])
     biomes = (BUILD / "biomes.csv").read_text(encoding="utf-8-sig").splitlines()[1:]
+    profile = profile_for_game_root(GAME)
     data = dict(
         width=w,
         height=h,
         world_size=4096,
         origin=ORIGIN,
-        game_id="below-zero" if is_below_zero(GAME) else "subnautica",
-        layer_names=BZ_LAYERS if is_below_zero(GAME) else SN_LAYERS,
-        small_cave_names=BZ_SMALL_CAVES if is_below_zero(GAME) else [],
+        game_id=profile.id,
+        # Importer-supplied layer definitions: the GUI labels and
+        # classifies layers from these, never from another game's
+        # names. layer_names/small_cave_names stay for older builds.
+        layers=[layer.as_metadata() for layer in profile.layers],
+        layer_names=[layer.name for layer in profile.layers],
+        small_cave_names=list(profile.small_cave_names),
         biomes=biomes,
         types=types,
         points=points,
@@ -486,6 +548,14 @@ def run():
     )
     report = dict(
         stats=stats,
+        files=len(jobs),
+        excluded_cids={
+            cid: dict(
+                prefab=prefabs.get(cid),
+                placed=stats.get("excluded_cid:" + cid, 0),
+            )
+            for cid in sorted(_EXCLUDED_CIDS)
+        },
         slots=len(slots),
         types=len(types),
         errors=errors,

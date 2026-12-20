@@ -9,24 +9,16 @@ from pathlib import Path
 from game_layout import game_root, bundle_dir, find_bundle, dotnet
 import json, re, collections, hashlib, xml.etree.ElementTree as ET
 from build_catalog import category
+from dump_parse import dump_scalar
 
 BASE = Path(__file__).resolve().parents[1]
 ROOT = BASE
 
 
 def scalar(text, key):
-    m = re.search(r"^\t\w+ " + re.escape(key) + r" = (.*)$", text, re.M)
-    if not m:
-        return None
-    value = m[1]
-    if value in ["True", "False"]:
-        return value == "True"
-    if value.startswith('"'):
-        return json.loads(value)
-    try:
-        return int(value)
-    except ValueError:
-        return value
+    return dump_scalar(text, key, floats=False)
+
+
 
 
 def goid(text):

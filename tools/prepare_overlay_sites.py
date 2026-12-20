@@ -3,9 +3,9 @@
 from pathlib import Path
 from game_layout import game_root, bundle_dir, find_bundle, dotnet
 import argparse, json, re, struct, xml.etree.ElementTree as ET
-from asset_export_cache import ExportCache, managed_fingerprint
+from asset_export_cache import ExportCache
 from extract_world import msg
-from game_world import is_below_zero
+from game_profile import profile_for_game_root
 from fs_utils import ensure_dir
 
 p = argparse.ArgumentParser()
@@ -37,7 +37,6 @@ _cache = ExportCache(
     dotnet(),
     a.assetstudio,
     a.game / "Managed",
-    extra_fingerprint=managed_fingerprint(a.game / "Managed"),
 )
 
 
@@ -92,7 +91,7 @@ roots = [
     e["prefab"]
     for e in meta["types"]
     if (
-        not is_below_zero(a.game)
+        not profile_for_game_root(a.game).pointer_reference
         and "/Environment/" in e["prefab"]
         and Path(e["prefab"])
         .stem.lower()
@@ -106,7 +105,7 @@ roots = [
         )
     )
     or (
-        is_below_zero(a.game)
+        profile_for_game_root(a.game).pointer_reference
         and (
             re.fullmatch(r"shipwreck[123]", Path(e["prefab"]).stem.lower())
             or Path(e["prefab"])

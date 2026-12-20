@@ -75,7 +75,7 @@ class ImporterTests(unittest.TestCase):
             "Fake",
             (),
             {
-                "identity": "below-zero",
+                "profile": module.profile_for_id("below-zero"),
                 "output": Path("/nonexistent"),
                 "scratch": Path("/nonexistent"),
                 "args": argparse.Namespace(),
@@ -231,6 +231,44 @@ class ImporterTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "required files"):
                 module.validate_data(Path(temp))
 
+    def test_extraction_report_with_decode_errors_fails_validation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            # No report: the stage exit code is the primary gate.
+            module.validate_extraction_report(root)
+            (root / "extraction-report.json").write_text(
+                json.dumps(
+                    {
+                        "files": 2,
+                        "stats": {"BatchObjectsCache_ok": 1},
+                        "errors": [["CellsCache/a.bin", "ValueError: truncated"]],
+                    }
+                )
+            )
+            with self.assertRaisesRegex(ValueError, "partial map"):
+                module.validate_extraction_report(root)
+            (root / "extraction-report.json").write_text(
+                json.dumps(
+                    {
+                        "files": 2,
+                        "stats": {"BatchObjectsCache_ok": 1},
+                        "errors": [],
+                    }
+                )
+            )
+            with self.assertRaisesRegex(ValueError, "accounted for 1 of 2"):
+                module.validate_extraction_report(root)
+            (root / "extraction-report.json").write_text(
+                json.dumps(
+                    {
+                        "files": 2,
+                        "stats": {"BatchObjectsCache_ok": 1, "CellsCache_ok": 1},
+                        "errors": [],
+                    }
+                )
+            )
+            module.validate_extraction_report(root)
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -243,7 +281,7 @@ class SectionCacheTests(unittest.TestCase):
         (imp.build / "data").mkdir(parents=True)
         imp.source_token = "game-v1"
         imp.identity = "subnautica"
-        imp._code_fp = "code-v1"
+        imp.source_groups = {"catalog": [["catalog.json", "v1"]]}
         imp.completed = 0
         return imp
 
@@ -282,9 +320,11 @@ class SectionCacheTests(unittest.TestCase):
                 (imp.build / "data/out.json").write_text(str(len(calls)))
 
             imp.cached_stage("recipes", stage)
-            imp.source_token = "game-v2"
+            # Input group the section reads changes: rerun.
+            imp.source_groups = {"catalog": [["catalog.json", "v2"]]}
             imp.cached_stage("recipes", stage)
-            imp._code_fp = "code-v2"
+            # Producing code changes: rerun.
+            imp._stage_code_fp[("recipes", "subnautica")] = "code-v2"
             imp.cached_stage("recipes", stage)
             imp.cached_stage("recipes", stage, extra={"icons": False})
             self.assertEqual(len(calls), 4)

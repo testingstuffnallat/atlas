@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import platform
+import re
 import shutil
 import signal
 import stat
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -27,6 +29,142 @@ import zipfile
 BASE = Path(__file__).resolve().parent
 CATALOG = json.loads((BASE / "tool-catalog.json").read_text(encoding="utf-8-sig"))
 ALLOWED_HOSTS = {"github.com", "builds.dotnet.microsoft.com", "api.github.com"}
+
+# Single definitions for the authored helper file sets and rasterizers.
+# Packaging, CI preparation and bootstrap all import these instead of
+# re-listing the same names (each copy was a drift site).
+RASTERIZER_NAMES = (
+    "raster_mesh_depth",
+    "raster_cave_intervals",
+    "build_small_caves",
+    "build_view_mesh",
+)
+TERRAIN_HELPER_FILES = (
+    "TerrainProbe.dll",
+    "TerrainProbe.deps.json",
+    "TerrainProbe.runtimeconfig.json",
+)
+TERRAIN_PROBE_FILES = frozenset(
+    TERRAIN_HELPER_FILES
+    + tuple("below-zero/" + name for name in TERRAIN_HELPER_FILES)
+)
+SCHEMA_PROBE_FILES = (
+    "SchemaProbe.dll",
+    "SchemaProbe.deps.json",
+    "SchemaProbe.runtimeconfig.json",
+    "Mono.Cecil.dll",
+    "ICSharpCode.Decompiler.dll",
+)
+SCHEMA_PROBE_REQUIRED = (
+    "SchemaProbe.dll",
+    "Mono.Cecil.dll",
+    "ICSharpCode.Decompiler.dll",
+    "SchemaProbe.runtimeconfig.json",
+)
+# Platforms with both a pinned Python and a pinned .NET runtime. Packaging
+# choices and bootstrap support derive from the catalog, not a second list.
+SUPPORTED_PLATFORMS = tuple(
+    sorted(
+        set(CATALOG["python"]["runtimes"]) & set(CATALOG["dotnet"]["runtimes"])
+    )
+)
+HELPER_STAMP_NAME = ".atlas-helper-source.json"
+
+
+def compiler_command(compiler, source, output, obj=None):
+    """The one C++17 helper compile command (packaging and bootstrap)."""
+    if Path(compiler).stem.lower() == "cl":
+        command = [
+            compiler,
+            "/nologo",
+            "/std:c++17",
+            "/O2",
+            "/EHsc",
+            str(source),
+            "/Fe:" + str(output),
+        ]
+        if obj is not None:
+            command.append("/Fo:" + str(obj))
+        return command
+    return [
+        compiler,
+        "-O3",
+        "-std=c++17",
+        *([] if os.name == "nt" else ["-pthread"]),
+        str(source),
+        "-o",
+        str(output),
+    ]
+
+
+def helper_source_files(project_dir):
+    """Authored sources a published .NET helper is built from."""
+    project_dir = Path(project_dir)
+    return sorted(
+        p
+        for p in project_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in (".cs", ".csproj")
+    ) if project_dir.is_dir() else []
+
+
+def helper_source_digest(source_files):
+    digest = hashlib.sha256()
+    for path in source_files:
+        digest.update(Path(path).name.encode())
+        digest.update(b"\0")
+        digest.update(Path(path).read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def write_helper_stamp(published_dir, source_files):
+    """Record which source a published helper was built/downloaded for."""
+    source_files = [Path(p) for p in source_files if Path(p).is_file()]
+    if not source_files:
+        return
+    stamp = Path(published_dir) / HELPER_STAMP_NAME
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    stamp.write_text(
+        json.dumps(
+            {
+                "source_sha256": helper_source_digest(source_files),
+                "sources": [p.name for p in source_files],
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+
+def helper_stale(helper_files, source_files, stamp_dir=None):
+    """True when a published helper predates its authored source.
+
+    A stamp written at build/download time is authoritative (content
+    hashes survive checkouts that reset mtimes). Without a stamp --
+    a manual ``dotnet publish`` -- fall back to the rasterizer rule:
+    source newer than the helper means stale. No source (packaged
+    release) means the shipped helper is trusted.
+    """
+    helper_files = [Path(p) for p in helper_files]
+    source_files = [Path(p) for p in source_files if Path(p).is_file()]
+    if not source_files:
+        return False
+    if not all(p.is_file() for p in helper_files):
+        return True
+    stamp_dir = Path(stamp_dir) if stamp_dir else helper_files[0].parent
+    stamp = stamp_dir / HELPER_STAMP_NAME
+    if stamp.is_file():
+        try:
+            recorded = json.loads(stamp.read_text(encoding="utf-8-sig"))[
+                "source_sha256"
+            ]
+        except (ValueError, KeyError, TypeError):
+            return True
+        return recorded != helper_source_digest(source_files)
+    newest_source = max(p.stat().st_mtime for p in source_files)
+    oldest_helper = min(p.stat().st_mtime for p in helper_files)
+    return newest_source > oldest_helper
 
 
 class SetupError(RuntimeError):
@@ -185,6 +323,20 @@ def download(entry, cache, reporter):
             return file
         except Cancelled:
             raise
+        except urllib.error.HTTPError as error:
+            last_error = error
+            if error.code == 416 and temporary.is_file():
+                # Range not satisfiable: the .part is already complete
+                # (or longer than the resource). Resuming it can never
+                # succeed, so discard and retry from scratch instead
+                # of repeating the same 416.
+                temporary.unlink(missing_ok=True)
+            if attempt < 2:
+                reporter.emit(
+                    "download",
+                    f"Retrying {entry['filename']} after a download error",
+                )
+                time.sleep(2**attempt)
         except Exception as error:  # network, HTTP and checksum failures retry
             last_error = error
             if attempt < 2:
@@ -350,7 +502,7 @@ def rid():
         )
     if system == "win" and architecture == "arm64":
         raise SetupError(
-            "The pinned AssetStudio release lacks a Windows ARM64 texture decoder. Use an x64 Atlas/Python/.NET environment under Windows emulation, or provide a compatible custom AssetStudio build."
+            "Windows ARM64 is not supported: the pinned AssetStudio, Python and .NET downloads have no win-arm64 builds. Use an x64 Atlas/Python/.NET environment under Windows emulation."
         )
     return system + "-" + architecture
 
@@ -429,9 +581,11 @@ def python_ready(python):
         CATALOG["python_packages"][name] for name in ("numpy", "shapely", "Pillow")
     )
     probe = (
-        "import sys,numpy,shapely,PIL; assert (3,10)<=sys.version_info[:2]<=(3,13); assert (numpy.__version__,shapely.__version__,PIL.__version__)=="
+        "import sys,numpy,shapely,PIL; "
+        "ok=(3,10)<=sys.version_info[:2]<=(3,13) and "
+        "(numpy.__version__,shapely.__version__,PIL.__version__)=="
         + repr(versions)
-        + "; print(sys.executable)"
+        + "; print(sys.executable); sys.exit(0 if ok else 1)"
     )
     try:
         return (
@@ -474,13 +628,22 @@ def parse_vswhere_output(text):
     return None
 
 
+def version_key(path):
+    """Numeric version sort key: 14.40 sorts above 14.9."""
+    return tuple(
+        int(part) if part.isdigit() else 0
+        for part in re.split(r"[^0-9]+", Path(path).name)
+        if part != ""
+    )
+
+
 def msvc_cl_candidates(install_root, host_arch="x64"):
     """cl.exe paths under a VS install, newest toolset first."""
     tools = Path(install_root) / "VC" / "Tools" / "MSVC"
     if not tools.is_dir():
         return []
     found = []
-    for version in sorted(tools.iterdir(), reverse=True):
+    for version in sorted(tools.iterdir(), key=version_key, reverse=True):
         for host in (host_arch, "x64", "x86"):
             candidate = version / "bin" / ("Host" + host) / "x64" / "cl.exe"
             if candidate.is_file() and candidate not in found:
@@ -524,7 +687,7 @@ def windows_sdk_environment(install_root, env):
     lib = []
     tools = Path(install_root) / "VC" / "Tools" / "MSVC"
     if tools.is_dir():
-        for version in sorted(tools.iterdir(), reverse=True):
+        for version in sorted(tools.iterdir(), key=version_key, reverse=True):
             if (version / "include").is_dir():
                 include.append(str(version / "include"))
                 if (version / "lib" / "x64").is_dir():
@@ -538,7 +701,7 @@ def windows_sdk_environment(install_root, env):
         base = kits / kind
         if not base.is_dir():
             continue
-        for version in sorted(base.iterdir(), reverse=True):
+        for version in sorted(base.iterdir(), key=version_key, reverse=True):
             added = [str(version / part) for part in parts if (version / part).is_dir()]
             if added:
                 sink.extend(added)
@@ -549,21 +712,33 @@ def windows_sdk_environment(install_root, env):
 
 
 def known_vs_roots(env):
-    """Well-known Visual Studio install roots when vswhere is absent."""
+    """Visual Studio install roots when vswhere is absent.
+
+    Year folders are discovered, not hardcoded, so a future Visual
+    Studio release is found without a code change.
+    """
     roots = []
     for base in (env.get("ProgramFiles"), env.get("ProgramFiles(x86)")):
         if not base:
             continue
-        for year in ("2022", "2019"):
+        vs_root = Path(base) / "Microsoft Visual Studio"
+        years = (
+            sorted(
+                (p for p in vs_root.iterdir() if p.is_dir() and p.name.isdigit()),
+                key=version_key,
+                reverse=True,
+            )
+            if vs_root.is_dir()
+            else []
+        )
+        for year in years:
             for edition in ("BuildTools", "Community", "Professional", "Enterprise"):
-                roots.append(
-                    Path(base) / "Microsoft Visual Studio" / year / edition
-                )
+                roots.append(year / edition)
     return roots
 
 
-def _msvc_from_install(install_root, env, runner):
-    candidates = msvc_cl_candidates(install_root)
+def _msvc_from_install(install_root, env, runner, host_arch="x64"):
+    candidates = msvc_cl_candidates(install_root, host_arch=host_arch)
     if not candidates:
         return None
     overlay = vcvars_environment(install_root, runner) or windows_sdk_environment(
@@ -574,18 +749,39 @@ def _msvc_from_install(install_root, env, runner):
     return str(candidates[0]), overlay
 
 
-def find_cpp_compiler(system=None, env=None, which=shutil.which, runner=subprocess.run):
+def _probe_compiler(compiler, runner):
+    """True when the compiler actually runs (broken MinGW does not)."""
+    command = [compiler] if Path(compiler).stem.lower() == "cl" else [
+        compiler,
+        "--version",
+    ]
+    try:
+        result = runner(command, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
+def find_cpp_compiler(
+    system=None, env=None, which=shutil.which, runner=subprocess.run, probe=None
+):
     """(compiler, environment overlay) or (None, {}).
 
-    PATH compilers win. On Windows, fall back to MSVC located via
-    vswhere (with the vcvarsall environment), a standalone LLVM clang,
-    then well-known Visual Studio install roots.
+    Working PATH compilers win; a PATH compiler that fails its probe
+    (for example a broken MinGW) is skipped instead of failing the
+    build. On Windows, fall back to MSVC located via vswhere (with
+    the vcvarsall environment), a standalone LLVM clang, then
+    well-known Visual Studio install roots.
     """
     env = os.environ if env is None else env
     system = platform.system() if system is None else system
+    probe = probe or (lambda compiler: _probe_compiler(compiler, runner))
+    host_arch = (
+        "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x64"
+    )
     for name in ("clang++", "g++", "c++", "cl"):
         located = which(name)
-        if located:
+        if located and probe(located):
             return located, {}
     if system != "Windows":
         return None, {}
@@ -612,7 +808,7 @@ def find_cpp_compiler(system=None, env=None, which=shutil.which, runner=subproce
             continue
         install = parse_vswhere_output(result.stdout) if result.returncode == 0 else None
         if install:
-            found = _msvc_from_install(install, env, runner)
+            found = _msvc_from_install(install, env, runner, host_arch)
             if found:
                 return found
     for root in (
@@ -623,11 +819,11 @@ def find_cpp_compiler(system=None, env=None, which=shutil.which, runner=subproce
         if not root:
             continue
         clang = Path(root) / "LLVM" / "bin" / "clang++.exe"
-        if clang.is_file():
+        if clang.is_file() and probe(str(clang)):
             return str(clang), {}
     for install in known_vs_roots(env):
         if install.is_dir():
-            found = _msvc_from_install(install, env, runner)
+            found = _msvc_from_install(install, env, runner, host_arch)
             if found:
                 return found
     return None, {}
@@ -720,14 +916,29 @@ def prepare_python(value, cache, permit_downloads, reporter):
     return str(executable.absolute())
 
 
-TERRAIN_PROBE_FILES = {
-    "TerrainProbe.dll",
-    "TerrainProbe.deps.json",
-    "TerrainProbe.runtimeconfig.json",
-    "below-zero/TerrainProbe.dll",
-    "below-zero/TerrainProbe.deps.json",
-    "below-zero/TerrainProbe.runtimeconfig.json",
-}
+def _pinned_terrain_source_current(resource_root):
+    """Whether local TerrainProbe source matches the pinned helper.
+
+    Returns None when the manifest or sources are unavailable (packaged
+    layout, tests), True/False when the comparison can be made. The CI
+    release path already refuses a mismatch; source builds must not
+    silently download or reuse a helper built from older source.
+    """
+    manifest_path = BASE / "build-tools.json"
+    if not manifest_path.is_file():
+        return None
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+        expected = manifest["source_sha256"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    for relative, digest in expected.items():
+        path = Path(resource_root) / relative
+        if not path.is_file():
+            return None
+        if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            return False
+    return True
 
 
 def ensure_terrain_probe(resource_root, cache, download_tools, reporter, explicit=None):
@@ -745,18 +956,43 @@ def ensure_terrain_probe(resource_root, cache, download_tools, reporter, explici
     packaged = resource_root / "terrain-probe/TerrainProbe.dll"
     source_dir = resource_root / "importer/TerrainProbe"
     published = source_dir / "published/TerrainProbe.dll"
-    for candidate in (packaged, published):
-        if candidate.is_file() and (
-            candidate.parent / "below-zero/TerrainProbe.dll"
-        ).is_file():
-            return candidate
+    if packaged.is_file() and (
+        packaged.parent / "below-zero/TerrainProbe.dll"
+    ).is_file():
+        return packaged
+    published_complete = published.is_file() and (
+        published.parent / "below-zero/TerrainProbe.dll"
+    ).is_file()
+    sources = helper_source_files(source_dir)
+    stale = published_complete and helper_stale(
+        [published.parent / name for name in TERRAIN_PROBE_FILES],
+        sources,
+        stamp_dir=published.parent,
+    )
+    if published_complete and not stale:
+        return published
     if not (source_dir / "TerrainProbe.csproj").is_file():
         # Older packaged release without the helper: Mini2 imports still
         # work and the full-terrain importer reports the missing helper.
         return packaged if packaged.is_file() else None
+    pinned_current = _pinned_terrain_source_current(resource_root)
+    if pinned_current is False:
+        raise SetupError(
+            "TerrainProbe source in this checkout differs from the pinned "
+            "helper, so the published/downloaded helper would be stale. "
+            "Run distribution/republish_terrain_probe.py to rebuild both "
+            "variants from the installed games."
+        )
     if not download_tools:
         raise SetupError(
-            "TerrainProbe.dll is missing from this source checkout. Enable "
+            (
+                "TerrainProbe.dll in importer/TerrainProbe/published/ is "
+                "older than its source. Enable verified tool downloads so "
+                "Atlas can fetch the pinned helper, or run "
+                "distribution/republish_terrain_probe.py."
+            )
+            if stale
+            else "TerrainProbe.dll is missing from this source checkout. Enable "
             "verified tool downloads so Atlas can fetch the pinned "
             "TerrainProbe helper (Subnautica and Below Zero variants), or "
             "publish importer/TerrainProbe into importer/TerrainProbe/published/."
@@ -810,6 +1046,7 @@ def ensure_terrain_probe(resource_root, cache, download_tools, reporter, explici
         published.parent / "below-zero/TerrainProbe.dll"
     ).is_file():
         raise SetupError("Installing the TerrainProbe helper failed.")
+    write_helper_stamp(published.parent, sources)
     reporter.emit(
         "tools",
         "Finished installing TerrainProbe helper in "
@@ -818,24 +1055,76 @@ def ensure_terrain_probe(resource_root, cache, download_tools, reporter, explici
     return published
 
 
-def prepare(args, reporter):
-    cache = Path(args.tools_dir).expanduser().resolve()
-    cache.mkdir(parents=True, exist_ok=True)
-    # Two Atlas instances must not race the same tools cache.
-    lock = cache / ".setup-lock"
-    deadline = time.monotonic() + 600
+SETUP_LOCK_STALE_SECONDS = 180
+
+
+def _acquire_setup_lock(cache, reporter, timeout=600, stale_after=None):
+    """Take the tools-cache lock, breaking it only when provably stale.
+
+    The owner records its pid/host and heartbeats the owner file; a
+    crashed setup therefore blocks others for at most stale_after
+    seconds instead of the full wait plus a manual delete.
+    """
+    stale_after = SETUP_LOCK_STALE_SECONDS if stale_after is None else stale_after
+    lock = Path(cache) / ".setup-lock"
+    deadline = time.monotonic() + timeout
     while True:
         try:
             lock.mkdir()
             break
         except FileExistsError:
             reporter.check()
+            owner = lock / "owner.json"
+            try:
+                heartbeat_age = time.time() - owner.stat().st_mtime
+            except OSError:
+                heartbeat_age = None
+            if heartbeat_age is not None and heartbeat_age > stale_after:
+                reporter.emit(
+                    "tools",
+                    "Removing a stale tool-setup lock (no heartbeat for "
+                    + format_duration(heartbeat_age)
+                    + ")",
+                )
+                shutil.rmtree(lock, ignore_errors=True)
+                continue
             if time.monotonic() > deadline:
                 raise SetupError(
                     "Another Atlas setup is using the tools cache. "
                     "Wait for it to finish, or remove " + str(lock) + " if stale."
                 )
             time.sleep(0.5)
+    owner = lock / "owner.json"
+    owner.write_text(
+        json.dumps(
+            {
+                "pid": os.getpid(),
+                "host": platform.node(),
+                "started": time.time(),
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    stop = threading.Event()
+
+    def heartbeat():
+        while not stop.wait(30):
+            try:
+                owner.touch()
+            except OSError:
+                return
+
+    thread = threading.Thread(target=heartbeat, daemon=True)
+    thread.start()
+    return lock, stop
+
+
+def prepare(args, reporter):
+    cache = Path(args.tools_dir).expanduser().resolve()
+    cache.mkdir(parents=True, exist_ok=True)
+    # Two Atlas instances must not race the same tools cache.
+    lock, stop_heartbeat = _acquire_setup_lock(cache, reporter)
     try:
         result = _prepare_locked(args, reporter, cache)
         reporter.emit(
@@ -844,36 +1133,21 @@ def prepare(args, reporter):
         )
         return result
     finally:
+        stop_heartbeat.set()
         shutil.rmtree(lock, ignore_errors=True)
 
 
-def _prepare_locked(args, reporter, cache):
-    host = rid()
-    reporter.emit("tools", "Checking local extraction tools")
-    dotnet = command_path(args.dotnet, "dotnet")
-    local_dotnet = cache / "dotnet" / ("dotnet.exe" if os.name == "nt" else "dotnet")
-    if not dotnet and local_dotnet.is_file():
-        dotnet = str(local_dotnet)
-    if not dotnet:
-        if not args.download_tools:
-            raise SetupError(
-                "A .NET 8+ runtime is needed. Enable downloads for an app-private runtime, or install/provide dotnet: https://dotnet.microsoft.com/download/dotnet/8.0"
-            )
-        dotnet = str(
-            install_archive(
-                CATALOG["dotnet"]["runtimes"][host],
-                cache,
-                cache / "dotnet",
-                reporter,
-                local_dotnet.name,
-            )
+def dotnet_runtime_majors(dotnet, reporter, cache):
+    """Installed Microsoft.NETCore.App major versions, [] if unusable."""
+    try:
+        runtimes = run(
+            [dotnet, "--list-runtimes"],
+            reporter,
+            Path(cache) / "logs/dotnet-runtime.log",
+            environment(dotnet),
         )
-    runtimes = run(
-        [dotnet, "--list-runtimes"],
-        reporter,
-        cache / "logs/dotnet-runtime.log",
-        environment(dotnet),
-    )
+    except (SetupError, OSError):
+        return []
     majors = []
     for line in runtimes.splitlines():
         if line.startswith("Microsoft.NETCore.App "):
@@ -881,12 +1155,77 @@ def _prepare_locked(args, reporter, cache):
                 majors.append(int(line.split()[1].split(".")[0]))
             except (ValueError, IndexError):
                 pass
-    if not any(v >= 8 for v in majors):
-        raise SetupError("The selected dotnet host has no .NET 8+ runtime.")
+    return majors
+
+
+def _prepare_locked(args, reporter, cache):
+    host = rid()
+    reporter.emit("tools", "Checking local extraction tools")
+    # An explicitly provided dotnet is the user's choice and must work;
+    # a discovered system dotnet that is too old falls back to the
+    # app-private pinned runtime instead of being a hard error.
+    explicit_dotnet = command_path(args.dotnet, "dotnet") if args.dotnet else None
+    system_dotnet = explicit_dotnet or command_path(None, "dotnet")
+    # Versioned cache dirs: an unversioned cache silently kept serving
+    # the previous pinned runtime after a catalog bump.
+    dotnet_dir = cache / ("dotnet-" + CATALOG["dotnet"]["version"])
+    local_dotnet = dotnet_dir / ("dotnet.exe" if os.name == "nt" else "dotnet")
+    dotnet = None
+    too_old = []
+    for candidate in dict.fromkeys(
+        filter(
+            None,
+            [system_dotnet, str(local_dotnet) if local_dotnet.is_file() else None],
+        )
+    ):
+        majors = dotnet_runtime_majors(candidate, reporter, cache)
+        if any(v >= 8 for v in majors):
+            dotnet = candidate
+            break
+        too_old.append(candidate)
+        if explicit_dotnet:
+            break
+    if dotnet is None:
+        if explicit_dotnet:
+            raise SetupError(
+                "The provided dotnet host has no .NET 8+ runtime: "
+                + explicit_dotnet
+            )
+        if not args.download_tools:
+            raise SetupError(
+                "A .NET 8+ runtime is needed"
+                + (
+                    " (the system dotnet is older than .NET 8)"
+                    if too_old
+                    else ""
+                )
+                + ". Enable downloads for an app-private runtime, or install/provide dotnet: https://dotnet.microsoft.com/download/dotnet/8.0"
+            )
+        if too_old:
+            reporter.emit(
+                "tools",
+                "System dotnet has no .NET 8+ runtime; using the "
+                "app-private pinned runtime",
+            )
+        dotnet = str(
+            install_archive(
+                CATALOG["dotnet"]["runtimes"][host],
+                cache,
+                dotnet_dir,
+                reporter,
+                local_dotnet.name,
+            )
+        )
+        if not any(
+            v >= 8 for v in dotnet_runtime_majors(dotnet, reporter, cache)
+        ):
+            raise SetupError(
+                "The downloaded .NET runtime failed its version check."
+            )
     asset = Path(args.assetstudio).expanduser().resolve() if args.assetstudio else None
     if asset and asset.is_dir():
         asset = next(asset.rglob("AssetStudioModCLI.dll"), None)
-    target = cache / "assetstudio-0.19.0"
+    target = cache / ("assetstudio-" + CATALOG["assetstudio"]["version"])
     if asset is None:
         asset = (
             next(target.rglob("AssetStudioModCLI.dll"), None)
@@ -936,12 +1275,7 @@ def _prepare_locked(args, reporter, cache):
     suffix = ".exe" if os.name == "nt" else ""
     compiler = None
     compiler_env = {}
-    for name in [
-        "raster_mesh_depth",
-        "raster_cave_intervals",
-        "build_small_caves",
-        "build_view_mesh",
-    ]:
+    for name in RASTERIZER_NAMES:
         helper = rasterizers / (name + suffix)
         # Source builds (cargo build) have no packaged bin/ helpers; compile
         # them from the checked-in C++ sources when running from a checkout.
@@ -970,32 +1304,30 @@ def _prepare_locked(args, reporter, cache):
             + " from source",
         )
         rasterizers.mkdir(parents=True, exist_ok=True)
-        if Path(compiler).stem.lower() == "cl":
-            # Keep the .obj beside the helper; the working directory may
-            # not be writable when Atlas is launched from a shortcut.
-            command = [compiler, "/nologo", "/std:c++17", "/O2", "/EHsc",
-                       str(source), "/Fe:" + str(helper),
-                       "/Fo:" + str(helper.with_suffix(".obj"))]
-        else:
-            # -O3 like the packaged build; -pthread for the view
-            # builder's detail-tile workers (a no-op on macOS, required
-            # to link std::thread on older glibc).
-            command = [
-                compiler,
-                "-O3",
-                "-std=c++17",
-                *([] if os.name == "nt" else ["-pthread"]),
-                str(source),
-                "-o",
-                str(helper),
-            ]
-        run(
-            command,
-            reporter,
-            cache / ("logs/build-" + name + ".log"),
-            env={**os.environ, **compiler_env} if compiler_env else None,
+        # Compile beside the final path and replace only on success:
+        # an interrupted build must not leave a partial helper with a
+        # fresh mtime that the staleness check then trusts. The .obj
+        # also stays beside the helper; the working directory may not
+        # be writable when Atlas is launched from a shortcut.
+        staging = helper.with_name(
+            helper.name + ".building-" + str(os.getpid())
         )
-        helper.with_suffix(".obj").unlink(missing_ok=True)
+        command = compiler_command(
+            compiler, source, staging, obj=staging.with_suffix(".obj")
+        )
+        try:
+            run(
+                command,
+                reporter,
+                cache / ("logs/build-" + name + ".log"),
+                env={**os.environ, **compiler_env} if compiler_env else None,
+            )
+            if not staging.is_file():
+                raise SetupError("Building terrain helper failed: " + str(helper))
+            staging.replace(helper)
+        finally:
+            staging.unlink(missing_ok=True)
+            staging.with_suffix(".obj").unlink(missing_ok=True)
         reporter.emit(
             "tools",
             "Finished building terrain helper "
@@ -1012,7 +1344,10 @@ def _prepare_locked(args, reporter, cache):
     )
     if not schema.is_file():
         fallback = resource_root / "importer/SchemaProbe/published/SchemaProbe.dll"
-        if fallback.is_file():
+        schema_sources = helper_source_files(resource_root / "importer/SchemaProbe")
+        if fallback.is_file() and not helper_stale(
+            [fallback], schema_sources, stamp_dir=fallback.parent
+        ):
             schema = fallback
         else:
             # Source builds have no packaged SchemaProbe; publish it from the
@@ -1041,7 +1376,13 @@ def _prepare_locked(args, reporter, cache):
                     break
             if not project.is_file() or cecil is None or sdk is None:
                 raise SetupError(
-                    "Missing prebuilt SchemaProbe.dll. Source builds need the "
+                    (
+                        "SchemaProbe.dll in importer/SchemaProbe/published/ "
+                        "is older than its source and cannot be rebuilt. "
+                        "Source builds need the "
+                    )
+                    if fallback.is_file()
+                    else "Missing prebuilt SchemaProbe.dll. Source builds need the "
                     ".NET 8 SDK (https://dotnet.microsoft.com/download/dotnet/8.0) "
                     "so Atlas can publish importer/SchemaProbe; packaged "
                     "releases include it prebuilt."
@@ -1070,6 +1411,7 @@ def _prepare_locked(args, reporter, cache):
             )
             if not fallback.is_file():
                 raise SetupError("Building SchemaProbe failed: " + str(fallback))
+            write_helper_stamp(fallback.parent, schema_sources)
             schema = fallback
     terrain = ensure_terrain_probe(
         resource_root,

@@ -19,7 +19,23 @@ import subprocess
 import sys
 import tempfile
 import zipfile
-from bootstrap_tools import CATALOG, Reporter, download, unpack, rid, SetupError
+from bootstrap_tools import (
+    CATALOG,
+    RASTERIZER_NAMES,
+    SCHEMA_PROBE_FILES,
+    SCHEMA_PROBE_REQUIRED,
+    SUPPORTED_PLATFORMS,
+    TERRAIN_HELPER_FILES,
+    Reporter,
+    compiler_command,
+    download,
+    helper_source_files,
+    helper_stale,
+    write_helper_stamp,
+    unpack,
+    rid,
+    SetupError,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 APP_NAME = "Atlas"
@@ -28,51 +44,66 @@ import tomllib
 VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8-sig"))[
     "package"
 ]["version"]
-DATA_FILES = {
+def _catalog_data_names():
+    """Generated dataset names from the one authored catalog.
+
+    The audit used to hand-list these beside distribution/
+    data-sections.json; the two lists had already drifted (catalog
+    datasets the audit did not reject). Deriving from the catalog means
+    a new section is rejected from packages automatically.
+    """
+    sections = json.loads(
+        (ROOT / "distribution/data-sections.json").read_text(encoding="utf-8-sig")
+    )
+    names = set()
+    for section in sections:
+        for entry in section.get("files", []) + section.get("requires", []):
+            names.add(entry.replace("\\", "/").rsplit("/", 1)[-1].lower())
+    return names
+
+
+# Generated files/dirs that are not catalog-owned datasets (caches,
+# intermediates, save-derived files) still must never ship.
+EXTRA_DATA_NAMES = {
     "base-planner.json",
     "planning.json",
-    "field-guide.json",
-    "encyclopedia-details.json",
     "encyclopedia-textures.json",
     "encyclopedia-models.json",
-    "encyclopedia-prefab-data.json",
-    "world-features.json",
-    "recipes.json",
-    "events.json",
-    "encyclopedia.json",
-    "crafting-icons.json",
-    "event-audio.json",
-    "metadata.json",
-    "catalog.json",
-    "object-capabilities.json",
-    "entity-identifiers.json",
-    "tech-info.json",
-    "overlay-sites.json",
-    "aurora-hazards.json",
-    "aurora-shape.json",
-    "sea-treader-paths.json",
-    "mvb-placement.json",
-    "cave-batches.json",
+    "gameinfo.json",
+    "scene-objects.bin",
+    "global-objects.bin",
     "vertex-types.bin",
     "material-sampling.json",
     "terrain.bin",
-    "objects.bin",
-    "slots.bin",
-    "biomes.bin",
-    "lifepod-start-mask.bin",
-    "mvb-placement-mask.bin",
-    "cave-intervals.bin",
-    "cave-interval-offsets.bin",
-    "small-cave-groups.bin",
-    "small-cave-surface-groups.bin",
-    "small-cave-surface-ceilings.bin",
+    "encyclopedia-textures",
+    "encyclopedia-models",
+    "map-imports",
+    "map-import-work",
+    "cellscache",
 }
+DATA_FILES = _catalog_data_names() | EXTRA_DATA_NAMES
 BINARY_SENTINELS = [
     b'"slot_biomes": {',
     b'"candidates": {',
     b'"original_name": "Rudimentary Tablet"',
     b"CellsCache/baked-batch-cells-11-13-14.bin",
 ]
+# Authored text legitimately contains sentinel-looking strings (test
+# fixtures, this file); datasets hide in binaries, JSON and archives.
+_SENTINEL_SKIP_SUFFIXES = {
+    ".rs", ".py", ".md", ".toml", ".txt", ".html", ".css", ".js",
+    ".cs", ".cpp", ".h", ".lock", ".yml", ".yaml", ".gitignore",
+    ".gitattributes", ".rc", ".plist",
+}
+_GAME_ASSEMBLY_PREFIXES = ("assembly-csharp", "unityengine")
+_FORBIDDEN_SUFFIXES = {
+    ".bundle", ".assets", ".obj", ".atlasmesh", ".optoctrees",
+    ".bank", ".wav", ".ogg", ".mp3", ".fsb",
+}
+_FMOD_NAMES = {
+    "fmodstudio", "fmodstudio.dll", "fmod.dll", "fmodunity.dll",
+    "libfmodstudio.so", "libfmod.so", "fmodstudio.bundle",
+}
 EXCLUDE_PARTS = {
     "__pycache__",
     ".git",
@@ -86,112 +117,146 @@ EXCLUDE_PARTS = {
     "data",
     "target",
     ".venv",
-    "encyclopedia-textures",
-    "encyclopedia-models",
-    "encyclopedia-images",
-    "crafting-icons",
-    "event-audio",
-    "mesh3d",
-    "terrain-colours",
-    "map-imports",
-    "map-import-work",
-    "aurora-models",
-    "base-models",
-    "object-models",
-    "base-planner-models",
     ".release-tools",
-}
+} | DATA_FILES
+
+
+def _sentinel_in_stream(stream):
+    overlap = max(len(s) for s in BINARY_SENTINELS) - 1
+    tail = b""
+    while chunk := stream.read(1024 * 1024):
+        block = tail + chunk
+        if any(sentinel in block for sentinel in BINARY_SENTINELS):
+            return True
+        tail = block[-overlap:]
+    return False
+
+
+def _file_has_sentinel(path):
+    if path.suffix.lower() in _SENTINEL_SKIP_SUFFIXES:
+        return False
+    with path.open("rb") as stream:
+        if _sentinel_in_stream(stream):
+            return True
+    if zipfile.is_zipfile(path):
+        # MPL source archives and any other bundled zip: scan members,
+        # not just the compressed bytes where sentinels are invisible.
+        with zipfile.ZipFile(path) as archive:
+            for member in archive.infolist():
+                if member.is_dir() or Path(
+                    member.filename
+                ).suffix.lower() in _SENTINEL_SKIP_SUFFIXES:
+                    continue
+                with archive.open(member) as stream:
+                    if _sentinel_in_stream(stream):
+                        return True
+    return False
 
 
 def audit_tree(root, executable=None):
+    """Reject game-derived content anywhere in a package tree.
+
+    Name checks are case-insensitive (``Metadata.json`` and
+    ``depth-x.BIN`` used to pass), dataset names derive from the
+    catalog, the image exemption covers only the bundled Python
+    runtime (any ``runtime`` path component used to exempt PNGs), and
+    every binary/JSON/archive file is sentinel-scanned, not only the
+    main executable.
+    """
     errors = []
     files = []
-    for p in Path(root).rglob("*"):
+    scanned = 0
+    for p in sorted(Path(root).rglob("*")):
         if not p.is_file():
             continue
         relative = p.relative_to(root)
         files.append(str(relative))
-        if any(
-            part in relative.parts
-            for part in [
-                "encyclopedia-textures",
-                "encyclopedia-models",
-                "encyclopedia-images",
-                "crafting-icons",
-                "event-audio",
-                "terrain-colours",
-                "map-imports",
-                "map-import-work",
-                "aurora-models",
-                "base-models",
-                "object-models",
-                "base-planner-models",
-            ]
-        ):
-            errors.append(str(relative))
-        if any(
-            part.lower() == "fmodstudio.bundle" for part in relative.parts
-        ) or p.name.lower() in [
-            "fmodstudio",
-            "fmodstudio.dll",
-            "fmod.dll",
-            "fmodunity.dll",
-            "libfmodstudio.so",
-            "libfmod.so",
-        ]:
-            errors.append(str(relative))
+        parts = [part.lower() for part in relative.parts]
+        name = p.name.lower()
         if (
-            p.name in {"gameinfo.json", "scene-objects.bin", "global-objects.bin"}
-            or "CellsCache" in relative.parts
+            any(part in DATA_FILES for part in parts)
+            or name in _FMOD_NAMES
+            or "fmodstudio.bundle" in parts
+            or (name.startswith("depth-") and name.endswith(".bin"))
+            or p.suffix.lower() in _FORBIDDEN_SUFFIXES
+            or (
+                name.endswith(".dll")
+                and name.startswith(_GAME_ASSEMBLY_PREFIXES)
+            )
         ):
             errors.append(str(relative))
-        if p.name in DATA_FILES or p.name.startswith("depth-") and p.suffix == ".bin":
-            errors.append(str(relative))
-        if p.name in [
-            "Assembly-CSharp.dll",
-            "Assembly-CSharp-firstpass.dll",
-            "UnityEngine.dll",
-            "UnityEngine.CoreModule.dll",
-        ] or p.suffix.lower() in [
-            ".bundle",
-            ".assets",
-            ".obj",
-            ".atlasmesh",
-            ".optoctrees",
-            ".bank",
-            ".wav",
-            ".ogg",
-            ".mp3",
-            ".fsb",
-        ]:
-            errors.append(str(relative))
-        if (
-            p.suffix.lower() in [".png", ".jpg", ".jpeg"]
-            and "runtime" not in relative.parts
-        ):
+            continue
+        if p.suffix.lower() in (".png", ".jpg", ".jpeg"):
+            in_python_runtime = any(
+                parts[i : i + 2] == ["runtime", "python"]
+                for i in range(len(parts) - 1)
+            )
             authored_icon = ROOT / "assets/atlas-icon.png"
-            if (
-                p.name != "atlas-icon.png"
+            if not in_python_runtime and (
+                name != "atlas-icon.png"
                 or not authored_icon.is_file()
                 or p.read_bytes() != authored_icon.read_bytes()
             ):
                 errors.append(str(relative))
-    if executable:
-        content = Path(executable).read_bytes()
-        for sentinel in BINARY_SENTINELS:
-            if sentinel in content:
+                continue
+        if p.suffix.lower() not in _SENTINEL_SKIP_SUFFIXES:
+            scanned += 1
+            if _file_has_sentinel(p):
                 errors.append(
-                    "Embedded game dataset marker in executable: " + repr(sentinel)
+                    "Embedded game dataset marker in " + str(relative)
                 )
+    if executable and Path(executable).is_file():
+        # The executable is inside the tree in build(); keep the
+        # explicit check for callers auditing it standalone.
+        if not any(
+            Path(root, f).resolve() == Path(executable).resolve()
+            for f in files
+        ) and _file_has_sentinel(Path(executable)):
+            errors.append("Embedded game dataset marker in executable")
     if errors:
         raise SetupError(
-            "Release audit rejected game-derived content:\n" + "\n".join(errors)
+            "Release audit rejected game-derived content:\n"
+            + "\n".join(sorted(set(errors)))
         )
     return {
         "files": len(files),
         "game_data_present": False,
-        "binary_embedded_data_scan": bool(executable),
+        "binary_embedded_data_scan": scanned > 0,
+        "sentinel_scanned_files": scanned,
     }
+
+
+# Files that only maintainers need. The application package (native=True)
+# ships runtime code and user docs; the source ZIP keeps everything.
+# Notably distribution/licenses (210 files) duplicates the curated
+# THIRD-PARTY notices assembled beside it, and BELOW_ZERO_SUPPORT.md
+# carries a maintainer's local paths.
+NATIVE_EXCLUDE = {
+    "distribution": {
+        "licenses",
+        "tests",
+        "package_release.py",
+        "prepare_release_ci.py",
+        "lock_python_dependencies.py",
+        "republish_terrain_probe.py",
+    },
+    "docs": {
+        "MAINTAINERS.md",
+        "ARCHITECTURE.md",
+        "BELOW_ZERO_SUPPORT.md",
+        "MODEL_RENDERING.md",
+    },
+    "assets": {
+        # Embedded in the binary (include_str!/include_bytes!) or copied
+        # to their platform location separately.
+        "base-plan-benchmark.json",
+        "atlas-icon.rgba",
+        "Atlas.icns",
+        "Atlas.ico",
+        "Atlas.rc",
+    },
+    "tools": {"generate_base_plan_benchmark.py"},
+}
 
 
 def copy_sources(source, target, native=False):
@@ -209,6 +274,8 @@ def copy_sources(source, target, native=False):
         ):
             continue
         if native and (p.name.startswith("test_") or "tests" in relative.parts):
+            continue
+        if native and relative.parts[0] in NATIVE_EXCLUDE.get(source.name, set()):
             continue
         if not p.is_file():
             continue
@@ -352,34 +419,25 @@ def compile_rasterizers(target, compiler, platform_id):
     )
     if not compiler:
         raise SetupError("A C++17 compiler is required on the release build machine.")
-    for name in [
-        "raster_mesh_depth",
-        "raster_cave_intervals",
-        "build_small_caves",
-        "build_view_mesh",
-    ]:
+    for name in RASTERIZER_NAMES:
         output = target / (name + (".exe" if platform_id.startswith("win-") else ""))
-        if Path(compiler).stem.lower() == "cl":
-            command = [
-                compiler,
-                "/nologo",
-                "/std:c++17",
-                "/O2",
-                "/EHsc",
-                str(ROOT / "tools" / f"{name}.cpp"),
-                "/Fe:" + str(output),
-            ]
-        else:
-            command = [
-                compiler,
-                "-O3",
-                "-std=c++17",
-                "-pthread",
-                str(ROOT / "tools" / f"{name}.cpp"),
-                "-o",
-                str(output),
-            ]
-        subprocess.run(command, check=True)
+        # Build beside the final path; a failed/interrupted compile
+        # must not leave a partial helper in the package tree.
+        staging = output.with_name(output.name + ".building-" + str(os.getpid()))
+        try:
+            subprocess.run(
+                compiler_command(
+                    compiler,
+                    ROOT / "tools" / f"{name}.cpp",
+                    staging,
+                    obj=staging.with_suffix(".obj"),
+                ),
+                check=True,
+            )
+            staging.replace(output)
+        finally:
+            staging.unlink(missing_ok=True)
+            staging.with_suffix(".obj").unlink(missing_ok=True)
 
 
 def python_runtime(target, platform_id, cache):
@@ -398,10 +456,28 @@ def python_runtime(target, platform_id, cache):
 
 
 def prepare_schema(source, assetstudio):
+    sources = helper_source_files(ROOT / "importer/SchemaProbe")
     if source and (Path(source) / "SchemaProbe.dll").is_file():
+        # An explicitly supplied helper with a stamp must match the
+        # source; CI builds it fresh and ships no stamp.
+        if (Path(source) / ".atlas-helper-source.json").is_file() and helper_stale(
+            [Path(source) / "SchemaProbe.dll"], sources, stamp_dir=Path(source)
+        ):
+            raise SetupError(
+                "Supplied SchemaProbe is older than importer/SchemaProbe "
+                "source; republish it before packaging."
+            )
         return Path(source)
     published = ROOT / "importer/SchemaProbe/published"
     if (published / "SchemaProbe.dll").is_file():
+        if helper_stale(
+            [published / "SchemaProbe.dll"], sources, stamp_dir=published
+        ):
+            raise SetupError(
+                "importer/SchemaProbe/published/SchemaProbe.dll is older "
+                "than its source. Republish SchemaProbe (see "
+                "docs/RELEASING.md) or pass --schema-probe-dir."
+            )
         return published
     if not assetstudio:
         raise SetupError(
@@ -428,48 +504,151 @@ def prepare_schema(source, assetstudio):
     return published
 
 
-TERRAIN_HELPER_FILES = (
-    "TerrainProbe.dll",
-    "TerrainProbe.deps.json",
-    "TerrainProbe.runtimeconfig.json",
+TERRAIN_VARIANTS = (
+    # (label, subfolder or None, GameProfile or None, CLI flag for its Managed folder)
+    ("Subnautica", None, None, "--game-managed"),
+    ("Below Zero", "below-zero", "BelowZero", "--below-zero-managed"),
+)
+TERRAIN_BUILD_REFERENCES = (
+    "Assembly-CSharp-firstpass.dll",
+    "UnityEngine.CoreModule.dll",
+    "UnityEngine.dll",
 )
 
 
-def prepare_terrain(source, game_managed):
+def _terrain_variant_complete(folder):
+    return all((folder / name).is_file() for name in TERRAIN_HELPER_FILES)
+
+
+def prepare_terrain(
+    source,
+    game_managed,
+    below_zero_managed=None,
+    published_dir=None,
+    run=subprocess.run,
+):
+    """Return a folder holding both TerrainProbe variants, building any
+    missing variant from the matching game's Managed folder.
+
+    A package always ships the Subnautica helper and the Below Zero helper
+    in ``below-zero/``; building only one and failing later in
+    ``copy_terrain_helper`` made the documented local packaging flow fail
+    from scratch. Missing inputs are reported before anything is built.
+    """
     if source:
         published = Path(source)
-    else:
-        published = ROOT / "importer/TerrainProbe/published"
-        if not all((published / name).is_file() for name in TERRAIN_HELPER_FILES):
-            if not game_managed:
-                raise SetupError(
-                    "Provide --terrain-probe-dir with the published TerrainProbe helper, or --game-managed to build it. Game assemblies are compile-time inputs and are never bundled."
-                )
-            managed = Path(game_managed).expanduser().resolve()
-            for name in (
-                "Assembly-CSharp-firstpass.dll",
-                "UnityEngine.CoreModule.dll",
-                "UnityEngine.dll",
-            ):
-                if not (managed / name).is_file():
-                    raise SetupError("Missing terrain build reference: " + name)
-            subprocess.run(
-                [
-                    "dotnet",
-                    "publish",
-                    str(ROOT / "importer/TerrainProbe/TerrainProbe.csproj"),
-                    "-c",
-                    "Release",
-                    "-o",
-                    str(published),
-                    "-p:GameManaged=" + str(managed),
-                ],
-                check=True,
+        if (published / ".atlas-helper-source.json").is_file() and helper_stale(
+            [published / name for name in TERRAIN_HELPER_FILES],
+            helper_source_files(ROOT / "importer/TerrainProbe"),
+            stamp_dir=published,
+        ):
+            raise SetupError(
+                "Supplied TerrainProbe is older than importer/TerrainProbe "
+                "source; republish it before packaging."
             )
-    for name in TERRAIN_HELPER_FILES:
-        if not (published / name).is_file():
-            raise SetupError("Incomplete TerrainProbe publish output: " + name)
+        for label, subfolder, _profile, _flag in TERRAIN_VARIANTS:
+            folder = published if subfolder is None else published / subfolder
+            if not _terrain_variant_complete(folder):
+                raise SetupError(
+                    f"Incomplete {label} TerrainProbe variant in {folder}: "
+                    f"expected {', '.join(TERRAIN_HELPER_FILES)}. Supply a "
+                    "complete --terrain-probe-dir (Subnautica files plus a "
+                    "below-zero/ folder), or omit it and build both variants "
+                    "with --game-managed and --below-zero-managed."
+                )
+        return published
+    published = (
+        Path(published_dir)
+        if published_dir
+        else ROOT / "importer/TerrainProbe/published"
+    )
+    managed_by_variant = {
+        None: game_managed,
+        "below-zero": below_zero_managed,
+    }
+    # Preflight every missing variant before building any of them, so a
+    # missing Below Zero install is reported up front instead of after a
+    # Subnautica build that still cannot package.
+    builds = []
+    missing = []
+    terrain_sources = helper_source_files(ROOT / "importer/TerrainProbe")
+    for label, subfolder, profile, flag in TERRAIN_VARIANTS:
+        folder = published if subfolder is None else published / subfolder
+        if _terrain_variant_complete(folder) and not helper_stale(
+            [folder / name for name in TERRAIN_HELPER_FILES],
+            terrain_sources,
+            stamp_dir=published,
+        ):
+            continue
+        managed = managed_by_variant[subfolder]
+        if not managed:
+            missing.append(f"{label} ({flag} \"/path/to/{label}/Managed\")")
+            continue
+        managed = Path(managed).expanduser().resolve()
+        for name in TERRAIN_BUILD_REFERENCES:
+            if not (managed / name).is_file():
+                raise SetupError(
+                    f"Missing {label} terrain build reference: {managed / name}"
+                )
+        builds.append((label, folder, profile, managed))
+    if missing:
+        raise SetupError(
+            "TerrainProbe helper variant(s) missing or older than their "
+            "source, and no Managed "
+            "folder given to build them: "
+            + ", ".join(missing)
+            + ". Provide both Managed folders, a complete "
+            "--terrain-probe-dir, or run "
+            "distribution/republish_terrain_probe.py first. Game assemblies "
+            "are compile-time inputs and are never bundled."
+        )
+    for label, folder, profile, managed in builds:
+        folder.mkdir(parents=True, exist_ok=True)
+        command = [
+            "dotnet",
+            "publish",
+            str(ROOT / "importer/TerrainProbe/TerrainProbe.csproj"),
+            "-c",
+            "Release",
+            "-o",
+            str(folder),
+            "-p:GameManaged=" + str(managed),
+            # Some SDKs emit symbols despite this; stripped below so the
+            # second variant's build is never blocked by the first's .pdb.
+            "-p:DebugType=none",
+            "-p:DebugSymbols=false",
+        ]
+        if profile:
+            command.append("-p:GameProfile=" + profile)
+        run(command, check=True)
+        (folder / "TerrainProbe.pdb").unlink(missing_ok=True)
+        if not _terrain_variant_complete(folder):
+            raise SetupError(
+                f"Incomplete {label} TerrainProbe publish output in {folder}"
+            )
+    if builds:
+        write_helper_stamp(published, terrain_sources)
     return published
+
+
+# The one public repository: source, releases and the shipped README all
+# come from here. Screenshots are not copied into packages (the audit
+# rejects stray PNGs), so the packaged README points at them in the repo.
+REPO_URL = "https://github.com/testingstuffnallat/atlas"
+REPO_RAW_URL = "https://raw.githubusercontent.com/testingstuffnallat/atlas/main"
+
+
+def packaged_readme():
+    """Root README.md adjusted for life inside a package/source ZIP.
+
+    Relative links to files that ship beside it (docs/*.md, LICENSE,
+    assets/atlas-icon.png, distribution/THIRD_PARTY_NOTICES.md) keep
+    working; screenshot paths do not ship, so they become absolute URLs.
+    """
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    return text.replace(
+        "docs/screenshots/", REPO_RAW_URL + "/docs/screenshots/"
+    )
 
 
 def copy_terrain_helper(source, target):
@@ -508,6 +687,15 @@ def archive(root, destination):
 
 def build(args):
     platform_id = args.platform or rid()
+    host = rid()
+    if platform_id != host:
+        # Helpers, the bundled Python/.NET and notices all follow the
+        # build machine; labelling that package as another platform
+        # would ship a mislabelled, broken download.
+        raise SetupError(
+            f"Cannot package {platform_id} on a {host} host. "
+            "Run packaging on the target OS/CPU."
+        )
     output = (
         Path(args.output).expanduser().resolve() if args.output else ROOT / "outputs"
     )
@@ -522,14 +710,15 @@ def build(args):
     if not binary.is_file():
         raise SetupError("Compile the distribution binary first, or pass --binary.")
     # Reject any executable that embeds a game dataset.
-    for marker in BINARY_SENTINELS:
-        if marker in binary.read_bytes():
-            raise SetupError(
-                "The executable still contains a game dataset; refusing to package it."
-            )
+    if _file_has_sentinel(binary):
+        raise SetupError(
+            "The executable still contains a game dataset; refusing to package it."
+        )
     schema = prepare_schema(args.schema_probe_dir, args.assetstudio)
     terrain = prepare_terrain(
-        getattr(args, "terrain_probe_dir", None), getattr(args, "game_managed", None)
+        getattr(args, "terrain_probe_dir", None),
+        getattr(args, "game_managed", None),
+        getattr(args, "below_zero_managed", None),
     )
     with tempfile.TemporaryDirectory(
         prefix="atlas-clean-package-", dir=output
@@ -572,21 +761,10 @@ def build(args):
         target.mkdir()
         # Deliberate allowlist: an accidental DLL beside the publish output
         # must not silently become part of the distributed application.
-        for name in [
-            "SchemaProbe.dll",
-            "SchemaProbe.deps.json",
-            "SchemaProbe.runtimeconfig.json",
-            "Mono.Cecil.dll",
-            "ICSharpCode.Decompiler.dll",
-        ]:
+        for name in SCHEMA_PROBE_FILES:
             if (schema / name).is_file():
                 shutil.copy2(schema / name, target / name)
-        for required in [
-            "SchemaProbe.dll",
-            "Mono.Cecil.dll",
-            "ICSharpCode.Decompiler.dll",
-            "SchemaProbe.runtimeconfig.json",
-        ]:
+        for required in SCHEMA_PROBE_REQUIRED:
             if not (target / required).is_file():
                 raise SetupError("Incomplete SchemaProbe publish output: " + required)
         copy_terrain_helper(terrain, resources / "terrain-probe")
@@ -595,7 +773,8 @@ def build(args):
             python_runtime(
                 resources / "runtime/python", platform_id, output / ".tool-downloads"
             )
-        shutil.copy2(ROOT / "distribution/PUBLIC_README.md", resources / "README.md")
+        (resources / "README.md").write_text(packaged_readme(), encoding="utf-8")
+        (resources / "VERSION").write_text(VERSION + "\n", encoding="utf-8")
         shutil.copy2(ROOT / "LICENSE", resources / "LICENSE")
         notices = resources / "THIRD-PARTY"
         count = rust_notices(notices / "Rust")
@@ -636,13 +815,18 @@ def build(args):
         for name in [
             "Cargo.toml",
             "Cargo.lock",
-            "README.md",
             "LICENSE",
             "build.rs",
             ".gitignore",
             ".gitattributes",
         ]:
             shutil.copy2(ROOT / name, source / name)
+        # Screenshots are excluded from the source ZIP too, so it gets the
+        # same adjusted README as the application package.
+        (source / "README.md").write_text(packaged_readme(), encoding="utf-8")
+        # The archive name stays Atlas-source.zip for download URLs;
+        # the version travels inside it.
+        (source / "VERSION").write_text(VERSION + "\n", encoding="utf-8")
         for folder in [
             "src",
             "tools",
@@ -671,11 +855,18 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--binary")
     p.add_argument("--output")
-    p.add_argument("--platform", choices=list(CATALOG["python"]["runtimes"]))
+    p.add_argument("--platform", choices=list(SUPPORTED_PLATFORMS))
     p.add_argument("--cxx")
     p.add_argument("--schema-probe-dir")
     p.add_argument("--terrain-probe-dir")
-    p.add_argument("--game-managed")
+    p.add_argument(
+        "--game-managed",
+        help="Subnautica Managed folder, to build the Subnautica TerrainProbe variant",
+    )
+    p.add_argument(
+        "--below-zero-managed",
+        help="Below Zero Managed folder, to build the Below Zero TerrainProbe variant",
+    )
     p.add_argument("--assetstudio")
     p.add_argument("--no-bundle-python", action="store_true")
     args = p.parse_args()

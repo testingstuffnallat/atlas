@@ -50,12 +50,22 @@ import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from fs_utils import ensure_dir
+import cache_key as _cache_key
 
-VERSION = 1
-# Bump when the batch split logic changes: a persisted
-# batching-disabled marker from older split logic must not keep
-# batching off after the split is fixed.
-SPLIT_VERSION = 2
+# Producer identity for cache keys and the persisted
+# batching-disabled marker: this module's code closure (split logic
+# included), so a fix re-enables batching and re-exports instead of
+# waiting for a manual version bump.  Computed once per process.
+_CODE_DIGEST = None
+
+
+def _code_digest():
+    global _CODE_DIGEST
+    if _CODE_DIGEST is None:
+        _CODE_DIGEST = _cache_key.code_digest([Path(__file__)])
+    return _CODE_DIGEST
+
+
 BATCHING_MARKER = ".batching-disabled.json"
 MANIFEST = "atlas-export-cache.json"
 MAX_BATCH_BYTES = 32 * 1024 * 1024
@@ -142,9 +152,54 @@ def _stat_fingerprint(path):
 
 
 def managed_fingerprint(managed):
-    """MonoBehaviour dumps depend on the game assemblies; key on them too."""
-    assembly = Path(managed) / "Assembly-CSharp.dll"
-    return _stat_fingerprint(assembly) if assembly.is_file() else []
+    """MonoBehaviour dumps depend on the game assemblies; key on them too.
+
+    Every Managed DLL, not only Assembly-CSharp: Unity/FMOD binding
+    updates change dump output too.  ExportCache mixes this in
+    itself; the helper stays for callers keying their own caches.
+    """
+    return _cache_key.managed_identity(managed)
+
+
+_LOAD_ALL_SUFFIXES = (".bundle", ".assets", ".resS", ".resource")
+
+
+def _load_all_dependencies(source, options):
+    """Inputs AssetStudio may resolve for a ``--load-all`` export.
+
+    Load-all follows serialized references into sibling bundles and
+    scene files (resources.assets, sharedassets) beside the source,
+    and bundle identity comes from the Addressables catalog.  Keying
+    only the named source served stale dumps after a game update
+    touched a dependency.  Identities are relative names/stats (and
+    catalog content hashes), never absolute paths.  Non-load-all
+    exports resolve nothing and key nothing extra.
+    """
+    if "--load-all" not in options:
+        return []
+    source = Path(source)
+    folder = source if source.is_dir() else source.parent
+    siblings = []
+    if folder.is_dir():
+        siblings = [
+            _cache_key.stat_identity(path)
+            for path in sorted(folder.iterdir())
+            if path.is_file() and path.name.endswith(_LOAD_ALL_SUFFIXES)
+        ]
+    catalogs = []
+    for candidate in (
+        folder / "catalog.json",
+        folder / "catalog.bin",
+        folder.parent / "catalog.json",
+        folder.parent / "catalog.bin",
+        folder / "StreamingAssets/aa/catalog.json",
+        folder / "StreamingAssets/aa/catalog.bin",
+    ):
+        if candidate.is_file():
+            label = candidate.parent.name + "/" + candidate.name
+            if label not in [name for name, _ in catalogs]:
+                catalogs.append([label, _cache_key.file_digest(candidate)])
+    return {"siblings": siblings, "catalogs": catalogs}
 
 
 def _key_options(options):
@@ -175,13 +230,15 @@ def _key_options(options):
 
 
 def cache_key(source, options, extra=()):
-    payload = [
-        VERSION,
-        _stat_fingerprint(source),
-        _key_options([str(o) for o in options]),
-        list(extra),
-    ]
-    return hashlib.sha256(json.dumps(payload).encode()).hexdigest()[:32]
+    options = [str(o) for o in options]
+    payload = {
+        "code": _code_digest(),
+        "source": _stat_fingerprint(source),
+        "options": _key_options(options),
+        "extra": list(extra),
+        "load_all": _load_all_dependencies(source, options),
+    }
+    return _cache_key.payload_digest(payload)[:32]
 
 
 def _manifest(folder):
@@ -364,15 +421,19 @@ class ExportCache:
         self.assetstudio = Path(assetstudio)
         self.managed = Path(managed)
         self.runner = runner
-        self.extra = list(extra_fingerprint)
-        self._assetstudio_fingerprint = (
-            _stat_fingerprint(self.assetstudio)
-            if self.assetstudio.is_file()
-            else None
+        # Producer identity owned here so no caller can forget it:
+        # the whole AssetStudio directory (main DLL plus siblings),
+        # the dotnet runtime, and every Managed assembly.  Caller
+        # extras remain for anything beyond that.
+        self._assetstudio_fingerprint = _cache_key.binary_digest(
+            self.assetstudio
         )
-        if self._assetstudio_fingerprint is not None:
-            # A different AssetStudio build may export differently.
-            self.extra += self._assetstudio_fingerprint
+        self.extra = [
+            *extra_fingerprint,
+            self._assetstudio_fingerprint,
+            _cache_key.dotnet_identity(self.dotnet),
+            managed_fingerprint(self.managed),
+        ]
         self.workers = workers or min(4, os.cpu_count() or 2)
         self._batching = True
         self._lock = threading.Lock()
@@ -423,7 +484,7 @@ class ExportCache:
     # in-process "batching is broken" decision still paid for one
     # wasted batch -- up to ``workers`` in parallel -- in every stage.
     # Persist layout-signature failures in the cache root, keyed by
-    # split-logic version and AssetStudio build, so later stages go
+    # split-logic code digest and AssetStudio build, so later stages go
     # straight to per-bundle exports.  Data-dependent failures
     # (ambiguous containers and the like) are not persisted: another
     # chunk may split fine.
@@ -435,7 +496,7 @@ class ExportCache:
         except (ValueError, OSError):
             return None
         if (
-            marker.get("split_version") == SPLIT_VERSION
+            marker.get("code") == _code_digest()
             and marker.get("assetstudio") == self._assetstudio_fingerprint
         ):
             return marker.get("reason") or "layout failure"
@@ -448,7 +509,7 @@ class ExportCache:
         try:
             ensure_dir(self.root, parents=True, exist_ok=True)
             marker = {
-                "split_version": SPLIT_VERSION,
+                "code": _code_digest(),
                 "assetstudio": self._assetstudio_fingerprint,
                 "reason": str(reason)[:300],
             }
@@ -490,7 +551,7 @@ class ExportCache:
     def _store(self, key, produced):
         """Validate and atomically publish a produced export directory."""
         (produced / MANIFEST).write_text(
-            json.dumps({"version": VERSION, "files": _manifest(produced)}) + "\n",
+            json.dumps({"files": _manifest(produced)}) + "\n",
             encoding="utf-8",
         )
         entry = self.root / key

@@ -8,7 +8,8 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
-from game_world import world_dir, origin, major_layer, bz_small_group
+from game_profile import profile_for_id
+from game_world import world_dir, origin, bz_small_group
 from extract_world_origin import extract
 
 
@@ -39,9 +40,10 @@ class WorldTests(unittest.TestCase):
             ("CrystalCave_Inner", 4),
             ("fabricatorcaverns", 5),
         ]:
-            self.assertEqual(major_layer(tag, True), layer)
-        self.assertIsNone(major_layer("LostRiver", True))
-        self.assertEqual(major_layer("LostRiver", False), 3)
+            self.assertEqual(profile_for_id("below-zero").major_layer(tag), layer)
+        self.assertIsNone(profile_for_id("below-zero").major_layer("LostRiver"))
+        self.assertEqual(profile_for_id("subnautica").major_layer("LostRiver"), 3)
+        self.assertIsNone(profile_for_id("subnautica").major_layer("CrystalCave"))
         self.assertEqual(bz_small_group("ArcticKelp_CaveInner_Open"), 1)
         self.assertEqual(bz_small_group("ArcticSpires_SpyPenguinCave"), 8)
 

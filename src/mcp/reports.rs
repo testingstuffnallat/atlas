@@ -1,6 +1,6 @@
 //! Snapshot-based, bounded asynchronous resource reports. No live save claims.
 use super::*;
-use atlas_core::{Kind, Metadata, Placement, Slot, expected_candidates};
+use atlas_core::{Kind, MapLayer, Metadata, Placement, Slot, expected_candidates};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
@@ -103,8 +103,8 @@ struct World {
     meta: Metadata,
     objects: Vec<Placement>,
     slots: Vec<Slot>,
-    object_layers: Vec<usize>,
-    slot_layers: Vec<usize>,
+    object_layers: Vec<MapLayer>,
+    slot_layers: Vec<MapLayer>,
     maps: Vec<Map>,
     entities: Vec<Entity>,
     areas: BTreeMap<String, f64>,
@@ -114,13 +114,13 @@ struct World {
     crafting: Vec<Value>,
     conversions: Vec<Conversion>,
     small_caves: BTreeMap<([u32; 3], Option<u32>), String>,
-    authored_regions: BTreeMap<(usize, u32), String>,
+    authored_regions: BTreeMap<(MapLayer, u32), String>,
 }
 #[derive(Clone)]
 struct Region {
     id: String,
     name: String,
-    layer: usize,
+    layer: MapLayer,
     method: &'static str,
     resolved: bool,
 }
@@ -213,7 +213,7 @@ impl World {
         let mut small_caves = BTreeMap::new();
         let cave_names = crate::maps::small_cave_names_for(&a.meta);
         for (i, o) in a.objects.iter().enumerate() {
-            if a.object_layers.get(i) == Some(&7)
+            if a.object_layers.get(i) == Some(&MapLayer::SmallCaves)
                 && let Some(name) = a
                     .cave_intervals
                     .small_group(&a.meta, o.position, None)
@@ -223,7 +223,7 @@ impl World {
             }
         }
         for (i, o) in a.slots.iter().enumerate() {
-            if a.slot_layers.get(i) == Some(&7)
+            if a.slot_layers.get(i) == Some(&MapLayer::SmallCaves)
                 && let Some(name) = a
                     .cave_intervals
                     .small_group(
@@ -248,6 +248,7 @@ impl World {
                 .maps
                 .iter()
                 .enumerate()
+                .filter_map(|(index, map)| Some((MapLayer::from_index(index)?, map)))
                 .flat_map(|(layer, map)| {
                     a.meta.slot_biomes.iter().filter_map(move |(id, raw)| {
                         Some((
@@ -287,10 +288,10 @@ impl World {
             planning,
         }
     }
-    fn region(&self, pos: [f32; 3], layer: usize, spawn: Option<u32>) -> Region {
+    fn region(&self, pos: [f32; 3], layer: MapLayer, spawn: Option<u32>) -> Region {
         let raw = spawn.and_then(|b| self.meta.slot_biomes.get(&b.to_string()));
-        let layer = raw.and_then(|s| atlas_core::cave_layer(s)).unwrap_or(layer);
-        if layer == 7
+        let layer = raw.and_then(|s| self.meta.cave_layer(s)).unwrap_or(layer);
+        if layer == MapLayer::SmallCaves
             && let Some(name) = self.small_caves.get(&(pos.map(f32::to_bits), spawn))
         {
             return Region {
@@ -303,19 +304,19 @@ impl World {
         }
         if let Some(name) = spawn.and_then(|id| self.authored_regions.get(&(layer, id))) {
             return Region {
-                id: format!("layer{layer}:{}", norm(name)),
+                id: format!("layer{}:{}", layer.index(), norm(name)),
                 name: name.clone(),
                 layer,
                 method: "authored_spawn_biome",
                 resolved: true,
             };
         }
-        if let Some(m) = self.maps.get(layer)
+        if let Some(m) = self.maps.get(layer.index())
             && let Some(index) = atlas_core::map_index(&self.meta, pos[0], pos[2])
             && let Some(name) = m.regions.get(index).and_then(|r| m.names.get(*r as usize))
         {
             return Region {
-                id: format!("layer{layer}:{}", norm(name)),
+                id: format!("layer{}:{}", layer.index(), norm(name)),
                 name: name.clone(),
                 layer,
                 method: "layer_region_raster",
@@ -323,7 +324,7 @@ impl World {
             };
         }
         Region {
-            id: format!("layer{layer}:unresolved"),
+            id: format!("layer{}:unresolved", layer.index()),
             name: "Unresolved".into(),
             layer,
             method: "unresolved_no_region_evidence",
@@ -361,7 +362,9 @@ fn wanted_region(r: &Region, args: &Value, raw: Option<&str>) -> bool {
         || r.id == biome
         || matches(&r.name, biome)
         || raw.is_some_and(|s| matches(s, biome)))
-        && args["layer"].as_u64().is_none_or(|l| l as usize == r.layer)
+        && args["layer"]
+            .as_u64()
+            .is_none_or(|l| l as usize == r.layer.index())
 }
 fn depth_allowed(pos: [f32; 3], args: &Value) -> bool {
     let depth = (-pos[1]).max(0.) as f64;
@@ -378,10 +381,13 @@ fn scan(
     let mut regions = BTreeMap::<String, Region>::new();
     // Include regions with zero matching resources, without calling them absent
     // from the installed game merely because a surface raster has no pixels.
-    for (layer, map) in world.maps.iter().enumerate() {
+    for (index, map) in world.maps.iter().enumerate() {
+        let Some(layer) = MapLayer::from_index(index) else {
+            continue;
+        };
         for name in &map.names {
             let r = Region {
-                id: format!("layer{layer}:{}", norm(name)),
+                id: format!("layer{}:{}", layer.index(), norm(name)),
                 name: name.clone(),
                 layer,
                 method: "layer_region_raster",
@@ -395,7 +401,7 @@ fn scan(
         regions.entry(id.clone()).or_insert(Region {
             id,
             name: name.clone(),
-            layer: 7,
+            layer: MapLayer::SmallCaves,
             method: "authored_spawn_biome_or_vertical_cave_interval",
             resolved: true,
         });
@@ -407,92 +413,96 @@ fn scan(
     let mut hazards = BTreeMap::<String, (String, f64, f32)>::new();
     let within =
         |p: [f32; 3]| site.is_none_or(|(s, r)| crate::planning::distance_squared(s, p) <= r * r);
-    let mut add =
-        |entity: usize, pos: [f32; 3], layer: usize, raw: Option<u32>, fixed: bool, count: f64| {
-            let Some(e) = world.entities.get(entity) else {
-                return;
-            };
-            if !within(pos) || !depth_allowed(pos, args) {
-                return;
-            }
-            let region = world.region(pos, layer, raw);
-            let raw = raw.and_then(|b| world.meta.slot_biomes.get(&b.to_string()));
-            if !wanted_region(&region, args, raw.map(String::as_str)) {
-                return;
-            }
-            if !region.resolved {
-                unresolved += count;
-            }
-            if e.kind == Kind::Fauna
-                && let Some((point, _)) = site
-            {
-                let distance = crate::planning::distance_squared(point, pos).sqrt();
-                let h = hazards
-                    .entry(e.tech.clone())
-                    .or_insert((e.name.clone(), 0., distance));
-                h.1 += count;
-                h.2 = h.2.min(distance);
-            }
-            if e.kind == Kind::Fauna
-                && e.source["attack_damage_evidence"]
-                    .as_object()
-                    .is_some_and(|v| !v.is_empty())
-            {
-                let t = region_threats
-                    .entry(region.id.clone())
-                    .or_default()
-                    .entry(e.tech.clone())
-                    .or_insert((0., e.source["attack_damage_evidence"].clone()));
-                t.0 += count;
-            }
-            let conversion_match = args["include_conversions"].as_bool().unwrap_or(false)
-                && matches!(
-                    args["category"].as_str().unwrap_or("all"),
-                    "all" | "mineral"
-                )
-                && world.conversions.iter().any(|c| {
-                    e.outputs.contains_key(&c.input)
-                        && (matches(&c.output, args["query"].as_str().unwrap_or(""))
-                            || world.planning["names"][&c.output]
-                                .as_str()
-                                .is_some_and(|n| matches(n, args["query"].as_str().unwrap_or(""))))
-                });
-            if !eligible(e, args) && !conversion_match {
-                return;
-            }
-
-            if fixed {
-                fixed_seen += 1
-            } else {
-                slots_seen += 1
-            }
-            regions.entry(region.id.clone()).or_insert(region.clone());
-            let t = rows.entry((region.id, entity)).or_default();
-            t.attribution_methods.insert(region.method);
-            if fixed {
-                t.fixed += 1
-            } else {
-                t.slots += 1;
-                t.expected += count;
-            }
-            t.prefabs.insert(entity);
-            if let Some(b) = raw {
-                t.raw_biomes.insert(b.clone());
-            }
-            if e.unknown {
-                t.unknown += count;
-            }
-            for (tech, n) in &e.outputs {
-                *t.outputs.entry(tech.clone()).or_default() += count * n;
-                *if fixed {
-                    &mut t.fixed_outputs
-                } else {
-                    &mut t.slot_outputs
-                }
-                .entry(tech.clone())
-                .or_default() += count * n;
-            }
+    let mut add = |entity: usize,
+                   pos: [f32; 3],
+                   layer: MapLayer,
+                   raw: Option<u32>,
+                   fixed: bool,
+                   count: f64| {
+        let Some(e) = world.entities.get(entity) else {
+            return;
         };
+        if !within(pos) || !depth_allowed(pos, args) {
+            return;
+        }
+        let region = world.region(pos, layer, raw);
+        let raw = raw.and_then(|b| world.meta.slot_biomes.get(&b.to_string()));
+        if !wanted_region(&region, args, raw.map(String::as_str)) {
+            return;
+        }
+        if !region.resolved {
+            unresolved += count;
+        }
+        if e.kind == Kind::Fauna
+            && let Some((point, _)) = site
+        {
+            let distance = crate::planning::distance_squared(point, pos).sqrt();
+            let h = hazards
+                .entry(e.tech.clone())
+                .or_insert((e.name.clone(), 0., distance));
+            h.1 += count;
+            h.2 = h.2.min(distance);
+        }
+        if e.kind == Kind::Fauna
+            && e.source["attack_damage_evidence"]
+                .as_object()
+                .is_some_and(|v| !v.is_empty())
+        {
+            let t = region_threats
+                .entry(region.id.clone())
+                .or_default()
+                .entry(e.tech.clone())
+                .or_insert((0., e.source["attack_damage_evidence"].clone()));
+            t.0 += count;
+        }
+        let conversion_match = args["include_conversions"].as_bool().unwrap_or(false)
+            && matches!(
+                args["category"].as_str().unwrap_or("all"),
+                "all" | "mineral"
+            )
+            && world.conversions.iter().any(|c| {
+                e.outputs.contains_key(&c.input)
+                    && (matches(&c.output, args["query"].as_str().unwrap_or(""))
+                        || world.planning["names"][&c.output]
+                            .as_str()
+                            .is_some_and(|n| matches(n, args["query"].as_str().unwrap_or(""))))
+            });
+        if !eligible(e, args) && !conversion_match {
+            return;
+        }
+
+        if fixed {
+            fixed_seen += 1
+        } else {
+            slots_seen += 1
+        }
+        regions.entry(region.id.clone()).or_insert(region.clone());
+        let t = rows.entry((region.id, entity)).or_default();
+        t.attribution_methods.insert(region.method);
+        if fixed {
+            t.fixed += 1
+        } else {
+            t.slots += 1;
+            t.expected += count;
+        }
+        t.prefabs.insert(entity);
+        if let Some(b) = raw {
+            t.raw_biomes.insert(b.clone());
+        }
+        if e.unknown {
+            t.unknown += count;
+        }
+        for (tech, n) in &e.outputs {
+            *t.outputs.entry(tech.clone()).or_default() += count * n;
+            *if fixed {
+                &mut t.fixed_outputs
+            } else {
+                &mut t.slot_outputs
+            }
+            .entry(tech.clone())
+            .or_default() += count * n;
+        }
+    };
     if args["include_fixed"].as_bool().unwrap_or(true) {
         for (i, o) in world.objects.iter().enumerate() {
             if i % 4096 == 0 {
@@ -501,7 +511,7 @@ fn scan(
             add(
                 o.entity,
                 o.position,
-                *world.object_layers.get(i).unwrap_or(&1),
+                *world.object_layers.get(i).unwrap_or(&MapLayer::Surface),
                 None,
                 true,
                 1.,
@@ -522,7 +532,7 @@ fn scan(
                     add(
                         c.entity,
                         s.position,
-                        *world.slot_layers.get(i).unwrap_or(&1),
+                        *world.slot_layers.get(i).unwrap_or(&MapLayer::Surface),
                         Some(s.biome),
                         false,
                         n,
@@ -582,14 +592,14 @@ fn scan(
                 }
             }
         }
-        result.push(json!({"record_type":"entity","region_id":region,"biome":r.name,"layer":r.layer,"layer_name":world.meta.layer_name(r.layer),"attribution_method":if t.attribution_methods.len()==1{t.attribution_methods.first().copied().unwrap()}else{"mixed_authored_and_raster"},"attribution_methods":t.attribution_methods,"category":category(e.kind),"tech":tech,"name":e.name,"fixed_entities":t.fixed,"candidate_records":t.slots,"expected_spawned_entities":t.expected,"expected_total_entities":t.fixed as f64+t.expected,"expected_outputs":t.outputs,"unknown_yield_entities":t.unknown,"spawn_biomes":t.raw_biomes,"sources":t.prefabs.iter().map(|id|world.entities[*id].source.clone()).collect::<Vec<_>>()}));
+        result.push(json!({"record_type":"entity","region_id":region,"biome":r.name,"layer":r.layer.index(),"layer_name":world.meta.layer_name(r.layer),"attribution_method":if t.attribution_methods.len()==1{t.attribution_methods.first().copied().unwrap()}else{"mixed_authored_and_raster"},"attribution_methods":t.attribution_methods,"category":category(e.kind),"tech":tech,"name":e.name,"fixed_entities":t.fixed,"candidate_records":t.slots,"expected_spawned_entities":t.expected,"expected_total_entities":t.fixed as f64+t.expected,"expected_outputs":t.outputs,"unknown_yield_entities":t.unknown,"spawn_biomes":t.raw_biomes,"sources":t.prefabs.iter().map(|id|world.entities[*id].source.clone()).collect::<Vec<_>>()}));
     }
     for ((region, tech), (fixed, spawn, sources)) in material {
         let r = &regions[&region];
         let name = world.planning["names"][&tech].as_str().unwrap_or(&tech);
-        result.push(json!({"record_type":"material","region_id":region,"biome":r.name,"layer":r.layer,"layer_name":world.meta.layer_name(r.layer),"attribution_method":r.method,"projected_area_m2":world.areas.get(&region),"attack_capable_fauna":region_threats.get(&region).map(|t|t.iter().map(|(tech,(n,e))|json!({"tech":tech,"expected_entities":n,"attack_damage_evidence":e})).collect::<Vec<_>>()),"attack_capable_expected_entities":region_threats.get(&region).map(|t|t.values().map(|v|v.0).sum::<f64>()).unwrap_or(0.),"tech":tech,"name":name,"expected_fixed_units":fixed,"expected_spawn_units":spawn,"expected_total_units":fixed+spawn,"source_breakdown":sources,"includes_optional_crafting_conversions":args["include_conversions"].as_bool().unwrap_or(false),"completeness":"Known yields only. Consult entity rows and unknown_yield_entities; missing harvest quantities are not zero."}));
+        result.push(json!({"record_type":"material","region_id":region,"biome":r.name,"layer":r.layer.index(),"layer_name":world.meta.layer_name(r.layer),"attribution_method":r.method,"projected_area_m2":world.areas.get(&region),"attack_capable_fauna":region_threats.get(&region).map(|t|t.iter().map(|(tech,(n,e))|json!({"tech":tech,"expected_entities":n,"attack_damage_evidence":e})).collect::<Vec<_>>()),"attack_capable_expected_entities":region_threats.get(&region).map(|t|t.values().map(|v|v.0).sum::<f64>()).unwrap_or(0.),"tech":tech,"name":name,"expected_fixed_units":fixed,"expected_spawn_units":spawn,"expected_total_units":fixed+spawn,"source_breakdown":sources,"includes_optional_crafting_conversions":args["include_conversions"].as_bool().unwrap_or(false),"completeness":"Known yields only. Consult entity rows and unknown_yield_entities; missing harvest quantities are not zero."}));
     }
-    let region_list=regions.values().filter(|r|wanted_region(r,args,None)).map(|r|json!({"id":r.id,"name":r.name,"layer":r.layer,"layer_name":world.meta.layer_name(r.layer),"attribution_method":r.method,"resolved":r.resolved})).collect::<Vec<_>>();
+    let region_list=regions.values().filter(|r|wanted_region(r,args,None)).map(|r|json!({"id":r.id,"name":r.name,"layer":r.layer.index(),"layer_name":world.meta.layer_name(r.layer),"attribution_method":r.method,"resolved":r.resolved})).collect::<Vec<_>>();
     json!({"rows":result,"regions":region_list,"coverage":{"snapshot":world.coverage,"matched_fixed_records":fixed_seen,"matched_candidate_records":slots_seen,"unresolved_expected_entities":unresolved,"scope":args,"region_accuracy":"Layer-aware horizontal region approximation; authored spawn biome retained independently. Not an exact volumetric biome probe."},"nearby_fauna":hazards.into_iter().map(|(tech,(name,count,distance))|json!({"tech":tech,"name":name,"expected_entities":count,"nearest_metres":distance,"attack_damage_evidence":world.entities.iter().find(|e|e.tech==tech).map(|e|&e.source["attack_damage_evidence"]),"danger":"Not all fauna are hostile. No unsupported automatic safety score."})).collect::<Vec<_>>()})
 }
 struct Report {
@@ -879,7 +889,7 @@ fn compute(world: &World, request: &Value, progress: &AtomicUsize) -> Result<Val
                 report["position"] = json!(position);
                 report["radius_metres"] = json!(radius);
                 report["biome"] = json!(region.name);
-                report["layer"] = json!(region.layer);
+                report["layer"] = json!(region.layer.index());
                 report["temperature_at_noon_celsius"] = json!(temperature);
                 report["nearest_heat_metres"] = json!(heat.is_finite().then_some(heat));
                 report["nearest_wreck_metres"] = json!(wreck.is_finite().then_some(wreck));
@@ -991,9 +1001,9 @@ fn compute(world: &World, request: &Value, progress: &AtomicUsize) -> Result<Val
         _ => Err("Unknown report kind".into()),
     }
 }
-fn closest_layer(world: &World, pos: [f32; 3]) -> usize {
+fn closest_layer(world: &World, pos: [f32; 3]) -> MapLayer {
     let Some(i) = atlas_core::map_index(&world.meta, pos[0], pos[2]) else {
-        return 1;
+        return MapLayer::Surface;
     };
     world
         .maps
@@ -1004,33 +1014,37 @@ fn closest_layer(world: &World, pos: [f32; 3]) -> usize {
             m.heights
                 .get(i)
                 .filter(|h| h.is_finite())
-                .map(|h| (l, (h - pos[1]).abs()))
+                .and_then(|h| Some((MapLayer::from_index(l)?, (h - pos[1]).abs())))
         })
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|v| v.0)
-        .unwrap_or(1)
+        .unwrap_or(MapLayer::Surface)
 }
 
 pub(super) fn location_region(
     a: &crate::Atlas,
     pos: [f32; 3],
-    layer: usize,
+    layer: MapLayer,
     spawn: Option<u32>,
 ) -> Value {
     let raw = spawn.and_then(|b| a.meta.slot_biomes.get(&b.to_string()));
-    let layer = raw.and_then(|s| atlas_core::cave_layer(s)).unwrap_or(layer);
-    let small = if layer == 1 || layer == 7 {
+    let layer = raw.and_then(|s| a.meta.cave_layer(s)).unwrap_or(layer);
+    let small = if layer == MapLayer::Surface || layer == MapLayer::SmallCaves {
         a.cave_intervals
             .small_group(&a.meta, pos, raw.map(String::as_str))
             .and_then(|i| crate::maps::small_cave_names_for(&a.meta).get(i).copied())
     } else {
         None
     };
-    let layer = if small.is_some() { 7 } else { layer };
+    let layer = if small.is_some() {
+        MapLayer::SmallCaves
+    } else {
+        layer
+    };
     let i = atlas_core::map_index(&a.meta, pos[0], pos[2]);
     let surface = atlas_core::biome_at(&a.meta, &a.map_biomes, pos[0], pos[2])
         .and_then(|i| a.meta.biomes.get(i));
-    let map = a.maps.get(layer);
+    let map = a.maps.get(layer.index());
     let region =
         i.and_then(|i| map.and_then(|m| m.regions.get(i).and_then(|r| m.names.get(*r as usize))));
     let small_owned = small.map(str::to_string);
@@ -1040,15 +1054,21 @@ pub(super) fn location_region(
     let height = i
         .and_then(|i| map.and_then(|m| m.heights.get(i)))
         .filter(|v| v.is_finite());
-    json!({"region_id":format!("layer{layer}:{}",region.map(|s|norm(s)).unwrap_or("unresolved".into())),"biome":region.cloned().unwrap_or("Unresolved".into()),"surface_biome":surface,"raster_biome":raster_region,"layer":layer,"layer_name":a.meta.layer_name(layer),"spawn_biome_id":spawn,"spawn_biome":raw,"attribution_method":if small.is_some(){"authored_spawn_biome_or_vertical_cave_interval"}else if authored.is_some(){"authored_spawn_biome"}else if region.is_some(){"layer_region_raster"}else{"unresolved_no_region_evidence"},"confidence":if authored.is_some(){"Authored spawn habitat matched to this layer's imported region vocabulary"}else{"Horizontal region sampled in independently classified layer, not exact volumetric membership"},"terrain_height_metres":height})
+    json!({"region_id":format!("layer{}:{}",layer.index(),region.map(|s|norm(s)).unwrap_or("unresolved".into())),"biome":region.cloned().unwrap_or("Unresolved".into()),"surface_biome":surface,"raster_biome":raster_region,"layer":layer.index(),"layer_name":a.meta.layer_name(layer),"spawn_biome_id":spawn,"spawn_biome":raw,"attribution_method":if small.is_some(){"authored_spawn_biome_or_vertical_cave_interval"}else if authored.is_some(){"authored_spawn_biome"}else if region.is_some(){"layer_region_raster"}else{"unresolved_no_region_evidence"},"confidence":if authored.is_some(){"Authored spawn habitat matched to this layer's imported region vocabulary"}else{"Horizontal region sampled in independently classified layer, not exact volumetric membership"},"terrain_height_metres":height})
 }
 pub fn region_at(app: &DistributionApp, args: &Value) -> Result<Value, String> {
     let a = atlas(app)?;
     let pos = point(&args["position"])?;
-    let layer = args["layer"]
-        .as_u64()
-        .map(|n| n as usize)
-        .unwrap_or_else(|| {
+    // A requested layer must name a loaded map; only an absent one
+    // falls back to the closest layer by height.
+    let layer = match args.get("layer") {
+        Some(value) => value
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .and_then(MapLayer::from_index)
+            .filter(|layer| layer.index() < a.maps.len())
+            .ok_or("Unknown map layer; use atlas_biomes")?,
+        None => {
             let i = atlas_core::map_index(&a.meta, pos[0], pos[2]);
             a.maps
                 .iter()
@@ -1061,15 +1081,13 @@ pub fn region_at(app: &DistributionApp, args: &Value) -> Result<Value, String> {
                     })
                     .and_then(|i| m.heights.get(i))
                     .filter(|h| h.is_finite())
-                    .map(|h| (l, (h - pos[1]).abs()))
+                    .and_then(|h| Some((MapLayer::from_index(l)?, (h - pos[1]).abs())))
                 })
                 .min_by(|a, b| a.1.total_cmp(&b.1))
                 .map(|v| v.0)
-                .unwrap_or(1)
-        });
-    if layer >= a.maps.len() {
-        return Err("Unknown map layer; use atlas_biomes".into());
-    }
+                .unwrap_or(MapLayer::Surface)
+        }
+    };
     let mut value = location_region(a, pos, layer, args["slot_biome"].as_u64().map(|v| v as u32));
     value["game"] = json!(game_profile::active().id());
     value["position"] = json!(pos);
@@ -1092,7 +1110,7 @@ pub fn spawn_rules(app: &DistributionApp, args: &Value) -> Result<Value, String>
     let n = super::limit(args);
     let rows=probabilities.iter().enumerate().skip(offset).take(n).map(|(i,(c,p))|json!({"candidate_index":i,"entity_id":c.entity,"tech":a.meta.types.get(c.entity).map(|e|e.tech.as_str()),"prefab_id":a.meta.types.get(c.entity).map(|e|e.id.as_str()),"weight":c.weight,"required_mask_bit":c.slot,"selection_probability":p,"selection_percent":p*100.,"spawn_group_count":c.count,"expected_entities":p*c.count as f64})).collect::<Vec<_>>();
     Ok(
-        json!({"game":game_profile::active().id(),"dataset_revision":revision(a),"slot_index":index,"position":s.position,"density":s.density,"mask":s.mask,"region":location_region(a,s.position,*a.slot_layers.get(index).unwrap_or(&1),Some(s.biome)),"source_batch":a.meta.sources.get(s.source),"empty_probability":(1.-total_probability).max(0.),"candidate_count":probabilities.len(),"offset":offset,"next_offset":(offset+n<probabilities.len()).then_some(offset+n),"candidates":rows,"formula":"p=(weight/density)/max(1,sum(all compatible weights/density)); expected_entities=p*group_count. Candidates are mutually exclusive outcomes; group members are not independent rolls."}),
+        json!({"game":game_profile::active().id(),"dataset_revision":revision(a),"slot_index":index,"position":s.position,"density":s.density,"mask":s.mask,"region":location_region(a,s.position,*a.slot_layers.get(index).unwrap_or(&MapLayer::Surface),Some(s.biome)),"source_batch":a.meta.sources.get(s.source),"empty_probability":(1.-total_probability).max(0.),"candidate_count":probabilities.len(),"offset":offset,"next_offset":(offset+n<probabilities.len()).then_some(offset+n),"candidates":rows,"formula":"p=(weight/density)/max(1,sum(all compatible weights/density)); expected_entities=p*group_count. Candidates are mutually exclusive outcomes; group members are not independent rolls."}),
     )
 }
 pub(super) fn probabilities<'a>(
@@ -1164,8 +1182,8 @@ mod tests {
                     source: 0,
                 },
             ],
-            object_layers: vec![1, 1],
-            slot_layers: vec![1, 4],
+            object_layers: vec![MapLayer::Surface, MapLayer::Surface],
+            slot_layers: vec![MapLayer::Surface, MapLayer::DeepCaves],
             maps: (0..6)
                 .map(|l| Map {
                     names: vec![if l == 4 {
@@ -1273,7 +1291,7 @@ mod tests {
             };
             235
         ];
-        w.object_layers = vec![1; 235];
+        w.object_layers = vec![MapLayer::Surface; 235];
         let r = scan(&w, &json!({}), None, &AtomicUsize::new(0));
         let copper = r["rows"]
             .as_array()
@@ -1349,7 +1367,7 @@ mod tests {
             ([0., -25., 0.].map(f32::to_bits), Some(0)),
             "Shallows Caves".into(),
         );
-        let r = w.region([0., -25., 0.], 7, Some(0));
+        let r = w.region([0., -25., 0.], MapLayer::SmallCaves, Some(0));
         assert!(r.resolved);
         assert_eq!(r.name, "Shallows Caves");
         assert_eq!(r.method, "authored_spawn_biome_or_vertical_cave_interval");
@@ -1357,9 +1375,9 @@ mod tests {
     #[test]
     fn missing_cave_region_is_unresolved_instead_of_using_surface() {
         let mut w = fixture();
-        w.maps[4].regions.fill(u16::MAX);
-        let region = w.region([0., -900., 0.], 1, Some(1));
-        assert_eq!(region.layer, 4);
+        w.maps[MapLayer::DeepCaves.index()].regions.fill(u16::MAX);
+        let region = w.region([0., -900., 0.], MapLayer::Surface, Some(1));
+        assert_eq!(region.layer, MapLayer::DeepCaves);
         assert!(!region.resolved);
         assert_eq!(region.name, "Unresolved");
     }
@@ -1369,8 +1387,9 @@ mod tests {
         w.meta
             .slot_biomes
             .insert("0".into(), "MushroomForest_RockWall".into());
-        w.authored_regions.insert((1, 0), "mushroomForest".into());
-        let r = w.region([0., -25., 0.], 1, Some(0));
+        w.authored_regions
+            .insert((MapLayer::Surface, 0), "mushroomForest".into());
+        let r = w.region([0., -25., 0.], MapLayer::Surface, Some(0));
         assert_eq!(r.id, "layer1:mushroomforest");
         assert_eq!(r.method, "authored_spawn_biome");
         assert!(!wanted_region(

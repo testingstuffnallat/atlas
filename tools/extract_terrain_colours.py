@@ -241,10 +241,11 @@ def extract(a):
         ),
         flush=True,
     )
-    from game_world import is_below_zero, world_dir
+    from game_profile import profile_for_game_root
+    from game_world import world_dir
 
     scene = a.work / "global-palette"
-    if is_below_zero(a.game):
+    if profile_for_game_root(a.game).pointer_reference:
         from addressables_catalog import load, label_dependencies
 
         meta = (

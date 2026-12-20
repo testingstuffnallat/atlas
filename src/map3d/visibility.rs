@@ -11,7 +11,7 @@ pub(crate) fn north_mask_point(meta: &Metadata, side: usize, x: usize, z: usize)
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ViewKey {
     pub(crate) floating_island: bool,
-    pub(crate) layer: usize,
+    pub(crate) layer: MapLayer,
     pub(crate) cave: usize,
     pub(crate) height: u32,
 }
@@ -21,7 +21,7 @@ impl ViewKey {
             floating_island: a.floating_island_enabled(),
             layer: a.layer,
             cave: a.cave_step,
-            height: if a.layer == 6 {
+            height: if a.layer == MapLayer::HeightSlice {
                 a.cave_height.to_bits()
             } else {
                 0
@@ -48,33 +48,37 @@ pub(crate) fn terrain_in_view(a: &Atlas, p: V3) -> bool {
         return false;
     }
     let i = z as usize * a.meta.width + x as usize;
-    if a.layer == 1 {
+    if a.layer == MapLayer::Surface {
         // The authored crater wall descends into the Void. Biome labels are not
         // geometry clipping planes: rejecting its vertices tears the cliff edge.
         return true;
     }
-    let floor = a.maps[a.layer].heights[i];
+    let floor = a.maps[a.layer.index()].heights[i];
     if !floor.is_finite() {
         return false;
     }
     match a.layer {
-        0 => p[1] >= -2.0,
-        2..=5 => a
+        // Surface returned above: the whole shell stays.
+        MapLayer::Surface => true,
+        MapLayer::Land => p[1] >= -2.0,
+        MapLayer::ShallowCaves
+        | MapLayer::MidCaves
+        | MapLayer::DeepCaves
+        | MapLayer::DeepestCaves => a
             .cave_intervals
             .near_floor_contains(&a.meta, p, floor, 12.0),
-        6 => a
+        MapLayer::HeightSlice => a
             .cave_intervals
             .slice_contains(&a.meta, p, a.cave_height, 12.0),
-        7 => a
+        MapLayer::SmallCaves => a
             .cave_intervals
             .small_contains_mesh(&a.meta, p, a.cave_step, 12.0),
-        _ => false,
     }
 }
 
 /// In 2D show the selected floor rather than an opaque cave roof above it.
 pub(crate) fn top_down_in_view(a: &Atlas, p: V3) -> bool {
-    if a.layer < 2 {
+    if a.layer.is_surface_or_land() {
         return true;
     }
     let x = ((p[0] - a.meta.origin[0]) / a.meta.world_size * a.meta.width as f32).floor();
@@ -82,7 +86,7 @@ pub(crate) fn top_down_in_view(a: &Atlas, p: V3) -> bool {
     if x < 0. || z < 0. || x >= a.meta.width as f32 || z >= a.meta.height as f32 {
         return false;
     }
-    let floor = a.maps[a.layer].heights[z as usize * a.meta.width + x as usize];
+    let floor = a.maps[a.layer.index()].heights[z as usize * a.meta.width + x as usize];
     floor.is_finite()
         && p[1]
             <= a.cave_intervals

@@ -146,9 +146,9 @@ impl Events {
         let Some(document) = &self.document else {
             let mut import = false;
             egui::CentralPanel::default().show(ctx, |ui| {
-                crate::ui_polish::page_header(ui, if crate::game_profile::active() == crate::game_profile::Game::BelowZero { "Events and contacts" } else { "Events and radio" });
+                crate::ui_polish::page_header(ui, crate::game_profile::capabilities().events_title);
                 if let Some(error) = &self.error { ui.label(error); }
-                ui.label("Import event records from your selected game to view radio messages, story events and their triggers.");
+                ui.label("Import event records from your selected game to view messages, story events and their triggers.");
                 import = ui.button("Import events…").clicked();
             });
             return import;
@@ -160,14 +160,7 @@ impl Events {
             .default_width(crate::ui_polish::LIST_SIDEBAR.default)
             .width_range(crate::ui_polish::LIST_SIDEBAR.range())
             .show(ctx, |ui| {
-                crate::ui_polish::page_header(
-                    ui,
-                    if crate::game_profile::active() == crate::game_profile::Game::BelowZero {
-                        "Events and contacts"
-                    } else {
-                        "Events and radio"
-                    },
-                );
+                crate::ui_polish::page_header(ui, crate::game_profile::capabilities().events_title);
                 import = ui
                     .button(if document.media_version == 0 {
                         "Import audio…"

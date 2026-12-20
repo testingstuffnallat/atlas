@@ -1,0 +1,16 @@
+{
+  "package": "accesskit",
+  "version": "0.21.1",
+  "repository": "AccessKit/accesskit",
+  "revision": "0b6901a8c8e6fb1cb5a2dc7c19dc7bee1cc5ad09",
+  "files": [
+    {
+      "file": "LICENSE-APACHE",
+      "url": "https://raw.githubusercontent.com/AccessKit/accesskit/0b6901a8c8e6fb1cb5a2dc7c19dc7bee1cc5ad09/LICENSE-APACHE"
+    },
+    {
+      "file": "LICENSE-MIT",
+      "url": "https://raw.githubusercontent.com/AccessKit/accesskit/0b6901a8c9e6fb1cb5a2dc7c19dc7bee1cc5ad09/LICENSE-MIT"
+    }
+  ]
+}

@@ -1,6 +1,6 @@
 # Building release downloads
 
-The README contains platform build requirements. Release builders also need Python 3.11+, .NET SDK 8, and the portable AssetStudioMod CLI version pinned in `distribution/tool-catalog.json`.
+The README contains platform build requirements. Release builders also need Python 3.11+ (packaging uses `tomllib`; importing itself supports Python 3.10–3.13), .NET SDK 8, and the portable AssetStudioMod CLI version pinned in `distribution/tool-catalog.json`.
 
 ## Local packages
 
@@ -8,18 +8,18 @@ After `cargo build --release --locked`, publish SchemaProbe using Mono.Cecil fro
 
 ```sh
 dotnet publish importer/SchemaProbe/SchemaProbe.csproj -c Release -o importer/SchemaProbe/published "-p:MonoCecilPath=/absolute/path/to/AssetStudio/Mono.Cecil.dll"
-python3 distribution/package_release.py --game-managed "/absolute/path/to/Subnautica/Managed"
+python3 distribution/package_release.py --game-managed "/absolute/path/to/Subnautica/Managed" --below-zero-managed "/absolute/path/to/SubnauticaZero/Managed"
 ```
 
-On Windows, use `python` and Developer PowerShell. Run packaging on the target OS/CPU. Existing authored helpers can be supplied with `--schema-probe-dir` and `--terrain-probe-dir`. TerrainProbe's game references are compile-time inputs only and must never enter the package.
+The two Managed folders build the Subnautica and Below Zero TerrainProbe variants; a package always ships both, so packaging from scratch needs both games (or a complete pre-published helper, below). A variant already published under `importer/TerrainProbe/published/` is reused, and packaging stops before building anything if a missing variant has no Managed folder. On Windows, use `python` and Developer PowerShell. Run packaging on the target OS/CPU. Existing authored helpers can be supplied with `--schema-probe-dir` and `--terrain-probe-dir` (the latter must contain the Subnautica files plus a `below-zero/` folder). TerrainProbe's game references are compile-time inputs only and must never enter the package.
 
 Outputs include the application ZIP, source ZIP and `release-audit.json`. On macOS, ad-hoc sign the finished application and recreate its ZIP with `ditto` to preserve permissions. Public notarization requires the maintainer's own Apple credentials.
 
 ## GitHub releases
 
-Update the package version in Cargo.toml and Cargo.lock, commit, and push a matching `v<version>` tag. `.github/workflows/release.yml` builds native macOS ARM64/Intel, Linux x64 and Windows x64 packages. It publishes only after every package and audit succeeds, with checksums and per-platform audit reports. The workflow can also be started manually with an existing tag.
+Update the package version in Cargo.toml and Cargo.lock, commit, and push a matching `v<version>` tag. `.github/workflows/release.yml` builds native macOS ARM64/Intel, Linux x64 and Windows x64 packages. It publishes only after every package and audit succeeds, with checksums and per-platform audit reports. The workflow can also be started manually with an existing tag. It runs the full test workflow first and publishes nothing if tests fail, and it refuses to overwrite a release that already has assets.
 
-`distribution/build-tools.json` pins an architecture-independent TerrainProbe adapter from an audited tools prerelease. It includes only the authored DLL and its two runtime metadata files. Source hashes prevent CI from using an outdated helper. After changing TerrainProbe, rebuild it locally against the installed game, publish a new three-file helper archive, and update the manifest's source/archive hashes and tools tag. Never upload game assemblies to a runner or release.
+`distribution/build-tools.json` pins an architecture-independent TerrainProbe adapter from an audited tools prerelease. It includes only the authored DLL and its two runtime metadata files, for each game. Source hashes prevent CI from using an outdated helper. After changing TerrainProbe, rebuild it locally against the installed games, publish a new six-file helper archive, and update the manifest's source/archive hashes and tools tag. Never upload game assemblies to a runner or release.
 
 ## Redistribution checks
 
@@ -37,15 +37,16 @@ Some crates omit license files from their published source. The exact upstream t
 
 The generated audit and included licenses describe the package contents. Review new dependencies and their redistribution terms before shipping them. Native CI packaging alone does not verify interactive use or game imports on every platform.
 
-## Public download page
+## Public repository and downloads
 
-The application repository remains private. The separate public
-`testingstuffnallat/atlas-downloads` repository contains only the user-facing README and
-release downloads. Keep its README synchronized with
-`distribution/PUBLIC_README.md`; binary packages use that same README.
+Everything is public in the one repository, `testingstuffnallat/atlas`: source,
+documentation, the GitHub Pages site and release downloads. The release workflow
+publishes the platform ZIPs, their `.zip.sha256` checksums, `Atlas-source.zip`
+and the per-platform audit reports on that repository's releases page, which is
+where the README and site download links point.
 
-Publish platform ZIPs and `.zip.sha256` checksums from the completed audited
-private release. Do not upload `Atlas-source.zip`, developer documentation,
-imported game content, or private CI artifacts to the public release. Required
+There is no separate user-facing README to keep in sync. Binary packages and the
+source ZIP ship the root `README.md`, with screenshot paths rewritten to absolute
+repository URLs because screenshots are not copied into packages. Required
 third-party notices and upstream source copies remain inside application ZIPs.
-The source repository retains all platform build instructions.
+Imported game content and game assemblies must never be uploaded to a release.

@@ -2,10 +2,468 @@
 pub mod assets;
 use serde::Deserialize;
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// A supported game. This is the one identity type both the GUI and the
+/// imported-data validation use; per-game behaviour is read from
+/// [`Game::capabilities`] instead of comparing game names at call sites,
+/// so a feature that exists for one game cannot leak into the other by
+/// forgetting a name check.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Game {
+    #[default]
+    Subnautica,
+    BelowZero,
+}
+
+/// What one game supports in Atlas, plus the authored names/paths that
+/// differ between games. Every field is set explicitly for every game:
+/// adding a game means answering every question here, and an unknown
+/// game id gets [`Capabilities::NONE`] (fail closed) rather than
+/// silently inheriting the original game's features.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Capabilities {
+    /// Save-slot reading (Saves tab, map Save Data section).
+    pub save_files: bool,
+    /// The experimental 3D world map.
+    pub map_3d: bool,
+    /// Experimental placed-object model renders.
+    pub object_renders: bool,
+    /// The renderable Floating Island landmass toggle.
+    pub floating_island: bool,
+    /// The Aurora wreck overlay and its models.
+    pub aurora: bool,
+    /// Lifepod 5 random-start area overlay.
+    pub lifepod_start: bool,
+    /// Mini2 scanner-mesh terrain source (otherwise full terrain only).
+    pub scanner_terrain: bool,
+    /// Water temperatures below freezing need a sub-zero scale.
+    pub subzero_temperatures: bool,
+    /// Seed the example base plan on first use.
+    pub example_plan: bool,
+    /// Without imported data, open Import Data instead of the map.
+    pub setup_first_without_data: bool,
+    /// Events screen heading ("radio" vs "contacts").
+    pub events_title: &'static str,
+    /// World-boundary overlay label.
+    pub world_edge_label: &'static str,
+    /// Biome name marking outside-the-world cells.
+    pub void_biome: &'static str,
+    /// Authored world folder under SNUnmanagedData.
+    pub world_folder: &'static str,
+    /// Default map import profile id for a fresh setup selection.
+    pub default_map_profile: &'static str,
+    /// Fresh setup selections include terrain textures by default.
+    pub default_map_textures: bool,
+    /// TerrainProbe variant subfolder, when it is not the default build.
+    pub terrain_probe_subdir: Option<&'static str>,
+    /// Default macOS Steam install path relative to the home folder.
+    pub mac_steam_app: Option<&'static str>,
+    /// Preferred executable names, most specific first.
+    pub executables: [&'static str; 2],
+    /// Imported files only this game produces; other games must not
+    /// require (or be failed for missing) them.
+    pub exclusive_files: &'static [&'static str],
+}
+
+impl Capabilities {
+    /// No features at all: the answer for an unrecognised game id.
+    pub const NONE: Self = Self {
+        save_files: false,
+        map_3d: false,
+        object_renders: false,
+        floating_island: false,
+        aurora: false,
+        lifepod_start: false,
+        scanner_terrain: false,
+        subzero_temperatures: false,
+        example_plan: false,
+        setup_first_without_data: true,
+        events_title: "Events",
+        world_edge_label: "Outline World Edge",
+        void_biome: "",
+        world_folder: "",
+        default_map_profile: "",
+        default_map_textures: false,
+        terrain_probe_subdir: None,
+        mac_steam_app: None,
+        executables: ["", ""],
+        exclusive_files: &[],
+    };
+
+    /// Feature names deferred for this game, for status reporting.
+    pub fn deferred_features(&self) -> Vec<&'static str> {
+        let mut deferred = Vec::new();
+        if !self.save_files {
+            deferred.push("save files");
+        }
+        if !self.map_3d {
+            deferred.push("3D world map");
+        }
+        if !self.object_renders {
+            deferred.push("Map object renders");
+        }
+        deferred
+    }
+}
+
+impl Game {
+    pub const ALL: [Self; 2] = [Self::Subnautica, Self::BelowZero];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Subnautica => "Subnautica",
+            Self::BelowZero => "Below Zero",
+        }
+    }
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Subnautica => "SN",
+            Self::BelowZero => "BZ",
+        }
+    }
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Subnautica => "subnautica",
+            Self::BelowZero => "below-zero",
+        }
+    }
+    pub fn index(self) -> usize {
+        match self {
+            Self::Subnautica => 0,
+            Self::BelowZero => 1,
+        }
+    }
+    /// Parse a stored game id. Unknown ids are an error, never a
+    /// fallback to the original game.
+    pub fn from_id(id: &str) -> Result<Self, String> {
+        Self::ALL
+            .into_iter()
+            .find(|game| game.id() == id)
+            .ok_or_else(|| format!("Unknown game id {id:?}; import a supported game again"))
+    }
+    /// Parse a game id from data written before ids were recorded:
+    /// a missing or empty id is the legacy original-game format, and
+    /// only that. Any other unknown id fails closed.
+    pub fn from_legacy_id(id: Option<&str>) -> Result<Self, String> {
+        match id {
+            None | Some("") => Ok(Self::Subnautica),
+            Some(id) => Self::from_id(id),
+        }
+    }
+    pub fn capabilities(self) -> Capabilities {
+        match self {
+            Self::Subnautica => Capabilities {
+                save_files: true,
+                map_3d: true,
+                object_renders: true,
+                floating_island: true,
+                aurora: true,
+                lifepod_start: true,
+                scanner_terrain: true,
+                subzero_temperatures: false,
+                example_plan: true,
+                setup_first_without_data: false,
+                events_title: "Events and radio",
+                world_edge_label: "Outline Crater",
+                void_biome: "void",
+                world_folder: "Build18",
+                default_map_profile: "mini2-2m",
+                default_map_textures: false,
+                terrain_probe_subdir: None,
+                mac_steam_app: None,
+                executables: ["Subnautica.exe", "SubnauticaZero.exe"],
+                exclusive_files: &[
+                    "lifepod-start-mask.bin",
+                    "aurora-shape.json",
+                    "aurora-hazards.json",
+                    "sea-treader-paths.json",
+                    "mvb-placement.json",
+                    "mvb-placement-mask.bin",
+                ],
+            },
+            Self::BelowZero => Capabilities {
+                save_files: false,
+                map_3d: false,
+                object_renders: false,
+                floating_island: false,
+                aurora: false,
+                lifepod_start: false,
+                scanner_terrain: false,
+                subzero_temperatures: true,
+                example_plan: false,
+                setup_first_without_data: true,
+                events_title: "Events and contacts",
+                world_edge_label: "Outline World Edge",
+                void_biome: "waterVoid",
+                world_folder: "Expansion",
+                default_map_profile: "full-4m",
+                default_map_textures: true,
+                terrain_probe_subdir: Some("below-zero"),
+                mac_steam_app: Some(
+                    "Library/Application Support/Steam/steamapps/common/SubnauticaZero/SubnauticaZero.app",
+                ),
+                executables: ["SubnauticaZero.exe", "Subnautica.exe"],
+                exclusive_files: &[],
+            },
+        }
+    }
+    /// Whether imported data for this game must contain `name`: a file
+    /// exclusive to another game is never required here.
+    pub fn requires_file(self, name: &str) -> bool {
+        !Self::ALL
+            .into_iter()
+            .any(|game| game != self && game.capabilities().exclusive_files.contains(&name))
+    }
+    pub fn state_at(self, home: &Path) -> PathBuf {
+        match self {
+            Self::Subnautica => home.to_owned(),
+            Self::BelowZero => home.join("games/below-zero"),
+        }
+    }
+    pub fn storage_file(self) -> &'static str {
+        match self {
+            Self::Subnautica => "storage.json",
+            Self::BelowZero => "storage-below-zero.json",
+        }
+    }
+}
+
+/// One map layer. The six major layers are imported rasters in
+/// storage order; HeightSlice and SmallCaves are derived views.
+/// Semantics live here and in the importer-supplied
+/// [`LayerDefinition`]s, not in bare indices spread across the GUI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MapLayer {
+    Land,
+    Surface,
+    ShallowCaves,
+    MidCaves,
+    DeepCaves,
+    DeepestCaves,
+    HeightSlice,
+    SmallCaves,
+}
+
+impl MapLayer {
+    pub const ALL: [Self; 8] = [
+        Self::Land,
+        Self::Surface,
+        Self::ShallowCaves,
+        Self::MidCaves,
+        Self::DeepCaves,
+        Self::DeepestCaves,
+        Self::HeightSlice,
+        Self::SmallCaves,
+    ];
+    /// Imported raster layers, in storage order.
+    pub const MAJOR: [Self; 6] = [
+        Self::Land,
+        Self::Surface,
+        Self::ShallowCaves,
+        Self::MidCaves,
+        Self::DeepCaves,
+        Self::DeepestCaves,
+    ];
+    /// Layers the biome slider selects (land is part of surface).
+    pub const BIOME: [Self; 5] = [
+        Self::Surface,
+        Self::ShallowCaves,
+        Self::MidCaves,
+        Self::DeepCaves,
+        Self::DeepestCaves,
+    ];
+
+    pub fn index(self) -> usize {
+        self as usize
+    }
+    pub fn from_index(index: usize) -> Option<Self> {
+        Self::ALL.get(index).copied()
+    }
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Land => "land",
+            Self::Surface => "surface",
+            Self::ShallowCaves => "shallow-caves",
+            Self::MidCaves => "mid-caves",
+            Self::DeepCaves => "deep-caves",
+            Self::DeepestCaves => "deepest-caves",
+            Self::HeightSlice => "height-slice",
+            Self::SmallCaves => "small-caves",
+        }
+    }
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|layer| layer.id() == id)
+    }
+    pub fn is_major(self) -> bool {
+        Self::MAJOR.contains(&self)
+    }
+    pub fn is_biome(self) -> bool {
+        Self::BIOME.contains(&self)
+    }
+    /// A major layer below the surface (cave systems).
+    pub fn is_deep(self) -> bool {
+        matches!(
+            self,
+            Self::ShallowCaves | Self::MidCaves | Self::DeepCaves | Self::DeepestCaves
+        )
+    }
+    pub fn is_surface_or_land(self) -> bool {
+        matches!(self, Self::Land | Self::Surface)
+    }
+    /// Raster filename for a major layer: a storage ABI shared by
+    /// both games. Derived views have no raster file.
+    pub fn storage_file(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Land => "depth-islands.bin",
+            Self::Surface => "depth-surface.bin",
+            Self::ShallowCaves => "depth-jellyshroom.bin",
+            Self::MidCaves => "depth-lost-river.bin",
+            Self::DeepCaves => "depth-ilz.bin",
+            Self::DeepestCaves => "depth-lava-lakes.bin",
+            Self::HeightSlice | Self::SmallCaves => return None,
+        })
+    }
+    /// Generic name for derived views; major layers are named by
+    /// their importer-supplied definition.
+    pub fn view_name(self) -> Option<&'static str> {
+        match self {
+            Self::HeightSlice => Some("Height Slice"),
+            Self::SmallCaves => Some("Small Caves"),
+            _ => None,
+        }
+    }
+}
+
+/// One major layer as supplied by the importer in metadata: this
+/// game's name for the layer and the authored biome tags that belong
+/// to it. The GUI must never label or classify a layer with another
+/// game's vocabulary.
+#[derive(Clone, Debug, Deserialize)]
+pub struct LayerDefinition {
+    pub id: String,
+    pub name: String,
+    pub storage: String,
+    #[serde(default)]
+    pub biome_prefixes: Vec<String>,
+    #[serde(default)]
+    pub biome_contains: Vec<String>,
+}
+
+impl LayerDefinition {
+    pub fn matches(&self, biome_name: &str) -> bool {
+        let name = biome_name.to_lowercase();
+        self.biome_prefixes
+            .iter()
+            .any(|prefix| name.starts_with(prefix.as_str()))
+            || self
+                .biome_contains
+                .iter()
+                .any(|part| name.contains(part.as_str()))
+    }
+    fn generic(layer: MapLayer) -> Self {
+        Self {
+            id: layer.id().to_owned(),
+            name: format!("Layer {}", layer.index()),
+            storage: layer.storage_file().unwrap_or_default().to_owned(),
+            biome_prefixes: Vec::new(),
+            biome_contains: Vec::new(),
+        }
+    }
+}
+
+impl Game {
+    /// This game's major-layer definitions, mirroring
+    /// `tools/game_profile.py`. Used for legacy imports that predate
+    /// importer-supplied definitions; new imports carry their own.
+    pub fn layer_definitions(self) -> Vec<LayerDefinition> {
+        type Spec = (
+            &'static str,
+            &'static [&'static str],
+            &'static [&'static str],
+        );
+        let specs: [Spec; 6] = match self {
+            Self::Subnautica => [
+                ("Land", &[], &[]),
+                ("Surface", &[], &[]),
+                ("Jellyshroom caves", &[], &["jellyshroom"]),
+                ("Lost River", &[], &["lostriver", "lost-river"]),
+                ("Inactive Lava Zone", &["ilz"], &["inactivelava"]),
+                (
+                    "Lava Lakes",
+                    &["lava", "alz", "emperor", "prison"],
+                    &["activelava", "lava-lakes"],
+                ),
+            ],
+            Self::BelowZero => [
+                ("Land and ice", &[], &[]),
+                ("Surface", &[], &[]),
+                (
+                    "Deep biomes",
+                    &["twistybridges_deep", "purplevents_deep", "methaneicecave"],
+                    &[],
+                ),
+                ("Deep Lilypads", &["lilypads_deep", "deeplilypads"], &[]),
+                ("Crystal Caves", &["crystalcave"], &[]),
+                ("Fabricator Caverns", &["fabricatorcav"], &[]),
+            ],
+        };
+        MapLayer::MAJOR
+            .into_iter()
+            .zip(specs)
+            .map(|(layer, (name, prefixes, contains))| LayerDefinition {
+                id: layer.id().to_owned(),
+                name: name.to_owned(),
+                storage: layer.storage_file().unwrap_or_default().to_owned(),
+                biome_prefixes: prefixes.iter().map(|s| s.to_string()).collect(),
+                biome_contains: contains.iter().map(|s| s.to_string()).collect(),
+            })
+            .collect()
+    }
+    /// Named small-cave groups in group-id order, for legacy imports
+    /// that did not record them.
+    pub fn small_cave_names(self) -> &'static [&'static str] {
+        match self {
+            Self::Subnautica => &[
+                "Grand Reef Deep",
+                "Sparse Reef Deep",
+                "Safe Shallows Caves",
+                "Kelp Forest Caves",
+                "Grassy Plateaus Caves",
+                "Mushroom Forest Caves",
+                "Bulb Zone Caves",
+                "Underwater Islands Caves",
+                "Grand Reef Caves",
+                "Sparse Reef Caves",
+                "Blood Kelp Caves",
+                "Mountains Caves",
+                "Mountain Island Caves",
+                "Dunes Caves",
+                "Sea Treader Caves",
+            ],
+            Self::BelowZero => &[
+                "Arctic Kelp Caves",
+                "Twisty Bridges Deep",
+                "Purple Vents Deep",
+                "Deep Lilypads",
+                "Crystal Caves",
+                "Fabricator Caverns",
+                "Glacial Basin Caves",
+                "Arctic Spires Caves",
+                "Iceberg Caves",
+                "Methane Ice Caves",
+            ],
+        }
+    }
+}
+
 #[derive(Clone, Deserialize)]
 pub struct Metadata {
     #[serde(default)]
     pub game_id: String,
+    #[serde(default)]
+    pub layers: Vec<LayerDefinition>,
     #[serde(default)]
     pub layer_names: Vec<String>,
     #[serde(default)]
@@ -21,14 +479,73 @@ pub struct Metadata {
     pub candidates: BTreeMap<String, Vec<Candidate>>,
 }
 impl Metadata {
-    pub fn is_below_zero(&self) -> bool {
-        self.game_id == "below-zero"
+    /// The game this data belongs to. Legacy data with no recorded id
+    /// is the original game; an unknown id is an error.
+    pub fn game(&self) -> Result<Game, String> {
+        Game::from_legacy_id(Some(&self.game_id))
     }
-    pub fn layer_name(&self, index: usize) -> &str {
-        self.layer_names
-            .get(index)
-            .map(String::as_str)
-            .unwrap_or_else(|| LAYER_NAMES.get(index).copied().unwrap_or("Map"))
+    /// Capabilities of the game this data belongs to. Unknown ids get
+    /// no features (fail closed); validation rejects them at load.
+    pub fn capabilities(&self) -> Capabilities {
+        self.game()
+            .map(Game::capabilities)
+            .unwrap_or(Capabilities::NONE)
+    }
+    /// Major-layer definitions for this data: the importer-supplied
+    /// ones when present, otherwise this game's own definitions with
+    /// any legacy recorded names. An unknown game gets generic
+    /// definitions with no biome tags — never another game's names.
+    pub fn layer_definitions(&self) -> Vec<LayerDefinition> {
+        if self.layers.len() == MapLayer::MAJOR.len() {
+            return self.layers.clone();
+        }
+        let mut definitions = match self.game() {
+            Ok(game) => game.layer_definitions(),
+            Err(_) => MapLayer::MAJOR
+                .into_iter()
+                .map(LayerDefinition::generic)
+                .collect(),
+        };
+        if self.layer_names.len() == MapLayer::MAJOR.len() {
+            for (definition, name) in definitions.iter_mut().zip(&self.layer_names) {
+                if !name.is_empty() {
+                    definition.name.clone_from(name);
+                }
+            }
+        }
+        definitions
+    }
+    pub fn layer_name(&self, layer: MapLayer) -> String {
+        if let Some(name) = layer.view_name() {
+            return name.to_owned();
+        }
+        self.layer_definitions()
+            .get(layer.index())
+            .map(|definition| definition.name.clone())
+            .unwrap_or_else(|| format!("Layer {}", layer.index()))
+    }
+    /// Major layer an authored biome tag belongs to, using only this
+    /// game's layer definitions.
+    pub fn cave_layer(&self, biome_name: &str) -> Option<MapLayer> {
+        self.layer_definitions()
+            .iter()
+            .position(|definition| definition.matches(biome_name))
+            .and_then(MapLayer::from_index)
+    }
+    /// Named small-cave groups: recorded names when present, else
+    /// this game's own list (never the other game's).
+    pub fn small_cave_names(&self) -> Vec<String> {
+        if !self.small_cave_names.is_empty() {
+            return self.small_cave_names.clone();
+        }
+        match self.game() {
+            Ok(game) => game
+                .small_cave_names()
+                .iter()
+                .map(|name| name.to_string())
+                .collect(),
+            Err(_) => Vec::new(),
+        }
     }
 }
 #[derive(Clone, Deserialize)]
@@ -150,6 +667,45 @@ pub fn eligible(candidate: &Candidate, slot: &Slot) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_layer_names_never_fall_back_to_subnautica() {
+        // A BZ import without recorded layer names must still label
+        // Crystal Caves correctly, not "Inactive Lava Zone".
+        let meta: Metadata = serde_json::from_value(serde_json::json!({
+            "game_id":"below-zero",
+            "width":2,"height":2,"world_size":4096.0,"origin":[0,0,0],"biomes":[],"types":[],"sources":[],"slot_biomes":{},"candidates":{}
+        })).unwrap();
+        assert_eq!(meta.layer_name(MapLayer::DeepCaves), "Crystal Caves");
+        assert_eq!(meta.layer_name(MapLayer::Land), "Land and ice");
+        assert_eq!(meta.small_cave_names()[0], "Arctic Kelp Caves");
+        // Importer-supplied definitions win over the built-in ones.
+        let supplied: Metadata = serde_json::from_value(serde_json::json!({
+            "game_id":"below-zero",
+            "layers":[
+                {"id":"land","name":"Ice","storage":"depth-islands.bin"},
+                {"id":"surface","name":"Sea","storage":"depth-surface.bin"},
+                {"id":"shallow-caves","name":"A","storage":"depth-jellyshroom.bin","biome_prefixes":["alpha"]},
+                {"id":"mid-caves","name":"B","storage":"depth-lost-river.bin"},
+                {"id":"deep-caves","name":"C","storage":"depth-ilz.bin"},
+                {"id":"deepest-caves","name":"D","storage":"depth-lava-lakes.bin"}
+            ],
+            "width":2,"height":2,"world_size":4096.0,"origin":[0,0,0],"biomes":[],"types":[],"sources":[],"slot_biomes":{},"candidates":{}
+        })).unwrap();
+        assert_eq!(supplied.layer_name(MapLayer::Land), "Ice");
+        assert_eq!(
+            supplied.cave_layer("AlphaCave"),
+            Some(MapLayer::ShallowCaves)
+        );
+        assert_eq!(supplied.cave_layer("CrystalCave"), None);
+        // Unknown game: generic labels, no tags.
+        let unknown: Metadata = serde_json::from_value(serde_json::json!({
+            "game_id":"unknown",
+            "width":2,"height":2,"world_size":4096.0,"origin":[0,0,0],"biomes":[],"types":[],"sources":[],"slot_biomes":{},"candidates":{}
+        })).unwrap();
+        assert_eq!(unknown.layer_name(MapLayer::DeepCaves), "Layer 4");
+        assert_eq!(unknown.cave_layer("CrystalCave"), None);
+        assert!(unknown.small_cave_names().is_empty());
+    }
     #[test]
     #[cfg_attr(
         not(feature = "game-data-tests"),
@@ -578,6 +1134,7 @@ mod biome_tests {
     fn shared_filters_remove_hidden_variants_from_biome_counts_and_selection_ids() {
         let meta = Metadata {
             game_id: String::new(),
+            layers: Vec::new(),
             layer_names: Vec::new(),
             small_cave_names: Vec::new(),
             width: 2,
@@ -821,49 +1378,11 @@ pub fn map_index(meta: &Metadata, x: f32, z: f32) -> Option<usize> {
     }
     Some((v * meta.height as f32) as usize * meta.width + (u * meta.width as f32) as usize)
 }
-pub const LAYER_NAMES: [&str; 6] = [
-    "Land",
-    "Surface",
-    "Jellyshroom caves",
-    "Lost River",
-    "Inactive Lava Zone",
-    "Lava Lakes",
-];
 #[derive(Deserialize)]
 pub struct CaveBatch {
     pub batch: [i32; 3],
     pub biome: String,
     pub layer: Option<String>,
-}
-pub fn cave_layer(name: &str) -> Option<usize> {
-    let name = name.to_lowercase();
-    if name.starts_with("fabricatorcav") {
-        Some(5)
-    } else if name.starts_with("crystalcave") {
-        Some(4)
-    } else if name.starts_with("lilypads_deep") || name.starts_with("deeplilypads") {
-        Some(3)
-    } else if name.starts_with("twistybridges_deep")
-        || name.starts_with("purplevents_deep")
-        || name.starts_with("methaneicecave")
-        || name.contains("jellyshroom")
-    {
-        Some(2)
-    } else if name.contains("lostriver") || name.contains("lost-river") {
-        Some(3)
-    } else if name.starts_with("ilz") || name.contains("inactivelava") {
-        Some(4)
-    } else if name.contains("lava-lakes")
-        || name.starts_with("lava")
-        || name.starts_with("alz")
-        || name.contains("activelava")
-        || name.starts_with("emperor")
-        || name.starts_with("prison")
-    {
-        Some(5)
-    } else {
-        None
-    }
 }
 pub fn batch_at(meta: &Metadata, pos: [f32; 3]) -> [i32; 3] {
     std::array::from_fn(|i| ((pos[i] - meta.origin[i]) / 160.0).floor() as i32)
@@ -874,17 +1393,21 @@ pub fn classify_layer(
     batches: &BTreeMap<[i32; 3], String>,
     pos: [f32; 3],
     slot_biome: Option<&str>,
-) -> usize {
-    if let Some(layer) = slot_biome.and_then(cave_layer) {
+) -> MapLayer {
+    if let Some(layer) = slot_biome.and_then(|name| meta.cave_layer(name)) {
         return layer;
     }
     if let Some(layer) = batches
         .get(&batch_at(meta, pos))
-        .and_then(|s| cave_layer(s))
+        .and_then(|name| meta.cave_layer(name))
     {
         return layer;
     }
-    if pos[1] > 0.1 { 0 } else { 1 }
+    if pos[1] > 0.1 {
+        MapLayer::Land
+    } else {
+        MapLayer::Surface
+    }
 }
 // Choose stable representatives for dense cells without modifying the underlying placements.
 pub fn stable_markers(
@@ -907,6 +1430,41 @@ pub fn stable_markers(
 }
 
 #[cfg(test)]
+mod capability_tests {
+    use super::*;
+    #[test]
+    fn unknown_game_id_fails_closed() {
+        assert!(Game::from_id("subnautica-2").is_err());
+        assert!(Game::from_id("").is_err());
+        // Legacy unlabelled data is the original game, and only that.
+        assert_eq!(Game::from_legacy_id(None), Ok(Game::Subnautica));
+        assert_eq!(Game::from_legacy_id(Some("")), Ok(Game::Subnautica));
+        assert!(Game::from_legacy_id(Some("below-zero-2")).is_err());
+        let meta: Metadata = serde_json::from_value(serde_json::json!({
+            "game_id":"unknown",
+            "width":2,"height":2,"world_size":4096.0,"origin":[0,0,0],"biomes":[],"types":[],"sources":[],"slot_biomes":{},"candidates":{}
+        })).unwrap();
+        assert!(meta.game().is_err());
+        assert_eq!(meta.capabilities(), Capabilities::NONE);
+    }
+    #[test]
+    fn capabilities_differ_per_game() {
+        let sn = Game::Subnautica.capabilities();
+        let bz = Game::BelowZero.capabilities();
+        assert!(sn.save_files && sn.map_3d && sn.object_renders && sn.scanner_terrain);
+        assert!(!bz.save_files && !bz.map_3d && !bz.object_renders && !bz.scanner_terrain);
+        assert!(Game::Subnautica.requires_file("aurora-shape.json"));
+        assert!(!Game::BelowZero.requires_file("aurora-shape.json"));
+        assert!(Game::BelowZero.requires_file("metadata.json"));
+        assert_eq!(
+            bz.deferred_features(),
+            ["save files", "3D world map", "Map object renders"]
+        );
+        assert!(sn.deferred_features().is_empty());
+    }
+}
+
+#[cfg(test)]
 mod layer_tests {
     use super::*;
     #[test]
@@ -915,17 +1473,26 @@ mod layer_tests {
             "game_id":"below-zero", "layer_names":["Land and ice","Surface","Deep biomes","Deep Lilypads","Crystal Caves","Fabricator Caverns"],
             "width":2,"height":2,"world_size":4096.0,"origin":[-2048,-3040,-2048],"biomes":[],"types":[],"sources":[],"slot_biomes":{},"candidates":{}
         })).unwrap();
-        assert!(meta.is_below_zero());
-        assert_eq!(meta.layer_name(4), "Crystal Caves");
+        assert_eq!(meta.game(), Ok(Game::BelowZero));
+        assert_eq!(meta.layer_name(MapLayer::DeepCaves), "Crystal Caves");
         let point = [100.0, -500.0, 100.0];
         let batches = BTreeMap::from([(batch_at(&meta, point), "CrystalCave_Inner".into())]);
-        assert_eq!(classify_layer(&meta, &batches, point, None), 4);
+        assert_eq!(
+            classify_layer(&meta, &batches, point, None),
+            MapLayer::DeepCaves
+        );
         assert_eq!(
             classify_layer(&meta, &batches, point, Some("FabricatorCavern_Ground")),
-            5
+            MapLayer::DeepestCaves
         );
-        assert_eq!(cave_layer("twistyBridges_Deep"), Some(2));
-        assert_eq!(cave_layer("lilyPads_Deep"), Some(3));
+        assert_eq!(
+            meta.cave_layer("twistyBridges_Deep"),
+            Some(MapLayer::ShallowCaves)
+        );
+        assert_eq!(meta.cave_layer("lilyPads_Deep"), Some(MapLayer::MidCaves));
+        // The other game's tags never classify here.
+        assert_eq!(meta.cave_layer("LostRiver_BonesField"), None);
+        assert_eq!(meta.cave_layer("ILZCorridor"), None);
     }
     #[test]
     #[cfg_attr(
@@ -939,14 +1506,20 @@ mod layer_tests {
         let meta: Metadata = serde_json::from_str(assets::text("metadata.json")).unwrap();
         let p = [0., -800., 0.];
         let batches = BTreeMap::from([(batch_at(&meta, p), "LostRiver_BonesField".into())]);
-        assert_eq!(classify_layer(&meta, &batches, p, None), 3);
-        assert_eq!(classify_layer(&meta, &batches, p, Some("ILZCorridor")), 4);
+        assert_eq!(classify_layer(&meta, &batches, p, None), MapLayer::MidCaves);
+        assert_eq!(
+            classify_layer(&meta, &batches, p, Some("ILZCorridor")),
+            MapLayer::DeepCaves
+        );
         assert_eq!(
             classify_layer(&meta, &BTreeMap::new(), [0., 12., 0.], None),
-            0
+            MapLayer::Land
         );
-        assert_eq!(cave_layer("JellyshroomCaves"), Some(2));
-        assert_eq!(cave_layer("LavaLakes"), Some(5));
+        assert_eq!(
+            meta.cave_layer("JellyshroomCaves"),
+            Some(MapLayer::ShallowCaves)
+        );
+        assert_eq!(meta.cave_layer("LavaLakes"), Some(MapLayer::DeepestCaves));
     }
     #[test]
     fn world_cells_keep_representatives_and_handle_negative_coordinates() {

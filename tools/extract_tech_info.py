@@ -10,9 +10,16 @@ These are serialized prefab defaults, not live-save current statistics.
 from pathlib import Path
 from game_layout import game_root, bundle_dir, find_bundle, dotnet
 import json, re, xml.etree.ElementTree as ET, collections, hashlib
+from dump_parse import dump_scalar, strip_json_comments
 
 BASE = Path(__file__).resolve().parents[1]
 ROOT = BASE
+
+
+def scalar(text, key):
+    return dump_scalar(text, key, floats=True)
+
+
 META = json.loads((BASE / "data/metadata.json").read_text(encoding="utf-8-sig"))
 GAME = game_root()
 ENUM = {
@@ -26,16 +33,10 @@ ENUM = {
 IDS = {v: k for k, v in ENUM.items()}
 
 
-def clean_json(s):
-    return re.sub(
-        r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/',
-        lambda m: "" if m[0].startswith(("//", "/*")) else m[0],
-        s,
-    )
 
 
 LANG = json.loads(
-    clean_json(
+    strip_json_comments(
         (GAME / "StreamingAssets/SNUnmanagedData/LanguageFiles/English.json").read_text(
             encoding="utf-8-sig"
         )
@@ -48,19 +49,6 @@ def name(v):
     return LANG.get(ENUM.get(int(v), str(v)), ENUM.get(int(v), str(v)))
 
 
-def scalar(s, k):
-    m = re.search(r"^\t(?:\w+) " + re.escape(k) + r" = (.*)$", s, re.M)
-    if not m:
-        return None
-    v = m[1]
-    if v in ("True", "False"):
-        return v == "True"
-    if v.startswith('"'):
-        return json.loads(v)
-    try:
-        return float(v) if any(c in v for c in ".eE") else int(v)
-    except:
-        return v
 
 
 def goid(s):

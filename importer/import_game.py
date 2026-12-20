@@ -7,7 +7,7 @@ after validation; failed/cancelled imports retain the last complete dataset.
 """
 
 from __future__ import annotations
-import argparse, copy, re, array, concurrent.futures, hashlib, json, math, os, shutil, signal, struct, subprocess, sys, time, uuid, threading
+import argparse, ast, copy, re, array, concurrent.futures, hashlib, json, math, os, shutil, signal, struct, subprocess, sys, time, uuid, threading
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -18,6 +18,8 @@ from timing import Timing, format_duration, format_elapsed
 HERE = Path(__file__).resolve().parent
 APP = HERE.parent
 sys.path.insert(0, str(APP / "tools"))
+import cache_key
+from game_profile import legacy_profile, profile_for_game_root, profile_for_id
 SCHEMA_VERSION = 1
 REQUIRED_FILES = [
     "metadata.json",
@@ -88,20 +90,15 @@ def material_sampling_summary(report, tile_reports=()):
     )
 
 
-def required_files(identity="subnautica"):
-    original_only = {
-        "lifepod-start-mask.bin",
-        "aurora-shape.json",
-        "aurora-hazards.json",
-        "sea-treader-paths.json",
-        "mvb-placement.json",
-        "mvb-placement-mask.bin",
-    }
-    return [
-        name
-        for name in REQUIRED_FILES
-        if identity != "below-zero" or name not in original_only
-    ]
+def required_files(profile):
+    """Files a complete import of this game must produce.
+
+    `profile` is required (a GameProfile or recorded id): a missing
+    identity must never silently mean the original game.
+    """
+    if isinstance(profile, str):
+        profile = profile_for_id(profile)
+    return [name for name in REQUIRED_FILES if profile.requires_file(name)]
 
 
 REFERENCE_TYPES = "Warper,WarperSpawner,WarperMeleeAttack,WarperLastTarget,WarpBall,Base,BaseHullStrength,SolarPanel,ThermalPlant,BaseBioReactor,BaseNuclearReactor,KnownTech,PDAEncyclopedia,PDAScanner,Knife,HeatBlade,StasisRifle,RepulsionCannon,PropulsionCannon,PowerSource"
@@ -135,17 +132,7 @@ def emit(event="progress", **values):
 
 
 def game_id(root):
-    worlds = root / "StreamingAssets/SNUnmanagedData"
-    found = [
-        name
-        for name, folder in (("subnautica", "Build18"), ("below-zero", "Expansion"))
-        if (worlds / folder / "biomeMap.bin").is_file()
-    ]
-    if len(found) != 1:
-        raise ValueError(
-            "Expected exactly one supported game world (Build18 or Expansion)."
-        )
-    return found[0]
+    return profile_for_game_root(root).id
 
 
 # Accept the selected installation layout, then use one normalized root throughout extraction.
@@ -178,7 +165,7 @@ def normalize_game(selected: Path):
             valid.append(root)
     if len(valid) != 1:
         raise ValueError(
-            "Select the Subnautica game folder, its *_Data directory, or the macOS app containing Managed, resources.assets and StreamingAssets. This importer supports managed/Addressables game layouts; found "
+            "Select the game folder, its *_Data directory, or the macOS app containing Managed, resources.assets and StreamingAssets. This importer supports managed/Addressables game layouts; found "
             + str(len(valid))
             + " matching directories."
         )
@@ -487,15 +474,51 @@ def validate_terrain_colours(data, workers=None):
     return {"vertices": vertices, "materials": len(materials)}
 
 
+def validate_extraction_report(data):
+    """Reject a world decode that dropped files, if its report is present.
+
+    extract_world.py already fails the stage on any per-file error; this
+    is the publish-side completeness gate for a report restored from the
+    section cache or left by an older importer. A missing report is not
+    an error here (addon publish trees do not carry it), because the
+    stage exit code is the primary gate.
+    """
+    path = data / "extraction-report.json"
+    if not path.is_file():
+        return
+    report = json.loads(path.read_text(encoding="utf-8-sig"))
+    errors = report.get("errors") or []
+    if errors:
+        shown = "; ".join(f"{src}: {error}" for src, error in errors[:5])
+        raise ValueError(
+            f"World decode failed for {len(errors)} files; refusing to "
+            f"publish a partial map. First failures: {shown}"
+        )
+    files = report.get("files")
+    if isinstance(files, int):
+        stats = report.get("stats") or {}
+        decoded = sum(
+            value
+            for key, value in stats.items()
+            if key.endswith("_ok") and isinstance(value, int)
+        )
+        if decoded != files:
+            raise ValueError(
+                f"World decode accounted for {decoded} of {files} files; "
+                "refusing to publish a partial map"
+            )
+
+
 # Validate a staged cache before activation; partially generated data must never replace the live cache.
 def validate_data(data: Path):
     metadata = sections.read(data, "metadata.json", {})
-    required = required_files(metadata.get("game_id", "subnautica"))
+    required = required_files(legacy_profile(metadata.get("game_id")))
     missing = [name for name in required if not (data / name).is_file()]
     if missing:
         raise ValueError(
             "Import did not generate required files: " + ", ".join(missing)
         )
+    validate_extraction_report(data)
     if (data / "mesh3d").exists():
         validate_view_mesh(data / "mesh3d")
     meta = json.loads((data / "metadata.json").read_text(encoding="utf-8-sig"))
@@ -519,6 +542,13 @@ def validate_data(data: Path):
         data / "slots.bin"
     ).stat().st_size % 28:
         raise ValueError("Truncated object/slot records")
+    if not (data / "objects.bin").stat().st_size or not (
+        data / "slots.bin"
+    ).stat().st_size:
+        raise ValueError(
+            "World decode produced no placed objects or slots; "
+            "refusing to publish an empty map"
+        )
     types = len(meta["types"])
     sources = len(meta["sources"])
     for x, y, z, entity, source in struct.iter_unpack(
@@ -630,6 +660,24 @@ def validate_base_planner(data):
     doc = json.loads((data / "base-planner.json").read_text(encoding="utf-8-sig"))
     if doc.get("schema_version") != 1 or not doc.get("pieces"):
         raise ValueError("Invalid base-planner catalog")
+    # Same contract as tools/base_planner_rules.validate_rules: empty
+    # rules would silently zero every placement/power total.
+    rules = doc.get("rules")
+    integrity = rules.get("integrity") if isinstance(rules, dict) else None
+    energy = rules.get("energy") if isinstance(rules, dict) else None
+    if (
+        not isinstance(rules, dict)
+        or rules.get("schema_version") != 1
+        or not isinstance(integrity, dict)
+        or not integrity.get("cell")
+        or not integrity.get("face")
+        or not isinstance(energy, dict)
+        or not energy
+    ):
+        raise ValueError(
+            "Base planner rules are empty or incomplete; refusing to "
+            "publish a catalog without placement/power rules"
+        )
     checked = set()
     checked_images = set()
 
@@ -878,18 +926,308 @@ def _link_entry(source, destination, copy=False):
                 shutil.copy2(source, destination)
 
 
-def _code_fingerprint():
-    """Hash importer/tool sources so code changes invalidate section caches."""
-    digest = hashlib.sha256()
-    roots = [HERE, APP / "tools"]
-    for root in roots:
-        for path in sorted(root.rglob("*")):
-            if path.is_file() and path.suffix in (".py", ".cs", ".cpp", ".json"):
-                if "__pycache__" in path.parts or path.name.startswith("test_"):
-                    continue
-                digest.update(path.relative_to(APP).as_posix().encode())
-                digest.update(path.read_bytes())
-    return digest.hexdigest()
+# Per-section cache recipe: the stage methods that produce the data,
+# the game-input groups those methods actually read, the helper
+# binaries they run, catalog files they consult, and the upstream
+# section outputs they join against.  Tool files are not listed here:
+# they are discovered from the stage methods' string literals and the
+# tools' own import closure, so adding a tool to a stage keys it
+# automatically.  Editing one tool invalidates only the sections whose
+# closure contains it; upgrading a bundled binary invalidates only the
+# sections that run it.
+_STAGE_SPECS = {
+    "map": {
+        "methods": ["map_data"],
+        "inputs": ["managed", "scene", "bundles", "catalog", "world", "language"],
+        "binaries": ["assetstudio", "schema_probe", "terrain_probe", "rasterizers"],
+        "catalogs": ["data-sections.json", "map-import-options.json"],
+        "importer_modules": ["data_sections.py", "terrain_cache.py", "map_profiles.py"],
+        "depends": [],
+    },
+    "terrain-colours-materials": {
+        "methods": ["terrain_colour_materials"],
+        "inputs": ["managed", "scene", "bundles", "catalog"],
+        "binaries": ["assetstudio", "schema_probe", "terrain_probe"],
+        "catalogs": [],
+        "importer_modules": ["data_sections.py"],
+        "depends": [],
+    },
+    "encyclopedia": {
+        "methods": ["encyclopedia"],
+        "inputs": ["managed", "scene", "bundles", "language"],
+        "binaries": ["assetstudio", "schema_probe"],
+        "catalogs": [],
+        "importer_modules": ["data_sections.py"],
+        "depends": [],
+    },
+    "recipes": {
+        "methods": ["recipes"],
+        "inputs": ["managed", "scene", "bundles", "catalog", "language"],
+        "binaries": ["assetstudio", "schema_probe"],
+        "catalogs": [],
+        "importer_modules": ["data_sections.py"],
+        "depends": [],
+    },
+    "events": {
+        "methods": ["events"],
+        "inputs": ["managed", "scene", "bundles", "language", "audio"],
+        "binaries": ["assetstudio", "schema_probe", "fmod"],
+        "catalogs": [],
+        "importer_modules": ["data_sections.py"],
+        "depends": [],
+    },
+    "base-planner": {
+        "methods": ["base_planner"],
+        "inputs": ["managed", "scene", "bundles", "catalog", "world", "language"],
+        "binaries": ["assetstudio", "schema_probe"],
+        "catalogs": [],
+        # Reads the previously published dataset, not this import's
+        # build tree, when run as part of a full import.
+        "depends": [
+            ("output", "encyclopedia-prefab-data.json"),
+            ("output", "crafting-icons.json"),
+            ("output", "events.json"),
+        ],
+        "importer_modules": ["data_sections.py"],
+    },
+    "encyclopedia-reference": {
+        "methods": ["encyclopedia_reference"],
+        "inputs": ["managed", "scene", "bundles", "catalog", "world"],
+        "binaries": ["assetstudio", "schema_probe"],
+        "catalogs": [],
+        "importer_modules": ["data_sections.py"],
+        "depends": [
+            ("data", "encyclopedia.json"),
+            ("data", "metadata.json"),
+            ("data", "tech-info.json"),
+            ("data", "recipes.json"),
+            ("data", "events.json"),
+        ],
+    },
+    "planning": {
+        "methods": ["planning"],
+        "inputs": ["managed", "scene", "bundles", "language"],
+        "binaries": ["assetstudio", "schema_probe"],
+        "catalogs": [],
+        "importer_modules": ["data_sections.py"],
+        "depends": [("data", "overlay-sites.json"), ("data", "events.json")],
+    },
+    "field-guide": {
+        "methods": ["field_guide"],
+        "inputs": ["managed", "scene"],
+        "binaries": ["assetstudio", "schema_probe"],
+        "catalogs": [],
+        "importer_modules": ["data_sections.py"],
+        "depends": [
+            ("data", "encyclopedia-prefab-data.json"),
+            ("data", "planning.json"),
+            ("data", "recipes.json"),
+            ("data", "metadata.json"),
+        ],
+    },
+}
+
+_NATIVE_HELPERS = {
+    "build_view_mesh",
+    "raster_mesh_depth",
+    "raster_cave_intervals",
+    "build_small_caves",
+}
+
+
+def _source_groups(game, bundles, identity):
+    """Game inputs grouped by what stages actually read.
+
+    Identities are relative to the game root: moving the install does
+    not invalidate anything, while a game update touching only world
+    files, only resources.assets, only Managed DLLs or only the
+    Addressables catalog invalidates exactly the sections reading that
+    group.  Large files are stat-identified; the catalog, language
+    file, prefab database and main assembly are content-hashed.
+    """
+    game, bundles = Path(game), Path(bundles)
+    unmanaged = game / "StreamingAssets/SNUnmanagedData"
+    return {
+        "identity": identity,
+        "managed": [
+            cache_key.stat_identity(path, "Managed/" + path.name)
+            for path in sorted((game / "Managed").glob("*.dll"))
+        ]
+        + [
+            [
+                "Managed/Assembly-CSharp.dll#sha256",
+                cache_key.file_digest(game / "Managed/Assembly-CSharp.dll"),
+            ]
+        ],
+        "scene": [
+            cache_key.stat_identity(path, path.name)
+            for pattern in ("*.assets", "*.assets.resS", "*.resS", "*.resource")
+            for path in sorted(game.glob(pattern))
+        ],
+        "bundles": [bundles.name]
+        + [
+            cache_key.stat_identity(path, path.name)
+            for path in sorted(bundles.glob("*.bundle"))
+        ],
+        "catalog": [
+            [name, cache_key.file_digest(game / "StreamingAssets/aa" / name)]
+            for name in ("catalog.json", "catalog.bin")
+            if (game / "StreamingAssets/aa" / name).is_file()
+        ],
+        "world": cache_key.tree_stat_identity(
+            unmanaged,
+            include=lambda relative: not relative.startswith("LanguageFiles/"),
+        )
+        + [
+            [
+                "prefabs.db#sha256",
+                cache_key.file_digest(unmanaged / "prefabs.db"),
+            ]
+        ],
+        "language": [
+            [
+                "LanguageFiles/English.json#sha256",
+                cache_key.file_digest(
+                    unmanaged / "LanguageFiles/English.json"
+                ),
+            ]
+        ],
+        "audio": [
+            cache_key.stat_identity(
+                path, path.relative_to(game / "StreamingAssets").as_posix()
+            )
+            for path in sorted((game / "StreamingAssets").rglob("*.bank"))
+        ],
+    }
+
+
+_importer_code_memo = {}
+
+
+def _importer_code():
+    """Function/assign source segments of this module, by name."""
+    stat = Path(__file__).stat()
+    memo_key = (stat.st_size, stat.st_mtime_ns)
+    if memo_key in _importer_code_memo:
+        return _importer_code_memo[memo_key]
+    source = Path(__file__).read_text(encoding="utf-8-sig")
+    tree = ast.parse(source)
+    functions, assigns, imports = {}, {}, []
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            imports.append(ast.get_source_segment(source, node))
+        elif isinstance(node, ast.FunctionDef):
+            functions[node.name] = node
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    assigns[target.id] = node
+        elif isinstance(node, ast.ClassDef) and node.name == "Importer":
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef):
+                    functions[item.name] = item
+    result = (source, functions, assigns, imports)
+    _importer_code_memo.clear()
+    _importer_code_memo[memo_key] = result
+    return result
+
+
+def _stage_code_digest(name, spec, identity="subnautica"):
+    """Digest of the importer methods and tools producing a section.
+
+    The method closure follows ``self.<method>()`` and bare function
+    calls from the stage entry points (plus shared setup: ``__init__``
+    decides the environment every section runs in, and the cache
+    machinery itself decides the entry format), collects the tool
+    files those methods name, and expands each tool through its
+    sibling-import closure.  Editing an unrelated stage method or
+    tool therefore leaves this section cached.  ``execute`` is not
+    shared: it names every stage, and the entries/options it passes
+    are already fingerprint payload.
+    """
+    source, functions, assigns, imports = _importer_code()
+    # _STAGE_SPECS is hashed per-section via the payload, not whole:
+    # editing another section's recipe must not invalidate this one.
+    skip_assigns = {"_STAGE_SPECS"}
+    seen, pending, segments, tool_names = set(), [], [], set()
+    for entry in [
+        "__init__",
+        "cached_stage",
+        "_cached_stage",
+        "_stage_fingerprint",
+        *spec["methods"],
+    ]:
+        if entry in functions:
+            pending.append(entry)
+    while pending:
+        current = pending.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        node = functions[current]
+        segments.append(ast.get_source_segment(source, node) or current)
+        for child in ast.walk(node):
+            if isinstance(child, ast.Call):
+                # Only actual calls: a variable named ``main`` or
+                # ``events`` must not pull in the like-named method,
+                # and ``self.build`` is a property, not a stage.
+                func = child.func
+                if isinstance(func, ast.Name) and func.id in functions:
+                    if func.id not in seen:
+                        pending.append(func.id)
+                elif (
+                    isinstance(func, ast.Attribute)
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id == "self"
+                    and func.attr in functions
+                    and func.attr not in seen
+                ):
+                    pending.append(func.attr)
+            elif isinstance(child, ast.Name):
+                if child.id in assigns and child.id not in skip_assigns:
+                    segments.append(
+                        ast.get_source_segment(source, assigns[child.id]) or ""
+                    )
+            elif isinstance(child, ast.ImportFrom) and child.module:
+                module = child.module.split(".")[0] + ".py"
+                if (APP / "tools" / module).is_file():
+                    tool_names.add(module)
+            elif isinstance(child, ast.Constant) and isinstance(child.value, str):
+                if Path(child.value).suffix in (".py", ".cpp", ".h"):
+                    tool_names.add(Path(child.value).name)
+                elif child.value in _NATIVE_HELPERS:
+                    tool_names.add(child.value + ".cpp")
+    tools = [APP / "tools" / tool for tool in sorted(tool_names)]
+    importer_modules = [HERE / module for module in spec["importer_modules"]]
+    # Narrower-than-whole-file exclusions, so one edit invalidates only
+    # sections it can affect:
+    # - import_game.py itself (map_profiles imports three helpers from
+    #   it): this module is hashed above as reachable method segments,
+    #   never whole, or every tool literal in it joins every closure.
+    # - extract_event_audio.py: named by the shared binary-fingerprint
+    #   machinery for the FMOD library lookup, but only sections whose
+    #   spec runs FMOD (events) execute it.
+    # - below_zero_reference.py: shared helpers branch on it only for
+    #   Below Zero; a Subnautica section never runs it (or the
+    #   encyclopedia-prefab/recipe tools it imports).
+    exclude = {"import_game.py"}
+    if "fmod" not in spec["binaries"]:
+        exclude.add("extract_event_audio.py")
+    if identity != "below-zero":
+        exclude.add("below_zero_reference.py")
+    files, third_party = cache_key.code_closure(
+        [*tools, *importer_modules],
+        search_dirs=[APP / "tools", HERE],
+        exclude=exclude,
+    )
+    return cache_key.payload_digest(
+        {
+            "imports": imports,
+            "methods": sorted(segments),
+            "files": [[path.name, cache_key.file_digest(path)] for path in files],
+            "runtime": cache_key.runtime_identity(third_party),
+        }
+    )
 
 
 class Importer:
@@ -931,6 +1269,31 @@ class Importer:
         if threading.current_thread() is threading.main_thread():
             self.__dict__["_build"] = value
 
+    @property
+    def profile(self):
+        # Fail closed: an importer without a resolved game profile
+        # must not quietly behave as Subnautica.
+        try:
+            return self.__dict__["_profile"]
+        except KeyError:
+            raise ValueError(
+                "Importer game profile has not been resolved"
+            ) from None
+
+    @profile.setter
+    def profile(self, value):
+        self.__dict__["_profile"] = (
+            profile_for_id(value) if isinstance(value, str) else value
+        )
+
+    @property
+    def identity(self):
+        return self.profile.id
+
+    @identity.setter
+    def identity(self, value):
+        self.profile = value
+
     def __init__(self, args):
         self.args = args
         self.game, self.bundles = normalize_game(args.game)
@@ -945,20 +1308,23 @@ class Importer:
                 + ". Switch games at the top of Atlas."
             )
         self.identity = identity
-        if identity == "below-zero":
-            # Below Zero has no Mini2 scanner meshes; the CLI default is
-            # mini2, so force the full-terrain path instead of failing
-            # later looking for world-mesh bundles that do not exist.
+        if not self.profile.scanner_terrain:
+            # No Mini2 scanner meshes; the CLI default is mini2, so
+            # force the full-terrain path instead of failing later
+            # looking for world-mesh bundles that do not exist.
             args.terrain_source = "full"
+        if self.profile.terrain_probe_subdir:
             helper = (
                 getattr(args, "terrain_probe", None)
                 or HERE / "TerrainProbe/published/TerrainProbe.dll"
             )
-            if helper.parent.name != "below-zero":
-                args.terrain_probe = helper.parent / "below-zero/TerrainProbe.dll"
+            if helper.parent.name != self.profile.terrain_probe_subdir:
+                args.terrain_probe = (
+                    helper.parent / self.profile.terrain_probe_subdir / "TerrainProbe.dll"
+                )
         self.output = args.output.expanduser().resolve()
         existing = sections.read(self.output, "manifest.json", {})
-        if existing and existing.get("game_id", "subnautica") != identity:
+        if existing and legacy_profile(existing.get("game_id")).id != identity:
             raise ValueError(
                 "Cannot replace another game's data. Choose the matching Atlas game profile."
             )
@@ -986,26 +1352,28 @@ class Importer:
                 stage="Preparing import", message=message, progress=None
             ),
         )
-        # Reuse exports only for the same game inputs; mixing versions would corrupt cross-file identifiers.
-        fingerprint = {
-            "game": str(self.game),
-            "assembly": hashlib.sha256(
-                (self.game / "Managed/Assembly-CSharp.dll").read_bytes()
-            ).hexdigest(),
-            "prefabs": hashlib.sha256(
-                (self.game / "StreamingAssets/SNUnmanagedData/prefabs.db").read_bytes()
-            ).hexdigest(),
-            "bundles": [
-                (p.name, p.stat().st_size, p.stat().st_mtime_ns)
-                for p in sorted(self.bundles.glob("*.bundle"))
-            ],
-        }
-        token = json.dumps(fingerprint, sort_keys=True)
+        # Game inputs grouped by reader (see _source_groups).  The
+        # token carries no absolute path, so moving the install keeps
+        # every cache.  Retained work is exactly the keyed caches, so
+        # an input change no longer wipes the build tree: each section
+        # and sub-cache fingerprint decides what it must rebuild.
+        # Only a different game, or a pre-grouping token whose caches
+        # were keyed without these inputs, starts cold.
+        self.source_groups = _source_groups(self.game, self.bundles, identity)
+        token = json.dumps(self.source_groups, sort_keys=True)
         self.source_token = token
         marker = self.scratch / "source-fingerprint.json"
         self.build = self.scratch / "build"
+        previous = None
+        if marker.exists():
+            try:
+                previous = json.loads(marker.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                previous = None
         if self.build.exists() and (
-            not marker.exists() or marker.read_text(encoding="utf-8-sig") != token
+            not isinstance(previous, dict)
+            or previous.get("identity") != identity
+            or "managed" not in previous
         ):
             shutil.rmtree(self.build)
         marker.write_text(token, encoding="utf-8")
@@ -1036,7 +1404,7 @@ class Importer:
         self.rasterizers = {}
         from script_progress import ScriptProgress, plan
 
-        self.script_progress = ScriptProgress(plan(args), emit)
+        self.script_progress = ScriptProgress(plan(args, self.profile), emit)
         self.timing = Timing()
 
     def _timing(self):
@@ -1351,7 +1719,7 @@ class Importer:
             cache = getattr(self, "_export_cache", None)
             if cache is not None:
                 return cache
-            from asset_export_cache import ExportCache, managed_fingerprint
+            from asset_export_cache import ExportCache
 
             cache = ExportCache(
                 self.__dict__.get("_build", self.build)
@@ -1362,7 +1730,6 @@ class Importer:
                 runner=lambda command: self.run(
                     command, label="Reading game assets"
                 ),
-                extra_fingerprint=managed_fingerprint(self.game / "Managed"),
                 # The progress/cancel runner shares one log and stage;
                 # batched chunks still collapse dozens of processes into one.
                 workers=1,
@@ -1477,30 +1844,40 @@ class Importer:
         # Every SchemaProbe run rescans the whole assembly (enums, hierarchy,
         # IL grant scan, FMOD binding), so request the union of types once
         # and reuse the evidence for later stages in the same import.
-        below_zero = getattr(self, "identity", "subnautica") == "below-zero"
+        profile = self.profile
         requested = []
         if events:
-            requested += (
-                EVENT_TYPES.replace(",IntroLifepodDirector", "")
-                if below_zero
-                else EVENT_TYPES
-            ).split(",")
+            requested += [
+                t
+                for t in EVENT_TYPES.split(",")
+                if t not in profile.schema_excluded_event_types
+            ]
         if reference:
             requested += [
                 t
                 for t in REFERENCE_TYPES.split(",")
-                if not below_zero
-                or t not in {"WarperMeleeAttack", "WarperLastTarget"}
+                if t not in profile.schema_excluded_reference_types
             ]
         if types:
             requested += types.split(",") if isinstance(types, str) else list(types)
         requested = list(dict.fromkeys(filter(None, requested)))
         evidence = self.build / "evidence"
         assembly = self.game / "Managed/Assembly-CSharp.dll"
-        fingerprint = [
-            assembly.stat().st_size,
-            assembly.stat().st_mtime_ns,
-        ]
+        # Evidence depends on every Managed assembly the probe reads
+        # and on the probe binary itself, not just Assembly-CSharp's
+        # stat: a probe upgrade must not serve stale schema dumps.
+        groups = getattr(self, "source_groups", None) or _source_groups(
+            self.game, self.bundles, self.identity
+        )
+        fingerprint = cache_key.payload_digest(
+            {
+                "managed": groups.get("managed"),
+                "schema_probe": self._binary_fingerprints(["schema_probe"]),
+                "dotnet": cache_key.dotnet_identity(
+                    getattr(getattr(self, "args", None), "dotnet", None)
+                ),
+            }
+        )
         marker = evidence / "schema-types.json"
         done = []
         if marker.is_file():
@@ -1545,14 +1922,14 @@ class Importer:
         )
 
     def reference_main(self):
-        if getattr(self, "identity", "subnautica") != "below-zero":
+        if not self.profile.pointer_reference:
             return self.bundle("main.unity_")
         from below_zero_reference import stage_main
 
         return stage_main(self.game, self.build / "work/main-bundles")
 
     def select_pda(self, folder):
-        if getattr(self, "identity", "subnautica") == "below-zero":
+        if self.profile.pointer_reference:
             from below_zero_reference import select_current_pda
 
             select_current_pda(folder)
@@ -1576,7 +1953,7 @@ class Importer:
             shutil.copy2(candidates[0], target)
 
     def world_profile(self):
-        if getattr(self, "identity", "subnautica") != "below-zero":
+        if not self.profile.pointer_reference:
             return
         helper = (
             self.args.schema_probe or HERE / "SchemaProbe/published/SchemaProbe.dll"
@@ -1830,20 +2207,143 @@ class Importer:
         if cache:
             cache.store()
 
-    def _stage_fingerprint(self, name, extra=None):
+    def _binary_fingerprints(self, kinds):
+        """Digests of the helper binaries a section runs.
+
+        Memoised per importer: parallel sections fingerprint the same
+        AssetStudio directory, and content-hashing it once per section
+        would waste the time the cache saves.
+        """
+        with self.__dict__.setdefault("_binary_fp_lock", threading.Lock()):
+            memo = self.__dict__.setdefault("_binary_fp", {})
+            result = {}
+            for kind in kinds:
+                if kind not in memo:
+                    memo[kind] = self._binary_fingerprint(kind)
+                result[kind] = memo[kind]
+            return result
+
+    def _binary_fingerprint(self, kind):
+        args = getattr(self, "args", None)
+        if kind == "assetstudio":
+            return cache_key.binary_digest(getattr(args, "assetstudio", None))
+        if kind == "schema_probe":
+            return cache_key.binary_digest(
+                getattr(args, "schema_probe", None)
+                or HERE / "SchemaProbe/published/SchemaProbe.dll"
+            )
+        if kind == "terrain_probe":
+            return cache_key.binary_digest(
+                getattr(args, "terrain_probe", None)
+                or HERE / "TerrainProbe/published/TerrainProbe.dll"
+            )
+        if kind == "rasterizers":
+            folder = getattr(args, "rasterizers", None)
+            if folder:
+                suffix = ".exe" if os.name == "nt" else ""
+                return {
+                    name: cache_key.file_digest(Path(folder) / (name + suffix))
+                    for name in sorted(_NATIVE_HELPERS)
+                }
+            # Compiled from the .cpp/.h sources already in the code
+            # closure; the compiler identity is the remaining input.
+            compiler = shutil.which("clang++") or shutil.which("g++") or shutil.which("c++")
+            return {"compiler": cache_key.stat_identity(compiler) if compiler else None}
+        if kind == "fmod":
+            try:
+                from extract_event_audio import library
+
+                found = library(getattr(self, "game", None))
+            except Exception:  # noqa: BLE001 - unavailable is a fingerprint state
+                return None
+            return cache_key.stat_identity(found)
+        return None
+
+    def stage_code_digest(self, name, spec=None):
+        """Memoised per-section code digest (see _stage_code_digest)."""
+        spec = spec or _STAGE_SPECS[name]
+        identity = getattr(self, "identity", "subnautica")
         with self.__dict__.setdefault("_code_fp_lock", threading.Lock()):
-            if not hasattr(self, "_code_fp"):
-                self._code_fp = _code_fingerprint()
+            memo = self.__dict__.setdefault("_stage_code_fp", {})
+            key = (name, identity)
+            if key not in memo:
+                memo[key] = _stage_code_digest(name, spec, identity)
+            return memo[key]
+
+    def _stage_fingerprint(self, name, extra=None, entries=None):
+        """Fingerprint one section: its code, binaries, catalogs, inputs.
+
+        Unknown stage names fall back to every input group and binary,
+        so a new cached stage is safe before it gets a spec entry.
+        Upstream section outputs the stage joins against are hashed as
+        they stand when the stage starts; in a full import the
+        producing sections have already restored or rebuilt them.
+        """
+        spec = _STAGE_SPECS.get(
+            name,
+            {
+                "methods": [],
+                "inputs": [
+                    "managed", "scene", "bundles", "catalog",
+                    "world", "language", "audio",
+                ],
+                "binaries": [
+                    "assetstudio", "schema_probe", "terrain_probe",
+                    "rasterizers", "fmod",
+                ],
+                "catalogs": ["data-sections.json", "map-import-options.json"],
+                "importer_modules": ["data_sections.py"],
+                "depends": [],
+            },
+        )
+        code = self.stage_code_digest(name, spec)
+        groups = getattr(self, "source_groups", None)
+        if groups is None:
+            game = getattr(self, "game", None)
+            bundles = getattr(self, "bundles", None)
+            if game is None or bundles is None:
+                # Bare stand-in importer (unit tests, tooling): no game
+                # inputs to key, code/binaries/catalogs still are.
+                groups = {}
+            else:
+                profile = getattr(self, "profile", None)
+                groups = _source_groups(
+                    game, bundles, profile.id if profile else "subnautica"
+                )
+            self.source_groups = groups
+        depends = {}
+        for root, entry in spec["depends"]:
+            base = self.build / "data" if root == "data" else self.output
+            path = base / entry
+            if not path.exists() and root == "data":
+                path = self.output / entry
+            depends[entry] = (
+                cache_key.file_digest(path)
+                if path.is_file()
+                else cache_key.payload_digest(_entry_signature(path))
+                if path.is_dir()
+                else None
+            )
         payload = {
             "stage": name,
-            "source": getattr(self, "source_token", ""),
-            "identity": getattr(self, "identity", "subnautica"),
-            "code": self._code_fp,
+            "spec": spec,
+            "identity": self.identity,
+            "code": code,
+            "cache_key": cache_key.file_digest(APP / "tools/cache_key.py"),
+            "binaries": self._binary_fingerprints(spec["binaries"]),
+            "dotnet": cache_key.dotnet_identity(
+                getattr(getattr(self, "args", None), "dotnet", None)
+            ),
+            "catalogs": {
+                catalog: cache_key.file_digest(APP / "distribution" / catalog)
+                for catalog in spec["catalogs"]
+            },
+            "inputs": {group: groups.get(group) for group in spec["inputs"]},
+            "depends": depends,
+            "entries": sorted(entries) if entries else None,
             "extra": extra or {},
         }
-        return hashlib.sha256(
-            json.dumps(payload, sort_keys=True, default=str).encode()
-        ).hexdigest()
+        return cache_key.payload_digest(payload)
 
     STAGE_LABELS = {
         "map": "Map",
@@ -1880,11 +2380,12 @@ class Importer:
 
         Outputs are the top-level data entries the stage created or changed;
         they are hardlinked into work/section-cache (retained by cleanup)
-        keyed by game fingerprint + importer/tool code + stage arguments.
-        Any relevant change therefore re-runs the stage. Restoring unlinks
+        keyed by the section's own code, binaries, catalogs and actual
+        inputs (see _STAGE_SPECS).  Any relevant change therefore
+        re-runs the stage, and only that stage.  Restoring unlinks
         existing entries first so cached inodes are never written through.
         """
-        fingerprint = self._stage_fingerprint(name, extra)
+        fingerprint = self._stage_fingerprint(name, extra, entries=entries)
         cache = self.build / "work/section-cache" / name
         record = cache / "fingerprint.json"
         data = self.build / "data"
@@ -1894,15 +2395,15 @@ class Importer:
                 saved = json.loads(record.read_text(encoding="utf-8-sig"))
             except (OSError, ValueError):
                 saved = {}
-            entries = saved.get("entries", {})
+            saved_entries = saved.get("entries", {})
             if saved.get("fingerprint") == fingerprint and all(
                 (cache / "files" / entry).exists()
                 and [list(part) for part in _entry_signature(cache / "files" / entry)]
                 == signature
-                for entry, signature in entries.items()
+                for entry, signature in saved_entries.items()
             ):
                 self.step("Reusing cached " + name + " data")
-                for entry in entries:
+                for entry in saved_entries:
                     destination = data / entry
                     if destination.is_dir():
                         shutil.rmtree(destination)
@@ -2156,7 +2657,7 @@ class Importer:
         meta = json.loads(
             (self.build / "data/metadata.json").read_text(encoding="utf-8-sig")
         )
-        below_zero = getattr(self, "identity", "subnautica") == "below-zero"
+        pointer_reference = self.profile.pointer_reference
         stems = {"precursor_dgrabandonedbase_key", "precursorkey_orange"}
         for entity in meta["types"]:
             prefab = entity["prefab"]
@@ -2169,7 +2670,7 @@ class Importer:
                 or "_pda" in stem
             ):
                 stems.add(stem)
-            if below_zero:
+            if pointer_reference:
                 if re.fullmatch(r"shipwreck[123]", stem) or stem.startswith(
                     ("base_researchbase_", "precursorsanctuary")
                 ):
@@ -2196,7 +2697,7 @@ class Importer:
         still get their dump. The dedicated tablet export stays after
         the overlay branch: both can target the same poi-targets folder.
         """
-        subnautica = getattr(self, "identity", "subnautica") == "subnautica"
+        ion_augmentation = self.profile.ion_cube_augmentation
 
         def overlay():
             self.tool(
@@ -2229,11 +2730,11 @@ class Importer:
             ("catalog-capabilities", capabilities),
             ("catalog-drillables", self._tech_drillables),
         ]
-        if subnautica:
+        if ion_augmentation:
             branches.append(("catalog-ion", ion))
         self.parallel_stages(branches)
         # Dedicated orange-tablet target.
-        if subnautica:
+        if ion_augmentation:
             target = self.bundle("precursor_dgrabandonedbase_key.prefab_")
             self.asset(
                 target,
@@ -2355,7 +2856,7 @@ class Importer:
             "--export-asset-list",
             "xml",
         )
-        if getattr(self, "identity", "subnautica") == "below-zero":
+        if self.profile.pointer_reference:
             helper = (
                 self.args.schema_probe or HERE / "SchemaProbe/published/SchemaProbe.dll"
             )
@@ -2441,9 +2942,9 @@ class Importer:
         if audio and not getattr(self, "_audio_library_checked", False):
             self.tool("extract_event_audio.py", "--game", self.game, "--check-library")
             self._audio_library_checked = True
-        self.step("Reading radio messages and story events")
+        self.step("Reading messages and story events")
         folder = self.build / "work/events-main"
-        if getattr(self, "identity", "subnautica") == "below-zero":
+        if self.profile.pointer_reference:
             main = self.reference_main()
             self.asset(
                 main,
@@ -2535,18 +3036,7 @@ class Importer:
             self._audio_library_checked = True
         self.step("Reading event sounds and music from local game banks")
         audio = self.build / "work/event-audio-source"
-        prefixes = [
-            "main.unity_",
-            "aurora.unity_",
-            "essentials.unity_",
-            "precursor_prison_eggincubator.prefab_",
-            "rocketbase.prefab_",
-            "cyclops.unity_",
-            "sunbeameventlocalvolume.prefab_",
-            "precursor_gun.prefab_",
-        ]
-        if getattr(self, "identity", "subnautica") == "below-zero":
-            prefixes = ["main.unity_", "essentials.unity_"]
+        prefixes = list(self.profile.event_audio_bundles)
         # discover() in extract_event_audio.py only opens dumps of the named
         # component types below, plus emitter components whose "asset"
         # pointer it follows (FMOD_StudioEventEmitter, FMOD_CustomEmitter and
@@ -2969,7 +3459,7 @@ class Importer:
         # the recursive preparation below is for standalone imports.
         if (
             not scheduled
-            and getattr(self, "identity", "subnautica") == "below-zero"
+            and self.profile.events_before_planning
             and key in {"base-planner", "planning", "field-guide"}
             and not (self.output / "events.json").is_file()
         ):
@@ -2994,7 +3484,7 @@ class Importer:
                     self.execute_addon("planning")
             finally:
                 self.args.keep_work = keep
-        parts = sections.selected(key, getattr(self, "identity", "subnautica"))
+        parts = sections.selected(key, self.profile)
         if key == "map":
             parts = [
                 p
@@ -3056,7 +3546,7 @@ class Importer:
         ):
             seed = list(
                 dict.fromkeys(
-                    [*required_files(getattr(self, "identity", "subnautica")), *seed]
+                    [*required_files(self.profile), *seed]
                 )
             )
         # Snapshot seeds under the publish lock: scheduled sections
@@ -3427,7 +3917,7 @@ class Importer:
         ):
             if all(
                 (ready / name).is_file()
-                for name in required_files(getattr(self, "identity", "subnautica"))
+                for name in required_files(self.profile)
             ):
                 validators.append(("dataset", lambda: validate_data(ready)))
             elif (ready / "mesh3d").exists():
@@ -3817,7 +4307,7 @@ class Importer:
         elif "audio" in extra:
             events_key = "audio"
         elif (
-            getattr(self, "identity", "subnautica") == "below-zero"
+            self.profile.events_before_planning
             and extra & {"base-planner", "planning", "field-guide"}
             and not (self.output / "events.json").is_file()
         ):
@@ -3854,7 +4344,7 @@ class Importer:
                     if producer
                     for name in sections.files(
                         producer,
-                        getattr(self, "identity", "subnautica"),
+                        self.profile,
                     )
                 )
             )
@@ -3972,20 +4462,22 @@ class Importer:
         )
         if textured - requested:
             raise ValueError("Textures require a selected matching mesh")
-        if getattr(self, "identity", "subnautica") == "below-zero" and any(
+        if not self.profile.scanner_terrain and any(
             map_profiles.BY_ID[name]["source"] != "full" for name in requested
         ):
             raise ValueError(
-                "Mini2 map imports are not available for Below Zero; "
+                f"Mini2 map imports are not available for {self.profile.label}; "
                 "choose a Full Mesh map import."
             )
         extra = set(filter(None, addons.split(",")))
-        if getattr(self, "identity", "subnautica") == "below-zero" and extra & {
+        if not self.profile.object_renders and extra & {
             "aurora-models",
             "base-models",
             "object-models",
         }:
-            raise ValueError("Map Object Renders are not enabled for Below Zero.")
+            raise ValueError(
+                f"Map Object Renders are not enabled for {self.profile.label}."
+            )
         if "field-guide" in extra:
             extra.update(("encyclopedia", "planning"))
         if extra - {
@@ -4207,10 +4699,10 @@ class Importer:
 
         map_entries = [
             name
-            for part in sections.selected("map", self.identity)
+            for part in sections.selected("map", self.profile)
             if part["key"] not in ("aurora-models", "base-models", "object-models")
             for name in part["files"]
-        ]
+        ] + ["extraction-report.json"]
         # Independent stages overlap; reference/planning/base-planner read
         # encyclopedia/recipes/events/map outputs, field-guide reads the
         # assembled context, so those form later groups.
@@ -4282,7 +4774,6 @@ class Importer:
                         entries=[
                             "encyclopedia-details.json",
                             "encyclopedia-prefab-data.json",
-                            "encyclopedia-models",
                         ],
                     ),
                 ),
@@ -4299,8 +4790,32 @@ class Importer:
         )
         finalisation_started = time.monotonic()
         self.step("Validating complete dataset")
-        counts = validate_data(self.build / "data")
-        validate_reference_data(self.build / "data")
+        # Same validators as the addon publish path, run concurrently:
+        # a full import must not skip base-planner validation (empty
+        # rules, missing models) just because it generated everything.
+        validators = [
+            ("dataset", lambda: validate_data(self.build / "data")),
+            (
+                "encyclopedia reference",
+                lambda: validate_reference_data(self.build / "data"),
+            ),
+            ("base planner", lambda: validate_base_planner(self.build / "data")),
+        ]
+        errors = {}
+        results = {}
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=len(validators)
+        ) as pool:
+            futures = {pool.submit(validate): name for name, validate in validators}
+            for future in concurrent.futures.as_completed(futures):
+                try:
+                    results[futures[future]] = future.result()
+                except BaseException as error:  # noqa: BLE001 - re-raised below
+                    errors[futures[future]] = error
+        for name, _ in validators:
+            if name in errors:
+                raise errors[name]
+        counts = results["dataset"]
         self.check_cancel()
         self.step("Activating local data cache")
         self.publish(counts, validated=True)
@@ -4395,7 +4910,7 @@ class Importer:
             ("map-terrain", terrain),
             ("map-world", catalog),
         ]
-        if getattr(self, "identity", "subnautica") == "subnautica":
+        if self.profile.map_extras:
             branches.append(("map-extras", extras))
         if textures:
             branches.append(("map-materials", materials))
@@ -4485,7 +5000,7 @@ class Importer:
         self.prepare_stats()
         self.step("Generating item statistics")
         self.tool("extract_tech_info.py")
-        if getattr(self, "identity", "subnautica") == "subnautica":
+        if self.profile.ion_cube_augmentation:
             self.step("Recovering nested ion cubes")
             self.tool("augment_ion_cubes.py", self.game)
 
@@ -4584,7 +5099,7 @@ class Importer:
                         or (self.build / "data/events.json").is_file()
                         else self.output / "events.json",
                     ]
-                    if getattr(self, "identity", "subnautica") == "below-zero"
+                    if self.profile.events_before_planning
                     else []
                 ),
             )
@@ -4830,7 +5345,7 @@ class Importer:
             "schema_version": SCHEMA_VERSION,
             "created_unix": int(time.time()),
             "source_game": str(self.game),
-            "game_id": getattr(self, "identity", "subnautica"),
+            "game_id": self.profile.id,
             "source_assembly_sha256": hashlib.sha256(
                 (self.game / "Managed/Assembly-CSharp.dll").read_bytes()
             ).hexdigest(),
@@ -4859,6 +5374,9 @@ class Importer:
         # cannot differ, so only terrain colours (not covered there) recheck.
         if not validated:
             validate_data(ready)
+            validate_reference_data(ready)
+            if (ready / "base-planner.json").is_file():
+                validate_base_planner(ready)
         if (ready / "terrain-colours").is_dir():
             validate_terrain_colours(ready)
         self.activate(ready)
@@ -5016,7 +5534,17 @@ def main(argv=None):
     except Exception as error:
         if importer is not None:
             importer.emit_timing_summary()
-        emit(event="error", stage="Import failed", message=str(error))
+        # The message stays short for the UI; the traceback rides along
+        # as detail so the log shows where it actually failed instead
+        # of only str(error).
+        import traceback
+
+        emit(
+            event="error",
+            stage="Import failed",
+            message=str(error),
+            detail=traceback.format_exc(),
+        )
         return 1
     finally:
         if importer is not None:

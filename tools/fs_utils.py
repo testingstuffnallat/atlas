@@ -8,9 +8,9 @@ with ``exist_ok=True`` and even for names that do not exist, so
 directory creation resolves the existing ancestor to its real path
 first and creates below that instead.
 
-Keep in sync with ``ensure_dir`` in ``importer/data_sections.py``;
-the importer and the tools are separate packages with no shared
-import path.
+This is the single implementation: ``importer/data_sections.py``
+loads it by path (importer and tools are sibling folders in both
+source and packaged layouts).
 """
 
 import os

@@ -51,7 +51,7 @@ pub fn data_dir() -> PathBuf {
 /// Import cache root for either game, not just the active one.
 pub fn data_dir_for(game: crate::game_profile::Game) -> PathBuf {
     static ROOTS: [OnceLock<PathBuf>; 2] = [OnceLock::new(), OnceLock::new()];
-    ROOTS[usize::from(game == crate::game_profile::Game::BelowZero)]
+    ROOTS[game.index()]
         .get_or_init(|| configured(&crate::setup::app_dir(), game))
         .clone()
 }

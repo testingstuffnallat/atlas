@@ -22,6 +22,15 @@ WORLD = [
     "build_entity_identifiers.py",
     "build_catalog.py",
 ]
+# Scripts that only run when the game supports ion-cube augmentation;
+# counting them for other games skewed progress and ETA.
+ION_SCRIPTS = {"prepare_ion_cubes.py", "augment_ion_cubes.py"}
+
+
+def world_scripts(profile):
+    if profile.ion_cube_augmentation:
+        return list(WORLD)
+    return [name for name in WORLD if name not in ION_SCRIPTS]
 
 
 def terrain(source, mesh_only=False):
@@ -30,18 +39,34 @@ def terrain(source, mesh_only=False):
     )
 
 
-def plan(args):
+def plan(args, profile):
+    """Script plan for one game profile (required, never defaulted).
+
+    The profile decides which catalog parts and game-specific scripts
+    run, so progress/ETA match the import that will actually happen.
+    """
     from data_sections import selected
+
+    if isinstance(profile, str):
+        from game_profile import profile_for_id
+
+        profile = profile_for_id(profile)
 
     def addon(key, source=None, skip_textures=False):
         source = source or getattr(args, "terrain_source", "mini2")
-        ids = {p["key"] for p in selected(key)}
+        try:
+            parts = selected(key, profile)
+        except ValueError:
+            # Unavailable for this game; execution validates and
+            # reports it, the plan simply does not count it.
+            return []
+        ids = {p["key"] for p in parts}
         result = []
         if key == "map":
             ids -= {"aurora-models", "base-models", "object-models"}
         if skip_textures:
             ids.discard("terrain-colours")
-        if any(p["group"] == "Map" for p in selected(key)) and key != "terrain-colours":
+        if any(p["group"] == "Map" for p in parts) and key != "terrain-colours":
             if key in ("terrain", "mesh3d"):
                 result += terrain(source, key == "mesh3d")
             elif key == "world_features":
@@ -53,18 +78,23 @@ def plan(args):
             elif key in ("sea-treader", "vehicle-bay"):
                 result += ["extract_routes_placement.py"]
             elif key in ("world", "sites", "item-data"):
-                result += WORLD
+                result += world_scripts(profile)
             elif key not in ("aurora-models", "base-models", "object-models"):
                 result += (
-                    WORLD
+                    world_scripts(profile)
                     + terrain(source)
-                    + [
-                        "extract_startmask.py",
-                        "extract_aurora_shape.py",
-                        "extract_aurora_hazards.py",
-                        "extract_routes_placement.py",
-                        "extract_world_features.py",
-                    ]
+                    + (["extract_startmask.py"] if profile.lifepod_start else [])
+                    + (
+                        ["extract_aurora_shape.py", "extract_aurora_hazards.py"]
+                        if profile.aurora
+                        else []
+                    )
+                    + (
+                        ["extract_routes_placement.py"]
+                        if profile.map_extras
+                        else []
+                    )
+                    + ["extract_world_features.py"]
                 )
         if "planning" in ids:
             result += ["extract_planning.py"]

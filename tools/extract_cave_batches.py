@@ -4,7 +4,8 @@ from game_layout import game_root, bundle_dir, find_bundle, dotnet
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import extract_world as e
-from game_world import major_layer, STORAGE_LAYERS, is_below_zero
+from game_profile import profile_for_game_root
+from game_world import STORAGE_LAYERS
 
 BASE = Path(__file__).resolve().parents[1]
 m = json.load((BASE / "data/metadata.json").open(encoding="utf-8-sig"))
@@ -22,7 +23,7 @@ for p in (e.BUILD / "BatchObjectsCache").glob("*.bin"):
             a = e.text(f, 12)
             strings[s] += 1
             atmos[(a, names.get(a, ""))] += 1
-            index = major_layer(s, is_below_zero(e.GAME))
+            index = profile_for_game_root(e.GAME).major_layer(s)
             layer = STORAGE_LAYERS[index] if index is not None else None
             results.append(
                 dict(

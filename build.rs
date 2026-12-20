@@ -54,7 +54,16 @@ fn find_rc_exe() -> Option<PathBuf> {
     let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
         Ok("aarch64") => "arm64",
         Ok("x86") => "x86",
-        _ => "x64",
+        Ok("x86_64") => "x64",
+        other => {
+            // Do not silently embed an x64 icon resource in a build
+            // for an architecture we do not recognise.
+            println!(
+                "cargo:warning=unknown Windows target architecture {other:?}; \
+                 building without the embedded Atlas icon"
+            );
+            return None;
+        }
     };
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(sdk) = std::env::var_os("WindowsSdkDir") {

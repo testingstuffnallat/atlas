@@ -39,9 +39,9 @@ class DataManagerTests(unittest.TestCase):
     def test_ownership_is_disjoint_and_rejects_unknown_sections(self):
         names = [f for p in sections.CATALOG for f in p["files"]]
         self.assertEqual(len(names), len(set(names)))
-        self.assertIn("depth-surface.bin", sections.files("terrain"))
+        self.assertIn("depth-surface.bin", sections.files("terrain", "subnautica"))
         with self.assertRaises(ValueError):
-            sections.files("../")
+            sections.files("../", "subnautica")
 
     def test_delete_each_media_subtype_preserves_entries_and_other_sections(self):
         for key, folder, doc, field in [
@@ -195,6 +195,7 @@ class DataManagerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             obj = object.__new__(module.Importer)
+            obj.identity = "subnautica"
             obj.output = root / "data"
             obj.build = root / "build"
             (obj.build / "data").mkdir(parents=True)
@@ -277,13 +278,14 @@ class ReferenceMediaTests(unittest.TestCase):
                 p.write_bytes(b"fixture")
             (scratch / "source-fingerprint.json").write_text("{}")
             sections.cleanup_import_work(scratch, build)
-            self.assertTrue(
-                (build / "work/encyclopedia-prefabs/bundle-cache/a").is_file()
+            self.assertFalse(
+                (build / "work/encyclopedia-prefabs/bundle-cache").exists()
             )
             self.assertTrue(
                 (build / "work/encyclopedia-prefabs/parsed-prefabs/a.json").is_file()
             )
-            self.assertTrue((build / "data/encyclopedia-models/a.bin").is_file())
+            # Stale model previews from the removed feature are removed.
+            self.assertFalse((build / "data/encyclopedia-models").exists())
             self.assertTrue((scratch / "source-fingerprint.json").is_file())
             self.assertFalse((build / "work/terrain").exists())
             self.assertFalse((build / "data/unrelated.png").exists())

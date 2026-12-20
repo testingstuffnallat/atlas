@@ -85,6 +85,12 @@
   events and tools. Below Zero saves, the 3D map and map object renders are not
   enabled yet.</p>
 
+  <p><strong>What import runs:</strong> importing is not just reading files.
+  Full-terrain import loads game assemblies in a helper and calls the game's
+  own voxel mesher, so game code can run, and audio import loads the game's
+  native FMOD library. Only import from an installation you trust; treat a
+  modded install as code execution.</p>
+
   <div class="downloads">
     <a href="https://github.com/testingstuffnallat/atlas/releases/latest/download/Atlas-osx-arm64.zip">Download for macOS<small>Apple Silicon</small></a>
     <a href="https://github.com/testingstuffnallat/atlas/releases/latest/download/Atlas-osx-x64.zip">Download for macOS<small>Intel</small></a>
@@ -94,27 +100,27 @@
   <p class="note">Latest release. <a href="https://github.com/testingstuffnallat/atlas/releases">All releases, including betas and checksums</a>.</p>
 
   <figure>
-    <img src="screenshots/Map-Object.png" alt="Atlas map coloured by biome, with data box locations shown and one selected">
+    <img loading="lazy" decoding="async" src="screenshots/Map-Object.png" alt="Atlas map coloured by biome, with data box locations shown and one selected">
   </figure>
 
   <div class="grid">
     <figure>
-      <img src="screenshots/Map-Terrain.png" alt="Atlas map with terrain textures and the Aurora wreck">
+      <img loading="lazy" decoding="async" src="screenshots/Map-Terrain.png" alt="Atlas map with terrain textures and the Aurora wreck">
     </figure>
     <figure>
-      <img src="screenshots/Encyclopedia.png" alt="Encyclopedia entry for the Reaper Leviathan with its statistics">
+      <img loading="lazy" decoding="async" src="screenshots/Encyclopedia.png" alt="Encyclopedia entry for the Reaper Leviathan with its statistics">
     </figure>
     <figure>
-      <img src="screenshots/Crafting.png" alt="Crafting plan for the Neptune rocket broken down into raw materials">
+      <img loading="lazy" decoding="async" src="screenshots/Crafting.png" alt="Crafting plan for the Neptune rocket broken down into raw materials">
     </figure>
     <figure>
-      <img src="screenshots/BasePlanning.png" alt="A base being laid out in the 3D base planner">
+      <img loading="lazy" decoding="async" src="screenshots/BasePlanning.png" alt="A base being laid out in the 3D base planner">
     </figure>
     <figure>
-      <img src="screenshots/Progression.png" alt="Story progression in Tools, following the Sunbeam radio calls">
+      <img loading="lazy" decoding="async" src="screenshots/Progression.png" alt="Story progression in Tools, following the Sunbeam radio calls">
     </figure>
     <figure>
-      <img src="screenshots/Events.png" alt="Events and radio screen showing a story event, its conditions and audio">
+      <img loading="lazy" decoding="async" src="screenshots/Events.png" alt="Events and radio screen showing a story event, its conditions and audio">
     </figure>
   </div>
 

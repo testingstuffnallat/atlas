@@ -170,6 +170,62 @@ class OnePassDumpTests(unittest.TestCase):
             assets = cache.entries["a.bundle"][0]
             self.assertTrue(any(row[2] == "BoxCollider" and row[4] for row in assets))
 
+    def test_warm_batch_reuses_and_moved_cache_resolves_relative_sidecar(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            cache, calls = self.prepare(root)
+            before = len(calls)
+            cache.prepare(["a.bundle"])
+            self.assertEqual(len(calls), before)
+            sidecar = next((root / "cache").rglob("prepared-index.json"))
+            self.assertNotIn(str(root), sidecar.read_text())
+            # Moving the whole cache tree keeps sidecar paths valid.
+            import shutil
+
+            moved = root / "moved"
+            shutil.move(str(root / "cache"), str(moved))
+            later = BundleCache(
+                moved, root / "bundles", root / "tool.dll", "dotnet", root,
+                root / "SchemaProbe.dll",
+            )
+            later.run = lambda *args: self.fail("warm moved cache re-exported")
+            later.prepare(["a.bundle"])
+            assets = later.entries["a.bundle"][0]
+            self.assertTrue(
+                all(
+                    row[4] is None or row[4].startswith(str(moved))
+                    for row in assets
+                )
+            )
+            # Producer identity is part of the batch key.
+            group = [root / "bundles/a.bundle"]
+            self.assertNotEqual(key(group, "one"), key(group, "two"))
+
+    def test_incomplete_marker_reexports_instead_of_serving(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            cache, calls = self.prepare(root)
+            folder = next((root / "cache").iterdir())
+            (folder / "dump/assets.xml").unlink()
+            before = len(calls)
+            import model_bundle_cache
+
+            original = model_bundle_cache.subprocess.run
+
+            def probe(command, **kwargs):
+                Path(command[4]).write_text(
+                    json.dumps(
+                        {"CAB-a": {}} if "state" in command[2] else {"CAB-a": []}
+                    )
+                )
+
+            model_bundle_cache.subprocess.run = probe
+            try:
+                cache.prepare(["a.bundle"])
+            finally:
+                model_bundle_cache.subprocess.run = original
+            self.assertGreater(len(calls), before)
+
     def test_type_dump_failure_falls_back_to_pathid_chunks(self):
         with tempfile.TemporaryDirectory() as t:
             cache, calls = self.prepare(Path(t), fail_type_dump=True)

@@ -49,18 +49,12 @@ impl Icons {
         *self = Self::default();
     }
     fn index(game: crate::game_profile::Game) -> usize {
-        usize::from(game == crate::game_profile::Game::BelowZero)
+        game.index()
     }
     /// Poll workers and start resolving any unknown game. Cheap per frame:
     /// a channel poll, never disk access.
     pub fn poll(&mut self, ctx: &egui::Context) {
-        for (index, game) in [
-            crate::game_profile::Game::Subnautica,
-            crate::game_profile::Game::BelowZero,
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (index, game) in crate::game_profile::Game::ALL.into_iter().enumerate() {
             match &mut self.slots[index] {
                 Slot::Unknown => {
                     let data = crate::storage::data_dir_for(game);
@@ -269,10 +263,7 @@ fn install_icon_candidates(source: &Path, game: crate::game_profile::Game) -> Ve
         });
         found
     }
-    let exes: [&str; 2] = match game {
-        crate::game_profile::Game::Subnautica => ["Subnautica.exe", "SubnauticaZero.exe"],
-        crate::game_profile::Game::BelowZero => ["SubnauticaZero.exe", "Subnautica.exe"],
-    };
+    let exes = game.capabilities().executables;
     let mut candidates: Vec<PathBuf> = Vec::new();
     let push = |path: PathBuf, candidates: &mut Vec<PathBuf>| {
         if !candidates.contains(&path) {

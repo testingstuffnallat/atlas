@@ -53,6 +53,19 @@ class TransformCacheTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing transform"):
             world.TransformCache(objects).point(objects["a"], [0, 0, 0])
 
+    def test_decode_completeness_is_fatal_not_partial(self):
+        # A corrupt batch file must fail the import, not publish a map
+        # with that batch's objects silently missing.
+        with self.assertRaisesRegex(ValueError, "partial map"):
+            world.check_decode_complete(
+                3, [["BatchObjectsCache/0-0-0.bin", "ValueError: truncated"]], 10, 5
+            )
+        with self.assertRaisesRegex(ValueError, "empty map"):
+            world.check_decode_complete(0, [], 0, 0)
+        with self.assertRaisesRegex(ValueError, "empty map"):
+            world.check_decode_complete(3, [], 0, 5)
+        world.check_decode_complete(3, [], 10, 5)
+
     def test_process_file_reports_error_and_partial_results(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "0-0-0.bin"
@@ -60,6 +73,50 @@ class TransformCacheTests(unittest.TestCase):
             result = world._process_file(("BatchObjectsCache", str(path), [0, 0, 0]))
             self.assertIsNotNone(result["error"])
             self.assertEqual(result["points"], [])
+
+
+class ExcludedCidTests(unittest.TestCase):
+    def test_excluded_cids_are_counted_not_silently_skipped(self):
+        excluded = sorted(world._EXCLUDED_CIDS)
+        objects = {}
+        for i, cid in enumerate(excluded):
+            o = obj(f"excluded{i}", pos=(i, 0, 0))
+            o["cid"] = cid
+            objects[o["id"]] = o
+        # A second placement of one excluded classId, plus a normal object.
+        again = obj("excluded-again", pos=(5, 0, 0))
+        again["cid"] = excluded[0]
+        objects[again["id"]] = again
+        objects["normal"] = obj("normal", pos=(9, 0, 0))
+        result = dict(
+            points=[], slots=[], anchors=[],
+            stats=world.collections.Counter(), error=None,
+        )
+        original = world.decode_tree
+        world.decode_tree = lambda b, src: objects
+        try:
+            world._ingest_tree(b"", "CellsCache/test.bin", [0, 0, 0], result)
+        finally:
+            world.decode_tree = original
+        self.assertEqual(
+            [point[0] for point in result["points"]], ["cid-normal"]
+        )
+        self.assertEqual(result["stats"]["excluded_cid:" + excluded[0]], 2)
+        self.assertEqual(result["stats"]["excluded_cid:" + excluded[1]], 1)
+
+
+class RequirePrefabsTests(unittest.TestCase):
+    def test_missing_hardcoded_guid_names_role_and_guid(self):
+        import augment_object_catalog as catalog
+
+        catalog.require_prefabs({"a": "Prefabs/A"}, {"a": "ion cube"})
+        with self.assertRaisesRegex(
+            ValueError, r"ion cube \(missing-guid\).*orange tablet \(other-guid\)"
+        ):
+            catalog.require_prefabs(
+                {},
+                {"missing-guid": "ion cube", "other-guid": "orange tablet"},
+            )
 
 
 if __name__ == "__main__":

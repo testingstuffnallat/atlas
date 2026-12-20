@@ -1,5 +1,5 @@
 //! Optional facility models share one authored world-space record across all views.
-use crate::{Atlas, aurora};
+use crate::{Atlas, MapLayer, aurora};
 use eframe::egui;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -43,26 +43,28 @@ impl Record {
             "prop" => a.render_props,
             _ => false,
         };
-        enabled
+        a.object_renders_enabled
+            && enabled
             && self.positions.iter().any(|p| {
                 // Large authored rooms can have pivots in a neighbouring
                 // terrain cell. Their named facility determines the main
                 // biome layer, including the aquarium below the ALZ floor.
                 let layer = match self.key() {
-                    "alien-prison" => 5,
-                    "alien-thermal" => 4,
-                    "alien-research" => 3,
+                    "alien-prison" => MapLayer::DeepestCaves,
+                    "alien-thermal" => MapLayer::DeepCaves,
+                    "alien-research" => MapLayer::MidCaves,
                     _ => a.saved_layer(*p, None),
                 };
                 a.in_layer(*p, layer, None)
             })
     }
     pub fn textured(&self, a: &Atlas) -> bool {
-        match self.category.as_str() {
-            "alien" => a.alien_base_textures,
-            "degasi" => a.degasi_base_textures,
-            _ => a.object_textures,
-        }
+        a.object_renders_enabled
+            && match self.category.as_str() {
+                "alien" => a.alien_base_textures,
+                "degasi" => a.degasi_base_textures,
+                _ => a.object_textures,
+            }
     }
     pub fn colour(&self) -> egui::Color32 {
         // Same muted categorical palette as the map categories.

@@ -44,7 +44,10 @@ struct Dataset {
     rules: serde_json::Value,
     recipes: serde_json::Value,
 }
-#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+fn full_daylight() -> f32 {
+    1.
+}
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Plan {
     placements: Tracked<Vec<Placement>>,
@@ -52,10 +55,27 @@ struct Plan {
     /// Retain unfinished partition plans without applying them to the base.
     disabled_partitions: Tracked<Vec<Attachment>>,
     depth: f32,
+    /// Legacy plans without this field were made under the constructor's
+    /// full-daylight assumption, so a missing value means 1.0, not the
+    /// f32 default of 0.0. An explicit 0.0 is preserved.
+    #[serde(default = "full_daylight")]
     daylight: f32,
 
     base_names: Tracked<BTreeMap<u64, String>>,
     gathered: Tracked<BTreeSet<String>>,
+}
+impl Default for Plan {
+    fn default() -> Self {
+        Self {
+            placements: Default::default(),
+            attachments: Default::default(),
+            disabled_partitions: Default::default(),
+            depth: 0.,
+            daylight: full_daylight(),
+            base_names: Default::default(),
+            gathered: Default::default(),
+        }
+    }
 }
 #[derive(Default)]
 struct Branch {
@@ -143,15 +163,16 @@ impl Planner {
     }
     fn with_loading(root: PathBuf, state_dir: PathBuf, load: bool) -> Self {
         // Plans remain in memory until the user explicitly saves one.
-        let plan = Plan {
-            daylight: 1.,
-            ..Default::default()
-        };
+        let plan = Plan::default();
         let workspace_path = state_dir.join("planner-workspace.json");
-        let (plan, next_id) = std::fs::read(&workspace_path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<(Plan, u64)>(&b).ok())
-            .unwrap_or((plan, 1));
+        // Corrupt workspace is backed up and reported, not silently
+        // replaced with an empty plan that checkpointing then saves over.
+        let (mut plan, next_id) = crate::persistence::load_state(&workspace_path, (plan, 1));
+        // A workspace saved before partition placement was disabled
+        // must go through the same suspension (and notice) as every
+        // other load path, not silently keep counting partitions.
+        saves::suspend_partitions(&mut plan);
+        let message = saves::partition_notice(saves::suspended_partition_count(&plan));
         let mut app = Self {
             power_simulation: Default::default(),
             view: View::new(root.clone()),
@@ -178,7 +199,7 @@ impl Planner {
             material_checklist: Default::default(),
             slot: 0,
             auto_slot: true,
-            message: None,
+            message,
             icons: Default::default(),
             next_id,
             workspace_path,
@@ -689,6 +710,12 @@ impl Planner {
         curves
     }
     fn component_tree(&mut self, ui: &mut egui::Ui) {
+        // Persistent while suspended partitions exist, so totals that
+        // exclude them are never mistaken for the whole plan.
+        if let Some(notice) = saves::partition_notice(saves::suspended_partition_count(&self.plan))
+        {
+            ui.colored_label(crate::ui_polish::RED, notice);
+        }
         ui.horizontal(|ui| {
             ui.weak(format!(
                 "{} pieces",
@@ -2640,6 +2667,19 @@ pub(crate) fn benchmark_cpu(args: Vec<PathBuf>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_plan_without_daylight_defaults_to_full_daylight() {
+        let legacy: Plan = serde_json::from_value(serde_json::json!({
+            "placements": [], "attachments": [], "depth": 20
+        }))
+        .unwrap();
+        assert_eq!(legacy.daylight, 1.0);
+        let explicit_zero: Plan =
+            serde_json::from_value(serde_json::json!({"daylight": 0})).unwrap();
+        assert_eq!(explicit_zero.daylight, 0.0);
+        assert_eq!(Plan::default().daylight, 1.0);
+    }
 
     #[test]
     fn profile_switch_checkpoint_preserves_workspace_and_id_allocator() {

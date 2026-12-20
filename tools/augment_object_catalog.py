@@ -10,6 +10,7 @@ from game_layout import game_root, bundle_dir, find_bundle, dotnet
 import json, re, struct, hashlib
 import extract_world as w
 from extract_overlay_sites import load_dump, local_point, goid
+from game_profile import profile_from_metadata
 
 BASE = Path(__file__).resolve().parents[1]
 ROOT = BASE
@@ -24,6 +25,25 @@ def database():
         value, offset = w.msg(b, offset)
         result[key.decode()] = value.decode()
     return result
+
+
+def require_prefabs(prefabs, required):
+    """Fail loudly when a hardcoded classId is absent from prefabs.db.
+
+    ``required`` maps classId -> role (what the GUID is for). A game update
+    that renames/removes a prefab otherwise surfaces as a bare KeyError (or,
+    worse, silently dropped placements); naming the GUID and role makes the
+    breakage diagnosable without guessing a replacement stem.
+    """
+    missing = [
+        f"{role} ({cid})" for cid, role in required.items() if cid not in prefabs
+    ]
+    if missing:
+        raise ValueError(
+            "prefabs.db is missing required prefab classId(s): "
+            + ", ".join(missing)
+            + "; the game data may have changed, update the hardcoded GUID(s)"
+        )
 
 
 # Resolve the prefab root TechTag rather than mistaking a nested child for the parent object.
@@ -59,6 +79,7 @@ def run():
 
     def add(cid, pos, source, name=None, tech=None, detail=None):
         if cid not in ids:
+            require_prefabs(prefabs, {cid: name or "catalog placement"})
             if tech is None:
                 stem = Path(prefabs[cid]).stem.lower()
                 tech = ""
@@ -114,7 +135,8 @@ def run():
             )
     # The placed orange tablet is a dedicated prefab, not the craftable version.
     tablet = "58247109-68b9-411f-b90f-63461df9753a"
-    if meta.get("game_id") != "below-zero":
+    if profile_from_metadata(meta).dedicated_tablet:
+        require_prefabs(prefabs, {tablet: "placed orange tablet"})
         root_entity = next(
             e
             for e in meta["types"]
@@ -139,7 +161,8 @@ def run():
                 local.append(
                     (local_point(transforms, go_to_t[goid(text)], root_t), p.name)
                 )
-        assert len(local) == 1, "Expected one authored orange tablet placeholder"
+        if not (len(local) == 1):
+            raise ValueError("Expected one authored orange tablet placeholder")
         sources = {
             meta["sources"][r[4]]
             for r in records
@@ -158,7 +181,7 @@ def run():
                         o["trs"] = (
                             [
                                 v * 160 + off
-                                for v, off in zip(batch, [-2048, -3040, -2048])
+                                for v, off in zip(batch, w.ORIGIN)
                             ],
                             q,
                             s,
@@ -197,7 +220,8 @@ def run():
                         if n:
                             ingest(b[p : p + n], src)
                         p += n
-                assert p == len(b)
+                if not (p == len(b)):
+                    raise ValueError('Unexpected game data: p == len(b)')
     (BASE / "data/metadata.json").write_text(
         json.dumps(meta, indent=2) + "\n", encoding="utf-8"
     )

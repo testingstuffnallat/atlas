@@ -32,6 +32,79 @@ pub(super) struct Options {
     depth: bool,
     exploded: bool,
     fast_png: bool,
+    /// Output pixels per source map pixel, one of `SAMPLING_SCALES`.
+    /// Rendering is per-output-pixel (mesh + triplanar texture
+    /// sampling in the shader), so above 1 this genuinely resolves
+    /// finer texture and edge detail until the source texture and
+    /// mesh resolution become the limit, rather than upscaling a
+    /// finished raster.
+    sampling_scale: f32,
+    /// Explicit acknowledgement for very large outputs; reset
+    /// whenever the scale or profile changes.
+    large_acknowledged: bool,
+}
+
+/// Sampling scales offered in the export dialog.
+pub(super) const SAMPLING_SCALES: [(f32, &str); 7] = [
+    (0.25, "1/4×"),
+    (0.5, "1/2×"),
+    (1., "1×"),
+    (2., "2×"),
+    (4., "4×"),
+    (8., "8×"),
+    (16., "16×"),
+];
+
+/// Largest supported PNG side. 16× on a 4096-pixel 1 m mesh lands
+/// exactly here; anything beyond is rejected rather than attempted.
+const MAX_EXPORT_SIDE: usize = 65536;
+/// Above this side (268 megapixels) an export needs explicit
+/// acknowledgement: raw RGBA alone exceeds a gigabyte and encoding
+/// can take hours.
+const LARGE_EXPORT_SIDE: usize = 16384;
+
+/// Output side for a source side at a sampling scale, or `None`
+/// when the scale is not offered or the result exceeds the cap.
+fn scaled_size(source_side: f64, scale: f32) -> Option<usize> {
+    if !SAMPLING_SCALES.iter().any(|(v, _)| *v == scale)
+        || !source_side.is_finite()
+        || source_side <= 0.
+    {
+        return None;
+    }
+    let side = (source_side * scale as f64).ceil();
+    if side < 1. || side > MAX_EXPORT_SIDE as f64 {
+        return None;
+    }
+    Some(side as usize)
+}
+
+fn scale_label(scale: f32) -> &'static str {
+    SAMPLING_SCALES
+        .iter()
+        .find(|(v, _)| *v == scale)
+        .map(|(_, label)| *label)
+        .unwrap_or("1×")
+}
+
+/// Inline warning shown in the export popout for extreme scales.
+fn scale_warning(scale: f32) -> Option<&'static str> {
+    if scale < 1. {
+        Some("Low quality: below one pixel per map pixel, terrain texture detail will be lost.")
+    } else if scale >= 8. {
+        Some(
+            "Very large export: rendering and PNG encoding can take a long time and produce a very large file.",
+        )
+    } else {
+        None
+    }
+}
+
+/// Strip height keeping the in-memory RGBA strip near 64 MiB
+/// however wide the output is, so a 65536-pixel export does not
+/// allocate a quarter-gigabyte strip.
+fn strip_height(size: usize) -> usize {
+    (64 * 1024 * 1024 / (size.max(1) * 4)).clamp(32, 1024)
 }
 impl Default for Options {
     fn default() -> Self {
@@ -57,7 +130,53 @@ impl Default for Options {
             depth: true,
             exploded: true,
             fast_png: true,
+            sampling_scale: 1.,
+            large_acknowledged: false,
         }
+    }
+}
+impl Options {
+    /// Whether any object-render option is on. The export worker uses
+    /// this to re-enable object renders for the frozen configuration,
+    /// whose options were already gated when it was queued.
+    fn object_renders(&self) -> bool {
+        self.model
+            || self.alien
+            || self.degasi
+            || self.wrecks
+            || self.lifepods
+            || self.props
+            || self.object_textures
+            || self.alien_texture
+            || self.degasi_texture
+    }
+    /// Copy with every object-render option cleared, for freezing a
+    /// configuration while object renders are disabled. The dialog's
+    /// own options keep their values for when the feature returns.
+    fn gated(mut self, object_renders_enabled: bool, capabilities: crate::Capabilities) -> Self {
+        // Game-specific features never freeze into a configuration for
+        // a game that does not have them, even if dialog state carried
+        // over from the other game.
+        if !capabilities.floating_island {
+            self.floating_island = false;
+        }
+        if !capabilities.aurora {
+            self.aurora = false;
+            self.model = false;
+            self.exploded = false;
+        }
+        if !object_renders_enabled {
+            self.model = false;
+            self.alien = false;
+            self.degasi = false;
+            self.wrecks = false;
+            self.lifepods = false;
+            self.props = false;
+            self.object_textures = false;
+            self.alien_texture = false;
+            self.degasi_texture = false;
+        }
+        self
     }
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -65,13 +184,34 @@ struct Configuration {
     core: PathBuf,
     root: PathBuf,
     destination: PathBuf,
+    /// Numeric layer id on the wire; converted to `MapLayer` by the
+    /// worker, which rejects unknown ids instead of indexing blindly.
     layer: usize,
+    /// This game's name for the layer, for the queue display: the
+    /// queue has no metadata to name it from.
+    #[serde(default)]
+    layer_name: String,
     cave: usize,
     height: f32,
     biome: bool,
     depth: bool,
     #[serde(default)]
     options: Options,
+}
+
+/// This game's display name for the atlas's current layer, naming
+/// the small-cave group in that mode.
+fn export_layer_name(atlas: &Atlas) -> String {
+    if atlas.layer == MapLayer::SmallCaves {
+        atlas
+            .meta
+            .small_cave_names()
+            .get(atlas.cave_step)
+            .cloned()
+            .unwrap_or_else(|| "Cave".into())
+    } else {
+        atlas.meta.layer_name(atlas.layer)
+    }
 }
 
 /// A child process owns all export decoding, PNG compression and OpenGL work.
@@ -282,7 +422,12 @@ pub fn run_export_worker(path: Option<PathBuf>) -> eframe::Result {
                     .select_map_profile(&cc.egui_ctx, &config.root)
                     .map_err(std::io::Error::other)?;
             }
-            atlas.layer = config.layer;
+            atlas.layer = MapLayer::from_index(config.layer)
+                .ok_or_else(|| std::io::Error::other("Unknown map layer in export request"))?;
+            if atlas.layer.is_biome() {
+                atlas.biome_step = atlas.layer;
+            }
+            atlas.small_caves = !atlas.layer.is_major();
             atlas.cave_step = config.cave;
             atlas.cave_height = config.height;
             atlas.biome_map = config.biome;
@@ -300,19 +445,23 @@ pub fn run_export_worker(path: Option<PathBuf>) -> eframe::Result {
             atlas.degasi_bases = config.options.degasi;
             atlas.alien_base_textures = config.options.alien_texture;
             atlas.degasi_base_textures = config.options.degasi_texture;
+            // Consumption sites gate on this flag, which defaults off in
+            // the worker; the frozen options were gated when queued, so
+            // any render option still on is meant to render.
+            atlas.object_renders_enabled = config.options.object_renders();
             atlas.only_current_layer = config.options.only_current_layer;
             atlas.render_floating_island = config.options.floating_island;
             atlas.update_floating_island_bounds();
             atlas.update_floating_island_depth(&cc.egui_ctx);
             atlas.aurora_exploded = config.options.exploded;
-            if atlas.layer == 6 {
-                atlas.maps[6] = atlas.cave_intervals.view(
+            if atlas.layer == MapLayer::HeightSlice {
+                atlas.maps[MapLayer::HeightSlice.index()] = atlas.cave_intervals.view(
                     &cc.egui_ctx,
                     &atlas.meta,
                     &atlas.batches,
                     atlas.cave_height,
                 );
-            } else if atlas.layer == 7 {
+            } else if atlas.layer == MapLayer::SmallCaves {
                 atlas.maps.push(atlas.cave_intervals.small_view(
                     &cc.egui_ctx,
                     &atlas.meta,
@@ -482,12 +631,15 @@ impl Queue {
                                     .find(|o| o.id == job.options.profile)
                                     .map(|o| o.label)
                                     .unwrap_or_else(|| "Current Map".into());
-                                let layer = if job.layer < LAYER_NAMES.len() {
-                                    LAYER_NAMES[job.layer]
+                                let layer = if job.layer_name.is_empty() {
+                                    "Map"
                                 } else {
-                                    "Small Cave"
+                                    &job.layer_name
                                 };
-                                ui.weak(format!("{detail}, {layer}"));
+                                ui.weak(format!(
+                                    "{detail}, {layer}, {} sampling",
+                                    scale_label(job.options.sampling_scale)
+                                ));
                             }
                         },
                     );
@@ -575,19 +727,23 @@ impl Viewer {
             borders: atlas.biome_borders,
             exploded: atlas.aurora_exploded,
             fast_png: true,
-            aurora: atlas.aurora_visible,
-            model: atlas.aurora_texture,
-            wrecks: atlas.render_wrecks,
-            lifepods: atlas.render_lifepods,
-            props: atlas.render_props,
-            object_textures: atlas.object_textures,
-            alien: atlas.alien_bases,
-            degasi: atlas.degasi_bases,
-            alien_texture: atlas.alien_base_textures,
-            degasi_texture: atlas.degasi_base_textures,
+            aurora: atlas.meta.capabilities().aurora && atlas.aurora_visible,
+            model: atlas.meta.capabilities().aurora
+                && atlas.object_renders_enabled
+                && atlas.aurora_texture,
+            wrecks: atlas.object_renders_enabled && atlas.render_wrecks,
+            lifepods: atlas.object_renders_enabled && atlas.render_lifepods,
+            props: atlas.object_renders_enabled && atlas.render_props,
+            object_textures: atlas.object_renders_enabled && atlas.object_textures,
+            alien: atlas.object_renders_enabled && atlas.alien_bases,
+            degasi: atlas.object_renders_enabled && atlas.degasi_bases,
+            alien_texture: atlas.object_renders_enabled && atlas.alien_base_textures,
+            degasi_texture: atlas.object_renders_enabled && atlas.degasi_base_textures,
             only_current_layer: atlas.only_current_layer,
-            floating_island: atlas.render_floating_island,
+            floating_island: atlas.meta.capabilities().floating_island
+                && atlas.render_floating_island,
             texture: atlas.terrain_colours,
+            sampling_scale: self.export_options.sampling_scale,
             ..Default::default()
         };
         let core = assets::loaded_directory().unwrap_or(&self.root);
@@ -596,16 +752,7 @@ impl Viewer {
             .find(|s| crate::map_imports::root_for(core, &s.id) == self.root)
             .map(|s| s.id)
             .unwrap_or_else(|| "legacy".into());
-        let layer = if atlas.layer == 7 {
-            maps::small_cave_names()
-                .get(atlas.cave_step)
-                .copied()
-                .unwrap_or("Cave")
-        } else if atlas.layer == 6 {
-            "Height Slice"
-        } else {
-            LAYER_NAMES[atlas.layer]
-        };
+        let layer = export_layer_name(atlas);
         let name = format!("Atlas-{}.png", layer.replace(['/', '\\', ' '], "-"));
         let directory = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
@@ -656,19 +803,24 @@ impl Viewer {
                                     continue;
                                 }
                                 ui.add_enabled_ui(status.mesh_ready, |ui| {
-                                    ui.selectable_value(
-                                        &mut self.export_options.profile,
-                                        status.id.clone(),
-                                        format!(
-                                            "{}{}",
-                                            status.label,
-                                            if status.mesh_ready {
-                                                ""
-                                            } else {
-                                                " (not imported)"
-                                            }
-                                        ),
-                                    );
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.export_options.profile,
+                                            status.id.clone(),
+                                            format!(
+                                                "{}{}",
+                                                status.label,
+                                                if status.mesh_ready {
+                                                    ""
+                                                } else {
+                                                    " (not imported)"
+                                                }
+                                            ),
+                                        )
+                                        .changed()
+                                    {
+                                        self.export_options.large_acknowledged = false;
+                                    }
                                 });
                             }
                         },
@@ -680,9 +832,13 @@ impl Viewer {
                         ui.checkbox(&mut self.export_options.borders, "Biome Borders");
                         ui.checkbox(&mut self.export_options.texture, "Terrain Textures");
                         ui.checkbox(&mut self.export_options.depth, "Terrain Depth");
-                        ui.checkbox(&mut self.export_options.floating_island, "Render Floating Island");
+                        if atlas.meta.capabilities().floating_island {
+                            ui.checkbox(&mut self.export_options.floating_island, "Render Floating Island");
+                        }
                         ui.checkbox(&mut self.export_options.fast_png, "Fast PNG Compression").on_hover_text("Faster lossless encoding, with larger files. Disable for smaller PNG files.");
-                        ui.checkbox(&mut self.export_options.aurora, "Aurora");
+                        if atlas.meta.capabilities().aurora {
+                            ui.checkbox(&mut self.export_options.aurora, "Aurora");
+                        }
                     });
                     if atlas.object_renders_enabled {
                         ui.collapsing("Object Renders", |ui| {
@@ -716,26 +872,21 @@ impl Viewer {
                                     "Import Alien and Degasi base models in Import data first.",
                                 );
                             }
-                            ui.checkbox(
-                                &mut self.export_options.model,
-                                "Aurora model textures (otherwise translucent fill)",
-                            );
-                            if self.export_options.model
+                            if atlas.meta.capabilities().aurora {
+                                ui.checkbox(
+                                    &mut self.export_options.model,
+                                    "Aurora model textures (otherwise translucent fill)",
+                                );
+                            }
+                            if atlas.meta.capabilities().aurora
+                                && self.export_options.model
                                 && !core.join("aurora-models/index.json").is_file()
                             {
                                 ui.weak("Import Aurora models and textures in Import data first.");
                             }
                         });
                     }
-                    if !atlas.object_renders_enabled {
-                        self.export_options.alien = false;
-                        self.export_options.degasi = false;
-                        self.export_options.wrecks = false;
-                        self.export_options.lifepods = false;
-                        self.export_options.props = false;
-                        self.export_options.model = false;
-                    }
-                    if self.export_options.aurora {
+                    if atlas.meta.capabilities().aurora && self.export_options.aurora {
                         ui.horizontal(|ui| {
                             ui.label("Aurora:");
                             ui.selectable_value(
@@ -750,6 +901,25 @@ impl Viewer {
                             );
                         });
                     }
+                    crate::ui_polish::labelled_combo_box(
+                        ui,
+                        "Sampling Scale",
+                        scale_label(self.export_options.sampling_scale),
+                        |ui| {
+                            for (value, label) in SAMPLING_SCALES {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.export_options.sampling_scale,
+                                        value,
+                                        label,
+                                    )
+                                    .changed()
+                                {
+                                    self.export_options.large_acknowledged = false;
+                                }
+                            }
+                        },
+                    );
                     let option = crate::map_imports::options()
                         .into_iter()
                         .find(|o| o.id == self.export_options.profile);
@@ -757,11 +927,41 @@ impl Viewer {
                         .as_ref()
                         .map(|o| o.cell_metres)
                         .unwrap_or(atlas.meta.world_size as f64 / atlas.meta.width as f64);
-                    let side = (atlas.meta.world_size as f64 / detail).ceil();
+                    let source_side = (atlas.meta.world_size as f64 / detail).ceil();
+                    let scale = self.export_options.sampling_scale as f64;
+                    let side = source_side * scale;
                     ui.label(format!(
                         "{} × {} pixels, {:.3} m/pixel",
-                        side as u64, side as u64, detail
+                        side.ceil() as u64,
+                        side.ceil() as u64,
+                        detail / scale
                     ));
+                    if side > MAX_EXPORT_SIDE as f64 {
+                        ui.colored_label(
+                            egui::Color32::LIGHT_RED,
+                            format!(
+                                "Exceeds the supported {MAX_EXPORT_SIDE} × {MAX_EXPORT_SIDE} export size. Choose a smaller scale or coarser map."
+                            ),
+                        );
+                    } else if let Some(warning) = scale_warning(self.export_options.sampling_scale)
+                    {
+                        ui.colored_label(egui::Color32::LIGHT_YELLOW, warning);
+                        if side > LARGE_EXPORT_SIDE as f64 {
+                            ui.checkbox(
+                                &mut self.export_options.large_acknowledged,
+                                "Export at This Size Anyway",
+                            );
+                        }
+                    } else if side > LARGE_EXPORT_SIDE as f64 {
+                        ui.colored_label(
+                            egui::Color32::LIGHT_YELLOW,
+                            "Very large export: raw pixels exceed a gigabyte and rendering plus PNG encoding can take hours, with a potentially multi-gigabyte file.",
+                        );
+                        ui.checkbox(
+                            &mut self.export_options.large_acknowledged,
+                            "Export at This Size Anyway",
+                        );
+                    }
                     let saved = statuses
                         .iter()
                         .find(|s| s.id == self.export_options.profile)
@@ -774,15 +974,21 @@ impl Viewer {
                         if ui.button("Cancel").clicked() {
                             close = true;
                         }
+                        let blocked = side > MAX_EXPORT_SIDE as f64
+                            || (side > LARGE_EXPORT_SIDE as f64
+                                && !self.export_options.large_acknowledged);
                         if ui
-                            .button(
-                                if self.export_queue.active.is_some()
-                                    || !self.export_queue.pending.is_empty()
-                                {
-                                    "Add to Queue"
-                                } else {
-                                    "Export"
-                                },
+                            .add_enabled(
+                                !blocked,
+                                egui::Button::new(
+                                    if self.export_queue.active.is_some()
+                                        || !self.export_queue.pending.is_empty()
+                                    {
+                                        "Add to Queue"
+                                    } else {
+                                        "Export"
+                                    },
+                                ),
                             )
                             .clicked()
                         {
@@ -870,12 +1076,16 @@ impl Viewer {
                     core: core.to_path_buf(),
                     root: export_root,
                     destination: path,
-                    layer: atlas.layer,
+                    layer: atlas.layer.index(),
+                    layer_name: export_layer_name(atlas),
                     cave: atlas.cave_step,
                     height: atlas.cave_height,
                     biome: self.export_options.biome,
                     depth: self.export_options.depth,
-                    options: self.export_options.clone(),
+                    options: self
+                        .export_options
+                        .clone()
+                        .gated(atlas.object_renders_enabled, atlas.meta.capabilities()),
                 });
                 ctx.request_repaint();
                 return false;
@@ -1020,11 +1230,12 @@ impl Job {
             .map(|t| t.cell_metres)
             .reduce(f32::min)
             .unwrap_or(atlas.meta.world_size / atlas.meta.width as f32);
-        let size = (atlas.meta.world_size / detail).ceil() as usize;
-        if size == 0 || size > 65536 {
-            return Err("PNG dimensions exceed the supported export size.".into());
-        }
-        let projection = if options.aurora && options.model && atlas.layer <= 1 {
+        let size = scaled_size(
+            (atlas.meta.world_size / detail).ceil() as f64,
+            options.sampling_scale,
+        )
+        .ok_or("PNG dimensions exceed the supported export size.")?;
+        let projection = if options.aurora && options.model && atlas.layer.is_surface_or_land() {
             Some(crate::aurora::read_projection(
                 assets::loaded_directory().unwrap_or(root),
                 options.exploded,
@@ -1102,7 +1313,7 @@ impl Job {
             temporary,
             writer: Some(writer),
             materials,
-            block: [4096, 1024],
+            block: [4096, strip_height(size)],
             index: index.tiles,
             candidates: Vec::new(),
             next: 0,
@@ -1211,7 +1422,7 @@ impl Job {
                 }
             }
         }
-        if self.options.aurora && self.projection.is_none() && atlas.layer <= 1 {
+        if self.options.aurora && self.projection.is_none() && atlas.layer.is_surface_or_land() {
             let rings = if !atlas.aurora_exploded && !atlas.aurora_shape.intact_polygons.is_empty()
             {
                 &atlas.aurora_shape.intact_polygons
@@ -1315,7 +1526,7 @@ impl Job {
             }
         }
         if self.options.borders {
-            for edge in &atlas.maps[atlas.layer].borders {
+            for edge in &atlas.maps[atlas.layer.index()].borders {
                 let p = maps::contour_world(&atlas.meta, edge[0]);
                 let q = maps::contour_world(&atlas.meta, edge[1]);
                 let to_pixel = |p: [f32; 2]| {
@@ -1337,12 +1548,16 @@ impl Job {
                 let n = ((b[0] - a[0]).abs().max((b[1] - a[1]).abs()) * 2.)
                     .ceil()
                     .max(1.) as usize;
+                // Keep border weight constant in map pixels: the
+                // brush grows with sampling scale instead of thinning
+                // to a hairline at 16x (and stays 1 px at 1/4x).
+                let radius = self.options.sampling_scale.ceil() as isize;
                 for i in 0..=n {
                     let t = i as f32 / n as f32;
                     let x = (a[0] + (b[0] - a[0]) * t).round() as isize;
                     let y = (a[1] + (b[1] - a[1]) * t).round() as isize;
-                    for dy in -1..=1 {
-                        for dx in -1..=1 {
+                    for dy in -radius..=radius {
+                        for dx in -radius..=radius {
                             if x + dx >= 0 && y + dy >= 0 {
                                 blend((x + dx) as usize, (y + dy) as usize, [255, 220, 45], 0.85);
                             }
@@ -1527,7 +1742,8 @@ mod tests {
             core: PathBuf::from("core"),
             root: PathBuf::from("map"),
             destination: PathBuf::from(name),
-            layer: 1,
+            layer: MapLayer::Surface.index(),
+            layer_name: "Surface".into(),
             cave: 0,
             height: -100.,
             biome: true,
@@ -1565,7 +1781,8 @@ mod tests {
                 core: data.clone(),
                 root: data.clone(),
                 destination: output.join(format!("{index}.png")),
-                layer: 1,
+                layer: MapLayer::Surface.index(),
+                layer_name: "Surface".into(),
                 cave: 0,
                 height: -100.,
                 biome: false,
@@ -1622,6 +1839,80 @@ mod tests {
         assert_eq!(restored.profile, "full-quarter-m");
         let defaults: Options = serde_json::from_str("{}").unwrap();
         assert!(defaults.texture && defaults.depth);
+    }
+    #[test]
+    fn object_render_options_gate_without_losing_dialog_state() {
+        let options = Options {
+            model: true,
+            alien: true,
+            alien_texture: true,
+            object_textures: true,
+            aurora: true,
+            ..Default::default()
+        };
+        assert!(options.object_renders());
+        let gated = options
+            .clone()
+            .gated(false, crate::Game::Subnautica.capabilities());
+        assert!(!gated.object_renders());
+        // Non-render options survive gating, and the dialog's own
+        // options are untouched for when the feature is re-enabled.
+        assert!(gated.aurora && options.object_renders());
+        assert!(
+            options
+                .clone()
+                .gated(true, crate::Game::Subnautica.capabilities())
+                .object_renders()
+        );
+        assert!(!Options::default().object_renders());
+    }
+    #[test]
+    fn sampling_scale_sizes_and_caps() {
+        // A 4096-pixel 1 m mesh across the offered scales.
+        assert_eq!(scaled_size(4096., 0.25), Some(1024));
+        assert_eq!(scaled_size(4096., 0.5), Some(2048));
+        assert_eq!(scaled_size(4096., 1.), Some(4096));
+        assert_eq!(scaled_size(4096., 4.), Some(16384));
+        assert_eq!(scaled_size(4096., 16.), Some(65536));
+        // Beyond the cap and unoffered scales are rejected.
+        assert_eq!(scaled_size(8192., 16.), None);
+        assert_eq!(scaled_size(4096., 3.), None);
+        assert_eq!(scaled_size(0., 1.), None);
+        assert_eq!(scale_label(0.25), "1/4×");
+        assert!(scale_warning(0.25).unwrap().contains("Low quality"));
+        assert!(scale_warning(0.5).unwrap().contains("Low quality"));
+        assert_eq!(scale_warning(1.), None);
+        assert_eq!(scale_warning(4.), None);
+        assert!(scale_warning(8.).unwrap().contains("long time"));
+        assert!(scale_warning(16.).unwrap().contains("very large file"));
+        assert_eq!(Options::default().sampling_scale, 1.);
+        let restored: Options = serde_json::from_str("{}").unwrap();
+        assert_eq!(restored.sampling_scale, 1.);
+    }
+    #[test]
+    fn strip_height_bounds_strip_memory() {
+        for size in [1024, 4096, 16384, 65536] {
+            let bytes = size * strip_height(size) * 4;
+            assert!(bytes <= 64 * 1024 * 1024, "{size}: {bytes}");
+        }
+        assert_eq!(strip_height(4096), 1024);
+        assert_eq!(strip_height(65536), 256);
+    }
+    #[test]
+    fn game_specific_export_options_gate_by_capability() {
+        let options = Options {
+            floating_island: true,
+            aurora: true,
+            model: true,
+            exploded: true,
+            ..Default::default()
+        };
+        let bz = options
+            .clone()
+            .gated(true, crate::Game::BelowZero.capabilities());
+        assert!(!bz.floating_island && !bz.aurora && !bz.model && !bz.exploded);
+        let sn = options.gated(true, crate::Game::Subnautica.capabilities());
+        assert!(sn.floating_island && sn.aurora && sn.model && sn.exploded);
     }
 }
 

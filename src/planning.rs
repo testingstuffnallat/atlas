@@ -8,8 +8,8 @@ const TEMP_HOT: Color32 = Color32::from_rgb(232, 130, 90);
 /// freezing, so its scale extends under 0 °C far enough to cover the
 /// coldest imported biome baseline, with room for depth and
 /// day/night modifiers. The original game keeps the plain 0 to 100.
-fn temperature_scale(data: &Data, below_zero: bool) -> (f32, f32) {
-    if !below_zero {
+fn temperature_scale(data: &Data, subzero: bool) -> (f32, f32) {
+    if !subzero {
         return (0., 100.);
     }
     let coldest = data.temperature["biomes"]
@@ -26,7 +26,7 @@ fn temperature_scale(data: &Data, below_zero: bool) -> (f32, f32) {
     (low.min(-10.), 100.)
 }
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Stroke};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -76,23 +76,33 @@ pub fn invalidate(root: &Path) {
         cache.invalidate();
     }
 }
+pub(crate) const SUPPORTED_SCHEMA_VERSION: u32 = 1;
+fn validate(_: usize, value: &Value) -> Result<(), String> {
+    if value.is_null() {
+        Ok(())
+    } else {
+        let data: Data = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+        crate::reference_cache::check_schema_version(
+            "planning.json",
+            data.schema_version,
+            SUPPORTED_SCHEMA_VERSION,
+        )
+    }
+}
+fn build(values: &[Arc<Value>], _: &[u64]) -> Result<Data, String> {
+    if values[0].is_null() {
+        Ok(Data::default())
+    } else {
+        let data: Data = serde_json::from_value((*values[0]).clone()).map_err(|e| e.to_string())?;
+        crate::reference_cache::check_schema_version(
+            "planning.json",
+            data.schema_version,
+            SUPPORTED_SCHEMA_VERSION,
+        )?;
+        Ok(data)
+    }
+}
 pub(crate) fn load_state(root: &Path, ctx: &egui::Context) -> crate::reference_cache::State<Data> {
-    fn validate(_: usize, value: &Value) -> Result<(), String> {
-        if value.is_null() {
-            Ok(())
-        } else {
-            serde_json::from_value::<Data>(value.clone())
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-        }
-    }
-    fn build(values: &[Arc<Value>], _: &[u64]) -> Result<Data, String> {
-        if values[0].is_null() {
-            Ok(Data::default())
-        } else {
-            serde_json::from_value((*values[0]).clone()).map_err(|e| e.to_string())
-        }
-    }
     CACHE
         .get_or_init(|| Mutex::new(BTreeMap::new()))
         .lock()
@@ -805,12 +815,25 @@ fn blueprint_ui(
     seen.remove(tech);
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
 struct Scanner {
     position: [f32; 3],
     range: u32,
     speed: u32,
 }
+impl Default for Scanner {
+    fn default() -> Self {
+        Self {
+            position: [0.; 3],
+            range: 0,
+            speed: 0,
+        }
+    }
+}
+/// Most scanners a restored preference may carry; placement is manual,
+/// so anything beyond this is a corrupt or hand-edited file.
+const MAX_PERSISTED_SCANNERS: usize = 512;
 pub struct MapTools {
     pub placing: bool,
     enabled: bool,
@@ -878,6 +901,45 @@ fn scanner_targets<'a>(
 }
 
 impl MapTools {
+    /// Scanner placements for preferences, so they survive a restart
+    /// like pins and plans already do.
+    pub fn scanners_value(&self) -> Value {
+        serde_json::json!({
+            "enabled": self.enabled,
+            "target": self.target,
+            "placed": self.scanners,
+        })
+    }
+    /// Restore placements saved by `scanners_value`. Invalid entries are
+    /// dropped individually rather than discarding the whole set, and
+    /// upgrade counts are clamped to the imported capacity ceiling the
+    /// controls already enforce.
+    pub fn restore_scanners(&mut self, value: &Value) {
+        let Some(placed) = value["placed"].as_array() else {
+            return;
+        };
+        self.scanners = placed
+            .iter()
+            .filter_map(|entry| serde_json::from_value::<Scanner>(entry.clone()).ok())
+            .filter(|scanner| {
+                scanner
+                    .position
+                    .iter()
+                    .all(|axis| axis.is_finite() && axis.abs() < 1_000_000.)
+            })
+            .take(MAX_PERSISTED_SCANNERS)
+            .map(|mut scanner| {
+                scanner.range = scanner.range.min(100);
+                scanner.speed = scanner.speed.min(100 - scanner.range);
+                scanner
+            })
+            .collect();
+        self.enabled = value["enabled"].as_bool().unwrap_or(false) && !self.scanners.is_empty();
+        if let Some(target) = value["target"].as_str() {
+            self.target = target.to_owned();
+        }
+        self.dirty = true;
+    }
     pub fn add(&mut self, position: [f32; 3]) {
         self.scanners.push(Scanner {
             position,
@@ -1055,7 +1117,7 @@ impl MapTools {
    crate::ui_polish::slider(ui, egui::Slider::new(&mut self.opacity,0.1..=0.9).text("Opacity"), "Opacity", "0.90");
    if let Some(a)=data.temperature["noise_amplitude"].as_f64(){ui.weak(format!("±{:.1}°C local variation",a/2.));}
    if data.temperature["depth"].as_array().is_none_or(|v|v.is_empty()){ui.weak("Environment curves unavailable: showing biome baseline temperature.");}
-   let (low, high) = temperature_scale(&data, meta.is_below_zero());
+   let (low, high) = temperature_scale(&data, meta.capabilities().subzero_temperatures);
    ui.horizontal(|ui|{ui.colored_label(TEMP_COLD,"Cold");ui.label(format!("{low:.0}°C to {high:.0}°C"));ui.colored_label(TEMP_HOT,"Hot");});
   });
     }
@@ -1068,14 +1130,15 @@ impl MapTools {
         scale: f32,
         meta: &atlas_core::Metadata,
         map: &crate::maps::MapView,
-        layer: usize,
+        layer: atlas_core::MapLayer,
         objects: &[atlas_core::Placement],
         slots: &[atlas_core::Slot],
     ) {
         let data = load(&crate::storage::data_dir(), ctx);
         if self.temperature {
             let key = format!(
-                "{layer}:{}:{}:{}:{}:{}",
+                "{}:{}:{}:{}:{}:{}",
+                layer.index(),
                 map.heights.as_ptr() as usize,
                 map.heights.len(),
                 self.hour.to_bits(),
@@ -1111,7 +1174,8 @@ impl MapTools {
                             (-height).max(0.),
                             self.hour / 24.,
                         );
-                        let (low, high) = temperature_scale(&data, meta.is_below_zero());
+                        let (low, high) =
+                            temperature_scale(&data, meta.capabilities().subzero_temperatures);
                         let a = ((t - low) / (high - low)).clamp(0., 1.);
                         pixels.push(Color32::from_rgba_unmultiplied(
                             (35. + 220. * a) as u8,
@@ -1333,6 +1397,20 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn future_planning_schema_is_rejected_but_absent_means_not_imported() {
+        assert!(validate(0, &json!({"schema_version": 1})).is_ok());
+        // Absent/0 is the not-imported state the UI offers an import for.
+        assert!(validate(0, &json!({})).is_ok());
+        assert!(validate(0, &Value::Null).is_ok());
+        let error = validate(0, &json!({"schema_version": 2})).unwrap_err();
+        assert!(error.contains("planning.json"), "{error}");
+        assert!(build(&[Arc::new(json!({"schema_version": 2}))], &[0]).is_err());
+        assert_eq!(
+            build(&[Arc::new(json!({}))], &[0]).unwrap().schema_version,
+            0
+        );
+    }
+    #[test]
     fn duplicate_blueprint_names_show_unlock_source() {
         let mut data = Data::default();
         data.names
@@ -1370,6 +1448,34 @@ mod tests {
             serde_json::from_value(json!({"temperature":{"biomes":{"ice":-23}}})).unwrap();
         assert_eq!(temperature_scale(&colder, true), (-30., 100.));
         assert_eq!(temperature_scale(&Data::default(), true), (-10., 100.));
+    }
+    #[test]
+    fn scanner_placements_roundtrip_and_invalid_entries_drop() {
+        let mut tools = MapTools::default();
+        tools.restore_scanners(&json!({
+            "enabled": true,
+            "target": "titanium",
+            "placed": [
+                {"position": [10.0, -20.0, 30.0], "range": 2, "speed": 1},
+                {"position": [1e9, 0.0, 0.0], "range": 0, "speed": 0},
+                {"position": "garbage"},
+                {"position": [0.0, 0.0, 0.0], "range": 500, "speed": 500}
+            ]
+        }));
+        assert!(tools.enabled);
+        assert_eq!(tools.target, "titanium");
+        assert_eq!(tools.scanners.len(), 2);
+        assert_eq!(tools.scanners[0].position, [10.0, -20.0, 30.0]);
+        // Upgrade counts clamp to the same ceiling the controls enforce.
+        assert_eq!((tools.scanners[1].range, tools.scanners[1].speed), (100, 0));
+        let saved = tools.scanners_value();
+        let mut restored = MapTools::default();
+        restored.restore_scanners(&saved);
+        assert_eq!(restored.scanners_value(), saved);
+        // No placements: coverage cannot stay enabled.
+        let mut empty = MapTools::default();
+        empty.restore_scanners(&json!({"enabled": true, "placed": []}));
+        assert!(!empty.enabled);
     }
     #[test]
     fn scanner_targets_alphabetical_and_searchable() {

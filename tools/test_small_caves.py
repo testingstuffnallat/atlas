@@ -1,7 +1,10 @@
 from test_support import data_file, evidence_file
 from pathlib import Path
 import json, os, shutil, subprocess, tempfile, struct, unittest, array, sys
-from build_small_caves import group, NAMES
+from build_small_caves import group
+from game_profile import profile_for_id
+
+NAMES = list(profile_for_id("subnautica").small_cave_names)
 
 BASE = Path(__file__).resolve().parents[1]
 

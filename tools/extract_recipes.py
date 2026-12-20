@@ -6,17 +6,9 @@ from collections import Counter
 import json
 from pathlib import Path
 import re
+from dump_parse import jsonc
 from fs_utils import ensure_dir
 
-
-def jsonc(path):
-    text = Path(path).read_text(encoding="utf-8-sig")
-    text = re.sub(
-        r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/',
-        lambda m: "" if m[0].startswith(("//", "/*")) else m[0],
-        text,
-    )
-    return json.loads(text, strict=False)
 
 
 # Join numeric TechTypes, recipe ingredients, crafting menus, and localized names from the same game version.

@@ -82,7 +82,6 @@ class TerrainColourTests(unittest.TestCase):
             imp.game = root / "game"
             imp.identity = "subnautica"
             imp.completed = 0
-            imp._code_fp = "code"
             imp.args = SimpleNamespace(
                 terrain_probe=helper,
                 dotnet="dotnet",

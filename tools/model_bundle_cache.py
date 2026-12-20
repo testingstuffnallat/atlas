@@ -2,12 +2,16 @@
 
 Each source bundle is loaded once per batch rather than once per consumer. Dump
 only hierarchy/material/gameplay objects; mesh/texture binary dumps are wasteful.
-Cache keys describe source bytes/mtime and export format, not Python file edits.
+Cache keys describe the producing code, the AssetStudio/SchemaProbe
+binaries, dotnet, the Managed assemblies and the source bundles, so a
+parser fix or a bundled-tool upgrade re-exports instead of serving
+stale dumps until someone bumps a version string.
 """
 
 import concurrent.futures, hashlib, json, os, subprocess, xml.etree.ElementTree as ET
 from pathlib import Path
 from fs_utils import ensure_dir, resolve_path
+import cache_key
 
 DUMP_TYPES = {
     "GameObject",
@@ -37,7 +41,6 @@ TYPE_OPTIONS = {
     "CapsuleCollider": "capsuleCollider",
     "MeshCollider": "meshCollider",
 }
-VERSION = 1
 
 
 def batches(paths, max_bytes=32 * 1024 * 1024, max_files=24):
@@ -55,12 +58,38 @@ def batches(paths, max_bytes=32 * 1024 * 1024, max_files=24):
         yield group
 
 
-def key(paths):
-    return hashlib.sha256(
-        json.dumps(
-            [VERSION, [(p.name, p.stat().st_size, p.stat().st_mtime_ns) for p in paths]]
-        ).encode()
-    ).hexdigest()[:24]
+def key(paths, fingerprint=""):
+    """Batch folder key: producer fingerprint plus bundle identities."""
+    return cache_key.payload_digest(
+        [
+            fingerprint,
+            [cache_key.stat_identity(path) for path in paths],
+        ]
+    )[:24]
+
+
+def _producer_fingerprint(assetstudio, dotnet, managed, schema_probe):
+    """Code/binaries identity shared by every batch in one cache.
+
+    The dump code is this module's closure; stage_bundle is borrowed
+    from extract_encyclopedia_prefabs and hashed as that one function
+    so unrelated prefab-parser edits do not discard every dump.
+    """
+    here = Path(__file__).resolve().parent
+    return cache_key.payload_digest(
+        {
+            "code": cache_key.code_digest(
+                [Path(__file__)], exclude={"extract_encyclopedia_prefabs.py"}
+            ),
+            "stage_bundle": cache_key.function_digest(
+                here / "extract_encyclopedia_prefabs.py", "stage_bundle"
+            ),
+            "assetstudio": cache_key.binary_digest(assetstudio),
+            "schema_probe": cache_key.binary_digest(schema_probe),
+            "dotnet": cache_key.dotnet_identity(dotnet),
+            "managed": cache_key.managed_identity(managed),
+        }
+    )
 
 
 def rows(folder):
@@ -141,6 +170,9 @@ class BundleCache:
         self.physics = bool(extra_dump_types)
         self.dump_types = ALL_DUMP_TYPES | set(extra_dump_types or [])
         self.spawns = 0
+        self.fingerprint = _producer_fingerprint(
+            assetstudio, dotnet, managed, schema_probe
+        )
 
     def run(self, source, destination, options, log):
         self.spawns += 1
@@ -228,10 +260,26 @@ class BundleCache:
         ensure_dir(self.root, parents=True, exist_ok=True)
 
         def export(group):
-            folder = self.root / key(group)
+            folder = self.root / key(group, self.fingerprint)
             ensure_dir(folder, parents=True, exist_ok=True)
             marker = folder / "complete.json"
-            if not marker.is_file():
+            # Marker existence alone is not completeness: a partial or
+            # foreign entry (interrupted write, copied tree, older
+            # keying) must re-export rather than serve missing dumps.
+            complete = False
+            if marker.is_file():
+                try:
+                    recorded = json.loads(marker.read_text(encoding="utf-8-sig"))
+                except (ValueError, OSError):
+                    recorded = {}
+                complete = (
+                    recorded.get("fingerprint") == self.fingerprint
+                    and recorded.get("bundles") == [p.name for p in group]
+                    and (folder / "info/assets.xml").is_file()
+                    and (folder / "dump/assets.xml").is_file()
+                    and (folder / "sources.json").is_file()
+                )
+            if not complete:
                 log = folder / "export.log"
                 self.run(group, folder / "info", ["-m", "info", "--load-all"], log)
                 items = rows(folder / "info")
@@ -259,6 +307,7 @@ class BundleCache:
                 marker.write_text(
                     json.dumps(
                         {
+                            "fingerprint": self.fingerprint,
                             "bundles": [p.name for p in group],
                             "dump_types": sorted(self.dump_types),
                         }
@@ -306,9 +355,7 @@ class BundleCache:
                 manifest["dump_types"] = sorted(self.dump_types)
                 marker.write_text(json.dumps(manifest) + "\n", encoding="utf-8")
             state_file = folder / (
-                "physics-state-v2.json"
-                if self.physics
-                else "render-state-v1.json"
+                "physics-state.json" if self.physics else "render-state.json"
             )
             if self.schema_probe and not state_file.is_file():
                 self.spawns += 1
@@ -339,12 +386,27 @@ class BundleCache:
                     doc = json.loads(sidecar.read_text(encoding="utf-8-sig"))
                 except ValueError:
                     doc = None
-                if doc and doc.get("dump_types") == sorted(self.dump_types):
+                if (
+                    doc
+                    and doc.get("fingerprint") == self.fingerprint
+                    and doc.get("dump_types") == sorted(self.dump_types)
+                ):
+                    # Paths are stored relative to the batch folder so
+                    # a moved cache tree stays valid; resolve on load.
+                    def resolve(value):
+                        return str(folder / value) if value else None
+
                     return (
                         group,
                         folder,
-                        [tuple(row) for row in doc["assets"]],
-                        doc["meshes"],
+                        [
+                            (row[0], row[1], row[2], row[3], resolve(row[4]))
+                            for row in doc["assets"]
+                        ],
+                        {
+                            name: resolve(value)
+                            for name, value in doc["meshes"].items()
+                        },
                         doc["containers"],
                         doc["links"],
                     )
@@ -358,16 +420,27 @@ class BundleCache:
             }
             for ident, name, kind, source, _ in items:
                 path = dumps.get((source, str(ident)))
-                assets.append((ident, name, kind, source, str(path) if path else None))
+                assets.append(
+                    (
+                        ident,
+                        name,
+                        kind,
+                        source,
+                        path.relative_to(folder).as_posix() if path else None,
+                    )
+                )
                 mesh = geometry.get((source, str(ident)))
                 if kind == "Mesh" and mesh:
-                    meshes[source + "|" + str(ident)] = str(mesh)
+                    meshes[source + "|" + str(ident)] = mesh.relative_to(
+                        folder
+                    ).as_posix()
             links = json.loads(
                 (folder / "sources.json").read_text(encoding="utf-8-sig")
             )
             sidecar.write_text(
                 json.dumps(
                     {
+                        "fingerprint": self.fingerprint,
                         "dump_types": sorted(self.dump_types),
                         "assets": assets,
                         "meshes": meshes,
@@ -377,7 +450,23 @@ class BundleCache:
                 ),
                 encoding="utf-8",
             )
-            return (group, folder, assets, meshes, containers, links)
+            return (
+                group,
+                folder,
+                [
+                    (
+                        row[0],
+                        row[1],
+                        row[2],
+                        row[3],
+                        str(folder / row[4]) if row[4] else None,
+                    )
+                    for row in assets
+                ],
+                {name: str(folder / value) for name, value in meshes.items()},
+                containers,
+                links,
+            )
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             # Report finished batches immediately; a slow first submission
@@ -386,9 +475,9 @@ class BundleCache:
             for n, future in enumerate(concurrent.futures.as_completed(futures), 1):
                 group, folder, assets, meshes, containers, links = future.result()
                 state_file = folder / (
-                    "physics-state-v2.json"
+                    "physics-state.json"
                     if self.physics
-                    else "render-state-v1.json"
+                    else "render-state.json"
                 )
                 if state_file.is_file():
                     self.render_states.update(
@@ -466,14 +555,22 @@ class TextureCache:
             return
 
         def export(group):
-            folder = self.cache.root / key(group)
+            folder = self.cache.root / key(group, self.cache.fingerprint)
             ensure_dir(folder, parents=True, exist_ok=True)
             marker = folder / "texture-ids.json"
-            done = (
-                set(json.loads(marker.read_text(encoding="utf-8-sig")))
-                if marker.is_file()
-                else set()
-            )
+            done = set()
+            if marker.is_file():
+                try:
+                    recorded = json.loads(marker.read_text(encoding="utf-8-sig"))
+                except (ValueError, OSError):
+                    recorded = None
+                # Legacy markers are a bare id list with no producer
+                # identity: re-export once under the fingerprinted key.
+                if (
+                    isinstance(recorded, dict)
+                    and recorded.get("fingerprint") == self.cache.fingerprint
+                ):
+                    done = set(recorded.get("ids", []))
             missing = sorted(set(ids) - done)
             for i in range(0, len(missing), 700):
                 self.cache.run(
@@ -489,7 +586,14 @@ class TextureCache:
                 )
             if missing:
                 marker.write_text(
-                    json.dumps(sorted(done | set(ids))) + "\n", encoding="utf-8"
+                    json.dumps(
+                        {
+                            "fingerprint": self.cache.fingerprint,
+                            "ids": sorted(done | set(ids)),
+                        }
+                    )
+                    + "\n",
+                    encoding="utf-8",
                 )
             return list((folder / "textures").rglob("*.png"))
 
