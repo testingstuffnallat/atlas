@@ -139,7 +139,6 @@ pub fn test_ready() -> bool {
 
 // Build and validate a candidate store before exposing any of its files to callers.
 fn read_directory(directory: &Path) -> Result<Store, String> {
-    let mut files = BTreeMap::new();
     let mut total = 0u64;
     #[derive(Deserialize)]
     struct WorldIdentity {
@@ -154,6 +153,8 @@ fn read_directory(directory: &Path) -> Result<Store, String> {
         .and_then(|f| serde_json::from_reader::<_, WorldIdentity>(std::io::BufReader::new(f)).ok())
         .map(|m| m.game_id);
     let game = Game::from_legacy_id(identity.as_deref())?;
+    let mut paths = Vec::new();
+    let mut catalog_path = None;
     for &name in REQUIRED_FILES.iter().chain(["world-features.json"].iter()) {
         if !game.requires_file(name) {
             continue;
@@ -174,24 +175,72 @@ fn read_directory(directory: &Path) -> Result<Store, String> {
         if total > MAX_CACHE_BYTES {
             return Err("Imported data exceeds the supported cache size".into());
         }
-        let data =
-            std::fs::read(path).map_err(|e| format!("Cannot read imported file {name}: {e}"))?;
-        files.insert(name.to_string(), data.into_boxed_slice());
+        if name == "catalog.json" {
+            catalog_path = Some(path);
+        } else {
+            paths.push((name.to_string(), path, metadata.len()));
+        }
     }
+    let catalog_path = catalog_path.ok_or("Missing imported file catalog.json")?;
+    let files = read_files_parallel(&paths)?;
     let manifest = directory.join("manifest.json");
     if manifest.exists() {
         validate_manifest(&manifest)?;
     }
-    validate_files(&files)?;
-    let catalog = json(&files, "catalog.json")?;
-    // catalog.json is only consumed through the parsed catalog; do not keep
-    // its raw bytes resident for the life of the process.
-    files.remove("catalog.json");
+    let catalog = read_catalog(&catalog_path)?;
+    validate_files_with_catalog(&files, &catalog)?;
     Ok(Store {
         catalog,
         root: directory.to_path_buf(),
         files,
     })
+}
+fn read_files_parallel(
+    paths: &[(String, PathBuf, u64)],
+) -> Result<BTreeMap<String, Box<[u8]>>, String> {
+    if paths.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .clamp(1, 4)
+        .min(paths.len());
+    let chunk_size = paths.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = paths
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|(name, path, expected_len)| {
+                            let bytes = std::fs::read(path).map_err(|error| {
+                                format!("Cannot read imported file {name}: {error}")
+                            })?;
+                            if bytes.len() as u64 != *expected_len {
+                                return Err(format!("Imported file {name} changed while loading"));
+                            }
+                            Ok((name.clone(), bytes.into_boxed_slice()))
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                })
+            })
+            .collect();
+        let mut files = BTreeMap::new();
+        for handle in handles {
+            let loaded = handle
+                .join()
+                .map_err(|_| "Imported file reader stopped unexpectedly".to_string())??;
+            files.extend(loaded);
+        }
+        Ok(files)
+    })
+}
+fn read_catalog(path: &Path) -> Result<BTreeMap<String, crate::CatalogEntry>, String> {
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("Cannot read imported catalog.json: {e}"))?;
+    serde_json::from_reader(std::io::BufReader::new(file))
+        .map_err(|e| format!("Invalid imported catalog.json: {e}"))
 }
 /// Only the schema is needed here. Ignore file hashes while streaming rather than
 /// allocating tens of thousands of JSON values for large texture/tile imports.
@@ -308,7 +357,15 @@ fn validate_world_features(value: &Value) -> Result<(), String> {
     Ok(())
 }
 // Check cross-file indexes and binary shapes before map code assumes they are trustworthy.
+#[cfg(test)]
 fn validate_files(files: &BTreeMap<String, Box<[u8]>>) -> Result<(), String> {
+    let catalog: BTreeMap<String, CatalogEntry> = json(files, "catalog.json")?;
+    validate_files_with_catalog(files, &catalog)
+}
+fn validate_files_with_catalog(
+    files: &BTreeMap<String, Box<[u8]>>,
+    catalog: &BTreeMap<String, CatalogEntry>,
+) -> Result<(), String> {
     if files.contains_key("world-features.json") {
         validate_world_features(&json::<Value>(files, "world-features.json")?)?;
     }
@@ -382,7 +439,6 @@ fn validate_files(files: &BTreeMap<String, Box<[u8]>>) -> Result<(), String> {
             .all(|i| (*i as usize) < meta.biomes.len()),
         "Invalid biome index",
     )?;
-    let catalog: BTreeMap<String, CatalogEntry> = json(files, "catalog.json")?;
     fail(
         catalog.len() == ids.len() && ids.iter().all(|id| catalog.contains_key(*id)),
         "Catalogue does not match imported object identifiers",
@@ -693,6 +749,32 @@ pub fn catalog() -> &'static BTreeMap<String, crate::CatalogEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn parallel_file_loading_checks_the_expected_size() {
+        let root =
+            std::env::temp_dir().join(format!("atlas-assets-parallel-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let mut paths = Vec::new();
+        for index in 0..5 {
+            let name = format!("file-{index}.bin");
+            let path = root.join(&name);
+            let bytes = vec![index as u8; index + 1];
+            std::fs::write(&path, &bytes).unwrap();
+            paths.push((name, path, bytes.len() as u64));
+        }
+        let files = read_files_parallel(&paths).unwrap();
+        assert_eq!(files.len(), paths.len());
+        assert!(paths.iter().all(|(name, _, _)| files.contains_key(name)));
+
+        paths[0].2 += 1;
+        assert!(
+            read_files_parallel(&paths)
+                .unwrap_err()
+                .contains("changed while loading")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn explicit_local_manifest_is_read_without_loading_or_mutating_cache() {
         if let Some(path) = std::env::var_os("ATLAS_TEST_MANIFEST") {

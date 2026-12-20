@@ -191,6 +191,75 @@ pub(crate) struct DistributionApp {
     pub(crate) saves: saves::Saves,
     pub(crate) storage: storage::Settings,
     pub(crate) game_icons: game_icon::Icons,
+    pub(crate) map_load_job: Option<std::sync::mpsc::Receiver<MapLoadResult>>,
+    pub(crate) pending_map_profile: Option<String>,
+    pub(crate) map_load_generation: u64,
+}
+pub(crate) enum MapLoadResult {
+    Startup(Result<Box<InitialMap>, String>),
+    ValidateReplacement(Result<(), String>),
+    Profile {
+        generation: u64,
+        id: String,
+        result: Result<Box<crate::map_profile_view::PreparedMapProfile>, String>,
+    },
+}
+pub(crate) struct InitialMap {
+    atlas: Atlas,
+    selected_profile: String,
+    error: Option<String>,
+}
+fn invalidate_map_load_for_data_change(
+    map_changed: bool,
+    generation: &mut u64,
+    job: &mut Option<std::sync::mpsc::Receiver<MapLoadResult>>,
+    pending_profile: &mut Option<String>,
+) -> bool {
+    let was_active = job.is_some();
+    if map_changed {
+        *generation = generation.wrapping_add(1);
+        *job = None;
+        *pending_profile = None;
+    }
+    was_active
+}
+fn load_initial_map(
+    ctx: &egui::Context,
+    data: &std::path::Path,
+    preferences: &serde_json::Value,
+    selected_profile: &str,
+) -> Result<InitialMap, String> {
+    assets::load_directory(data)?;
+    let mut atlas = Atlas::from_context(ctx);
+    atlas.terrain_lod = preferences["terrain_lod"].as_bool().unwrap_or(true);
+    atlas.render_floating_island = preferences["render_floating_island"]
+        .as_bool()
+        .unwrap_or(true);
+    atlas.trim_map_edge = preferences["trim_map_edge"].as_bool().unwrap_or(false);
+    atlas.show_markers = preferences["show_markers"].as_bool().unwrap_or(true);
+    atlas.set_smooth_edges(ctx, preferences["smooth_edges"].as_bool().unwrap_or(true));
+    if let Ok(view) = serde_json::from_value::<MapViewState>(preferences["map_view"].clone()) {
+        view.apply(&mut atlas);
+    }
+    let mut selected_profile = selected_profile.to_owned();
+    let root = map_imports::root_for(data, &selected_profile);
+    let mut error = None;
+    if selected_profile != "legacy"
+        && let Err(message) = atlas.select_map_profile(ctx, &root)
+    {
+        error = Some(message);
+        selected_profile = "legacy".into();
+    }
+    if let Ok(bytes) = std::fs::read(data.join("tech-info.json"))
+        && let Ok(info) = serde_json::from_slice(&bytes)
+    {
+        atlas.tech_info = info;
+    }
+    Ok(InitialMap {
+        atlas,
+        selected_profile,
+        error,
+    })
 }
 impl DistributionApp {
     pub(crate) fn companion_action(&mut self, action: companion::Action) {
@@ -302,9 +371,16 @@ impl DistributionApp {
         }
     }
     pub(crate) fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        Self::from_context(&cc.egui_ctx)
+        Self::from_context_async(&cc.egui_ctx)
     }
+    #[cfg(test)]
     pub(crate) fn from_context(ctx: &egui::Context) -> Self {
+        Self::from_context_mode(ctx, false)
+    }
+    fn from_context_async(ctx: &egui::Context) -> Self {
+        Self::from_context_mode(ctx, true)
+    }
+    fn from_context_mode(ctx: &egui::Context, background_map_load: bool) -> Self {
         game_profile::activate(game_profile::active());
         apply_atlas_theme(ctx, 18.0);
         // A corrupt preferences file is backed up and reported by
@@ -352,19 +428,25 @@ impl DistributionApp {
         let profile_error = manifest
             .as_ref()
             .and_then(|result| result.as_ref().err().cloned());
-        let (mut atlas, mut error) =
-            if data.join("manifest.json").is_file() && data.join("metadata.json").is_file() {
-                match manifest
-                    .clone()
-                    .unwrap_or_else(|| Err("Manifest is missing or too large".into()))
-                    .and_then(|_| assets::load_directory(&data))
-                {
-                    Ok(()) => (Some(Atlas::from_context(ctx)), None),
-                    Err(error) => (None, Some(error)),
-                }
-            } else {
-                (None, None)
-            };
+        let data_ready =
+            data.join("manifest.json").is_file() && data.join("metadata.json").is_file();
+        let mut initial_error = profile_error.clone();
+        if data_ready && manifest.is_none() {
+            initial_error.get_or_insert_with(|| "Manifest is missing or too large".into());
+        }
+        let error = initial_error;
+        let (mut atlas, mut error) = if data_ready && !background_map_load {
+            match manifest
+                .clone()
+                .unwrap_or_else(|| Err("Manifest is missing or too large".into()))
+                .and_then(|_| assets::load_directory(&data))
+            {
+                Ok(()) => (Some(Atlas::from_context(ctx)), None),
+                Err(error) => (None, Some(error)),
+            }
+        } else {
+            (None, error)
+        };
         if let Some(atlas) = &mut atlas {
             atlas.terrain_lod = preferences["terrain_lod"].as_bool().unwrap_or(true);
             atlas.render_floating_island = preferences["render_floating_island"]
@@ -392,19 +474,22 @@ impl DistributionApp {
             selected_map_profile = "legacy".into();
         }
         let selected_root = map_imports::root_for(&data, &selected_map_profile);
-        if let Some(atlas) = &mut atlas
+        if !background_map_load
+            && let Some(atlas) = &mut atlas
             && let Ok(bytes) = std::fs::read(data.join("tech-info.json"))
             && let Ok(info) = serde_json::from_slice(&bytes)
         {
             atlas.tech_info = info;
         }
         let show_setup = !data.join("manifest.json").is_file();
+        let map_expected =
+            atlas.is_some() || background_map_load && data_ready && profile_error.is_none();
         let initial_screen =
-            if game_profile::capabilities().setup_first_without_data && atlas.is_none() {
+            if game_profile::capabilities().setup_first_without_data && !map_expected {
                 AppScreen::GameData
             } else if unfinished.map_3d
                 && game_profile::capabilities().map_3d
-                && atlas.is_none()
+                && !map_expected
                 && data.join("mesh3d/terrain.bin").is_file()
             {
                 AppScreen::Map3d
@@ -426,7 +511,11 @@ impl DistributionApp {
                 None => notices.join("\n"),
             });
         }
-        Self {
+        let can_start_map_load = background_map_load
+            && data_ready
+            && manifest.as_ref().is_some_and(Result::is_ok)
+            && profile_error.is_none();
+        let mut app = Self {
             ai_control,
             ai_control_status: String::new(),
             atlas,
@@ -436,7 +525,7 @@ impl DistributionApp {
             planning_tools: Default::default(),
             companion: Default::default(),
             base_planner,
-            events: events::Events::new_lazy(data),
+            events: events::Events::new_lazy(data.clone()),
             text_size,
             marker_scale,
             show_temperature: preferences["show_temperature"].as_bool().unwrap_or(false),
@@ -459,7 +548,24 @@ impl DistributionApp {
             saves: Default::default(),
             storage: Default::default(),
             game_icons: Default::default(),
+            map_load_job: None,
+            pending_map_profile: None,
+            map_load_generation: 0,
+        };
+        if can_start_map_load {
+            app.start_initial_map_load(ctx, data);
         }
+        app
+    }
+    fn start_initial_map_load(&mut self, ctx: &egui::Context, data: std::path::PathBuf) {
+        let context = ctx.clone();
+        let preferences = self.preferences.clone();
+        let selected_profile = self.selected_map_profile.clone();
+        self.map_load_job = Some(crate::worker::spawn(ctx.clone(), move || {
+            MapLoadResult::Startup(
+                load_initial_map(&context, &data, &preferences, &selected_profile).map(Box::new),
+            )
+        }));
     }
     pub(crate) fn save_preferences(&self) {
         let mut known = serde_json::json!({"text_size":self.text_size,"marker_scale":self.marker_scale,"show_temperature":self.show_temperature,"display":self.display,"unfinished":self.unfinished,"selected_map_profile":self.selected_map_profile});
@@ -518,6 +624,76 @@ impl DistributionApp {
                 self.profile_changed(ctx, &id);
             } else {
                 self.changed_data(ctx, map);
+            }
+        }
+    }
+    fn poll_map_load(&mut self, ctx: &egui::Context) {
+        let Some(result) = crate::worker::poll(&mut self.map_load_job) else {
+            return;
+        };
+        match result {
+            Ok(MapLoadResult::Startup(Ok(loaded))) => {
+                self.atlas = Some(loaded.atlas);
+                self.selected_map_profile = loaded.selected_profile;
+                let root = map_imports::root_for(&storage::data_dir(), &self.selected_map_profile);
+                self.map3d.set_root(root);
+                if let Some(error) = loaded.error {
+                    self.map_error = Some(error);
+                }
+                crate::runtime_log::event(
+                    "map.load.complete",
+                    || serde_json::json!({"profile": self.selected_map_profile}),
+                );
+            }
+            Ok(MapLoadResult::Startup(Err(error))) => {
+                crate::runtime_log::event(
+                    "map.load.failed",
+                    || serde_json::json!({"error": error}),
+                );
+                self.map_error = Some(error);
+            }
+            Ok(MapLoadResult::ValidateReplacement(Ok(()))) => {
+                self.map_error = None;
+            }
+            Ok(MapLoadResult::ValidateReplacement(Err(error))) => {
+                self.map_error = Some(error);
+            }
+            Ok(MapLoadResult::Profile {
+                generation,
+                id,
+                result,
+            }) if generation == self.map_load_generation => {
+                self.pending_map_profile = None;
+                match result {
+                    Ok(prepared) => {
+                        let root = prepared.root().to_path_buf();
+                        if let Some(atlas) = &mut self.atlas {
+                            atlas.install_map_profile(ctx, *prepared);
+                            self.map3d.set_root(root);
+                            self.selected_map_profile = id;
+                            self.map_error = None;
+                            crate::runtime_log::event(
+                                "map.profile.loaded",
+                                || serde_json::json!({"id": self.selected_map_profile}),
+                            );
+                        } else {
+                            self.map_error =
+                                Some("Map profile finished loading without an active map.".into());
+                        }
+                    }
+                    Err(error) => {
+                        crate::runtime_log::event(
+                            "map.profile.select_failed",
+                            || serde_json::json!({"id": id, "error": error}),
+                        );
+                        self.map_error = Some(error);
+                    }
+                }
+            }
+            Ok(MapLoadResult::Profile { .. }) => {}
+            Err(error) => {
+                self.pending_map_profile = None;
+                self.map_error = Some(error.into());
             }
         }
     }
@@ -620,6 +796,12 @@ impl DistributionApp {
         }
     }
     pub(crate) fn changed_data(&mut self, ctx: &egui::Context, map: bool) {
+        let map_load_was_active = invalidate_map_load_for_data_change(
+            map,
+            &mut self.map_load_generation,
+            &mut self.map_load_job,
+            &mut self.pending_map_profile,
+        );
         self.game_icons.invalidate();
         self.map_choices = None;
         self.companion.invalidate();
@@ -646,63 +828,68 @@ impl DistributionApp {
                 eframe::App::on_exit(atlas, None);
             }
             self.atlas = None;
-            self.map_restart = assets::is_loaded();
+            self.map_restart = assets::is_loaded() || map_load_was_active;
         }
         let root = storage::data_dir();
-        if self.atlas.is_none() {
+        if self.atlas.is_none() && self.map_load_job.is_none() {
             if self.map_restart {
-                // Validate the replacement on disk even when the old immutable
-                // cache is loaded. Never reopen that cache as though it
-                // contained the newly imported files.
-                self.map_error = assets::validate_directory(&root).err();
+                let root = root.clone();
+                self.map_load_job = Some(crate::worker::spawn(ctx.clone(), move || {
+                    MapLoadResult::ValidateReplacement(assets::validate_directory(&root))
+                }));
             } else {
-                // load_directory validates as part of loading; validating
-                // first would read the whole cache twice.
-                match assets::load_directory(&root) {
-                    Ok(()) => {
-                        self.map_error = None;
-                        self.atlas = Some(Atlas::from_context(ctx));
-                        // A fresh Atlas starts on the core root while the
-                        // viewer may still point at the selected profile;
-                        // re-apply the selection so the terrain toggle
-                        // availability and rendering read the same root.
-                        let selected = self.selected_map_profile.clone();
-                        self.select_profile(ctx, &selected);
-                    }
-                    Err(error) => self.map_error = Some(error),
-                }
+                self.start_initial_map_load(ctx, root);
             }
         }
     }
     pub(crate) fn select_profile(&mut self, ctx: &egui::Context, id: &str) {
-        let core = storage::data_dir();
-        let root = map_imports::root_for(&core, id);
-        if let Some(atlas) = &mut self.atlas
-            && let Err(message) = atlas.select_map_profile(ctx, &root)
-        {
-            crate::runtime_log::event(
-                "map.profile.select_failed",
-                || serde_json::json!({"id": id, "root": root.display().to_string(), "error": message}),
-            );
-            self.map_error = Some(message);
+        if self.map_load_job.is_some() {
             return;
         }
-        crate::runtime_log::event("map.profile.select", || {
-            serde_json::json!({
-                "id": id,
-                "root": root.display().to_string(),
-                "mesh_ready": root.join("mesh3d/terrain.bin").is_file(),
-                "tile_index_ready": root.join("mesh3d/index.json").is_file(),
-                "textures_ready": root.join("terrain-colours/index.json").is_file(),
-            })
-        });
-        self.map3d.set_root(root);
-        self.selected_map_profile = id.to_owned();
-        self.map_error = None;
+        let core = storage::data_dir();
+        let root = map_imports::root_for(&core, id);
+        let Some(atlas) = &mut self.atlas else {
+            return;
+        };
+        if atlas.activate_cached_map_profile(ctx, &root) {
+            self.map3d.set_root(root);
+            self.selected_map_profile = id.to_owned();
+            self.map_error = None;
+            crate::runtime_log::event("map.profile.cache_hit", || serde_json::json!({"id": id}));
+            return;
+        }
+        let core_meta = atlas.meta.clone();
+        let batches = atlas.batches.clone();
+        let objects = atlas.objects.clone();
+        let slots = atlas.slots.clone();
+        let generation = self.map_load_generation.wrapping_add(1);
+        self.map_load_generation = generation;
+        self.pending_map_profile = Some(id.to_owned());
+        let id = id.to_owned();
+        crate::runtime_log::event(
+            "map.profile.select",
+            || serde_json::json!({"id": id, "root": root.display().to_string(), "loading": true}),
+        );
+        self.map_load_job = Some(crate::worker::spawn(ctx.clone(), move || {
+            MapLoadResult::Profile {
+                generation,
+                id,
+                result: crate::map_profile_view::prepare_map_profile(
+                    root, core_meta, batches, objects, slots,
+                )
+                .map(Box::new),
+            }
+        }));
     }
     pub(crate) fn profile_changed(&mut self, ctx: &egui::Context, id: &str) {
+        self.map_load_generation = self.map_load_generation.wrapping_add(1);
+        self.map_load_job = None;
+        self.pending_map_profile = None;
         self.map_choices = None;
         self.data_manager.invalidate();
+        if let Some(atlas) = &mut self.atlas {
+            atlas.clear_profile_cache();
+        }
         let core = storage::data_dir();
         let available = map_imports::available(&core);
         let still_available = available
@@ -736,9 +923,16 @@ impl DistributionApp {
             );
         }
         let choices = self.map_choices.clone().unwrap_or_default();
-        let mut selected = self.selected_map_profile.clone();
+        let mut selected = self
+            .pending_map_profile
+            .clone()
+            .unwrap_or_else(|| self.selected_map_profile.clone());
         {
             ui.weak("Map Import");
+            if self.pending_map_profile.is_some() {
+                ui.spinner();
+                ui.weak("Loading…");
+            }
             if !choices.iter().any(|s| s.id == selected) {
                 selected = map_imports::default_selected(&choices, None);
             }
@@ -812,6 +1006,7 @@ impl DistributionApp {
             || self.background_imports.iter().any(setup::Setup::is_running)
             || self.map3d.exports_busy()
             || self.data_manager.is_busy()
+            || self.map_load_job.is_some()
     }
     pub(crate) fn switch_game(
         &mut self,
@@ -836,7 +1031,14 @@ impl DistributionApp {
         self.encyclopedia.stop_audio();
         self.events.stop_audio();
         game_profile::activate(game);
-        *self = Self::from_context(ctx);
+        #[cfg(test)]
+        {
+            *self = Self::from_context(ctx);
+        }
+        #[cfg(not(test))]
+        {
+            *self = Self::from_context_async(ctx);
+        }
         ctx.request_repaint();
     }
     pub(crate) fn restart(&mut self, ctx: &egui::Context) {
@@ -1366,9 +1568,14 @@ impl eframe::App for DistributionApp {
             }
         }
         self.poll_imports(ctx);
+        self.poll_map_load(ctx);
         self.import_queue_ui(ctx);
-        self.data_manager.imports_busy =
-            self.setup.is_running() || self.background_imports.iter().any(setup::Setup::is_running);
+        self.data_manager.imports_busy = self.setup.is_running()
+            || self.background_imports.iter().any(setup::Setup::is_running)
+            || self.map_load_job.is_some();
+        if self.map_load_job.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
         self.saves.poll();
         self.encyclopedia.save = self.saves.snapshot.clone();
         if let Some(atlas) = &mut self.atlas {
@@ -1451,7 +1658,16 @@ impl eframe::App for DistributionApp {
             }
             AppScreen::Settings => self.settings(ctx),
             AppScreen::Map3d => {
-                let import = if let Some(atlas) = &mut self.atlas {
+                let import = if self.map_load_job.is_some() {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(ui.available_height() * 0.4);
+                            ui.spinner();
+                            ui.label("Loading map data…");
+                        });
+                    });
+                    false
+                } else if let Some(atlas) = &mut self.atlas {
                     atlas.marker_scale = self.marker_scale;
                     atlas.interface_shared(ctx, Some((&mut self.map3d, frame)))
                 } else {
@@ -1498,7 +1714,13 @@ impl eframe::App for DistributionApp {
                     atlas.interface_maps(ctx, None, Some((&mut self.map3d, frame)));
                 } else {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        if self.map_restart && self.map_error.is_none() {
+                        if self.map_load_job.is_some() {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(ui.available_height() * 0.4);
+                                ui.spinner();
+                                ui.label("Loading map data…");
+                            });
+                        } else if self.map_restart && self.map_error.is_none() {
                             ui.heading("Map data imported");
                             ui.label("Restart Atlas to open the updated map.");
                             if ui.button("Restart Atlas").clicked() {
@@ -1870,6 +2092,39 @@ mod game_parity_tests {
                 "Events"
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod map_load_invalidation_tests {
+    use super::*;
+
+    #[test]
+    fn unrelated_data_changes_preserve_pending_map_loads() {
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        let mut job = Some(receiver);
+        let mut generation = 7;
+        let mut pending_profile = Some("custom".to_owned());
+
+        assert!(invalidate_map_load_for_data_change(
+            false,
+            &mut generation,
+            &mut job,
+            &mut pending_profile,
+        ));
+        assert_eq!(generation, 7);
+        assert!(job.is_some());
+        assert_eq!(pending_profile.as_deref(), Some("custom"));
+
+        assert!(invalidate_map_load_for_data_change(
+            true,
+            &mut generation,
+            &mut job,
+            &mut pending_profile,
+        ));
+        assert_eq!(generation, 8);
+        assert!(job.is_none());
+        assert!(pending_profile.is_none());
     }
 }
 

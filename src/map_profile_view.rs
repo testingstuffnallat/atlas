@@ -1,86 +1,162 @@
 //! Switch only terrain datasets; object catalogues and user selections remain shared.
 use crate::{Atlas, MapLayer, Metadata, classify_layer, egui, maps};
-use std::path::Path;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
 impl Atlas {
     /// Validate and construct a replacement before changing the currently displayed map.
     /// Profile metadata must describe the same world and catalogue as the core import.
     pub fn select_map_profile(&mut self, ctx: &egui::Context, root: &Path) -> Result<(), String> {
-        let metadata = std::fs::read(root.join("metadata.json"))
-            .map_err(|e| format!("Cannot read map metadata: {e}"))?;
-        if metadata.len() > 64 * 1024 * 1024 {
-            return Err("Map metadata is too large".into());
+        if self.activate_cached_map_profile(ctx, root) {
+            return Ok(());
         }
-        let meta: Metadata =
-            serde_json::from_slice(&metadata).map_err(|e| format!("Invalid map metadata: {e}"))?;
-        let pixels = meta
-            .width
-            .checked_mul(meta.height)
-            .filter(|n| *n > 0 && *n <= 4096 * 4096)
-            .ok_or("Unsupported map dimensions")?;
-        if meta.game() != self.meta.game()
-            || meta.origin != self.meta.origin
-            || meta.world_size != self.meta.world_size
-            || meta.biomes != self.meta.biomes
-            || meta.types.len() != self.meta.types.len()
-            || meta
-                .types
-                .iter()
-                .zip(&self.meta.types)
-                .any(|(a, b)| a.id != b.id)
-        {
-            return Err("This map import belongs to different game data".into());
-        }
-        let biomes = std::fs::read(root.join("biomes.bin"))
-            .map_err(|e| format!("Cannot read biome grid: {e}"))?;
-        if biomes.len() != pixels || biomes.iter().any(|b| *b as usize >= meta.biomes.len()) {
-            return Err("Invalid biome grid".into());
-        }
-        let caves = maps::CaveIntervals::load_from(root, &meta)?;
-        let mut views = maps::load_profile(ctx, &meta, &self.batches, &caves, &biomes, root)?;
-        views.push(caves.view(ctx, &meta, &self.batches, self.cave_height));
-        if self.layer == MapLayer::SmallCaves {
-            views.push(caves.small_view(ctx, &meta, &self.batches, self.cave_step));
-        }
-        let crater = maps::crater_outline_from(&meta, &biomes);
-        let classify = |position, tag: Option<&str>| {
-            let layer = classify_layer(&meta, &self.batches, position, tag);
-            if layer == MapLayer::Surface && caves.small_group(&meta, position, tag).is_some() {
-                MapLayer::SmallCaves
-            } else {
-                layer
-            }
+        let prepared = prepare_map_profile(
+            root.to_path_buf(),
+            self.meta.clone(),
+            self.batches.clone(),
+            self.objects.clone(),
+            self.slots.clone(),
+        )?;
+        self.install_map_profile(ctx, prepared);
+        Ok(())
+    }
+
+    pub(crate) fn install_map_profile(
+        &mut self,
+        ctx: &egui::Context,
+        prepared: PreparedMapProfile,
+    ) {
+        let PreparedMapProfile {
+            root,
+            source_stamp,
+            width,
+            height,
+            biomes,
+            caves,
+            views,
+            crater,
+            object_layers,
+            slot_layers,
+        } = prepared;
+        let mut profile_meta = self.meta.clone();
+        profile_meta.width = width;
+        profile_meta.height = height;
+        let views: Vec<_> = views
+            .into_iter()
+            .map(|view| view.upload(ctx, &profile_meta))
+            .collect();
+        let incoming = CachedMapProfile {
+            root,
+            source_stamp,
+            width,
+            height,
+            biomes,
+            caves,
+            maps: views,
+            crater,
+            crater_smooth: Vec::new(),
+            object_layers,
+            slot_layers,
         };
-        let object_layers = self
-            .objects
-            .iter()
-            .map(|p| classify(p.position, None))
-            .collect();
-        let slot_layers = self
-            .slots
-            .iter()
-            .map(|s| {
-                classify(
-                    s.position,
-                    meta.slot_biomes
-                        .get(&s.biome.to_string())
-                        .map(String::as_str),
-                )
-            })
-            .collect();
-        self.meta.width = meta.width;
-        self.meta.height = meta.height;
+        let current = self.take_map_profile();
+        self.profile_cache = (current.root != incoming.root
+            && current.source_stamp.is_some()
+            && current.estimated_bytes() <= PROFILE_CACHE_LIMIT)
+            .then_some(current);
+        self.apply_map_profile(ctx, incoming);
+    }
+
+    pub(crate) fn activate_cached_map_profile(&mut self, ctx: &egui::Context, root: &Path) -> bool {
+        if self.map_data_root == root {
+            return false;
+        }
+        if !self.profile_cache.as_ref().is_some_and(|profile| {
+            profile.root == root
+                && profile
+                    .source_stamp
+                    .as_ref()
+                    .is_some_and(|stamp| profile_source_stamp(root).as_ref() == Some(stamp))
+        }) {
+            if self
+                .profile_cache
+                .as_ref()
+                .is_some_and(|profile| profile.root == root)
+            {
+                self.profile_cache = None;
+            }
+            return false;
+        }
+        let cached = self
+            .profile_cache
+            .take()
+            .expect("Matched map profile cache");
+        let current = self.take_map_profile();
+        self.profile_cache = (current.root != cached.root
+            && current.source_stamp.is_some()
+            && current.estimated_bytes() <= PROFILE_CACHE_LIMIT)
+            .then_some(current);
+        self.apply_map_profile(ctx, cached);
+        true
+    }
+
+    pub(crate) fn clear_profile_cache(&mut self) {
+        self.profile_cache = None;
+    }
+
+    fn take_map_profile(&mut self) -> CachedMapProfile {
+        let maps = self.maps.drain(..).take(MapLayer::MAJOR.len()).collect();
+        CachedMapProfile {
+            root: self.map_data_root.clone(),
+            source_stamp: profile_source_stamp(&self.map_data_root),
+            width: self.meta.width,
+            height: self.meta.height,
+            biomes: std::mem::take(&mut self.map_biomes),
+            caves: std::mem::take(&mut self.cave_intervals),
+            maps,
+            crater: std::mem::take(&mut self.crater_lines),
+            crater_smooth: std::mem::take(&mut self.crater_lines_smooth),
+            object_layers: std::mem::take(&mut self.object_layers),
+            slot_layers: std::mem::take(&mut self.slot_layers),
+        }
+    }
+
+    fn apply_map_profile(&mut self, ctx: &egui::Context, profile: CachedMapProfile) {
+        let CachedMapProfile {
+            root,
+            source_stamp: _,
+            width,
+            height,
+            biomes,
+            caves,
+            mut maps,
+            crater,
+            crater_smooth,
+            object_layers,
+            slot_layers,
+        } = profile;
+        self.meta.width = width;
+        self.meta.height = height;
+        maps.push(caves.view(ctx, &self.meta, &self.batches, self.cave_height));
+        if self.layer == MapLayer::SmallCaves {
+            maps.push(caves.small_view(ctx, &self.meta, &self.batches, self.cave_step));
+        }
         self.map_biomes = biomes;
         self.trim_texture = None;
-        self.map_data_root = root.to_path_buf();
-        self.maps = views;
+        self.map_data_root = root;
+        self.maps = maps;
         self.cave_intervals = caves;
         self.refresh_biome_filter(ctx);
-        self.crater_lines_smooth = crate::maps::smooth_segments(&crater);
+        self.crater_lines_smooth = if crater_smooth.is_empty() {
+            crate::maps::smooth_segments(&crater)
+        } else {
+            crater_smooth
+        };
         self.crater_lines = crater;
         self.object_layers = object_layers;
         self.slot_layers = slot_layers;
-        // Reclassify save positions without rebuilding inventories or clearing checked types.
         if let Some(save) = &self.save {
             self.save_object_layers = save["map_objects"]
                 .as_array()
@@ -101,13 +177,225 @@ impl Atlas {
                 .collect();
         }
         self.reset_map_selection();
-        Ok(())
     }
+}
+
+const PROFILE_CACHE_LIMIT: usize = 128 * 1024 * 1024;
+pub(crate) struct CachedMapProfile {
+    root: PathBuf,
+    source_stamp: Option<Vec<FileStamp>>,
+    width: usize,
+    height: usize,
+    biomes: Vec<u8>,
+    caves: maps::CaveIntervals,
+    maps: Vec<maps::MapView>,
+    crater: Vec<[[f32; 2]; 2]>,
+    crater_smooth: Vec<[[f32; 2]; 2]>,
+    object_layers: Vec<MapLayer>,
+    slot_layers: Vec<MapLayer>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    name: String,
+    length: u64,
+    modified: SystemTime,
+}
+impl CachedMapProfile {
+    fn estimated_bytes(&self) -> usize {
+        self.biomes
+            .capacity()
+            .saturating_add(self.caves.estimated_bytes())
+            .saturating_add(
+                self.maps
+                    .iter()
+                    .map(maps::MapView::estimated_bytes)
+                    .fold(0usize, usize::saturating_add),
+            )
+            .saturating_add(
+                self.crater
+                    .capacity()
+                    .saturating_add(self.crater_smooth.capacity())
+                    .saturating_mul(std::mem::size_of::<[[f32; 2]; 2]>()),
+            )
+            .saturating_add(
+                self.object_layers
+                    .capacity()
+                    .saturating_add(self.slot_layers.capacity())
+                    .saturating_mul(std::mem::size_of::<MapLayer>()),
+            )
+    }
+}
+
+pub(crate) struct PreparedMapProfile {
+    root: PathBuf,
+    source_stamp: Option<Vec<FileStamp>>,
+    width: usize,
+    height: usize,
+    biomes: Vec<u8>,
+    caves: maps::CaveIntervals,
+    views: Vec<maps::PreparedView>,
+    crater: Vec<[[f32; 2]; 2]>,
+    object_layers: Vec<MapLayer>,
+    slot_layers: Vec<MapLayer>,
+}
+impl PreparedMapProfile {
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+}
+
+pub(crate) fn prepare_map_profile(
+    root: PathBuf,
+    core_meta: Metadata,
+    batches: BTreeMap<[i32; 3], String>,
+    objects: Vec<atlas_core::Placement>,
+    slots: Vec<atlas_core::Slot>,
+) -> Result<PreparedMapProfile, String> {
+    let before = profile_source_stamp(&root);
+    let metadata = std::fs::read(root.join("metadata.json"))
+        .map_err(|e| format!("Cannot read map metadata: {e}"))?;
+    if metadata.len() > 64 * 1024 * 1024 {
+        return Err("Map metadata is too large".into());
+    }
+    let meta: Metadata =
+        serde_json::from_slice(&metadata).map_err(|e| format!("Invalid map metadata: {e}"))?;
+    let pixels = meta
+        .width
+        .checked_mul(meta.height)
+        .filter(|n| *n > 0 && *n <= 4096 * 4096)
+        .ok_or("Unsupported map dimensions")?;
+    if meta.game() != core_meta.game()
+        || meta.origin != core_meta.origin
+        || meta.world_size != core_meta.world_size
+        || meta.biomes != core_meta.biomes
+        || meta.types.len() != core_meta.types.len()
+        || meta
+            .types
+            .iter()
+            .zip(&core_meta.types)
+            .any(|(a, b)| a.id != b.id)
+    {
+        return Err("This map import belongs to different game data".into());
+    }
+    let biomes = std::fs::read(root.join("biomes.bin"))
+        .map_err(|e| format!("Cannot read biome grid: {e}"))?;
+    if biomes.len() != pixels || biomes.iter().any(|b| *b as usize >= meta.biomes.len()) {
+        return Err("Invalid biome grid".into());
+    }
+    let caves = maps::CaveIntervals::load_from(&root, &meta)?;
+    let views = maps::prepare_profile(&meta, &batches, &caves, &biomes, &root)?;
+    let crater = maps::crater_outline_from(&meta, &biomes);
+    let classify = |position, tag: Option<&str>| {
+        let layer = classify_layer(&meta, &batches, position, tag);
+        if layer == MapLayer::Surface && caves.small_group(&meta, position, tag).is_some() {
+            MapLayer::SmallCaves
+        } else {
+            layer
+        }
+    };
+    let object_layers = objects.iter().map(|p| classify(p.position, None)).collect();
+    let slot_layers = slots
+        .iter()
+        .map(|s| {
+            classify(
+                s.position,
+                meta.slot_biomes
+                    .get(&s.biome.to_string())
+                    .map(String::as_str),
+            )
+        })
+        .collect();
+    let after = profile_source_stamp(&root);
+    if before.is_some() && after != before {
+        return Err("Map import changed while it was loading".into());
+    }
+    Ok(PreparedMapProfile {
+        root,
+        source_stamp: after,
+        width: meta.width,
+        height: meta.height,
+        biomes,
+        caves,
+        views,
+        crater,
+        object_layers,
+        slot_layers,
+    })
+}
+
+fn profile_source_stamp(root: &Path) -> Option<Vec<FileStamp>> {
+    let names = [
+        "metadata.json",
+        "biomes.bin",
+        "depth-islands.bin",
+        "depth-surface.bin",
+        "depth-jellyshroom.bin",
+        "depth-lost-river.bin",
+        "depth-ilz.bin",
+        "depth-lava-lakes.bin",
+        "cave-interval-offsets.bin",
+        "cave-intervals.bin",
+        "small-cave-groups.bin",
+        "small-cave-surface-groups.bin",
+        "small-cave-surface-ceilings.bin",
+    ];
+    let mut stamps = Vec::with_capacity(names.len() + 1);
+    for name in names {
+        let metadata = std::fs::symlink_metadata(root.join(name)).ok()?;
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            return None;
+        }
+        stamps.push(FileStamp {
+            name: name.into(),
+            length: metadata.len(),
+            modified: metadata.modified().ok()?,
+        });
+    }
+    let profile = root.join("profile.json");
+    if let Ok(metadata) = std::fs::symlink_metadata(profile) {
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            return None;
+        }
+        stamps.push(FileStamp {
+            name: "profile.json".into(),
+            length: metadata.len(),
+            modified: metadata.modified().ok()?,
+        });
+    }
+    Some(stamps)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn profile_cache_source_stamp_changes_when_source_data_changes() {
+        let root =
+            std::env::temp_dir().join(format!("atlas-map-profile-stamp-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        for name in [
+            "metadata.json",
+            "biomes.bin",
+            "depth-islands.bin",
+            "depth-surface.bin",
+            "depth-jellyshroom.bin",
+            "depth-lost-river.bin",
+            "depth-ilz.bin",
+            "depth-lava-lakes.bin",
+            "cave-interval-offsets.bin",
+            "cave-intervals.bin",
+            "small-cave-groups.bin",
+            "small-cave-surface-groups.bin",
+            "small-cave-surface-ceilings.bin",
+        ] {
+            std::fs::write(root.join(name), [0]).unwrap();
+        }
+        let before = profile_source_stamp(&root).unwrap();
+        std::fs::write(root.join("biomes.bin"), [0, 1]).unwrap();
+        let after = profile_source_stamp(&root).unwrap();
+        assert_ne!(before, after);
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     #[cfg_attr(
         not(feature = "game-data-tests"),
