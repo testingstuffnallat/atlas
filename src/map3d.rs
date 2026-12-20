@@ -739,6 +739,7 @@ impl Viewer {
                             "images": data.images.len(),
                             "decoded_bytes": data.decoded_bytes,
                             "downscaled_images": data.downscaled_images,
+                            "material_diagnostics": data.diagnostics,
                             "duration_ms": started.elapsed().as_millis() as u64,
                         })
                     }),

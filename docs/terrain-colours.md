@@ -35,7 +35,14 @@ weights follow the normal components raised to twice the material's blend
 sharpness. Capped materials use the cap image's alpha, signed upward normal,
 border angle, offset and softness to transition between cap and side textures.
 Texture alpha supplies surface-pattern information; it is not treated as ordinary
-transparent terrain.
+transparent terrain. Shader property names vary between game builds and material
+variants, so the importer accepts the known aliases for the main, side and cap
+textures, colours and scales, and records the property names each material
+actually carries. A material with only a cap texture shows that texture on
+slopes too, and degenerate values from unused properties (near-black colours,
+scales that would sample one texel or mip-average flat, implausible cap
+angles) are repaired on import and again on load, so already-imported
+datasets are fixed without a reimport.
 
 The preview does not reproduce the game's lighting, normal maps, specular effects,
 emission or animated lava. Blending between different voxel materials uses mesh
@@ -64,7 +71,8 @@ Launching with `--log` (optionally `--log=<path>`) appends structured JSON
 lines to `atlas-runtime.log` in the Atlas app folder. Terrain events include
 `map.profile.select`, `map.mesh.loaded`/`load_failed`,
 `terrain.palette.load_start`/`loaded`/`load_failed` (with material, image,
-mapped-vertex and downscaled-image counts), `map.tiles.index_loaded` and
+mapped-vertex and downscaled-image counts, plus per-material texture slots,
+effective parameters, texture colour/alpha statistics and any repairs), `map.tiles.index_loaded` and
 view changes, `map.tile.load_failed`, and `map.paint_top_down` decisions
 (`textured`, or which fallback kept the 2D map). Without the flag no log is
 written and the diagnostic fields are not built.

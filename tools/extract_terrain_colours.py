@@ -12,6 +12,61 @@ from pathlib import Path
 from game_layout import bundle_dir
 from fs_utils import ensure_dir
 
+# Shader property names vary between game builds and material variants.
+# The first name present wins; the canonical names come first so existing
+# palettes extract identically. Missing a side/cap name would otherwise
+# produce a cap-only or side-only record whose unused colour property is
+# often black, rendering uniform near-black slopes.
+TEXTURE_PROPERTIES = {
+    "main": ("_MainTex", "_MainTexture", "_BaseMap", "_DiffuseTex"),
+    "side": ("_SideTexture", "_SideTex", "_SideMap"),
+    "cap": ("_CapTexture", "_CapTex", "_CapMap", "_TopTexture", "_TopTex"),
+}
+SCALE_PROPERTIES = {
+    "main": ("_TriplanarScale", "_MainScale"),
+    "side": ("_SideScale", "_SideTextureScale"),
+    "cap": ("_CapScale", "_CapTextureScale", "_TopScale"),
+}
+COLOR_PROPERTIES = {
+    "color": ("_Color", "_BaseColor"),
+    "side_color": ("_SideColor", "_SideColour", "_Color", "_BaseColor"),
+    "cap_color": ("_CapColor", "_CapColour", "_TopColor", "_TopColour"),
+}
+
+
+def first_present(mapping, names):
+    """First (name, value) present in mapping, else (None, None)."""
+    for name in names:
+        if name in mapping:
+            return name, mapping[name]
+    return None, None
+
+
+def usable_scale(value, fallback):
+    """Triplanar repeats per metre, or fallback when degenerate.
+
+    Mirrors the loader sanitise: below 0.005 the texture repeats over
+    more than 200 m (one texel at map zoom) and above 2 it repeats
+    every half metre (mip-averaged flat), so neither can be the scale
+    the game renders with.
+    """
+    if value is not None and 0.005 <= abs(value) <= 2.0:
+        return value
+    return fallback
+
+
+def repair_colour(colour):
+    """Neutral white for a near-black multiplier; clamped otherwise.
+
+    A colour whose brightest channel is under 0.03 crushes any texture
+    to uniform near-black, which means the property is unused in this
+    material variant rather than an authored tint.
+    """
+    rgb = [min(max(v, 0.0), 4.0) for v in colour[:3]]
+    if all(v < 0.03 for v in rgb):
+        rgb = [1.0, 1.0, 1.0]
+    return rgb + [colour[3] if len(colour) > 3 else 1.0]
+
 
 def lz4_block(data, expected):
     """Decode raw LZ4 blocks used by UnityFS directory metadata."""
@@ -346,9 +401,10 @@ def extract(a):
         }
     ]
 
-    def color(props, name, default=(1.0, 1.0, 1.0, 1.0)):
-        value = {i["Key"]: i["Value"] for i in props.get("m_Colors", [])}.get(name)
-        return [value.get(k, 1.0) for k in "RGBA"] if value else list(default)
+    def color(props, names):
+        colours = {i["Key"]: i["Value"] for i in props.get("m_Colors", [])}
+        _, value = first_present(colours, names)
+        return [value.get(k, 1.0) for k in "RGBA"] if value else [1.0, 1.0, 1.0, 1.0]
 
     for typ, filled, source, fid, pid in palette:
         if not filled or not pid:
@@ -360,26 +416,33 @@ def extract(a):
         props = doc["m_SavedProperties"]
         floats = {i["Key"]: i["Value"] for i in props.get("m_Floats", [])}
         envs = {i["Key"]: i["Value"] for i in props.get("m_TexEnvs", [])}
+        _, sharpness = first_present(
+            floats, ("_TriplanarBlendRange", "_TriplanarBlendSharpness")
+        )
         rec = {
             "type": typ,
             "name": doc["m_Name"],
-            "color": color(props, "_Color"),
-            "side_color": color(props, "_Color"),
-            "cap_color": color(props, "_CapColor"),
-            "blend_sharpness": floats.get("_TriplanarBlendRange", 2.0),
+            "color": color(props, COLOR_PROPERTIES["color"]),
+            "side_color": color(props, COLOR_PROPERTIES["side_color"]),
+            "cap_color": color(props, COLOR_PROPERTIES["cap_color"]),
+            "blend_sharpness": min(max(sharpness if sharpness is not None else 2.0, 0.05), 16.0),
             "properties": floats,
+            "texture_properties": sorted(envs),
+            "color_properties": sorted(
+                i["Key"] for i in props.get("m_Colors", [])
+            ),
         }
-        for label, key, scalar in [
-            ("main", "_MainTex", "_TriplanarScale"),
-            ("side", "_SideTexture", "_SideScale"),
-            ("cap", "_CapTexture", "_CapScale"),
-        ]:
-            env = envs.get(key, {})
+        triplanar = usable_scale(floats.get("_TriplanarScale"), 0.1)
+        for label in ("main", "side", "cap"):
+            _, env = first_present(envs, TEXTURE_PROPERTIES[label])
+            env = env or {}
             ptr = env.get("m_Texture", {})
-            # A saved-but-unused scale property reads as zero, which would
-            # sample one texel everywhere and flatten the texture. Fall back
-            # to the shared triplanar scale, then to a neutral repeat.
-            scale = floats.get(scalar) or floats.get("_TriplanarScale") or 0.1
+            # A saved-but-unused scale property reads as zero or another
+            # degenerate value, which would sample one texel everywhere
+            # and flatten the texture. Fall back to the shared triplanar
+            # scale, then to a neutral repeat.
+            _, raw_scale = first_present(floats, SCALE_PROPERTIES[label])
+            scale = usable_scale(raw_scale, triplanar)
             rec["scale" if label == "main" else label + "_scale"] = [scale, scale]
             if ptr.get("m_PathID"):
                 texsrc = target(src, ptr.get("m_FileID", 0))
@@ -387,23 +450,33 @@ def extract(a):
                 texture = (texsrc, ident)
                 required[texture] = index.get(texsrc)
                 rec[label] = texture
-        # A pure-black colour multiplier hides its texture; that means the
-        # property is unused in this material variant, not that the game
-        # renders black terrain. Treat it as neutral white.
-        for colour_key, labels in [
-            ("color", ("main",)),
-            ("side_color", ("side", "main")),
-            ("cap_color", ("cap", "side", "main")),
-        ]:
-            if any(label in rec for label in labels) and not any(rec[colour_key][:3]):
-                rec[colour_key] = [1.0, 1.0, 1.0, rec[colour_key][3]]
-        # Shader side weight uses signed normal.y, cap alpha, angle and offset.
-        rec["cap_angle"] = floats.get("_CapBorderBlendAngle", 1.0)
-        rec["cap_border_offset"] = floats.get("_CapBorderBlendOffset", 0.0)
-        rec["cap_threshold"] = -rec["cap_border_offset"] + 0.5 / max(
-            rec["cap_angle"], 0.0001
+        # Repair every colour of a textured material: through the
+        # side/cap fallback chain any of them can end up multiplying a
+        # texture (a cap-only material's slopes use the cap colour, and
+        # its unused main colour must not stay black either).
+        if any(label in rec for label in ("main", "side", "cap")):
+            for colour_key in ("color", "side_color", "cap_color"):
+                rec[colour_key] = repair_colour(rec[colour_key])
+        # Shader side weight uses signed normal.y, cap alpha, angle and
+        # offset. An absent or implausible angle (zero, negative, or
+        # degrees rather than a slope factor) is omitted so the loader
+        # uses the threshold transition instead of inventing 1.0.
+        _, angle = first_present(
+            floats, ("_CapBorderBlendAngle", "_CapBlendAngle")
         )
-        rec["cap_border"] = floats.get("_CapBorderBlendRange", 0.1)
+        _, offset = first_present(
+            floats, ("_CapBorderBlendOffset", "_CapBlendOffset")
+        )
+        _, border = first_present(
+            floats, ("_CapBorderBlendRange", "_CapBlendRange")
+        )
+        rec["cap_border_offset"] = min(max(offset or 0.0, -2.0), 2.0)
+        if angle is not None and 0.0 < angle <= 8.0:
+            rec["cap_angle"] = angle
+            rec["cap_threshold"] = -rec["cap_border_offset"] + 0.5 / angle
+        else:
+            rec["cap_threshold"] = 0.5
+        rec["cap_border"] = min(max(border if border is not None else 0.1, 0.005), 0.5)
         records.append(rec)
     if len(records) < 2:
         raise ValueError(

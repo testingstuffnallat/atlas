@@ -27,6 +27,8 @@ pub struct Material {
     #[serde(rename = "type")]
     pub kind: u8,
     #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
     pub main: Option<String>,
     #[serde(default)]
     pub side: Option<String>,
@@ -77,6 +79,39 @@ pub struct Data {
     pub mapped_vertices: usize,
     pub decoded_bytes: usize,
     pub downscaled_images: usize,
+    /// Per-material parameters, texture statistics and sanitise repairs,
+    /// for the opt-in runtime log. Null for shared tile palettes.
+    pub diagnostics: serde_json::Value,
+}
+
+/// Effective side (slope) texture/parameters. Fallback is symmetric with
+/// the cap: a cap-only material (no side or main texture, as some game
+/// shader variants produce) must show its cap texture on slopes instead
+/// of an untextured white sample multiplied by an unused, often black,
+/// colour property, which rendered as uniform near-black splotches on
+/// every slope while flat ground showed the tan cap texture.
+fn side_texture_name(m: &Material) -> Option<&String> {
+    m.side.as_ref().or(m.main.as_ref()).or(m.cap.as_ref())
+}
+fn cap_texture_name(m: &Material) -> Option<&String> {
+    m.cap.as_ref().or(m.side.as_ref()).or(m.main.as_ref())
+}
+fn side_params(m: &Material) -> ([f32; 2], [f32; 2], [f32; 4]) {
+    if m.side.is_some() {
+        (m.side_scale, m.side_offset, m.side_color)
+    } else if m.main.is_some() || m.cap.is_none() {
+        // No texture at all (the type-zero placeholder) uses its colour.
+        (m.scale, m.offset, m.color)
+    } else {
+        (m.cap_scale, m.cap_offset, m.cap_color)
+    }
+}
+fn cap_params(m: &Material) -> ([f32; 2], [f32; 2], [f32; 4]) {
+    if m.cap.is_some() {
+        (m.cap_scale, m.cap_offset, m.cap_color)
+    } else {
+        side_params(m)
+    }
 }
 pub fn signature(data: &[u8]) -> String {
     let mut h = 0xcbf29ce484222325u64;
@@ -92,35 +127,102 @@ pub fn signature(data: &[u8]) -> String {
 /// a zero/black value means that property is unused in this material
 /// variant and the sibling value (or a neutral default) is the real one.
 /// Sanitising on load fixes already-imported datasets without a reimport.
-fn sanitise_materials(materials: &mut [Material]) {
-    fn usable(scale: [f32; 2]) -> Option<[f32; 2]> {
-        (scale[0] != 0.0 && scale[1] != 0.0).then_some(scale)
+///
+/// The same applies to near-degenerate values, not just exact zeroes: a
+/// scale below 0.005 repeats its texture over more than 200 m (one texel
+/// at any map zoom), a scale above 2 repeats every half metre (mip-averaged
+/// to a flat colour at map zoom), and a colour whose brightest channel is
+/// under 0.03 crushes any texture to uniform near-black. Extreme cap
+/// parameters are likewise clamped or dropped: a border outside
+/// [0.005, 0.5] or an angle outside (0, 8] cannot describe the slope
+/// transition the shader implements (an angle in degrees, for example,
+/// would make the cap vanish on every slope), so the angle falls back to
+/// the threshold transition. Returns a note per repair for diagnostics.
+fn sanitise_materials(materials: &mut [Material]) -> Vec<String> {
+    const MIN_SCALE: f32 = 0.005;
+    const MAX_SCALE: f32 = 2.0;
+    const NEAR_BLACK: f32 = 0.03;
+    fn usable_component(v: f32) -> bool {
+        (MIN_SCALE..=MAX_SCALE).contains(&v.abs())
     }
+    fn usable(scale: [f32; 2]) -> Option<[f32; 2]> {
+        scale.iter().all(|v| usable_component(*v)).then_some(scale)
+    }
+    let mut repairs = Vec::new();
     for m in materials.iter_mut().filter(|m| m.kind != 0) {
+        let kind = m.kind;
         let fallback = usable(m.scale)
             .or_else(|| usable(m.side_scale))
             .or_else(|| usable(m.cap_scale))
             .unwrap_or([0.1, 0.1]);
-        for scale in [&mut m.scale, &mut m.side_scale, &mut m.cap_scale] {
-            for component in scale.iter_mut() {
-                if *component == 0.0 {
-                    *component = fallback[0];
+        for (label, scale) in [
+            ("scale", &mut m.scale),
+            ("side_scale", &mut m.side_scale),
+            ("cap_scale", &mut m.cap_scale),
+        ] {
+            for (i, component) in scale.iter_mut().enumerate() {
+                if !usable_component(*component) {
+                    repairs.push(format!(
+                        "type {kind}: {label}[{i}] {component} -> {}",
+                        fallback[i]
+                    ));
+                    *component = fallback[i];
                 }
             }
         }
-        for (color, textured) in [
-            (&mut m.color, m.main.is_some()),
-            (&mut m.side_color, m.side.is_some() || m.main.is_some()),
-            (
-                &mut m.cap_color,
-                m.cap.is_some() || m.side.is_some() || m.main.is_some(),
-            ),
-        ] {
-            if textured && color[..3].iter().all(|v| *v == 0.0) {
-                color[..3].fill(1.0);
+        // Any colour may end up used through the side/cap fallback chain
+        // (a cap-only material's slopes use cap_color; a side-only
+        // material's cap uses side_color), so repair every colour of a
+        // textured material, not only colours with a matching texture.
+        // The previous texture-matched check missed cap-only materials,
+        // whose unused main/side colour stayed black on slopes.
+        if m.main.is_some() || m.side.is_some() || m.cap.is_some() {
+            for (label, color) in [
+                ("color", &mut m.color),
+                ("side_color", &mut m.side_color),
+                ("cap_color", &mut m.cap_color),
+            ] {
+                for v in color[..3].iter_mut() {
+                    *v = v.clamp(0.0, 4.0);
+                }
+                if color[..3].iter().all(|v| *v < NEAR_BLACK) {
+                    repairs.push(format!("type {kind}: {label} {color:?} -> white"));
+                    color[..3].fill(1.0);
+                }
             }
         }
+        let border = m.cap_border.clamp(0.005, 0.5);
+        if border != m.cap_border {
+            repairs.push(format!(
+                "type {kind}: cap_border {} -> {border}",
+                m.cap_border
+            ));
+            m.cap_border = border;
+        }
+        let sharpness = m.blend_sharpness.clamp(0.05, 16.0);
+        if sharpness != m.blend_sharpness {
+            repairs.push(format!(
+                "type {kind}: blend_sharpness {} -> {sharpness}",
+                m.blend_sharpness
+            ));
+            m.blend_sharpness = sharpness;
+        }
+        m.cap_border_offset = m.cap_border_offset.clamp(-2.0, 2.0);
+        if !(-1.0..=1.0).contains(&m.cap_threshold) {
+            repairs.push(format!(
+                "type {kind}: cap_threshold {} -> 0.5",
+                m.cap_threshold
+            ));
+            m.cap_threshold = 0.5;
+        }
+        if let Some(angle) = m.cap_angle
+            && !(angle > 0.0 && angle <= 8.0)
+        {
+            repairs.push(format!("type {kind}: cap_angle {angle} -> threshold"));
+            m.cap_angle = None;
+        }
     }
+    repairs
 }
 pub fn load(root: &Path, nv: usize, ni: usize) -> Result<Data, String> {
     let root = root.canonicalize().map_err(|e| e.to_string())?;
@@ -233,7 +335,7 @@ pub fn load(root: &Path, nv: usize, ni: usize) -> Result<Data, String> {
             names.push(name.clone());
         }
     }
-    sanitise_materials(&mut index.materials);
+    let repairs = sanitise_materials(&mut index.materials);
     // PNG decoding dominated first textured-map load when done serially on one
     // worker. Decode the (few dozen) material textures in parallel. Games ship
     // some terrain albedos at 2048-4096 px; retaining every one at full size
@@ -311,6 +413,7 @@ pub fn load(root: &Path, nv: usize, ni: usize) -> Result<Data, String> {
             "Terrain textures contain almost no material data; reimport terrain textures.".into(),
         );
     }
+    let diagnostics = material_diagnostics(&index.materials, &images, &repairs);
     Ok(Data {
         types,
         materials: index.materials,
@@ -318,6 +421,69 @@ pub fn load(root: &Path, nv: usize, ni: usize) -> Result<Data, String> {
         mapped_vertices: mapped,
         decoded_bytes,
         downscaled_images,
+        diagnostics,
+    })
+}
+/// Compact per-material summary for the opt-in runtime log: which texture
+/// slots are present, the effective parameters the shader will receive,
+/// sampled texture colour/alpha statistics, and any sanitise repairs.
+/// This is what distinguishes a cap-only material, a near-black colour, a
+/// degenerate scale and a dark/alpha-masked texture from one log line.
+fn material_diagnostics(
+    materials: &[Material],
+    images: &[(String, image::RgbaImage)],
+    repairs: &[String],
+) -> serde_json::Value {
+    let stats = |name: Option<&String>| -> serde_json::Value {
+        let Some((_, img)) = name.and_then(|n| images.iter().find(|(s, _)| s == n)) else {
+            return serde_json::Value::Null;
+        };
+        let total = (img.width() as usize) * (img.height() as usize);
+        let stride = (total / 65_536).max(1);
+        let (mut rgb, mut alpha, mut alpha_min, mut alpha_max, mut count) =
+            ([0f64; 3], 0f64, 255u8, 0u8, 0usize);
+        for px in img.pixels().step_by(stride) {
+            for i in 0..3 {
+                rgb[i] += px[i] as f64;
+            }
+            alpha += px[3] as f64;
+            alpha_min = alpha_min.min(px[3]);
+            alpha_max = alpha_max.max(px[3]);
+            count += 1;
+        }
+        let n = count.max(1) as f64;
+        serde_json::json!({
+            "size": [img.width(), img.height()],
+            "mean_rgb": rgb.map(|v| (v / n / 255.0 * 1000.0).round() / 1000.0),
+            "alpha_mean": (alpha / n / 255.0 * 1000.0).round() / 1000.0,
+            "alpha_min": alpha_min,
+            "alpha_max": alpha_max,
+        })
+    };
+    serde_json::json!({
+        "repairs": repairs,
+        "materials": materials.iter().filter(|m| m.kind != 0).map(|m| {
+            let (ss, _, sc) = side_params(m);
+            let (cs, _, cc) = cap_params(m);
+            serde_json::json!({
+                "type": m.kind,
+                "name": m.name,
+                "main": m.main.is_some(),
+                "side": m.side.is_some(),
+                "cap": m.cap.is_some(),
+                "side_scale": ss,
+                "cap_scale": cs,
+                "side_color": sc,
+                "cap_color": cc,
+                "cap_angle": m.cap_angle,
+                "cap_border": m.cap_border,
+                "cap_threshold": m.cap_threshold,
+                "cap_border_offset": m.cap_border_offset,
+                "blend_sharpness": m.blend_sharpness,
+                "side_image": stats(side_texture_name(m)),
+                "cap_image": stats(cap_texture_name(m)),
+            })
+        }).collect::<Vec<_>>(),
     })
 }
 /// Immutable, per-export manifest. Keep geometry validation per tile while parsing
@@ -455,6 +621,57 @@ pub struct Gpu {
     textures: Vec<(String, glow::Texture)>,
     pub batches: Vec<(usize, i32, i32)>,
 }
+/// Group face indices by material for the additive weighted passes.
+/// Type zero means unavailable source terrain: on a mixed face its pale
+/// placeholder must not leak in, and the resolve pass renormalizes the
+/// remaining valid weights. A face whose vertices are all type zero has
+/// no valid weight to renormalize, though; excluding it left the
+/// accumulation buffer at zero there, which resolved to black splotches
+/// instead of the neutral placeholder. Pure-unknown faces therefore draw
+/// once with the type-zero material when the palette provides one.
+fn material_groups(
+    materials: &[Material],
+    types: &[u8],
+    faces: &[[u32; 3]],
+) -> Vec<(usize, Vec<u32>)> {
+    let mut lookup = [usize::MAX; 256];
+    for (i, m) in materials.iter().enumerate() {
+        lookup[m.kind as usize] = i;
+    }
+    let included = |kinds: [u8; 3], j: usize| -> bool {
+        if kinds[..j].contains(&kinds[j]) || lookup[kinds[j] as usize] == usize::MAX {
+            return false;
+        }
+        kinds[j] != 0 || kinds.iter().all(|k| *k == 0)
+    };
+    // Count first so each material group is allocated once; growing up to
+    // three index copies per face through reallocations was measurable
+    // on the UI thread for every full-detail tile.
+    let mut counts = vec![0usize; materials.len()];
+    for f in faces {
+        let kinds = f.map(|v| types[v as usize]);
+        for j in 0..3 {
+            if included(kinds, j) {
+                counts[lookup[kinds[j] as usize]] += 3;
+            }
+        }
+    }
+    let mut groups: Vec<(usize, Vec<u32>)> = counts
+        .iter()
+        .enumerate()
+        .map(|(i, &n)| (i, Vec::with_capacity(n)))
+        .collect();
+    for f in faces {
+        let kinds = f.map(|v| types[v as usize]);
+        for j in 0..3 {
+            if included(kinds, j) {
+                groups[lookup[kinds[j] as usize]].1.extend_from_slice(f);
+            }
+        }
+    }
+    groups
+}
+
 impl Gpu {
     pub fn new(gl: &glow::Context, data: Data) -> Result<Self, String> {
         // SAFETY: called with a current GL context (egui_glow paint callback or test harness); handles are owned by this struct and slices are sized to the uploads/draws.
@@ -523,8 +740,8 @@ impl Gpu {
                 .materials
                 .iter()
                 .map(|m| {
-                    let side = m.side.as_ref().or(m.main.as_ref());
-                    let cap = m.cap.as_ref().or(side);
+                    let side = side_texture_name(m);
+                    let cap = cap_texture_name(m);
                     let find = |name: Option<&String>| {
                         name.and_then(|n| textures.iter().find(|(s, _)| s == n).map(|(_, t)| *t))
                     };
@@ -556,6 +773,7 @@ impl Gpu {
                 mapped_vertices: 0,
                 decoded_bytes: 0,
                 downscaled_images: 0,
+                diagnostics: serde_json::Value::Null,
             },
         )?;
         gpu.textures = palette.textures.clone();
@@ -564,46 +782,16 @@ impl Gpu {
         Ok(gpu)
     }
     pub fn update(&mut self, gl: &glow::Context, faces: impl Iterator<Item = [u32; 3]>) {
-        let mut lookup = [0usize; 256];
-        for (i, m) in self.materials.iter().enumerate() {
-            lookup[m.kind as usize] = i;
-        }
         let faces: Vec<[u32; 3]> = faces.collect();
-        // Count first so each material group is allocated once; growing up to
-        // three index copies per face through reallocations was measurable
-        // on the UI thread for every full-detail tile.
-        let mut counts = vec![0usize; self.materials.len()];
-        for f in &faces {
-            let kinds = f.map(|v| self.types[v as usize]);
-            for j in 0..3 {
-                if kinds[j] == 0 || kinds[..j].contains(&kinds[j]) {
-                    continue;
-                }
-                counts[lookup[kinds[j] as usize]] += 12;
-            }
-        }
-        let mut groups: Vec<Vec<u8>> = counts.iter().map(|&n| Vec::with_capacity(n)).collect();
-        for f in faces {
-            let kinds = f.map(|v| self.types[v as usize]);
-            for j in 0..3 {
-                // Type zero explicitly means unavailable source terrain. Its
-                // pale placeholder must not leak into crater walls or exports.
-                // The resolve pass renormalizes the remaining valid weights.
-                if kinds[j] == 0 || kinds[..j].contains(&kinds[j]) {
-                    continue;
-                }
-                for v in f {
-                    groups[lookup[kinds[j] as usize]].extend_from_slice(&v.to_ne_bytes());
-                }
-            }
-        }
-        let mut bytes = Vec::with_capacity(groups.iter().map(Vec::len).sum());
+        let groups = material_groups(&self.materials, &self.types, &faces);
+        let mut bytes = Vec::with_capacity(groups.iter().map(|(_, g)| g.len() * 4).sum());
         self.batches.clear();
-        for (i, g) in groups.into_iter().enumerate() {
+        for (i, g) in groups {
             if !g.is_empty() {
-                self.batches
-                    .push((i, bytes.len() as i32, (g.len() / 4) as i32));
-                bytes.extend(g);
+                self.batches.push((i, bytes.len() as i32, g.len() as i32));
+                for v in g {
+                    bytes.extend_from_slice(&v.to_ne_bytes());
+                }
             }
         }
         // SAFETY: called with a current GL context (egui_glow paint callback or test harness); handles are owned by this struct and slices are sized to the uploads/draws.
@@ -681,25 +869,17 @@ impl Gpu {
                     side_tex.is_some() as u8 as f32,
                     cap_tex.is_some() as u8 as f32,
                 );
-                let (ss, so, sc) = if m.side.is_some() {
-                    (&m.side_scale, &m.side_offset, &m.side_color)
-                } else {
-                    (&m.scale, &m.offset, &m.color)
-                };
-                let (cs, co, cc) = if m.cap.is_some() {
-                    (&m.cap_scale, &m.cap_offset, &m.cap_color)
-                } else {
-                    (ss, so, sc)
-                };
+                let (ss, so, sc) = side_params(m);
+                let (cs, co, cc) = cap_params(m);
                 for (u, v) in [
-                    (&uniforms.side_scale, ss),
-                    (&uniforms.cap_scale, cs),
-                    (&uniforms.side_offset, so),
-                    (&uniforms.cap_offset, co),
+                    (&uniforms.side_scale, &ss),
+                    (&uniforms.cap_scale, &cs),
+                    (&uniforms.side_offset, &so),
+                    (&uniforms.cap_offset, &co),
                 ] {
                     gl.uniform_2_f32_slice(u.as_ref(), v);
                 }
-                for (u, v) in [(&uniforms.side_color, sc), (&uniforms.cap_color, cc)] {
+                for (u, v) in [(&uniforms.side_color, &sc), (&uniforms.cap_color, &cc)] {
                     gl.uniform_4_f32_slice(u.as_ref(), v);
                 }
                 gl.uniform_2_f32(
@@ -825,6 +1005,84 @@ mod tests {
         assert_eq!(materials[1].color, [1.0, 1.0, 1.0, 1.0]);
         // Type zero is the unavailable-terrain placeholder; leave it alone.
         assert_eq!(materials[2].color, [0.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn cap_only_material_uses_cap_texture_and_params_on_slopes() {
+        // Regression: BZ-style cap-only materials rendered uniform
+        // near-black on slopes because the side sample was untextured
+        // white multiplied by the unused (black) main colour.
+        let mut materials: Vec<Material> = serde_json::from_value(serde_json::json!([
+            {"type": 7, "cap": "cap.png",
+             "color": [0.0, 0.0, 0.0, 1.0], "side_color": [0.01, 0.01, 0.01, 1.0],
+             "cap_color": [0.9, 0.8, 0.7, 1.0],
+             "cap_scale": [0.05, 0.05], "cap_angle": 1.0}
+        ]))
+        .unwrap();
+        let repairs = sanitise_materials(&mut materials);
+        let m = &materials[0];
+        assert_eq!(side_texture_name(m).map(String::as_str), Some("cap.png"));
+        assert_eq!(cap_texture_name(m).map(String::as_str), Some("cap.png"));
+        assert_eq!(side_params(m), cap_params(m));
+        assert_eq!(side_params(m).2, [0.9, 0.8, 0.7, 1.0]);
+        // Unused near-black colours are repaired too, in case another
+        // fallback path reaches them.
+        assert_eq!(m.color, [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(m.side_color, [1.0, 1.0, 1.0, 1.0]);
+        assert!(repairs.iter().any(|r| r.contains("side_color")));
+    }
+    #[test]
+    fn sanitise_repairs_extreme_scales_and_cap_parameters() {
+        let mut materials: Vec<Material> = serde_json::from_value(serde_json::json!([
+            {"type": 3, "main": "a.png", "side": "b.png", "cap": "c.png",
+             "scale": [0.04, 0.04], "side_scale": [0.0001, 50.0],
+             "cap_scale": [-0.02, 0.02],
+             "color": [-1.0, 0.5, 0.5, 1.0],
+             "cap_angle": 45.0, "cap_border": 3.0, "cap_threshold": 5000.0,
+             "cap_border_offset": 99.0, "blend_sharpness": -2.0},
+            {"type": 4, "main": "d.png", "cap_angle": 0.0},
+            {"type": 5, "main": "e.png", "color": [0.2, 0.1, 0.05, 1.0],
+             "scale": [0.02, 0.02], "cap_angle": 1.5, "cap_border": 0.1,
+             "blend_sharpness": 2.0}
+        ]))
+        .unwrap();
+        sanitise_materials(&mut materials);
+        // Degenerate side scale components fall back to the main scale;
+        // a negative-but-plausible cap scale (mirrored tiling) is kept.
+        assert_eq!(materials[0].side_scale, [0.04, 0.04]);
+        assert_eq!(materials[0].cap_scale, [-0.02, 0.02]);
+        assert_eq!(materials[0].color, [0.0, 0.5, 0.5, 1.0]);
+        // Angle in degrees / zero angle: threshold transition instead.
+        assert_eq!(materials[0].cap_angle, None);
+        assert_eq!(materials[1].cap_angle, None);
+        assert_eq!(materials[0].cap_border, 0.5);
+        assert_eq!(materials[0].cap_threshold, 0.5);
+        assert_eq!(materials[0].cap_border_offset, 2.0);
+        assert_eq!(materials[0].blend_sharpness, 0.05);
+        // Legitimate dark tint and parameters are untouched.
+        assert_eq!(materials[2].color, [0.2, 0.1, 0.05, 1.0]);
+        assert_eq!(materials[2].cap_angle, Some(1.5));
+    }
+
+    #[test]
+    fn pure_unknown_faces_draw_neutral_but_mixed_faces_renormalize() {
+        let materials: Vec<Material> = serde_json::from_value(serde_json::json!([
+            {"type": 0, "color": [0.68, 0.78, 0.80, 1.0]},
+            {"type": 5, "main": "a.png"}
+        ]))
+        .unwrap();
+        // Vertices 0-2 unknown, 3-5 material 5, face 2 mixed.
+        let types = [0u8, 0, 0, 5, 5, 0];
+        let faces = [[0, 1, 2], [3, 4, 5]];
+        let groups = material_groups(&materials, &types, &faces);
+        assert_eq!(groups[0].1, vec![0, 1, 2]);
+        assert_eq!(side_params(&materials[0]).2, [0.68, 0.78, 0.80, 1.0]);
+        assert_eq!(groups[1].1, vec![3, 4, 5]);
+        // Without a type-zero record, pure-unknown faces draw nothing
+        // and the resolve pass supplies the neutral colour.
+        let groups = material_groups(&materials[1..], &types, &faces);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].1, vec![3, 4, 5]);
     }
     #[test]
     fn fingerprint_is_standard_fnv1a() {
