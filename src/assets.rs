@@ -643,16 +643,36 @@ fn validate_files(files: &BTreeMap<String, Box<[u8]>>) -> Result<(), String> {
     struct Route {
         name: String,
         points_xyz: Vec<[f32; 3]>,
+        #[serde(default)]
+        grazing_ranges: Vec<f32>,
+        #[serde(default)]
+        grazing_times: Vec<f32>,
     }
     #[derive(Deserialize)]
     struct Routes {
         paths: Vec<Route>,
+        #[serde(default)]
+        min_leash_distance: f32,
     }
     if files.contains_key("sea-treader-paths.json") {
         let routes: Routes = json(files, "sea-treader-paths.json")?;
+        fail(
+            routes.min_leash_distance.is_finite() && routes.min_leash_distance >= 0.0,
+            "Invalid Sea Treader route",
+        )?;
         for route in routes.paths {
             fail(
-                !route.name.is_empty() && route.points_xyz.len() >= 2,
+                !route.name.is_empty()
+                    && route.points_xyz.len() >= 2
+                    && (route.grazing_ranges.is_empty()
+                        || route.grazing_ranges.len() == route.points_xyz.len())
+                    && (route.grazing_times.is_empty()
+                        || route.grazing_times.len() == route.points_xyz.len())
+                    && route
+                        .grazing_ranges
+                        .iter()
+                        .chain(&route.grazing_times)
+                        .all(|v| v.is_finite() && *v >= 0.0),
                 "Invalid Sea Treader route",
             )?;
             coordinates(route.points_xyz.into_iter().flatten(), "Sea Treader route")?;

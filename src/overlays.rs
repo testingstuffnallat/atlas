@@ -24,10 +24,26 @@ struct Hazards {
 #[derive(Deserialize)]
 struct Route {
     points_xyz: Vec<[f32; 3]>,
+    #[serde(default)]
+    grazing_ranges: Vec<f32>,
+    #[serde(default)]
+    grazing_times: Vec<f32>,
+}
+impl Route {
+    /// Authored waypoint leash radius: `max(grazingRange, minLeashDistance)`.
+    fn grazing_radius(&self, index: usize, min_leash: f32) -> f32 {
+        self.grazing_ranges
+            .get(index)
+            .copied()
+            .unwrap_or(0.0)
+            .max(min_leash)
+    }
 }
 #[derive(Default, Deserialize)]
 struct Routes {
     paths: Vec<Route>,
+    #[serde(default)]
+    min_leash_distance: f32,
 }
 #[derive(Deserialize)]
 struct BuildMap {
@@ -128,6 +144,7 @@ pub struct Overlays {
     radiation_radius: f32,
     explosion: bool,
     treaders: bool,
+    grazing: bool,
     build_area: bool,
     hazards_available: bool,
     routes_available: bool,
@@ -264,6 +281,7 @@ impl Overlays {
             radiation_radius: hazards.radiation.max_radius,
             explosion: false,
             treaders: false,
+            grazing: false,
             build_area: false,
             hazards_available,
             routes_available,
@@ -326,6 +344,7 @@ impl Overlays {
         !(self.radiation
             || self.explosion
             || self.treaders
+            || self.grazing
             || self.build_area
             || self.arches
             || self.brine
@@ -391,6 +410,17 @@ impl Overlays {
             for route in &self.routes.paths {
                 for p in route.points_xyz.windows(2) {
                     scene.line(p[0], p[1], TREADER_COLORS[0]);
+                }
+            }
+        }
+        if self.grazing && layer == MapLayer::Surface {
+            for (index, route) in self.routes.paths.iter().enumerate() {
+                let color = TREADER_COLORS[index.min(1)];
+                for (i, point) in route.points_xyz.iter().enumerate() {
+                    let radius = route.grazing_radius(i, self.routes.min_leash_distance);
+                    if radius > 0.0 {
+                        scene.sphere(*point, radius, color);
+                    }
                 }
             }
         }
@@ -564,6 +594,16 @@ impl Overlays {
         if self.routes_available {
             ui.checkbox(&mut self.treaders, "Sea Treader Path")
                 .on_hover_text("Route waypoints, traversed back and forth. Surface layer.");
+            let grazing_time = self
+                .routes
+                .paths
+                .iter()
+                .flat_map(|route| route.grazing_times.iter().copied())
+                .fold(0.0_f32, f32::max);
+            ui.checkbox(&mut self.grazing, "Sea Treader Grazing Zones")
+                .on_hover_text(format!(
+                    "Waypoint grazing leash regions, radius is the larger of the authored grazing range and the minimum leash distance. Longest authored grazing time {grazing_time:.0} s. Surface layer."
+                ));
         }
     }
     pub fn vehicle_controls(&mut self, ui: &mut egui::Ui) {
@@ -762,6 +802,23 @@ impl Overlays {
                 painter.circle_stroke(point, r, Stroke::new(1.4_f32, color));
             }
         }
+        if self.grazing && layer == MapLayer::Surface {
+            for (index, route) in self.routes.paths.iter().enumerate() {
+                let color = TREADER_COLORS[index.min(1)];
+                for (i, point) in route.points_xyz.iter().enumerate() {
+                    let radius = route.grazing_radius(i, self.routes.min_leash_distance) * scale;
+                    if radius > 0.0 {
+                        let centre = screen(point[0], point[2]);
+                        painter.circle_filled(centre, radius, color.gamma_multiply(0.10));
+                        painter.circle_stroke(
+                            centre,
+                            radius,
+                            Stroke::new(1.0_f32, color.gamma_multiply(0.55)),
+                        );
+                    }
+                }
+            }
+        }
         if self.treaders && layer == MapLayer::Surface {
             for (index, route) in self.routes.paths.iter().enumerate() {
                 let color = if index == 0 {
@@ -785,6 +842,18 @@ impl Overlays {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn grazing_radius_uses_authored_range_with_min_leash_floor() {
+        let route = Route {
+            points_xyz: vec![[0.0; 3], [1.0; 3], [2.0; 3]],
+            grazing_ranges: vec![5.0, 35.0],
+            grazing_times: vec![10.0, 20.0],
+        };
+        assert_eq!(route.grazing_radius(0, 20.0), 20.0);
+        assert_eq!(route.grazing_radius(1, 20.0), 35.0);
+        // Old caches without grazing fields fall back to the leash floor.
+        assert_eq!(route.grazing_radius(2, 20.0), 20.0);
+    }
     #[test]
     #[cfg_attr(
         not(feature = "game-data-tests"),
@@ -824,6 +893,7 @@ mod tests {
         overlays.radiation = true;
         overlays.explosion = true;
         overlays.treaders = true;
+        overlays.grazing = true;
         overlays.build_area = true;
         overlays.select_prefabs(
             overlays
