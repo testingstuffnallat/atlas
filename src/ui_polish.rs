@@ -132,9 +132,15 @@ pub const PAGE_TOP_INSET: f32 = 8.0;
 /// Reading/form screens cap at this width instead of stretching full
 /// window; workspace screens (Map, Base, Crafting plan) stay full width.
 pub const READING_MAX_WIDTH: f32 = 1040.0;
-/// Width kept clear at the right edge of a scroll viewport so rows are
-/// never underneath the floating scrollbar.
-pub const SCROLLBAR_INSET: f32 = 14.0;
+/// Width kept clear at the right edge of a scroll viewport. The
+/// panel frame already margins content 8px from the panel side, so
+/// this only needs to cover the row's own right padding: with the
+/// button padding inside a list row, its text then ends exactly
+/// where the fully expanded floating scrollbar (10px) begins, and
+/// the dormant 2px bar sits in empty margin. Reserving the whole
+/// bar width here as well stranded a wide empty strip beside every
+/// list, truncating names that had room to show.
+pub const SCROLLBAR_INSET: f32 = 6.0;
 /// Section auto-fit caps. Sections shrink to content below the cap, so
 /// these only bound how much a long section shows before scrolling.
 pub const SECTION_HEIGHT_SM: f32 = 180.0;
@@ -160,7 +166,7 @@ impl SidebarWidths {
 /// The Tools navigation sidebar is fixed-width, not resizable: its
 /// ten short entries never need a wider panel. 192 keeps the same
 /// usable text width the old 210 default had once the nested
-/// resizable-section scrollbar inset is gone, so the longest entry
+/// resizable-section scrollbar inset was gone, so the longest entry
 /// ("Base Locations") still fits on one line at the default text
 /// size; larger text truncates with hover recovery, as list rows do.
 pub const NAV_SIDEBAR_WIDTH: f32 = 192.0;
@@ -991,10 +997,8 @@ pub fn sidebar_scroll_pill<R>(
         .show(ui, |ui| {
             // Pin content to the viewport so rows size to the panel
             // instead of widening the scroll content frame by frame.
-            // Full width: separators and bars span the whole column;
-            // the floating scrollbar overlays the right edge.
-            // Keep rows clear of the floating scrollbar at the right
-            // edge instead of letting it overlay (and clip) them.
+            // Separators and bars span the column less the small
+            // scrollbar inset (see `SCROLLBAR_INSET`).
             let content_width = (width - SCROLLBAR_INSET).max(24.);
             ui.set_width(content_width);
             ui.set_max_width(content_width);
@@ -1199,7 +1203,19 @@ pub fn resizable_section_enabled<R>(
                         .id_salt(("resizable-section-scroll", id))
                         .max_width(ui.available_width())
                         .show(ui, |ui| {
-                            let width = (ui.available_width() - SCROLLBAR_INSET).max(24.);
+                            // No second scrollbar inset here: every
+                            // caller already sits inside a sidebar,
+                            // central or bounded list scroll that
+                            // reserved it, and this section's own
+                            // auto-fit scroll is horizontal-only (a
+                            // user-dragged height's vertical bar is
+                            // floating and overlays the edge).
+                            // Subtracting it again stranded another
+                            // empty strip beside list rows in
+                            // Encyclopedia, Crafting, Base Planning
+                            // and every other sectioned panel,
+                            // truncating names with room to spare.
+                            let width = ui.available_width().max(24.);
                             ui.set_width(width);
                             ui.set_max_width(width);
                             content(ui)
@@ -1686,6 +1702,83 @@ mod tests {
             })
             .unwrap();
         assert!(last_y < 200., "last row at {last_y}");
+    }
+
+    #[test]
+    fn list_rows_reach_near_panel_side_without_double_inset() {
+        // Regression: Encyclopedia rows sat inside a sidebar scroll
+        // (14px inset) and a resizable section (another 14px), plus
+        // the 8px panel margin, so names truncated beside a wide
+        // empty strip at the panel side. Events' bounded list had
+        // the single 14px inset. Rows must now end one small inset
+        // from the panel margin, with no second subtraction.
+        let ctx = egui::Context::default();
+        let mut section_row_right = 0.0f32;
+        let mut list_row_right = 0.0f32;
+        for _ in 0..3 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(640., 400.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::SidePanel::left("test-inset-left")
+                        .exact_width(320.)
+                        .show(ctx, |ui| {
+                            sidebar_scroll_pill(ui, "test-inset-scroll", false, |ui| {
+                                resizable_section(
+                                    ui,
+                                    "test-inset-section",
+                                    "PDA Entries",
+                                    60.,
+                                    40.,
+                                    |ui| {
+                                        section_row_right = selectable_row(
+                                            ui,
+                                            false,
+                                            "A long encyclopedia entry name",
+                                            "A long encyclopedia entry name",
+                                        )
+                                        .rect
+                                        .right();
+                                    },
+                                );
+                            });
+                        });
+                    egui::SidePanel::right("test-inset-right")
+                        .exact_width(320.)
+                        .show(ctx, |ui| {
+                            bounded_list_scroll(ui, "test-inset-list", None, |ui| {
+                                list_row_right = selectable_row(
+                                    ui,
+                                    false,
+                                    "A long event name",
+                                    "A long event name",
+                                )
+                                .rect
+                                .right();
+                            });
+                        });
+                },
+            );
+        }
+        // 320px panel: 8px frame margin + SCROLLBAR_INSET from each
+        // panel side (left panel's right edge at 320, right panel
+        // spanning 320..640).
+        let expected_gap = 8.0 + SCROLLBAR_INSET;
+        assert!(
+            (320.0 - section_row_right - expected_gap).abs() < 1.0,
+            "section row ends at {section_row_right}, gap {}",
+            320.0 - section_row_right
+        );
+        assert!(
+            (640.0 - list_row_right - expected_gap).abs() < 1.0,
+            "list row ends at {list_row_right}, gap {}",
+            640.0 - list_row_right
+        );
     }
 
     #[test]

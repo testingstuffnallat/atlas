@@ -92,6 +92,52 @@ pub fn root_for(root: &Path, id: &str) -> PathBuf {
 fn size(bytes: u64) -> String {
     crate::format::size_bytes(bytes)
 }
+/// Source column text: the authored label without its detail suffix
+/// ("Full Mesh, 1/2 m" -> "Full Mesh").
+fn source_label(option: &OptionRecord) -> &str {
+    option
+        .label
+        .split_once(", ")
+        .map_or(&option.label, |(source, _)| source)
+}
+/// Detail column text: the mesh spacing as an exact fraction.
+fn detail_label(option: &OptionRecord) -> String {
+    if option.detail_denominator == 1 {
+        format!("{} m", option.detail_numerator)
+    } else {
+        format!(
+            "{}/{} m",
+            option.detail_numerator, option.detail_denominator
+        )
+    }
+}
+/// Estimated size/time for the parts not yet imported, or `None`
+/// when both mesh and textures are already imported: an estimate
+/// beside a finished import is noise, and a partial import only
+/// needs the missing part estimated.
+fn missing_estimate(option: &OptionRecord, status: &Status) -> Option<(f64, f64)> {
+    let full = option.source == "full";
+    match (status.mesh_ready, status.textures_ready) {
+        (true, true) => None,
+        (false, false) => Some(crate::estimates::map(option.cell_metres, full, true)),
+        (false, true) => Some(crate::estimates::map(option.cell_metres, full, false)),
+        (true, false) => {
+            let with = crate::estimates::map(option.cell_metres, full, true);
+            let without = crate::estimates::map(option.cell_metres, full, false);
+            Some((with.0 - without.0, with.1 - without.1))
+        }
+    }
+}
+/// Size column lines: the saved size once anything is imported,
+/// and the missing parts' estimate while anything is missing.
+/// Nothing imported shows only the estimate, never "0 B".
+fn size_lines(option: &OptionRecord, status: &Status) -> (Option<String>, Option<String>) {
+    let saved = (status.mesh_ready || status.textures_ready || status.bytes > 0)
+        .then(|| size(status.bytes));
+    let estimate = missing_estimate(option, status)
+        .map(|(bytes, seconds)| crate::estimates::range(bytes, seconds));
+    (saved, estimate)
+}
 pub fn panel(ui: &mut egui::Ui, root: &Path, busy: bool) -> Option<Request> {
     let mut request = None;
     {
@@ -165,50 +211,83 @@ pub fn panel(ui: &mut egui::Ui, root: &Path, busy: bool) -> Option<Request> {
             }
         });
         ui.ctx().data_mut(|data| data.insert_temp(part_id, part));
-        ui.weak("Importing all nine maps can take substantial time and disk space. Deleting a mesh also removes its textures.");
-        // Full-width rows with explicit column widths, not a grid:
-        // grid columns bootstrap from the previous frame inside the
+        ui.weak(format!(
+            "Importing all {} maps can take substantial time and disk space. Deleting a mesh also removes its textures.",
+            match options().len() {
+                6 => "six".to_owned(),
+                9 => "nine".to_owned(),
+                count => count.to_string(),
+            }
+        ));
+        // A table with explicit column widths, not a grid: grid
+        // columns bootstrap from the previous frame inside the
         // wrap-mode scroll areas and strand labels wrapping in a
-        // narrow left column (see data_manager rows). The source
-        // column takes the slack, saved size keeps room for the
-        // estimate line, and the mesh/textures button pairs are
-        // measured so they never wrap.
+        // narrow left column (see data_manager rows). Source and
+        // Detail are measured from the catalogue, the mesh/textures
+        // button pairs are measured so they never wrap, and Size
+        // takes the slack so its estimate line wraps only when the
+        // window is genuinely narrow (the section then scrolls
+        // sideways rather than squeezing the buttons).
         let gap = 16.0;
         let pair_width = crate::ui_polish::button_width(ui, "Reimport")
             + crate::ui_polish::button_width(ui, "Delete\u{2026}")
             + ui.spacing().item_spacing.x;
-        let saved_width = (ui.available_width() * 0.34).clamp(260.0, 460.0);
-        let source_width =
-            (ui.available_width() - pair_width * 2.0 - saved_width - gap * 3.0).max(120.0);
-        let widths = [source_width, pair_width, pair_width, saved_width];
-        let header = |ui: &mut egui::Ui| {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for (width, title) in
-                    widths
-                        .into_iter()
-                        .zip(["Source / Detail", "Mesh", "Textures", "Saved Size"])
-                {
-                    crate::ui_polish::left_label(ui, width, egui::RichText::new(title).strong());
-                }
-            });
-        };
-        header(ui);
-        for status in statuses(root).into_iter().skip(1) {
-            let option = options()
+        let catalogue = options();
+        let source_width = catalogue
+            .iter()
+            .map(|option| crate::ui_polish::text_width(ui, source_label(option)))
+            .fold(crate::ui_polish::text_width(ui, "Source"), f32::max)
+            + crate::ui_polish::TEXT_PAD;
+        let detail_width = catalogue
+            .iter()
+            .map(|option| crate::ui_polish::text_width(ui, &detail_label(option)))
+            .fold(crate::ui_polish::text_width(ui, "Detail"), f32::max)
+            + crate::ui_polish::TEXT_PAD;
+        let size_width =
+            (ui.available_width() - source_width - detail_width - pair_width * 2.0 - gap * 4.0)
+                .max(140.0);
+        let widths = [
+            source_width,
+            detail_width,
+            pair_width,
+            pair_width,
+            size_width,
+        ];
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (width, title) in widths
                 .into_iter()
+                .zip(["Source", "Detail", "Mesh", "Textures", "Size"])
+            {
+                crate::ui_polish::left_label(ui, width, egui::RichText::new(title).strong());
+            }
+        });
+        ui.separator();
+        for status in statuses(root).into_iter().skip(1) {
+            let option = catalogue
+                .iter()
                 .find(|o| o.id == status.id)
                 .expect("Catalogue row");
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                crate::ui_polish::left_label(ui, source_width, egui::RichText::new(&status.label))
-                    .on_hover_text(format!(
-                        "Mesh spacing: {}/{} m ({:.6} m). Height grid: {} m.",
-                        option.detail_numerator,
-                        option.detail_denominator,
-                        option.cell_metres,
-                        4096 / option.raster_resolution
-                    ));
+                crate::ui_polish::left_label(
+                    ui,
+                    source_width,
+                    egui::RichText::new(source_label(option)),
+                )
+                .on_hover_text(&status.label);
+                crate::ui_polish::left_label(
+                    ui,
+                    detail_width,
+                    egui::RichText::new(detail_label(option)),
+                )
+                .on_hover_text(format!(
+                    "Mesh spacing: {}/{} m ({:.6} m). Height grid: {} m.",
+                    option.detail_numerator,
+                    option.detail_denominator,
+                    option.cell_metres,
+                    4096 / option.raster_resolution
+                ));
                 for (part, ready, enabled) in [
                     ("mesh", status.mesh_ready, core_ready),
                     (
@@ -264,18 +343,20 @@ pub fn panel(ui: &mut egui::Ui, root: &Path, busy: bool) -> Option<Request> {
                         });
                     });
                 }
-                let (estimate_bytes, estimate_seconds) =
-                    crate::estimates::map(option.cell_metres, option.source == "full", true);
-                let estimate = crate::estimates::range(estimate_bytes, estimate_seconds);
+                let (saved, estimate) = size_lines(option, &status);
                 ui.vertical(|ui| {
-                    ui.set_width(saved_width);
-                    ui.label(size(status.bytes));
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(&estimate).weak())
-                            .wrap()
-                            .halign(egui::Align::Min),
-                    )
-                    .on_hover_text(&estimate);
+                    ui.set_width(size_width);
+                    if let Some(saved) = &saved {
+                        ui.label(saved);
+                    }
+                    if let Some(estimate) = &estimate {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(estimate).weak())
+                                .wrap()
+                                .halign(egui::Align::Min),
+                        )
+                        .on_hover_text(estimate);
+                    }
                 })
                 .response
                 .on_hover_text(format!(
@@ -324,6 +405,50 @@ mod tests {
         assert_eq!(choices[1].id, "mini2-1m");
         assert_eq!(choices[1].bytes, 1234);
         std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn table_columns_split_source_and_detail() {
+        for option in options() {
+            assert_eq!(
+                format!("{}, {}", source_label(&option), detail_label(&option)),
+                option.label
+            );
+        }
+        let third = options()
+            .into_iter()
+            .find(|o| o.id == "full-third")
+            .unwrap();
+        assert_eq!(source_label(&third), "Full Mesh");
+        assert_eq!(detail_label(&third), "1/3 m");
+    }
+    #[test]
+    fn estimates_only_for_missing_parts() {
+        let option = options().into_iter().find(|o| o.id == "full-1m").unwrap();
+        let none = Status::default();
+        let (saved, estimate) = size_lines(&option, &none);
+        assert_eq!(saved, None, "nothing imported shows no 0 B");
+        assert!(estimate.unwrap().contains("Estimated size"));
+        let mesh_only = Status {
+            mesh_ready: true,
+            bytes: 2048,
+            ..Default::default()
+        };
+        let (saved, estimate) = size_lines(&option, &mesh_only);
+        assert_eq!(saved.as_deref(), Some("2.0 KB"));
+        let textures_estimate = estimate.unwrap();
+        let both_estimate = missing_estimate(&option, &none).unwrap();
+        let textures_only = missing_estimate(&option, &mesh_only).unwrap();
+        assert!(textures_only.0 < both_estimate.0 && textures_only.1 < both_estimate.1);
+        assert!(textures_estimate.contains("time"));
+        let done = Status {
+            mesh_ready: true,
+            textures_ready: true,
+            bytes: 4096,
+            ..Default::default()
+        };
+        let (saved, estimate) = size_lines(&option, &done);
+        assert_eq!(saved.as_deref(), Some("4.0 KB"));
+        assert_eq!(estimate, None, "finished import shows no estimate");
     }
     #[test]
     fn unknown_ids_cannot_escape_root() {

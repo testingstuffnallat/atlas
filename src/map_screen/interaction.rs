@@ -522,9 +522,9 @@ impl Atlas {
                         }
                 });
                 });
-                // Keep the pinned row clear of the floating scrollbar
-                // inset above it; otherwise Clear slides under the
-                // scrollbar track at the panel edge.
+                // Match the pinned row to the scrolling column's
+                // scrollbar inset above it, so Clear lines up with
+                // the rows instead of sliding to the panel edge.
                 let goto_width =
                     (ui.available_width() - crate::ui_polish::SCROLLBAR_INSET).max(0.0);
                 ui.allocate_ui_with_layout(
