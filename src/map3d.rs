@@ -1244,7 +1244,9 @@ impl Viewer {
                             name: format!("Marker {}", a.pins.len() + 1),
                             position: [p[0], p[2]],
                             height: Some(p[1]),
+                            color: crate::map_screen::default_pin_color(),
                         });
+                        a.show_markers = true;
                         a.pick = Some(Pick::Pin(a.pins.len() - 1));
                         a.inspect_entity = None;
                         a.placing_pin = false;

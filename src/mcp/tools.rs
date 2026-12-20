@@ -733,6 +733,7 @@ fn execute(
                     name: string(args, "name")?.into(),
                     position: [p[0], p[2]],
                     height: Some(p[1]),
+                    color: crate::map_screen::default_pin_color(),
                 });
             } else {
                 let index = args["index"].as_u64().ok_or("index must be an integer")? as usize;

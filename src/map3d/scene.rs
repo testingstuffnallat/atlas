@@ -247,7 +247,7 @@ impl Scene {
                 }
             }
         }
-        for (index, pin) in a.pins.iter().enumerate() {
+        for (index, pin) in a.pins.iter().enumerate().filter(|_| a.show_markers) {
             let selected = matches!(a.pick, Some(Pick::Pin(i)) if i == index);
             scene.point(
                 [
@@ -255,11 +255,7 @@ impl Scene {
                     pin.height.unwrap_or_else(|| terrain_y(pin.position)),
                     pin.position[1],
                 ],
-                if selected {
-                    crate::ui_polish::ACCENT
-                } else {
-                    crate::ui_polish::GOLD
-                },
+                pin.color32(),
                 if selected { -16.0 } else { -12.0 },
                 Some(Pick::Pin(index)),
             );

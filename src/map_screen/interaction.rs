@@ -73,37 +73,87 @@ impl Atlas {
                 let scroll_height = (ui.available_height() - goto_height).max(0.0);
                 ui.allocate_ui(egui::vec2(ui.available_width(), scroll_height), |ui| {
                 crate::ui_polish::sidebar_scroll_pill(ui, "controls_scroll", false, |ui| {
+                        // Selecting a marker on the map (2D or 3D)
+                        // reveals it here: force the section open
+                        // once and scroll the highlighted entry into
+                        // view. Clicking Select in this list sets
+                        // revealed_pin itself, so it does not scroll.
+                        let selected_pin = match self.pick {
+                            Some(Pick::Pin(i)) => Some(i),
+                            _ => None,
+                        };
+                        let reveal_pin = selected_pin.filter(|i| self.revealed_pin != Some(*i));
+                        if selected_pin.is_none() {
+                            self.revealed_pin = None;
+                        }
                         crate::ui_polish::resizable_section_state(
-                            ui, "map-markers", "Markers", crate::ui_polish::SECTION_HEIGHT_SM, crate::ui_polish::SECTION_MIN_HEIGHT, false, None, |ui| {
-                            ui.toggle_value(&mut self.placing_pin, "Place marker on map");
+                            ui, "map-markers", "Markers", crate::ui_polish::SECTION_HEIGHT_SM, crate::ui_polish::SECTION_MIN_HEIGHT, false, reveal_pin.map(|_| true), |ui| {
+                            ui.checkbox(&mut self.show_markers, "Show Markers");
+                            if ui.toggle_value(&mut self.placing_pin, "Place marker on map").changed() && self.placing_pin { self.show_markers = true; }
                             let mut remove = None;
                             for (index, pin) in self.pins.iter_mut().enumerate() {
-                                ui.push_id(index, |ui| {
-                                    ui.text_edit_singleline(&mut pin.name);
-                                    ui.horizontal(|ui| {
-                                        ui.add(
-                                            egui::DragValue::new(&mut pin.position[0]).prefix("X "),
-                                        );
-                                        ui.add(
-                                            egui::DragValue::new(&mut pin.position[1]).prefix("Z "),
-                                        );
-                                        if let Some(y)=pin.height.as_mut(){ui.add(egui::DragValue::new(y).prefix("Y "));}
+                                let selected = selected_pin == Some(index);
+                                let frame = if selected {
+                                    egui::Frame::new()
+                                        .fill(ui.visuals().selection.bg_fill)
+                                        .stroke(egui::Stroke::new(1.0_f32, crate::ui_polish::ACCENT))
+                                        .inner_margin(egui::Margin::same(4))
+                                        .corner_radius(4.0)
+                                } else {
+                                    egui::Frame::new().inner_margin(egui::Margin::same(4))
+                                };
+                                let response = frame.show(ui, |ui| {
+                                    ui.push_id(index, |ui| {
+                                        ui.horizontal(|ui| {
+                                            let (dot, _) = ui.allocate_exact_size(
+                                                egui::vec2(10.0, 10.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            ui.painter().circle_filled(
+                                                dot.center(),
+                                                5.0,
+                                                pin.color32(),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(&pin.name).truncate(),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .small_button("\u{2715}")
+                                                        .on_hover_text("Remove")
+                                                        .clicked()
+                                                    {
+                                                        remove = Some(index);
+                                                    }
+                                                    if ui
+                                                        .small_button("\u{2316}")
+                                                        .on_hover_text("Show")
+                                                        .clicked()
+                                                    {
+                                                        self.show_markers = true;
+                                                        self.center = pin.position;
+                                                        self.zoom = 5.0;
+                                                    }
+                                                    if ui
+                                                        .selectable_label(selected, "\u{25ce}")
+                                                        .on_hover_text("Select")
+                                                        .clicked()
+                                                    {
+                                                        self.pick = Some(Pick::Pin(index));
+                                                        self.revealed_pin = Some(index);
+                                                        self.inspect_entity = None;
+                                                    }
+                                                },
+                                            );
+                                        });
                                     });
-                                    ui.horizontal(|ui| {
-                                        let selected = matches!(self.pick, Some(Pick::Pin(i)) if i == index);
-                                        if ui.selectable_label(selected, "Select").clicked() {
-                                            self.pick = Some(Pick::Pin(index));
-                                            self.inspect_entity = None;
-                                        }
-                                        if ui.button("Show").clicked() {
-                                            self.center = pin.position;
-                                            self.zoom = 5.0;
-                                        }
-                                        if ui.add(crate::ui_polish::danger_small_button("Remove")).clicked() {
-                                            remove = Some(index);
-                                        }
-                                    });
-                                });
+                                }).response;
+                                if reveal_pin == Some(index) {
+                                    response.scroll_to_me(Some(egui::Align::Center));
+                                    self.revealed_pin = Some(index);
+                                }
                             }
                             if let Some(index) = remove {
                                 self.remove_pin(index);
@@ -158,7 +208,6 @@ impl Atlas {
                                         derive_map_layer(false, self.biome_step, self.cave_step, 0);
                                     ui.horizontal_wrapped(|ui| {
                                         ui.strong(self.meta.layer_name(self.biome_step));
-                                        ui.weak(format!("layer {step} of 5"));
                                     });
                                     crate::ui_polish::slider(
                                         ui,
@@ -473,48 +522,72 @@ impl Atlas {
                         }
                 });
                 });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label("Goto");
-                    let field_width = ((ui.available_width() - 92.0) / 2.0).max(48.0);
-                    let mut submit = false;
-                    for (index, hint) in ["X", "Y"].into_iter().enumerate() {
-                        let field = ui.add_sized(
-                            [field_width, ui.spacing().interact_size.y],
-                            egui::TextEdit::singleline(&mut self.goto_text[index])
-                                .hint_text(hint),
+                // Keep the pinned row clear of the floating scrollbar
+                // inset above it; otherwise Clear slides under the
+                // scrollbar track at the panel edge.
+                let goto_width =
+                    (ui.available_width() - crate::ui_polish::SCROLLBAR_INSET).max(0.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(goto_width, ui.available_height()),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = crate::ui_polish::SPACE_XS;
+                        ui.label("Goto");
+                        let reserved = ui.painter().layout_no_wrap(
+                            "Goto".to_owned(),
+                            egui::TextStyle::Body.resolve(ui.style()),
+                            egui::Color32::WHITE,
+                        ).size().x
+                            + crate::ui_polish::button_width(ui, "Go")
+                            + crate::ui_polish::button_width(ui, "Clear")
+                            + ui.spacing().item_spacing.x * 4.0;
+                        // Never let the row exceed the panel: overflow here
+                        // feeds back into the stored panel width and
+                        // expands it to maximum, defeating resizing.
+                        let field_width = ((goto_width - reserved) / 2.0).clamp(0.0, 240.0);
+                        let mut submit = false;
+                        for (index, hint) in ["X", "Y"].into_iter().enumerate() {
+                            let field = ui.add_sized(
+                                [field_width, ui.spacing().interact_size.y],
+                                egui::TextEdit::singleline(&mut self.goto_text[index])
+                                    .hint_text(hint)
+                                    .margin(egui::Margin::symmetric(6, 3)),
+                            );
+                            submit |= field.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        }
+                        let parsed = [
+                            self.goto_text[0].trim().parse::<f32>(),
+                            self.goto_text[1].trim().parse::<f32>(),
+                        ];
+                        let valid = parsed.iter().all(|v| matches!(v, Ok(v) if v.is_finite()));
+                        let go = ui.add_enabled(valid, egui::Button::new("Go"));
+                        if !valid {
+                            go.clone()
+                                .on_disabled_hover_text("Enter both coordinates first.");
+                        }
+                        if (go.clicked() || (submit && valid))
+                            && let [Ok(x), Ok(y)] = parsed
+                        {
+                            self.goto = [x, y];
+                            self.goto_marker = Some(self.goto);
+                            self.center = self.goto;
+                            self.zoom = 5.0;
+                        }
+                        let clear = ui.add_enabled(
+                            self.goto_marker.is_some(),
+                            egui::Button::new("Clear"),
                         );
-                        submit |= field.lost_focus()
-                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    }
-                    let parsed = [
-                        self.goto_text[0].trim().parse::<f32>(),
-                        self.goto_text[1].trim().parse::<f32>(),
-                    ];
-                    let valid = parsed.iter().all(|v| matches!(v, Ok(v) if v.is_finite()));
-                    let go = ui.add_enabled(valid, egui::Button::new("Go"));
-                    if !valid {
-                        go.clone()
-                            .on_disabled_hover_text("Enter both coordinates first.");
-                    }
-                    if (go.clicked() || (submit && valid))
-                        && let [Ok(x), Ok(y)] = parsed
-                    {
-                        self.goto = [x, y];
-                        self.goto_marker = Some(self.goto);
-                        self.center = self.goto;
-                        self.zoom = 5.0;
-                    }
-                    let clear = ui.add_enabled(
-                        self.goto_marker.is_some(),
-                        egui::Button::new("Clear"),
-                    );
-                    if self.goto_marker.is_none() {
-                        clear.on_disabled_hover_text("No marker is set. Use Go first.");
-                    } else if clear.clicked() {
-                        self.goto_marker = None;
-                    }
-                });
+                        if self.goto_marker.is_none() {
+                            clear.on_disabled_hover_text("No marker is set. Use Go first.");
+                        } else if clear.clicked() {
+                            self.goto_marker = None;
+                        }
+                    });
+                    },
+                );
             });
         egui::SidePanel::right("inspector")
             .default_width(crate::ui_polish::INSPECTOR_SIDEBAR.default)
@@ -1026,7 +1099,9 @@ impl Atlas {
                 }
                 // Custom markers are drawn on top, so they win ties
                 // against object/slot/save markers underneath.
-                if let Some(mouse) = mouse {
+                if self.show_markers
+                    && let Some(mouse) = mouse
+                {
                     for (i, pin) in self.pins.iter().enumerate() {
                         let tip = screen(pin.position[0], pin.position[1]);
                         let head = tip - Vec2::new(0.0, 10.0);
@@ -1065,6 +1140,7 @@ impl Atlas {
                             name: format!("Marker {}", self.pins.len() + 1),
                             position,
                             height: None,
+                            color: crate::map_screen::default_pin_color(),
                         });
                         self.pick = Some(Pick::Pin(self.pins.len() - 1));
                         self.inspect_entity = None;
@@ -1089,39 +1165,23 @@ impl Atlas {
                     }
                     ctx.request_repaint();
                 }
-                for (index, pin) in self.pins.iter().enumerate() {
+                for (index, pin) in self.pins.iter().enumerate().filter(|_| self.show_markers) {
                     let selected = matches!(self.pick, Some(Pick::Pin(i)) if i == index);
                     let p = screen(pin.position[0], pin.position[1]);
                     let head = p - Vec2::new(0.0, 10.0);
                     painter.add(egui::Shape::convex_polygon(
                         vec![p, head + Vec2::new(-5.0, 1.0), head + Vec2::new(5.0, 1.0)],
-                        if selected {
-                            crate::ui_polish::ACCENT
-                        } else {
-                            crate::ui_polish::GOLD
-                        },
+                        pin.color32(),
                         Stroke::NONE,
                     ));
-                    painter.circle_filled(
-                        head,
-                        if selected { 7.5 } else { 6.0 },
-                        if selected {
-                            crate::ui_polish::ACCENT
-                        } else {
-                            crate::ui_polish::GOLD
-                        },
-                    );
+                    painter.circle_filled(head, if selected { 7.5 } else { 6.0 }, pin.color32());
                     painter.circle_filled(head, 2.3, crate::ui_polish::PANEL_FILL);
                     painter.text(
                         head + Vec2::new(9.0, 0.0),
                         egui::Align2::LEFT_CENTER,
                         &pin.name,
                         egui::TextStyle::Small.resolve(ui.style()),
-                        if selected {
-                            crate::ui_polish::ACCENT
-                        } else {
-                            crate::ui_polish::GOLD
-                        },
+                        pin.color32(),
                     );
                 }
                 if let Some(p) = self.goto_marker {
@@ -1155,7 +1215,10 @@ impl Atlas {
                         );
                     }
                 }
-                if let Some(pick) = self.pick {
+                if let Some(pick) = self
+                    .pick
+                    .filter(|pick| self.show_markers || !matches!(pick, Pick::Pin(_)))
+                {
                     let p = match pick {
                         Pick::Pin(i) => match self.pins.get(i) {
                             Some(pin) => {

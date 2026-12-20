@@ -371,6 +371,7 @@ impl DistributionApp {
                 .as_bool()
                 .unwrap_or(true);
             atlas.trim_map_edge = preferences["trim_map_edge"].as_bool().unwrap_or(false);
+            atlas.show_markers = preferences["show_markers"].as_bool().unwrap_or(true);
             atlas.set_smooth_edges(ctx, preferences["smooth_edges"].as_bool().unwrap_or(true));
             if let Ok(view) =
                 serde_json::from_value::<MapViewState>(preferences["map_view"].clone())
@@ -473,6 +474,7 @@ impl DistributionApp {
             known["render_floating_island"] = serde_json::json!(atlas.render_floating_island);
             known["terrain_lod"] = serde_json::json!(atlas.terrain_lod);
             known["trim_map_edge"] = serde_json::json!(atlas.trim_map_edge);
+            known["show_markers"] = serde_json::json!(atlas.show_markers);
             known["smooth_edges"] = serde_json::json!(atlas.smooth_edges);
             known["map_view"] = serde_json::json!(MapViewState::capture(atlas));
         }
@@ -1670,7 +1672,9 @@ pub(crate) fn atlas_visuals() -> egui::Visuals {
     visuals.selection.stroke = egui::Stroke::new(1_f32, ui::TEXT);
     visuals.hyperlink_color = ui::ACCENT;
     visuals.faint_bg_color = ui::FAINT_FILL;
-    visuals.extreme_bg_color = ui::TEXT_EDIT_FILL;
+    // Scrollbar tracks use extreme_bg_color; panel fill keeps them
+    // from reading as a black bar on the panel edge.
+    visuals.extreme_bg_color = ui::PANEL_FILL;
     visuals.text_edit_bg_color = Some(ui::TEXT_EDIT_FILL);
     visuals.code_bg_color = ui::TEXT_EDIT_FILL;
     visuals.warn_fg_color = ui::GOLD;
@@ -1742,7 +1746,7 @@ mod game_parity_tests {
                 visuals.text_edit_bg_color,
                 Some(crate::ui_polish::TEXT_EDIT_FILL)
             );
-            assert_eq!(visuals.extreme_bg_color, crate::ui_polish::TEXT_EDIT_FILL);
+            assert_eq!(visuals.extreme_bg_color, crate::ui_polish::PANEL_FILL);
             assert_eq!(visuals.selection.bg_fill, crate::ui_polish::SELECTED_FILL);
             assert_eq!(visuals.hyperlink_color, crate::ui_polish::ACCENT);
             assert_eq!(visuals.faint_bg_color, crate::ui_polish::FAINT_FILL);

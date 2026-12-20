@@ -68,6 +68,18 @@ pub(crate) struct CustomPin {
     pub(crate) position: [f32; 2],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) height: Option<f32>,
+    /// Marker colour, persisted in markers.json; older files
+    /// without it keep the original gold.
+    #[serde(default = "default_pin_color")]
+    pub(crate) color: [u8; 3],
+}
+pub(crate) fn default_pin_color() -> [u8; 3] {
+    [248, 197, 95]
+}
+impl CustomPin {
+    pub(crate) fn color32(&self) -> Color32 {
+        Color32::from_rgb(self.color[0], self.color[1], self.color[2])
+    }
 }
 // Map state owns precomputed visibility/name indexes; avoid rescanning save records during each frame.
 pub(crate) struct Atlas {
@@ -98,6 +110,10 @@ pub(crate) struct Atlas {
     pub(crate) save_slots: bool,
     pub(crate) pins: Vec<CustomPin>,
     pub(crate) placing_pin: bool,
+    pub(crate) show_markers: bool,
+    /// Last pin selection already revealed in the Markers panel;
+    /// a change means the panel must highlight/scroll to the new one.
+    pub(crate) revealed_pin: Option<usize>,
     pub(crate) goto_marker: Option<[f32; 2]>,
     pub(crate) crater_outline: bool,
     pub(crate) crater_lines: Vec<[[f32; 2]; 2]>,
@@ -564,6 +580,8 @@ impl Atlas {
             save_slots: false,
             pins,
             placing_pin: false,
+            show_markers: true,
+            revealed_pin: None,
             goto_marker: None,
             crater_outline: false,
             crater_lines,
@@ -1406,6 +1424,10 @@ impl Atlas {
         }
     }
     pub(crate) fn tech_panel(&mut self, ui: &mut egui::Ui) {
+        // Player-placed markers have no technical details.
+        if matches!(self.pick, Some(Pick::Pin(_))) {
+            return;
+        }
         egui::CollapsingHeader::new("Technical Details")
             .default_open(false)
             .show(ui, |ui| {
@@ -1522,6 +1544,10 @@ impl Atlas {
             ui.heading(pin.name.clone());
             crate::ui_polish::badge(ui, "Marker", crate::ui_polish::MUTED);
             ui.text_edit_singleline(&mut pin.name);
+            ui.horizontal(|ui| {
+                ui.label("Colour");
+                ui.color_edit_button_srgb(&mut pin.color);
+            });
             ui.horizontal(|ui| {
                 ui.add(egui::DragValue::new(&mut pin.position[0]).prefix("X "));
                 if let Some(y) = pin.height.as_mut() {
