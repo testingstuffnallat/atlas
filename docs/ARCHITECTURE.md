@@ -24,6 +24,8 @@ Flexible game-specific tables and raw save records still use JSON values. Add ty
 
 `dialogs` owns platform-specific folder and plan pickers. Use its asynchronous entry point from UI code. Import progress and streamed terrain results retain their dedicated channels because they produce multiple messages or have explicit cancellation protocols.
 
+Cold map-cache loading and initial map construction run on a worker so the window can render and other screens remain usable while all required data is validated and prepared. Map-profile CPU preparation also runs off-thread; egui texture work remains coordinated with the UI/rendering context. A single previous map profile may be retained when its estimated CPU/GPU footprint is at most 128 MiB and its source-file stamps still match; larger profiles are not cached. Core data files are read concurrently with a four-worker limit, and the parsed catalogue is read directly from its file to avoid retaining an extra raw copy. These paths preserve full cache validation and all selected map layers.
+
 ## Persistence
 
 Use `persistence::write_json` or `write_bytes` for replacement: serialize first, write a private temporary file beside the destination, flush it, then atomically replace the destination. Windows replacement uses `MoveFileExW`; Unix uses rename. Errors return to the caller.

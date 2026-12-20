@@ -337,6 +337,9 @@ fn top_tabs_switch_screens_and_preserve_map_state() {
         saves: Default::default(),
         storage: Default::default(),
         game_icons: Default::default(),
+        map_load_job: None,
+        pending_map_profile: None,
+        map_load_generation: 0,
     };
     apply_atlas_theme(&ctx, 22.0);
     app.show_setup = true;

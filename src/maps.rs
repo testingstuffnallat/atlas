@@ -48,6 +48,36 @@ pub struct MapView {
     neutral: Option<egui::TextureHandle>,
 }
 impl MapView {
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        self.heights
+            .capacity()
+            .saturating_mul(std::mem::size_of::<f32>() + std::mem::size_of::<u16>() + 8)
+            .saturating_add(
+                self.regions
+                    .capacity()
+                    .saturating_sub(self.heights.capacity())
+                    .saturating_mul(std::mem::size_of::<u16>()),
+            )
+            .saturating_add(
+                self.borders
+                    .capacity()
+                    .saturating_add(self.borders_smooth.capacity())
+                    .saturating_mul(std::mem::size_of::<[[f32; 2]; 2]>()),
+            )
+            .saturating_add(
+                self.names.iter().map(String::capacity).fold(
+                    self.names
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<String>()),
+                    usize::saturating_add,
+                ),
+            )
+            .saturating_add(
+                self.neutral
+                    .as_ref()
+                    .map_or(0, |_| self.heights.capacity().saturating_mul(4)),
+            )
+    }
     /// Re-upload the biome raster with linear (Smooth Edges) or
     /// nearest filtering. Pixels are regenerated from the stored
     /// regions, so no second copy of the raster is kept in memory.
@@ -141,6 +171,7 @@ pub fn load(
     )
     .expect("Valid imported map rasters")
 }
+#[cfg(test)]
 pub fn load_profile(
     ctx: &egui::Context,
     meta: &Metadata,
@@ -149,6 +180,16 @@ pub fn load_profile(
     biomes: &[u8],
     root: &Path,
 ) -> Result<Vec<MapView>, String> {
+    let prepared = prepare_profile(meta, batches, caves, biomes, root)?;
+    Ok(upload_views(ctx, meta, prepared))
+}
+pub(crate) fn prepare_profile(
+    meta: &Metadata,
+    batches: &BTreeMap<[i32; 3], String>,
+    caves: &CaveIntervals,
+    biomes: &[u8],
+    root: &Path,
+) -> Result<Vec<PreparedView>, String> {
     let pixels = profile_pixels(meta)?;
     let mut bytes = Vec::new();
     for name in MapLayer::MAJOR
@@ -164,7 +205,7 @@ pub fn load_profile(
         bytes.push(std::fs::read(path).map_err(|e| format!("Profile raster {name}: {e}"))?);
     }
     let datasets: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
-    load_datasets(ctx, meta, batches, caves, biomes, &datasets)
+    prepare_datasets(meta, batches, caves, biomes, &datasets)
 }
 fn load_datasets(
     ctx: &egui::Context,
@@ -174,6 +215,22 @@ fn load_datasets(
     biomes: &[u8],
     datasets: &[&[u8]],
 ) -> Result<Vec<MapView>, String> {
+    let prepared = prepare_datasets(meta, batches, caves, biomes, datasets)?;
+    Ok(upload_views(ctx, meta, prepared))
+}
+fn upload_views(ctx: &egui::Context, meta: &Metadata, prepared: Vec<PreparedView>) -> Vec<MapView> {
+    prepared
+        .into_iter()
+        .map(|view| view.upload(ctx, meta))
+        .collect()
+}
+fn prepare_datasets(
+    meta: &Metadata,
+    batches: &BTreeMap<[i32; 3], String>,
+    caves: &CaveIntervals,
+    biomes: &[u8],
+    datasets: &[&[u8]],
+) -> Result<Vec<PreparedView>, String> {
     let pixels = profile_pixels(meta)?;
     if biomes.len() != pixels || biomes.iter().any(|b| *b as usize >= meta.biomes.len()) {
         return Err("Profile biomes do not match map dimensions or biome names".into());
@@ -274,10 +331,7 @@ fn load_datasets(
             .map(|h| h.join().expect("map layer worker"))
             .collect()
     });
-    Ok(prepared
-        .into_iter()
-        .map(|view| view.upload(ctx, meta))
-        .collect())
+    Ok(prepared)
 }
 
 // Blur each region mask before tracing its boundary, smoothing the source raster stair steps.
@@ -687,7 +741,7 @@ pub fn without_floating_island(
     )
 }
 
-struct PreparedView {
+pub(crate) struct PreparedView {
     layer: MapLayer,
     names: Vec<String>,
     regions: Vec<u16>,
@@ -698,7 +752,7 @@ struct PreparedView {
     depth: Vec<Color32>,
 }
 impl PreparedView {
-    fn upload(self, ctx: &egui::Context, meta: &Metadata) -> MapView {
+    pub(crate) fn upload(self, ctx: &egui::Context, meta: &Metadata) -> MapView {
         // Small-cave views share one layer; the group name keeps
         // their texture names distinct.
         let label = format!(
@@ -854,6 +908,31 @@ fn chamber_floor(
         .copied()
 }
 impl CaveIntervals {
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        self.small_groups
+            .capacity()
+            .saturating_add(self.surface_groups.capacity())
+            .saturating_add(
+                self.surface_floor
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<f32>()),
+            )
+            .saturating_add(
+                self.surface_ceiling
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<f32>()),
+            )
+            .saturating_add(
+                self.offsets
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u32>()),
+            )
+            .saturating_add(
+                self.pairs
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<[f32; 2]>()),
+            )
+    }
     fn column(&self, index: usize) -> &[[f32; 2]] {
         &self.pairs[self.offsets[index] as usize..self.offsets[index + 1] as usize]
     }
