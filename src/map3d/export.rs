@@ -30,6 +30,7 @@ pub(super) struct Options {
     only_current_layer: bool,
     floating_island: bool,
     trim_map_edge: bool,
+    smooth_edges: bool,
     depth: bool,
     exploded: bool,
     fast_png: bool,
@@ -126,9 +127,10 @@ impl Default for Options {
             object_textures: false,
             alien_texture: false,
             degasi_texture: false,
-            only_current_layer: true,
+            only_current_layer: false,
             floating_island: true,
             trim_map_edge: false,
+            smooth_edges: true,
             depth: true,
             exploded: true,
             fast_png: true,
@@ -506,6 +508,7 @@ pub fn run_export_worker(path: Option<PathBuf>) -> eframe::Result {
             atlas.only_current_layer = config.options.only_current_layer;
             atlas.render_floating_island = config.options.floating_island;
             atlas.trim_map_edge = config.options.trim_map_edge;
+            atlas.set_smooth_edges(&cc.egui_ctx, config.options.smooth_edges);
             atlas.update_floating_island_bounds();
             atlas.update_floating_island_depth(&cc.egui_ctx);
             atlas.aurora_exploded = config.options.exploded;
@@ -524,6 +527,7 @@ pub fn run_export_worker(path: Option<PathBuf>) -> eframe::Result {
                     atlas.cave_step,
                 ));
             }
+            atlas.refresh_biome_filter(&cc.egui_ctx);
             let mut viewer = Viewer::new(config.root);
             viewer.export_worker = true;
             viewer.export_options = config.options;
@@ -922,6 +926,7 @@ impl Viewer {
             floating_island: atlas.meta.capabilities().floating_island
                 && atlas.render_floating_island,
             trim_map_edge: atlas.trim_map_edge,
+            smooth_edges: atlas.smooth_edges,
             texture: atlas.terrain_colours,
             sampling_scale: self.export_options.sampling_scale,
             ..Default::default()
@@ -1014,6 +1019,8 @@ impl Viewer {
                         ui.checkbox(&mut self.export_options.depth, "Terrain Depth");
                         ui.checkbox(&mut self.export_options.trim_map_edge, "Trim Map Edge")
                             .on_hover_text("Cut off terrain texture and mesh outside the world, crater or void edge.");
+                        ui.checkbox(&mut self.export_options.smooth_edges, "Smooth Edges")
+                            .on_hover_text("Smooth crater, world and biome edges instead of raster stair-steps. Also smooths the Trim Map Edge cut.");
                         if atlas.meta.capabilities().floating_island {
                             ui.checkbox(&mut self.export_options.floating_island, "Render Floating Island");
                         }
@@ -1721,7 +1728,7 @@ impl Job {
             }
         }
         if self.options.borders {
-            for edge in &atlas.maps[atlas.layer.index()].borders {
+            for edge in atlas.biome_border_segments() {
                 let p = maps::contour_world(&atlas.meta, edge[0]);
                 let q = maps::contour_world(&atlas.meta, edge[1]);
                 let to_pixel = |p: [f32; 2]| {

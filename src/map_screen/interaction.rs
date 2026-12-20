@@ -151,6 +151,7 @@ impl Atlas {
                                         } else {
                                             self.maps[MapLayer::SmallCaves.index()] = view;
                                         }
+                                        self.refresh_biome_filter(ctx);
                                     }
                                 } else {
                                     // Surface includes land. The slider is
@@ -205,6 +206,7 @@ impl Atlas {
                                             &self.batches,
                                             self.cave_height,
                                         );
+                                        self.refresh_biome_filter(ctx);
                                         self.min_y = self.cave_height - 20.0;
                                         self.max_y = self.cave_height + 20.0;
                                         self.reset_map_selection();
@@ -226,6 +228,13 @@ impl Atlas {
                                     if available { terrain.on_hover_text("Show the game's ground textures in both maps."); } else { terrain.on_disabled_hover_text("Import Terrain textures in Import data."); }
                                     ui.checkbox(&mut self.trim_map_edge, "Trim Map Edge")
                                         .on_hover_text("Cut off terrain texture and mesh outside the world, crater or void edge.");
+                                    let mut smooth_edges = self.smooth_edges;
+                                    if ui.checkbox(&mut smooth_edges, "Smooth Edges")
+                                        .on_hover_text("Smooth crater, world and biome edges instead of showing raster stair-steps. Also smooths the Trim Map Edge cut.")
+                                        .changed()
+                                    {
+                                        self.set_smooth_edges(ctx, smooth_edges);
+                                    }
                                     if self.meta.capabilities().floating_island { ui.checkbox(&mut self.render_floating_island, "Render Floating Island"); }
                                     toggles_changed |= ui.checkbox(&mut self.terrain_lod, "Distance-Based Terrain LOD")
                                         .on_hover_text("Turn off to load and render every tile at the selected import’s full detail in both maps. This can use substantially more memory and take longer to load.")
@@ -243,34 +252,17 @@ impl Atlas {
                                             })
                                         });
                                     }
-                                    ui.checkbox(&mut self.biome_borders, "Biome Borders");
-                                    if ui.checkbox(&mut self.only_current_layer, "Only display objects in current layer").changed() { self.reset_map_selection(); }
-                                    self.dirty |= ui
-                                        .checkbox(&mut self.placed, "Object Placements")
-                                        .changed();
-                                    self.dirty |= ui
-                                        .checkbox(&mut self.spawn, "Possible Spawn Slots")
-                                        .changed();
-                                    ui.add_enabled_ui(self.spawn, |ui| {
-                                        let all_slots = ui.checkbox(&mut self.all_slots, "All Slots");
-                                        if !self.spawn { all_slots.clone().on_disabled_hover_text("Enable Possible spawn slots first."); }
-                                        self.dirty |= all_slots.changed();
-                                    });
-                                    ui.checkbox(&mut self.grid, "Grid");
+                                    ui.checkbox(&mut self.group_list, "Group Object List");
                                     if ui
                                         .checkbox(
                                             &mut self.group_markers,
-                                            "Group dense map markers",
+                                            "Group Dense Objects",
                                         )
                                         .changed()
                                     {
                                         self.marker_grid = 0.0;
                                     }
-                                    ui.checkbox(&mut self.group_list, "Group Object List");
-                                    self.dirty |= ui
-                                        .checkbox(&mut self.landmarks, "Landmarks")
-                                        .changed();
-                                    ui.checkbox(&mut self.hover_tooltip, "Hover Tooltip");
+                                    if ui.checkbox(&mut self.only_current_layer, "Only display objects in current layer").changed() { self.reset_map_selection(); }
                                 });
                                 if self.object_renders_enabled {
                                   ui.collapsing("Object Renders", |ui| {
@@ -290,6 +282,8 @@ impl Atlas {
                                 });
                                 }
                                 ui.collapsing("Overlays", |ui| {
+                                    ui.checkbox(&mut self.biome_borders, "Biome Borders");
+                                    ui.checkbox(&mut self.grid, "Grid");
                                     if self.meta.capabilities().aurora {
                                     ui.checkbox(&mut self.aurora_visible, "Aurora");
                                     if self.aurora_visible
@@ -334,6 +328,22 @@ impl Atlas {
                         self.filter_panel(ui);
                         crate::ui_polish::resizable_section_state(
                             ui, "map-objects", "Objects", crate::ui_polish::SECTION_HEIGHT_XL, crate::ui_polish::SECTION_MIN_HEIGHT, true, None, |ui| {
+                                self.dirty |= ui
+                                    .checkbox(&mut self.placed, "Display Static Objects")
+                                    .changed();
+                                self.dirty |= ui
+                                    .checkbox(&mut self.spawn, "Display Object Slots")
+                                    .changed();
+                                ui.add_enabled_ui(self.spawn, |ui| {
+                                    let all_slots =
+                                        ui.checkbox(&mut self.all_slots, "Show all Object Slots");
+                                    if !self.spawn {
+                                        all_slots.clone().on_disabled_hover_text(
+                                            "Enable Display Object Slots first.",
+                                        );
+                                    }
+                                    self.dirty |= all_slots.changed();
+                                });
                                 if ui.button("Clear Selection").clicked() {
                                     self.selected.clear();
                                     self.selected_biome = None;
@@ -654,8 +664,8 @@ impl Atlas {
                         Color32::WHITE,
                     );
                 }
-                for segment in self.maps[self.layer.index()]
-                    .borders
+                for segment in self
+                    .biome_border_segments()
                     .iter()
                     .filter(|_| self.biome_borders)
                 {
@@ -970,73 +980,6 @@ impl Atlas {
                         );
                     }
                 }
-                if self.hover_tooltip
-                    && let Some(mouse) = mouse
-                {
-                    let p = unproject([(mouse - mid).x, (mouse - mid).y], self.center, scale);
-                    let region = region_at(
-                        &self.meta,
-                        &self.maps[self.layer.index()].regions,
-                        p[0],
-                        p[1],
-                    );
-                    let slot = self
-                        .draw_slots
-                        .iter()
-                        .filter_map(|i| {
-                            let s = self.slots[*i];
-                            let distance = mouse.distance_sq(screen(s.position[0], s.position[2]));
-                            (distance < 64.0).then_some((distance, *i))
-                        })
-                        .min_by(|a, b| a.0.total_cmp(&b.0))
-                        .map(|(_, i)| i);
-                    response.clone().on_hover_ui_at_pointer(|ui| {
-                        ui.heading(
-                            region
-                                .map(|r| self.maps[self.layer.index()].names[r].as_str())
-                                .unwrap_or("No biome at this point"),
-                        );
-                        if let Some((_, Pick::Site(i))) = nearest {
-                            let site = &self.overlays.sites[i];
-                            ui.strong(self.site_name(site));
-                            for (key, value) in &site.properties {
-                                ui.label(format!("{key}: {value}"));
-                            }
-                        }
-                        if let Some(i) = slot {
-                            let s = self.slots[i];
-                            ui.label(format!(
-                                "Slot, X {:.1} Y {:.1} Z {:.1}",
-                                s.position[0], s.position[1], s.position[2]
-                            ));
-                            if let Some(name) = self.meta.slot_biomes.get(&s.biome.to_string()) {
-                                ui.label(name);
-                            }
-                            let names: BTreeSet<_> = self
-                                .meta
-                                .candidates
-                                .get(&s.biome.to_string())
-                                .into_iter()
-                                .flatten()
-                                .filter(|c| eligible(c, &s))
-                                .map(|c| self.names.label(&self.meta.types[c.entity]))
-                                .collect();
-                            for name in names.iter().take(12) {
-                                ui.label(name);
-                            }
-                            if names.len() > 12 {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "… and {} more possible types",
-                                        names.len() - 12
-                                    ))
-                                    .small()
-                                    .weak(),
-                                );
-                            }
-                        }
-                    });
-                }
                 if response.clicked() && self.placing_site {
                     if let Some(mouse) = mouse {
                         let xz = unproject([(mouse - mid).x, (mouse - mid).y], self.center, scale);
@@ -1121,7 +1064,7 @@ impl Atlas {
                     }
                 }
                 if self.crater_outline {
-                    for segment in &self.crater_lines {
+                    for segment in self.crater_segments() {
                         painter.line_segment(
                             [
                                 {

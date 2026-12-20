@@ -368,6 +368,7 @@ impl DistributionApp {
                 .as_bool()
                 .unwrap_or(true);
             atlas.trim_map_edge = preferences["trim_map_edge"].as_bool().unwrap_or(false);
+            atlas.set_smooth_edges(ctx, preferences["smooth_edges"].as_bool().unwrap_or(true));
             if let Ok(view) =
                 serde_json::from_value::<MapViewState>(preferences["map_view"].clone())
             {
@@ -468,6 +469,7 @@ impl DistributionApp {
             known["render_floating_island"] = serde_json::json!(atlas.render_floating_island);
             known["terrain_lod"] = serde_json::json!(atlas.terrain_lod);
             known["trim_map_edge"] = serde_json::json!(atlas.trim_map_edge);
+            known["smooth_edges"] = serde_json::json!(atlas.smooth_edges);
             known["map_view"] = serde_json::json!(MapViewState::capture(atlas));
         }
         // A preferences file from a newer schema is never rewritten by

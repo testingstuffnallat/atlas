@@ -43,10 +43,36 @@ pub struct MapView {
     pub heights: Vec<f32>,
     pub biome: egui::TextureHandle,
     pub borders: Vec<[[f32; 2]; 2]>,
+    pub borders_smooth: Vec<[[f32; 2]; 2]>,
     pub depth: egui::TextureHandle,
     neutral: Option<egui::TextureHandle>,
 }
 impl MapView {
+    /// Re-upload the biome raster with linear (Smooth Edges) or
+    /// nearest filtering. Pixels are regenerated from the stored
+    /// regions, so no second copy of the raster is kept in memory.
+    pub fn set_biome_smooth(&mut self, ctx: &egui::Context, meta: &Metadata, smooth: bool) {
+        let mut pixels = Vec::with_capacity(self.regions.len());
+        for y in (0..meta.height).rev() {
+            for x in 0..meta.width {
+                let region = self.regions[y * meta.width + x];
+                pixels.push(if region == REGION_NONE {
+                    Color32::TRANSPARENT
+                } else {
+                    super::color(region as usize)
+                });
+            }
+        }
+        self.biome = ctx.load_texture(
+            "Biomes filtered",
+            egui::ColorImage::new([meta.width, meta.height], pixels),
+            if smooth {
+                egui::TextureOptions::LINEAR
+            } else {
+                egui::TextureOptions::NEAREST
+            },
+        );
+    }
     // Allocate uncoloured terrain only when requested, avoiding another texture per layer at startup.
     pub fn neutral_depth(&mut self, ctx: &egui::Context, meta: &Metadata) -> egui::TextureId {
         self.neutral
@@ -343,6 +369,184 @@ fn contours(regions: &[u16], w: usize, h: usize, count: usize) -> Vec<[[f32; 2];
     result
 }
 
+/// Smooth raster contour stair-steps by joining segments into chains,
+/// simplifying away sub-cell steps, then corner-cutting what remains.
+/// A moving average alone keeps the phase offset of a staircase, so
+/// it does not remove the steps. Open-chain endpoints (junctions,
+/// map edges) stay exact so chains still meet; closed loops wrap.
+/// This is what Smooth Edges draws for biome borders and the
+/// crater/world outline instead of the raw per-cell segments.
+pub(crate) fn smooth_segments(segments: &[[[f32; 2]; 2]]) -> Vec<[[f32; 2]; 2]> {
+    use std::collections::HashMap;
+    let key = |p: [f32; 2]| {
+        [
+            (p[0] * 4096.0).round() as i64,
+            (p[1] * 4096.0).round() as i64,
+        ]
+    };
+    let mut adjacency: HashMap<[i64; 2], Vec<(usize, usize)>> = HashMap::new();
+    for (index, segment) in segments.iter().enumerate() {
+        for (end, point) in segment.iter().enumerate() {
+            adjacency.entry(key(*point)).or_default().push((index, end));
+        }
+    }
+    let mut used = vec![false; segments.len()];
+    let mut result = Vec::with_capacity(segments.len());
+    for start in 0..segments.len() {
+        if used[start] {
+            continue;
+        }
+        used[start] = true;
+        let mut points = vec![segments[start][0], segments[start][1]];
+        // Extend forward, then backward, following unused segments.
+        for forward in [true, false] {
+            loop {
+                let tip = if forward {
+                    *points.last().unwrap()
+                } else {
+                    points[0]
+                };
+                let next = adjacency.get(&key(tip)).and_then(|candidates| {
+                    candidates.iter().find(|(index, _)| !used[*index]).copied()
+                });
+                let Some((index, end)) = next else { break };
+                used[index] = true;
+                let other = segments[index][1 - end];
+                if forward {
+                    points.push(other);
+                } else {
+                    points.insert(0, other);
+                }
+                if key(points[0]) == key(*points.last().unwrap()) && points.len() > 2 {
+                    break;
+                }
+            }
+        }
+        let closed = points.len() > 3 && key(points[0]) == key(*points.last().unwrap());
+        if closed {
+            points.pop();
+        }
+        let smoothed = smooth_chain(&points, closed);
+        let count = if closed {
+            smoothed.len()
+        } else {
+            smoothed.len().saturating_sub(1)
+        };
+        for i in 0..count {
+            result.push([smoothed[i], smoothed[(i + 1) % smoothed.len()]]);
+        }
+    }
+    result
+}
+
+fn smooth_chain(points: &[[f32; 2]], closed: bool) -> Vec<[f32; 2]> {
+    if points.len() < 4 {
+        return points.to_vec();
+    }
+    // A diagonal raster staircase deviates about 0.71 cells from
+    // its diagonal, so the tolerance must exceed that to collapse
+    // the steps, while staying under a cell to keep genuine
+    // corners and narrow peninsulas.
+    const TOLERANCE: f32 = 0.8;
+    let simplified = if closed {
+        // Split the loop at the point farthest from the first, so
+        // both arcs simplify with exact shared endpoints.
+        let farthest = (1..points.len())
+            .max_by(|&a, &b| {
+                distance_sq(points[a], points[0]).total_cmp(&distance_sq(points[b], points[0]))
+            })
+            .unwrap_or(0);
+        let mut first: Vec<_> = points[..=farthest].to_vec();
+        let mut second: Vec<_> = points[farthest..].to_vec();
+        second.push(points[0]);
+        first = simplify_chain(&first, TOLERANCE);
+        second = simplify_chain(&second, TOLERANCE);
+        first.pop();
+        second.pop();
+        first.extend(second);
+        first
+    } else {
+        simplify_chain(points, TOLERANCE)
+    };
+    // Chaikin corner cutting, twice: rounds the remaining corners
+    // without moving open endpoints.
+    let mut current = simplified;
+    for _ in 0..2 {
+        if current.len() < 3 {
+            break;
+        }
+        let mut next = Vec::with_capacity(current.len() * 2);
+        if !closed {
+            next.push(current[0]);
+        }
+        let count = if closed {
+            current.len()
+        } else {
+            current.len() - 1
+        };
+        for i in 0..count {
+            let a = current[i];
+            let b = current[(i + 1) % current.len()];
+            next.push([a[0] * 0.75 + b[0] * 0.25, a[1] * 0.75 + b[1] * 0.25]);
+            next.push([a[0] * 0.25 + b[0] * 0.75, a[1] * 0.25 + b[1] * 0.75]);
+        }
+        if !closed {
+            next.push(*current.last().unwrap());
+        }
+        current = next;
+    }
+    current
+}
+
+fn distance_sq(a: [f32; 2], b: [f32; 2]) -> f32 {
+    (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)
+}
+
+/// Ramer-Douglas-Peucker simplification, iterative so long crater
+/// chains cannot overflow the stack.
+fn simplify_chain(points: &[[f32; 2]], tolerance: f32) -> Vec<[f32; 2]> {
+    if points.len() < 3 {
+        return points.to_vec();
+    }
+    let mut keep = vec![false; points.len()];
+    keep[0] = true;
+    keep[points.len() - 1] = true;
+    let mut stack = vec![(0usize, points.len() - 1)];
+    while let Some((first, last)) = stack.pop() {
+        if last <= first + 1 {
+            continue;
+        }
+        let a = points[first];
+        let b = points[last];
+        let length = distance_sq(a, b).sqrt();
+        let mut farthest = None;
+        let mut farthest_distance = tolerance;
+        for (index, point) in points.iter().enumerate().take(last).skip(first + 1) {
+            let distance = if length == 0.0 {
+                distance_sq(*point, a).sqrt()
+            } else {
+                ((b[1] - a[1]) * point[0] - (b[0] - a[0]) * point[1] + b[0] * a[1] - b[1] * a[0])
+                    .abs()
+                    / length
+            };
+            if distance > farthest_distance {
+                farthest_distance = distance;
+                farthest = Some(index);
+            }
+        }
+        if let Some(index) = farthest {
+            keep[index] = true;
+            stack.push((first, index));
+            stack.push((index, last));
+        }
+    }
+    points
+        .iter()
+        .zip(keep)
+        .filter_map(|(point, keep)| keep.then_some(*point))
+        .collect()
+}
+
 // Percentiles keep isolated mesh spikes and abyss edges from flattening the useful depth range.
 fn relief_range(heights: &[f32]) -> [f32; 2] {
     let stride = (heights.len() / 65536).max(1);
@@ -489,6 +693,7 @@ struct PreparedView {
     regions: Vec<u16>,
     heights: Vec<f32>,
     borders: Vec<[[f32; 2]; 2]>,
+    borders_smooth: Vec<[[f32; 2]; 2]>,
     bio: Vec<Color32>,
     depth: Vec<Color32>,
 }
@@ -503,6 +708,7 @@ impl PreparedView {
         );
         MapView {
             neutral: None,
+            borders_smooth: self.borders_smooth,
             borders: self.borders,
             names: self.names,
             regions: self.regions,
@@ -510,7 +716,9 @@ impl PreparedView {
             biome: ctx.load_texture(
                 format!("Biomes {label}"),
                 egui::ColorImage::new([meta.width, meta.height], self.bio),
-                egui::TextureOptions::NEAREST,
+                // Smooth Edges is on by default; turning it off
+                // switches this texture back to nearest filtering.
+                egui::TextureOptions::LINEAR,
             ),
             depth: ctx.load_texture(
                 format!("Depth {label}"),
@@ -582,8 +790,10 @@ fn prepare_view(
         }
     }
     let borders = contours(&regions, meta.width, meta.height, names.len());
+    let borders_smooth = smooth_segments(&borders);
     PreparedView {
         layer,
+        borders_smooth,
         borders,
         names,
         regions,
@@ -1125,6 +1335,51 @@ impl CaveIntervals {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn smooth_segments_remove_stair_steps_and_keep_endpoints() {
+        // Diagonal staircase: alternating horizontal/vertical steps.
+        let mut segments = Vec::new();
+        let mut point = [0.0f32, 0.0];
+        for i in 0..40 {
+            let next = if i % 2 == 0 {
+                [point[0] + 1.0, point[1]]
+            } else {
+                [point[0], point[1] + 1.0]
+            };
+            segments.push([point, next]);
+            point = next;
+        }
+        let smoothed = smooth_segments(&segments);
+        assert!(smoothed.len() < segments.len());
+        assert_eq!(smoothed.first().unwrap()[0], [0.0, 0.0]);
+        assert_eq!(smoothed.last().unwrap()[1], point);
+        // Interior points move toward the diagonal x == y.
+        let deviation = |segments: &[[[f32; 2]; 2]]| {
+            segments
+                .iter()
+                .flat_map(|segment| segment.iter())
+                .map(|p| (p[0] - p[1]).abs())
+                .sum::<f32>()
+        };
+        assert!(deviation(&smoothed) < deviation(&segments) * 0.5);
+        // Closed square loop stays closed with the same segment count.
+        let square = [
+            [[0.0, 0.0], [4.0, 0.0]],
+            [[4.0, 0.0], [4.0, 4.0]],
+            [[4.0, 4.0], [0.0, 4.0]],
+            [[0.0, 4.0], [0.0, 0.0]],
+        ];
+        let smoothed = smooth_segments(&square);
+        assert_eq!(smoothed.last().unwrap()[1], smoothed.first().unwrap()[0]);
+        // Corners are cut, not kept sharp.
+        assert!(
+            smoothed
+                .iter()
+                .flat_map(|segment| segment.iter())
+                .all(|p| *p != [4.0, 4.0])
+        );
+    }
+
     #[test]
     #[ignore = "requires an explicitly imported local profile fixture"]
     fn local_profile_arrays_load() {

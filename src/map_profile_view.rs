@@ -75,6 +75,8 @@ impl Atlas {
         self.map_data_root = root.to_path_buf();
         self.maps = views;
         self.cave_intervals = caves;
+        self.refresh_biome_filter(ctx);
+        self.crater_lines_smooth = crate::maps::smooth_segments(&crater);
         self.crater_lines = crater;
         self.object_layers = object_layers;
         self.slot_layers = slot_layers;

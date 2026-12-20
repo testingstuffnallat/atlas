@@ -425,7 +425,9 @@ fn object_layer_toggle_is_shared_across_surface_and_cave_modes() {
     }
     let ctx = egui::Context::default();
     let mut atlas = Atlas::from_context(&ctx);
-    assert!(atlas.only_current_layer);
+    assert!(!atlas.only_current_layer);
+    assert!(!atlas.group_markers);
+    atlas.only_current_layer = true;
     atlas.layer = MapLayer::Surface;
     assert!(!atlas.in_layer([0., -900., 0.], MapLayer::MidCaves, None));
     atlas.only_current_layer = false;
@@ -679,7 +681,7 @@ fn starts_without_selected_objects_or_overlays() {
     assert!(atlas.selected.is_empty());
     assert!(atlas.visible_objects.is_empty() && atlas.visible_slots.is_empty());
     assert!(atlas.selected_biome.is_none() && atlas.inspect_entity.is_none());
-    assert!(!atlas.start_area && !atlas.landmarks && !atlas.lifepods);
+    assert!(!atlas.start_area && !atlas.lifepods);
     assert!(atlas.aurora_visible && atlas.biome_map);
     assert!(!atlas.biome_borders);
     assert!(atlas.overlays.none_selected());

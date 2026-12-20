@@ -1494,24 +1494,6 @@ impl Viewer {
                     .map(|p| p.map(|v| v as i32));
                 let clicked = response.clicked();
                 let focus = clicked && ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
-                if let Some(a) = atlas.as_deref()
-                    && a.hover_tooltip
-                    && let Some(p) = self.hover
-                {
-                    let name = a
-                        .batches
-                        .get(&batch_at(&a.meta, p))
-                        .cloned()
-                        .or_else(|| {
-                            biome_at(&a.meta, &a.map_biomes, p[0], p[2])
-                                .map(|i| a.meta.biomes[i].clone())
-                        })
-                        .unwrap_or_default();
-                    response.clone().on_hover_ui_at_pointer(|ui| {
-                        ui.heading(name);
-                        ui.weak(format!("X {:.1}, Y {:.1}, Z {:.1}", p[0], p[1], p[2]));
-                    });
-                }
                 let output = self.pick_result.clone();
                 let eye = self.camera.eye();
                 let target = self.camera.target;

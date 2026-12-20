@@ -542,6 +542,17 @@ impl Gpu {
                     glow::UNSIGNED_BYTE,
                     glow::PixelUnpackData::Slice(Some(&mask)),
                 );
+                // Smooth Edges interpolates the mask so the shader
+                // discard threshold follows a sub-cell edge instead
+                // of raster stair-steps.
+                let filter = if atlas.smooth_edges {
+                    glow::LINEAR
+                } else {
+                    glow::NEAREST
+                } as i32;
+                for axis in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, axis, filter);
+                }
                 gl.active_texture(glow::TEXTURE0);
             }
         }

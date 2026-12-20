@@ -228,14 +228,14 @@ impl Scene {
             }
         }
         if a.crater_outline {
-            for segment in &a.crater_lines {
+            for segment in a.crater_segments() {
                 let p = crate::maps::contour_world(&a.meta, segment[0]);
                 let q = crate::maps::contour_world(&a.meta, segment[1]);
                 scene.line([p[0], 0.0, p[1]], [q[0], 0.0, q[1]], crate::MAP_CRATER);
             }
         }
         if a.biome_borders {
-            for segment in &a.maps[a.layer.index()].borders {
+            for segment in a.biome_border_segments() {
                 let p = crate::maps::contour_world(&a.meta, segment[0]);
                 let q = crate::maps::contour_world(&a.meta, segment[1]);
                 if let (Some(py), Some(qy)) = (terrain_height(p), terrain_height(q))

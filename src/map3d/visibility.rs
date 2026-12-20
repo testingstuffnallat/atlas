@@ -12,6 +12,7 @@ pub(crate) fn north_mask_point(meta: &Metadata, side: usize, x: usize, z: usize)
 pub(crate) struct ViewKey {
     pub(crate) floating_island: bool,
     pub(crate) trim_map_edge: bool,
+    pub(crate) smooth_edges: bool,
     pub(crate) layer: MapLayer,
     pub(crate) cave: usize,
     pub(crate) height: u32,
@@ -21,6 +22,7 @@ impl ViewKey {
         Self {
             floating_island: a.floating_island_enabled(),
             trim_map_edge: a.trim_map_edge,
+            smooth_edges: a.smooth_edges,
             layer: a.layer,
             cave: a.cave_step,
             height: if a.layer == MapLayer::HeightSlice {
