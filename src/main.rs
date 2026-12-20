@@ -22,6 +22,11 @@ mod crafting;
 mod crafting_model;
 mod crafting_model_cache;
 mod data_manager;
+mod debug;
+// Cross-platform resource parsers are unit-tested on every OS but only
+// called on their own platform, so dead-code warnings are expected here.
+#[allow(dead_code)]
+mod debug_resources;
 mod dialogs;
 mod encyclopedia;
 mod estimates;
@@ -76,7 +81,19 @@ fn install_panic_hook() {
 }
 fn main() -> eframe::Result {
     install_panic_hook();
-    runtime_log::init(setup::app_dir().join("atlas-runtime.log"));
+    // Debug options are global. A --log launch turns the runtime log
+    // on and persists that, so later launches without the flag keep
+    // logging until Settings -> Debug turns it off.
+    let app_dir = setup::app_dir();
+    let mut debug_options = debug::Options::load(&app_dir);
+    if let Some(path) = runtime_log::launch_request() {
+        debug_options.runtime_log = true;
+        if path.is_some() {
+            debug_options.runtime_log_path = path;
+        }
+        debug_options.save(&app_dir);
+    }
+    runtime_log::init(debug_options.runtime_log, debug_options.log_path(&app_dir));
     if std::env::args().any(|a| a == "--mcp") {
         if let Err(error) = mcp::stdio() {
             eprintln!("{error}");

@@ -1,0 +1,403 @@
+//! Debug options, persisted globally (not per game) in the Atlas app
+//! folder. Everything defaults off: a fresh install, or a preferences
+//! file from an older build, gets no debug UI and no runtime log.
+//!
+//! The runtime log is the one option also reachable from the command
+//! line: launching with `--log` turns it on here and persists that, so
+//! later launches without the flag keep logging until it is switched
+//! off in Settings → Debug.
+
+use std::path::{Path, PathBuf};
+
+/// How much map-rendering state to draw over the map.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MapRenderDebug {
+    #[default]
+    Off,
+    /// Borders only where the map is not showing full detail: overview
+    /// (lower LOD), still-loading, queued and failed sections, plus a
+    /// counts legend.
+    Minimal,
+    /// Every section bordered and labelled with its load order, key,
+    /// cell size and triangle count, plus the load focus/radius.
+    Full,
+}
+impl MapRenderDebug {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Minimal => "Minimal",
+            Self::Full => "Full",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct Options {
+    /// Floating Resource Monitor window (CPU, memory, GPU, disk).
+    pub(crate) resource_monitor: bool,
+    pub(crate) map_render: MapRenderDebug,
+    /// Section view inside the PNG export queue.
+    pub(crate) export_view: bool,
+    /// Structured runtime log (`atlas-runtime.log`). Also set by
+    /// launching with `--log`; persisted either way.
+    pub(crate) runtime_log: bool,
+    /// Explicit `--log=<path>` location, kept so later launches keep
+    /// writing to the same file. `None` is the app-folder default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) runtime_log_path: Option<PathBuf>,
+}
+
+pub(crate) fn options_path(app_dir: &Path) -> PathBuf {
+    app_dir.join("debug-options.json")
+}
+
+impl Options {
+    pub(crate) fn load(app_dir: &Path) -> Self {
+        crate::persistence::load_state(&options_path(app_dir), Self::default())
+    }
+    pub(crate) fn save(&self, app_dir: &Path) {
+        crate::persistence::save(&options_path(app_dir), self);
+    }
+    /// The log file this configuration writes to.
+    pub(crate) fn log_path(&self, app_dir: &Path) -> PathBuf {
+        self.runtime_log_path
+            .clone()
+            .unwrap_or_else(|| app_dir.join("atlas-runtime.log"))
+    }
+}
+
+/// Reveal a folder in the OS file manager; best effort, no error surface.
+pub(crate) fn open_folder(folder: &Path) {
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    #[cfg(target_os = "windows")]
+    let program = "explorer";
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let program = "xdg-open";
+    let _ = crate::process::command(program).arg(folder).spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_options_default_off_and_round_trip() {
+        let options = Options::default();
+        assert!(!options.resource_monitor);
+        assert_eq!(options.map_render, MapRenderDebug::Off);
+        assert!(!options.export_view);
+        assert!(!options.runtime_log);
+        assert_eq!(
+            options.log_path(Path::new("/atlas")),
+            Path::new("/atlas/atlas-runtime.log")
+        );
+        // Older/partial files fill in defaults instead of failing.
+        let partial: Options = serde_json::from_str(r#"{"runtime_log":true}"#).unwrap();
+        assert!(partial.runtime_log);
+        assert_eq!(partial.map_render, MapRenderDebug::Off);
+        let full: Options = serde_json::from_str(
+            r#"{"resource_monitor":true,"map_render":"full","export_view":true,"runtime_log":true,"runtime_log_path":"/tmp/a.log"}"#,
+        )
+        .unwrap();
+        assert_eq!(full.map_render, MapRenderDebug::Full);
+        assert_eq!(full.log_path(Path::new("/atlas")), Path::new("/tmp/a.log"));
+        let saved = serde_json::to_string(&full).unwrap();
+        assert_eq!(serde_json::from_str::<Options>(&saved).unwrap(), full);
+    }
+
+    #[test]
+    fn tile_state_precedence() {
+        assert_eq!(tile_state(true, false, false, Some(1)), TileState::Loaded);
+        assert_eq!(tile_state(true, false, false, None), TileState::Retained);
+        assert_eq!(tile_state(false, true, true, Some(1)), TileState::Failed);
+        assert_eq!(tile_state(false, false, true, Some(1)), TileState::Loading);
+        assert_eq!(tile_state(false, false, false, Some(2)), TileState::Queued);
+        assert_eq!(tile_state(false, false, false, None), TileState::Overview);
+    }
+}
+
+/// One detail-tile section as the map renderer currently sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TileState {
+    /// Full detail loaded and wanted.
+    Loaded,
+    /// Loaded but outside the current wanted set (kept nearby).
+    Retained,
+    /// Decoding/uploading now (full-detail: among the next worker slots).
+    Loading,
+    /// Wanted, waiting its turn in load order.
+    Queued,
+    /// Not wanted at this distance: the overview mesh (lower LOD), or
+    /// the 2D raster, fills this section.
+    Overview,
+    Failed,
+}
+impl TileState {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Loaded => "Full detail",
+            Self::Retained => "Loaded, not wanted",
+            Self::Loading => "Loading",
+            Self::Queued => "Queued",
+            Self::Overview => "Overview / lower LOD",
+            Self::Failed => "Failed",
+        }
+    }
+    fn colour(self) -> eframe::egui::Color32 {
+        use eframe::egui::Color32;
+        match self {
+            Self::Loaded => Color32::from_rgb(92, 214, 130),
+            Self::Retained => Color32::from_rgb(92, 200, 220),
+            Self::Loading => Color32::from_rgb(250, 214, 80),
+            Self::Queued => Color32::from_rgb(250, 150, 70),
+            Self::Overview => Color32::from_rgb(130, 160, 220),
+            Self::Failed => Color32::from_rgb(250, 90, 90),
+        }
+    }
+}
+
+/// State precedence for one section: a loaded tile is never also
+/// "queued", and a failure is reported even if it was wanted.
+pub(crate) fn tile_state(
+    loaded: bool,
+    failed: bool,
+    loading: bool,
+    order: Option<usize>,
+) -> TileState {
+    if loaded {
+        if order.is_some() {
+            TileState::Loaded
+        } else {
+            TileState::Retained
+        }
+    } else if failed {
+        TileState::Failed
+    } else if loading {
+        TileState::Loading
+    } else if order.is_some() {
+        TileState::Queued
+    } else {
+        TileState::Overview
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TileSection {
+    pub(crate) key: String,
+    pub(crate) bounds: [f32; 6],
+    pub(crate) cell_metres: f32,
+    pub(crate) triangles: usize,
+    pub(crate) state: TileState,
+    /// 1-based position in the current load order, when wanted.
+    pub(crate) order: Option<usize>,
+    pub(crate) textured: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MapRenderSnapshot {
+    pub(crate) sections: Vec<TileSection>,
+    pub(crate) full_detail: bool,
+    pub(crate) overview_drawn: bool,
+    pub(crate) streaming: bool,
+    pub(crate) detail_label: String,
+    pub(crate) focus: [f32; 3],
+    pub(crate) radius: f32,
+}
+
+/// Draw section borders (and, in Full, labels) over the map.
+/// `project` maps a world point to screen space, or `None` when it is
+/// behind the camera (3D view).
+pub(crate) fn paint_map_render(
+    snapshot: &MapRenderSnapshot,
+    painter: &eframe::egui::Painter,
+    rect: eframe::egui::Rect,
+    mode: MapRenderDebug,
+    project: impl Fn([f32; 3]) -> Option<eframe::egui::Pos2>,
+) {
+    use eframe::egui::{Align2, Color32, FontId, Pos2, Rect, Stroke, Vec2};
+    if mode == MapRenderDebug::Off {
+        return;
+    }
+    let painter = painter.with_clip_rect(rect);
+    for section in &snapshot.sections {
+        if mode == MapRenderDebug::Minimal
+            && matches!(section.state, TileState::Loaded | TileState::Retained)
+        {
+            continue;
+        }
+        let b = section.bounds;
+        let corners = [
+            [b[0], b[4], b[2]],
+            [b[3], b[4], b[2]],
+            [b[3], b[4], b[5]],
+            [b[0], b[4], b[5]],
+        ];
+        let Some(points): Option<Vec<Pos2>> = corners.iter().map(|p| project(*p)).collect() else {
+            continue;
+        };
+        let bounds = Rect::from_points(&points);
+        if !rect.intersects(bounds) {
+            continue;
+        }
+        let colour = section.state.colour();
+        let fill_alpha = match mode {
+            MapRenderDebug::Full => 18,
+            _ => 34,
+        };
+        painter.add(eframe::egui::Shape::convex_polygon(
+            points.clone(),
+            Color32::from_rgba_unmultiplied(colour.r(), colour.g(), colour.b(), fill_alpha),
+            Stroke::NONE,
+        ));
+        let width = if section.state == TileState::Loading {
+            2.5
+        } else {
+            1.25
+        };
+        for i in 0..4 {
+            painter.line_segment([points[i], points[(i + 1) % 4]], Stroke::new(width, colour));
+        }
+        if section.state == TileState::Failed {
+            painter.line_segment([points[0], points[2]], Stroke::new(1.25, colour));
+            painter.line_segment([points[1], points[3]], Stroke::new(1.25, colour));
+        }
+        let order_label = section
+            .order
+            .filter(|_| {
+                matches!(section.state, TileState::Loading | TileState::Queued)
+                    || mode == MapRenderDebug::Full
+            })
+            .map(|order| format!("#{order}"));
+        if mode == MapRenderDebug::Full && bounds.width() > 64. && bounds.height() > 34. {
+            let mut text = match &order_label {
+                Some(order) => format!("{order} {}", section.key),
+                None => section.key.clone(),
+            };
+            text.push_str(&format!(
+                "\n{} m, {} tri{}",
+                section.cell_metres,
+                section.triangles,
+                if section.textured { ", textured" } else { "" }
+            ));
+            painter.text(
+                bounds.left_top() + Vec2::new(3., 2.),
+                Align2::LEFT_TOP,
+                text,
+                FontId::proportional(10.),
+                colour,
+            );
+        } else if let Some(order) = order_label
+            && bounds.width() > 22.
+            && bounds.height() > 14.
+        {
+            painter.text(
+                bounds.center(),
+                Align2::CENTER_CENTER,
+                order,
+                FontId::proportional(11.),
+                colour,
+            );
+        }
+    }
+    if mode == MapRenderDebug::Full
+        && let Some(focus) = project(snapshot.focus)
+        && rect.contains(focus)
+    {
+        let colour = Color32::from_rgb(255, 255, 255);
+        for dir in [Vec2::X, Vec2::Y] {
+            painter.line_segment(
+                [focus - dir * 9., focus + dir * 9.],
+                Stroke::new(1.5, colour),
+            );
+        }
+        if let Some(edge) = project([
+            snapshot.focus[0] + snapshot.radius,
+            snapshot.focus[1],
+            snapshot.focus[2],
+        ]) {
+            let radius = focus.distance(edge);
+            if radius > 12. && radius < rect.width().max(rect.height()) * 1.5 {
+                painter.circle_stroke(focus, radius, Stroke::new(1., colour));
+            }
+        }
+    }
+    // Legend, top-right, clear of the coordinate readout top-left.
+    let count = |state: TileState| {
+        snapshot
+            .sections
+            .iter()
+            .filter(|s| s.state == state)
+            .count()
+    };
+    let mut lines = vec![format!(
+        "Map Render Debug: {}",
+        if snapshot.full_detail {
+            "full detail"
+        } else {
+            "distance LOD"
+        }
+    )];
+    if !snapshot.detail_label.is_empty() {
+        lines.push(snapshot.detail_label.clone());
+    }
+    if snapshot.sections.is_empty() {
+        lines.push("No detail sections, overview/raster only".into());
+    } else {
+        for state in [
+            TileState::Loaded,
+            TileState::Retained,
+            TileState::Loading,
+            TileState::Queued,
+            TileState::Overview,
+            TileState::Failed,
+        ] {
+            let n = count(state);
+            if n > 0 {
+                lines.push(format!("{}: {n}", state.label()));
+            }
+        }
+        lines.push(format!(
+            "Overview drawn: {}",
+            if snapshot.overview_drawn { "yes" } else { "no" }
+        ));
+    }
+    if !snapshot.streaming {
+        lines.push("Detail tiles not streaming".into());
+    }
+    let font = FontId::proportional(11.);
+    let width = lines
+        .iter()
+        .map(|line| {
+            painter
+                .layout_no_wrap(line.clone(), font.clone(), Color32::WHITE)
+                .size()
+                .x
+        })
+        .fold(0., f32::max)
+        + 16.;
+    let height = lines.len() as f32 * 15. + 10.;
+    let legend = Rect::from_min_size(
+        Pos2::new(rect.right() - width - 10., rect.top() + 10.),
+        Vec2::new(width, height),
+    );
+    painter.rect_filled(legend, 4., Color32::from_rgba_unmultiplied(4, 18, 28, 205));
+    painter.rect_stroke(
+        legend,
+        4.,
+        Stroke::new(1., Color32::from_rgb(90, 130, 155)),
+        eframe::egui::StrokeKind::Inside,
+    );
+    for (i, line) in lines.iter().enumerate() {
+        painter.text(
+            legend.left_top() + Vec2::new(8., 5. + i as f32 * 15.),
+            Align2::LEFT_TOP,
+            line,
+            font.clone(),
+            Color32::from_rgb(220, 238, 248),
+        );
+    }
+}

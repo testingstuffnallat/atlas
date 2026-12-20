@@ -11,7 +11,7 @@ use std::{
 use crate::{Atlas, Pick, color, kind_color, saved_position};
 use atlas_core::*;
 
-use crate::terrain_colours;
+use crate::{debug, terrain_colours};
 mod clipping;
 mod export;
 use clipping::*;
@@ -73,6 +73,13 @@ pub struct Viewer {
     preserve_camera: bool,
     detail_status: String,
     detail_label: String,
+    pub(crate) map_render_debug: debug::MapRenderDebug,
+    pub(crate) export_view_debug: bool,
+    debug_wanted: Vec<String>,
+    debug_focus: [f32; 3],
+    debug_radius: f32,
+    debug_full_detail: bool,
+    debug_streaming: bool,
     fixed_receiver: Option<mpsc::Receiver<DetailLoad>>,
     fixed_started: bool,
     fixed_cancel: Arc<std::sync::atomic::AtomicBool>,
@@ -121,6 +128,13 @@ impl Viewer {
             preserve_camera: false,
             detail_status: String::new(),
             detail_label: String::new(),
+            map_render_debug: debug::MapRenderDebug::Off,
+            export_view_debug: false,
+            debug_wanted: Vec::new(),
+            debug_focus: [0.; 3],
+            debug_radius: 0.,
+            debug_full_detail: false,
+            debug_streaming: false,
             load_aspect: 1.,
             fixed_receiver: None,
             fixed_started: false,
@@ -168,14 +182,87 @@ impl Viewer {
     pub fn detail_status(&self) -> &str {
         &self.detail_status
     }
-    fn stream_detail(
+    /// Current detail-tile sections for the Map Render Debug overlay:
+    /// load order, loading/queued/overview/failed state per section.
+    pub(crate) fn map_debug_snapshot(
         &mut self,
-        ctx: &egui::Context,
-        gl: &glow::Context,
-        atlas: Option<&Atlas>,
-        focus: V3,
-        radius: f32,
-    ) {
+        streaming: bool,
+        full_detail: Option<bool>,
+    ) -> debug::MapRenderSnapshot {
+        self.ensure_tile_index();
+        let full_detail =
+            full_detail.unwrap_or(self.debug_full_detail) && !self.tile_index.is_empty();
+        let loaded: std::collections::HashMap<String, bool> = self
+            .gpu
+            .as_ref()
+            .map(|gpu| {
+                gpu.lock()
+                    .unwrap()
+                    .tiles
+                    .iter()
+                    .map(|t| (t.key.clone(), t.colours.is_some()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let wanted: &[String] = if streaming { &self.debug_wanted } else { &[] };
+        let order: std::collections::HashMap<&str, usize> = wanted
+            .iter()
+            .enumerate()
+            .map(|(i, key)| (key.as_str(), i + 1))
+            .collect();
+        // Full-detail decoding runs several workers in parallel; the
+        // next unloaded sections in priority order are the ones in
+        // flight (or decoded, waiting for GPU upload).
+        let in_flight: std::collections::HashSet<&str> = if streaming && full_detail {
+            self.debug_wanted
+                .iter()
+                .filter(|key| {
+                    !loaded.contains_key(key.as_str()) && !self.tile_failed.contains(key.as_str())
+                })
+                .take(tile_decode_workers())
+                .map(|key| key.as_str())
+                .collect()
+        } else {
+            Default::default()
+        };
+        let sections = self
+            .tile_index
+            .iter()
+            .map(|entry| {
+                let section_order = order.get(entry.key.as_str()).copied();
+                let loading = streaming
+                    && (self.tile_pending.as_deref() == Some(entry.key.as_str())
+                        || in_flight.contains(entry.key.as_str()));
+                debug::TileSection {
+                    key: entry.key.clone(),
+                    bounds: entry.bounds,
+                    cell_metres: entry.cell_metres,
+                    triangles: entry.indices / 3,
+                    state: debug::tile_state(
+                        loaded.contains_key(&entry.key),
+                        self.tile_failed.contains(&entry.key),
+                        loading,
+                        section_order,
+                    ),
+                    order: section_order,
+                    textured: loaded.get(&entry.key).copied().unwrap_or(false),
+                }
+            })
+            .collect();
+        debug::MapRenderSnapshot {
+            sections,
+            full_detail,
+            overview_drawn: !full_detail || loaded.is_empty(),
+            streaming,
+            detail_label: self.detail_label.clone(),
+            focus: self.debug_focus,
+            radius: self.debug_radius,
+        }
+    }
+    /// Load the detail-tile index once. Also used by the render-debug
+    /// overlay, which must show sections even when tiles are not
+    /// streaming (for example Terrain Textures off in the 2D map).
+    pub(crate) fn ensure_tile_index(&mut self) {
         if !self.tile_index_loaded {
             self.tile_index_loaded = true;
             if let Ok(bytes) = std::fs::read(self.root.join("mesh3d/index.json")) {
@@ -266,10 +353,24 @@ impl Viewer {
                 );
             }
         }
+    }
+    fn stream_detail(
+        &mut self,
+        ctx: &egui::Context,
+        gl: &glow::Context,
+        atlas: Option<&Atlas>,
+        focus: V3,
+        radius: f32,
+    ) {
+        self.ensure_tile_index();
         let Some(gpu) = &self.gpu else { return };
         let mut g = gpu.lock().unwrap();
         // Full-detail mode retains every imported tile, independent of camera distance.
         let full_detail = atlas.is_some_and(|a| !a.terrain_lod) && !self.tile_index.is_empty();
+        self.debug_streaming = true;
+        self.debug_focus = focus;
+        self.debug_radius = radius;
+        self.debug_full_detail = full_detail;
         g.full_detail = full_detail;
         let key = (
             atlas.map(ViewKey::of),
@@ -313,6 +414,12 @@ impl Viewer {
                     Some(self.camera.matrix(self.load_aspect))
                 },
             };
+            {
+                let priority = *self.fixed_priority.lock().unwrap();
+                let mut ordered: Vec<&TileEntry> = self.tile_index.iter().collect();
+                ordered.sort_by_cached_key(|e| priority.rank(e.bounds));
+                self.debug_wanted = ordered.iter().map(|e| e.key.clone()).collect();
+            }
             if !self.fixed_started {
                 self.fixed_started = true;
                 let workers = tile_decode_workers();
@@ -441,6 +548,7 @@ impl Viewer {
                 .sqrt()
         };
         let wanted = wanted_detail_tiles(&self.tile_index, full_detail, radius, distance);
+        self.debug_wanted = wanted.iter().map(|e| e.key.clone()).collect();
         g.tiles.sort_by_cached_key(|t| {
             (
                 !wanted.iter().any(|w| w.key == t.key),
@@ -514,6 +622,8 @@ impl Viewer {
         self.tile_index_loaded = false;
         self.tile_receiver = None;
         self.tile_pending = None;
+        self.debug_wanted.clear();
+        self.debug_streaming = false;
         self.receiver = None;
         self.terrain_receiver = None;
         self.terrain_started = false;
@@ -1469,6 +1579,29 @@ impl Viewer {
                         "Inside cave",
                         crate::ui_polish::diagram_font(ui, 0.78),
                         crate::ui_polish::TEXT,
+                    );
+                }
+                if self.map_render_debug != debug::MapRenderDebug::Off {
+                    let snapshot =
+                        self.map_debug_snapshot(true, atlas.as_deref().map(|a| !a.terrain_lod));
+                    debug::paint_map_render(
+                        &snapshot,
+                        &painter,
+                        rect,
+                        self.map_render_debug,
+                        |p| {
+                            let clip: [f32; 4] = std::array::from_fn(|r| {
+                                (0..3).map(|c| matrix[c * 4 + r] * p[c]).sum::<f32>()
+                                    + matrix[12 + r]
+                            });
+                            if clip[3] <= 0. {
+                                return None;
+                            }
+                            Some(egui::Pos2::new(
+                                rect.center().x + clip[0] / clip[3] * rect.width() * 0.5,
+                                rect.center().y - clip[1] / clip[3] * rect.height() * 0.5,
+                            ))
+                        },
                     );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

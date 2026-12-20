@@ -78,5 +78,7 @@ lines to `atlas-runtime.log` in the Atlas app folder. Terrain events include
 mapped-vertex and downscaled-image counts, plus per-material texture slots,
 effective parameters, texture colour/alpha statistics and any repairs), `map.tiles.index_loaded` and
 view changes, `map.tile.load_failed`, and `map.paint_top_down` decisions
-(`textured`, or which fallback kept the 2D map). Without the flag no log is
-written and the diagnostic fields are not built.
+(`textured`, or which fallback kept the 2D map). Logging is off by default; `--log` also enables **Settings → Debug →
+Runtime Log**, so later launches without the flag keep logging until it is
+switched off there. While off, no log is written and the diagnostic fields
+are not built.

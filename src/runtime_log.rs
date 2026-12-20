@@ -1,21 +1,31 @@
-//! Opt-in runtime diagnostics, enabled only by the `--log` launch flag.
+//! Opt-in runtime diagnostics.
 //!
-//! Without `--log` nothing is opened or written and every call site is a
-//! single `OnceLock` check: the field-building closure is never invoked, so
-//! there is no formatting or allocation overhead in normal use.
+//! Enabled by the `--log` launch flag or Settings → Debug → Runtime
+//! Log. Either way the choice is persisted in `debug-options.json`, so
+//! a launch with `--log` keeps logging on later launches without the
+//! flag, until it is switched off in Settings. Toggling in Settings
+//! takes effect immediately, without a restart.
 //!
-//! With `--log`, structured JSON lines (one event per line) are appended to
-//! `atlas-runtime.log` in the Atlas app folder, or to `--log=<path>` /
-//! `--log <path>` when a path is given. Each line carries `ts_unix_ms`,
-//! `elapsed_ms` since launch, and an `event` name, plus event fields. This
-//! is for diagnosing map/profile/terrain-texture loading from a log the
-//! user can send back; it is separate from the import log.
+//! While disabled nothing is opened or written and every call site is
+//! a single atomic check: the field-building closure is never invoked,
+//! so there is no formatting or allocation overhead in normal use.
+//!
+//! While enabled, structured JSON lines (one event per line) are
+//! appended to `atlas-runtime.log` in the Atlas app folder, or to
+//! `--log=<path>` / `--log <path>` when a path is given. Each line
+//! carries `ts_unix_ms`, `elapsed_ms` since launch, and an `event`
+//! name, plus event fields. This is for diagnosing
+//! map/profile/terrain-texture loading from a log the user can send
+//! back; it is separate from the import log.
 
 use std::{
     fs::OpenOptions,
     io::Write,
-    path::PathBuf,
-    sync::{Mutex, OnceLock},
+    path::{Path, PathBuf},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -25,7 +35,13 @@ struct Log {
     path: PathBuf,
 }
 
-static LOG: OnceLock<Option<Log>> = OnceLock::new();
+static LOG: OnceLock<Mutex<Option<Log>>> = OnceLock::new();
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static STARTED: OnceLock<Instant> = OnceLock::new();
+
+fn state() -> &'static Mutex<Option<Log>> {
+    LOG.get_or_init(|| Mutex::new(None))
+}
 
 /// Parse `--log`, `--log=<path>` and `--log <path>` from launch arguments.
 /// Returns `None` when the flag is absent, `Some(None)` for the default
@@ -46,55 +62,84 @@ fn parse_args(args: impl Iterator<Item = String>) -> Option<Option<PathBuf>> {
     None
 }
 
-/// Initialise from process arguments. Call once, early in `main`.
-/// A failure to open the log file is reported on stderr and otherwise
-/// ignored: diagnostics must never stop the app from starting.
-pub fn init(default_path: PathBuf) {
-    let requested = parse_args(std::env::args().skip(1));
-    let log = requested.and_then(|path| {
-        let path = path.unwrap_or(default_path);
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            let _ = std::fs::create_dir_all(parent);
+/// Whether this launch was given `--log`, and with which path. `main`
+/// uses this to persist the choice before initialising.
+pub fn launch_request() -> Option<Option<PathBuf>> {
+    parse_args(std::env::args().skip(1))
+}
+
+fn open(path: &Path) -> Option<Log> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match OpenOptions::new().create(true).append(true).open(path) {
+        Ok(file) => Some(Log {
+            file: Mutex::new(file),
+            started: *STARTED.get_or_init(Instant::now),
+            path: path.to_path_buf(),
+        }),
+        Err(error) => {
+            eprintln!("Atlas: cannot open runtime log {}: {error}", path.display());
+            None
         }
-        match OpenOptions::new().create(true).append(true).open(&path) {
-            Ok(file) => Some(Log {
-                file: Mutex::new(file),
-                started: Instant::now(),
-                path,
-            }),
-            Err(error) => {
-                eprintln!("Atlas: cannot open runtime log {}: {error}", path.display());
-                None
-            }
-        }
-    });
-    let _ = LOG.set(log);
-    if enabled() {
-        event("app.start", || {
-            serde_json::json!({
-                "version": env!("CARGO_PKG_VERSION"),
-                "log_path": path().map(|p| p.display().to_string()),
-                "pid": std::process::id(),
-            })
-        });
     }
 }
 
+/// Initialise once, early in `main`, from the persisted debug options
+/// (already updated for any `--log` on this launch). A failure to open
+/// the log file is reported on stderr and otherwise ignored:
+/// diagnostics must never stop the app from starting.
+pub fn init(enabled: bool, path: PathBuf) {
+    STARTED.get_or_init(Instant::now);
+    if enabled {
+        set_enabled(true, &path);
+        if self::enabled() {
+            event("app.start", || {
+                serde_json::json!({
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "log_path": self::path().map(|p| p.display().to_string()),
+                    "pid": std::process::id(),
+                })
+            });
+        }
+    }
+}
+
+/// Switch logging on or off immediately (Settings → Debug). Turning it
+/// on opens `path` for appending; turning it off closes the file.
+/// Returns whether logging is now actually on, which is false if the
+/// file could not be opened.
+pub fn set_enabled(enabled: bool, path: &Path) -> bool {
+    let mut log = state().lock().unwrap();
+    if enabled {
+        if log.as_ref().is_none_or(|log| log.path != path) {
+            *log = open(path);
+        }
+    } else {
+        *log = None;
+    }
+    let on = log.is_some();
+    ENABLED.store(on, Ordering::Release);
+    on
+}
+
 pub fn enabled() -> bool {
-    LOG.get().is_some_and(|log| log.is_some())
+    ENABLED.load(Ordering::Acquire)
 }
 
 pub fn path() -> Option<PathBuf> {
-    LOG.get()
-        .and_then(|log| log.as_ref())
-        .map(|log| log.path.clone())
+    state().lock().unwrap().as_ref().map(|log| log.path.clone())
 }
 
 /// Record one structured event. `fields` is only called when logging is
 /// enabled, so call sites can build JSON freely without paying for it in
 /// normal launches.
 pub fn event(name: &str, fields: impl FnOnce() -> serde_json::Value) {
-    let Some(Some(log)) = LOG.get() else {
+    if !enabled() {
+        return;
+    }
+    let log = state().lock().unwrap();
+    let Some(log) = log.as_ref() else {
         return;
     };
     let mut record = match fields() {
@@ -150,8 +195,7 @@ mod tests {
 
     #[test]
     fn disabled_log_never_builds_fields() {
-        // LOG is unset in this test process unless another test initialised
-        // it; either way the closure must not run while disabled.
+        // Other tests may toggle the global log; only assert while off.
         if !enabled() {
             event("test.disabled", || panic!("fields built while disabled"));
         }

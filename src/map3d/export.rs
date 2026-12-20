@@ -201,6 +201,46 @@ struct Configuration {
     options: Options,
 }
 
+/// Where an export currently is, for the Export Progress View debug
+/// option. Coordinates are output pixels, origin top-left (north-up),
+/// matching the finished PNG. Completed area is everything above the
+/// current strip plus the current strip left of the current block:
+/// exports stream in that order, so no per-block list is needed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(super) struct ExportVisual {
+    pub(super) size: usize,
+    pub(super) x: usize,
+    pub(super) y: usize,
+    pub(super) width: usize,
+    pub(super) height: usize,
+    pub(super) mesh_next: usize,
+    pub(super) mesh_total: usize,
+    pub(super) started: bool,
+}
+impl ExportVisual {
+    fn phase(&self) -> &'static str {
+        if !self.started {
+            "Preparing section"
+        } else if self.mesh_next < self.mesh_total {
+            "Rendering section"
+        } else {
+            "Resolving and encoding"
+        }
+    }
+    /// Completed rectangles as (x, y, width, height) in output pixels.
+    fn completed_rects(&self) -> Vec<(usize, usize, usize, usize)> {
+        let mut rects = Vec::new();
+        if self.y > 0 {
+            rects.push((0, 0, self.size, self.y.min(self.size)));
+        }
+        if self.x > 0 && self.y < self.size {
+            rects.push((0, self.y, self.x.min(self.size), self.height));
+        }
+        rects
+    }
+}
+
 /// This game's display name for the atlas's current layer, naming
 /// the small-cave group in that mode.
 fn export_layer_name(atlas: &Atlas) -> String {
@@ -224,6 +264,7 @@ pub(super) struct Background {
     destination: PathBuf,
     progress: f32,
     message: String,
+    visual: Option<ExportVisual>,
     started: std::time::Instant,
 }
 fn create_private_export_directory(directory: &Path) -> Result<(), String> {
@@ -278,6 +319,7 @@ impl Background {
                 destination,
                 progress: 0.,
                 message: "Preparing terrain…".into(),
+                visual: None,
                 started: std::time::Instant::now(),
             }),
             Err(e) => {
@@ -293,6 +335,11 @@ impl Background {
         if let Some(status) = &status {
             self.progress = status["progress"].as_f64().unwrap_or(0.) as f32;
             self.message = status["message"].as_str().unwrap_or("Exporting…").into();
+            if let Ok(visual) = serde_json::from_value::<ExportVisual>(status["visual"].clone())
+                && visual.size > 0
+            {
+                self.visual = Some(visual);
+            }
         }
         if let Some(exit) = self.child.try_wait().map_err(|e| e.to_string())? {
             // Re-read after exit so a final status written between the earlier read
@@ -359,23 +406,28 @@ impl eframe::App for Worker {
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         self.viewer.export_ui(ctx, frame, &mut self.atlas);
-        let (progress, message, finished, success) = match &self.viewer.export {
+        let (progress, message, finished, success, visual) = match &self.viewer.export {
             Some(ExportState::Rendering(job)) => (
                 job.progress(),
                 format!("{} × {} pixels", job.size, job.size),
                 false,
                 false,
+                Some(job.visual()),
             ),
-            Some(ExportState::Message(message)) => {
-                (1., message.clone(), true, message.starts_with("Saved "))
-            }
-            _ => (0., "Preparing terrain textures…".into(), false, false),
+            Some(ExportState::Message(message)) => (
+                1.,
+                message.clone(),
+                true,
+                message.starts_with("Saved "),
+                None,
+            ),
+            _ => (0., "Preparing terrain textures…".into(), false, false, None),
         };
         // The parent tolerates an incomplete read; replace a small status file per update.
         if finished || self.status_updated.elapsed() >= std::time::Duration::from_millis(200) {
             let _ = std::fs::write(
                 &self.status,
-                serde_json::json!({"progress":progress,"message":message,"success":success})
+                serde_json::json!({"progress":progress,"message":message,"success":success,"visual":visual})
                     .to_string(),
             );
             self.status_updated = std::time::Instant::now();
@@ -495,6 +547,7 @@ pub(super) struct Queue {
     pending: std::collections::VecDeque<Configuration>,
     history: std::collections::VecDeque<String>,
     open: bool,
+    debug_view: bool,
 }
 impl Queue {
     fn contains(&self, path: &Path) -> bool {
@@ -529,6 +582,127 @@ impl Queue {
                 Ok(job) => self.active = Some(job),
                 Err(error) => self.record(error),
             }
+        }
+    }
+    /// Export Progress View: a north-up square of the output image.
+    /// Completed sections are filled, waiting sections stay dark, and
+    /// only the section currently rendering gets a border.
+    fn debug_visual_ui(&self, ui: &mut egui::Ui) {
+        if !self.debug_view {
+            return;
+        }
+        ui.separator();
+        ui.strong("Export Progress View");
+        let visual = self.active.as_ref().and_then(|job| job.visual);
+        let side = ui.available_width().clamp(180., 430.);
+        let (response, painter) = ui.allocate_painter(egui::vec2(side, side), egui::Sense::hover());
+        let rect = response.rect;
+        let not_started = egui::Color32::from_rgb(16, 34, 48);
+        let completed = egui::Color32::from_rgb(54, 120, 92);
+        let current_fill = egui::Color32::from_rgba_unmultiplied(250, 214, 80, 70);
+        let current_border = egui::Color32::from_rgb(250, 214, 80);
+        painter.rect_filled(rect, 0., not_started);
+        let caption;
+        if let Some(visual) = visual.filter(|v| v.size > 0) {
+            let scale = side / visual.size as f32;
+            let to_rect = |x: usize, y: usize, w: usize, h: usize| {
+                egui::Rect::from_min_size(
+                    rect.left_top() + egui::vec2(x as f32 * scale, y as f32 * scale),
+                    egui::vec2(w as f32 * scale, h as f32 * scale),
+                )
+            };
+            for (x, y, w, h) in visual.completed_rects() {
+                painter.rect_filled(to_rect(x, y, w, h), 0., completed);
+            }
+            if visual.width > 0 && visual.height > 0 && visual.y < visual.size {
+                let current = to_rect(visual.x, visual.y, visual.width, visual.height);
+                painter.rect_filled(current, 0., current_fill);
+                // Mesh progress inside the current section, filled
+                // left to right with no border of its own.
+                if visual.mesh_total > 0 {
+                    let fraction = visual.mesh_next as f32 / (visual.mesh_total + 1) as f32;
+                    let done = egui::Rect::from_min_size(
+                        current.left_top(),
+                        egui::vec2(current.width() * fraction.clamp(0., 1.), current.height()),
+                    );
+                    painter.rect_filled(
+                        done,
+                        0.,
+                        egui::Color32::from_rgba_unmultiplied(250, 214, 80, 110),
+                    );
+                }
+                painter.rect_stroke(
+                    current,
+                    0.,
+                    egui::Stroke::new(2., current_border),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            caption = format!(
+                "{} × {} pixels, {}, section at {}, {} ({} × {}), mesh {} / {}",
+                visual.size,
+                visual.size,
+                visual.phase(),
+                visual.x,
+                visual.y,
+                visual.width,
+                visual.height,
+                visual.mesh_next,
+                visual.mesh_total
+            );
+        } else if self.active.is_some() {
+            caption = "Preparing terrain textures, no section started yet".into();
+        } else if !self.pending.is_empty() {
+            caption = format!(
+                "{} waiting, none started",
+                crate::format::plural(self.pending.len(), "export", "exports")
+            );
+        } else if !self.history.is_empty() {
+            painter.rect_filled(rect, 0., completed);
+            caption = "Last export finished".into();
+        } else {
+            caption = "No export running or waiting".into();
+        }
+        // Compass labels, matching the map: north is up.
+        let font = egui::FontId::proportional(11.);
+        for (pos, anchor, label) in [
+            (
+                rect.center_top() + egui::vec2(0., 3.),
+                egui::Align2::CENTER_TOP,
+                "N",
+            ),
+            (
+                rect.right_center() + egui::vec2(-3., 0.),
+                egui::Align2::RIGHT_CENTER,
+                "E",
+            ),
+            (
+                rect.center_bottom() + egui::vec2(0., -3.),
+                egui::Align2::CENTER_BOTTOM,
+                "S",
+            ),
+            (
+                rect.left_center() + egui::vec2(3., 0.),
+                egui::Align2::LEFT_CENTER,
+                "W",
+            ),
+        ] {
+            painter.text(pos, anchor, label, font.clone(), egui::Color32::WHITE);
+        }
+        ui.horizontal_wrapped(|ui| {
+            for (colour, label) in [
+                (completed, "Completed"),
+                (current_border, "Current section"),
+                (not_started, "Not started"),
+            ] {
+                let (swatch, painter) =
+                    ui.allocate_painter(egui::vec2(12., 12.), egui::Sense::hover());
+                painter.rect_filled(swatch.rect, 2., colour);
+                ui.label(label);
+            }
+        });
+        if !caption.is_empty() {
+            ui.weak(caption);
         }
     }
     fn ui(&mut self, ctx: &egui::Context) {
@@ -601,6 +775,7 @@ impl Queue {
                         );
                         ui.weak(crate::estimates::remaining(job.started, job.progress));
                     }
+                    self.debug_visual_ui(ui);
                     ui.separator();
                     ui.strong(format!("{} in queue", self.pending.len()));
                     crate::ui_polish::bounded_list_scroll(
@@ -717,6 +892,7 @@ impl Viewer {
         self.export_queue.active.is_some() || !self.export_queue.pending.is_empty()
     }
     pub fn background_export_ui(&mut self, ctx: &egui::Context) -> bool {
+        self.export_queue.debug_view = self.export_view_debug;
         self.export_queue.ui(ctx);
         false
     }
@@ -1195,6 +1371,18 @@ impl Viewer {
 }
 
 impl Job {
+    fn visual(&self) -> ExportVisual {
+        ExportVisual {
+            size: self.size,
+            x: self.x,
+            y: self.y,
+            width: self.width,
+            height: self.height,
+            mesh_next: self.next,
+            mesh_total: self.candidates.len(),
+            started: self.started,
+        }
+    }
     fn progress(&self) -> f32 {
         let completed = self.y * self.size + self.x * self.height;
         let fraction = if self.started {
@@ -1904,6 +2092,41 @@ mod tests {
         }
         assert_eq!(strip_height(4096), 1024);
         assert_eq!(strip_height(65536), 256);
+    }
+    #[test]
+    fn export_visual_completed_area_follows_streaming_order() {
+        let mid = ExportVisual {
+            size: 4096,
+            x: 2048,
+            y: 512,
+            width: 2048,
+            height: 256,
+            mesh_next: 3,
+            mesh_total: 9,
+            started: true,
+        };
+        assert_eq!(
+            mid.completed_rects(),
+            vec![(0, 0, 4096, 512), (0, 512, 2048, 256)]
+        );
+        assert_eq!(mid.phase(), "Rendering section");
+        assert_eq!(
+            ExportVisual {
+                started: false,
+                ..mid
+            }
+            .phase(),
+            "Preparing section"
+        );
+        assert_eq!(
+            ExportVisual {
+                mesh_next: 9,
+                ..mid
+            }
+            .phase(),
+            "Resolving and encoding"
+        );
+        assert!(ExportVisual::default().completed_rects().is_empty());
     }
     #[test]
     fn game_specific_export_options_gate_by_capability() {

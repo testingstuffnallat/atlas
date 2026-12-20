@@ -320,6 +320,9 @@ fn top_tabs_switch_screens_and_preserve_map_state() {
             map_3d: true,
             ..Default::default()
         },
+        debug: Default::default(),
+        debug_status: String::new(),
+        resource_monitor: debug_resources::ResourceMonitor::new(std::env::temp_dir()),
         screen: AppScreen::Map,
         setup: setup::Setup::new(None),
         show_setup: false,

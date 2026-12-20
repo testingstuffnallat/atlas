@@ -172,6 +172,9 @@ pub(crate) struct DistributionApp {
     pub(crate) preferences: serde_json::Value,
     pub(crate) display: identifiers::DisplayOptions,
     pub(crate) unfinished: Unfinished,
+    pub(crate) debug: debug::Options,
+    pub(crate) debug_status: String,
+    pub(crate) resource_monitor: debug_resources::ResourceMonitor,
     pub(crate) screen: AppScreen,
     pub(crate) setup: setup::Setup,
     pub(crate) show_setup: bool,
@@ -437,6 +440,9 @@ impl DistributionApp {
             display: serde_json::from_value(preferences["display"].clone()).unwrap_or_default(),
             preferences,
             unfinished,
+            debug: debug::Options::load(&setup::app_dir()),
+            debug_status: String::new(),
+            resource_monitor: debug_resources::ResourceMonitor::new(setup::app_dir()),
             screen: initial_screen,
             setup: setup::Setup::new(error.clone()),
             show_setup,
@@ -1011,6 +1017,92 @@ impl DistributionApp {
                 );
                 crate::ui_polish::resizable_section_state(
                     ui,
+                    "settings-debug",
+                    "Debug",
+                    crate::ui_polish::SECTION_HEIGHT_MD,
+                    crate::ui_polish::SECTION_MIN_HEIGHT,
+                    false,
+                    sections_open,
+                    |ui| {
+                        let mut changed = false;
+                        changed |= ui
+                            .checkbox(&mut self.debug.resource_monitor, "Resource Monitor")
+                            .on_hover_text("Floating window with CPU, memory, GPU and disk usage.")
+                            .changed();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Map Render Debug");
+                            for mode in [
+                                debug::MapRenderDebug::Off,
+                                debug::MapRenderDebug::Minimal,
+                                debug::MapRenderDebug::Full,
+                            ] {
+                                changed |= ui
+                                    .selectable_value(&mut self.debug.map_render, mode, mode.label())
+                                    .changed();
+                            }
+                        });
+                        changed |= ui
+                            .checkbox(&mut self.debug.export_view, "Export Progress View")
+                            .on_hover_text("Show completed, current and waiting sections in the PNG export queue.")
+                            .changed();
+                        let log_path = self.debug.log_path(&setup::app_dir());
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .checkbox(&mut self.debug.runtime_log, "Runtime Log")
+                                .on_hover_text("Write structured diagnostics to atlas-runtime.log. Launching with --log turns this on and keeps it on for later launches.")
+                                .changed()
+                            {
+                                changed = true;
+                                let on = crate::runtime_log::set_enabled(
+                                    self.debug.runtime_log,
+                                    &log_path,
+                                );
+                                self.debug_status = if self.debug.runtime_log && !on {
+                                    format!("Could not open {}", log_path.display())
+                                } else if on {
+                                    format!("Logging to {}", log_path.display())
+                                } else {
+                                    "Runtime log off.".into()
+                                };
+                                if on {
+                                    crate::runtime_log::event("debug.runtime_log", || {
+                                        serde_json::json!({"enabled": true, "source": "settings"})
+                                    });
+                                }
+                            }
+                            if ui.button("Open Log Folder").clicked()
+                                && let Some(folder) = log_path.parent()
+                            {
+                                let _ = std::fs::create_dir_all(folder);
+                                debug::open_folder(folder);
+                            }
+                        });
+                        ui.weak(log_path.display().to_string());
+                        if !self.debug_status.is_empty() {
+                            ui.weak(&self.debug_status);
+                        }
+                        if ui.button("Copy Debug Summary").clicked() {
+                            ui.ctx().copy_text(format!(
+                                "Atlas {}\nGame: {}\nResource Monitor: {}\nMap Render Debug: {}\nExport Progress View: {}\nRuntime Log: {} ({})\nApp folder: {}\nMap import: {}",
+                                env!("CARGO_PKG_VERSION"),
+                                game_profile::active().label(),
+                                self.debug.resource_monitor,
+                                self.debug.map_render.label(),
+                                self.debug.export_view,
+                                self.debug.runtime_log,
+                                log_path.display(),
+                                setup::app_dir().display(),
+                                self.selected_map_profile,
+                            ));
+                            self.debug_status = "Debug summary copied.".into();
+                        }
+                        if changed {
+                            self.debug.save(&setup::app_dir());
+                        }
+                    },
+                );
+                crate::ui_polish::resizable_section_state(
+                    ui,
                     "settings-about",
                     "About",
                     crate::ui_polish::SECTION_HEIGHT_SM,
@@ -1228,6 +1320,17 @@ impl eframe::App for DistributionApp {
         {
             return;
         }
+        self.resource_monitor
+            .set_enabled(self.debug.resource_monitor, ctx);
+        if self.debug.resource_monitor {
+            let mut open = true;
+            self.resource_monitor.ui(ctx, &mut open);
+            if !open {
+                self.debug.resource_monitor = false;
+                self.debug.save(&setup::app_dir());
+                self.resource_monitor.set_enabled(false, ctx);
+            }
+        }
         self.poll_imports(ctx);
         self.import_queue_ui(ctx);
         self.data_manager.imports_busy =
@@ -1275,7 +1378,10 @@ impl eframe::App for DistributionApp {
         if matches!(self.screen, AppScreen::Map | AppScreen::Map3d) {
             self.map_toolbar(ctx);
         }
+        self.map3d.map_render_debug = self.debug.map_render;
+        self.map3d.export_view_debug = self.debug.export_view;
         if let Some(atlas) = &mut self.atlas {
+            atlas.map_render_debug = self.debug.map_render;
             self.display.apply(&mut atlas.names);
             atlas.set_save(self.saves.snapshot.clone());
             atlas.update_floating_island_bounds();

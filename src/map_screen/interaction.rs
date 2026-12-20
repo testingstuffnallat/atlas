@@ -1226,6 +1226,18 @@ impl Atlas {
                         egui::TextStyle::Small.resolve(ui.style()),
                     );
                 }
+                if self.map_render_debug != debug::MapRenderDebug::Off
+                    && let Some((viewer, _)) = terrain_view.as_mut()
+                {
+                    let snapshot = viewer.map_debug_snapshot(textured, Some(!self.terrain_lod));
+                    debug::paint_map_render(
+                        &snapshot,
+                        &painter,
+                        rect,
+                        self.map_render_debug,
+                        |p| Some(screen(p[0], p[2])),
+                    );
+                }
                 let coords =
                     mouse.map(|m| unproject([(m - mid).x, (m - mid).y], self.center, scale));
                 // Mouse location and terrain height overlay the map's
