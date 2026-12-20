@@ -61,6 +61,19 @@
     background: var(--panel); border: 1px solid var(--panel-edge);
     border-radius: 4px; padding: 1px 5px; font-size: .9em;
   }
+  .warning {
+    background: var(--panel); border: 1px solid #8a6d1d;
+    border-left: 4px solid #d9a514; border-radius: 8px;
+    padding: 14px 16px; margin: 18px 0;
+  }
+  .warning p { margin: 0 0 10px; }
+  .warning p:last-child { margin-bottom: 0; }
+  .warning pre {
+    background: var(--bg); border: 1px solid var(--panel-edge);
+    border-radius: 6px; padding: 10px 12px; margin: 0 0 10px;
+    overflow-x: auto;
+  }
+  .warning pre code { background: none; border: 0; padding: 0; }
   footer {
     margin-top: 52px; padding-top: 18px;
     border-top: 1px solid var(--panel-edge);
@@ -142,10 +155,14 @@
   map imports much faster, with terrain taking longer. Any other imports not
   selected on startup can be imported later. First setup needs internet, disk
   space and can take some time. After that, Atlas works offline.</p>
-  <p class="note">Atlas is not notarized by Apple, so macOS may refuse to open it.
-  If you downloaded it from here, move it to Applications and run
-  <code>xattr -dr com.apple.quarantine "/Applications/Atlas.app"</code>.
-  That only removes the quarantine flag from your copy, it does not sign the app.</p>
+  <div class="warning">
+    <p><strong>macOS:</strong> Atlas is not notarized by Apple, so macOS may
+    refuse to open it. If you downloaded it from here, move it to Applications
+    and run:</p>
+    <pre><code>xattr -dr com.apple.quarantine "/Applications/Atlas.app"</code></pre>
+    <p>That only removes the quarantine flag from your copy, it does not sign
+    the app.</p>
+  </div>
 
   <footer>
     <p>Source code, build instructions and documentation are on
