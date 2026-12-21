@@ -245,6 +245,7 @@ NATIVE_EXCLUDE = {
         "ARCHITECTURE.md",
         "BELOW_ZERO_SUPPORT.md",
         "MODEL_RENDERING.md",
+        "INVENTORY_TOOL.md",
     },
     "assets": {
         # Embedded in the binary (include_str!/include_bytes!) or copied
@@ -255,7 +256,7 @@ NATIVE_EXCLUDE = {
         "Atlas.ico",
         "Atlas.rc",
     },
-    "tools": {"generate_base_plan_benchmark.py"},
+    "tools": {"generate_base_plan_benchmark.py", "atlas_inventory.py"},
 }
 
 
