@@ -163,6 +163,9 @@ class FragmentModelsTests(unittest.TestCase):
             image.write_bytes(b"png-bytes")
             output = root / "fragment-models"
             output.mkdir()
+            (output / "index.json").write_text(
+                json.dumps({"schema_version": 1, "models": [], "omitted": []})
+            )
             (output / "Stale.bin").write_bytes(b"stale")
             document = publish_models(
                 [
@@ -230,6 +233,59 @@ class FragmentModelsTests(unittest.TestCase):
             self.assertEqual(len(set(meshes)), 2)
             for name in meshes:
                 self.assertTrue((root / "out" / name).is_file())
+
+    def test_malformed_inputs_and_string_false_do_not_select(self):
+        records, source = fragment_techs(
+            {"names": [], "blueprints": {"Seamoth": [{"kind": "scan", "tech": "SeamothFragment", "is_fragment": "false"}]}},
+            {"types": ["bad", {"id": ["x"], "tech": "SeamothFragment"}]},
+            {"a": "bad"},
+        )
+        self.assertEqual((records, source), ([], "catalog"))
+        self.assertEqual(candidate_records("SeamothFragment", {"SeamothFragment": [{"prefab": 3}]}, {"types": "bad"}), [])
+
+    def test_attempt_variants_isolates_os_errors(self):
+        record = {"tech": "SeamothFragment", "name": "Seamoth fragment"}
+        candidates = candidate_records("SeamothFragment", {}, METADATA)
+        built, omitted = attempt_variants(
+            record, candidates, lambda candidate: (_ for _ in ()).throw(OSError("gone"))
+        )
+        self.assertEqual(built, [])
+        self.assertEqual(len(omitted), 2)
+        self.assertIn("OSError", omitted[0]["reason"])
+
+    def test_publish_refuses_unmarked_output_and_renames_collisions(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            mesh = write_mesh(root / "built.bin")
+            image = root / "42.png"
+            image.write_bytes(b"png")
+            output = root / "out"
+            output.mkdir()
+            (output / "keep.txt").write_text("keep")
+            with self.assertRaisesRegex(ValueError, "Refusing"):
+                publish_models([], [], output, lambda i, s: image)
+            self.assertEqual((output / "keep.txt").read_text(), "keep")
+            records = [
+                dict(tech="A/B", name="A", mesh=mesh, appearance=appearance(), prefab="a", class_id="1"),
+                dict(tech="A-B", name="B", mesh=mesh, appearance=appearance(), prefab="b", class_id="2"),
+            ]
+            document = publish_models(records, [], root / "clean", lambda i, s: image)
+            self.assertEqual(len({m["mesh"] for m in document["models"]}), 2)
+            header_only = root / "header.bin"
+            header_only.write_bytes(b"ATLAS3D1" + struct.pack("<II6f", 3, 3, 0, 0, 0, 1, 1, 1))
+            bad_uv = appearance()
+            bad_uv["uv"] = [[0, 0, 0], [1, 0], [0, 1]]
+            document = publish_models(
+                [
+                    dict(tech="Header", name="Header", mesh=header_only, appearance=appearance()),
+                    dict(tech="BadUv", name="BadUv", mesh=mesh, appearance=bad_uv),
+                ],
+                [],
+                root / "bad",
+                lambda i, s: image,
+            )
+            self.assertEqual(document["models"], [])
+            self.assertEqual(len(document["omitted"]), 2)
 
     def test_publish_omits_uv_mismatch_and_mesh_name_is_relative(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from extract_field_guide import extract
+from extract_field_guide import containment_capacity_from_code, extract
 
 
 class FieldGuideTests(unittest.TestCase):
@@ -322,6 +322,25 @@ class FieldGuideTests(unittest.TestCase):
             self.assertEqual(by["Explicit"]["containment_slots"], 5)
             self.assertEqual(by["Big"]["containment_capacity"], 10)
             self.assertEqual(by["Big"]["containment_capacity_large"], 18)
+
+    def test_containment_capacity_anchoring_and_polarity(self):
+        self.assertEqual(
+            containment_capacity_from_code(
+                "int account = x ? 1 : 0; maxCreatures = large ? 20 : 10;"
+            ),
+            (10, 20),
+        )
+        self.assertEqual(
+            containment_capacity_from_code("capacity = small ? 10 : 20;"), (10, 20)
+        )
+        self.assertEqual(
+            containment_capacity_from_code("return creatureCount > 0 ? 1 : 0;"),
+            (None, None),
+        )
+        self.assertEqual(
+            containment_capacity_from_code("capacity = isLarge ? 5 : 10;"),
+            (None, None),
+        )
 
     def test_empty_food_coverage_fails_instead_of_publishing(self):
         with tempfile.TemporaryDirectory() as temp:

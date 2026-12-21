@@ -257,19 +257,18 @@ def extract(dump, pda, language, tech_enum, code, output):
         ):
             n = field(data, "techType", "SInt32")
             unlock = field(data, "unlockType", "SInt32")
-            r["effects"].append(
-                (
-                    "Make blueprint available: "
-                    if unlock == 1
-                    else "Add scanner blueprint progress/unlockable: "
-                )
-                + item(n)
-                + "."
-            )
+            effect = (
+                "Make blueprint available: "
+                if unlock == 1
+                else "Add scanner blueprint progress/unlockable: "
+            ) + item(n) + "."
+            if effect not in r["effects"]:
+                r["effects"].append(effect)
             if tech.get(n):
-                r.setdefault("blueprint_unlocks", []).append(
-                    dict(tech=tech[n], mode=unlock)
-                )
+                unlock_record = dict(tech=tech[n], mode=unlock)
+                unlocks = r.setdefault("blueprint_unlocks", [])
+                if unlock_record not in unlocks:
+                    unlocks.append(unlock_record)
         for data in re.findall(
             r"UnlockItemData data\n(.*?)(?=\n\t{4,6}[^\t]|\Z)", block, re.S
         ):

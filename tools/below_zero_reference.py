@@ -481,10 +481,15 @@ def extract_events(dump, pda, language, tech_enum, output):
                     if blueprint.get("unlockType") == 1
                     else "Add scanner blueprint progress/unlockable: "
                 )
-                event["effects"].append(prefix + lang.get(tech, tech) + ".")
-                event.setdefault("blueprint_unlocks", []).append(
-                    dict(tech=tech, mode=blueprint.get("unlockType"))
+                effect = prefix + lang.get(tech, tech) + "."
+                if effect not in event["effects"]:
+                    event["effects"].append(effect)
+                unlock_record = dict(
+                    tech=tech, mode=blueprint.get("unlockType")
                 )
+                unlocks = event.setdefault("blueprint_unlocks", [])
+                if unlock_record not in unlocks:
+                    unlocks.append(unlock_record)
             for signal in unlock.child("signals").array():
                 label = signal.get("targetDescription", "")
                 signal_name = lang.get(label, label)

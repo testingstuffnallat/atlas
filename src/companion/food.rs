@@ -51,12 +51,39 @@ impl Dashboard {
             },
         );
         let query = crate::ui_polish::normalised_query(&self.search);
-        let mut rows = data
+        // Harvest output by tech, built once instead of scanning
+        // every resource for every garden row.
+        let harvest_outputs: std::collections::BTreeMap<&str, &str> = if self.food_mode != 0 {
+            data.guide
+                .resources
+                .iter()
+                .filter(|r| r.category == "harvest")
+                .filter_map(|r| {
+                    r.statistics
+                        .get("harvest_output_tech")
+                        .and_then(Value::as_str)
+                        .map(|output| (r.tech.as_str(), output))
+                })
+                .collect()
+        } else {
+            Default::default()
+        };
+        // Groups are computed once per row and carried with it;
+        // sorting and bucketing reuse them instead of recomputing
+        // (and rescanning resources) per comparison and per group.
+        let mut rows: Vec<(&crate::companion_data::Food, Vec<&'static str>)> = data
             .guide
             .foods
             .iter()
-            .filter(|f| {
-                f.name.to_lowercase().contains(&query)
+            .enumerate()
+            .filter(|(i, f)| {
+                (query.is_empty()
+                    || data
+                        .food_search
+                        .get(*i)
+                        .is_some_and(|haystack| haystack.contains(&query))
+                    || (data.food_search.len() != data.guide.foods.len()
+                        && f.name.to_lowercase().contains(&query)))
                     && if self.food_mode == 0 {
                         f.food.is_some() || f.water.is_some()
                     } else {
@@ -65,41 +92,31 @@ impl Dashboard {
                             || f.water_crop == Some(true)
                     }
             })
-            .collect::<Vec<_>>();
-        let harvest_output = |food: &crate::companion_data::Food| {
-            data.guide
-                .resources
-                .iter()
-                .find(|r| r.tech == food.tech && r.category == "harvest")
-                .and_then(|r| r.statistics.get("harvest_output_tech"))
-                .and_then(Value::as_str)
-        };
-        let groups_of = |food: &crate::companion_data::Food| -> Vec<&'static str> {
-            if self.food_mode != 0 {
-                crate::companion_data::garden_groups(
-                    food,
-                    &data.ingredient_techs,
-                    harvest_output(food),
-                )
-            } else {
-                vec![crate::companion_data::food_group(
-                    food,
-                    data.recipe_categories.get(&food.tech).map(String::as_str),
-                    false,
-                )]
-            }
-        };
-        let group_of = |food: &crate::companion_data::Food| groups_of(food)[0];
-        rows.sort_by(|a, b| {
-            let order = |food: &crate::companion_data::Food| {
+            .map(|(_, f)| {
+                let groups = if self.food_mode != 0 {
+                    crate::companion_data::garden_groups(
+                        f,
+                        &data.ingredient_techs,
+                        harvest_outputs.get(f.tech.as_str()).copied(),
+                    )
+                } else {
+                    vec![crate::companion_data::food_group(
+                        f,
+                        data.recipe_categories.get(&f.tech).map(String::as_str),
+                        false,
+                    )]
+                };
+                (f, groups)
+            })
+            .collect();
+        rows.sort_by_cached_key(|(food, groups)| {
+            (
                 crate::companion_data::FOOD_GROUP_ORDER
                     .iter()
-                    .position(|g| *g == group_of(food))
-                    .unwrap_or(99)
-            };
-            order(a)
-                .cmp(&order(b))
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                    .position(|g| Some(g) == groups.first())
+                    .unwrap_or(99),
+                food.name.to_lowercase(),
+            )
         });
         // Flatten group headers into the virtualised list; each header
         // occupies one exact-height row like the item cards. Groups
@@ -117,26 +134,31 @@ impl Dashboard {
             Header(&'static str, usize, bool),
             Item(&'static str, &'a crate::companion_data::Food),
         }
+        let mut buckets: std::collections::BTreeMap<
+            &'static str,
+            Vec<&crate::companion_data::Food>,
+        > = Default::default();
+        for (food, groups) in &rows {
+            for group in groups {
+                buckets.entry(group).or_default().push(food);
+            }
+        }
         let mut flat: Vec<Row> = Vec::new();
         let mut visible_groups: Vec<&'static str> = Vec::new();
         for group in crate::companion_data::FOOD_GROUP_ORDER {
-            let items: Vec<_> = rows
-                .iter()
-                .filter(|f| groups_of(f).contains(&group))
-                .collect();
-            if !items.is_empty() {
+            if let Some(items) = buckets.get(group) {
                 visible_groups.push(group);
                 let open = group_open(&self.food_closed, group);
                 flat.push(Row::Header(group, items.len(), open));
                 if open {
-                    flat.extend(items.into_iter().map(|f| Row::Item(group, f)));
+                    flat.extend(items.iter().map(|f| Row::Item(group, f)));
                 }
             }
         }
         ui.horizontal(|ui| {
             ui.weak(format!("{} matching items", rows.len()));
             let mut expand_all = None;
-            crate::ui_polish::expand_collapse_all(ui, &mut expand_all);
+            crate::ui_polish::expand_collapse_all_enabled(ui, &mut expand_all, !searching);
             if let Some(open) = expand_all {
                 for group in &visible_groups {
                     if open {

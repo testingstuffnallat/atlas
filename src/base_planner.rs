@@ -2086,7 +2086,11 @@ impl Planner {
                 }
                 ui.weak(format!("{} matching pieces", count(&tree)));
                 let mut expand_all = None;
-                crate::ui_polish::expand_collapse_all(ui, &mut expand_all);
+                crate::ui_polish::expand_collapse_all_enabled(
+                    ui,
+                    &mut expand_all,
+                    query.is_empty(),
+                );
                 if let Some(open) = expand_all {
                     fn paths(branch: &Branch, path: &str, out: &mut Vec<String>) {
                         for (name, child) in &branch.children {

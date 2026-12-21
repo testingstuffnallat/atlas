@@ -35,6 +35,61 @@ def boolean(value):
     return value if isinstance(value, bool) else None
 
 
+def as_dict(value):
+    return value if isinstance(value, dict) else {}
+
+
+def containment_capacity_from_code(text):
+    """(normal, large) capacity from an anchored declaration, else unknown.
+
+    Only a capacity-named assignment/property or a large/small
+    ternary returned/assigned as capacity counts; unrelated ternaries
+    (account counts, creature counts) never qualify. Polarity comes
+    from the condition, the match must be unique, and
+    ``0 < normal <= large`` must hold.
+    """
+    candidates = set()
+    for statement in re.split(r"[;{}]", text):
+        ternary = re.search(r"(.+?)\?\s*(\d+)\s*:\s*(\d+)\s*$", statement.strip(), re.S)
+        if not ternary:
+            continue
+        condition, first, second = ternary[1], int(ternary[2]), int(ternary[3])
+        anchored = re.search(
+            r"\b(?:maxCreatures?|creatureCapacity|containmentCapacity|capacity|GetMaxCreatureCount|MaxCreatureCount)\b",
+            statement,
+        )
+        large_condition = re.search(r"\b(?:isLarge|large|isBig|big)\b", condition)
+        small_condition = re.search(r"\b(?:isSmall|small)\b", condition)
+        negated = bool(re.search(r"!\s*\(?\s*(?:isLarge|large|isBig|big)\b", condition)) or bool(
+            re.search(r"\b(?:isLarge|large)\s*==\s*false\b", condition)
+        )
+        if not anchored and not (large_condition or small_condition):
+            continue
+        if large_condition and not negated:
+            large, normal = first, second
+        elif small_condition or negated:
+            normal, large = first, second
+        else:
+            continue
+        if 0 < normal <= large:
+            candidates.add((normal, large))
+    if len(candidates) == 1:
+        return next(iter(candidates))
+    if candidates:
+        return None, None
+    constants = {
+        int(value)
+        for value in re.findall(
+            r"\b(?:maxCreatures?|creatureCapacity|containmentCapacity|capacity)\s*(?:=>|=)\s*(\d+)\b",
+            text,
+        )
+        if int(value) > 0
+    }
+    if len(constants) == 1:
+        return next(iter(constants)), None
+    return None, None
+
+
 def code_text(folder, name):
     path = folder / (name + ".cs")
     return path.read_text(encoding="utf-8-sig") if path.is_file() else ""
@@ -84,25 +139,33 @@ def survival_rules(folder):
 
 
 def extract(context, code, output, tech_data=None):
-    prefab_data = read_json(context / "encyclopedia-prefab-data.json", {})
-    prefabs = prefab_data.get("by_tech", {})
+    prefab_data = as_dict(read_json(context / "encyclopedia-prefab-data.json", {}))
+    prefabs = {
+        tech: record
+        for tech, record in as_dict(prefab_data.get("by_tech")).items()
+        if isinstance(record, dict)
+    }
     if not prefabs:
         raise ValueError(
             "Import Encyclopedia game-reference data before food and replenishment rules."
         )
-    planning = read_json(context / "planning.json", {})
-    names = dict(planning.get("names", {}))
+    planning = as_dict(read_json(context / "planning.json", {}))
+    names = dict(as_dict(planning.get("names")))
     enum = {
         int(n): name
         for name, n in re.findall(
             r"^\s*(\w+)\s*=\s*(\d+)", code_text(code, "TechType"), re.M
         )
     }
-    enum.update({int(n): name for name, n in planning.get("tech_ids", {}).items()})
+    for name, n in as_dict(planning.get("tech_ids")).items():
+        if isinstance(n, int) and not isinstance(n, bool):
+            enum[n] = name
     # Existing recipes also provide localized item names when Planning is absent.
     recipes = read_json(context / "recipes.json", [])
     if isinstance(recipes, dict):
         recipes = recipes.get("items", [])
+    if not isinstance(recipes, list):
+        recipes = []
     for item in recipes:
         if isinstance(item, dict) and item.get("tech_type"):
             names.setdefault(item["tech_type"], item.get("name", item["tech_type"]))
@@ -115,61 +178,94 @@ def extract(context, code, output, tech_data=None):
         return enum.get(int(parsed), "") if parsed is not None else ""
 
     def components(tech):
-        return prefabs.get(tech, {}).get("scalars", {})
+        return as_dict(as_dict(prefabs.get(tech)).get("scalars"))
+
+    def scalar(tech, component):
+        return as_dict(components(tech).get(component))
 
     growth_by_plant = defaultdict(list)
     for tech, record in prefabs.items():
-        scalars = record.get("scalars", {})
-        grow = scalars.get("GrowingPlant", {})
+        scalars = as_dict(record.get("scalars"))
+        grow = as_dict(scalars.get("GrowingPlant"))
         if number(grow.get("growthDuration")) is not None:
             plant = tech_id(grow.get("plantTechType")) or tech_id(
-                scalars.get("Plantable", {}).get("plantTechType")
+                as_dict(scalars.get("Plantable")).get("plantTechType")
             )
             if plant:
                 growth_by_plant[plant].append(number(grow["growthDuration"]))
     # Harvest outputs and planting targets are authored identities. They connect
     # wild clusters and edible picked variants without relying on display names.
-    metadata = read_json(context / "metadata.json", {})
-    world_tech = {t.get("tech") for t in metadata.get("types", []) if t.get("tech")}
+    metadata = as_dict(read_json(context / "metadata.json", {}))
+    world_tech = {
+        t.get("tech")
+        for t in metadata.get("types", [])
+        if isinstance(t, dict) and isinstance(t.get("tech"), str) and t.get("tech")
+    } if isinstance(metadata.get("types"), list) else set()
     harvest_sources = defaultdict(set)
     harvest_outputs = {}
     tech_entries = {}
     if tech_data is not None:
         from extract_recipes import jsonc
 
-        for entry in jsonc(tech_data).get("entries", []):
+        entries = as_dict(jsonc(tech_data)).get("entries", [])
+        conflicting = set()
+        for entry in entries if isinstance(entries, list) else []:
+            if not isinstance(entry, dict):
+                continue
             source = tech_id(entry.get("techType"))
-            if source:
-                tech_entries[source] = entry
+            if not source or source in conflicting:
+                continue
+            if source in tech_entries and tech_entries[source] != entry:
+                # Duplicate TechData for one tech with different
+                # values is ambiguous; drop it rather than last-wins.
+                conflicting.add(source)
+                tech_entries.pop(source, None)
+                product = harvest_outputs.pop(source, None)
+                if product and source in harvest_sources.get(product, set()):
+                    harvest_sources[product].discard(source)
+                continue
+            tech_entries[source] = entry
             product = tech_id(entry.get("harvestOutput"))
-            if source and product:
+            if product:
                 harvest_outputs[source] = product
                 if source in world_tech:
                     harvest_sources[product].add(source)
     # Knife damage is imported from the tool prefabs, never assumed.
     knife_damage = {}
-    for tool in ("Knife", "HeatBlade"):
-        damage = number(components(tool).get(tool, {}).get("damage"))
-        if damage is not None:
-            knife_damage[tool] = damage
+    for tool in sorted(prefabs):
+        for component, values in components(tool).items():
+            if not re.search(r"knife|blade", component, re.I):
+                continue
+            damage = number(as_dict(values).get("damage"))
+            if damage is not None and damage > 0:
+                knife_damage[tool] = damage
+                break
     # Serialized prefab references (PPtr<GameObject> field -> m_PathID) join
     # to the tech whose prefab components carry that PathID. This validates
     # spawned-output identity (e.g. a tooth prefab) without name matching.
     pathid_tech = {}
     for tech, record in prefabs.items():
-        for scalar in record.get("scalars", {}).values():
-            if isinstance(scalar, dict) and isinstance(scalar.get("m_PathID"), int):
-                pathid_tech.setdefault(scalar["m_PathID"], set()).add(tech)
+        for values in as_dict(record.get("scalars")).values():
+            if isinstance(values, dict) and isinstance(values.get("m_PathID"), int):
+                pathid_tech.setdefault(values["m_PathID"], set()).add(tech)
 
     def prefab_reference(tech, component, field):
-        for document in prefabs.get(tech, {}).get("documents", {}).get(component, []):
+        documents = as_dict(as_dict(prefabs.get(tech)).get("documents")).get(component, [])
+        for document in documents if isinstance(documents, list) else []:
+            if not isinstance(document, str):
+                continue
+            # Bound to the PPtr block itself: an optional m_FileID
+            # line, then m_PathID. A nonzero file id points into
+            # another serialized source, where a bare PathID join
+            # against this dataset would be unsound.
             found = re.search(
-                r"PPtr<GameObject> " + re.escape(field) + r"\b.*?SInt64 m_PathID = (-?\d+)",
+                r"PPtr<GameObject> "
+                + re.escape(field)
+                + r"\b[^\n]*\n(?:\s*int m_FileID = (-?\d+)\n)?\s*SInt64 m_PathID = (-?\d+)",
                 document,
-                re.S,
             )
-            if found:
-                owners = pathid_tech.get(int(found[1]), set()) - {tech}
+            if found and (found[1] is None or int(found[1]) == 0):
+                owners = pathid_tech.get(int(found[2]), set()) - {tech}
                 if len(owners) == 1:
                     return next(iter(owners))
         return None
@@ -179,9 +275,9 @@ def extract(context, code, output, tech_data=None):
         for key, scalar in components(tech).items():
             if not isinstance(scalar, dict):
                 continue
-            if key == "LiveMixin" and number(scalar.get("health")) is not None:
+            if key == "LiveMixin" and number(scalar.get("health")) is not None and number(scalar["health"]) > 0:
                 values.add(number(scalar["health"]))
-            if key.endswith("_LiveMixinData") and number(scalar.get("maxHealth")) is not None:
+            if key.endswith("_LiveMixinData") and number(scalar.get("maxHealth")) is not None and number(scalar["maxHealth"]) > 0:
                 values.add(number(scalar["maxHealth"]))
         return sorted(values)
 
@@ -196,7 +292,7 @@ def extract(context, code, output, tech_data=None):
         # Edible variants can be cut into a seed whose Plantable points to the
         # wild plant, e.g. both melon sizes -> melon seed -> melon plant.
         seed = harvest_outputs.get(tech)
-        planted = components(seed).get("Plantable", {})
+        planted = scalar(seed, "Plantable")
         parent = tech_id(planted.get("plantTechType"))
         if parent in world_tech:
             return parent
@@ -218,24 +314,7 @@ def extract(context, code, output, tech_data=None):
     # provides one, still wins. Capacity is parsed from decompiled code
     # only; if no explicit constant/ternary is found it stays unknown.
     park_code = code_text(code, "WaterPark") + "\n" + breed_code
-    containment_capacity = None
-    large_capacity = None
-    ternary = re.search(
-        r"(?:maxCreature|creatureCapacity|containmentCapacity|capacity|count)"
-        r"[^;]{0,120}?\?\s*(\d+)\s*:\s*(\d+)",
-        park_code,
-        re.I,
-    )
-    if ternary:
-        large_capacity, containment_capacity = int(ternary[1]), int(ternary[2])
-    else:
-        found = re.search(
-            r"(?:maxCreatures?|creatureCapacity|containmentCapacity|capacity)"
-            r"\s*(?:=>|=)\s*(\d+)",
-            park_code,
-        )
-        if found:
-            containment_capacity = int(found[1])
+    containment_capacity, large_capacity = containment_capacity_from_code(park_code)
 
     def containment_slots(tech, breeding):
         explicit = number(breeding.get("waterParkSize"))
@@ -247,9 +326,9 @@ def extract(context, code, output, tech_data=None):
         return 1.0
     day_seconds = float(period[1]) if period else None
     for tech, record in sorted(prefabs.items()):
-        scalars = record.get("scalars", {})
+        scalars = as_dict(record.get("scalars"))
         eat, plant, grow = (
-            scalars.get(k, {}) for k in ("Eatable", "Plantable", "GrowingPlant")
+            as_dict(scalars.get(k)) for k in ("Eatable", "Plantable", "GrowingPlant")
         )
         target = tech_id(plant.get("plantTechType")) or tech_id(
             grow.get("plantTechType")
@@ -260,21 +339,23 @@ def extract(context, code, output, tech_data=None):
         seed = harvest_outputs.get(tech)
         while seed and seed not in visited and not growth_by_plant.get(target):
             visited.add(seed)
-            parent = tech_id(components(seed).get("Plantable", {}).get("plantTechType"))
+            parent = tech_id(scalar(seed, "Plantable").get("plantTechType"))
             if parent and growth_by_plant.get(parent):
                 target = parent
                 break
             seed = harvest_outputs.get(seed)
         grown = components(target)
-        fruit = scalars.get("FruitPlant", {}) or grown.get("FruitPlant", {})
+        fruit = as_dict(scalars.get("FruitPlant")) or as_dict(grown.get("FruitPlant"))
         variants = sorted(set(growth_by_plant.get(target, [])))
         growth = number(grow.get("growthDuration"))
         if growth is None and len(variants) == 1:
             growth = variants[0]
         harvest = None
-        fruit_docs = record.get("documents", {}).get("FruitPlant", []) or prefabs.get(
-            target, {}
-        ).get("documents", {}).get("FruitPlant", [])
+        fruit_docs = as_dict(record.get("documents")).get("FruitPlant", []) or as_dict(
+            as_dict(prefabs.get(target)).get("documents")
+        ).get("FruitPlant", [])
+        if not isinstance(fruit_docs, list):
+            fruit_docs = []
         for document in fruit_docs:
             found = re.search(
                 r"PickPrefab\[\] fruits\s+Array Array\s+int size = (\d+)", document
@@ -286,7 +367,9 @@ def extract(context, code, output, tech_data=None):
             # Each PickPrefab instantiates one pickTech. Multiple prefab variants
             # must not be added together as if they were one mature plant.
             mature = prefabs.get(target, {})
-            picks = mature.get("documents", {}).get("PickPrefab", [])
+            picks = as_dict(mature.get("documents")).get("PickPrefab", [])
+            if not isinstance(picks, list):
+                picks = []
             matching = sum(
                 bool(re.search(r"SInt32 pickTech = " + str(enum_id) + r"\b", text))
                 for enum_id in [next((n for n, t in enum.items() if t == tech), -1)]
@@ -374,7 +457,12 @@ def extract(context, code, output, tech_data=None):
                 ["FruitPlant"],
             )
         breeding = next(
-            (s for k, s in scalars.items() if k.endswith("WaterParkCreatureData")), {}
+            (
+                as_dict(s)
+                for k, s in scalars.items()
+                if k.endswith("WaterParkCreatureData") and isinstance(s, dict)
+            ),
+            {},
         )
         if breeding.get("canBreed") is True:
             growing = number(breeding.get("growingPeriod"))
@@ -408,7 +496,7 @@ def extract(context, code, output, tech_data=None):
                 outputs=[link(tech, quantity=1)],
                 trigger="Two mature creatures in containment with free space",
             )
-        death = scalars.get("CreatureDeath", {})
+        death = as_dict(scalars.get("CreatureDeath"))
         if death.get("respawn") is True:
             conditional = death.get("respawnOnlyIfKilledByCreature") is True
             resource(
@@ -429,7 +517,7 @@ def extract(context, code, output, tech_data=None):
                 {},
                 ["CreatureDeath"],
             )
-        pick = scalars.get("PickPrefab", {})
+        pick = as_dict(scalars.get("PickPrefab"))
         if pick.get("destroyOnPicked") is True and not fruit:
             resource(
                 "consumed",
@@ -437,11 +525,15 @@ def extract(context, code, output, tech_data=None):
                 {},
                 ["PickPrefab"],
             )
-        egg = scalars.get("CreatureEgg", {})
+        egg = as_dict(scalars.get("CreatureEgg"))
         if egg:
             creature = tech_id(egg.get("creatureType"))
             days = number(egg.get("daysBeforeHatching"))
-            hatch_seconds = days * day_seconds if days is not None and day_seconds else None
+            if days is not None and days < 0:
+                days = None
+            hatch_seconds = (
+                days * day_seconds if days is not None and day_seconds else None
+            )
             stats = dict(
                 hatch_days=days,
                 hatch_seconds=hatch_seconds,
@@ -472,22 +564,35 @@ def extract(context, code, output, tech_data=None):
                         trigger="Place egg in alien containment",
                     )
                 )
-        entry = tech_entries.get(tech, {})
+        entry = as_dict(tech_entries.get(tech))
         harvest_type = entry.get("harvestType")
+        # Derive the damage-while-alive ordinal from a HarvestType
+        # enum when the evidence carries one; otherwise use the
+        # established ordinal (3) shared with tech-info.
+        damage_alive = 3
+        harvest_enum = code_text(code, "HarvestType")
+        enum_match = re.search(r"\bDamageAlive\s*=\s*(\d+)", harvest_enum)
+        if enum_match:
+            damage_alive = int(enum_match[1])
         product = harvest_outputs.get(tech)
-        if harvest_type == 3 and product:
+        if harvest_type == damage_alive and product:
             health = health_variants(tech)
             cuts = {}
             for tool, damage in knife_damage.items():
                 if health and damage > 0:
                     cuts[tool] = [math.ceil(h / damage) for h in health]
+            bonus = number(entry.get("harvestFinalCutBonus"))
             resource(
                 "harvest",
-                "Cutting with a knife drops " + title(product)
-                + ". The final cut gives the imported final-cut bonus.",
+                "Cutting with a knife drops " + title(product) + "."
+                + (
+                    " The final cut gives the imported final-cut bonus."
+                    if bonus is not None and bonus > 0
+                    else ""
+                ),
                 dict(
                     harvest_output_tech=product,
-                    final_cut_bonus=number(entry.get("harvestFinalCutBonus")),
+                    final_cut_bonus=bonus,
                     plant_health=health or None,
                     knife_damage=knife_damage.get("Knife"),
                     thermoblade_damage=knife_damage.get("HeatBlade"),
@@ -495,7 +600,7 @@ def extract(context, code, output, tech_data=None):
                     thermoblade_cuts=cuts.get("HeatBlade"),
                 ),
                 ["TechData", "LiveMixin", "Knife"],
-                inputs=[link("Knife")] if "Knife" in prefabs else [],
+                inputs=[link(tool, role="tool") for tool in sorted(cuts)],
                 outputs=[link(product)],
                 trigger="Damage while alive with a knife",
             )
@@ -579,9 +684,16 @@ def extract(context, code, output, tech_data=None):
             "Stalker", "Stalker", "toothPrefab"
         )
         shiny = [
-            dict(tech=t, name=title(t), hardness=number(r["scalars"]["HardnessMixin"].get("hardness")))
+            dict(
+                tech=t,
+                name=title(t),
+                hardness=number(as_dict(as_dict(r.get("scalars")).get("HardnessMixin")).get("hardness")),
+                role="target",
+            )
             for t, r in sorted(prefabs.items())
-            if number(r.get("scalars", {}).get("HardnessMixin", {}).get("hardness")) is not None
+            if t != "Stalker"
+            and number(as_dict(as_dict(r.get("scalars")).get("HardnessMixin")).get("hardness")) is not None
+            and 0 < number(as_dict(as_dict(r.get("scalars")).get("HardnessMixin")).get("hardness")) <= 1
         ]
         production(
             "Stalker",
@@ -603,21 +715,25 @@ def extract(context, code, output, tech_data=None):
         and "SpawnChunks" in treader
         and "Physics.Raycast" in treader
     ):
-        defaults = components("SeaTreader").get("SeaTreaderSounds", {})
+        defaults = scalar("SeaTreader", "SeaTreaderSounds")
         # The spawned chunk is a child breakable resource; the tech whose
         # own breakable-resource defaults match it is the output identity.
-        child = components("SeaTreader").get("BreakableResource", {})
+        child = scalar("SeaTreader", "BreakableResource")
         chunk = None
-        for tech, record in sorted(prefabs.items()):
-            if tech == "SeaTreader":
-                continue
-            other = record.get("scalars", {}).get("BreakableResource", {})
-            if other and child and all(
-                other.get(k) == child.get(k)
-                for k in ("prefabTechType", "chance", "defaultPrefabTechType", "hitsToBreak")
-            ):
-                chunk = tech
-                break
+        chunk_keys = ("prefabTechType", "chance", "defaultPrefabTechType", "hitsToBreak")
+        if child and all(child.get(k) not in (None, 0) for k in chunk_keys):
+            matches = [
+                tech
+                for tech, record in sorted(prefabs.items())
+                if tech != "SeaTreader"
+                and all(
+                    as_dict(as_dict(record.get("scalars")).get("BreakableResource")).get(k)
+                    == child.get(k)
+                    for k in chunk_keys
+                )
+            ]
+            if len(matches) == 1:
+                chunk = matches[0]
         yields = []
         if child:
             for key, chance_key in (("prefabTechType", "chance"), ("defaultPrefabTechType", None)):

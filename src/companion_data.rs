@@ -70,11 +70,17 @@ pub struct Knowledge {
     pub solar: Value,
     pub icons: Value,
     pub icons_revision: u64,
+    /// Revision of events.json, for caches keyed on event data.
+    pub events_revision: u64,
     pub acquisition: std::collections::BTreeSet<String>,
     pub default_entries: std::collections::BTreeSet<String>,
     pub craftable: std::collections::BTreeSet<String>,
     pub recipe_categories: std::collections::BTreeMap<String, String>,
     pub ingredient_techs: std::collections::BTreeSet<String>,
+    /// Lowercase search haystacks parallel to guide foods/resources,
+    /// built once at load instead of per frame.
+    pub food_search: Vec<String>,
+    pub resource_search: Vec<String>,
 }
 const FILES: [&str; 8] = [
     "field-guide.json",
@@ -210,7 +216,39 @@ fn assemble(values: &[Arc<Value>], revisions: &[u64]) -> Result<Knowledge, Strin
         })
         .filter_map(|r| r["tech_type"].as_str().map(str::to_owned))
         .collect();
+    let food_search = guide
+        .foods
+        .iter()
+        .map(|food| food.name.to_lowercase())
+        .collect();
+    let resource_search = guide
+        .resources
+        .iter()
+        .map(|resource| {
+            format!(
+                "{} {} {} {} {}",
+                resource.name,
+                resource.rule,
+                resource.trigger.as_deref().unwrap_or_default(),
+                resource
+                    .inputs
+                    .iter()
+                    .map(|link| link.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                resource
+                    .outputs
+                    .iter()
+                    .map(|link| link.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+            .to_lowercase()
+        })
+        .collect();
     Ok(Knowledge {
+        food_search,
+        resource_search,
         guide,
         acquisition,
         default_entries,
@@ -223,6 +261,7 @@ fn assemble(values: &[Arc<Value>], revisions: &[u64]) -> Result<Knowledge, Strin
         solar,
         icons: (*values[5]).clone(),
         icons_revision: revisions[5],
+        events_revision: revisions[2],
     })
 }
 /// Game-based Food/Garden group for an item. Recipe category is the

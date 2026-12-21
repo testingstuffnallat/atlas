@@ -72,13 +72,14 @@ fn parse_routes(event: &Value) -> Vec<Route> {
     let mut seen = BTreeSet::new();
     parsed.retain(|route| {
         seen.insert(format!(
-            "{:?}|{:?}|{:?}|{}|{}|{:?}",
+            "{:?}|{:?}|{:?}|{}|{}|{:?}|{}",
             route.required,
             route.forbidden,
             route.ordered,
             route.condition,
             route.guard,
-            route.delay
+            route.delay,
+            route.kind
         ))
     });
     parsed
@@ -114,6 +115,7 @@ fn parse_routes_raw(event: &Value) -> Vec<Route> {
         })
         .collect()
 }
+#[cfg(test)]
 impl Route {
     /// Goals that must complete for this route (AND inputs).
     fn inputs(&self) -> Vec<String> {
@@ -161,9 +163,9 @@ fn blueprint_unlocks(event: &Value) -> Vec<(String, Option<i64>)> {
     out
 }
 /// Playback keys navigate to the radio entry, without changing saved-state checks.
-fn display_id(data: &Knowledge, id: &str) -> String {
+fn display_id_in(by_id: &std::collections::BTreeMap<String, usize>, id: &str) -> String {
     id.strip_prefix("OnPlay")
-        .filter(|key| data.events.iter().any(|e| e["id"] == *key))
+        .filter(|key| by_id.contains_key(*key))
         .unwrap_or(id)
         .to_owned()
 }
@@ -181,63 +183,115 @@ struct GraphEdge {
     to: String,
     route: usize,
     kind: EdgeKind,
+    /// True when this edge feeds the numbered route junction of
+    /// `to`. Ordered chain links (predecessor to next predecessor)
+    /// are drawn node to node: giving them a junction would collide
+    /// with the intermediate node's own route of the same index.
+    junction: bool,
 }
-fn progression_graph(data: &Knowledge, selected: &str) -> (Vec<(String, i32)>, Vec<GraphEdge>) {
-    use std::collections::BTreeMap;
+impl GraphEdge {
+    fn kind_key(&self) -> (u8, usize) {
+        match self.kind {
+            EdgeKind::Required => (0, 0),
+            EdgeKind::Forbidden => (1, 0),
+            EdgeKind::Ordered(index) => (2, index),
+        }
+    }
+}
+fn build_edges(
+    data: &Knowledge,
+    routes: &[Vec<Route>],
+    by_id: &std::collections::BTreeMap<String, usize>,
+) -> Vec<GraphEdge> {
     let mut edges: Vec<GraphEdge> = vec![];
-    for event in &data.events {
+    for (event, event_routes) in data.events.iter().zip(routes) {
         let to = label(event, "id");
         if to.starts_with("OnPlay") {
             continue;
         }
-        for (route_index, route) in parse_routes(event).iter().enumerate() {
+        for (route_index, route) in event_routes.iter().enumerate() {
             for id in &route.required {
                 edges.push(GraphEdge {
-                    from: display_id(data, id),
+                    from: display_id_in(by_id, id),
                     to: to.clone(),
                     route: route_index,
                     kind: EdgeKind::Required,
+                    junction: true,
                 });
             }
             for id in &route.forbidden {
                 edges.push(GraphEdge {
-                    from: display_id(data, id),
+                    from: display_id_in(by_id, id),
                     to: to.clone(),
                     route: route_index,
                     kind: EdgeKind::Forbidden,
+                    junction: true,
                 });
             }
             for (i, id) in route.ordered.iter().enumerate() {
                 edges.push(GraphEdge {
-                    from: display_id(data, id),
+                    from: display_id_in(by_id, id),
                     to: to.clone(),
                     route: route_index,
                     kind: EdgeKind::Ordered(i),
+                    junction: true,
                 });
                 if i > 0 {
                     edges.push(GraphEdge {
-                        from: display_id(data, &route.ordered[i - 1]),
-                        to: display_id(data, id),
+                        from: display_id_in(by_id, &route.ordered[i - 1]),
+                        to: display_id_in(by_id, id),
                         route: route_index,
                         kind: EdgeKind::Ordered(i),
+                        junction: false,
                     });
                 }
             }
         }
     }
     edges.retain(|e| e.from != e.to);
-    edges.sort_by(|a, b| (&a.from, &a.to, a.route).cmp(&(&b.from, &b.to, b.route)));
-    edges.dedup_by(|a, b| {
-        a.from == b.from && a.to == b.to && a.route == b.route && a.kind == b.kind
+    // Sort by kind as well as endpoints: `dedup_by` only removes
+    // consecutive duplicates, so a required and a forbidden edge
+    // between the same nodes must not separate two identical edges.
+    edges.sort_by(|a, b| {
+        (&a.from, &a.to, a.route, a.kind_key(), a.junction).cmp(&(
+            &b.from,
+            &b.to,
+            b.route,
+            b.kind_key(),
+            b.junction,
+        ))
     });
+    edges.dedup_by(|a, b| {
+        a.from == b.from
+            && a.to == b.to
+            && a.route == b.route
+            && a.kind == b.kind
+            && a.junction == b.junction
+    });
+    edges
+}
+fn layer_graph(
+    all_edges: &[GraphEdge],
+    selected: &str,
+    event_count: usize,
+) -> (Vec<(String, i32)>, Vec<GraphEdge>) {
+    use std::collections::BTreeMap;
+    let edges = all_edges;
     // Longest-path distance in each direction, bounded by node count so
     // cyclic imports terminate.
-    let bound = data.events.len() + edges.len() + 1;
+    let bound = event_count + edges.len() + 1;
     let mut ancestors: BTreeMap<String, i32> = BTreeMap::new();
     let mut descendants: BTreeMap<String, i32> = BTreeMap::new();
     for _ in 0..bound {
         let mut changed = false;
-        for edge in &edges {
+        for edge in edges {
+            // A forbidden goal is not a prerequisite: it must not
+            // pull its own ancestors or descendants into the graph
+            // or distort their layers. Its endpoint is placed
+            // beside the layered node below instead.
+            if edge.kind == EdgeKind::Forbidden {
+                continue;
+            }
             let to_dist = if edge.to == selected {
                 Some(0)
             } else {
@@ -278,10 +332,229 @@ fn progression_graph(data: &Knowledge, selected: &str) -> (Vec<(String, i32)>, V
             layer.insert(id.clone(), *d);
         }
     }
+    // Forbidden endpoints sit one layer beside the node they gate,
+    // without traversing through them: a goal that must not complete
+    // is shown, but neither its prerequisites nor the events it
+    // would unlock are dragged in with it.
+    let layered = layer.clone();
+    for edge in edges {
+        if edge.kind != EdgeKind::Forbidden {
+            continue;
+        }
+        if !layer.contains_key(&edge.from)
+            && let Some(to_layer) = layered.get(&edge.to)
+        {
+            layer.insert(edge.from.clone(), to_layer - 1);
+        }
+        if !layer.contains_key(&edge.to)
+            && let Some(from_layer) = layered.get(&edge.from)
+        {
+            layer.insert(edge.to.clone(), from_layer + 1);
+        }
+    }
     let kept: BTreeSet<&str> = layer.keys().map(String::as_str).collect();
-    edges.retain(|e| kept.contains(e.from.as_str()) && kept.contains(e.to.as_str()));
+    let edges = edges
+        .iter()
+        .filter(|e| kept.contains(e.from.as_str()) && kept.contains(e.to.as_str()))
+        .cloned()
+        .collect();
     (layer.into_iter().collect(), edges)
 }
+#[cfg(test)]
+fn progression_graph(data: &Knowledge, selected: &str) -> (Vec<(String, i32)>, Vec<GraphEdge>) {
+    let index = EventIndex::build(data);
+    layer_graph(&index.edges, selected, data.events.len())
+}
+
+/// Everything derived from the imported events once per revision:
+/// id lookup, titles, parsed routes, blueprint unlocks and the full
+/// edge list. The diagram, tree and list read this instead of
+/// reparsing routes and rescanning events on every frame.
+pub(super) struct EventIndex {
+    by_id: std::collections::BTreeMap<String, usize>,
+    titles: Vec<String>,
+    titles_lower: Vec<String>,
+    categories: Vec<String>,
+    routes: Vec<Vec<Route>>,
+    unlocks: Vec<Vec<(String, Option<i64>)>>,
+    edges: Vec<GraphEdge>,
+}
+impl EventIndex {
+    fn build(data: &Knowledge) -> Self {
+        let mut by_id = std::collections::BTreeMap::new();
+        for (i, event) in data.events.iter().enumerate() {
+            by_id.entry(label(event, "id")).or_insert(i);
+        }
+        let titles: Vec<String> = data.events.iter().map(event_title).collect();
+        let titles_lower = titles.iter().map(|t| t.to_lowercase()).collect();
+        let categories = data
+            .events
+            .iter()
+            .map(|event| label(event, "category"))
+            .collect();
+        let routes: Vec<Vec<Route>> = data.events.iter().map(parse_routes).collect();
+        let unlocks = data.events.iter().map(blueprint_unlocks).collect();
+        let edges = build_edges(data, &routes, &by_id);
+        Self {
+            by_id,
+            titles,
+            titles_lower,
+            categories,
+            routes,
+            unlocks,
+            edges,
+        }
+    }
+    fn title(&self, id: &str) -> String {
+        if let Some(radio) = id.strip_prefix("OnPlay") {
+            return format!("Listen to {}", self.title(radio));
+        }
+        self.by_id
+            .get(id)
+            .map(|i| self.titles[*i].clone())
+            .unwrap_or_else(|| pretty(id))
+    }
+    fn display(&self, id: &str) -> String {
+        display_id_in(&self.by_id, id)
+    }
+    fn done(&self, goals: &SaveGoals, id: &str) -> bool {
+        match self.by_id.get(id) {
+            Some(i) => goals.event_complete(id, &self.categories[*i]),
+            None => goals.complete(id),
+        }
+    }
+}
+/// Layered graph for one selected event, rebuilt only when the
+/// selection or the imported events change.
+pub(super) struct Snapshot {
+    index: std::sync::Arc<EventIndex>,
+    nodes: Vec<(String, i32)>,
+    edges: Vec<GraphEdge>,
+    next: Vec<String>,
+}
+#[derive(Default)]
+pub(super) struct Cache {
+    revision: u64,
+    event_count: usize,
+    index: Option<std::sync::Arc<EventIndex>>,
+    selected: String,
+    snapshot: Option<std::sync::Arc<Snapshot>>,
+    rows_key: (String, String),
+    rows: std::sync::Arc<Vec<usize>>,
+}
+impl Cache {
+    pub(super) fn invalidate(&mut self) {
+        *self = Self::default();
+    }
+    fn index(&mut self, data: &Knowledge) -> std::sync::Arc<EventIndex> {
+        if self.index.is_none()
+            || self.revision != data.events_revision
+            || self.event_count != data.events.len()
+        {
+            self.revision = data.events_revision;
+            self.event_count = data.events.len();
+            self.index = Some(std::sync::Arc::new(EventIndex::build(data)));
+            self.snapshot = None;
+            self.rows_key = Default::default();
+            self.rows = Default::default();
+        }
+        self.index.clone().unwrap()
+    }
+    fn snapshot(&mut self, data: &Knowledge, selected: &str) -> std::sync::Arc<Snapshot> {
+        let index = self.index(data);
+        if self.snapshot.is_none() || self.selected != selected {
+            self.selected = selected.to_owned();
+            let (nodes, edges) = layer_graph(&index.edges, selected, data.events.len());
+            let mut next: Vec<String> = index
+                .edges
+                .iter()
+                .filter(|e| e.from == selected && e.junction && e.kind != EdgeKind::Forbidden)
+                .map(|e| e.to.clone())
+                .collect();
+            next.sort_by_key(|id| index.by_id.get(id).copied().unwrap_or(usize::MAX));
+            next.dedup();
+            self.snapshot = Some(std::sync::Arc::new(Snapshot {
+                index,
+                nodes,
+                edges,
+                next,
+            }));
+        }
+        self.snapshot.clone().unwrap()
+    }
+    fn rows(&mut self, data: &Knowledge, filter: &str, query: &str) -> std::sync::Arc<Vec<usize>> {
+        let index = self.index(data);
+        let key = (filter.to_owned(), query.to_owned());
+        if self.rows_key != key {
+            self.rows_key = key;
+            self.rows = std::sync::Arc::new(
+                data.events
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| {
+                        matches!(
+                            index.categories[*i].as_str(),
+                            "Story" | "Radio" | "Contacts" | "World"
+                        ) && (filter.is_empty() || index.categories[*i] == filter)
+                            && index.titles_lower[*i].contains(query)
+                    })
+                    .map(|(i, _)| i)
+                    .collect(),
+            );
+        }
+        self.rows.clone()
+    }
+}
+/// The event a selection id refers to, if it exists: playback
+/// keys resolve to their radio entry.
+fn valid_selection(index: &EventIndex, selected: &str) -> Option<String> {
+    let id = index.display(selected);
+    index.by_id.contains_key(&id).then_some(id)
+}
+/// Save goal sets, built once per frame so completion checks are
+/// set lookups instead of a linear scan of the save arrays per row.
+struct SaveGoals {
+    completed: std::collections::HashSet<String>,
+    pda: std::collections::HashSet<String>,
+    present: bool,
+}
+impl SaveGoals {
+    fn build(save: Option<&Value>) -> Self {
+        let set = |key: &str| {
+            save.and_then(|s| s[key].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_lowercase)
+                .collect()
+        };
+        Self {
+            completed: set("completed_goals"),
+            pda: set("pda_log"),
+            present: save.is_some(),
+        }
+    }
+    fn complete(&self, id: &str) -> bool {
+        self.present
+            && (self.completed.contains(&id.to_lowercase())
+                || self
+                    .completed
+                    .contains(&format!("onplay{}", id.to_lowercase()))
+                || self.pda.contains(&id.to_lowercase()))
+    }
+    fn event_complete(&self, id: &str, category: &str) -> bool {
+        if category == "Radio" {
+            self.present
+                && (self
+                    .completed
+                    .contains(&format!("onplay{}", id.to_lowercase()))
+                    || self.pda.contains(&id.to_lowercase()))
+        } else {
+            self.complete(id)
+        }
+    }
+}
+#[cfg(test)]
 fn prerequisites(event: &Value) -> Vec<String> {
     parse_routes(event)
         .iter()
@@ -290,6 +563,7 @@ fn prerequisites(event: &Value) -> Vec<String> {
         .into_iter()
         .collect()
 }
+#[cfg(test)]
 fn complete(save: Option<&Value>, id: &str) -> bool {
     save.is_some_and(|s| {
         crate::saves::contains(s, "completed_goals", id)
@@ -297,6 +571,7 @@ fn complete(save: Option<&Value>, id: &str) -> bool {
             || crate::saves::contains(s, "pda_log", id)
     })
 }
+#[cfg(test)]
 fn event_complete(save: Option<&Value>, event: &Value) -> bool {
     let id = label(event, "id");
     if event["category"] == "Radio" {
@@ -308,13 +583,7 @@ fn event_complete(save: Option<&Value>, event: &Value) -> bool {
         complete(save, &id)
     }
 }
-fn title(data: &Knowledge, id: &str) -> String {
-    if let Some(radio) = id.strip_prefix("OnPlay") {
-        return format!("Listen to {}", title(data, radio));
-    }
-    let Some(event) = data.events.iter().find(|e| e["id"] == id) else {
-        return pretty(id);
-    };
+fn event_title(event: &Value) -> String {
     let name = label(event, "title");
     if event["category"] == "Radio"
         && name.starts_with("Radio ")
@@ -345,7 +614,7 @@ fn delay(condition: &str) -> Option<f64> {
         .parse()
         .ok()
 }
-fn condition_name(data: &Knowledge, condition: &str) -> String {
+fn condition_name(index: &EventIndex, condition: &str) -> String {
     if let Some(rest) = condition
         .strip_prefix("All prerequisite story goals completed: ")
         .or_else(|| condition.strip_prefix("StoryGoalCustomEventHandler SunbeamGoal trigger: "))
@@ -358,7 +627,7 @@ fn condition_name(data: &Knowledge, condition: &str) -> String {
         return group
             .split(',')
             .map(str::trim)
-            .map(|id| title(data, id))
+            .map(|id| index.title(id))
             .collect::<Vec<_>>()
             .join(" + ");
     }
@@ -433,24 +702,27 @@ impl Dashboard {
             }
         });
         self.search(ui, "Search events…");
-        let rows = data
-            .events
-            .iter()
-            .filter(|e| {
-                matches!(
-                    e["category"].as_str(),
-                    Some("Story" | "Radio" | "Contacts" | "World")
-                ) && (self.event_filter.is_empty() || e["category"] == self.event_filter)
-                    && title(data, e["id"].as_str().unwrap_or(""))
-                        .to_lowercase()
-                        .contains(&crate::ui_polish::normalised_query(&self.search))
-            })
-            .collect::<Vec<_>>();
+        let query = crate::ui_polish::normalised_query(&self.search);
+        let index = self.progression.index(data);
+        // Normalise a cross-link selection: playback keys open the
+        // radio entry, and an id with no imported event clears so
+        // the first matching event is selected instead of a dead
+        // detail pane.
+        if !self.selected.is_empty() {
+            match valid_selection(&index, &self.selected) {
+                Some(id) => self.selected = id,
+                None => self.selected.clear(),
+            }
+        }
+        let rows = self
+            .progression
+            .rows(data, &self.event_filter.clone(), &query);
+        let goals = SaveGoals::build(save);
         ui.weak(format!("{} matching events, in story order", rows.len()));
         if self.selected.is_empty()
-            && let Some(e) = rows.first()
+            && let Some(i) = rows.first()
         {
-            self.selected = label(e, "id");
+            self.selected = label(&data.events[*i], "id");
         }
         if save.is_none() {
             ui.weak("Load a save to see your current progress.");
@@ -470,7 +742,10 @@ impl Dashboard {
                     stat(
                         data.events
                             .iter()
-                            .filter(|e| event_complete(save, e))
+                            .enumerate()
+                            .filter(|(i, e)| {
+                                goals.event_complete(&label(e, "id"), &index.categories[*i])
+                            })
                             .count(),
                     ),
                 ),
@@ -500,9 +775,10 @@ impl Dashboard {
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     crate::ui_polish::bounded_list_scroll(ui, "timeline-list", None, |ui| {
-                        for event in rows {
+                        for i in rows.iter() {
+                            let event = &data.events[*i];
                             let id = label(event, "id");
-                            let color = if event_complete(save, event) {
+                            let color = if goals.event_complete(&id, &index.categories[*i]) {
                                 GREEN()
                             } else {
                                 ui.visuals().text_color()
@@ -510,8 +786,8 @@ impl Dashboard {
                             if crate::ui_polish::selectable_row(
                                 ui,
                                 self.selected == id,
-                                RichText::new(title(data, &id)).color(color),
-                                &title(data, &id),
+                                RichText::new(&index.titles[*i]).color(color),
+                                &index.titles[*i],
                             )
                             .clicked()
                             {
@@ -524,35 +800,30 @@ impl Dashboard {
             ui.separator();
             ui.vertical(|ui| {
                 crate::ui_polish::central_scroll(ui, "timeline-detail", |ui| {
-                    let Some(event) = data.events.iter().find(|e| e["id"] == self.selected) else {
+                    let snapshot = self.progression.snapshot(data, &self.selected.clone());
+                    let Some(event) = snapshot
+                        .index
+                        .by_id
+                        .get(&self.selected)
+                        .map(|i| &data.events[*i])
+                    else {
                         crate::ui_polish::empty_detail_state(ui, "Select an event.");
                         return;
                     };
                     let rules = crate::planning::load(&crate::storage::data_dir(), ui.ctx());
-                    ui.heading(title(data, &self.selected));
+                    ui.heading(snapshot.index.title(&self.selected));
                     if let Some(save) = save {
                         badge(
                             ui,
                             crate::saves::event_status(save, &self.selected),
-                            if event_complete(Some(save), event) {
+                            if snapshot.index.done(&goals, &self.selected) {
                                 GREEN()
                             } else {
                                 GOLD()
                             },
                         );
                     }
-                    let next = data
-                        .events
-                        .iter()
-                        .filter(|e| {
-                            !label(e, "id").starts_with("OnPlay")
-                                && prerequisites(e)
-                                    .iter()
-                                    .any(|key| display_id(data, key) == self.selected)
-                        })
-                        .map(|e| label(e, "id"))
-                        .collect::<Vec<_>>();
-                    self.progression_diagram(ui, data, save);
+                    self.progression_diagram(ui, &snapshot, &goals);
                     if let Some(seconds) =
                         save.and_then(|s| crate::saves::scheduled_remaining(s, &self.selected))
                     {
@@ -567,7 +838,7 @@ impl Dashboard {
                     card(ui, |ui| {
                         ui.strong("Trigger Routes");
                         ui.weak("Any one route can schedule this event. Inputs on a route are all required.");
-                        self.progression_tree(ui, data, save, &rules, action);
+                        self.progression_tree(ui, &snapshot, &goals, &rules, action);
                     });
                     if let Some(effects) = event["effects"].as_array().filter(|v| !v.is_empty()) {
                         card(ui, |ui| {
@@ -577,12 +848,12 @@ impl Dashboard {
                             }
                         });
                     }
-                    if !next.is_empty() {
+                    if !snapshot.next.is_empty() {
                         egui::CollapsingHeader::new("Next events")
                             .default_open(true)
                             .show(ui, |ui| {
-                                for id in &next {
-                                    if ui.link(title(data, id)).clicked() {
+                                for id in &snapshot.next {
+                                    if ui.link(snapshot.index.title(id)).clicked() {
                                         self.selected = id.clone();
                                     }
                                 }
@@ -595,8 +866,8 @@ impl Dashboard {
     /// Full selected-centred DAG: all ancestors and descendants, OR
     /// routes converge on numbered junctions, AND inputs share a
     /// junction, forbidden edges are red, ordered edges gold numbered.
-    fn progression_diagram(&mut self, ui: &mut egui::Ui, data: &Knowledge, save: Option<&Value>) {
-        let (nodes, edges) = progression_graph(data, &self.selected);
+    fn progression_diagram(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot, goals: &SaveGoals) {
+        let (nodes, edges) = (&snapshot.nodes, &snapshot.edges);
         if nodes.len() <= 1 && edges.is_empty() {
             ui.weak("No progression connections were recovered for this event.");
             return;
@@ -605,11 +876,11 @@ impl Dashboard {
         let min_layer = nodes.iter().map(|(_, l)| *l).min().unwrap_or(0);
         let max_layer = nodes.iter().map(|(_, l)| *l).max().unwrap_or(0);
         let mut columns: BTreeMap<i32, Vec<String>> = BTreeMap::new();
-        for (id, layer) in &nodes {
+        for (id, layer) in nodes {
             columns.entry(*layer).or_default().push(id.clone());
         }
         for ids in columns.values_mut() {
-            ids.sort_by_key(|id| title(data, id).to_lowercase());
+            ids.sort_by_key(|id| snapshot.index.title(id).to_lowercase());
         }
         let rows = columns.values().map(Vec::len).max().unwrap_or(1);
         let col_w = 196.;
@@ -637,7 +908,7 @@ impl Dashboard {
                 }
                 // Route junctions just left of each target node.
                 let mut junctions: BTreeMap<(String, usize), Pos2> = BTreeMap::new();
-                for edge in &edges {
+                for edge in edges.iter().filter(|edge| edge.junction) {
                     if let Some(target) = pos.get(&edge.to) {
                         junctions.entry((edge.to.clone(), edge.route))
                             .or_insert(Pos2::new(target.left() - 13., target.center().y));
@@ -655,12 +926,16 @@ impl Dashboard {
                         }
                     }
                 }
-                for edge in &edges {
+                for edge in edges {
                     let (Some(from), Some(to)) = (pos.get(&edge.from), pos.get(&edge.to)) else { continue };
-                    let junction = junctions[&(edge.to.clone(), edge.route)];
-                    let done = data.events.iter().find(|e| e["id"] == edge.from)
-                        .map(|e| event_complete(save, e))
-                        .unwrap_or_else(|| complete(save, &edge.from));
+                    // Ordered chain links end at the next node
+                    // itself, not at a route junction.
+                    let junction = if edge.junction {
+                        junctions[&(edge.to.clone(), edge.route)]
+                    } else {
+                        to.left_center()
+                    };
+                    let done = snapshot.index.done(goals, &edge.from);
                     let (color, width_px) = match &edge.kind {
                         EdgeKind::Forbidden => (RED(), 1.6_f32),
                         EdgeKind::Ordered(_) => (GOLD(), 1.6_f32),
@@ -697,7 +972,6 @@ impl Dashboard {
                             GOLD(),
                         );
                     }
-                    let _ = to;
                 }
                 for ((to, route), point) in &junctions {
                     let target = pos[to];
@@ -709,23 +983,21 @@ impl Dashboard {
                         format!("{}", route + 1),
                         crate::ui_polish::diagram_font(ui, 0.66), ACCENT());
                 }
-                for (id, layer) in &nodes {
+                for (id, layer) in nodes {
                     let r = pos[id];
-                    let done = data.events.iter().find(|e| e["id"] == *id)
-                        .map(|e| event_complete(save, e))
-                        .unwrap_or_else(|| complete(save, id));
+                    let done = snapshot.index.done(goals, id);
                     let color = if *layer == 0 { ACCENT() } else if done { GREEN() } else { MUTED() };
                     ui.painter().rect_filled(r, crate::ui_polish::CARD_RADIUS, crate::ui_polish::CARD_FILL());
                     ui.painter().rect_stroke(r, crate::ui_polish::CARD_RADIUS,
                         Stroke::new(if *layer == 0 { 2_f32 } else { 1_f32 }, color),
                         egui::StrokeKind::Inside);
-                    let galley = ui.painter().layout(title(data, id),
+                    let galley = ui.painter().layout(snapshot.index.title(id),
                         crate::ui_polish::diagram_font(ui, 0.72), color, r.width() - 12.);
                     ui.painter().with_clip_rect(r.shrink(4.)).galley(
                         r.min + egui::vec2(6., 5.), galley, color);
                     if ui.interact(r, ui.id().with(("progression-node", id)), egui::Sense::click())
-                        .on_hover_text(title(data, id)).clicked() {
-                        self.selected = display_id(data, id);
+                        .on_hover_text(snapshot.index.title(id)).clicked() {
+                        self.selected = snapshot.index.display(id);
                     }
                 }
                 ui.painter().text(rect.left_bottom(), egui::Align2::LEFT_BOTTOM,
@@ -739,8 +1011,8 @@ impl Dashboard {
     fn progression_tree(
         &mut self,
         ui: &mut egui::Ui,
-        data: &Knowledge,
-        save: Option<&Value>,
+        snapshot: &Snapshot,
+        goals: &SaveGoals,
         rules: &crate::planning::Data,
         action: &mut Option<Action>,
     ) {
@@ -748,8 +1020,8 @@ impl Dashboard {
         let selected = self.selected.clone();
         self.tree_event(
             ui,
-            data,
-            save,
+            snapshot,
+            goals,
             rules,
             action,
             &selected,
@@ -762,8 +1034,8 @@ impl Dashboard {
     fn tree_event(
         &mut self,
         ui: &mut egui::Ui,
-        data: &Knowledge,
-        save: Option<&Value>,
+        snapshot: &Snapshot,
+        goals: &SaveGoals,
         rules: &crate::planning::Data,
         action: &mut Option<Action>,
         id: &str,
@@ -774,25 +1046,20 @@ impl Dashboard {
         let indent = depth as f32 * 18.;
         ui.horizontal(|ui| {
             ui.add_space(indent);
-            let done = data
-                .events
-                .iter()
-                .find(|e| e["id"] == id)
-                .map(|e| event_complete(save, e))
-                .unwrap_or_else(|| complete(save, id));
+            let done = snapshot.index.done(goals, id);
             badge(
                 ui,
                 if done {
                     "Done"
-                } else if save.is_some() {
+                } else if goals.present {
                     "Not recorded"
                 } else {
                     ""
                 },
                 if done { GREEN() } else { MUTED() },
             );
-            if ui.link(title(data, id)).clicked() {
-                self.selected = display_id(data, id);
+            if ui.link(snapshot.index.title(id)).clicked() {
+                self.selected = snapshot.index.display(id);
             }
         });
         if path.contains(&id.to_owned()) {
@@ -809,27 +1076,27 @@ impl Dashboard {
             });
             return;
         }
-        let Some(event) = data.events.iter().find(|e| e["id"] == id).cloned() else {
+        let Some(event_index) = snapshot.index.by_id.get(id).copied() else {
             return;
         };
-        for (tech, mode) in blueprint_unlocks(&event) {
+        for (tech, mode) in &snapshot.index.unlocks[event_index] {
             ui.horizontal(|ui| {
                 ui.add_space(indent + 18.);
                 ui.label(format!(
                     "{} {}",
-                    if mode == Some(1) {
+                    if *mode == Some(1) {
                         "Unlocks blueprint:"
                     } else {
                         "Blueprint progress:"
                     },
-                    rules.name(&tech)
+                    rules.name(tech)
                 ));
                 if ui.small_button("Open Blueprint").clicked() {
                     *action = Some(Action::Blueprint(tech.clone()));
                 }
             });
         }
-        let routes = parse_routes(&event);
+        let routes = &snapshot.index.routes[event_index];
         if routes.is_empty() {
             ui.horizontal(|ui| {
                 ui.add_space(indent + 18.);
@@ -838,10 +1105,10 @@ impl Dashboard {
             return;
         }
         path.push(id.to_owned());
-        for (index, route) in routes.iter().enumerate() {
+        for (route_index, route) in routes.iter().enumerate() {
             ui.horizontal_wrapped(|ui| {
                 ui.add_space(indent + 18.);
-                badge(ui, &format!("Route {}", index + 1), ACCENT());
+                badge(ui, &format!("Route {}", route_index + 1), ACCENT());
                 if routes.len() > 1 {
                     ui.weak("OR");
                 }
@@ -851,7 +1118,7 @@ impl Dashboard {
                 let condition = if route.condition.is_empty() {
                     String::new()
                 } else {
-                    condition_name(data, &route.condition)
+                    condition_name(&snapshot.index, &route.condition)
                 };
                 if !condition.is_empty() {
                     ui.label(condition);
@@ -874,11 +1141,11 @@ impl Dashboard {
                 for required in &route.required {
                     self.tree_event(
                         ui,
-                        data,
-                        save,
+                        snapshot,
+                        goals,
                         rules,
                         action,
-                        &display_id(data, required),
+                        &snapshot.index.display(required),
                         depth + 2,
                         expanded,
                         path,
@@ -897,11 +1164,11 @@ impl Dashboard {
                     });
                     self.tree_event(
                         ui,
-                        data,
-                        save,
+                        snapshot,
+                        goals,
                         rules,
                         action,
-                        &display_id(data, ordered),
+                        &snapshot.index.display(ordered),
                         depth + 3,
                         expanded,
                         path,
@@ -912,8 +1179,8 @@ impl Dashboard {
                 ui.horizontal(|ui| {
                     ui.add_space(indent + 36.);
                     badge(ui, "Must not complete", RED());
-                    if ui.link(title(data, forbidden)).clicked() {
-                        self.selected = display_id(data, forbidden);
+                    if ui.link(snapshot.index.title(forbidden)).clicked() {
+                        self.selected = snapshot.index.display(forbidden);
                     }
                 });
             }
@@ -1009,5 +1276,143 @@ mod tests {
             blueprint_unlocks(&data.events[0]),
             vec![("Seamoth".into(), Some(1))]
         );
+    }
+    #[test]
+    fn forbidden_edges_do_not_layer_or_pull_their_own_chain() {
+        let data = Knowledge {
+            events: vec![
+                serde_json::json!({"id":"Target","routes":[{"required":["A"],"forbidden":["X"]}]}),
+                serde_json::json!({"id":"A","routes":[]}),
+                serde_json::json!({"id":"X","routes":[{"required":["Deep"]}]}),
+                serde_json::json!({"id":"Deep","routes":[]}),
+                serde_json::json!({"id":"Z","routes":[{"forbidden":["Target"]}]}),
+                serde_json::json!({"id":"W","routes":[{"required":["Z"]}]}),
+            ],
+            ..Default::default()
+        };
+        let (nodes, edges) = progression_graph(&data, "Target");
+        let layer = |id: &str| nodes.iter().find(|(n, _)| n == id).map(|(_, l)| *l);
+        assert_eq!(layer("A"), Some(-1));
+        // Shown beside the event it gates, but neither its own
+        // prerequisite nor the event gated by the selected one
+        // drags a further chain into the graph.
+        assert_eq!(layer("X"), Some(-1));
+        assert_eq!(layer("Deep"), None);
+        assert_eq!(layer("Z"), Some(1));
+        assert_eq!(layer("W"), None);
+        assert_eq!(
+            edges
+                .iter()
+                .filter(|e| e.kind == EdgeKind::Forbidden)
+                .count(),
+            2
+        );
+    }
+    #[test]
+    fn ordered_chain_links_do_not_collide_with_route_junctions() {
+        let data = Knowledge {
+            events: vec![
+                serde_json::json!({"id":"Target","routes":[{"ordered_predecessors":["O1","O2"]}]}),
+                serde_json::json!({"id":"O1","routes":[]}),
+                // O2 has its own route 0, the same index as Target's.
+                serde_json::json!({"id":"O2","routes":[{"required":["A"]}]}),
+                serde_json::json!({"id":"A","routes":[]}),
+            ],
+            ..Default::default()
+        };
+        let (_, edges) = progression_graph(&data, "Target");
+        let chain = edges
+            .iter()
+            .find(|e| e.from == "O1" && e.to == "O2")
+            .expect("ordered chain link");
+        assert!(!chain.junction);
+        assert!(
+            edges
+                .iter()
+                .filter(|e| e.to == "O2" && e.junction)
+                .all(|e| e.from == "A")
+        );
+        assert!(
+            edges
+                .iter()
+                .any(|e| e.from == "O2" && e.to == "Target" && e.junction)
+        );
+    }
+    #[test]
+    fn route_and_edge_dedup_keep_distinct_kinds() {
+        let event = serde_json::json!({"routes":[
+            {"required":["A"],"kind":"story"},
+            {"required":["A"],"kind":"radio"},
+            {"required":["A"],"kind":"story"}
+        ]});
+        assert_eq!(parse_routes(&event).len(), 2);
+        let data = Knowledge {
+            events: vec![
+                serde_json::json!({"id":"Target","routes":[
+                    {"required":["A","A"],"forbidden":["A","A"],"ordered_predecessors":["A","A"]}
+                ]}),
+                serde_json::json!({"id":"A","routes":[]}),
+            ],
+            ..Default::default()
+        };
+        let (_, edges) = progression_graph(&data, "Target");
+        let kinds: Vec<_> = edges
+            .iter()
+            .filter(|e| e.from == "A" && e.to == "Target")
+            .map(|e| e.kind.clone())
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                EdgeKind::Required,
+                EdgeKind::Forbidden,
+                EdgeKind::Ordered(0),
+                EdgeKind::Ordered(1),
+            ]
+        );
+    }
+    #[test]
+    fn progression_cache_reuses_index_and_graph_until_inputs_change() {
+        let mut data = Knowledge {
+            events: vec![
+                serde_json::json!({"id":"Target","title":"Target","category":"Story","routes":[{"required":["A"]}]}),
+                serde_json::json!({"id":"A","title":"Alpha","category":"Story","routes":[]}),
+                serde_json::json!({"id":"Next","title":"Next","category":"Radio","routes":[{"required":["Target"]}]}),
+            ],
+            events_revision: 7,
+            ..Default::default()
+        };
+        let mut cache = Cache::default();
+        let first = cache.snapshot(&data, "Target");
+        let again = cache.snapshot(&data, "Target");
+        assert!(std::sync::Arc::ptr_eq(&first, &again));
+        assert_eq!(first.next, vec!["Next"]);
+        let rows = cache.rows(&data, "", "alp");
+        assert_eq!(*rows, vec![1]);
+        assert!(std::sync::Arc::ptr_eq(&rows, &cache.rows(&data, "", "alp")));
+        let other = cache.snapshot(&data, "A");
+        assert!(!std::sync::Arc::ptr_eq(&first, &other));
+        assert!(std::sync::Arc::ptr_eq(&first.index, &other.index));
+        data.events_revision = 8;
+        let refreshed = cache.snapshot(&data, "A");
+        assert!(!std::sync::Arc::ptr_eq(&other.index, &refreshed.index));
+    }
+    #[test]
+    fn cross_link_selection_resolves_playback_keys_and_rejects_unknown() {
+        let data = Knowledge {
+            events: vec![
+                serde_json::json!({"id":"RadioA","category":"Radio","routes":[]}),
+                serde_json::json!({"id":"StoryA","category":"Story","routes":[]}),
+            ],
+            ..Default::default()
+        };
+        let index = EventIndex::build(&data);
+        assert_eq!(
+            valid_selection(&index, "OnPlayRadioA").as_deref(),
+            Some("RadioA")
+        );
+        assert_eq!(valid_selection(&index, "StoryA").as_deref(), Some("StoryA"));
+        assert_eq!(valid_selection(&index, "OnPlayMissing"), None);
+        assert_eq!(valid_selection(&index, "Missing"), None);
     }
 }

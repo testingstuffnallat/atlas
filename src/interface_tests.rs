@@ -65,7 +65,7 @@ fn saved_object_inspector_keeps_inventories_with_their_owner_and_uses_category_c
                 {"category":"Storage","name":"Locker","position":[0,0,0],"inventory":["Locker quartz","Locker quartz"]}
             ],"inventories":{"Player":["Player titanium"],"Equipment":[]}
         }))));
-    assert_eq!(atlas.save_marker_colors[0], expected_color);
+    assert_eq!(kind_color(atlas.save_marker_kinds[0]), expected_color);
     let mut render = |index| {
         atlas.pick = Some(Pick::SaveObject(index));
         let output = ctx.run(egui::RawInput::default(), |ctx| {

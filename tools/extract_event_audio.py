@@ -6,7 +6,7 @@ bundled with Atlas. No sound is sent to the audio device during extraction.
 """
 
 from import_status import status
-import argparse, array, concurrent.futures, ctypes as c, hashlib, json, os, re, shutil, struct, sys, time, uuid, wave
+import argparse, array, concurrent.futures, ctypes as c, hashlib, itertools, json, math, os, re, shutil, struct, sys, time, uuid, wave
 from pathlib import Path
 from fs_utils import ensure_dir
 import cache_key
@@ -26,6 +26,36 @@ def raw_event(data):
             if re.fullmatch(rb"event:/[A-Za-z0-9_ /().-]+", value):
                 return value.decode("utf-8")
     return None
+
+
+def classify_event(event):
+    """Classify a cue from path segments, case-insensitively.
+
+    Segment/token matching avoids treating names such as
+    ``ambient_music_box`` or ``Radioactive`` as music/radio merely
+    because they contain those substrings.
+    """
+    path = str(event).casefold()
+    segments = [part for part in path.split("/") if part]
+    leaf = segments[-1] if segments else ""
+    tokens = [token for token in re.split(r"[^a-z0-9]+", leaf) if token]
+    if "music" in segments or leaf.endswith("_music") or leaf.startswith("music_"):
+        return "music"
+    original_leaf = str(event).rsplit("/", 1)[-1]
+    if (
+        any(segment in ("vo", "voice", "radio") for segment in segments)
+        or leaf.startswith("ency_")
+        or re.match(r"(?i:radio)(?=[A-Z0-9_]|$)", original_leaf)
+        or "voice" in tokens
+        or "narration" in tokens
+        or ("story" in segments and "pda" in tokens)
+    ):
+        return "voice"
+    return "sound"
+
+
+def _is_music(event):
+    return classify_event(event) == "music"
 
 
 def pointers(text, field=None):
@@ -81,17 +111,7 @@ def discover(folder, document, bank_events=()):
         # Classify by the cue itself, not the record it attaches to:
         # narration/radio cues are voice even on text-only records, and
         # pickup jingles stay sound even on voiced records.
-        leaf = event.rsplit("/", 1)[-1]
-        kind = (
-            "music"
-            if "/music/" in event or "_music" in event
-            else "voice"
-            if "/VO/" in event
-            or "/voice/" in event
-            or "/radio/" in event
-            or leaf.startswith(("Ency_", "Radio"))
-            else "sound"
-        )
+        kind = classify_event(event)
         track = dict(
             label=event.rsplit("/", 1)[-1].replace("_", " "),
             kind=kind,
@@ -156,7 +176,7 @@ def discover(folder, document, bank_events=()):
             if typename == "FMODGameParams":
                 for _, pid in pointers(text, "loopingEmitter"):
                     event = sound(pid, group(file))
-                    if event and "/music/" in event:
+                    if event and _is_music(event):
                         key = "music:" + event
                         record = records.setdefault(
                             key,
@@ -308,38 +328,66 @@ def discover(folder, document, bank_events=()):
         track["source_event"] for tracks in references.values() for track in tracks
     }
     normalize = lambda value: re.sub("[^a-z0-9]", "", value.casefold())
+    exact_records = {}
+    normalized_records = {}
+    for record in records.values():
+        exact_records.setdefault(record["id"], []).append(record)
+        normalized_records.setdefault(normalize(record["id"]), []).append(record)
     for event in bank_events:
         if event in attached or not event.startswith("event:/"):
             continue
-        if not any(
-            part in event.lower()
-            for part in ("/music/", "_music", "/story/", "/radio/", "sunbeam")
+        lowered = event.casefold()
+        leaf = event.rsplit("/", 1)[-1]
+        if not (
+            any(
+                part in lowered
+                for part in (
+                    "/music/",
+                    "/story/",
+                    "/radio/",
+                    "/vo/",
+                    "/voice/",
+                    "sunbeam",
+                )
+            )
+            or leaf.casefold().startswith("ency_")
+            or re.match(r"(?i:radio)(?=[A-Z0-9_]|$)", leaf)
+            or _is_music(event)
         ):
             continue
-        leaf = event.rsplit("/", 1)[-1]
         # Narration cues are Ency_<entry id>; attach them to that
         # entry's event record instead of a separate bank-audio row.
-        candidates = {normalize(leaf), normalize(leaf.removeprefix("Ency_"))}
-        matches = [
-            record
-            for record in records.values()
-            if normalize(record["id"]) in candidates
-        ]
-        if len(matches) == 1:
-            record = matches[0]
-        else:
-            key = (
-                "music:" if "/music/" in event or "_music" in event else "bank-audio:"
-            ) + event
+        # Exact and stripped-Ency identities win over normalized
+        # matching, and a normalized collision never attaches.
+        stripped = re.sub(r"^ency_", "", leaf, flags=re.I)
+        record = None
+        for candidate in (leaf, stripped):
+            matches = exact_records.get(candidate, [])
+            if len(matches) == 1:
+                record = matches[0]
+                break
+            if len(matches) > 1:
+                break
+        if record is None:
+            for candidate in (leaf, stripped):
+                matches = normalized_records.get(normalize(candidate), [])
+                if len(matches) == 1:
+                    record = matches[0]
+                    break
+                if len(matches) > 1:
+                    break
+        if record is None:
+            key = ("music:" if _is_music(event) else "bank-audio:") + event
             category = (
                 "Music"
                 if key.startswith("music:")
                 else "Radio"
-                if "/radio/" in event
+                if "/radio/" in lowered
+                or re.match(r"(?i:radio)(?=[A-Z0-9_]|$)", leaf)
                 else "Story audio"
             )
             title = re.sub(
-                r"(?<=[a-z])(?=[A-Z])", " ", event.rsplit("/", 1)[-1].replace("_", " ")
+                r"(?<=[a-z])(?=[A-Z])", " ", leaf.replace("_", " ")
             )
             record = records.setdefault(
                 key,
@@ -355,6 +403,8 @@ def discover(folder, document, bank_events=()):
                     code="",
                 ),
             )
+            exact_records.setdefault(record["id"], []).append(record)
+            normalized_records.setdefault(normalize(record["id"]), []).append(record)
         add(record, event, "Local FMOD bank: " + event)
 
     # OnPlay records represent the same playback, not a second independent cue.
@@ -626,9 +676,9 @@ class Renderer:
             state = api("FMOD_Studio_EventInstance_GetPlaybackState", [P, c.POINTER(I)])
             # Looping cues get one timeline pass, capped at ten minutes.
             seconds = min(
-                600, max(600 if "/music/" in event else 10, length.value / 1000 + 2)
+                600, max(600 if _is_music(event) else 10, length.value / 1000 + 2)
             )
-            music = "/music/" in event
+            music = _is_music(event)
             cursor = 4096
             last_sound = None
             for count in range(int(seconds * 24000 / 1024) + 1):
@@ -853,10 +903,99 @@ class AudioCache:
         os.replace(temporary, marker)
 
 
+MAX_PARAMETER_TRIALS = 40
+PARAMETER_TRIAL_BUDGET_SECONDS = 300.0
+
+
+def parameter_trials(info):
+    """Bounded, representative-first parameter probes for a silent cue.
+
+    Every trial is a full render that reloads every bank, so the list
+    is hard-capped regardless of parameter count: all-parameter
+    default/min/max/mid first, then depth/time, single-parameter
+    extremes, and only then mixed corners while budget remains.
+    """
+    writable = []
+    seen_names = set()
+    for parameter in info or []:
+        if not isinstance(parameter, dict) or parameter.get("flags", 0) & 3:
+            continue
+        name = parameter.get("name")
+        if not isinstance(name, str) or not name or name.casefold() in seen_names:
+            continue
+        try:
+            minimum = float(parameter["minimum"])
+            maximum = float(parameter["maximum"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (math.isfinite(minimum) and math.isfinite(maximum)):
+            continue
+        if maximum < minimum:
+            minimum, maximum = maximum, minimum
+        default = parameter.get("default")
+        try:
+            default = float(default)
+        except (TypeError, ValueError):
+            default = (minimum + maximum) / 2
+        if not math.isfinite(default):
+            default = (minimum + maximum) / 2
+        default = max(minimum, min(maximum, default))
+        seen_names.add(name.casefold())
+        writable.append(
+            dict(name=name, minimum=minimum, maximum=maximum, default=default)
+        )
+
+    trials = []
+
+    def add(trial):
+        if trial and trial not in trials and len(trials) < MAX_PARAMETER_TRIALS:
+            trials.append(trial)
+
+    for pick in ("default", "minimum", "maximum"):
+        add({p["name"]: p[pick] for p in writable})
+    add({p["name"]: (p["minimum"] + p["maximum"]) / 2 for p in writable})
+    for depth in (0.0, -30.0, -500.0, -1200.0):
+        for hour in (0.0, 12.0):
+            add({"depth": depth, "time": hour})
+    for parameter in writable:
+        for value in (
+            parameter["minimum"],
+            parameter["maximum"],
+            (parameter["minimum"] + parameter["maximum"]) / 2,
+        ):
+            add({parameter["name"]: value})
+    # Mixed corners: a cue can be gated on one parameter at its
+    # minimum while another is at its maximum. Enumerate in a fixed
+    # order and stop at the hard cap instead of growing quadratically.
+    if 1 < len(writable) <= 5:
+        for corner in itertools.product(
+            ("minimum", "maximum"), repeat=len(writable)
+        ):
+            add({p["name"]: p[pick] for p, pick in zip(writable, corner)})
+            if len(trials) >= MAX_PARAMETER_TRIALS:
+                break
+    elif len(writable) > 5:
+        for first, second in itertools.combinations(writable, 2):
+            for pick_first in ("minimum", "maximum"):
+                for pick_second in ("minimum", "maximum"):
+                    add(
+                        {
+                            first["name"]: first[pick_first],
+                            second["name"]: second[pick_second],
+                        }
+                    )
+                    if len(trials) >= MAX_PARAMETER_TRIALS:
+                        return trials
+    return trials
+
+
 def render_event(renderer, event, file):
     """Render one event, probing authored parameter ranges if silent.
 
     Returns the exported record, or None when the cue stays silent.
+    Probing is bounded by trial count and elapsed time; a cue that
+    needs more probing than that stays unavailable rather than
+    multiplying full bank reloads without limit.
     """
     name = hashlib.sha256(event.encode()).hexdigest() + ".wav"
     renderer.render(event, file)
@@ -864,79 +1003,17 @@ def render_event(renderer, event, file):
     if not audible(file):
         # Parameter descriptions were captured by the render itself; no
         # separate inspect render (which reloads every bank) is needed.
-        info = renderer.last_parameter_info
-        trials = [
-            {"depth": d, "time": hour}
-            for d in (0.0, -30.0, -500.0, -1200.0)
-            for hour in (0.0, 12.0)
-        ]
-        writable = [p for p in info if not p["flags"] & 3]
-        trials += [
-            {p["name"]: v}
-            for p in writable
-            for v in (
-                p["minimum"],
-                (p["minimum"] + p["maximum"]) / 2,
-                p["maximum"],
-            )
-        ]
-        # Some cues only sound when several parameters move together
-        # (for example a biome music layer gated by depth and time).
-        # Probe every writable parameter at once, not just one at a time.
-        for pick in ("minimum", "maximum"):
-            trials.append({p["name"]: p[pick] for p in writable})
-        trials.append(
-            {
-                p["name"]: p.get(
-                    "default", (p["minimum"] + p["maximum"]) / 2
-                )
-                for p in writable
-            }
-        )
-        trials.append(
-            {
-                p["name"]: (p["minimum"] + p["maximum"]) / 2
-                for p in writable
-            }
-        )
-        # Mixed corners too: a cue can be gated on one parameter at its
-        # minimum while another is at its maximum. All min/max corners
-        # for up to five writable parameters, pairwise corners beyond
-        # that, so probing stays bounded.
-        import itertools
-
-        if 1 < len(writable) <= 5:
-            for corner in itertools.product(("minimum", "maximum"), repeat=len(writable)):
-                trials.append(
-                    {p["name"]: p[pick] for p, pick in zip(writable, corner)}
-                )
-        elif len(writable) > 5:
-            for first, second in itertools.combinations(writable, 2):
-                for pick_first in ("minimum", "maximum"):
-                    for pick_second in ("minimum", "maximum"):
-                        trials.append(
-                            {
-                                first["name"]: first[pick_first],
-                                second["name"]: second[pick_second],
-                            }
-                        )
-        # Deduplicate identical trials, preserving order.
-        seen = set()
-        unique = []
-        for trial in trials:
-            key = tuple(sorted(trial.items()))
-            if key not in seen:
-                seen.add(key)
-                unique.append(trial)
-        trials = unique
-        for trial in trials:
+        deadline = time.monotonic() + PARAMETER_TRIAL_BUDGET_SECONDS
+        for trial in parameter_trials(renderer.last_parameter_info):
+            if time.monotonic() >= deadline:
+                break
             renderer.render(event, file, parameters=trial)
             if audible(file):
                 parameters = dict(renderer.last_parameters)
                 break
     if not audible(file):
         return None
-    removed = trim_music_wait(file) if "/music/" in event else 0.0
+    removed = trim_music_wait(file) if _is_music(event) else 0.0
     with wave.open(str(file)) as track:
         duration = track.getnframes() / track.getframerate()
     return dict(

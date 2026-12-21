@@ -13,17 +13,18 @@
 //! pages cannot casually read the imported map data.
 
 use atlas_core::{
-    CaveBatch, MapLayer, Metadata, assets, classify_layer, map_index, placements, slots,
-    spawn_probabilities,
+    CaveBatch, MapLayer, Metadata, Slot, assets, classify_layer, map_index, placements,
+    slots as parse_slots, spawn_probabilities,
 };
+use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, MutexGuard,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const INDEX_HTML: &str = include_str!("../web-map/index.html");
 const APP_JS: &str = include_str!("../web-map/app.js");
@@ -32,15 +33,139 @@ const STYLE_CSS: &str = include_str!("../web-map/style.css");
 /// import resolution; the browser only needs a legible overview and
 /// object markers carry the detail.
 const MAX_IMAGE_SIDE: usize = 1024;
-const MAX_REQUEST_BYTES: usize = 16 * 1024;
+const MAX_REQUEST_LINE_BYTES: usize = 8 * 1024;
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_HEADERS: usize = 64;
+const MAX_HANDLERS: usize = 32;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Lock, recovering from poisoning: a panicked handler must not make
+/// every later request panic on the same mutex.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
 
 /// Runtime snapshot built from the imported cache at server start.
+/// Everything the page is served is validated and classified here,
+/// once, so request handlers never index unchecked imported data.
 struct Data {
     meta: Metadata,
-    meta_json: Vec<u8>,
-    objects_bin: Vec<u8>,
-    sites_json: Vec<u8>,
+    meta_json: Arc<Vec<u8>>,
+    objects_bin: Arc<Vec<u8>>,
+    sites_json: Arc<Vec<u8>>,
+    slots: Vec<Slot>,
+    slot_layers: Vec<MapLayer>,
+    slots_cache: Mutex<BTreeMap<usize, Arc<Vec<u8>>>>,
+    slots_lock: Mutex<()>,
     images: Mutex<BTreeMap<String, Arc<Vec<u8>>>>,
+    bake_lock: Mutex<()>,
+}
+
+fn asset_bytes(name: &str) -> Result<&'static [u8], String> {
+    assets::optional_bytes(name).ok_or_else(|| format!("Imported map data is missing {name}"))
+}
+
+fn asset_text(name: &str) -> Result<&'static str, String> {
+    std::str::from_utf8(asset_bytes(name)?)
+        .map_err(|_| format!("Imported {name} is not valid UTF-8"))
+}
+
+/// Validate imported metadata before anything indexes into it.
+/// Returns the raster pixel count.
+fn validate_meta(meta: &Metadata) -> Result<usize, String> {
+    meta.game()
+        .map_err(|error| format!("Imported metadata is unsupported: {error}"))?;
+    let pixels = meta
+        .width
+        .checked_mul(meta.height)
+        .filter(|pixels| *pixels > 0 && *pixels <= 64 * 1024 * 1024)
+        .ok_or("Imported map dimensions are invalid")?;
+    if meta.width > 8192
+        || meta.height > 8192
+        || !meta.world_size.is_finite()
+        || meta.world_size <= 0.0
+        || !meta.origin.iter().all(|value| value.is_finite())
+    {
+        return Err("Imported map geometry is invalid".into());
+    }
+    if meta.biomes.is_empty()
+        || meta.biomes.len() > 256
+        || meta
+            .biomes
+            .iter()
+            .any(|name| name.is_empty() || name.chars().count() > 128)
+        || meta.types.is_empty()
+        || meta.types.len() > 1_000_000
+        || meta.types.iter().any(|entity| entity.id.is_empty())
+        || meta.sources.is_empty()
+        || meta.sources.len() > 100_000
+    {
+        return Err("Imported map catalogue is invalid".into());
+    }
+    for (biome, candidates) in &meta.candidates {
+        if biome.parse::<u32>().is_err()
+            || candidates.iter().any(|candidate| {
+                candidate.entity >= meta.types.len()
+                    || candidate.slot >= 32
+                    || !candidate.weight.is_finite()
+                    || candidate.weight <= 0.0
+            })
+        {
+            return Err("Imported spawn candidates are invalid".into());
+        }
+    }
+    if meta.slot_biomes.iter().any(|(biome, name)| {
+        biome.parse::<u32>().is_err() || name.is_empty() || name.chars().count() > 128
+    }) {
+        return Err("Imported spawn biomes are invalid".into());
+    }
+    Ok(pixels)
+}
+
+#[derive(Deserialize)]
+struct SiteFile {
+    sites: Vec<SiteRecord>,
+}
+
+#[derive(Deserialize)]
+struct SiteRecord {
+    name: String,
+    kind: String,
+    position_xyz: [f32; 3],
+}
+
+/// Parse and validate authored sites, trimmed to what the map draws
+/// plus the desktop layer classification for filtering. Malformed
+/// sites are an error, never silently served to the page.
+fn sites_json(
+    text: &str,
+    meta: &Metadata,
+    batches: &BTreeMap<[i32; 3], String>,
+) -> Result<Vec<u8>, String> {
+    let file: SiteFile = serde_json::from_str(text)
+        .map_err(|error| format!("Imported overlay sites are unreadable: {error}"))?;
+    if file.sites.len() > 100_000 {
+        return Err("Imported overlay sites are invalid".into());
+    }
+    let mut trimmed = Vec::with_capacity(file.sites.len());
+    for site in &file.sites {
+        if site.name.trim().is_empty()
+            || site.name.chars().count() > 200
+            || site.kind.trim().is_empty()
+            || site.kind.chars().count() > 64
+            || !site.position_xyz.iter().all(|value| value.is_finite())
+        {
+            return Err("Imported overlay sites are invalid".into());
+        }
+        trimmed.push(serde_json::json!({
+            "name": site.name,
+            "kind": site.kind,
+            "position_xyz": site.position_xyz,
+            "layer": classify_layer(meta, batches, site.position_xyz, None).index(),
+        }));
+    }
+    serde_json::to_vec(&serde_json::json!({"sites": trimmed})).map_err(|error| error.to_string())
 }
 
 impl Data {
@@ -50,15 +175,52 @@ impl Data {
                 "No imported map data is loaded yet. Import a game and open the Map first.".into(),
             );
         }
-        let meta: Metadata = serde_json::from_str(assets::text("metadata.json"))
+        let meta: Metadata = serde_json::from_str(asset_text("metadata.json")?)
             .map_err(|e| format!("Imported metadata is unreadable: {e}"))?;
-        let batch_list: Vec<CaveBatch> = serde_json::from_str(assets::text("cave-batches.json"))
+        let pixels = validate_meta(&meta)?;
+        let depth_bytes = pixels
+            .checked_mul(4)
+            .ok_or("Imported map dimensions overflow")?;
+        let biomes = asset_bytes("biomes.bin")?;
+        if biomes.len() != pixels
+            || biomes
+                .iter()
+                .any(|index| *index as usize >= meta.biomes.len())
+        {
+            return Err("Imported biome raster does not match metadata".into());
+        }
+        for layer in MapLayer::MAJOR {
+            let file = layer.storage_file().ok_or("Layer has no raster")?;
+            if asset_bytes(file)?.len() != depth_bytes {
+                return Err("Imported depth raster does not match metadata".into());
+            }
+        }
+        let batch_list: Vec<CaveBatch> = serde_json::from_str(asset_text("cave-batches.json")?)
             .map_err(|e| format!("Imported cave batches are unreadable: {e}"))?;
+        if batch_list.len() > 1_000_000
+            || batch_list
+                .iter()
+                .any(|batch| batch.biome.is_empty() || batch.biome.chars().count() > 128)
+        {
+            return Err("Imported cave batches are invalid".into());
+        }
         let batches: BTreeMap<_, _> = batch_list.into_iter().map(|b| (b.batch, b.biome)).collect();
         // Placed objects, with the desktop layer classification
         // appended so the page can filter by layer without save data.
-        let mut objects_bin = Vec::new();
-        for object in placements(assets::bytes("objects.bin"))? {
+        let objects = placements(asset_bytes("objects.bin")?)?;
+        let mut objects_bin = Vec::with_capacity(
+            objects
+                .len()
+                .checked_mul(24)
+                .ok_or("Imported objects overflow")?,
+        );
+        for object in &objects {
+            if object.entity >= meta.types.len()
+                || object.source >= meta.sources.len()
+                || !object.position.iter().all(|value| value.is_finite())
+            {
+                return Err("Imported object placements are invalid".into());
+            }
             for value in object.position {
                 objects_bin.extend_from_slice(&value.to_le_bytes());
             }
@@ -66,6 +228,28 @@ impl Data {
             objects_bin.extend_from_slice(&(object.source as u32).to_le_bytes());
             let layer = classify_layer(&meta, &batches, object.position, None);
             objects_bin.extend_from_slice(&(layer.index() as u32).to_le_bytes());
+        }
+        // Spawn slots are parsed and classified once, with the
+        // authored slot biome tag the desktop map classifies by.
+        let slots = parse_slots(asset_bytes("slots.bin")?)?;
+        let mut slot_layers = Vec::with_capacity(slots.len());
+        for slot in &slots {
+            if slot.source >= meta.sources.len()
+                || slot.mask == 0
+                || slot.mask >= 32
+                || !slot.density.is_finite()
+                || slot.density < 0.0
+                || !slot.position.iter().all(|value| value.is_finite())
+            {
+                return Err("Imported spawn slots are invalid".into());
+            }
+            let tag = meta.slot_biomes.get(&slot.biome.to_string());
+            slot_layers.push(classify_layer(
+                &meta,
+                &batches,
+                slot.position,
+                tag.map(String::as_str),
+            ));
         }
         let layers: Vec<_> = MapLayer::MAJOR
             .into_iter()
@@ -93,93 +277,146 @@ impl Data {
             "sources": meta.sources,
         }))
         .map_err(|e| e.to_string())?;
-        // Authored sites only, trimmed to what the map draws.
-        let sites: serde_json::Value = serde_json::from_str(assets::text("overlay-sites.json"))
-            .unwrap_or_else(|_| serde_json::json!({"sites": []}));
-        let trimmed: Vec<_> = sites["sites"]
-            .as_array()
-            .map(|sites| {
-                sites
-                    .iter()
-                    .map(|site| {
-                        serde_json::json!({
-                            "name": site["name"],
-                            "kind": site["kind"],
-                            "position_xyz": site["position_xyz"],
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let sites_json = serde_json::to_vec(&serde_json::json!({"sites": trimmed}))
-            .map_err(|e| e.to_string())?;
+        let sites_json = sites_json(asset_text("overlay-sites.json")?, &meta, &batches)?;
         Ok(Self {
             meta,
-            meta_json,
-            objects_bin,
-            sites_json,
+            meta_json: Arc::new(meta_json),
+            objects_bin: Arc::new(objects_bin),
+            sites_json: Arc::new(sites_json),
+            slots,
+            slot_layers,
+            slots_cache: Mutex::new(BTreeMap::new()),
+            slots_lock: Mutex::new(()),
             images: Mutex::new(BTreeMap::new()),
+            bake_lock: Mutex::new(()),
         })
     }
 
     fn layer_image(&self, layer: MapLayer, mode: &str) -> Result<Arc<Vec<u8>>, String> {
-        let key = format!("{}/{mode}", layer.id());
-        if let Some(image) = self.images.lock().unwrap().get(&key) {
-            return Ok(image.clone());
+        if !matches!(mode, "biome" | "depth" | "borders") {
+            return Err("Unknown layer image mode".into());
         }
         let file = layer.storage_file().ok_or("Layer has no raster")?;
-        let image = Arc::new(bake_png(
-            &self.meta,
-            layer,
-            mode,
-            assets::bytes("biomes.bin"),
-            assets::bytes(file),
-        )?);
-        self.images.lock().unwrap().insert(key, image.clone());
+        self.cached_image(&format!("{}/{mode}", layer.id()), || {
+            bake_png(
+                &self.meta,
+                layer,
+                mode,
+                asset_bytes("biomes.bin")?,
+                asset_bytes(file)?,
+            )
+        })
+    }
+
+    /// Single-flight image cache: concurrent requests for one layer
+    /// bake it once; the rest wait and share the result. Cache hits
+    /// for other layers never wait on a bake.
+    fn cached_image(
+        &self,
+        key: &str,
+        bake: impl FnOnce() -> Result<Vec<u8>, String>,
+    ) -> Result<Arc<Vec<u8>>, String> {
+        if let Some(image) = lock(&self.images).get(key) {
+            return Ok(image.clone());
+        }
+        let _baking = lock(&self.bake_lock);
+        if let Some(image) = lock(&self.images).get(key) {
+            return Ok(image.clone());
+        }
+        let image = Arc::new(bake()?);
+        lock(&self.images).insert(key.to_owned(), image.clone());
         Ok(image)
     }
 
-    fn slots_for(&self, entity: usize) -> Vec<u8> {
+    /// Spawn slots for one entity as 20-byte records:
+    /// x, y, z, expected count, layer index. Results are cached per
+    /// entity (bounded by the catalogue size) and computed once even
+    /// under concurrent requests.
+    fn slots_for(&self, entity: usize) -> Option<Arc<Vec<u8>>> {
+        if entity >= self.meta.types.len() {
+            return None;
+        }
+        if let Some(slots) = lock(&self.slots_cache).get(&entity) {
+            return Some(slots.clone());
+        }
+        let _computing = lock(&self.slots_lock);
+        if let Some(slots) = lock(&self.slots_cache).get(&entity) {
+            return Some(slots.clone());
+        }
+        let slots = Arc::new(self.compute_slots(entity));
+        lock(&self.slots_cache).insert(entity, slots.clone());
+        Some(slots)
+    }
+
+    fn compute_slots(&self, entity: usize) -> Vec<u8> {
         let mut out = Vec::new();
-        let Ok(all_slots) = slots(assets::bytes("slots.bin")) else {
-            return out;
-        };
-        for slot in &all_slots {
+        for (slot, layer) in self.slots.iter().zip(&self.slot_layers) {
             let Some(candidates) = self.meta.candidates.get(&slot.biome.to_string()) else {
                 continue;
             };
             for (candidate, probability) in spawn_probabilities(candidates, slot) {
-                if candidate.entity == entity {
-                    for value in slot.position {
-                        out.extend_from_slice(&value.to_le_bytes());
-                    }
-                    let expected = (probability * candidate.count as f64) as f32;
-                    out.extend_from_slice(&expected.to_le_bytes());
+                if candidate.entity != entity {
+                    continue;
                 }
+                let expected = (probability * candidate.count as f64) as f32;
+                if !expected.is_finite() {
+                    continue;
+                }
+                for value in slot.position {
+                    out.extend_from_slice(&value.to_le_bytes());
+                }
+                out.extend_from_slice(&expected.to_le_bytes());
+                out.extend_from_slice(&(layer.index() as u32).to_le_bytes());
             }
         }
         out
     }
 
-    fn point(&self, x: f32, z: f32) -> Vec<u8> {
-        let (biome, height) = match map_index(&self.meta, x, z) {
-            Some(index) => {
-                let biome = assets::bytes("biomes.bin")
-                    .get(index)
-                    .and_then(|b| self.meta.biomes.get(*b as usize))
-                    .cloned();
-                let heights = assets::bytes("depth-surface.bin");
-                let height = heights
-                    .get(index * 4..index * 4 + 4)
-                    .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-                    .filter(|h| h.is_finite());
-                (biome, height)
-            }
-            None => (None, None),
-        };
-        serde_json::to_vec(&serde_json::json!({"biome": biome, "height": height}))
-            .unwrap_or_default()
+    fn point(&self, layer: MapLayer, x: f32, z: f32) -> Option<Vec<u8>> {
+        let file = layer.storage_file()?;
+        Some(point_json(
+            &self.meta,
+            layer,
+            asset_bytes("biomes.bin").ok()?,
+            asset_bytes(file).ok()?,
+            x,
+            z,
+        ))
     }
+}
+
+/// Biome and height at a point on one layer's raster. A layer with
+/// no surface at the point (a cave layer's empty space, land below
+/// the shoreline) reports neither, rather than the surface height.
+fn point_json(
+    meta: &Metadata,
+    layer: MapLayer,
+    biomes: &[u8],
+    depth: &[u8],
+    x: f32,
+    z: f32,
+) -> Vec<u8> {
+    let (biome, height) = match map_index(meta, x, z) {
+        Some(index) => {
+            let height = index
+                .checked_mul(4)
+                .and_then(|offset| depth.get(offset..offset + 4))
+                .and_then(|bytes| bytes.try_into().ok())
+                .map(f32::from_le_bytes)
+                .filter(|height| height.is_finite())
+                .filter(|height| layer != MapLayer::Land || *height > 0.1);
+            let biome = height.and_then(|_| {
+                biomes
+                    .get(index)
+                    .and_then(|index| meta.biomes.get(*index as usize))
+                    .cloned()
+            });
+            (biome, height)
+        }
+        None => (None, None),
+    };
+    serde_json::to_vec(&serde_json::json!({"biome": biome, "height": height}))
+        .unwrap_or_else(|_| b"{\"biome\":null,\"height\":null}".to_vec())
 }
 
 /// Bake one layer image from the imported rasters, mirroring the
@@ -192,22 +429,40 @@ fn bake_png(
     biomes: &[u8],
     depth: &[u8],
 ) -> Result<Vec<u8>, String> {
+    if meta.width == 0
+        || meta.height == 0
+        || !meta.world_size.is_finite()
+        || meta.world_size <= 0.0
+        || !matches!(mode, "biome" | "depth" | "borders")
+    {
+        return Err("Imported map geometry is invalid".into());
+    }
     let pixels = meta
         .width
         .checked_mul(meta.height)
         .ok_or("Map dimensions overflow")?;
-    if biomes.len() != pixels || depth.len() != pixels * 4 {
+    let depth_bytes = pixels.checked_mul(4).ok_or("Map dimensions overflow")?;
+    if biomes.len() != pixels || depth.len() != depth_bytes {
         return Err("Imported map rasters do not match metadata".into());
     }
-    let height_at =
-        |index: usize| f32::from_le_bytes(depth[index * 4..index * 4 + 4].try_into().unwrap());
+    let height_at = |index: usize| {
+        index
+            .checked_mul(4)
+            .and_then(|offset| depth.get(offset..offset + 4))
+            .and_then(|bytes| bytes.try_into().ok())
+            .map_or(f32::NAN, f32::from_le_bytes)
+    };
     let region_at = |index: usize| -> Option<usize> {
+        let biome = || {
+            biomes
+                .get(index)
+                .map(|index| *index as usize)
+                .filter(|index| *index < meta.biomes.len())
+        };
         match layer {
             MapLayer::Land => (height_at(index) > 0.1).then_some(0),
-            MapLayer::Surface => Some(biomes[index] as usize),
-            _ => height_at(index)
-                .is_finite()
-                .then_some(biomes[index] as usize),
+            MapLayer::Surface => biome(),
+            _ => height_at(index).is_finite().then(biome).flatten(),
         }
     };
     let step = (meta.width.max(meta.height))
@@ -231,7 +486,11 @@ fn bake_png(
             samples[(samples.len() * 49 / 50).min(samples.len() - 1)],
         )
     };
-    let mut rgba = vec![0u8; out_w * out_h * 4];
+    let rgba_len = out_w
+        .checked_mul(out_h)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or("Map dimensions overflow")?;
+    let mut rgba = vec![0u8; rgba_len];
     for out_y in 0..out_h {
         // Flip vertically: raster row 0 is the southern edge.
         let y = meta.height - 1 - (out_y * step).min(meta.height - 1);
@@ -264,7 +523,9 @@ fn bake_png(
                 let east = height_at(y * meta.width + (x + step).min(meta.width - 1));
                 let west = height_at(y * meta.width + x.saturating_sub(step));
                 let gradient = if east.is_finite() && west.is_finite() {
-                    (east - west) / (2.0 * step as f32 * meta.world_size / meta.width as f32)
+                    let gradient =
+                        (east - west) / (2.0 * step as f32 * meta.world_size / meta.width as f32);
+                    if gradient.is_finite() { gradient } else { 0.0 }
                 } else {
                     0.0
                 };
@@ -273,6 +534,7 @@ fn bake_png(
                 let span = (high - low).max(1.0);
                 let fraction =
                     ((depth_below / 60.0).ln_1p() / (span / 60.0).ln_1p()).clamp(0.0, 1.0);
+                let fraction = if fraction.is_finite() { fraction } else { 0.0 };
                 let light = shade * (0.98 - 0.42 * fraction);
                 let pigment = |channel: u8| {
                     ((95.0 + 160.0 * channel as f32 / 255.0) * light).clamp(0.0, 255.0) as u8
@@ -286,7 +548,9 @@ fn bake_png(
     }
     let mut png = Vec::new();
     {
-        let mut encoder = png::Encoder::new(&mut png, out_w as u32, out_h as u32);
+        let out_w = u32::try_from(out_w).map_err(|_| "Map dimensions overflow")?;
+        let out_h = u32::try_from(out_h).map_err(|_| "Map dimensions overflow")?;
+        let mut encoder = png::Encoder::new(&mut png, out_w, out_h);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         encoder.set_compression(png::Compression::Fast);
@@ -296,56 +560,142 @@ fn bake_png(
     Ok(png)
 }
 
+/// Response body without copying the large shared payloads
+/// (objects, layer images, cached slots) on every request.
+enum Body {
+    Static(&'static [u8]),
+    Shared(Arc<Vec<u8>>),
+    Owned(Vec<u8>),
+}
+
+impl Body {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Body::Static(bytes) => bytes,
+            Body::Shared(bytes) => bytes,
+            Body::Owned(bytes) => bytes,
+        }
+    }
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
 struct Response {
     status: &'static str,
     content_type: &'static str,
-    body: Vec<u8>,
+    body: Body,
+    location: Option<String>,
+    allow_get: bool,
 }
 
 impl Response {
-    fn ok(content_type: &'static str, body: Vec<u8>) -> Self {
+    fn new(status: &'static str, content_type: &'static str, body: Body) -> Self {
         Self {
-            status: "200 OK",
+            status,
             content_type,
             body,
+            location: None,
+            allow_get: false,
         }
     }
+    fn ok_static(content_type: &'static str, body: &'static [u8]) -> Self {
+        Self::new("200 OK", content_type, Body::Static(body))
+    }
+    fn ok_shared(content_type: &'static str, body: Arc<Vec<u8>>) -> Self {
+        Self::new("200 OK", content_type, Body::Shared(body))
+    }
+    fn ok_owned(content_type: &'static str, body: Vec<u8>) -> Self {
+        Self::new("200 OK", content_type, Body::Owned(body))
+    }
+    fn plain(status: &'static str, body: &str) -> Self {
+        Self::new(
+            status,
+            "text/plain; charset=utf-8",
+            Body::Owned(body.as_bytes().to_vec()),
+        )
+    }
     fn not_found() -> Self {
-        Self {
-            status: "404 Not Found",
-            content_type: "text/plain; charset=utf-8",
-            body: b"Not found".to_vec(),
-        }
+        Self::plain("404 Not Found", "Not found")
+    }
+    fn bad_request() -> Self {
+        Self::plain("400 Bad Request", "Bad request")
+    }
+    fn internal_error() -> Self {
+        Self::plain("500 Internal Server Error", "Internal server error")
+    }
+    fn forbidden() -> Self {
+        Self::plain("403 Forbidden", "Forbidden")
+    }
+    fn method_not_allowed() -> Self {
+        let mut response = Self::plain("405 Method Not Allowed", "GET only");
+        response.allow_get = true;
+        response
+    }
+    fn redirect(location: String) -> Self {
+        let mut response = Self::plain("308 Permanent Redirect", "Redirect");
+        response.location = Some(location);
+        response
     }
 }
 
 fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
-    query.split('&').find_map(|pair| {
-        let (name, value) = pair.split_once('=')?;
-        (name == key).then_some(value)
-    })
+    let mut found = None;
+    for pair in query.split('&') {
+        let Some((name, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if name == key {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(value);
+        }
+    }
+    found
 }
 
-/// Route one request path (already stripped of the token prefix).
-fn route(data: &Data, path: &str) -> Response {
-    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+/// Route one authenticated request path (token prefix stripped).
+fn route(data: &Data, path: &str, query: &str) -> Response {
     match path {
         "" | "/" | "/index.html" => {
-            Response::ok("text/html; charset=utf-8", INDEX_HTML.as_bytes().to_vec())
+            Response::ok_static("text/html; charset=utf-8", INDEX_HTML.as_bytes())
         }
-        "/app.js" => Response::ok("text/javascript; charset=utf-8", APP_JS.as_bytes().to_vec()),
-        "/style.css" => Response::ok("text/css; charset=utf-8", STYLE_CSS.as_bytes().to_vec()),
-        "/api/meta.json" => Response::ok("application/json", data.meta_json.clone()),
-        "/api/objects.bin" => Response::ok("application/octet-stream", data.objects_bin.clone()),
-        "/api/sites.json" => Response::ok("application/json", data.sites_json.clone()),
-        "/api/slots" => match query_value(query, "entity").and_then(|v| v.parse().ok()) {
-            Some(entity) => Response::ok("application/octet-stream", data.slots_for(entity)),
+        "/app.js" => Response::ok_static("text/javascript; charset=utf-8", APP_JS.as_bytes()),
+        "/style.css" => Response::ok_static("text/css; charset=utf-8", STYLE_CSS.as_bytes()),
+        "/api/meta.json" => Response::ok_shared("application/json", data.meta_json.clone()),
+        "/api/objects.bin" => {
+            Response::ok_shared("application/octet-stream", data.objects_bin.clone())
+        }
+        "/api/sites.json" => Response::ok_shared("application/json", data.sites_json.clone()),
+        "/api/slots" => match query_value(query, "entity")
+            .and_then(|v| v.parse().ok())
+            .and_then(|entity| data.slots_for(entity))
+        {
+            Some(slots) => Response::ok_shared("application/octet-stream", slots),
             None => Response::not_found(),
         },
         "/api/point" => {
-            let parse = |key: &str| query_value(query, key).and_then(|v| v.parse::<f32>().ok());
-            match (parse("x"), parse("z")) {
-                (Some(x), Some(z)) => Response::ok("application/json", data.point(x, z)),
+            let parse = |key: &str| {
+                query_value(query, key)
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .filter(|value| value.is_finite())
+            };
+            let layer = if query.split('&').any(|pair| {
+                pair.split_once('=')
+                    .is_some_and(|(name, _)| name == "layer")
+            }) {
+                query_value(query, "layer")
+                    .and_then(MapLayer::from_id)
+                    .filter(|layer| layer.is_major())
+            } else {
+                Some(MapLayer::Surface)
+            };
+            match (layer, parse("x"), parse("z")) {
+                (Some(layer), Some(x), Some(z)) => match data.point(layer, x, z) {
+                    Some(point) => Response::ok_owned("application/json", point),
+                    None => Response::internal_error(),
+                },
                 _ => Response::not_found(),
             }
         }
@@ -357,9 +707,11 @@ fn route(data: &Data, path: &str) -> Response {
                 if let Some(layer) = MapLayer::from_id(parts[2])
                     && layer.is_major()
                     && matches!(mode, "biome" | "depth" | "borders")
-                    && let Ok(image) = data.layer_image(layer, mode)
                 {
-                    return Response::ok("image/png", (*image).clone());
+                    return match data.layer_image(layer, mode) {
+                        Ok(image) => Response::ok_shared("image/png", image),
+                        Err(_) => Response::internal_error(),
+                    };
                 }
             }
             Response::not_found()
@@ -371,70 +723,411 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn handle(stream: &mut TcpStream, data: &Data, token: &str) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-    let mut reader = BufReader::new(match stream.try_clone() {
-        Ok(clone) => clone,
-        Err(_) => return,
-    });
-    let mut request_line = String::new();
-    if reader
-        .by_ref()
-        .take(MAX_REQUEST_BYTES as u64)
-        .read_line(&mut request_line)
-        .is_err()
-    {
-        return;
-    }
-    // Drain headers, bounded.
-    let mut total = request_line.len();
+/// Only a known loopback peer may be served; an unknown peer address
+/// fails closed rather than being treated as local.
+fn peer_allowed(peer: Option<SocketAddr>) -> bool {
+    peer.is_some_and(|peer| peer.ip().is_loopback())
+}
+
+enum Line {
+    Text(Vec<u8>),
+    Eof,
+    Incomplete,
+    TooLong,
+    Failed,
+}
+
+/// Read one CRLF/LF-terminated line without ever buffering more than
+/// `max` bytes for it, under an overall request deadline so a slow
+/// drip cannot hold a handler past the deadline.
+fn read_bounded_line(reader: &mut BufReader<TcpStream>, deadline: Instant, max: usize) -> Line {
+    let mut line = Vec::new();
     loop {
-        let mut line = String::new();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(n) => {
-                total += n;
-                if line == "\r\n" || line == "\n" || total > MAX_REQUEST_BYTES {
-                    break;
-                }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Line::Failed;
+        }
+        let _ = reader.get_ref().set_read_timeout(Some(remaining));
+        let buffer = match reader.fill_buf() {
+            Ok(buffer) => buffer,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Line::Failed,
+        };
+        if buffer.is_empty() {
+            return if line.is_empty() {
+                Line::Eof
+            } else {
+                Line::Incomplete
+            };
+        }
+        if let Some(end) = buffer.iter().position(|byte| *byte == b'\n') {
+            if line.len() + end + 1 > max {
+                return Line::TooLong;
             }
-            Err(_) => break,
+            line.extend_from_slice(&buffer[..end]);
+            reader.consume(end + 1);
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            return Line::Text(line);
+        }
+        if line.len() + buffer.len() > max {
+            return Line::TooLong;
+        }
+        let length = buffer.len();
+        line.extend_from_slice(buffer);
+        reader.consume(length);
+    }
+}
+
+/// Validate the headers that matter for a loopback, token-in-URL page:
+/// the authority must be this server (DNS-rebinding defence in depth),
+/// cross-site fetches are refused, and a GET carries no body framing.
+fn validate_headers(lines: &[Vec<u8>], port: u16) -> Result<(), Response> {
+    let mut host: Option<String> = None;
+    let mut fetch_site: Option<String> = None;
+    let mut content_length: Option<String> = None;
+    for line in lines {
+        if line
+            .first()
+            .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
+        {
+            return Err(Response::bad_request());
+        }
+        let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+            return Err(Response::bad_request());
+        };
+        let (name, value) = line.split_at(colon);
+        let value = &value[1..];
+        let token = |byte: &u8| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        };
+        if name.is_empty() || !name.iter().all(token) {
+            return Err(Response::bad_request());
+        }
+        if value
+            .iter()
+            .any(|byte| (*byte < 0x20 && *byte != b'\t') || *byte == 0x7f)
+        {
+            return Err(Response::bad_request());
+        }
+        let value = String::from_utf8_lossy(value).trim().to_owned();
+        let slot = match name.to_ascii_lowercase().as_slice() {
+            b"host" => &mut host,
+            b"sec-fetch-site" => &mut fetch_site,
+            b"content-length" => &mut content_length,
+            b"transfer-encoding" | b"expect" => return Err(Response::bad_request()),
+            _ => continue,
+        };
+        if slot.is_some() {
+            return Err(Response::bad_request());
+        }
+        *slot = Some(value);
+    }
+    let Some(host) = host else {
+        return Err(Response::bad_request());
+    };
+    if !host.eq_ignore_ascii_case(&format!("127.0.0.1:{port}"))
+        && !host.eq_ignore_ascii_case(&format!("localhost:{port}"))
+    {
+        return Err(Response::bad_request());
+    }
+    if let Some(site) = fetch_site
+        && !matches!(site.to_ascii_lowercase().as_str(), "same-origin" | "none")
+    {
+        return Err(Response::forbidden());
+    }
+    if let Some(length) = content_length
+        && length.parse::<u64>() != Ok(0)
+    {
+        return Err(Response::bad_request());
+    }
+    Ok(())
+}
+
+/// Write under an overall deadline: a client reading a byte at a
+/// time must not hold a handler past it, however often the
+/// per-syscall timeout would reset.
+fn write_all_deadline(stream: &mut TcpStream, bytes: &[u8], deadline: Instant) {
+    for chunk in bytes.chunks(64 * 1024) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        let _ = stream.set_write_timeout(Some(remaining));
+        if stream.write_all(chunk).is_err() {
+            return;
         }
     }
-    let mut parts = request_line.split_whitespace();
-    let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-    let response = if method != "GET" {
-        Response {
-            status: "405 Method Not Allowed",
-            content_type: "text/plain; charset=utf-8",
-            body: b"GET only".to_vec(),
-        }
-    } else if let Some(rest) = target.strip_prefix('/')
-        && let Some((supplied, path)) = rest.split_once('/')
-        && constant_time_eq(supplied.as_bytes(), token.as_bytes())
-    {
-        route(data, &format!("/{path}"))
-    } else if constant_time_eq(target.trim_start_matches('/').as_bytes(), token.as_bytes()) {
-        route(data, "/")
-    } else {
-        Response::not_found()
-    };
-    let header = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+}
+
+fn write_response(stream: &mut TcpStream, response: &Response, head_only: bool) {
+    let mut header = format!(
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'\r\nX-Frame-Options: DENY\r\nCross-Origin-Resource-Policy: same-origin\r\n",
         response.status,
         response.content_type,
         response.body.len()
     );
-    let _ = stream.write_all(header.as_bytes());
-    let _ = stream.write_all(&response.body);
+    if let Some(location) = &response.location {
+        header.push_str(&format!("Location: {location}\r\n"));
+    }
+    if response.allow_get {
+        header.push_str("Allow: GET\r\n");
+    }
+    header.push_str("\r\n");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    write_all_deadline(stream, header.as_bytes(), deadline);
+    if !head_only {
+        write_all_deadline(stream, response.body.as_slice(), deadline);
+    }
     let _ = stream.flush();
+}
+
+/// Answer before the request headers have been read (unauthenticated,
+/// redirect, wrong method), then briefly drain a bounded amount so
+/// closing with unread bytes does not reset the response away. The
+/// decision itself never waits for those headers.
+fn respond_early(
+    stream: &mut TcpStream,
+    reader: &mut BufReader<TcpStream>,
+    response: &Response,
+    head_only: bool,
+) {
+    write_response(stream, response, head_only);
+    let _ = stream.shutdown(Shutdown::Write);
+    let deadline = Instant::now() + Duration::from_millis(100);
+    let mut drained = 0usize;
+    let mut buffer = [0u8; 4096];
+    while drained <= MAX_HEADER_BYTES {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = reader.get_ref().set_read_timeout(Some(remaining));
+        match reader.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(count) => drained += count,
+        }
+    }
+}
+
+/// State shared between the accept loop, handlers and the owner.
+struct Shared {
+    stop: AtomicBool,
+    active: Mutex<BTreeMap<u64, TcpStream>>,
+    failure: Mutex<Option<String>>,
+}
+
+impl Shared {
+    fn new() -> Self {
+        Self {
+            stop: AtomicBool::new(false),
+            active: Mutex::new(BTreeMap::new()),
+            failure: Mutex::new(None),
+        }
+    }
+    /// Register a handler's socket, enforcing the handler cap.
+    fn register(&self, id: u64, stream: TcpStream) -> bool {
+        let mut active = lock(&self.active);
+        if active.len() >= MAX_HANDLERS {
+            return false;
+        }
+        active.insert(id, stream);
+        true
+    }
+    fn unregister(&self, id: u64) {
+        lock(&self.active).remove(&id);
+    }
+    fn fail(&self, message: String) {
+        let mut failure = lock(&self.failure);
+        if failure.is_none() {
+            *failure = Some(message);
+        }
+    }
+    fn failure(&self) -> Option<String> {
+        lock(&self.failure).clone()
+    }
+    /// Shut down every in-flight handler socket so stopping the
+    /// server does not leave requests being served behind it.
+    fn shutdown_active(&self) {
+        for stream in lock(&self.active).values() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+/// Consecutive accept errors tolerated (with backoff) before the
+/// accept loop gives up and surfaces the failure to the owner.
+const MAX_ACCEPT_ERRORS: u32 = 20;
+
+fn note_accept_error(shared: &Shared, consecutive: u32, error: &std::io::Error) -> bool {
+    if consecutive < MAX_ACCEPT_ERRORS {
+        return true;
+    }
+    shared.fail(format!("the server stopped accepting connections: {error}"));
+    false
+}
+
+struct ActiveGuard {
+    shared: Arc<Shared>,
+    id: u64,
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.shared.unregister(self.id);
+    }
+}
+
+fn handle(stream: &mut TcpStream, data: &Data, token: &str, port: u16, shared: &Shared) {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let Ok(clone) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::with_capacity(8192, clone);
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    let request_line = match read_bounded_line(&mut reader, deadline, MAX_REQUEST_LINE_BYTES) {
+        Line::Text(line) => line,
+        Line::TooLong => {
+            respond_early(
+                stream,
+                &mut reader,
+                &Response::plain("414 URI Too Long", "URI too long"),
+                false,
+            );
+            return;
+        }
+        _ => return,
+    };
+    let Ok(request_line) = std::str::from_utf8(&request_line) else {
+        respond_early(stream, &mut reader, &Response::bad_request(), false);
+        return;
+    };
+    let parts: Vec<&str> = request_line.split(' ').collect();
+    if parts.len() != 3
+        || parts.iter().any(|part| part.is_empty())
+        || !matches!(parts[2], "HTTP/1.0" | "HTTP/1.1")
+        || !parts[1].starts_with('/')
+        || parts[1].bytes().any(|byte| byte < 0x21 || byte == 0x7f)
+    {
+        respond_early(stream, &mut reader, &Response::bad_request(), false);
+        return;
+    }
+    let (method, target) = (parts[0], parts[1]);
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    // Authenticate from the request line alone, before reading any
+    // header an unauthenticated sender chooses to drip-feed.
+    let segment = path[1..].split('/').next().unwrap_or("");
+    if !constant_time_eq(segment.as_bytes(), token.as_bytes()) {
+        respond_early(
+            stream,
+            &mut reader,
+            &Response::not_found(),
+            method == "HEAD",
+        );
+        return;
+    }
+    if path.len() == token.len() + 1 {
+        // /token without the slash would resolve the page's relative
+        // assets outside the token prefix; send it to /token/ first.
+        let location = if query.is_empty() {
+            format!("/{token}/")
+        } else {
+            format!("/{token}/?{query}")
+        };
+        respond_early(
+            stream,
+            &mut reader,
+            &Response::redirect(location),
+            method == "HEAD",
+        );
+        return;
+    }
+    if method != "GET" {
+        respond_early(
+            stream,
+            &mut reader,
+            &Response::method_not_allowed(),
+            method == "HEAD",
+        );
+        return;
+    }
+    let mut headers = Vec::new();
+    let mut header_bytes = 0usize;
+    loop {
+        match read_bounded_line(&mut reader, deadline, MAX_HEADER_LINE_BYTES) {
+            Line::Text(line) if line.is_empty() => break,
+            Line::Text(line) => {
+                header_bytes += line.len() + 2;
+                if header_bytes > MAX_HEADER_BYTES || headers.len() >= MAX_HEADERS {
+                    respond_early(
+                        stream,
+                        &mut reader,
+                        &Response::plain(
+                            "431 Request Header Fields Too Large",
+                            "Headers too large",
+                        ),
+                        false,
+                    );
+                    return;
+                }
+                headers.push(line);
+            }
+            Line::TooLong => {
+                respond_early(
+                    stream,
+                    &mut reader,
+                    &Response::plain("431 Request Header Fields Too Large", "Headers too large"),
+                    false,
+                );
+                return;
+            }
+            _ => return,
+        }
+    }
+    if let Err(response) = validate_headers(&headers, port) {
+        respond_early(stream, &mut reader, &response, false);
+        return;
+    }
+    if shared.stop.load(Ordering::Acquire) {
+        return;
+    }
+    // Imported data is validated at start, but a handler must still
+    // answer rather than die if anything unexpected panics.
+    let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        route(data, &path[token.len() + 1..], query)
+    }))
+    .unwrap_or_else(|_| Response::internal_error());
+    // A stop that landed while routing or baking wins over the
+    // response: nothing is served after the server is stopped.
+    if shared.stop.load(Ordering::Acquire) {
+        return;
+    }
+    write_response(stream, &response, false);
 }
 
 /// A running web map server. Dropping it stops the server.
 pub(crate) struct Server {
     url: String,
-    stop: Arc<AtomicBool>,
+    port: u16,
+    shared: Arc<Shared>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -450,35 +1143,91 @@ impl Server {
         getrandom::fill(&mut random).map_err(|e| e.to_string())?;
         let token: String = random.iter().map(|b| format!("{b:02x}")).collect();
         let url = format!("http://127.0.0.1:{port}/{token}/");
-        let stop = Arc::new(AtomicBool::new(false));
-        let cancel = stop.clone();
+        let shared = Arc::new(Shared::new());
+        let accept_shared = shared.clone();
         let data = Arc::new(data);
-        let thread = std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                if cancel.load(Ordering::Acquire) {
-                    break;
+        let thread = std::thread::Builder::new()
+            .name("atlas-web-map".into())
+            .spawn(move || {
+                let mut next_id = 0u64;
+                let mut accept_errors = 0u32;
+                loop {
+                    let mut stream = match listener.accept() {
+                        Ok((stream, _)) => {
+                            accept_errors = 0;
+                            stream
+                        }
+                        Err(error) => {
+                            if accept_shared.stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            accept_errors += 1;
+                            if !note_accept_error(&accept_shared, accept_errors, &error) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(
+                                (10 * u64::from(accept_errors)).min(100),
+                            ));
+                            continue;
+                        }
+                    };
+                    if accept_shared.stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if !peer_allowed(stream.peer_addr().ok()) {
+                        continue;
+                    }
+                    next_id += 1;
+                    let id = next_id;
+                    let Ok(registered) = stream.try_clone() else {
+                        continue;
+                    };
+                    if !accept_shared.register(id, registered) {
+                        // Handler cap reached: drop the connection
+                        // rather than spawn unbounded threads.
+                        continue;
+                    }
+                    let guard = ActiveGuard {
+                        shared: accept_shared.clone(),
+                        id,
+                    };
+                    let data = data.clone();
+                    let token = token.clone();
+                    let handler_shared = accept_shared.clone();
+                    let spawned = std::thread::Builder::new()
+                        .name("atlas-web-map-handler".into())
+                        .spawn(move || {
+                            let _guard = guard;
+                            handle(&mut stream, &data, &token, port, &handler_shared);
+                        });
+                    if let Err(error) = spawned {
+                        // The guard in the dropped closure has already
+                        // unregistered the socket. A server that
+                        // cannot start handlers is dead; say so.
+                        accept_shared.fail(format!(
+                            "the server could not start a request handler: {error}"
+                        ));
+                        break;
+                    }
                 }
-                let Ok(mut stream) = stream else { break };
-                if stream
-                    .peer_addr()
-                    .is_ok_and(|peer| !peer.ip().is_loopback())
-                {
-                    continue;
-                }
-                let data = data.clone();
-                let token = token.clone();
-                std::thread::spawn(move || handle(&mut stream, &data, &token));
-            }
-        });
+            })
+            .map_err(|e| e.to_string())?;
         Ok(Self {
             url,
-            stop,
+            port,
+            shared,
             thread: Some(thread),
         })
     }
 
     pub(crate) fn url(&self) -> &str {
         &self.url
+    }
+
+    /// Why the accept loop died, if it has. The owner surfaces this
+    /// instead of leaving a dead URL looking live.
+    pub(crate) fn failure(&self) -> Option<String> {
+        self.shared.failure()
     }
 
     pub(crate) fn open_in_browser(&self) {
@@ -494,18 +1243,13 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.shared.stop.store(true, Ordering::Release);
         // Wake the blocking accept so the thread can observe the stop.
-        if let Some(address) = self
-            .url
-            .strip_prefix("http://")
-            .and_then(|rest| rest.split('/').next())
-        {
-            let _ = TcpStream::connect(address);
-        }
+        let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port));
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        self.shared.shutdown_active();
     }
 }
 
@@ -522,6 +1266,42 @@ mod tests {
             "types": [], "sources": [], "slot_biomes": {}, "candidates": {}
         }))
         .unwrap()
+    }
+
+    fn synthetic_data() -> Data {
+        Data {
+            meta: synthetic_meta(),
+            meta_json: Arc::new(b"{}".to_vec()),
+            objects_bin: Arc::new(Vec::new()),
+            sites_json: Arc::new(b"{\"sites\":[]}".to_vec()),
+            slots: Vec::new(),
+            slot_layers: Vec::new(),
+            slots_cache: Mutex::new(BTreeMap::new()),
+            slots_lock: Mutex::new(()),
+            images: Mutex::new(BTreeMap::new()),
+            bake_lock: Mutex::new(()),
+        }
+    }
+
+    fn raw(server: &Server, request: &str) -> String {
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, server.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut response = String::new();
+        let _ = stream.read_to_string(&mut response);
+        response
+    }
+
+    fn token(server: &Server) -> String {
+        server
+            .url()
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .to_owned()
     }
 
     #[test]
@@ -554,56 +1334,378 @@ mod tests {
 
     #[test]
     fn routes_serve_page_and_reject_unknown_paths() {
-        let data = Data {
-            meta: synthetic_meta(),
-            meta_json: b"{}".to_vec(),
-            objects_bin: Vec::new(),
-            sites_json: b"{\"sites\":[]}".to_vec(),
-            images: Mutex::new(BTreeMap::new()),
-        };
-        assert_eq!(route(&data, "/").status, "200 OK");
-        assert_eq!(route(&data, "/app.js").status, "200 OK");
-        assert_eq!(route(&data, "/api/meta.json").body, b"{}");
-        assert_eq!(route(&data, "/api/slots").status, "404 Not Found");
-        assert_eq!(route(&data, "/terrain-colours.bin").status, "404 Not Found");
-        assert_eq!(route(&data, "/save.json").status, "404 Not Found");
+        let data = synthetic_data();
+        assert_eq!(route(&data, "/", "").status, "200 OK");
+        assert_eq!(route(&data, "/app.js", "").status, "200 OK");
+        assert_eq!(route(&data, "/api/meta.json", "").body.as_slice(), b"{}");
+        assert_eq!(route(&data, "/api/slots", "").status, "404 Not Found");
+        assert_eq!(
+            route(&data, "/terrain-colours.bin", "").status,
+            "404 Not Found"
+        );
+        assert_eq!(route(&data, "/save.json", "").status, "404 Not Found");
+        // Unknown entities and malformed point queries are 404s.
+        assert_eq!(
+            route(&data, "/api/slots", "entity=0").status,
+            "404 Not Found"
+        );
+        assert_eq!(
+            route(&data, "/api/point", "x=NaN&z=0").status,
+            "404 Not Found"
+        );
+        assert_eq!(
+            route(&data, "/api/point", "x=0&z=0&layer=nope").status,
+            "404 Not Found"
+        );
+        assert_eq!(
+            route(&data, "/api/point", "x=0&x=1&z=0").status,
+            "404 Not Found"
+        );
+        assert_eq!(
+            route(&data, "/api/point", "x=0&z=0&layer=land&layer=surface").status,
+            "404 Not Found"
+        );
+    }
+
+    #[test]
+    fn imported_data_is_validated_without_panicking() {
+        let meta = synthetic_meta();
+        // Synthetic metadata has no catalogue, so it is rejected
+        // rather than indexed into.
+        assert!(validate_meta(&meta).is_err());
+        let mut zero = synthetic_meta();
+        zero.width = 0;
+        assert!(validate_meta(&zero).is_err());
+        assert!(bake_png(&zero, MapLayer::Surface, "biome", &[], &[]).is_err());
+        let mut huge = synthetic_meta();
+        huge.width = usize::MAX;
+        huge.height = 2;
+        assert!(validate_meta(&huge).is_err());
+        assert!(bake_png(&huge, MapLayer::Surface, "biome", &[], &[]).is_err());
+        // Sites: typed, finite, named, and classified by layer.
+        let batches = BTreeMap::new();
+        let valid = sites_json(
+            r#"{"sites":[{"name":"Wreck","kind":"DataBox","position_xyz":[0,10,0],"prefab":"x"}]}"#,
+            &meta,
+            &batches,
+        )
+        .unwrap();
+        let valid: serde_json::Value = serde_json::from_slice(&valid).unwrap();
+        assert_eq!(valid["sites"][0]["layer"], MapLayer::Land.index());
+        for invalid in [
+            "not json",
+            r#"{"sites":{}}"#,
+            r#"{"sites":[{"name":"Wreck","kind":"DataBox","position_xyz":[0,10]}]}"#,
+            r#"{"sites":[{"name":"","kind":"DataBox","position_xyz":[0,10,0]}]}"#,
+            r#"{"sites":[{"name":"Wreck","kind":"DataBox","position_xyz":["0",10,0]}]}"#,
+            r#"{"sites":[{"kind":"DataBox","position_xyz":[0,10,0]}]}"#,
+        ] {
+            assert!(sites_json(invalid, &meta, &batches).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn point_readout_uses_the_requested_layer() {
+        let meta = synthetic_meta();
+        let biomes = vec![0u8; 16];
+        let surface: Vec<u8> = [-100.0f32; 16]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let cave: Vec<u8> = [f32::NAN; 16]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let point: serde_json::Value = serde_json::from_slice(&point_json(
+            &meta,
+            MapLayer::Surface,
+            &biomes,
+            &surface,
+            -2048.0,
+            -2048.0,
+        ))
+        .unwrap();
+        assert_eq!(point["height"], -100.0);
+        assert_eq!(point["biome"], "safe");
+        // The cave layer has no surface here: no height, no biome,
+        // rather than the surface readout.
+        let point: serde_json::Value = serde_json::from_slice(&point_json(
+            &meta,
+            MapLayer::MidCaves,
+            &biomes,
+            &cave,
+            -2048.0,
+            -2048.0,
+        ))
+        .unwrap();
+        assert_eq!(point["height"], serde_json::Value::Null);
+        assert_eq!(point["biome"], serde_json::Value::Null);
+        // Land below the shoreline reports neither either.
+        let point: serde_json::Value = serde_json::from_slice(&point_json(
+            &meta,
+            MapLayer::Land,
+            &biomes,
+            &surface,
+            -2048.0,
+            -2048.0,
+        ))
+        .unwrap();
+        assert_eq!(point["height"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn slots_carry_their_layer() {
+        let mut data = synthetic_data();
+        data.meta.types = vec![atlas_core::Entity {
+            id: "fixture".into(),
+            name: "Fixture".into(),
+            prefab: "Fixture.prefab".into(),
+            tech: String::new(),
+        }];
+        data.meta.sources = vec!["fixture".into()];
+        data.meta.candidates.insert(
+            "0".into(),
+            vec![atlas_core::Candidate {
+                entity: 0,
+                count: 2,
+                weight: 1.0,
+                slot: 0,
+            }],
+        );
+        data.slots = vec![Slot {
+            position: [1.0, 2.0, 3.0],
+            biome: 0,
+            mask: 1,
+            density: 1.0,
+            source: 0,
+        }];
+        data.slot_layers = vec![MapLayer::Land];
+        let slots = data.slots_for(0).unwrap();
+        assert_eq!(slots.len(), 20);
+        // Cached: a second request shares the same allocation.
+        assert!(Arc::ptr_eq(&slots, &data.slots_for(0).unwrap()));
+        assert_eq!(
+            u32::from_le_bytes(slots[16..20].try_into().unwrap()),
+            MapLayer::Land.index() as u32
+        );
+        assert!(data.slots_for(1).is_none());
     }
 
     #[test]
     fn server_requires_token_and_stops_on_drop() {
-        let data = Data {
-            meta: synthetic_meta(),
-            meta_json: b"{}".to_vec(),
-            objects_bin: Vec::new(),
-            sites_json: b"{\"sites\":[]}".to_vec(),
-            images: Mutex::new(BTreeMap::new()),
-        };
-        let server = Server::start_with(data).unwrap();
-        let address = server
-            .url()
-            .strip_prefix("http://")
-            .unwrap()
-            .split('/')
-            .next()
-            .unwrap()
-            .to_owned();
+        let server = Server::start_with(synthetic_data()).unwrap();
+        let address = format!("127.0.0.1:{}", server.port);
         let get = |path: &str| {
-            let mut stream = TcpStream::connect(&address).unwrap();
-            stream
-                .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
-                .unwrap();
-            let mut response = String::new();
-            stream.read_to_string(&mut response).unwrap();
-            response
+            raw(
+                &server,
+                &format!("GET {path} HTTP/1.1\r\nHost: {address}\r\n\r\n"),
+            )
         };
-        let token_path = server
-            .url()
-            .strip_prefix(&format!("http://{address}"))
-            .unwrap();
-        assert!(get(token_path).contains("200 OK"));
+        let token = token(&server);
+        let page = get(&format!("/{token}/"));
+        assert!(page.contains("200 OK"), "{page}");
+        assert!(page.contains("Content-Security-Policy:"), "{page}");
+        assert!(page.contains("X-Content-Type-Options: nosniff"), "{page}");
+        assert!(page.contains("Referrer-Policy: no-referrer"), "{page}");
         assert!(get("/").contains("404"));
         assert!(get("/wrong-token/").contains("404"));
+        // The bare token redirects to the slash form (relative assets
+        // resolve inside the token prefix), preserving the query.
+        let redirect = get(&format!("/{token}?x=1"));
+        assert!(redirect.contains("308"), "{redirect}");
+        assert!(
+            redirect.contains(&format!("Location: /{token}/?x=1")),
+            "{redirect}"
+        );
+        // Wrong method is only revealed to the token holder.
+        let post = raw(
+            &server,
+            &format!("POST /{token}/ HTTP/1.1\r\nHost: {address}\r\n\r\n"),
+        );
+        assert!(post.contains("405"), "{post}");
+        assert!(post.contains("Allow: GET"), "{post}");
+        let unauth_post = raw(
+            &server,
+            &format!("POST /nope/ HTTP/1.1\r\nHost: {address}\r\n\r\n"),
+        );
+        assert!(unauth_post.contains("404"), "{unauth_post}");
         drop(server);
         assert!(TcpStream::connect(&address).is_err());
+    }
+
+    #[test]
+    fn unauthenticated_requests_are_answered_before_headers() {
+        let server = Server::start_with(synthetic_data()).unwrap();
+        // No header terminator is ever sent: authentication must not
+        // wait for headers an unauthenticated sender drip-feeds.
+        let response = raw(&server, "GET /wrong-token/ HTTP/1.1\r\nHost: drip");
+        assert!(response.contains("404"), "{response}");
+        // An oversized request line is rejected, not buffered.
+        let long = format!("GET /{} HTTP/1.1\r\n\r\n", "a".repeat(9000));
+        assert!(raw(&server, &long).contains("414"));
+    }
+
+    #[test]
+    fn authenticated_headers_are_bounded_and_validated() {
+        let server = Server::start_with(synthetic_data()).unwrap();
+        let token = token(&server);
+        let address = format!("127.0.0.1:{}", server.port);
+        // Oversized header line.
+        let huge = format!(
+            "GET /{token}/ HTTP/1.1\r\nHost: {address}\r\nX-Pad: {}\r\n\r\n",
+            "a".repeat(9000)
+        );
+        assert!(raw(&server, &huge).contains("431"));
+        // Many headers past the total bound.
+        let mut many = format!("GET /{token}/ HTTP/1.1\r\nHost: {address}\r\n");
+        for index in 0..MAX_HEADERS {
+            many.push_str(&format!("X-H{index}: v\r\n"));
+        }
+        many.push_str("\r\n");
+        assert!(raw(&server, &many).contains("431"));
+        // Wrong authority and cross-site fetch are refused.
+        let bad_host = format!("GET /{token}/ HTTP/1.1\r\nHost: example.com\r\n\r\n");
+        assert!(raw(&server, &bad_host).contains("400"));
+        let cross_site = format!(
+            "GET /{token}/api/meta.json HTTP/1.1\r\nHost: {address}\r\nSec-Fetch-Site: cross-site\r\n\r\n"
+        );
+        assert!(raw(&server, &cross_site).contains("403"));
+        let same_origin = format!(
+            "GET /{token}/api/meta.json HTTP/1.1\r\nHost: localhost:{}\r\nSec-Fetch-Site: same-origin\r\n\r\n",
+            server.port
+        );
+        assert!(raw(&server, &same_origin).contains("200 OK"));
+        // Body framing on a GET is refused.
+        let body =
+            format!("GET /{token}/ HTTP/1.1\r\nHost: {address}\r\nContent-Length: 3\r\n\r\nabc");
+        assert!(raw(&server, &body).contains("400"));
+    }
+
+    #[test]
+    fn layer_bake_is_single_flight_and_bodies_are_shared() {
+        let data = Arc::new(synthetic_data());
+        // Large payloads are shared, not copied per request.
+        match route(&data, "/api/objects.bin", "").body {
+            Body::Shared(body) => assert!(Arc::ptr_eq(&body, &data.objects_bin)),
+            _ => panic!("objects body must be shared"),
+        }
+        let bakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut threads = Vec::new();
+        for _ in 0..8 {
+            let data = data.clone();
+            let bakes = bakes.clone();
+            threads.push(std::thread::spawn(move || {
+                data.cached_image("surface/biome", || {
+                    bakes.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(50));
+                    Ok(vec![1, 2, 3])
+                })
+                .unwrap()
+            }));
+        }
+        let images: Vec<_> = threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect();
+        assert_eq!(bakes.load(Ordering::SeqCst), 1);
+        assert!(images.iter().all(|image| Arc::ptr_eq(image, &images[0])));
+    }
+
+    #[test]
+    fn peer_check_fails_closed() {
+        assert!(!peer_allowed(None));
+        assert!(peer_allowed(Some("127.0.0.1:1234".parse().unwrap())));
+        assert!(!peer_allowed(Some("192.168.1.2:1234".parse().unwrap())));
+    }
+
+    #[test]
+    fn stopping_shuts_down_in_flight_handlers() {
+        let server = Server::start_with(synthetic_data()).unwrap();
+        let token = token(&server);
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, server.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        // Authenticated but headers never finish: the handler is
+        // in flight when the server stops.
+        stream
+            .write_all(
+                format!(
+                    "GET /{token}/ HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n",
+                    server.port
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        for _ in 0..200 {
+            if !lock(&server.shared.active).is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(lock(&server.shared.active).len(), 1);
+        let started = Instant::now();
+        drop(server);
+        let mut response = String::new();
+        let _ = stream.read_to_string(&mut response);
+        assert!(response.is_empty(), "{response}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn accept_death_is_surfaced() {
+        let server = Server::start_with(synthetic_data()).unwrap();
+        assert_eq!(server.failure(), None);
+        let error = std::io::Error::from(std::io::ErrorKind::ConnectionAborted);
+        assert!(note_accept_error(&server.shared, 1, &error));
+        assert_eq!(server.failure(), None);
+        assert!(!note_accept_error(
+            &server.shared,
+            MAX_ACCEPT_ERRORS,
+            &error
+        ));
+        let failure = server.failure().expect("failure surfaced");
+        assert!(failure.contains("stopped accepting"), "{failure}");
+    }
+
+    #[test]
+    fn handler_cap_drops_excess_connections() {
+        let server = Server::start_with(synthetic_data()).unwrap();
+        let token = token(&server);
+        // Hold every handler with a partial request line.
+        let mut holders = Vec::new();
+        for _ in 0..MAX_HANDLERS {
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, server.port)).unwrap();
+            stream.write_all(b"GET /partial").unwrap();
+            holders.push(stream);
+        }
+        // Wait until the accept loop has registered them all.
+        for _ in 0..200 {
+            if lock(&server.shared.active).len() >= MAX_HANDLERS {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(lock(&server.shared.active).len(), MAX_HANDLERS);
+        let address = format!("127.0.0.1:{}", server.port);
+        let refused = raw(
+            &server,
+            &format!("GET /{token}/ HTTP/1.1\r\nHost: {address}\r\n\r\n"),
+        );
+        assert!(!refused.contains("200 OK"), "{refused}");
+        drop(holders);
+        // Once handlers drain, the server serves again.
+        let mut served = String::new();
+        for _ in 0..200 {
+            served = raw(
+                &server,
+                &format!("GET /{token}/ HTTP/1.1\r\nHost: {address}\r\n\r\n"),
+            );
+            if served.contains("200 OK") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(served.contains("200 OK"), "{served}");
     }
 }

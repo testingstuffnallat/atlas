@@ -59,6 +59,7 @@ main { flex: 1; display: flex; min-height: 0; }
 .object-row .count { color: var(--muted); font-size: 12px; }
 #object-data { color: var(--muted); overflow-wrap: anywhere; }
 #object-data strong { color: var(--text); }
+.marker-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
 #goto { display: flex; gap: 6px; flex-wrap: wrap; }
 #goto input { width: 72px; }
 #map-wrap { flex: 1; position: relative; min-width: 0; background: #061521; }

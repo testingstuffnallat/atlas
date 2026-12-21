@@ -71,6 +71,19 @@ pub struct Data {
     pub temperature: Value,
     #[serde(skip)]
     pub categories: BTreeMap<String, String>,
+    /// Derived indexes built once when the data loads, so the
+    /// blueprint list does not resort, recount names, recompute
+    /// sources or rebuild search text on every frame.
+    #[serde(skip)]
+    pub all_blueprints: Vec<String>,
+    #[serde(skip)]
+    pub default_set: BTreeSet<String>,
+    #[serde(skip)]
+    pub blueprint_sources: BTreeMap<String, Vec<BlueprintSource>>,
+    #[serde(skip)]
+    pub blueprint_labels: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub blueprint_search: BTreeMap<String, String>,
 }
 static CACHE: OnceLock<Mutex<BTreeMap<std::path::PathBuf, crate::reference_cache::Cache<Data>>>> =
     OnceLock::new();
@@ -132,6 +145,7 @@ fn build(values: &[Arc<Value>], _: &[u64]) -> Result<Data, String> {
                 }
             }
         }
+        data.build_indexes();
         Ok(data)
     }
 }
@@ -189,8 +203,16 @@ impl BlueprintSource {
 }
 impl Data {
     pub fn sources(&self, tech: &str) -> Vec<BlueprintSource> {
+        if let Some(sources) = self.blueprint_sources.get(tech) {
+            return sources.clone();
+        }
+        self.compute_sources(tech)
+    }
+    fn compute_sources(&self, tech: &str) -> Vec<BlueprintSource> {
         let mut sources = BTreeSet::new();
-        if self.default_blueprints.iter().any(|t| t == tech) {
+        if self.default_set.contains(tech)
+            || (self.default_set.is_empty() && self.default_blueprints.iter().any(|t| t == tech))
+        {
             sources.insert(BlueprintSource::Default);
         }
         for route in self.blueprints.get(tech).into_iter().flatten() {
@@ -216,6 +238,87 @@ impl Data {
             sources.insert(BlueprintSource::Other);
         }
         sources.into_iter().collect()
+    }
+    fn build_indexes(&mut self) {
+        self.default_set = self.default_blueprints.iter().cloned().collect();
+        let mut all: Vec<String> = self
+            .blueprints
+            .keys()
+            .chain(self.default_blueprints.iter())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .cloned()
+            .collect();
+        all.sort_by_cached_key(|tech| (self.name(tech).to_lowercase(), tech.clone()));
+        self.blueprint_sources = all
+            .iter()
+            .map(|tech| (tech.clone(), self.compute_sources(tech)))
+            .collect();
+        let mut name_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for tech in &all {
+            *name_counts
+                .entry(self.name(tech).to_lowercase())
+                .or_default() += 1;
+        }
+        self.blueprint_labels = all
+            .iter()
+            .map(|tech| {
+                let duplicate = name_counts
+                    .get(&self.name(tech).to_lowercase())
+                    .is_some_and(|count| *count > 1);
+                (tech.clone(), blueprint_label(self, tech, duplicate))
+            })
+            .collect();
+        self.blueprint_search = all
+            .iter()
+            .map(|tech| {
+                (
+                    tech.clone(),
+                    format!(
+                        "{}\n{}",
+                        self.blueprint_labels[tech].to_lowercase(),
+                        tech.to_lowercase()
+                    ),
+                )
+            })
+            .collect();
+        self.all_blueprints = all;
+    }
+    /// Display label for a blueprint list row.
+    pub fn blueprint_label(&self, tech: &str) -> String {
+        self.blueprint_labels
+            .get(tech)
+            .cloned()
+            .unwrap_or_else(|| blueprint_label(self, tech, false))
+    }
+    /// Lowercase search haystack for a blueprint row.
+    pub fn blueprint_matches(&self, tech: &str, query: &str) -> bool {
+        if query.is_empty() {
+            return true;
+        }
+        match self.blueprint_search.get(tech) {
+            Some(haystack) => haystack.contains(query),
+            None => {
+                self.blueprint_label(tech).to_lowercase().contains(query)
+                    || tech.to_lowercase().contains(query)
+            }
+        }
+    }
+    /// Known tech ids from a save, as a set for repeated checks.
+    pub fn known_ids(save: Option<&Value>) -> std::collections::HashSet<u64> {
+        save.and_then(|s| s["known_tech"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64)
+            .collect()
+    }
+    pub fn known_with(&self, known_ids: &std::collections::HashSet<u64>, tech: &str) -> bool {
+        self.default_set.contains(tech)
+            || (self.default_set.is_empty() && self.default_blueprints.iter().any(|t| t == tech))
+            || self
+                .tech_ids
+                .get(tech)
+                .is_some_and(|id| known_ids.contains(id))
     }
     /// Grouped blueprint rows. Unlock-type grouping duplicates a
     /// multi-source blueprint into each of its groups; every other
@@ -404,7 +507,8 @@ impl Data {
         self.names.get(tech).map(String::as_str).unwrap_or(tech)
     }
     pub fn known(&self, save: Option<&Value>, tech: &str) -> bool {
-        self.default_blueprints.iter().any(|t| t == tech)
+        self.default_set.contains(tech)
+            || (self.default_set.is_empty() && self.default_blueprints.iter().any(|t| t == tech))
             || self.tech_ids.get(tech).is_some_and(|id| {
                 save.is_some_and(|s| {
                     s["known_tech"]
@@ -536,9 +640,16 @@ pub struct Tools {
     group: String,
     closed_groups: BTreeSet<String>,
     selected: String,
+    /// A cross-link just selected a blueprint: open its group so
+    /// the selection is visible in the list.
+    reveal_selected: bool,
     fragment_rotation: BTreeMap<String, (f32, f32)>,
-    fragment_meshes: BTreeMap<String, Option<std::sync::Arc<FragmentMesh>>>,
-    fragment_index: Option<(std::path::PathBuf, BTreeMap<String, Vec<FragmentVariant>>)>,
+    fragment_meshes: BTreeMap<String, (FileStamp, Option<std::sync::Arc<FragmentMesh>>)>,
+    fragment_index: Option<(
+        std::path::PathBuf,
+        FileStamp,
+        BTreeMap<String, Vec<FragmentVariant>>,
+    )>,
     fuel_kind: String,
     fuel: String,
     load: f64,
@@ -630,16 +741,62 @@ pub struct FragmentMesh {
     center: [f32; 3],
     radius: f32,
 }
+/// Preview rotation with the trigonometry computed once, not per
+/// vertex. Points rotate about the mesh centre; normals are
+/// directions and rotate without the centre translation.
+struct PreviewRotation {
+    sin_yaw: f32,
+    cos_yaw: f32,
+    sin_pitch: f32,
+    cos_pitch: f32,
+}
+impl PreviewRotation {
+    fn new(yaw: f32, pitch: f32) -> Self {
+        let (sin_yaw, cos_yaw) = yaw.sin_cos();
+        let (sin_pitch, cos_pitch) = pitch.sin_cos();
+        Self {
+            sin_yaw,
+            cos_yaw,
+            sin_pitch,
+            cos_pitch,
+        }
+    }
+    fn dir(&self, p: [f32; 3]) -> [f32; 3] {
+        let [x, y, z] = p;
+        let (x, z) = (
+            x * self.cos_yaw - z * self.sin_yaw,
+            x * self.sin_yaw + z * self.cos_yaw,
+        );
+        let (y, z) = (
+            y * self.cos_pitch - z * self.sin_pitch,
+            y * self.sin_pitch + z * self.cos_pitch,
+        );
+        [x, y, z]
+    }
+    fn point(&self, p: [f32; 3], center: [f32; 3]) -> [f32; 3] {
+        self.dir([p[0] - center[0], p[1] - center[1], p[2] - center[2]])
+    }
+}
+/// Stride that keeps drawn preview triangles at or under the cap.
+fn preview_stride(faces: usize) -> usize {
+    faces.div_ceil(6000).max(1)
+}
 impl FragmentMesh {
     fn parse(data: &[u8]) -> Option<Self> {
         if data.len() < 40 || &data[..8] != b"ATLAS3D1" {
             return None;
         }
-        let nv = u32::from_le_bytes(data[8..12].try_into().ok()?) as usize;
-        let ni = u32::from_le_bytes(data[12..16].try_into().ok()?) as usize;
-        if nv == 0 || ni == 0 || !ni.is_multiple_of(3) || data.len() != 40 + nv * 24 + ni * 4 {
+        let nv = u32::from_le_bytes(data[8..12].try_into().ok()?) as u64;
+        let ni = u32::from_le_bytes(data[12..16].try_into().ok()?) as u64;
+        // Checked in u64 so a hostile header cannot overflow the
+        // expected-length calculation on 32-bit targets.
+        let expected = 40u64
+            .checked_add(nv.checked_mul(24)?)?
+            .checked_add(ni.checked_mul(4)?)?;
+        if nv == 0 || ni == 0 || !ni.is_multiple_of(3) || data.len() as u64 != expected {
             return None;
         }
+        let (nv, ni) = (nv as usize, ni as usize);
         let float =
             |offset: usize| f32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
         let mut positions = Vec::with_capacity(nv);
@@ -649,8 +806,25 @@ impl FragmentMesh {
             positions.push([float(base), float(base + 4), float(base + 8)]);
             normals.push([float(base + 12), float(base + 16), float(base + 20)]);
         }
-        if positions.iter().flatten().any(|v| !v.is_finite()) {
+        if positions
+            .iter()
+            .chain(&normals)
+            .flatten()
+            .any(|v| !v.is_finite())
+        {
             return None;
+        }
+        // Unit normals, so lighting does not depend on the scale
+        // the exporter happened to write; zero normals stay zero.
+        for normal in &mut normals {
+            let length = normal.iter().map(|v| v * v).sum::<f32>().sqrt();
+            if length > 0. && length.is_finite() {
+                for v in normal.iter_mut() {
+                    *v /= length;
+                }
+            } else if length != 0. {
+                return None;
+            }
         }
         let indices = (0..ni)
             .map(|i| {
@@ -682,6 +856,9 @@ impl FragmentMesh {
                     .sqrt()
             })
             .fold(0.001_f32, f32::max);
+        if !center.iter().all(|v| v.is_finite()) || !radius.is_finite() {
+            return None;
+        }
         Some(Self {
             positions,
             normals,
@@ -691,51 +868,82 @@ impl FragmentMesh {
         })
     }
     fn draw(&self, painter: &egui::Painter, rect: Rect, rotation: (f32, f32)) {
-        let (yaw, pitch) = rotation;
-        let rotate = |p: [f32; 3]| {
-            let [x, y, z] = [
-                p[0] - self.center[0],
-                p[1] - self.center[1],
-                p[2] - self.center[2],
-            ];
-            let (x, z) = (x * yaw.cos() - z * yaw.sin(), x * yaw.sin() + z * yaw.cos());
-            let (y, z) = (
-                y * pitch.cos() - z * pitch.sin(),
-                y * pitch.sin() + z * pitch.cos(),
-            );
-            [x, y, z]
-        };
+        let rotation = PreviewRotation::new(rotation.0, rotation.1);
         let scale = rect.width().min(rect.height()) * 0.42 / self.radius;
         let project = |p: [f32; 3]| rect.center() + egui::vec2(p[0] * scale, -p[1] * scale);
         // Cap preview triangles; stride keeps the whole shape visible.
         let faces = self.indices.len() / 3;
-        let stride = (faces / 6000).max(1);
-        let mut triangles: Vec<(f32, [Pos2; 3], f32)> = Vec::new();
+        let stride = preview_stride(faces);
+        let mut triangles: Vec<(f32, [Pos2; 3], f32)> = Vec::with_capacity(faces.div_ceil(stride));
         for face in (0..faces).step_by(stride) {
             let ids = &self.indices[face * 3..face * 3 + 3];
-            let points: Vec<[f32; 3]> = ids
-                .iter()
-                .map(|id| rotate(self.positions[*id as usize]))
-                .collect();
-            let normal = rotate(self.normals[ids[0] as usize]);
+            let points: [[f32; 3]; 3] = std::array::from_fn(|corner| {
+                rotation.point(self.positions[ids[corner] as usize], self.center)
+            });
+            let normal = rotation.dir(self.normals[ids[0] as usize]);
             let light =
                 (normal[0] * 0.4 + normal[1] * 0.7 + normal[2] * 0.6).clamp(-1., 1.) * 0.5 + 0.5;
             triangles.push((
                 points.iter().map(|p| p[2]).sum::<f32>(),
-                [project(points[0]), project(points[1]), project(points[2])],
+                points.map(project),
                 light,
             ));
         }
         triangles.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // One mesh shape for the whole preview instead of a polygon
+        // allocation per triangle per frame.
+        let mut mesh = egui::Mesh::default();
+        mesh.vertices.reserve(triangles.len() * 3);
+        mesh.indices.reserve(triangles.len() * 3);
         for (_, points, light) in triangles {
             let shade = (70. + light * 150.) as u8;
-            painter.add(egui::Shape::convex_polygon(
-                points.to_vec(),
-                Color32::from_rgb(shade / 2, shade, shade),
-                Stroke::new(0.5_f32, Color32::from_black_alpha(60)),
-            ));
+            let color = Color32::from_rgb(shade / 2, shade, shade);
+            let base = mesh.vertices.len() as u32;
+            for point in points {
+                mesh.colored_vertex(point, color);
+            }
+            mesh.indices.extend([base, base + 1, base + 2]);
         }
+        painter.add(egui::Shape::mesh(mesh));
     }
+}
+/// Largest fragment index/mesh file read into memory. Imported data
+/// is local, but a corrupt or hostile index must not make the
+/// preview read an unbounded file.
+const FRAGMENT_INDEX_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const FRAGMENT_MESH_MAX_BYTES: u64 = 64 * 1024 * 1024;
+fn read_capped(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    if std::fs::metadata(path).ok()?.len() > max_bytes {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= max_bytes).then_some(bytes)
+}
+/// Mesh path from the imported index, confined to the fragment
+/// models folder: absolute paths and `..` components are rejected.
+fn fragment_mesh_path(root: &Path, mesh: &str) -> Option<std::path::PathBuf> {
+    let relative = Path::new(mesh);
+    if mesh.is_empty()
+        || !relative
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    Some(root.join("fragment-models").join(relative))
+}
+/// Identity of a file on disk for cache invalidation: a reimport
+/// rewrites the index and meshes, changing mtime and usually size.
+type FileStamp = Option<(std::time::SystemTime, u64)>;
+fn file_stamp(path: &Path) -> FileStamp {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.modified().ok()?, metadata.len()))
 }
 
 #[derive(Clone)]
@@ -812,11 +1020,23 @@ fn fragment_variants(index: &Value) -> BTreeMap<String, Vec<FragmentVariant>> {
     grouped
 }
 
+/// First group containing a blueprint, for revealing a cross-link
+/// selection. Unlock grouping can list a blueprint in several
+/// groups; opening the first is enough to show the selection.
+fn reveal_group<'a>(groups: &'a [(String, Vec<String>)], selected: &str) -> Option<&'a str> {
+    groups
+        .iter()
+        .find(|(_, techs)| techs.iter().any(|tech| tech == selected))
+        .map(|(group, _)| group.as_str())
+}
 impl Tools {
-    /// Open a blueprint by tech (progression cross-link).
+    /// Open a blueprint by tech (progression cross-link). The tech
+    /// is validated against the imported blueprints when the list
+    /// next renders, since the data may not be loaded yet here.
     pub fn select_blueprint(&mut self, tech: String) {
         self.selected = tech;
         self.search.clear();
+        self.reveal_selected = true;
     }
     pub fn ui(
         &mut self,
@@ -872,22 +1092,59 @@ impl Tools {
         blueprint_fragments: bool,
         action: &mut Option<Action>,
     ) {
-        let mut all: Vec<_> = data
-            .blueprints
-            .keys()
-            .chain(data.default_blueprints.iter())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        all.sort_by_key(|t| data.name(t).to_lowercase());
-        if self.available_first {
-            // Stable: available blueprints first, A-Z within each group.
-            all.sort_by_key(|t| !data.known(save, t));
-        }
+        let known_ids = Data::known_ids(save);
+        let known = |tech: &str| data.known_with(&known_ids, tech);
+        // Sorted blueprint list from the load-time index; only the
+        // Available-first sort needs an owned copy.
+        let fallback_all;
+        let sorted_all;
+        let all: &[String] = if self.available_first {
+            sorted_all = {
+                let mut all = data.all_blueprints.clone();
+                if all.is_empty() {
+                    all = data
+                        .blueprints
+                        .keys()
+                        .chain(data.default_blueprints.iter())
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .cloned()
+                        .collect();
+                    all.sort_by_cached_key(|t| data.name(t).to_lowercase());
+                }
+                // Stable: available blueprints first, A-Z within each group.
+                all.sort_by_key(|t| !known(t));
+                all
+            };
+            &sorted_all
+        } else if !data.all_blueprints.is_empty() {
+            &data.all_blueprints
+        } else {
+            fallback_all = {
+                let mut all: Vec<String> = data
+                    .blueprints
+                    .keys()
+                    .chain(data.default_blueprints.iter())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                all.sort_by_cached_key(|t| data.name(t).to_lowercase());
+                all
+            };
+            &fallback_all
+        };
         if self.group.is_empty() {
             self.group = "unlock".into();
         }
-        let unlocked = all.iter().filter(|t| data.known(save, t)).count();
+        // A cross-link (or a reimport) can leave a selection that
+        // is not an imported blueprint; clear it rather than
+        // showing a detail pane for a tech that does not exist.
+        if !self.selected.is_empty() && !all.contains(&self.selected) {
+            self.selected.clear();
+            self.reveal_selected = false;
+        }
+        let unlocked = all.iter().filter(|t| known(t)).count();
         ui.horizontal_wrapped(|ui| {
             crate::ui_polish::metric_card(ui, "Blueprints", &all.len().to_string(), ACCENT());
             // Available is not done: accent, not green.
@@ -922,44 +1179,27 @@ impl Tools {
                         ui.selectable_value(&mut self.available_first, true, "Available first");
                     });
                     let query = crate::ui_polish::normalised_query(&self.search);
-                    let mut name_counts: BTreeMap<String, usize> = BTreeMap::new();
-                    for tech in &all {
-                        *name_counts
-                            .entry(data.name(tech).to_lowercase())
-                            .or_default() += 1;
-                    }
-                    ui.weak(format!(
-                        "{} of {} blueprints",
-                        all.iter()
-                            .filter(|t| {
-                                let duplicate = name_counts
-                                    .get(&data.name(t).to_lowercase())
-                                    .is_some_and(|count| *count > 1);
-                                blueprint_label(data, t, duplicate)
-                                    .to_lowercase()
-                                    .contains(&query)
-                                    || t.to_lowercase().contains(&query)
-                            })
-                            .count(),
-                        all.len()
-                    ));
                     let filtered: Vec<String> = all
                         .iter()
-                        .filter(|t| {
-                            let duplicate = name_counts
-                                .get(&data.name(t).to_lowercase())
-                                .is_some_and(|count| *count > 1);
-                            blueprint_label(data, t, duplicate)
-                                .to_lowercase()
-                                .contains(&query)
-                                || t.to_lowercase().contains(&query)
-                        })
-                        .map(|t| (*t).clone())
+                        .filter(|tech| data.blueprint_matches(tech, &query))
+                        .cloned()
                         .collect();
-                    let groups = data.grouped(&filtered, &self.group, |t| data.known(save, t));
+                    ui.weak(format!("{} of {} blueprints", filtered.len(), all.len()));
+                    let groups = data.grouped(&filtered, &self.group, |t| known(t));
+                    if self.reveal_selected {
+                        self.reveal_selected = false;
+                        if let Some(group) = reveal_group(&groups, &self.selected) {
+                            let key = format!("{}|{group}", self.group);
+                            self.closed_groups.remove(&key);
+                        }
+                    }
                     if self.group != "az" {
                         let mut expand_all = None;
-                        crate::ui_polish::expand_collapse_all(ui, &mut expand_all);
+                        crate::ui_polish::expand_collapse_all_enabled(
+                            ui,
+                            &mut expand_all,
+                            query.is_empty(),
+                        );
                         if let Some(open) = expand_all {
                             for (group, _) in &groups {
                                 let key = format!("{}|{group}", self.group);
@@ -978,11 +1218,8 @@ impl Tools {
                             let open = searching || !self.closed_groups.contains(&key);
                             let mut show_rows = |ui: &mut egui::Ui| {
                                 for tech in techs {
-                                    let known = data.known(save, tech);
-                                    let duplicate = name_counts
-                                        .get(&data.name(tech).to_lowercase())
-                                        .is_some_and(|count| *count > 1);
-                                    let display = blueprint_label(data, tech, duplicate);
+                                    let known = known(tech);
+                                    let display = data.blueprint_label(tech);
                                     ui.horizontal(|ui| {
                                         for source in data.sources(tech) {
                                             source_icon(ui, source);
@@ -1041,18 +1278,10 @@ impl Tools {
                     crate::ui_polish::empty_detail_state(ui, "Select a blueprint.");
                     return;
                 }
-                let known = data.known(save, &self.selected);
+                let known = known(&self.selected);
                 let routes = data.blueprints.get(&self.selected);
-                let duplicate = all
-                    .iter()
-                    .filter(|tech| {
-                        data.name(tech)
-                            .eq_ignore_ascii_case(data.name(&self.selected))
-                    })
-                    .count()
-                    > 1;
                 ui.horizontal(|ui| {
-                    ui.heading(blueprint_label(data, &self.selected, duplicate));
+                    ui.heading(data.blueprint_label(&self.selected));
                     for source in data.sources(&self.selected) {
                         source_icon(ui, source);
                     }
@@ -1131,21 +1360,27 @@ impl Tools {
         ui.add_space(8.);
         ui.strong("Fragment Models");
         ui.weak("Drag a preview to rotate it.");
-        // Load the fragment model index once per data root.
+        // Reload the fragment model index when the data root or the
+        // index file changes, so a reimport in the same session is
+        // picked up instead of serving the stale index and meshes.
+        let index_path = root.join("fragment-models/index.json");
+        let stamp = file_stamp(&index_path);
         if self
             .fragment_index
             .as_ref()
-            .is_none_or(|(cached, _)| cached != root)
+            .is_none_or(|(cached, cached_stamp, _)| cached != root || *cached_stamp != stamp)
         {
-            let index = std::fs::read(root.join("fragment-models/index.json"))
-                .ok()
+            let index = read_capped(&index_path, FRAGMENT_INDEX_MAX_BYTES)
                 .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
             let map = index.as_ref().map(fragment_variants).unwrap_or_default();
-            self.fragment_index = Some((root.to_path_buf(), map));
+            self.fragment_index = Some((root.to_path_buf(), stamp, map));
             self.fragment_meshes.clear();
         }
-        let index = self.fragment_index.as_ref().unwrap().1.clone();
-        if index.is_empty() {
+        let index_empty = self
+            .fragment_index
+            .as_ref()
+            .is_none_or(|(_, _, map)| map.is_empty());
+        if index_empty {
             ui.weak("Import Fragment Models to see 3D previews.");
         }
         for (tech, count, seconds) in scans {
@@ -1161,9 +1396,13 @@ impl Tools {
                     *action = Some(Action::Map(tech.clone()));
                 }
             });
-            let variants = index.get(&tech).cloned().unwrap_or_default();
+            let variants = self
+                .fragment_index
+                .as_ref()
+                .and_then(|(_, _, map)| map.get(&tech).cloned())
+                .unwrap_or_default();
             if variants.is_empty() {
-                if !index.is_empty() {
+                if !index_empty {
                     ui.weak(
                         "No fragment variants in the imported models. Reimport Fragment Models.",
                     );
@@ -1190,17 +1429,30 @@ impl Tools {
         ui.add_space(8.);
     }
     fn fragment_preview(&mut self, ui: &mut egui::Ui, root: &Path, variant: &FragmentVariant) {
+        // Reload when the mesh file changes on disk, including a
+        // mesh that was missing or unreadable last time.
+        let path = variant
+            .mesh
+            .as_ref()
+            .and_then(|mesh| fragment_mesh_path(root, mesh));
+        let stamp = path.as_deref().and_then(file_stamp);
+        let stale = self
+            .fragment_meshes
+            .get(&variant.key)
+            .is_none_or(|(cached_stamp, _)| *cached_stamp != stamp);
+        if stale {
+            let mesh = path
+                .as_deref()
+                .and_then(|path| read_capped(path, FRAGMENT_MESH_MAX_BYTES))
+                .and_then(|bytes| FragmentMesh::parse(&bytes))
+                .map(std::sync::Arc::new);
+            self.fragment_meshes
+                .insert(variant.key.clone(), (stamp, mesh));
+        }
         let mesh = self
             .fragment_meshes
-            .entry(variant.key.clone())
-            .or_insert_with(|| {
-                variant
-                    .mesh
-                    .as_ref()
-                    .and_then(|mesh| std::fs::read(root.join("fragment-models").join(mesh)).ok())
-                    .and_then(|bytes| FragmentMesh::parse(&bytes))
-                    .map(std::sync::Arc::new)
-            });
+            .get(&variant.key)
+            .and_then(|(_, mesh)| mesh.clone());
         let (rect, response) =
             ui.allocate_exact_size(egui::vec2(120., 90.), egui::Sense::click_and_drag());
         let rotation = self
@@ -1214,7 +1466,7 @@ impl Tools {
         }
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 4., crate::ui_polish::CARD_FILL());
-        match mesh {
+        match &mesh {
             Some(mesh) => mesh.draw(&painter, rect, *rotation),
             None => {
                 painter.text(
@@ -2137,6 +2389,50 @@ mod tests {
         );
     }
     #[test]
+    fn blueprint_indexes_are_built_once_at_load() {
+        let values = vec![
+            std::sync::Arc::new(serde_json::json!({
+                "schema_version": 1,
+                "tech_ids": {"Part": 7, "Free": 8},
+                "names": {"Part": "Battery charger", "Free": "Battery charger"},
+                "default_blueprints": ["Free"],
+                "blueprints": {"Part": [{"kind": "scan", "tech": "PartFragment", "is_fragment": true}]}
+            })),
+            std::sync::Arc::new(serde_json::json!([])),
+        ];
+        let data = build(&values, &[1, 1]).unwrap();
+        assert_eq!(data.all_blueprints.len(), 2);
+        assert!(data.default_set.contains("Free"));
+        assert_eq!(data.sources("Part"), vec![BlueprintSource::FragmentScan]);
+        // Duplicate names get their source in the label, and search
+        // matches label or tech without rebuilding text per frame.
+        assert!(data.blueprint_label("Part").contains("Battery charger ("));
+        assert!(data.blueprint_matches("Part", "battery"));
+        assert!(data.blueprint_matches("Part", "part"));
+        assert!(!data.blueprint_matches("Part", "seamoth"));
+        let save = serde_json::json!({"known_tech": [7]});
+        let known_ids = Data::known_ids(Some(&save));
+        assert!(data.known_with(&known_ids, "Part"));
+        assert!(data.known_with(&known_ids, "Free"));
+    }
+    #[test]
+    fn cross_link_reveals_the_first_group_containing_the_blueprint() {
+        let groups = vec![
+            ("Scan Fragments".to_owned(), vec!["Seamoth".to_owned()]),
+            (
+                "Story Event".to_owned(),
+                vec!["Seamoth".to_owned(), "Prawn".to_owned()],
+            ),
+        ];
+        assert_eq!(reveal_group(&groups, "Seamoth"), Some("Scan Fragments"));
+        assert_eq!(reveal_group(&groups, "Prawn"), Some("Story Event"));
+        assert_eq!(reveal_group(&groups, "Missing"), None);
+        let mut tools = Tools::default();
+        tools.select_blueprint("Seamoth".into());
+        assert!(tools.reveal_selected);
+        assert!(tools.search.is_empty());
+    }
+    #[test]
     fn fragment_mesh_parses_atlas3d1() {
         let mut bytes = b"ATLAS3D1".to_vec();
         bytes.extend(3u32.to_le_bytes());
@@ -2153,6 +2449,74 @@ mod tests {
         let mesh = FragmentMesh::parse(&bytes).unwrap();
         assert_eq!(mesh.positions.len(), 3);
         assert!(FragmentMesh::parse(b"nope").is_none());
+    }
+    #[test]
+    fn fragment_mesh_rejects_non_finite_normals_and_normalises() {
+        let build = |normal: [f32; 3]| {
+            let mut bytes = b"ATLAS3D1".to_vec();
+            bytes.extend(3u32.to_le_bytes());
+            bytes.extend(3u32.to_le_bytes());
+            bytes.extend([0f32; 6].iter().flat_map(|v| v.to_le_bytes()));
+            for vertex in [[0f32, 0., 0.], [1., 0., 0.], [0., 1., 0.]] {
+                for value in vertex.iter().chain(normal.iter()) {
+                    bytes.extend((*value).to_le_bytes());
+                }
+            }
+            for index in [0u32, 1, 2] {
+                bytes.extend(index.to_le_bytes());
+            }
+            bytes
+        };
+        assert!(FragmentMesh::parse(&build([0., 0., f32::NAN])).is_none());
+        assert!(FragmentMesh::parse(&build([f32::INFINITY, 0., 0.])).is_none());
+        let mesh = FragmentMesh::parse(&build([0., 0., 5.])).unwrap();
+        assert_eq!(mesh.normals[0], [0., 0., 1.]);
+    }
+    #[test]
+    fn fragment_normals_rotate_as_directions_not_points() {
+        let rotation = PreviewRotation::new(std::f32::consts::FRAC_PI_2, 0.);
+        // A direction is unaffected by where the mesh centre sits:
+        // rotating +Z by a quarter turn of yaw gives -X.
+        let dir = rotation.dir([0., 0., 1.]);
+        assert!((dir[0] + 1.).abs() < 1e-6 && dir[2].abs() < 1e-6, "{dir:?}");
+        let point = rotation.point([10., 0., 11.], [10., 0., 10.]);
+        assert!(
+            (point[0] + 1.).abs() < 1e-6 && point[2].abs() < 1e-6,
+            "{point:?}"
+        );
+    }
+    #[test]
+    fn fragment_preview_stride_caps_triangles() {
+        assert_eq!(preview_stride(0), 1);
+        assert_eq!(preview_stride(6000), 1);
+        assert_eq!(preview_stride(6001), 2);
+        assert_eq!(preview_stride(11999), 2);
+        assert_eq!(preview_stride(12001), 3);
+        for faces in [1usize, 5999, 6001, 11999, 54321] {
+            assert!(faces.div_ceil(preview_stride(faces)) <= 6000);
+        }
+    }
+    #[test]
+    fn fragment_mesh_paths_are_confined_and_reads_capped() {
+        let root = Path::new("/data");
+        assert_eq!(
+            fragment_mesh_path(root, "seamoth.bin"),
+            Some(root.join("fragment-models/seamoth.bin"))
+        );
+        assert!(fragment_mesh_path(root, "sub/seamoth.bin").is_some());
+        for bad in ["", "../secret.bin", "sub/../../secret.bin", "/etc/passwd"] {
+            assert!(fragment_mesh_path(root, bad).is_none(), "{bad}");
+        }
+        let path = std::env::temp_dir().join(format!("atlas-fragment-cap-{}", std::process::id()));
+        std::fs::write(&path, [0u8; 32]).unwrap();
+        assert_eq!(read_capped(&path, 32).map(|b| b.len()), Some(32));
+        assert!(read_capped(&path, 31).is_none());
+        let stamp = file_stamp(&path);
+        assert!(stamp.is_some());
+        std::fs::write(&path, [0u8; 48]).unwrap();
+        assert_ne!(file_stamp(&path), stamp);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(file_stamp(&path), None);
     }
     #[test]
     fn fragment_index_lists_every_variant_including_omitted() {

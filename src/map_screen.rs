@@ -105,7 +105,9 @@ pub(crate) struct Atlas {
     pub(crate) loaded_indices: BTreeMap<String, Vec<usize>>,
     pub(crate) save_regular_indices: Vec<usize>,
     pub(crate) save_entity_indices: Vec<Option<usize>>,
-    pub(crate) save_marker_colors: Vec<Color32>,
+    /// Marker kind per saved object; the colour is resolved at draw
+    /// time so a theme change cannot leave stale baked colours.
+    pub(crate) save_marker_kinds: Vec<Kind>,
     pub(crate) save_object_layers: Vec<MapLayer>,
     pub(crate) save_slot_layers: Vec<MapLayer>,
     pub(crate) loaded_name_mode: u8,
@@ -140,7 +142,9 @@ pub(crate) struct Atlas {
     pub(crate) trim_map_edge: bool,
     pub(crate) smooth_edges: bool,
     pub(crate) map_render_debug: debug::MapRenderDebug,
-    pub(crate) trim_texture: Option<egui::TextureHandle>,
+    /// Trim mask texture with the background colour baked into it;
+    /// rebuilt when the theme colour changes.
+    pub(crate) trim_texture: Option<(Color32, egui::TextureHandle)>,
     pub(crate) render_floating_island: bool,
     pub(crate) floating_island_bounds: Option<[f32; 4]>,
     pub(crate) alternate_surface: Option<maps::MapView>,
@@ -576,7 +580,7 @@ impl Atlas {
             loaded_indices: BTreeMap::new(),
             save_regular_indices: Vec::new(),
             save_entity_indices: Vec::new(),
-            save_marker_colors: Vec::new(),
+            save_marker_kinds: Vec::new(),
             save_object_layers: Vec::new(),
             save_slot_layers: Vec::new(),
             loaded_name_mode: 0,
@@ -721,7 +725,7 @@ impl Atlas {
         self.loaded_indices.clear();
         self.save_regular_indices.clear();
         self.save_entity_indices.clear();
-        self.save_marker_colors.clear();
+        self.save_marker_kinds.clear();
         self.save_object_layers.clear();
         self.save_slot_layers.clear();
         // Class-ID lookup avoids a full prefab catalog scan for every saved object.
@@ -755,13 +759,13 @@ impl Atlas {
                     Some("Time capsule") => Kind::TimeCapsule,
                     _ => Kind::Other,
                 };
-                self.save_marker_colors.push(kind_color(if capsule {
+                self.save_marker_kinds.push(if capsule {
                     Kind::TimeCapsule
                 } else {
                     entity_index
                         .map(|i| kind(&self.meta.types[i]))
                         .unwrap_or(fallback)
-                }));
+                });
                 if object["category"].as_str() != Some("Loaded Slots") && !capsule {
                     self.save_regular_indices.push(i);
                     continue;
@@ -1136,7 +1140,12 @@ impl Atlas {
     /// inside: drawn over the terrain raster/textures for Trim Map
     /// Edge, under borders and markers.
     pub(crate) fn trim_mask_texture(&mut self, ctx: &egui::Context) -> egui::TextureId {
-        if self.trim_texture.is_none() {
+        let background = crate::ui_polish::TEXT_EDIT_FILL();
+        if self
+            .trim_texture
+            .as_ref()
+            .is_none_or(|(color, _)| *color != background)
+        {
             let inside = maps::trim_inside(&self.meta, &self.map_biomes);
             let mut pixels = Vec::with_capacity(self.meta.width * self.meta.height);
             for y in (0..self.meta.height).rev() {
@@ -1145,22 +1154,25 @@ impl Atlas {
                         if inside.get(y * self.meta.width + x).copied().unwrap_or(true) {
                             Color32::TRANSPARENT
                         } else {
-                            crate::ui_polish::TEXT_EDIT_FILL()
+                            background
                         },
                     );
                 }
             }
-            self.trim_texture = Some(ctx.load_texture(
-                "Trim Map Edge",
-                egui::ColorImage::new([self.meta.width, self.meta.height], pixels),
-                if self.smooth_edges {
-                    egui::TextureOptions::LINEAR
-                } else {
-                    egui::TextureOptions::NEAREST
-                },
+            self.trim_texture = Some((
+                background,
+                ctx.load_texture(
+                    "Trim Map Edge",
+                    egui::ColorImage::new([self.meta.width, self.meta.height], pixels),
+                    if self.smooth_edges {
+                        egui::TextureOptions::LINEAR
+                    } else {
+                        egui::TextureOptions::NEAREST
+                    },
+                ),
             ));
         }
-        self.trim_texture.as_ref().unwrap().id()
+        self.trim_texture.as_ref().unwrap().1.id()
     }
     pub(crate) fn highlight_texture(
         &self,
@@ -1273,18 +1285,22 @@ impl Atlas {
             ui.make_persistent_id((scope, category)),
             open,
         );
+        let searching =
+            scope == "objects" && !crate::ui_polish::normalised_query(&self.search).is_empty();
         if scope == "objects" {
             // Search force-opens matching categories and restores the
             // pre-search state when cleared; Expand/Collapse all sets
-            // every category for one frame.
+            // every category for one frame, but is disabled while
+            // searching so it cannot fight the restore.
             let key = category.label().to_owned();
-            if let Some(expand) = self.object_categories_expand {
-                state.set_open(expand);
-            } else if !crate::ui_polish::normalised_query(&self.search).is_empty() {
+            if searching {
                 self.object_category_saved_open
                     .entry(key)
                     .or_insert_with(|| state.is_open());
                 state.set_open(true);
+            } else if let Some(expand) = self.object_categories_expand {
+                state.set_open(expand);
+                self.object_category_saved_open.remove(&key);
             } else if let Some(previous) = self.object_category_saved_open.remove(&key) {
                 state.set_open(previous);
             }
@@ -1312,7 +1328,9 @@ impl Atlas {
                 self.dirty = true;
             }
         });
-        if clicked {
+        // While searching the category is forced open; a header
+        // click must not toggle the state that will be restored.
+        if clicked && !searching {
             header.toggle();
         }
         header.body(|ui| {

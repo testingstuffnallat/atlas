@@ -16,9 +16,17 @@ pub(crate) fn derive_map_layer(
         MapLayer::from_index(biome_step.index().clamp(1, 5)).unwrap_or(MapLayer::Surface)
     }
 }
-/// Fixed footer height below the 2D map: counts row plus detail-tile
-/// and terrain-texture status lines, in every toggle state.
-const MAP_STATUS_RESERVE: f32 = 68.0;
+/// Footer height below the 2D map: counts row (with its Export
+/// button) plus detail-tile and terrain-texture status lines, in
+/// every toggle state. Derived from the current text size so the
+/// lines are neither clipped at large text nor waste space at
+/// small text; constant for a given text size, so toggling terrain
+/// textures or LOD never shrinks or shifts the map viewport.
+fn map_status_reserve(ui: &egui::Ui) -> f32 {
+    let body = ui.text_style_height(&egui::TextStyle::Body);
+    let small = ui.text_style_height(&egui::TextStyle::Small);
+    crate::ui_polish::row_height(ui).max(small) + body * 2.0 + ui.spacing().item_spacing.y * 3.0
+}
 
 impl Atlas {
     pub(crate) fn interface(&mut self, ctx: &egui::Context) {
@@ -496,7 +504,7 @@ impl Atlas {
                                 crate::ui_polish::search_field(ui, &mut self.search, "Search objects…");
                                 let query = crate::ui_polish::normalised_query(&self.search);
                                 let mut expand_all = None;
-                                crate::ui_polish::expand_collapse_all(ui, &mut expand_all);
+                                crate::ui_polish::expand_collapse_all_enabled(ui, &mut expand_all, query.is_empty());
                                 if expand_all.is_some() {
                                     self.object_categories_expand = expand_all;
                                 }
@@ -801,12 +809,11 @@ impl Atlas {
             ui.scope(|ui| {
                 // Reserve room for every status line below the map, not
                 // just the counts row: detail-tile and terrain-texture
-                // lines used to fall below the panel and never show. The
-                // reserve is constant so toggling terrain textures or LOD
-                // never shrinks or shifts the map viewport.
-                let status_reserve = MAP_STATUS_RESERVE;
+                // lines used to fall below the panel and never show.
+                let status_reserve = map_status_reserve(ui);
+                let map_size = ui.available_size() - Vec2::new(0.0, status_reserve);
                 let (response, painter) = ui.allocate_painter(
-                    ui.available_size() - Vec2::new(0.0, status_reserve),
+                    Vec2::new(map_size.x.max(0.0), map_size.y.max(0.0)),
                     egui::Sense::click_and_drag(),
                 );
                 let rect = response.rect;
@@ -1126,11 +1133,12 @@ impl Atlas {
                                 nearest = Some((d, Pick::SaveObject(i)));
                             }
                         }
-                        let color = self
-                            .save_marker_colors
-                            .get(i)
-                            .copied()
-                            .unwrap_or_else(|| kind_color(Kind::Other));
+                        let color = kind_color(
+                            self.save_marker_kinds
+                                .get(i)
+                                .copied()
+                                .unwrap_or(Kind::Other),
+                        );
                         // Thin dense saved clouds too, while hit-testing every raw marker above.
                         if self.group_markers
                             && !matches!(semantic_kind, "Player" | "Vehicle")
@@ -1521,8 +1529,9 @@ impl Atlas {
 
 #[cfg(test)]
 mod tests {
-    use super::derive_map_layer;
+    use super::{derive_map_layer, map_status_reserve};
     use crate::MapLayer;
+    use eframe::egui;
 
     #[test]
     fn biome_mode_clamps_step_into_dataset_layers() {
@@ -1559,5 +1568,25 @@ mod tests {
             derive_map_layer(true, MapLayer::Surface, 0, 0),
             MapLayer::HeightSlice
         );
+    }
+    #[test]
+    fn map_status_reserve_scales_with_text_size() {
+        let reserve_at = |text_size: f32| {
+            let ctx = egui::Context::default();
+            crate::apply_atlas_theme(&ctx, text_size);
+            let mut reserve = 0.0;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    reserve = map_status_reserve(ui);
+                });
+            });
+            reserve
+        };
+        let small = reserve_at(14.0);
+        let large = reserve_at(26.0);
+        assert!(large > small, "{small} -> {large}");
+        // Three status lines plus spacing at the largest text size
+        // need far more than the old fixed 68px reserve.
+        assert!(large > 68.0, "{large}");
     }
 }

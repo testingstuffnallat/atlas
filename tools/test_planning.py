@@ -30,7 +30,7 @@ class PlanningExtractionTests(unittest.TestCase):
                 "public const float kDayLengthSeconds = 100f;", encoding="utf-8"
             )
             (dump / "PDAData.txt").write_text(
-                "\tList`1 defaultTech\n\t\tArray Array\n\t\t\t\tSInt32 data = 1\n\tList`1 scanner\n\t\tArray Array\n\t\t\t[0]\n\t\t\t\tSInt32 key = 3\n\t\t\t\tSInt32 blueprint = 2\n\t\t\t\tSInt32 totalFragments = 5\n\t\t\t\tfloat scanTime = 7\n\t\t\t\tbool isFragment = True\n",
+                "\tList`1 defaultTech\n\t\tArray Array\n\t\t\t\tSInt32 data = 1\n\tList`1 scanner\n\t\tArray Array\n\t\t\t[0]\n\t\t\t\tSInt32 key = 3\n\t\t\t\tSInt32 blueprint = 2\n\t\t\t\tSInt32 totalFragments = 5\n\t\t\t\tfloat scanTime = 7\n\t\t\t\tbool isFragment = True\r\n",
                 encoding="utf-8",
             )
             (dump / "MapRoomFunctionality.txt").write_text(
@@ -56,6 +56,28 @@ class PlanningExtractionTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            (root / "events.json").write_text(
+                json.dumps(
+                    {
+                        "events": [
+                            {
+                                "id": "Goal",
+                                "title": "Goal",
+                                "blueprint_unlocks": [
+                                    {"tech": "Ore", "mode": 1},
+                                    {"tech": "Ore", "mode": 1},
+                                    {"tech": "Missing", "mode": 1},
+                                ],
+                                "effects": [
+                                    "Make blueprint available: Ore.",
+                                    "Add scanner blueprint progress/unlockable: Test component.",
+                                ],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
             result = extract(
                 evidence, dump, root / "language.json", root / "planning.json", root
             )
@@ -69,6 +91,15 @@ class PlanningExtractionTests(unittest.TestCase):
                 {"kind": "scan", "tech": "Fragment", "count": 5, "seconds": 7, "is_fragment": True},
             )
             self.assertEqual(result["blueprints"]["Part"][1]["source"], "databox")
+            self.assertEqual(
+                [r for r in result["blueprints"]["Ore"] if r["kind"] == "event"],
+                [{"kind": "event", "id": "Goal", "name": "Goal", "mode": 1}],
+            )
+            self.assertEqual(
+                [r for r in result["blueprints"]["Part"] if r["kind"] == "event"],
+                [{"kind": "event", "id": "Goal", "name": "Goal", "mode": 0}],
+            )
+            self.assertNotIn("Missing", result["blueprints"])
             self.assertEqual(result["fuels"]["bioreactor"]["Fuel"], 123)
             self.assertIsNone(result["day"]["sunrise"])
             self.assertEqual(result["temperature"]["biomes"], {})

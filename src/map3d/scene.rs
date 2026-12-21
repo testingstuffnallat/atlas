@@ -142,7 +142,7 @@ impl Scene {
                 }
                 scene.point(
                     p,
-                    a.save_marker_colors[i],
+                    kind_color(a.save_marker_kinds[i]),
                     if matches!(k, "Player" | "Vehicle" | "Lifepod") {
                         -12.0
                     } else {

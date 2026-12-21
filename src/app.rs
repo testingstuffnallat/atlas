@@ -1374,6 +1374,13 @@ impl DistributionApp {
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Web Map")
                                 .on_hover_text("Serve the 2D map in your browser from the imported map data, on this computer only. No terrain textures, object models or save data.");
+                            // A dead accept loop must not leave a live-looking URL behind.
+                            let web_map_failure =
+                                self.web_map.as_ref().and_then(|server| server.failure());
+                            if let Some(failure) = web_map_failure {
+                                self.web_map = None;
+                                self.debug_status = format!("Web map stopped: {failure}");
+                            }
                             if self.web_map.is_none() {
                                 if ui.button("Start Web Map").clicked() {
                                     match crate::web_map::Server::start() {
@@ -1582,11 +1589,12 @@ impl DistributionApp {
 }
 impl eframe::App for DistributionApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        // Atlas has one colour scheme. Never follow the OS light/dark
-        // setting: in macOS Light mode egui would otherwise swap to its
-        // light style, leaving bright panels and black text mixed with
-        // Atlas's dark blue panels.
-        if ctx.theme() != egui::Theme::Dark {
+        // Never follow the OS light/dark setting: egui would otherwise
+        // swap to its own style for the system appearance, mixing its
+        // palette with the selected Atlas theme. Reapply only when the
+        // context theme disagrees with the selected palette, so a
+        // chosen Light theme is not reapplied on every frame.
+        if theme_needs_reapply(ctx) {
             apply_atlas_theme(ctx, self.text_size);
         }
         #[cfg(all(debug_assertions, feature = "game-data-tests"))]
@@ -2021,12 +2029,13 @@ pub(crate) fn atlas_visuals() -> egui::Visuals {
     visuals.indent_has_left_vline = false;
     visuals
 }
-/// Pin the Atlas scheme regardless of the OS appearance, and set the
-/// shared text scale and base spacing. The theme preference is forced
-/// to dark (not `System`), and both style slots get the full Atlas
-/// theme so no path can surface egui's light palette or grey defaults.
-/// Base item spacing lives here, so the whole app has one density
-/// from startup instead of changing when map data loads.
+/// Pin the selected Atlas scheme regardless of the OS appearance,
+/// and set the shared text scale and base spacing. The theme
+/// preference is forced to the palette's dark/light variant (not
+/// `System`), and both style slots get the full Atlas theme so no
+/// path can surface egui's own palette or grey defaults. Base item
+/// spacing lives here, so the whole app has one density from
+/// startup instead of changing when map data loads.
 pub(crate) fn apply_theme(
     ctx: &egui::Context,
     text_size: f32,
@@ -2036,12 +2045,21 @@ pub(crate) fn apply_theme(
     crate::ui_polish::set_palette(theme, dark);
     apply_atlas_theme(ctx, text_size);
 }
-pub(crate) fn apply_atlas_theme(ctx: &egui::Context, text_size: f32) {
-    ctx.set_theme(if crate::ui_polish::current_palette().dark {
+/// The egui theme matching the selected palette variant.
+fn palette_theme() -> egui::Theme {
+    if crate::ui_polish::current_palette().dark {
         egui::Theme::Dark
     } else {
         egui::Theme::Light
-    });
+    }
+}
+/// True when something (the OS appearance, a `System` preference)
+/// moved the context away from the selected palette variant.
+fn theme_needs_reapply(ctx: &egui::Context) -> bool {
+    ctx.theme() != palette_theme()
+}
+pub(crate) fn apply_atlas_theme(ctx: &egui::Context, text_size: f32) {
+    ctx.set_theme(palette_theme());
     ctx.all_styles_mut(|style| {
         style.visuals = atlas_visuals();
         style.spacing.item_spacing = crate::ui_polish::ITEM_SPACING;
@@ -2065,7 +2083,21 @@ pub(crate) fn apply_atlas_theme(ctx: &egui::Context, text_size: f32) {
 mod game_parity_tests {
     use super::*;
     #[test]
+    fn light_theme_is_not_reapplied_every_frame() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx, 18.0, crate::ui_polish::ThemeName::Atlas, false);
+        assert_eq!(ctx.theme(), egui::Theme::Light);
+        // The per-frame guard must accept the chosen Light variant,
+        // and still catch a context moved to the other variant.
+        assert!(!theme_needs_reapply(&ctx));
+        ctx.set_theme(egui::Theme::Dark);
+        assert!(theme_needs_reapply(&ctx));
+        apply_theme(&ctx, 18.0, crate::ui_polish::ThemeName::Atlas, true);
+        assert!(!theme_needs_reapply(&ctx));
+    }
+    #[test]
     fn atlas_theme_stays_dark_when_the_system_prefers_light() {
+        crate::ui_polish::set_palette(crate::ui_polish::ThemeName::Atlas, true);
         let ctx = egui::Context::default();
         // Simulate macOS Light mode: system theme light, preference System.
         let light_input = || egui::RawInput {

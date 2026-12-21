@@ -36,13 +36,26 @@ impl Dashboard {
             ui.checkbox(&mut self.include_unknown,"Include Unverified Entries").on_hover_text("Includes database records without a recovered unlock route or active crafting recipe. Some may be unused.");
         }
         let group = self.completion_group.clone();
+        // Save membership sets built once, instead of a linear scan
+        // of the save arrays for every row on every frame.
+        let save_set = |key: &str| -> std::collections::HashSet<String> {
+            save.and_then(|s| s[key].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_lowercase)
+                .collect()
+        };
+        let encyclopedia = save_set("encyclopedia");
+        let completed = save_set("completed_goals");
+        let pda_log = save_set("pda_log");
+        let known_ids = crate::planning::Data::known_ids(save);
         let mut rows = Vec::new();
         match group.as_str() {
             "PDA Entries" => {
                 for e in &data.entries {
                     let id = label(e, "id");
-                    let recorded =
-                        save.is_some_and(|s| crate::saves::contains(s, "encyclopedia", &id));
+                    let recorded = encyclopedia.contains(&id.to_lowercase());
                     if !self.include_unknown && !recorded && !data.acquisition.contains(&id) {
                         continue;
                     }
@@ -61,7 +74,7 @@ impl Dashboard {
                         obtained: if data.default_entries.contains(&id) {
                             Some(true)
                         } else {
-                            save.map(|s| crate::saves::contains(s, "encyclopedia", &id))
+                            save.map(|_| recorded)
                         },
                         position: None,
                         tech: None,
@@ -83,7 +96,7 @@ impl Dashboard {
                         id: format!("blueprint:{tech}"),
                         title: rules.name(tech).into(),
                         category: "Blueprints".into(),
-                        obtained: if rules.known(save, tech) {
+                        obtained: if rules.known_with(&known_ids, tech) {
                             Some(true)
                         } else {
                             save.map(|_| false)
@@ -105,15 +118,11 @@ impl Dashboard {
                         id: format!("event:{id}"),
                         title: label(e, "title"),
                         category: category.clone(),
-                        obtained: save.map(|s| {
-                            (category != "Radio"
-                                && crate::saves::contains(s, "completed_goals", &id))
-                                || crate::saves::contains(
-                                    s,
-                                    "completed_goals",
-                                    &format!("OnPlay{id}"),
-                                )
-                                || crate::saves::contains(s, "pda_log", &id)
+                        obtained: save.map(|_| {
+                            let lower = id.to_lowercase();
+                            (category != "Radio" && completed.contains(&lower))
+                                || completed.contains(&format!("onplay{lower}"))
+                                || pda_log.contains(&lower)
                         }),
                         position: None,
                         tech: None,
@@ -128,7 +137,7 @@ impl Dashboard {
                     let log = site["properties"]["Story log key"].as_str();
                     let obtained = if kind == "PDA" {
                         save.zip(log)
-                            .map(|(s, key)| crate::saves::contains(s, "pda_log", key))
+                            .map(|(_, key)| pda_log.contains(&key.to_lowercase()))
                     } else {
                         None
                     };
@@ -200,9 +209,10 @@ impl Dashboard {
         let mut shown = 0usize;
         for row in rows {
             if (!self.only_missing || !(row.obtained == Some(true) || row.manual))
-                && format!("{} {}", row.title, row.category)
-                    .to_lowercase()
-                    .contains(&query)
+                && (query.is_empty()
+                    || format!("{} {}", row.title, row.category)
+                        .to_lowercase()
+                        .contains(&query))
             {
                 shown += 1;
                 categories
@@ -212,7 +222,7 @@ impl Dashboard {
             }
         }
         for rows in categories.values_mut() {
-            rows.sort_by_key(|a| a.title.to_lowercase());
+            rows.sort_by_cached_key(|a| a.title.to_lowercase());
         }
         ui.horizontal(|ui| {
             ui.weak(format!(
@@ -225,7 +235,7 @@ impl Dashboard {
         // matching groups are forced open; the closed set is untouched,
         // so clearing the search restores the previous state exactly.
         let mut expand_all = None;
-        crate::ui_polish::expand_collapse_all(ui, &mut expand_all);
+        crate::ui_polish::expand_collapse_all_enabled(ui, &mut expand_all, !searching);
         if let Some(open) = expand_all {
             for category in categories.keys() {
                 let key = format!("{group}|{category}");

@@ -446,12 +446,14 @@ class ColdSetupPrerequisites(unittest.TestCase):
             self.assertIn("encyclopedia-prefab-data.json", supplies)
             self.assertIn("planning.json", supplies)
 
-    def test_setup_nodes_fragment_models_wait_for_map_and_planning(self):
+    def test_setup_nodes_fragment_models_join_map_and_planning(self):
         with tempfile.TemporaryDirectory() as temp:
             worker, _calls = self.worker(Path(temp))
             nodes = worker._setup_nodes({"planning", "fragment-models"}, lambda: None)
             node = next(n for n in nodes if n[0] == "fragment-models")
-            self.assertEqual(node[1], ["map", "planning"])
+            self.assertEqual(node[1], [])
+            self.assertEqual(node[2], {"fragment-models": ["map", "planning"]})
             nodes = worker._setup_nodes({"fragment-models"}, lambda: None)
             node = next(n for n in nodes if n[0] == "fragment-models")
-            self.assertEqual(node[1], ["map"])
+            self.assertEqual(node[1], [])
+            self.assertEqual(node[2], {"fragment-models": ["map"]})

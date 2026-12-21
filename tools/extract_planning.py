@@ -10,6 +10,12 @@ from extract_recipes import jsonc
 from import_status import status
 
 
+def parse_bool(value):
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().casefold() in ("true", "1", "yes")
+
+
 def curve(text, field):
     return depth_curve(
         [text.replace("AnimationCurve " + field + "\n", "AnimationCurve depthCurve\n")]
@@ -65,8 +71,10 @@ def extract(evidence, dump, language, output, context=None):
     routes = {}
 
     def add(target, route):
-        if target and target != "None":
-            routes.setdefault(target, []).append(route)
+        if target and target != "None" and target in enum.values():
+            existing = routes.setdefault(target, [])
+            if route not in existing:
+                existing.append(route)
 
     for scan in scanner_records(pda):
         add(
@@ -76,7 +84,7 @@ def extract(evidence, dump, language, output, context=None):
                 tech=tech(scan.get("key", 0)),
                 count=int(scan.get("totalFragments", 1)),
                 seconds=float(scan.get("scanTime", 0)),
-                is_fragment=str(scan.get("isFragment", "")).lower() == "true",
+                is_fragment=parse_bool(scan.get("isFragment", "")),
             ),
         )
     for block in re.split(r"^\t{3}\[\d+\]\n", section("analysisTech"), flags=re.M)[1:]:
@@ -102,46 +110,86 @@ def extract(evidence, dump, language, output, context=None):
     if context:
         sites = context / "overlay-sites.json"
         if sites.is_file():
-            for site in json.loads(sites.read_text(encoding="utf-8-sig")).get(
-                "sites", []
-            ):
-                if site.get("kind") == "DataBox":
+            context_document = json.loads(sites.read_text(encoding="utf-8-sig"))
+            for site in context_document.get("sites", []) if isinstance(context_document, dict) else []:
+                if not isinstance(site, dict) or site.get("kind") != "DataBox":
+                    continue
+                properties = site.get("properties")
+                target = properties.get("TechType") if isinstance(properties, dict) else None
+                if target in enum.values() and site.get("id") is not None:
                     add(
-                        site.get("properties", {}).get("TechType"),
+                        target,
                         dict(
                             kind="location",
                             source="databox",
                             id=site["id"],
-                            name=site["name"],
-                            position=site["position_xyz"],
+                            name=site.get("name"),
+                            position=site.get("position_xyz"),
                         ),
                     )
         events = context / "events.json"
         if events.is_file():
-            for event in json.loads(events.read_text(encoding="utf-8-sig")).get(
-                "events", []
-            ):
-                for unlock in event.get("blueprint_unlocks", []):
+            context_document = json.loads(events.read_text(encoding="utf-8-sig"))
+            # Effect text embeds the localized item name; invert the
+            # language table, dropping ambiguous localized names.
+            localized = {}
+            ambiguous = set()
+            for tech_name in enum.values():
+                label = lang.get(tech_name, tech_name)
+                if label in localized and localized[label] != tech_name:
+                    ambiguous.add(label)
+                localized.setdefault(label, tech_name)
+                localized.setdefault(tech_name, tech_name)
+            for label in ambiguous:
+                localized.pop(label, None)
+            for event in context_document.get("events", []) if isinstance(context_document, dict) else []:
+                if not isinstance(event, dict) or not event.get("id"):
+                    continue
+                structured_techs = set()
+                unlocks = event.get("blueprint_unlocks")
+                for unlock in unlocks if isinstance(unlocks, list) else []:
+                    if not isinstance(unlock, dict):
+                        continue
+                    target = unlock.get("tech")
+                    mode = unlock.get("mode")
+                    if target not in enum.values():
+                        continue
+                    if isinstance(mode, bool) or not isinstance(mode, int):
+                        mode = None
+                    structured_techs.add(target)
                     add(
-                        unlock.get("tech"),
+                        target,
                         dict(
                             kind="event",
                             id=event["id"],
-                            name=event["title"],
-                            mode=unlock.get("mode"),
+                            name=event.get("title"),
+                            mode=mode,
                         ),
                     )
-                for effect in (
-                    [] if event.get("blueprint_unlocks") else event.get("effects", [])
-                ):
+                # Parse effect text too: a structured unlock for one
+                # tech must not suppress a second unlock that only
+                # exists in the effect text. The same tech described
+                # by both sources is one route, kept structured.
+                effects = event.get("effects")
+                for effect in effects if isinstance(effects, list) else []:
+                    if not isinstance(effect, str):
+                        continue
                     target = re.fullmatch(
-                        r"(?:Make blueprint available|Add scanner blueprint progress/unlockable): (.+)\.",
+                        r"(Make blueprint available|Add scanner blueprint progress/unlockable): (.+)\.",
                         effect,
                     )
-                    if target and target[1] in enum.values():
+                    if not target:
+                        continue
+                    tech_name = localized.get(target[2])
+                    if tech_name and tech_name not in structured_techs:
                         add(
-                            target[1],
-                            dict(kind="event", id=event["id"], name=event["title"]),
+                            tech_name,
+                            dict(
+                                kind="event",
+                                id=event["id"],
+                                name=event.get("title"),
+                                mode=1 if target[1].startswith("Make") else 0,
+                            ),
                         )
     scanner = code("MapRoomFunctionality")
     match = re.search(

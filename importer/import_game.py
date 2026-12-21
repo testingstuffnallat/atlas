@@ -655,6 +655,92 @@ def validate_reference_data(data):
         raise ValueError("Invalid encyclopedia details format")
 
 
+def validate_fragment_models(data):
+    """Validate fragment index/mesh/sidecar integrity and provenance.
+
+    A retained fragment dataset whose planning/metadata/catalog
+    inputs have since changed is stale: fail the publish with a
+    reimport instruction instead of silently keeping old unlocks
+    and variants. Datasets without provenance (older imports) are
+    checked for integrity only.
+    """
+    folder = data / "fragment-models"
+    index_path = folder / "index.json"
+    if not index_path.is_file():
+        return
+    doc = json.loads(index_path.read_text(encoding="utf-8-sig"))
+    if (
+        not isinstance(doc, dict)
+        or doc.get("schema_version") != 1
+        or not isinstance(doc.get("models"), list)
+        or not doc["models"]
+        or not isinstance(doc.get("omitted"), list)
+    ):
+        raise ValueError("Invalid fragment model index")
+    seen = set()
+    for model in doc["models"]:
+        if not isinstance(model, dict):
+            raise ValueError("Invalid fragment model record")
+        mesh_name = model.get("mesh")
+        if (
+            not isinstance(mesh_name, str)
+            or Path(mesh_name).name != mesh_name
+            or mesh_name in seen
+        ):
+            raise ValueError("Invalid or duplicate fragment mesh name")
+        seen.add(mesh_name)
+        mesh = folder / mesh_name
+        if not mesh.is_file() or mesh.is_symlink():
+            raise ValueError("Missing fragment mesh " + mesh_name)
+        raw = mesh.read_bytes()[:40]
+        if len(raw) < 40 or raw[:8] != b"ATLAS3D1":
+            raise ValueError("Invalid fragment mesh " + mesh_name)
+        vertices, indices = struct.unpack_from("<II", raw, 8)
+        if (
+            not vertices
+            or not indices
+            or indices % 3
+            or mesh.stat().st_size != 40 + vertices * 24 + indices * 4
+            or model.get("vertices") != vertices
+            or model.get("triangles") != indices // 3
+        ):
+            raise ValueError("Fragment mesh does not match its index " + mesh_name)
+        sidecar_path = folder / "textures" / (Path(mesh_name).stem + ".json")
+        if not sidecar_path.is_file() or sidecar_path.is_symlink():
+            raise ValueError("Missing fragment texture sidecar " + mesh_name)
+        sidecar = json.loads(sidecar_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(sidecar, dict) or sidecar.get("mesh_sha256") != hashlib.sha256(
+            mesh.read_bytes()
+        ).hexdigest():
+            raise ValueError("Fragment textures do not match geometry " + mesh_name)
+        uv_name = sidecar.get("uv_file")
+        if not isinstance(uv_name, str) or Path(uv_name).name != uv_name:
+            raise ValueError("Invalid fragment UV file " + mesh_name)
+        uv_path = folder / "textures" / uv_name
+        if not uv_path.is_file() or uv_path.stat().st_size != indices * 2 * 4:
+            raise ValueError("Fragment UVs do not match geometry " + mesh_name)
+    provenance = doc.get("provenance")
+    inputs = provenance.get("inputs") if isinstance(provenance, dict) else None
+    if isinstance(inputs, dict):
+        for name in ("planning.json", "metadata.json", "catalog.json"):
+            expected = inputs.get(name)
+            if expected is None:
+                continue
+            path = data / name
+            actual = (
+                hashlib.sha256(path.read_bytes()).hexdigest()
+                if path.is_file()
+                else None
+            )
+            if actual != expected:
+                raise ValueError(
+                    "Fragment models are stale because "
+                    + name
+                    + " changed; reimport Fragment Models with the "
+                    "sections that produced it"
+                )
+
+
 def validate_base_planner(data):
     """Validate every independently owned planner model/media reference before swap."""
     doc = json.loads((data / "base-planner.json").read_text(encoding="utf-8-sig"))
@@ -3368,6 +3454,7 @@ class Importer:
             "manifest.json",
             "events.json",
         ),
+        "fragment-models": ("metadata.json", "catalog.json", "planning.json"),
     }
 
     # Catalog prerequisites that must be present after a join. Other
@@ -3375,6 +3462,7 @@ class Importer:
     # degrade cleanly when the producing section was not selected.
     _JOIN_REQUIRED = {
         "field-guide": ("encyclopedia-prefab-data.json", "planning.json"),
+        "fragment-models": ("metadata.json", "catalog.json"),
     }
 
     def _await_dependencies(self, join):
@@ -3506,6 +3594,7 @@ class Importer:
             )
         owned = [name for part in parts for name in part["files"]]
         ids = {p["key"] for p in parts}
+        local.current_ids = ids
         # Rasterization produces the internal mesh even when the 3D world viewer
         # is unavailable. Include these outputs before checking texture inputs.
         if "terrain" in ids:
@@ -3540,6 +3629,7 @@ class Importer:
             "recipes.json",
             "events.json",
             "planning.json",
+            "catalog.json",
         ]
         if any(p["group"] == "Map" for p in parts) and key not in (
             "terrain-colours",
@@ -3943,6 +4033,14 @@ class Importer:
             validators.append(
                 ("base planner", lambda: validate_base_planner(ready))
             )
+        if (ready / "fragment-models/index.json").is_file() and any(
+            job["ids"] & {"fragment-models", "planning"}
+            or any(p["group"] == "Map" for p in job["parts"])
+            for job in jobs
+        ):
+            validators.append(
+                ("fragment models", lambda: validate_fragment_models(ready))
+            )
         if len(validators) <= 1:
             for _, validate in validators:
                 validate()
@@ -4302,7 +4400,10 @@ class Importer:
         joins on encyclopedia prefab data, crafting icons and Below
         Zero events before prefab/assembly work. Base/object models
         read published metadata/objects/catalog, so they start after
-        the map. Unselected dependencies fall back to the previously
+        the map. Fragment models start schema/EntTech work with the
+        map and join on map/planning before reading their seeded
+        metadata/catalog/planning snapshot. Unselected dependencies
+        fall back to the previously
         published dataset, exactly as the serial order did.
         """
         events_key = None
@@ -4452,14 +4553,15 @@ class Importer:
             if key in present:
                 nodes.append((key, ["map"], {}, addon(key, supplied_by=("map",))))
         if "fragment-models" in present:
-            # Reads published metadata/catalog, plus planning.json scan
-            # routes when planning is part of this setup; without it the
-            # extractor falls back to the catalog Fragment kind.
+            # Schema/EntTech work is game-only and starts with the
+            # map; the extractor joins on map/planning, then reads a
+            # metadata/catalog/planning snapshot seeded under the
+            # publish lock, never the live published tree.
             nodes.append(
                 (
                     "fragment-models",
-                    deps("map", "planning"),
-                    {},
+                    [],
+                    {"fragment-models": deps("map", "planning")},
                     addon(
                         "fragment-models",
                         supplied_by=deps("map", "planning"),
@@ -5192,12 +5294,36 @@ class Importer:
             "-g",
             "none",
         )
+        self._await_dependencies("fragment-models")
+        # Consistent snapshot under the publish lock: sibling sections
+        # may swap the whole output tree, and the extractor must not
+        # read a mixed old/new planning+metadata+catalog set from it.
+        with self.__dict__.setdefault("_publish_lock", threading.Lock()):
+            current = getattr(
+                self.__dict__.setdefault("_local", threading.local()),
+                "current_ids",
+                set(),
+            )
+            generated = set()
+            if "planning" in current:
+                generated.add("planning.json")
+            if current & {"world", "map"}:
+                generated.update(("metadata.json", "catalog.json"))
+            for name in ("metadata.json", "catalog.json", "planning.json"):
+                if name in generated:
+                    continue
+                source = self.output / name
+                target = self.build / "data" / name
+                if source.is_file():
+                    sections.copy_file(source, target)
+                elif target.exists():
+                    target.unlink()
         self.tool(
             "extract_fragment_models.py",
             "--game",
             self.game,
             "--data",
-            self.output,
+            self.build / "data",
             "--output",
             self.build / "data/fragment-models",
             "--work",

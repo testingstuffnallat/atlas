@@ -110,6 +110,7 @@ pub struct Dashboard {
     completion_closed: BTreeSet<String>,
     food_closed: BTreeSet<String>,
     resource_closed: BTreeSet<String>,
+    progression: timeline::Cache,
 }
 impl Default for Dashboard {
     fn default() -> Self {
@@ -155,20 +156,24 @@ impl Default for Dashboard {
             completion_closed: Default::default(),
             food_closed: Default::default(),
             resource_closed: Default::default(),
+            progression: Default::default(),
         }
     }
 }
 impl Dashboard {
     pub fn invalidate(&mut self) {
         self.cache.invalidate();
+        self.progression.invalidate();
         self.icons.clear();
         self.comparison = None;
     }
 
-    /// Open an event in Progression (blueprint cross-link).
+    /// Open an event in Progression (blueprint cross-link). The id
+    /// is normalised and validated against the imported events when
+    /// Progression next renders, since they may not be loaded yet.
     pub fn select_event(&mut self, id: String) {
         self.view = View::Timeline;
-        self.selected = id.strip_prefix("OnPlay").map(str::to_owned).unwrap_or(id);
+        self.selected = id;
         self.search.clear();
         self.event_filter.clear();
     }
@@ -357,38 +362,30 @@ impl Dashboard {
             }
         });
         self.search(ui, "Search resources…");
+        let query = crate::ui_polish::normalised_query(&self.search);
         let rows: Vec<_> = data
             .guide
             .resources
             .iter()
-            .filter(|r| {
+            .enumerate()
+            .filter(|(i, r)| {
                 (self.resource_filter.is_empty()
                     || (self.resource_filter == "supported" && r.category != "unknown")
                     || r.category == self.resource_filter)
-                    && format!(
-                        "{} {} {} {} {}",
-                        r.name,
-                        r.rule,
-                        r.trigger.as_deref().unwrap_or_default(),
-                        r.inputs
-                            .iter()
-                            .map(|l| l.name.as_str())
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                        r.outputs
-                            .iter()
-                            .map(|l| l.name.as_str())
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    )
-                    .to_lowercase()
-                    .contains(&crate::ui_polish::normalised_query(&self.search))
+                    && (query.is_empty()
+                        || data
+                            .resource_search
+                            .get(*i)
+                            .is_some_and(|haystack| haystack.contains(&query)))
             })
+            .map(|(_, r)| r)
             .collect();
         // Group records by category in the filter order, so All and
         // Known Methods read as sections instead of one long list.
         // Groups are collapsible; searching forces matches open
-        // without touching the closed set.
+        // without touching the closed set. One bucketing pass, with
+        // unknown categories kept in first-seen order after the
+        // known ones.
         const CATEGORY_ORDER: [&str; 8] = [
             "grow",
             "regrow",
@@ -399,31 +396,21 @@ impl Dashboard {
             "consumed",
             "unknown",
         ];
-        let mut groups: Vec<(&str, Vec<_>)> = Vec::new();
-        for category in CATEGORY_ORDER {
-            let items: Vec<_> = rows
-                .iter()
-                .filter(|r| r.category == category)
-                .copied()
-                .collect();
-            if !items.is_empty() {
-                groups.push((category, items));
-            }
-        }
+        let mut buckets: Vec<(&str, Vec<_>)> = Vec::new();
         for r in &rows {
-            if !CATEGORY_ORDER.contains(&r.category.as_str())
-                && !groups.iter().any(|(c, _)| *c == r.category)
-            {
-                groups.push((
-                    r.category.as_str(),
-                    rows.iter()
-                        .filter(|item| item.category == r.category)
-                        .copied()
-                        .collect(),
-                ));
+            match buckets.iter_mut().find(|(c, _)| *c == r.category) {
+                Some((_, items)) => items.push(*r),
+                None => buckets.push((r.category.as_str(), vec![*r])),
             }
         }
-        let searching = !crate::ui_polish::normalised_query(&self.search).is_empty();
+        buckets.sort_by_key(|(category, _)| {
+            CATEGORY_ORDER
+                .iter()
+                .position(|known| known == category)
+                .unwrap_or(CATEGORY_ORDER.len())
+        });
+        let groups = buckets;
+        let searching = !query.is_empty();
         ui.horizontal(|ui| {
             ui.weak(crate::format::plural(
                 rows.len(),
@@ -431,7 +418,7 @@ impl Dashboard {
                 "matching records",
             ));
             let mut expand_all = None;
-            crate::ui_polish::expand_collapse_all(ui, &mut expand_all);
+            crate::ui_polish::expand_collapse_all_enabled(ui, &mut expand_all, !searching);
             if let Some(open) = expand_all {
                 for (category, _) in &groups {
                     if open {

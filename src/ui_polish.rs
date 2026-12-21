@@ -670,12 +670,23 @@ pub fn group_header_row(ui: &mut egui::Ui, title: &str, count: usize, open: bool
 }
 
 pub fn expand_collapse_all(ui: &mut egui::Ui, open: &mut Option<bool>) {
+    expand_collapse_all_enabled(ui, open, true);
+}
+/// Expand/Collapse All for lists whose groups are forced open
+/// while searching: disabled then, because applying it would
+/// mutate the saved closed set invisibly and only take effect
+/// when the search clears.
+pub fn expand_collapse_all_enabled(ui: &mut egui::Ui, open: &mut Option<bool>, enabled: bool) {
     ui.horizontal(|ui| {
-        if ui.small_button("Expand All").clicked() {
-            *open = Some(true);
-        }
-        if ui.small_button("Collapse All").clicked() {
-            *open = Some(false);
+        for (label, value) in [("Expand All", true), ("Collapse All", false)] {
+            let button = ui.add_enabled(enabled, egui::Button::new(label).small());
+            if enabled {
+                if button.clicked() {
+                    *open = Some(value);
+                }
+            } else {
+                button.on_disabled_hover_text("Clear the search to expand or collapse groups.");
+            }
         }
     });
 }
@@ -1139,6 +1150,16 @@ pub fn section(ui: &mut egui::Ui, title: &str, body: &str) {
         ui.add(egui::Label::new(body).wrap().halign(egui::Align::Min));
     });
 }
+/// Caption background and text from the current palette, so a
+/// Light theme gets a pale caption with dark text instead of dark
+/// text on the old hardcoded dark background.
+fn map_caption_colors() -> (Color32, Color32) {
+    let panel = PANEL_FILL();
+    (
+        Color32::from_rgba_unmultiplied(panel.r(), panel.g(), panel.b(), 205),
+        TEXT(),
+    )
+}
 /// Keep map labels readable against pale sand as well as dark depth shading.
 pub fn map_caption(
     painter: &egui::Painter,
@@ -1147,14 +1168,11 @@ pub fn map_caption(
     text: &str,
     font: egui::FontId,
 ) {
-    let galley = painter.layout_no_wrap(text.into(), font, TEXT());
+    let (background, text_color) = map_caption_colors();
+    let galley = painter.layout_no_wrap(text.into(), font, text_color);
     let rect = anchor.anchor_size(pos, galley.size());
-    painter.rect_filled(
-        rect.expand2(egui::vec2(5., 3.)),
-        3.,
-        Color32::from_rgba_unmultiplied(2, 17, 25, 205),
-    );
-    painter.galley(rect.min, galley, TEXT());
+    painter.rect_filled(rect.expand2(egui::vec2(5., 3.)), 3., background);
+    painter.galley(rect.min, galley, text_color);
 }
 /// X/Z only, no depth/elevation: player-placed markers are map
 /// annotations, not surveyed objects.
@@ -1573,6 +1591,22 @@ mod tests {
             Color32::BLACK
         );
         assert_eq!(ThemeName::from_key("unknown"), ThemeName::Atlas);
+    }
+    #[test]
+    fn map_caption_colors_follow_the_palette() {
+        let luminance = |c: Color32| c.r() as u32 + c.g() as u32 + c.b() as u32;
+        set_palette(ThemeName::Atlas, false);
+        let (background, text) = map_caption_colors();
+        assert!(
+            luminance(background) > luminance(text),
+            "light caption: pale background, dark text"
+        );
+        set_palette(ThemeName::Atlas, true);
+        let (background, text) = map_caption_colors();
+        assert!(
+            luminance(background) < luminance(text),
+            "dark caption: dark background, pale text"
+        );
     }
     #[test]
     fn palette_tokens_are_distinct_and_tints_match() {

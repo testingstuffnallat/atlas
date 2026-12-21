@@ -221,6 +221,39 @@ class EventAudioTests(unittest.TestCase):
             )
             self.assertTrue(all(not kw for _, _, kw in calls))
 
+    def test_bank_ency_vo_attaches_with_exact_priority_and_casefold_kind(self):
+        with tempfile.TemporaryDirectory() as temp:
+            doc = {
+                "events": [
+                    dict(id="CreatureX", category="Story", effects=[]),
+                    dict(id="Ency_CreatureX", category="Story", effects=[]),
+                ]
+            }
+            refs = audio.discover(
+                Path(temp), doc, ["event:/VO/ency_CreatureX", "event:/Music/Theme_Music"]
+            )
+            self.assertEqual(
+                refs["CreatureX"][0]["source_event"], "event:/VO/ency_CreatureX"
+            )
+            self.assertEqual(refs["CreatureX"][0]["kind"], "voice")
+            self.assertTrue(any(e["category"] == "Music" for e in doc["events"]))
+        self.assertEqual(audio.classify_event("event:/ambient/ambient_music_box"), "sound")
+        self.assertEqual(audio.classify_event("event:/voice/Radioactive"), "voice")
+        self.assertEqual(audio.classify_event("event:/sfx/Radioactive"), "sound")
+        self.assertEqual(
+            audio.classify_event("event:/story/sunbeam_shootdown_voice"), "voice"
+        )
+
+    def test_parameter_trials_are_capped_and_tolerate_missing_defaults(self):
+        info = [
+            dict(name=f"p{i}", minimum=0.0, maximum=1.0, default=None, flags=0)
+            for i in range(20)
+        ]
+        trials = audio.parameter_trials(info)
+        self.assertLessEqual(len(trials), audio.MAX_PARAMETER_TRIALS)
+        self.assertEqual(trials[0], {f"p{i}": 0.5 for i in range(20)})
+        self.assertEqual(trials[1], {f"p{i}": 0.0 for i in range(20)})
+
 
 def _pointer(field, pid, kind="FMODAsset"):
     return (

@@ -1,6 +1,6 @@
 """Asset-free tests: fake layouts and cancellation never need copied game data."""
 
-import argparse, importlib.util, json, re, subprocess, sys, tempfile, threading, unittest
+import argparse, hashlib, importlib.util, json, re, struct, subprocess, sys, tempfile, threading, unittest
 from pathlib import Path
 
 MODULE = Path(__file__).resolve().parents[1] / "import_game.py"
@@ -22,6 +22,49 @@ class ImporterTests(unittest.TestCase):
             p = root / name
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_bytes(b"")
+
+    def test_fragment_validator_detects_stale_provenance(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            folder = root / "fragment-models"
+            (folder / "textures").mkdir(parents=True)
+            mesh = (
+                b"ATLAS3D1"
+                + struct.pack("<II6f", 3, 3, 0, 0, 0, 1, 1, 1)
+                + b"\0" * (3 * 24)
+                + struct.pack("<3I", 0, 1, 2)
+            )
+            (folder / "Part.bin").write_bytes(mesh)
+            (folder / "textures/Part.uv.bin").write_bytes(b"\0" * 24)
+            (folder / "textures/Part.json").write_text(
+                json.dumps(
+                    {
+                        "mesh_sha256": hashlib.sha256(mesh).hexdigest(),
+                        "uv_file": "Part.uv.bin",
+                    }
+                )
+            )
+            (root / "planning.json").write_text("{}")
+            (folder / "index.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "models": [
+                            {"mesh": "Part.bin", "vertices": 3, "triangles": 1}
+                        ],
+                        "omitted": [],
+                        "provenance": {
+                            "inputs": {
+                                "planning.json": hashlib.sha256(b"{}").hexdigest()
+                            }
+                        },
+                    }
+                )
+            )
+            module.validate_fragment_models(root)
+            (root / "planning.json").write_text('{"changed": true}')
+            with self.assertRaisesRegex(ValueError, "stale"):
+                module.validate_fragment_models(root)
 
     def test_windows_install_and_data_root_are_normalized(self):
         with tempfile.TemporaryDirectory() as temp:
