@@ -76,6 +76,7 @@ def extract(evidence, dump, language, output, context=None):
                 tech=tech(scan.get("key", 0)),
                 count=int(scan.get("totalFragments", 1)),
                 seconds=float(scan.get("scanTime", 0)),
+                is_fragment=str(scan.get("isFragment", "")).lower() == "true",
             ),
         )
     for block in re.split(r"^\t{3}\[\d+\]\n", section("analysisTech"), flags=re.M)[1:]:
@@ -109,6 +110,7 @@ def extract(evidence, dump, language, output, context=None):
                         site.get("properties", {}).get("TechType"),
                         dict(
                             kind="location",
+                            source="databox",
                             id=site["id"],
                             name=site["name"],
                             position=site["position_xyz"],
@@ -122,7 +124,12 @@ def extract(evidence, dump, language, output, context=None):
                 for unlock in event.get("blueprint_unlocks", []):
                     add(
                         unlock.get("tech"),
-                        dict(kind="event", id=event["id"], name=event["title"]),
+                        dict(
+                            kind="event",
+                            id=event["id"],
+                            name=event["title"],
+                            mode=unlock.get("mode"),
+                        ),
                     )
                 for effect in (
                     [] if event.get("blueprint_unlocks") else event.get("effects", [])
@@ -131,7 +138,7 @@ def extract(evidence, dump, language, output, context=None):
                         r"(?:Make blueprint available|Add scanner blueprint progress/unlockable): (.+)\.",
                         effect,
                     )
-                    if target:
+                    if target and target[1] in enum.values():
                         add(
                             target[1],
                             dict(kind="event", id=event["id"], name=event["title"]),

@@ -98,6 +98,8 @@ def plan(args, profile):
                 )
         if "planning" in ids:
             result += ["extract_planning.py"]
+        if "fragment-models" in ids:
+            result += ["extract_fragment_models.py"]
         if "base-planner" in ids:
             result += ["extract_base_planner.py"]
         if "aurora-models" in ids:
@@ -167,6 +169,8 @@ def plan(args, profile):
             result += addon("audio")
         if "planning" in extra:
             result += addon("planning")
+        if "fragment-models" in extra:
+            result += addon("fragment-models")
         if "field-guide" in extra:
             result += addon("field-guide")
         if "base-planner" in extra:

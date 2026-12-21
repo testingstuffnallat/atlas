@@ -16,6 +16,10 @@ pub(crate) fn derive_map_layer(
         MapLayer::from_index(biome_step.index().clamp(1, 5)).unwrap_or(MapLayer::Surface)
     }
 }
+/// Fixed footer height below the 2D map: counts row plus detail-tile
+/// and terrain-texture status lines, in every toggle state.
+const MAP_STATUS_RESERVE: f32 = 68.0;
+
 impl Atlas {
     pub(crate) fn interface(&mut self, ctx: &egui::Context) {
         self.interface_shared(ctx, None);
@@ -107,7 +111,7 @@ impl Atlas {
                                 let frame = if selected {
                                     egui::Frame::new()
                                         .fill(ui.visuals().selection.bg_fill)
-                                        .stroke(egui::Stroke::new(1.0_f32, crate::ui_polish::ACCENT))
+                                        .stroke(egui::Stroke::new(1.0_f32, crate::ui_polish::ACCENT()))
                                         .inner_margin(egui::Margin::same(4))
                                         .corner_radius(4.0)
                                 } else {
@@ -163,11 +167,11 @@ impl Atlas {
                                                         .shrink(6.0);
                                                     let stroke = egui::Stroke::new(
                                                         1.5_f32,
-                                                        crate::ui_polish::TEXT,
+                                                        crate::ui_polish::TEXT(),
                                                     );
                                                     let remove_stroke = egui::Stroke::new(
                                                         1.5_f32,
-                                                        crate::ui_polish::RED,
+                                                        crate::ui_polish::RED(),
                                                     );
                                                     ui.painter().line_segment(
                                                         [rect.left_top(), rect.right_bottom()],
@@ -195,7 +199,7 @@ impl Atlas {
                                                     ui.painter().circle_filled(
                                                         centre,
                                                         1.5,
-                                                        crate::ui_polish::TEXT,
+                                                        crate::ui_polish::TEXT(),
                                                     );
                                                     if show_button.clicked() {
                                                         self.show_markers = true;
@@ -797,14 +801,10 @@ impl Atlas {
             ui.scope(|ui| {
                 // Reserve room for every status line below the map, not
                 // just the counts row: detail-tile and terrain-texture
-                // lines used to fall below the panel and never show.
-                let status_reserve = if self.terrain_colours {
-                    68.0
-                } else if !self.terrain_lod {
-                    48.0
-                } else {
-                    28.0
-                };
+                // lines used to fall below the panel and never show. The
+                // reserve is constant so toggling terrain textures or LOD
+                // never shrinks or shifts the map viewport.
+                let status_reserve = MAP_STATUS_RESERVE;
                 let (response, painter) = ui.allocate_painter(
                     ui.available_size() - Vec2::new(0.0, status_reserve),
                     egui::Sense::click_and_drag(),
@@ -853,7 +853,7 @@ impl Atlas {
                     self.hover_biome = hovered;
                     self.hover_highlight = self.highlight_texture(ctx, hovered, 22);
                 }
-                painter.rect_filled(rect, 0.0, crate::ui_polish::TEXT_EDIT_FILL);
+                painter.rect_filled(rect, 0.0, crate::ui_polish::TEXT_EDIT_FILL());
                 let minx = self.meta.origin[0];
                 let minz = self.meta.origin[2];
                 let maxx = minx + self.meta.world_size;
@@ -1073,7 +1073,7 @@ impl Atlas {
                             if kinds.len() == 1 {
                                 kind_color(*kinds.first().unwrap())
                             } else {
-                                crate::ui_polish::GOLD
+                                crate::ui_polish::GOLD()
                             }
                         } else {
                             kind_color(kind(&self.meta.types[self.objects[i].entity]))
@@ -1202,7 +1202,7 @@ impl Atlas {
                         painter.circle_stroke(
                             center,
                             radius,
-                            Stroke::new(1.2_f32, crate::ui_polish::GREEN),
+                            Stroke::new(1.2_f32, crate::ui_polish::GREEN()),
                         );
                     }
                 }
@@ -1284,7 +1284,7 @@ impl Atlas {
                         Stroke::NONE,
                     ));
                     painter.circle_filled(head, if selected { 7.5 } else { 6.0 }, pin.color32());
-                    painter.circle_filled(head, 2.3, crate::ui_polish::PANEL_FILL);
+                    painter.circle_filled(head, 2.3, crate::ui_polish::PANEL_FILL());
                     painter.text(
                         head + Vec2::new(9.0, 0.0),
                         egui::Align2::LEFT_CENTER,
@@ -1320,7 +1320,7 @@ impl Atlas {
                                     screen(p[0], p[1])
                                 },
                             ],
-                            Stroke::new(1.5_f32, crate::ui_polish::GOLD),
+                            Stroke::new(1.5_f32, crate::ui_polish::GOLD()),
                         );
                     }
                 }
@@ -1367,7 +1367,7 @@ impl Atlas {
                     painter.circle_stroke(
                         point,
                         radius,
-                        Stroke::new(2_f32, crate::ui_polish::ACCENT),
+                        Stroke::new(2_f32, crate::ui_polish::ACCENT()),
                     );
                     for dir in [Vec2::X, Vec2::Y] {
                         let points = [point - dir * 4., point + dir * 4.];
@@ -1490,7 +1490,7 @@ impl Atlas {
                             egui::Label::new(
                                 egui::RichText::new(&status)
                                     .small()
-                                    .color(crate::ui_polish::MUTED),
+                                    .color(crate::ui_polish::MUTED()),
                             )
                             .truncate()
                             .halign(egui::Align::Min),
@@ -1502,13 +1502,16 @@ impl Atlas {
                     && let Some((viewer, _)) = terrain_view.as_ref()
                     && !viewer.detail_status().is_empty()
                 {
-                    ui.weak(viewer.detail_status());
+                    let status = viewer.detail_status();
+                    ui.add(egui::Label::new(egui::RichText::new(status).weak()).truncate())
+                        .on_hover_text(status);
                 }
                 if self.terrain_colours
                     && let Some((viewer, _)) = terrain_view.as_ref()
                     && let Some(status) = viewer.terrain_texture_status()
                 {
-                    ui.weak(status);
+                    ui.add(egui::Label::new(egui::RichText::new(&status).weak()).truncate())
+                        .on_hover_text(status);
                 }
             });
         });

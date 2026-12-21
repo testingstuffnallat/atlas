@@ -396,7 +396,7 @@ impl Overlays {
             scene.sphere(
                 self.hazards.radiation.center_xyz,
                 self.radiation_radius,
-                crate::ui_polish::GREEN,
+                crate::ui_polish::GREEN(),
             );
         }
         if self.explosion && layer.is_surface_or_land() {
@@ -443,10 +443,18 @@ impl Overlays {
                         ]
                     };
                     if x + 1 < m.width && mask[i + 1] > 0 {
-                        scene.line(point(x + 1, z), point(x + 1, z + 1), crate::ui_polish::RED);
+                        scene.line(
+                            point(x + 1, z),
+                            point(x + 1, z + 1),
+                            crate::ui_polish::RED(),
+                        );
                     }
                     if z + 1 < m.height && mask[i + m.width] > 0 {
-                        scene.line(point(x, z + 1), point(x + 1, z + 1), crate::ui_polish::RED);
+                        scene.line(
+                            point(x, z + 1),
+                            point(x + 1, z + 1),
+                            crate::ui_polish::RED(),
+                        );
                     }
                 }
             }
@@ -617,7 +625,7 @@ impl Overlays {
                 );
             if self.build_area {
                 ui.horizontal(|ui| {
-                    ui.colored_label(crate::ui_polish::RED, "Excluded");
+                    ui.colored_label(crate::ui_polish::RED(), "Excluded");
                 });
             }
         }

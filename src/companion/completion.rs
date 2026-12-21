@@ -190,7 +190,7 @@ impl Dashboard {
             Some(done as f32 / total.max(1) as f32),
             &format!("{done} / {total}"),
             crate::ui_polish::BAR_HEIGHT,
-            Some(ACCENT),
+            Some(ACCENT()),
         );
         ui.horizontal(|ui|{ui.checkbox(&mut self.only_missing,"Show Remaining Only");if group=="Data Boxes"{ui.weak("Visited checkmarks are manual; an unlocked blueprint does not prove a particular box was opened.");}});
         self.search(ui, "Search progress…");
@@ -288,9 +288,9 @@ impl Dashboard {
                                     + crate::ui_polish::small_button_width(ui, "Map")
                                     + ui.spacing().item_spacing.x * 3.0;
                                 let title_color = if recorded {
-                                    GREEN
+                                    GREEN()
                                 } else if row.manual {
-                                    GOLD
+                                    GOLD()
                                 } else {
                                     ui.visuals().text_color()
                                 };
@@ -341,11 +341,11 @@ impl Dashboard {
                                             ui,
                                             badge_text,
                                             if recorded {
-                                                GREEN
+                                                GREEN()
                                             } else if row.manual {
-                                                GOLD
+                                                GOLD()
                                             } else {
-                                                MUTED
+                                                MUTED()
                                             },
                                         );
                                     },

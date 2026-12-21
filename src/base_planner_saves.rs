@@ -786,7 +786,7 @@ impl Planner {
                     ui.weak("Replacing discards unsaved changes to the current plan.");
                     if draft.confirm_replace {
                         ui.colored_label(
-                            crate::ui_polish::RED,
+                            crate::ui_polish::RED(),
                             "Replace the current plan? Unsaved changes to it are discarded. You can undo with Ctrl/Cmd+Z.",
                         );
                         ui.horizontal(|ui| {

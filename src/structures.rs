@@ -71,7 +71,7 @@ impl Record {
         match self.category.as_str() {
             "alien" => crate::map_category::PRECURSOR,
             "lifepod" => crate::map_category::LIFEPOD,
-            "prop" => crate::ui_polish::MUTED,
+            "prop" => crate::ui_polish::MUTED(),
             _ => crate::map_category::LARGE_WRECK,
         }
     }

@@ -45,6 +45,9 @@ pub struct BlueprintRoute {
     pub name: Option<String>,
     pub id: String,
     pub requires: Vec<String>,
+    pub is_fragment: Option<bool>,
+    pub source: Option<String>,
+    pub mode: Option<i64>,
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -66,6 +69,8 @@ pub struct Data {
     pub reactor_rates: BTreeMap<String, Option<f64>>,
     pub day: Value,
     pub temperature: Value,
+    #[serde(skip)]
+    pub categories: BTreeMap<String, String>,
 }
 static CACHE: OnceLock<Mutex<BTreeMap<std::path::PathBuf, crate::reference_cache::Cache<Data>>>> =
     OnceLock::new();
@@ -77,8 +82,8 @@ pub fn invalidate(root: &Path) {
     }
 }
 pub(crate) const SUPPORTED_SCHEMA_VERSION: u32 = 1;
-fn validate(_: usize, value: &Value) -> Result<(), String> {
-    if value.is_null() {
+fn validate(index: usize, value: &Value) -> Result<(), String> {
+    if value.is_null() || index > 0 {
         Ok(())
     } else {
         let data: Data = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
@@ -93,14 +98,275 @@ fn build(values: &[Arc<Value>], _: &[u64]) -> Result<Data, String> {
     if values[0].is_null() {
         Ok(Data::default())
     } else {
-        let data: Data = serde_json::from_value((*values[0]).clone()).map_err(|e| e.to_string())?;
+        let mut data: Data =
+            serde_json::from_value((*values[0]).clone()).map_err(|e| e.to_string())?;
         crate::reference_cache::check_schema_version(
             "planning.json",
             data.schema_version,
             SUPPORTED_SCHEMA_VERSION,
         )?;
+        // Old imports could carry localized display names as blueprint
+        // targets; they can never be known techs and duplicate the
+        // canonical entry, so drop them when tech ids are present.
+        if !data.tech_ids.is_empty() {
+            data.blueprints
+                .retain(|tech, _| data.tech_ids.contains_key(tech));
+            data.default_blueprints
+                .retain(|tech| data.tech_ids.contains_key(tech));
+        }
+        // Construction grouping joins recipes at runtime; sections are
+        // imported independently, so a missing recipes file just means
+        // every blueprint falls into the Other group.
+        if let Some(recipes) = values.get(1).and_then(|v| v.as_array()) {
+            for recipe in recipes {
+                let (Some(tech), Some(category)) =
+                    (recipe["tech_type"].as_str(), recipe["category"].as_str())
+                else {
+                    continue;
+                };
+                let legacy = recipe["legacy"].as_bool().unwrap_or(false);
+                let label = construction_source(category, legacy);
+                // Prefer a current recipe over a legacy one for the group.
+                if !legacy || !data.categories.contains_key(tech) {
+                    data.categories.insert(tech.into(), label.into());
+                }
+            }
+        }
         Ok(data)
     }
+}
+/// Construction source label, matching the Crafting menu hierarchy.
+fn construction_source(category: &str, legacy: bool) -> &'static str {
+    if legacy {
+        return "Legacy Recipes";
+    }
+    match category {
+        "Raw materials" => "Raw Materials",
+        "Cooked Food" | "Cured Food" | "Water" => "Fabricator, Food and Water",
+        "Basic Materials" | "Advanced Materials" | "Electronics" | "Crafted items" => {
+            "Fabricator, Resources"
+        }
+        "Equipment" | "Tools" => "Fabricator, Personal",
+        "Machines" => "Fabricator, Deployables",
+        "Interior Module" => "Builder Tool, Interior Modules",
+        "Interior Piece" | "Interior Room" => "Builder Tool, Interior Pieces",
+        "Exterior Module" | "Exterior Other" | "Exterior Light" => "Builder Tool, Exterior Modules",
+        "Base Piece" | "Base Room" | "Base Wall" => "Builder Tool, Base Pieces",
+        "Misc" | "Misc Hullplates" => "Builder Tool, Miscellaneous",
+        "Workbench" => "Modification Station",
+        "Vehicle Upgrades" => "Vehicle Upgrade Console",
+        "Map Room Upgrades" => "Scanner Room",
+        "Cyclops Upgrades" => "Cyclops Fabricator",
+        "Constructor" | "Cyclops" => "Mobile Vehicle Bay",
+        _ => "Other",
+    }
+}
+/// How a blueprint can be unlocked. One blueprint can have several.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum BlueprintSource {
+    Default,
+    FragmentScan,
+    ObjectScan,
+    DataBox,
+    Hand,
+    Event,
+    Compound,
+    Other,
+}
+impl BlueprintSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default (PDA)",
+            Self::FragmentScan => "Scan Fragments",
+            Self::ObjectScan => "Scan Object",
+            Self::DataBox => "Data Box",
+            Self::Hand => "Pick Up Item",
+            Self::Event => "Story Event",
+            Self::Compound => "Combined Unlock",
+            Self::Other => "Other",
+        }
+    }
+}
+impl Data {
+    pub fn sources(&self, tech: &str) -> Vec<BlueprintSource> {
+        let mut sources = BTreeSet::new();
+        if self.default_blueprints.iter().any(|t| t == tech) {
+            sources.insert(BlueprintSource::Default);
+        }
+        for route in self.blueprints.get(tech).into_iter().flatten() {
+            sources.insert(match route.kind.as_str() {
+                "scan" => {
+                    if route
+                        .is_fragment
+                        .unwrap_or_else(|| route.tech.to_ascii_lowercase().contains("fragment"))
+                    {
+                        BlueprintSource::FragmentScan
+                    } else {
+                        BlueprintSource::ObjectScan
+                    }
+                }
+                "location" => BlueprintSource::DataBox,
+                "analysis" => BlueprintSource::Hand,
+                "event" => BlueprintSource::Event,
+                "compound" => BlueprintSource::Compound,
+                _ => BlueprintSource::Other,
+            });
+        }
+        if sources.is_empty() {
+            sources.insert(BlueprintSource::Other);
+        }
+        sources.into_iter().collect()
+    }
+    /// Grouped blueprint rows. Unlock-type grouping duplicates a
+    /// multi-source blueprint into each of its groups; every other
+    /// grouping lists each blueprint once.
+    pub fn grouped(
+        &self,
+        all: &[String],
+        group: &str,
+        known: impl Fn(&str) -> bool,
+    ) -> Vec<(String, Vec<String>)> {
+        let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for tech in all {
+            match group {
+                "unlock" => {
+                    for source in self.sources(tech) {
+                        groups
+                            .entry(source.label().into())
+                            .or_default()
+                            .push(tech.clone());
+                    }
+                }
+                "construction" => groups
+                    .entry(
+                        self.categories
+                            .get(tech)
+                            .cloned()
+                            .unwrap_or_else(|| "Other".into()),
+                    )
+                    .or_default()
+                    .push(tech.clone()),
+                "availability" => groups
+                    .entry(
+                        if known(tech) {
+                            "Available"
+                        } else {
+                            "Not Unlocked"
+                        }
+                        .into(),
+                    )
+                    .or_default()
+                    .push(tech.clone()),
+                _ => groups
+                    .entry("All Blueprints".into())
+                    .or_default()
+                    .push(tech.clone()),
+            }
+        }
+        let mut groups: Vec<_> = groups.into_iter().collect();
+        if group == "unlock" {
+            let order = [
+                BlueprintSource::Default,
+                BlueprintSource::FragmentScan,
+                BlueprintSource::ObjectScan,
+                BlueprintSource::DataBox,
+                BlueprintSource::Hand,
+                BlueprintSource::Event,
+                BlueprintSource::Compound,
+                BlueprintSource::Other,
+            ];
+            groups.sort_by_key(|(label, _)| {
+                order.iter().position(|s| s.label() == label).unwrap_or(99)
+            });
+        }
+        groups
+    }
+}
+/// Drawn source icon. Imported UI sprites for PDA, data box and pickup
+/// hand are not in the item icon atlas, so these are drawn symbols with
+/// the source name on hover, like the Renewables category symbols.
+fn source_icon(ui: &mut egui::Ui, source: BlueprintSource) {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(18., 18.), egui::Sense::hover());
+    let c = rect.center();
+    let p = ui.painter();
+    match source {
+        BlueprintSource::FragmentScan | BlueprintSource::ObjectScan => {
+            p.circle_stroke(c + egui::vec2(-2., -2.), 5., Stroke::new(1.8_f32, ACCENT()));
+            p.line_segment(
+                [c + egui::vec2(2., 2.), c + egui::vec2(7., 7.)],
+                Stroke::new(2.2_f32, ACCENT()),
+            );
+            if source == BlueprintSource::FragmentScan {
+                p.circle_filled(c + egui::vec2(-2., -2.), 1.8, ACCENT());
+            }
+        }
+        BlueprintSource::Default => {
+            p.rect_stroke(
+                Rect::from_center_size(c, egui::vec2(11., 15.)),
+                2.,
+                Stroke::new(1.8_f32, ACCENT()),
+                egui::StrokeKind::Inside,
+            );
+            p.line_segment(
+                [c + egui::vec2(-3., -3.), c + egui::vec2(3., -3.)],
+                Stroke::new(1.6_f32, ACCENT()),
+            );
+            p.line_segment(
+                [c + egui::vec2(-3., 1.), c + egui::vec2(3., 1.)],
+                Stroke::new(1.6_f32, ACCENT()),
+            );
+        }
+        BlueprintSource::DataBox => {
+            p.rect_stroke(
+                Rect::from_center_size(c + egui::vec2(0., 2.), egui::vec2(14., 10.)),
+                1.,
+                Stroke::new(1.8_f32, GOLD()),
+                egui::StrokeKind::Inside,
+            );
+            p.line_segment(
+                [c + egui::vec2(-7., -3.), c + egui::vec2(0., -8.)],
+                Stroke::new(1.8_f32, GOLD()),
+            );
+            p.line_segment(
+                [c + egui::vec2(7., -3.), c + egui::vec2(0., -8.)],
+                Stroke::new(1.8_f32, GOLD()),
+            );
+        }
+        BlueprintSource::Hand => {
+            // Simplified palm with fingers.
+            p.circle_filled(c + egui::vec2(0., 3.), 5., GOLD().gamma_multiply(0.7));
+            for x in [-5., -2., 1., 4.] {
+                p.line_segment(
+                    [c + egui::vec2(x, 1.), c + egui::vec2(x, -6.)],
+                    Stroke::new(2.4_f32, GOLD().gamma_multiply(0.7)),
+                );
+            }
+        }
+        BlueprintSource::Event => {
+            p.circle_filled(c, 2., ACCENT());
+            for radius in [5., 8.] {
+                p.circle_stroke(
+                    c,
+                    radius,
+                    Stroke::new(1.4_f32, ACCENT().gamma_multiply(0.7)),
+                );
+            }
+        }
+        BlueprintSource::Compound => {
+            p.circle_stroke(c + egui::vec2(-4., 0.), 4.5, Stroke::new(1.8_f32, ACCENT()));
+            p.circle_stroke(c + egui::vec2(4., 0.), 4.5, Stroke::new(1.8_f32, GOLD()));
+        }
+        BlueprintSource::Other => {
+            p.text(
+                c,
+                egui::Align2::CENTER_CENTER,
+                "?",
+                egui::FontId::proportional(15.),
+                MUTED(),
+            );
+        }
+    }
+    response.on_hover_text(source.label());
 }
 pub(crate) fn load_state(root: &Path, ctx: &egui::Context) -> crate::reference_cache::State<Data> {
     CACHE
@@ -109,7 +375,13 @@ pub(crate) fn load_state(root: &Path, ctx: &egui::Context) -> crate::reference_c
         .unwrap()
         .entry(root.to_path_buf())
         .or_default()
-        .get(root, &["planning.json"], ctx, build, validate)
+        .get(
+            root,
+            &["planning.json", "recipes.json"],
+            ctx,
+            build,
+            validate,
+        )
 }
 pub fn load(root: &Path, ctx: &egui::Context) -> Arc<Data> {
     load_state(root, ctx).data
@@ -261,7 +533,11 @@ fn fuel_required(load: f64, hours: f64, energy: f64) -> Option<f64> {
 pub struct Tools {
     search: String,
     available_first: bool,
+    group: String,
     selected: String,
+    fragment_rotation: BTreeMap<String, (f32, f32)>,
+    fragment_meshes: BTreeMap<String, Option<std::sync::Arc<FragmentMesh>>>,
+    fragment_index: Option<(std::path::PathBuf, BTreeMap<String, Vec<FragmentVariant>>)>,
     fuel_kind: String,
     fuel: String,
     load: f64,
@@ -271,6 +547,7 @@ pub struct Tools {
 pub enum Action {
     Import,
     Map(String),
+    Event(String),
 }
 /// Each tool has its own navigation entry; state is retained when switching pages.
 #[derive(Clone, Copy)]
@@ -298,7 +575,7 @@ fn tool_route(ui: &mut egui::Ui, nodes: &[(String, String)], color: Color32) {
         p.rect_filled(
             r,
             crate::ui_polish::CARD_RADIUS,
-            crate::ui_polish::CARD_FILL,
+            crate::ui_polish::CARD_FILL(),
         );
         p.rect_stroke(
             r,
@@ -316,11 +593,11 @@ fn tool_route(ui: &mut egui::Ui, nodes: &[(String, String)], color: Color32) {
         let galley = p.layout(
             detail.clone(),
             crate::ui_polish::diagram_font(ui, 0.72),
-            MUTED,
+            MUTED(),
             (cell - 12.).max(1.),
         );
         let pos = r.center_bottom() - egui::vec2(galley.size().x / 2., galley.size().y + 6.);
-        p.with_clip_rect(r.shrink(4.)).galley(pos, galley, MUTED);
+        p.with_clip_rect(r.shrink(4.)).galley(pos, galley, MUTED());
         if i + 1 < count {
             let start = r.right_center() + egui::vec2(3., 0.);
             p.arrow(start, egui::vec2(gap - 6., 0.), Stroke::new(1.5_f32, color));
@@ -344,7 +621,202 @@ fn blueprint_label(data: &Data, tech: &str, duplicate: bool) -> String {
     format!("{name} ({source})")
 }
 
+/// Software-rendered fragment preview mesh (ATLAS3D1 positions/normals).
+pub struct FragmentMesh {
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    indices: Vec<u32>,
+    center: [f32; 3],
+    radius: f32,
+}
+impl FragmentMesh {
+    fn parse(data: &[u8]) -> Option<Self> {
+        if data.len() < 40 || &data[..8] != b"ATLAS3D1" {
+            return None;
+        }
+        let nv = u32::from_le_bytes(data[8..12].try_into().ok()?) as usize;
+        let ni = u32::from_le_bytes(data[12..16].try_into().ok()?) as usize;
+        if nv == 0 || ni == 0 || !ni.is_multiple_of(3) || data.len() != 40 + nv * 24 + ni * 4 {
+            return None;
+        }
+        let float =
+            |offset: usize| f32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
+        let mut positions = Vec::with_capacity(nv);
+        let mut normals = Vec::with_capacity(nv);
+        for i in 0..nv {
+            let base = 40 + i * 24;
+            positions.push([float(base), float(base + 4), float(base + 8)]);
+            normals.push([float(base + 12), float(base + 16), float(base + 20)]);
+        }
+        if positions.iter().flatten().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let indices = (0..ni)
+            .map(|i| {
+                u32::from_le_bytes(
+                    data[40 + nv * 24 + i * 4..44 + nv * 24 + i * 4]
+                        .try_into()
+                        .unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        if indices.iter().any(|i| *i as usize >= nv) {
+            return None;
+        }
+        let mut min = [f32::INFINITY; 3];
+        let mut max = [f32::NEG_INFINITY; 3];
+        for p in &positions {
+            for axis in 0..3 {
+                min[axis] = min[axis].min(p[axis]);
+                max[axis] = max[axis].max(p[axis]);
+            }
+        }
+        let center = std::array::from_fn(|axis| (min[axis] + max[axis]) / 2.);
+        let radius = positions
+            .iter()
+            .map(|p| {
+                (0..3)
+                    .map(|axis| (p[axis] - center[axis]).powi(2))
+                    .sum::<f32>()
+                    .sqrt()
+            })
+            .fold(0.001_f32, f32::max);
+        Some(Self {
+            positions,
+            normals,
+            indices,
+            center,
+            radius,
+        })
+    }
+    fn draw(&self, painter: &egui::Painter, rect: Rect, rotation: (f32, f32)) {
+        let (yaw, pitch) = rotation;
+        let rotate = |p: [f32; 3]| {
+            let [x, y, z] = [
+                p[0] - self.center[0],
+                p[1] - self.center[1],
+                p[2] - self.center[2],
+            ];
+            let (x, z) = (x * yaw.cos() - z * yaw.sin(), x * yaw.sin() + z * yaw.cos());
+            let (y, z) = (
+                y * pitch.cos() - z * pitch.sin(),
+                y * pitch.sin() + z * pitch.cos(),
+            );
+            [x, y, z]
+        };
+        let scale = rect.width().min(rect.height()) * 0.42 / self.radius;
+        let project = |p: [f32; 3]| rect.center() + egui::vec2(p[0] * scale, -p[1] * scale);
+        // Cap preview triangles; stride keeps the whole shape visible.
+        let faces = self.indices.len() / 3;
+        let stride = (faces / 6000).max(1);
+        let mut triangles: Vec<(f32, [Pos2; 3], f32)> = Vec::new();
+        for face in (0..faces).step_by(stride) {
+            let ids = &self.indices[face * 3..face * 3 + 3];
+            let points: Vec<[f32; 3]> = ids
+                .iter()
+                .map(|id| rotate(self.positions[*id as usize]))
+                .collect();
+            let normal = rotate(self.normals[ids[0] as usize]);
+            let light =
+                (normal[0] * 0.4 + normal[1] * 0.7 + normal[2] * 0.6).clamp(-1., 1.) * 0.5 + 0.5;
+            triangles.push((
+                points.iter().map(|p| p[2]).sum::<f32>(),
+                [project(points[0]), project(points[1]), project(points[2])],
+                light,
+            ));
+        }
+        triangles.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, points, light) in triangles {
+            let shade = (70. + light * 150.) as u8;
+            painter.add(egui::Shape::convex_polygon(
+                points.to_vec(),
+                Color32::from_rgb(shade / 2, shade, shade),
+                Stroke::new(0.5_f32, Color32::from_black_alpha(60)),
+            ));
+        }
+    }
+}
+
+#[derive(Clone)]
+struct FragmentVariant {
+    key: String,
+    label: String,
+    mesh: Option<String>,
+    reason: Option<String>,
+}
+
+/// Every fragment prefab variant in the model index, grouped by scan tech.
+/// Built models and omitted variants both appear, so a variant whose mesh
+/// could not be recovered is shown as "No model" rather than hidden. Older
+/// indexes with one model per tech parse as a single variant.
+fn fragment_variants(index: &Value) -> BTreeMap<String, Vec<FragmentVariant>> {
+    let mut grouped: BTreeMap<String, Vec<FragmentVariant>> = BTreeMap::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for (field, built) in [("models", true), ("omitted", false)] {
+        let Some(entries) = index[field].as_array() else {
+            continue;
+        };
+        for entry in entries {
+            let Some(tech) = entry["tech"].as_str() else {
+                continue;
+            };
+            let prefab = entry["prefab"].as_str().unwrap_or_default();
+            let class_id = entry["class_id"].as_str().unwrap_or_default();
+            let identity = if prefab.is_empty() && class_id.is_empty() {
+                format!(
+                    "{tech}\0{}",
+                    entry["variant_key"].as_str().unwrap_or_default()
+                )
+            } else {
+                format!("{tech}\0{prefab}\0{class_id}")
+            };
+            if !seen.insert(identity.clone()) {
+                continue;
+            }
+            let label = entry["variant"]
+                .as_str()
+                .filter(|label| !label.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    Path::new(prefab)
+                        .file_stem()
+                        .map(|stem| stem.to_string_lossy().into_owned())
+                        .filter(|label| !label.is_empty())
+                })
+                .or_else(|| entry["name"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| tech.to_owned());
+            grouped
+                .entry(tech.into())
+                .or_default()
+                .push(FragmentVariant {
+                    key: identity,
+                    label,
+                    mesh: built
+                        .then(|| entry["mesh"].as_str().map(str::to_owned))
+                        .flatten(),
+                    reason: (!built)
+                        .then(|| entry["reason"].as_str().map(str::to_owned))
+                        .flatten(),
+                });
+        }
+    }
+    for variants in grouped.values_mut() {
+        variants.sort_by(|a, b| {
+            a.label
+                .to_lowercase()
+                .cmp(&b.label.to_lowercase())
+                .then_with(|| a.key.cmp(&b.key))
+        });
+    }
+    grouped
+}
+
 impl Tools {
+    /// Open a blueprint by tech (progression cross-link).
+    pub fn select_blueprint(&mut self, tech: String) {
+        self.selected = tech;
+        self.search.clear();
+    }
     pub fn ui(
         &mut self,
         ctx: &egui::Context,
@@ -352,6 +824,7 @@ impl Tools {
         save: Option<&Value>,
         base_load: f32,
         page: ToolPage,
+        blueprint_fragments: bool,
     ) -> Option<Action> {
         let reference = load_state(root, ctx);
         let data = reference.data;
@@ -381,7 +854,9 @@ impl Tools {
                 return;
             }
             match page {
-                ToolPage::Blueprints => self.blueprints(ui, &data, save, &mut action),
+                ToolPage::Blueprints => {
+                    self.blueprints(ui, &data, save, root, blueprint_fragments, &mut action)
+                }
                 ToolPage::Fuel => self.fuel(ui, &data, base_load),
             }
         });
@@ -392,6 +867,8 @@ impl Tools {
         ui: &mut egui::Ui,
         data: &Data,
         save: Option<&Value>,
+        root: &Path,
+        blueprint_fragments: bool,
         action: &mut Option<Action>,
     ) {
         let mut all: Vec<_> = data
@@ -406,11 +883,14 @@ impl Tools {
             // Stable: available blueprints first, A-Z within each group.
             all.sort_by_key(|t| !data.known(save, t));
         }
+        if self.group.is_empty() {
+            self.group = "unlock".into();
+        }
         let unlocked = all.iter().filter(|t| data.known(save, t)).count();
         ui.horizontal_wrapped(|ui| {
-            crate::ui_polish::metric_card(ui, "Blueprints", &all.len().to_string(), ACCENT);
+            crate::ui_polish::metric_card(ui, "Blueprints", &all.len().to_string(), ACCENT());
             // Available is not done: accent, not green.
-            crate::ui_polish::metric_card(ui, "Available", &unlocked.to_string(), ACCENT);
+            crate::ui_polish::metric_card(ui, "Available", &unlocked.to_string(), ACCENT());
             if save.is_none() {
                 ui.weak("Load a save for your unlock progress");
             }
@@ -424,6 +904,17 @@ impl Tools {
                 |ui| {
                     crate::ui_polish::search_field(ui, &mut self.search, "Search blueprints…");
                     ui.add_space(6.);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Group");
+                        for (key, label) in [
+                            ("unlock", "Unlock Type"),
+                            ("construction", "Construction"),
+                            ("availability", "Availability"),
+                            ("az", "A\u{2013}Z"),
+                        ] {
+                            ui.selectable_value(&mut self.group, key.into(), label);
+                        }
+                    });
                     ui.horizontal(|ui| {
                         ui.label("Sort");
                         ui.selectable_value(&mut self.available_first, false, "A\u{2013}Z");
@@ -451,8 +942,9 @@ impl Tools {
                             .count(),
                         all.len()
                     ));
-                    crate::ui_polish::bounded_list_scroll(ui, "blueprint-catalog", None, |ui| {
-                        for tech in all.iter().filter(|t| {
+                    let filtered: Vec<String> = all
+                        .iter()
+                        .filter(|t| {
                             let duplicate = name_counts
                                 .get(&data.name(t).to_lowercase())
                                 .is_some_and(|count| *count > 1);
@@ -460,31 +952,46 @@ impl Tools {
                                 .to_lowercase()
                                 .contains(&query)
                                 || t.to_lowercase().contains(&query)
-                        }) {
-                            let known = data.known(save, tech);
-                            let duplicate = name_counts
-                                .get(&data.name(tech).to_lowercase())
-                                .is_some_and(|count| *count > 1);
-                            let display = blueprint_label(data, tech, duplicate);
-                            let label = RichText::new(&display).color(if known {
-                                ACCENT
-                            } else {
-                                ui.visuals().text_color()
-                            });
-                            if ui
-                                .add_sized(
-                                    [
-                                        ui.available_width(),
-                                        crate::ui_polish::scaled_height(ui, 34.),
-                                    ],
-                                    egui::Button::selectable(self.selected == **tech, label)
-                                        .right_text(if known { "Available" } else { "" })
-                                        .truncate(),
-                                )
-                                .on_hover_text(&display)
-                                .clicked()
-                            {
-                                self.selected = (**tech).to_string();
+                        })
+                        .map(|t| (*t).clone())
+                        .collect();
+                    let groups = data.grouped(&filtered, &self.group, |t| data.known(save, t));
+                    crate::ui_polish::bounded_list_scroll(ui, "blueprint-catalog", None, |ui| {
+                        for (group, techs) in &groups {
+                            if self.group != "az" {
+                                ui.weak(format!("{group} ({})", techs.len()));
+                            }
+                            for tech in techs {
+                                let known = data.known(save, tech);
+                                let duplicate = name_counts
+                                    .get(&data.name(tech).to_lowercase())
+                                    .is_some_and(|count| *count > 1);
+                                let display = blueprint_label(data, tech, duplicate);
+                                ui.horizontal(|ui| {
+                                    for source in data.sources(tech) {
+                                        source_icon(ui, source);
+                                    }
+                                    let label = RichText::new(&display).color(if known {
+                                        ACCENT()
+                                    } else {
+                                        ui.visuals().text_color()
+                                    });
+                                    if ui
+                                        .add_sized(
+                                            [
+                                                ui.available_width(),
+                                                crate::ui_polish::scaled_height(ui, 34.),
+                                            ],
+                                            egui::Button::selectable(self.selected == *tech, label)
+                                                .right_text(if known { "Available" } else { "" })
+                                                .truncate(),
+                                        )
+                                        .on_hover_text(&display)
+                                        .clicked()
+                                    {
+                                        self.selected = tech.clone();
+                                    }
+                                });
                             }
                         }
                     });
@@ -506,9 +1013,14 @@ impl Tools {
                     })
                     .count()
                     > 1;
-                ui.heading(blueprint_label(data, &self.selected, duplicate));
+                ui.horizontal(|ui| {
+                    ui.heading(blueprint_label(data, &self.selected, duplicate));
+                    for source in data.sources(&self.selected) {
+                        source_icon(ui, source);
+                    }
+                });
                 ui.colored_label(
-                    if known { ACCENT } else { GOLD },
+                    if known { ACCENT() } else { GOLD() },
                     if known {
                         "Available to craft"
                     } else {
@@ -539,7 +1051,7 @@ impl Tools {
                                     },
                                 ),
                             ],
-                            ACCENT,
+                            ACCENT(),
                         );
                         crate::ui_polish::bar_row(
                             ui,
@@ -552,9 +1064,133 @@ impl Tools {
                     }
                 }
                 crate::ui_polish::central_scroll(ui, "blueprint-routes", |ui| {
+                    if blueprint_fragments {
+                        self.fragment_list(ui, data, root, action);
+                    }
                     blueprint_ui(ui, data, save, &self.selected, &mut BTreeSet::new(), action);
                 });
             });
+        });
+    }
+    fn fragment_list(
+        &mut self,
+        ui: &mut egui::Ui,
+        data: &Data,
+        root: &Path,
+        action: &mut Option<Action>,
+    ) {
+        let Some(routes) = data.blueprints.get(&self.selected) else {
+            return;
+        };
+        let scans: Vec<_> = routes
+            .iter()
+            .filter(|r| r.kind == "scan")
+            .map(|r| (r.tech.clone(), r.count, r.seconds))
+            .collect();
+        if scans.is_empty() {
+            return;
+        }
+        ui.add_space(8.);
+        ui.strong("Fragment Models");
+        ui.weak("Drag a preview to rotate it.");
+        // Load the fragment model index once per data root.
+        if self
+            .fragment_index
+            .as_ref()
+            .is_none_or(|(cached, _)| cached != root)
+        {
+            let index = std::fs::read(root.join("fragment-models/index.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            let map = index.as_ref().map(fragment_variants).unwrap_or_default();
+            self.fragment_index = Some((root.to_path_buf(), map));
+            self.fragment_meshes.clear();
+        }
+        let index = self.fragment_index.as_ref().unwrap().1.clone();
+        if index.is_empty() {
+            ui.weak("Import Fragment Models to see 3D previews.");
+        }
+        for (tech, count, seconds) in scans {
+            ui.add_space(6.);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(data.name(&tech));
+                ui.weak(format!(
+                    "{} scans, {} each",
+                    count.unwrap_or(1),
+                    crate::format::duration_seconds(seconds.unwrap_or(0.))
+                ));
+                if ui.small_button("Find on Map").clicked() {
+                    *action = Some(Action::Map(tech.clone()));
+                }
+            });
+            let variants = index.get(&tech).cloned().unwrap_or_default();
+            if variants.is_empty() {
+                if !index.is_empty() {
+                    ui.weak(
+                        "No fragment variants in the imported models. Reimport Fragment Models.",
+                    );
+                }
+                continue;
+            }
+            ui.horizontal_wrapped(|ui| {
+                for variant in &variants {
+                    ui.vertical(|ui| {
+                        ui.set_width(120.);
+                        self.fragment_preview(ui, root, variant);
+                        ui.add_sized(
+                            [120., crate::ui_polish::scaled_height(ui, 30.)],
+                            egui::Label::new(&variant.label).wrap(),
+                        )
+                        .on_hover_text(match &variant.reason {
+                            Some(reason) => format!("{}\n{reason}", variant.label),
+                            None => variant.label.clone(),
+                        });
+                    });
+                }
+            });
+        }
+        ui.add_space(8.);
+    }
+    fn fragment_preview(&mut self, ui: &mut egui::Ui, root: &Path, variant: &FragmentVariant) {
+        let mesh = self
+            .fragment_meshes
+            .entry(variant.key.clone())
+            .or_insert_with(|| {
+                variant
+                    .mesh
+                    .as_ref()
+                    .and_then(|mesh| std::fs::read(root.join("fragment-models").join(mesh)).ok())
+                    .and_then(|bytes| FragmentMesh::parse(&bytes))
+                    .map(std::sync::Arc::new)
+            });
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(120., 90.), egui::Sense::click_and_drag());
+        let rotation = self
+            .fragment_rotation
+            .entry(variant.key.clone())
+            .or_insert((0.6, 0.4));
+        if response.dragged() {
+            let delta = response.drag_delta();
+            rotation.0 += delta.x * 0.02;
+            rotation.1 = (rotation.1 + delta.y * 0.02).clamp(-1.4, 1.4);
+        }
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 4., crate::ui_polish::CARD_FILL());
+        match mesh {
+            Some(mesh) => mesh.draw(&painter, rect, *rotation),
+            None => {
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "No model",
+                    egui::FontId::proportional(12.),
+                    MUTED(),
+                );
+            }
+        }
+        response.on_hover_text(match &variant.reason {
+            Some(reason) => format!("{}\n{reason}", variant.label),
+            None => "Drag to rotate".into(),
         });
     }
     fn fuel(&mut self, ui: &mut egui::Ui, data: &Data, base_load: f32) {
@@ -647,19 +1283,19 @@ impl Tools {
                         ui,
                         "Fuel needed",
                         &crate::format::plural(items.round() as i128, "item", "items"),
-                        ACCENT,
+                        ACCENT(),
                     );
                     crate::ui_polish::metric_card(
                         ui,
                         "Energy required",
                         &crate::format::power(required),
-                        GOLD,
+                        GOLD(),
                     );
                     crate::ui_polish::metric_card(
                         ui,
                         "Energy remaining",
                         &crate::format::power((supply - required).max(0.)),
-                        GREEN,
+                        GREEN(),
                     );
                 });
                 ui.add_space(14.);
@@ -673,7 +1309,7 @@ impl Tools {
                         ("Reactors".into(), self.reactors.to_string()),
                         ("Base".into(), crate::format::power_rate(self.load)),
                     ],
-                    ACCENT,
+                    ACCENT(),
                 );
                 ui.add_space(10.);
                 crate::ui_polish::stat_grid(ui, "fuel-statistics", |ui| {
@@ -701,7 +1337,7 @@ impl Tools {
                     let max = rate * self.reactors as f64;
                     ui.add_space(12.);
                     ui.colored_label(
-                        if self.load > max { RED } else { GREEN },
+                        if self.load > max { RED() } else { GREEN() },
                         format!("Generation capacity: {}", crate::format::power_rate(max)),
                     );
                     crate::ui_polish::bar_row_fill(
@@ -717,10 +1353,10 @@ impl Tools {
                             if max > 0. { self.load / max * 100. } else { 0. }
                         ),
                         crate::ui_polish::BAR_HEIGHT,
-                        Some(if self.load > max { RED } else { GREEN }),
+                        Some(if self.load > max { RED() } else { GREEN() }),
                     );
                     if self.load > max {
-                        ui.colored_label(RED, "Add reactors or reduce power use");
+                        ui.colored_label(RED(), "Add reactors or reduce power use");
                     }
                 }
                 ui.add_space(10.);
@@ -743,9 +1379,9 @@ fn blueprint_ui(
     }
     let known = data.known(save, tech);
     egui::CollapsingHeader::new(RichText::new(data.name(tech)).color(if known {
-        ACCENT
+        ACCENT()
     } else {
-        crate::ui_polish::TEXT
+        crate::ui_polish::TEXT()
     }))
     .id_salt(("unlock", tech))
     .default_open(true)
@@ -789,11 +1425,19 @@ fn blueprint_ui(
                     }
                     "event" => {
                         ui.label(format!(
-                            "Event / radio: {}",
-                            route.name.as_deref().unwrap_or("Unknown")
+                            "Event / radio: {}{}",
+                            route.name.as_deref().unwrap_or("Unknown"),
+                            match route.mode {
+                                Some(1) => ", unlocks blueprint",
+                                Some(_) => ", adds blueprint progress",
+                                None => "",
+                            }
                         ));
                         if let Some(s) = save {
                             ui.weak(crate::saves::event_status(s, route.id.as_str()));
+                        }
+                        if ui.button("Open in Progression").clicked() {
+                            *action = Some(Action::Event(route.id.clone()));
                         }
                     }
                     "compound" => {
@@ -1281,7 +1925,7 @@ impl MapTools {
                     r * scale,
                     Color32::from_rgba_unmultiplied(65, 211, 223, 18),
                 );
-                painter.circle_stroke(center, r * scale, Stroke::new(1.5_f32, ACCENT));
+                painter.circle_stroke(center, r * scale, Stroke::new(1.5_f32, ACCENT()));
                 painter.circle_filled(center, 4., Color32::WHITE);
             }
         }
@@ -1289,7 +1933,7 @@ impl MapTools {
             painter.circle_filled(
                 screen(p[0], p[2]),
                 if *slot { 1.5 } else { 2.5 },
-                if *slot { GOLD } else { GREEN },
+                if *slot { GOLD() } else { GREEN() },
             );
         }
     }
@@ -1389,12 +2033,12 @@ impl PowerSimulation {
     ui.strong(name);
     let result=forecast(dark.production,(light.production-dark.production).max(0.),dark.consumption,light.capacity,self.initial,self.start/24.,self.days,seconds as f32,rise as f32,set as f32);
     let max=light.capacity.max(1.);let (rect,_)=ui.allocate_exact_size(egui::vec2(ui.available_width(),90.),egui::Sense::hover());let painter=ui.painter_at(rect);
-    painter.rect_filled(rect,crate::ui_polish::BAR_RADIUS,crate::ui_polish::TEXT_EDIT_FILL);
+    painter.rect_filled(rect,crate::ui_polish::BAR_RADIUS,crate::ui_polish::TEXT_EDIT_FILL());
     let points:Vec<_>=result.stored.iter().enumerate().map(|(i,v)|Pos2::new(rect.left()+rect.width()*i as f32/(result.stored.len()-1).max(1) as f32,rect.bottom()-rect.height()*(v/max))).collect();
-    painter.add(egui::Shape::line(points,Stroke::new(1.5_f32,ACCENT)));
+    painter.add(egui::Shape::line(points,Stroke::new(1.5_f32,ACCENT())));
     ui.label(format!("Stored: {:.0} → {} / {}",result.stored[0],crate::format::power(*result.stored.last().unwrap_or(&0.)),crate::format::power(light.capacity)));
-    if let Some(t)=result.first_empty{ui.colored_label(RED,format!("Insufficient power after {} of unpaused play, {} unmet",crate::format::duration_seconds(t),crate::format::power(result.unmet)));}else{ui.colored_label(GREEN,"No power shortage in this forecast");}
-    if !dark.unknown.is_empty()||!light.unknown.is_empty(){ui.colored_label(GOLD,"Incomplete: some components have missing power rules.");}
+    if let Some(t)=result.first_empty{ui.colored_label(RED(),format!("Insufficient power after {} of unpaused play, {} unmet",crate::format::duration_seconds(t),crate::format::power(result.unmet)));}else{ui.colored_label(GREEN(),"No power shortage in this forecast");}
+    if !dark.unknown.is_empty()||!light.unknown.is_empty(){ui.colored_label(GOLD(),"Incomplete: some components have missing power rules.");}
    }
   });
     }
@@ -1417,6 +2061,91 @@ mod tests {
             build(&[Arc::new(json!({}))], &[0]).unwrap().schema_version,
             0
         );
+    }
+    #[test]
+    fn blueprint_grouping_duplicates_only_by_unlock_type() {
+        let mut data = Data::default();
+        data.default_blueprints.push("Part".into());
+        data.blueprints.insert(
+            "Part".into(),
+            vec![
+                BlueprintRoute {
+                    kind: "scan".into(),
+                    tech: "PartFragment".into(),
+                    is_fragment: Some(true),
+                    ..Default::default()
+                },
+                BlueprintRoute {
+                    kind: "location".into(),
+                    ..Default::default()
+                },
+                BlueprintRoute {
+                    kind: "location".into(),
+                    ..Default::default()
+                },
+            ],
+        );
+        data.categories
+            .insert("Part".into(), "Fabricator, Personal".into());
+        let all = vec!["Part".to_string()];
+        let unlock = data.grouped(&all, "unlock", |_| false);
+        assert_eq!(unlock.len(), 3);
+        assert!(unlock.iter().all(|(_, techs)| techs.len() == 1));
+        assert_eq!(data.sources("Part").len(), 3);
+        let construction = data.grouped(&all, "construction", |_| false);
+        assert_eq!(
+            construction,
+            vec![("Fabricator, Personal".into(), all.clone())]
+        );
+    }
+    #[test]
+    fn fragment_mesh_parses_atlas3d1() {
+        let mut bytes = b"ATLAS3D1".to_vec();
+        bytes.extend(3u32.to_le_bytes());
+        bytes.extend(3u32.to_le_bytes());
+        bytes.extend([0f32; 6].iter().flat_map(|v| v.to_le_bytes()));
+        for vertex in [[0f32, 0., 0.], [1., 0., 0.], [0., 1., 0.]] {
+            for value in vertex.iter().chain([0f32, 0., 1.].iter()) {
+                bytes.extend((*value).to_le_bytes());
+            }
+        }
+        for index in [0u32, 1, 2] {
+            bytes.extend(index.to_le_bytes());
+        }
+        let mesh = FragmentMesh::parse(&bytes).unwrap();
+        assert_eq!(mesh.positions.len(), 3);
+        assert!(FragmentMesh::parse(b"nope").is_none());
+    }
+    #[test]
+    fn fragment_index_lists_every_variant_including_omitted() {
+        let grouped = fragment_variants(&json!({
+            "models": [
+                {"tech": "SeamothFragment", "name": "Seamoth fragment", "variant": "Seamoth fragment 2", "mesh": "b.bin", "prefab": "WorldEntities/Fragments/SeamothFragment2.prefab", "class_id": "b"},
+                {"tech": "SeamothFragment", "name": "Seamoth fragment", "variant": "Seamoth fragment", "mesh": "a.bin", "prefab": "WorldEntities/Fragments/SeamothFragment.prefab", "class_id": "a"},
+                {"tech": "OldFragment", "name": "Old fragment", "mesh": "old.bin"}
+            ],
+            "omitted": [
+                {"tech": "SeamothFragment", "name": "Seamoth fragment", "variant": "Seamoth fragment 3", "prefab": "WorldEntities/Fragments/SeamothFragment3.prefab", "class_id": "c", "reason": "No static renderer mesh recovered"},
+                {"tech": "SeamothFragment", "name": "Seamoth fragment", "variant": "Seamoth fragment", "prefab": "WorldEntities/Fragments/SeamothFragment.prefab", "class_id": "a", "reason": "duplicate"}
+            ]
+        }));
+        let variants = &grouped["SeamothFragment"];
+        assert_eq!(
+            variants
+                .iter()
+                .map(|v| v.label.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "Seamoth fragment",
+                "Seamoth fragment 2",
+                "Seamoth fragment 3"
+            ]
+        );
+        assert_eq!(variants[0].mesh.as_deref(), Some("a.bin"));
+        assert!(variants[2].mesh.is_none());
+        assert!(variants[2].reason.is_some());
+        assert_eq!(grouped["OldFragment"].len(), 1);
+        assert_eq!(grouped["OldFragment"][0].label, "Old fragment");
     }
     #[test]
     fn duplicate_blueprint_names_show_unlock_source() {
@@ -1567,7 +2296,7 @@ mod tests {
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             assert!(
                 tools
-                    .ui(ctx, &root, None, 0., ToolPage::Blueprints)
+                    .ui(ctx, &root, None, 0., ToolPage::Blueprints, true)
                     .is_none()
             );
         });
@@ -1586,7 +2315,7 @@ mod tests {
         };
         let save = serde_json::json!({"known_tech":[]});
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            tools.ui(ctx, &root, Some(&save), 1., ToolPage::Blueprints);
+            tools.ui(ctx, &root, Some(&save), 1., ToolPage::Blueprints, true);
         });
         tools.fuel_kind = "bioreactor".into();
         tools.fuel = "Fuel".into();
@@ -1594,7 +2323,7 @@ mod tests {
         tools.load = 1.;
         tools.reactors = 1;
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            tools.ui(ctx, &root, None, 1., ToolPage::Fuel);
+            tools.ui(ctx, &root, None, 1., ToolPage::Fuel, false);
         });
         let data = load_for_test(&root);
         let mut power = PowerSimulation::default();

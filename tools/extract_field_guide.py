@@ -133,16 +133,57 @@ def extract(context, code, output, tech_data=None):
     world_tech = {t.get("tech") for t in metadata.get("types", []) if t.get("tech")}
     harvest_sources = defaultdict(set)
     harvest_outputs = {}
+    tech_entries = {}
     if tech_data is not None:
         from extract_recipes import jsonc
 
         for entry in jsonc(tech_data).get("entries", []):
             source = tech_id(entry.get("techType"))
+            if source:
+                tech_entries[source] = entry
             product = tech_id(entry.get("harvestOutput"))
             if source and product:
                 harvest_outputs[source] = product
                 if source in world_tech:
                     harvest_sources[product].add(source)
+    # Knife damage is imported from the tool prefabs, never assumed.
+    knife_damage = {}
+    for tool in ("Knife", "HeatBlade"):
+        damage = number(components(tool).get(tool, {}).get("damage"))
+        if damage is not None:
+            knife_damage[tool] = damage
+    # Serialized prefab references (PPtr<GameObject> field -> m_PathID) join
+    # to the tech whose prefab components carry that PathID. This validates
+    # spawned-output identity (e.g. a tooth prefab) without name matching.
+    pathid_tech = {}
+    for tech, record in prefabs.items():
+        for scalar in record.get("scalars", {}).values():
+            if isinstance(scalar, dict) and isinstance(scalar.get("m_PathID"), int):
+                pathid_tech.setdefault(scalar["m_PathID"], set()).add(tech)
+
+    def prefab_reference(tech, component, field):
+        for document in prefabs.get(tech, {}).get("documents", {}).get(component, []):
+            found = re.search(
+                r"PPtr<GameObject> " + re.escape(field) + r"\b.*?SInt64 m_PathID = (-?\d+)",
+                document,
+                re.S,
+            )
+            if found:
+                owners = pathid_tech.get(int(found[1]), set()) - {tech}
+                if len(owners) == 1:
+                    return next(iter(owners))
+        return None
+
+    def health_variants(tech):
+        values = set()
+        for key, scalar in components(tech).items():
+            if not isinstance(scalar, dict):
+                continue
+            if key == "LiveMixin" and number(scalar.get("health")) is not None:
+                values.add(number(scalar["health"]))
+            if key.endswith("_LiveMixinData") and number(scalar.get("maxHealth")) is not None:
+                values.add(number(scalar["maxHealth"]))
+        return sorted(values)
 
     def map_tech(tech, target):
         if target in world_tech:
@@ -168,6 +209,43 @@ def extract(context, code, output, tech_data=None):
     breed_factor = re.search(
         r"breedInterval\s*=\s*data\.growingPeriod\s*\*\s*([\d.]+)f?", breed_code
     )
+    # Containment breeding space is counted in inventory-width units: a
+    # creature whose TechData itemSize is 4x4 uses 4 slots, 3x3 uses 3,
+    # and the default 1x1 uses 1. This is a general mechanic, not a
+    # per-creature table: slots come from each tech's imported itemSize.x
+    # (absent itemSize means the 1x1 default, as TechData only records
+    # non-default properties). A serialized waterParkSize, where a game
+    # provides one, still wins. Capacity is parsed from decompiled code
+    # only; if no explicit constant/ternary is found it stays unknown.
+    park_code = code_text(code, "WaterPark") + "\n" + breed_code
+    containment_capacity = None
+    large_capacity = None
+    ternary = re.search(
+        r"(?:maxCreature|creatureCapacity|containmentCapacity|capacity|count)"
+        r"[^;]{0,120}?\?\s*(\d+)\s*:\s*(\d+)",
+        park_code,
+        re.I,
+    )
+    if ternary:
+        large_capacity, containment_capacity = int(ternary[1]), int(ternary[2])
+    else:
+        found = re.search(
+            r"(?:maxCreatures?|creatureCapacity|containmentCapacity|capacity)"
+            r"\s*(?:=>|=)\s*(\d+)",
+            park_code,
+        )
+        if found:
+            containment_capacity = int(found[1])
+
+    def containment_slots(tech, breeding):
+        explicit = number(breeding.get("waterParkSize"))
+        if explicit is not None:
+            return explicit
+        size = tech_entries.get(tech, {}).get("itemSize")
+        if isinstance(size, dict) and number(size.get("x")) is not None:
+            return number(size["x"])
+        return 1.0
+    day_seconds = float(period[1]) if period else None
     for tech, record in sorted(prefabs.items()):
         scalars = record.get("scalars", {})
         eat, plant, grow = (
@@ -252,7 +330,7 @@ def extract(context, code, output, tech_data=None):
                 )
             )
 
-        def resource(category, rule, statistics, sources):
+        def resource(category, rule, statistics, sources, inputs=None, outputs=None, trigger=None):
             resources.append(
                 dict(
                     tech=tech,
@@ -261,8 +339,14 @@ def extract(context, code, output, tech_data=None):
                     rule=rule,
                     statistics=statistics,
                     source=sources,
+                    inputs=inputs or [],
+                    outputs=outputs or [],
+                    trigger=trigger,
                 )
             )
+
+        def link(linked, **extra):
+            return dict(tech=linked, name=title(linked), **extra) if linked else None
 
         if plant:
             resource(
@@ -275,6 +359,9 @@ def extract(context, code, output, tech_data=None):
                     plant_tech=target or None,
                 ),
                 ["Plantable", "GrowingPlant"],
+                inputs=[link(tech)],
+                outputs=[link(target)] if target else [],
+                trigger="Plant in a planter or growbed",
             )
         if fruit:
             resource(
@@ -309,8 +396,17 @@ def extract(context, code, output, tech_data=None):
                     maturity_seconds=growing,
                     breeding_interval_seconds=interval,
                     days_to_grow=number(breeding.get("daysToGrow")),
+                    initial_size=number(breeding.get("initialSize")),
+                    maximum_size=number(breeding.get("maxSize")),
+                    outside_size=number(breeding.get("outsideSize")),
+                    containment_slots=containment_slots(tech, breeding),
+                    containment_capacity=containment_capacity,
+                    containment_capacity_large=large_capacity,
                 ),
                 ["WaterParkCreatureData", "WaterParkCreature"],
+                inputs=[link(tech, quantity=2)],
+                outputs=[link(tech, quantity=1)],
+                trigger="Two mature creatures in containment with free space",
             )
         death = scalars.get("CreatureDeath", {})
         if death.get("respawn") is True:
@@ -340,6 +436,68 @@ def extract(context, code, output, tech_data=None):
                 "Picking removes this instance. A separate renewal source has not been established.",
                 {},
                 ["PickPrefab"],
+            )
+        egg = scalars.get("CreatureEgg", {})
+        if egg:
+            creature = tech_id(egg.get("creatureType"))
+            days = number(egg.get("daysBeforeHatching"))
+            hatch_seconds = days * day_seconds if days is not None and day_seconds else None
+            stats = dict(
+                hatch_days=days,
+                hatch_seconds=hatch_seconds,
+                creature_tech=creature or None,
+                undiscovered_egg_tech=tech_id(egg.get("overrideEggType")) or None,
+            )
+            resource(
+                "hatching",
+                "Hatches into " + (title(creature) if creature else "an unknown creature")
+                + " when placed in containment.",
+                stats,
+                ["CreatureEgg"],
+                inputs=[link(tech, quantity=1)],
+                outputs=[link(creature, quantity=1)] if creature else [],
+                trigger="Place in alien containment",
+            )
+            if creature and creature != tech:
+                resources.append(
+                    dict(
+                        tech=creature,
+                        name=title(creature),
+                        category="hatching",
+                        rule="Hatches from " + title(tech) + " in containment.",
+                        statistics=dict(stats, egg_tech=tech),
+                        source=["CreatureEgg"],
+                        inputs=[link(tech, quantity=1)],
+                        outputs=[link(creature, quantity=1)],
+                        trigger="Place egg in alien containment",
+                    )
+                )
+        entry = tech_entries.get(tech, {})
+        harvest_type = entry.get("harvestType")
+        product = harvest_outputs.get(tech)
+        if harvest_type == 3 and product:
+            health = health_variants(tech)
+            cuts = {}
+            for tool, damage in knife_damage.items():
+                if health and damage > 0:
+                    cuts[tool] = [math.ceil(h / damage) for h in health]
+            resource(
+                "harvest",
+                "Cutting with a knife drops " + title(product)
+                + ". The final cut gives the imported final-cut bonus.",
+                dict(
+                    harvest_output_tech=product,
+                    final_cut_bonus=number(entry.get("harvestFinalCutBonus")),
+                    plant_health=health or None,
+                    knife_damage=knife_damage.get("Knife"),
+                    thermoblade_damage=knife_damage.get("HeatBlade"),
+                    knife_cuts=cuts.get("Knife"),
+                    thermoblade_cuts=cuts.get("HeatBlade"),
+                ),
+                ["TechData", "LiveMixin", "Knife"],
+                inputs=[link("Knife")] if "Knife" in prefabs else [],
+                outputs=[link(product)],
+                trigger="Damage while alive with a knife",
             )
         if not any(r["tech"] == tech for r in resources):
             resource(
@@ -376,10 +534,35 @@ def extract(context, code, output, tech_data=None):
                     water_crop=food.get("water_crop"),
                 ),
                 source=["Plantable.plantTechType", "GrowingPlant"],
+                inputs=[dict(tech=food["tech"], name=food["name"])],
+                outputs=[dict(tech=target, name=title(target))],
+                trigger="Plant in a planter or growbed",
             )
         )
-    # These production behaviors are not global respawn claims. Only named
-    # TechType references can become output IDs; prefab names are not a join key.
+    # Creature production: output identity is validated through serialized
+    # prefab references or matching breakable-resource data, never spelling.
+    def production(subject, rule, statistics, sources, inputs, output, trigger):
+        record = dict(
+            tech=subject,
+            name=title(subject),
+            category="creature-produced",
+            rule=rule,
+            statistics=statistics,
+            source=sources,
+            inputs=inputs,
+            outputs=[dict(tech=output, name=title(output), quantity=1)] if output else [],
+            trigger=trigger,
+        )
+        resources.append(record)
+        # The output item owns the same method, so searching or opening it
+        # shows how it is produced instead of "unknown".
+        if output and output != subject:
+            resources[:] = [
+                r for r in resources
+                if not (r["tech"] == output and r["category"] == "unknown")
+            ]
+            resources.append(dict(record, tech=output, name=title(output)))
+
     stalker = code_text(code, "Stalker")
     if (
         "Stalker" in prefabs
@@ -392,18 +575,27 @@ def extract(context, code, output, tech_data=None):
             stalker,
         )
         named = re.search(r"TechType\.(StalkerTooth)\b", stalker)
-        resources.append(
+        tooth = (named[1] if named else None) or prefab_reference(
+            "Stalker", "Stalker", "toothPrefab"
+        )
+        shiny = [
+            dict(tech=t, name=title(t), hardness=number(r["scalars"]["HardnessMixin"].get("hardness")))
+            for t, r in sorted(prefabs.items())
+            if number(r.get("scalars", {}).get("HardnessMixin", {}).get("hardness")) is not None
+        ]
+        production(
+            "Stalker",
+            "Sheds a tooth when biting or picking up a shiny object. "
+            "Chance rises with the target hardness.",
             dict(
-                tech="Stalker",
-                name=title("Stalker"),
-                category="creature-produced",
-                rule="Can shed teeth when handling a shiny object or attacking. Chance depends on the target.",
-                statistics=dict(
-                    chance_multiplier=float(chance[1]) if chance else None,
-                    output_tech=named[1] if named else None,
-                ),
-                source=["Stalker"],
-            )
+                chance_multiplier=float(chance[1]) if chance else None,
+                output_tech=tooth,
+                shiny_targets=[t["tech"] for t in shiny],
+            ),
+            ["Stalker", "HardnessMixin"],
+            shiny,
+            tooth,
+            "Biting metal or picking up a shiny object",
         )
     treader = code_text(code, "SeaTreaderSounds")
     if (
@@ -412,20 +604,47 @@ def extract(context, code, output, tech_data=None):
         and "Physics.Raycast" in treader
     ):
         defaults = components("SeaTreader").get("SeaTreaderSounds", {})
-        named = re.search(r"TechType\.(\w+)\b", treader)
-        resources.append(
+        # The spawned chunk is a child breakable resource; the tech whose
+        # own breakable-resource defaults match it is the output identity.
+        child = components("SeaTreader").get("BreakableResource", {})
+        chunk = None
+        for tech, record in sorted(prefabs.items()):
+            if tech == "SeaTreader":
+                continue
+            other = record.get("scalars", {}).get("BreakableResource", {})
+            if other and child and all(
+                other.get(k) == child.get(k)
+                for k in ("prefabTechType", "chance", "defaultPrefabTechType", "hitsToBreak")
+            ):
+                chunk = tech
+                break
+        yields = []
+        if child:
+            for key, chance_key in (("prefabTechType", "chance"), ("defaultPrefabTechType", None)):
+                yielded = tech_id(child.get(key))
+                if yielded:
+                    yields.append(
+                        dict(
+                            tech=yielded,
+                            name=title(yielded),
+                            chance=number(child.get(chance_key)) if chance_key else None,
+                        )
+                    )
+        production(
+            "SeaTreader",
+            "Footsteps kick up chunks when a leg reaches terrain. "
+            "Breaking a chunk yields the listed resources.",
             dict(
-                tech="SeaTreader",
-                name=title("SeaTreader"),
-                category="creature-produced",
-                rule="Footsteps can produce chunks when the leg reaches terrain.",
-                statistics=dict(
-                    minimum_chunks=number(defaults.get("minChunksNum")),
-                    maximum_chunks=number(defaults.get("maxChunksNum")),
-                    output_tech=named[1] if named else None,
-                ),
-                source=["SeaTreaderSounds"],
-            )
+                minimum_chunks=number(defaults.get("minChunksNum")),
+                maximum_chunks=number(defaults.get("maxChunksNum")),
+                output_tech=chunk,
+                chunk_yields=[y["tech"] for y in yields],
+                hits_to_break=number(child.get("hitsToBreak")),
+            ),
+            ["SeaTreaderSounds", "BreakableResource"],
+            [],
+            chunk,
+            "Leg reaches terrain while walking",
         )
     # Both games have edible items and growable crops. Empty coverage
     # means prefab component extraction failed upstream; publishing

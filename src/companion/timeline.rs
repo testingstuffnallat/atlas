@@ -40,6 +40,126 @@ fn routes(event: &Value) -> Vec<Vec<String>> {
         })
         .collect()
 }
+
+/// One alternative trigger route. Routes are OR; required and ordered
+/// predecessors inside a route are AND; forbidden goals must not be
+/// completed (Below Zero branching goals). Ordered predecessors must
+/// complete in sequence before this route can fire.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Route {
+    required: Vec<String>,
+    forbidden: Vec<String>,
+    ordered: Vec<String>,
+    condition: String,
+    guard: String,
+    delay: Option<f64>,
+    kind: String,
+}
+fn strings(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+fn parse_routes(event: &Value) -> Vec<Route> {
+    let mut parsed = parse_routes_raw(event);
+    // Old imports can carry many textually identical routes (item
+    // routes whose subject was collapsed into one condition string);
+    // show each distinct route once.
+    let mut seen = BTreeSet::new();
+    parsed.retain(|route| {
+        seen.insert(format!(
+            "{:?}|{:?}|{:?}|{}|{}|{:?}",
+            route.required,
+            route.forbidden,
+            route.ordered,
+            route.condition,
+            route.guard,
+            route.delay
+        ))
+    });
+    parsed
+}
+fn parse_routes_raw(event: &Value) -> Vec<Route> {
+    if let Some(routes) = event["routes"].as_array() {
+        return routes
+            .iter()
+            .map(|r| Route {
+                required: strings(&r["required"]),
+                forbidden: strings(&r["forbidden"]),
+                ordered: strings(&r["ordered_predecessors"]),
+                condition: r["condition"].as_str().unwrap_or_default().into(),
+                guard: r["guard"].as_str().unwrap_or_default().into(),
+                delay: r["delay_seconds"].as_f64().filter(|d| *d > 0.),
+                kind: r["kind"].as_str().unwrap_or_default().into(),
+            })
+            .collect();
+    }
+    // Legacy imports: each condition is one alternative route.
+    let conditions = event["conditions"].as_array().cloned().unwrap_or_default();
+    conditions
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|c| Route {
+            required: routes(&serde_json::json!({"conditions":[c]}))
+                .into_iter()
+                .flatten()
+                .collect(),
+            condition: c.into(),
+            delay: delay(c),
+            ..Default::default()
+        })
+        .collect()
+}
+impl Route {
+    /// Goals that must complete for this route (AND inputs).
+    fn inputs(&self) -> Vec<String> {
+        let mut out = self.required.clone();
+        for id in &self.ordered {
+            if !out.contains(id) {
+                out.push(id.clone());
+            }
+        }
+        out
+    }
+}
+/// Blueprint techs this event unlocks, from structured unlock data with
+/// the legacy effect text as fallback.
+fn blueprint_unlocks(event: &Value) -> Vec<(String, Option<i64>)> {
+    let mut out: Vec<(String, Option<i64>)> = vec![];
+    for unlock in event["blueprint_unlocks"].as_array().into_iter().flatten() {
+        if let Some(tech) = unlock["tech"].as_str() {
+            let item = (tech.to_owned(), unlock["mode"].as_i64());
+            if !out.contains(&item) {
+                out.push(item);
+            }
+        }
+    }
+    if out.is_empty() {
+        for effect in event["effects"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            for prefix in [
+                "Make blueprint available: ",
+                "Add scanner blueprint progress/unlockable: ",
+            ] {
+                if let Some(tech) = effect.strip_prefix(prefix) {
+                    let item = (tech.trim_end_matches('.').to_owned(), None);
+                    if !out.contains(&item) {
+                        out.push(item);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
 /// Playback keys navigate to the radio entry, without changing saved-state checks.
 fn display_id(data: &Knowledge, id: &str) -> String {
     id.strip_prefix("OnPlay")
@@ -47,30 +167,125 @@ fn display_id(data: &Knowledge, id: &str) -> String {
         .unwrap_or(id)
         .to_owned()
 }
-fn earlier_steps(data: &Knowledge, selected: &str) -> Vec<String> {
-    fn visit(data: &Knowledge, id: &str, seen: &mut BTreeSet<String>, out: &mut Vec<String>) {
-        if seen.len() >= 64 || !seen.insert(id.to_owned()) {
-            return;
+/// Layered DAG around the selected event: every ancestor (left) and
+/// descendant (right), one node per event, no node cap.
+#[derive(Clone, Debug, PartialEq)]
+enum EdgeKind {
+    Required,
+    Forbidden,
+    Ordered(usize),
+}
+#[derive(Clone, Debug)]
+struct GraphEdge {
+    from: String,
+    to: String,
+    route: usize,
+    kind: EdgeKind,
+}
+fn progression_graph(data: &Knowledge, selected: &str) -> (Vec<(String, i32)>, Vec<GraphEdge>) {
+    use std::collections::BTreeMap;
+    let mut edges: Vec<GraphEdge> = vec![];
+    for event in &data.events {
+        let to = label(event, "id");
+        if to.starts_with("OnPlay") {
+            continue;
         }
-        let Some(event) = data.events.iter().find(|e| e["id"] == id) else {
-            return;
-        };
-        for key in prerequisites(event) {
-            let key = display_id(data, &key);
-            if !seen.contains(&key) {
-                visit(data, &key, seen, out);
-                out.push(key);
+        for (route_index, route) in parse_routes(event).iter().enumerate() {
+            for id in &route.required {
+                edges.push(GraphEdge {
+                    from: display_id(data, id),
+                    to: to.clone(),
+                    route: route_index,
+                    kind: EdgeKind::Required,
+                });
+            }
+            for id in &route.forbidden {
+                edges.push(GraphEdge {
+                    from: display_id(data, id),
+                    to: to.clone(),
+                    route: route_index,
+                    kind: EdgeKind::Forbidden,
+                });
+            }
+            for (i, id) in route.ordered.iter().enumerate() {
+                edges.push(GraphEdge {
+                    from: display_id(data, id),
+                    to: to.clone(),
+                    route: route_index,
+                    kind: EdgeKind::Ordered(i),
+                });
+                if i > 0 {
+                    edges.push(GraphEdge {
+                        from: display_id(data, &route.ordered[i - 1]),
+                        to: display_id(data, id),
+                        route: route_index,
+                        kind: EdgeKind::Ordered(i),
+                    });
+                }
             }
         }
     }
-    let mut out = vec![];
-    visit(data, selected, &mut BTreeSet::new(), &mut out);
-    out
+    edges.retain(|e| e.from != e.to);
+    edges.sort_by(|a, b| (&a.from, &a.to, a.route).cmp(&(&b.from, &b.to, b.route)));
+    edges.dedup_by(|a, b| {
+        a.from == b.from && a.to == b.to && a.route == b.route && a.kind == b.kind
+    });
+    // Longest-path distance in each direction, bounded by node count so
+    // cyclic imports terminate.
+    let bound = data.events.len() + edges.len() + 1;
+    let mut ancestors: BTreeMap<String, i32> = BTreeMap::new();
+    let mut descendants: BTreeMap<String, i32> = BTreeMap::new();
+    for _ in 0..bound {
+        let mut changed = false;
+        for edge in &edges {
+            let to_dist = if edge.to == selected {
+                Some(0)
+            } else {
+                ancestors.get(&edge.to).copied()
+            };
+            if let Some(d) = to_dist {
+                let entry = ancestors.entry(edge.from.clone()).or_insert(d + 1);
+                if *entry < d + 1 {
+                    *entry = d + 1;
+                    changed = true;
+                }
+            }
+            let from_dist = if edge.from == selected {
+                Some(0)
+            } else {
+                descendants.get(&edge.from).copied()
+            };
+            if let Some(d) = from_dist {
+                let entry = descendants.entry(edge.to.clone()).or_insert(d + 1);
+                if *entry < d + 1 {
+                    *entry = d + 1;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut layer: BTreeMap<String, i32> = BTreeMap::from([(selected.to_owned(), 0)]);
+    for (id, d) in &ancestors {
+        if id != selected {
+            layer.insert(id.clone(), -*d);
+        }
+    }
+    for (id, d) in &descendants {
+        if id != selected && !ancestors.contains_key(id) {
+            layer.insert(id.clone(), *d);
+        }
+    }
+    let kept: BTreeSet<&str> = layer.keys().map(String::as_str).collect();
+    edges.retain(|e| kept.contains(e.from.as_str()) && kept.contains(e.to.as_str()));
+    (layer.into_iter().collect(), edges)
 }
 fn prerequisites(event: &Value) -> Vec<String> {
-    routes(event)
-        .into_iter()
-        .flatten()
+    parse_routes(event)
+        .iter()
+        .flat_map(Route::inputs)
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
@@ -288,7 +503,7 @@ impl Dashboard {
                         for event in rows {
                             let id = label(event, "id");
                             let color = if event_complete(save, event) {
-                                GREEN
+                                GREEN()
                             } else {
                                 ui.visuals().text_color()
                             };
@@ -320,16 +535,12 @@ impl Dashboard {
                             ui,
                             crate::saves::event_status(save, &self.selected),
                             if event_complete(Some(save), event) {
-                                GREEN
+                                GREEN()
                             } else {
-                                GOLD
+                                GOLD()
                             },
                         );
                     }
-                    let conditions = event["conditions"].as_array().cloned().unwrap_or_default();
-                    let alternative = event["trigger"]
-                        .as_str()
-                        .is_some_and(|s| s.starts_with("Alternative routes"));
                     let next = data
                         .events
                         .iter()
@@ -341,32 +552,7 @@ impl Dashboard {
                         })
                         .map(|e| label(e, "id"))
                         .collect::<Vec<_>>();
-                    self.progression_diagram(ui, data, save, &conditions, &next);
-                    let earlier = earlier_steps(data, &self.selected);
-                    if !earlier.is_empty() {
-                        egui::CollapsingHeader::new("Earlier connections")
-                            .default_open(true)
-                            .show(ui, |ui| {
-                                for (index, id) in earlier.iter().enumerate() {
-                                    ui.horizontal(|ui| {
-                                        let done = data
-                                            .events
-                                            .iter()
-                                            .find(|e| e["id"] == *id)
-                                            .is_some_and(|e| event_complete(save, e));
-                                        badge(
-                                            ui,
-                                            &format!("{}", index + 1),
-                                            if done { GREEN } else { MUTED },
-                                        );
-                                        if ui.link(title(data, id)).clicked() {
-                                            self.selected = id.clone();
-                                        }
-                                    });
-                                }
-                            });
-                    }
-
+                    self.progression_diagram(ui, data, save);
                     if let Some(seconds) =
                         save.and_then(|s| crate::saves::scheduled_remaining(s, &self.selected))
                     {
@@ -374,73 +560,14 @@ impl Dashboard {
                             ui,
                             "Remaining on the saved game clock",
                             &duration(Some(seconds)),
-                            ACCENT,
+                            ACCENT(),
                         );
                         ui.add_space(crate::ui_polish::SPACE_SM);
                     }
                     card(ui, |ui| {
-                        ui.strong(if alternative {
-                            "Trigger routes"
-                        } else {
-                            "Conditions"
-                        });
-                        if alternative {
-                            ui.weak("Any listed route can schedule this event.");
-                        }
-                        if conditions.is_empty() {
-                            ui.weak("No trigger condition was recovered for this entry.");
-                        }
-                        for (i, c) in conditions.iter().filter_map(Value::as_str).enumerate() {
-                            ui.separator();
-                            ui.horizontal_wrapped(|ui| {
-                                if conditions.len() > 1 {
-                                    badge(ui, &format!("Route {}", i + 1), ACCENT);
-                                }
-                                ui.label(condition_name(data, c));
-                            });
-                            if let Some(guard) = event["routes"]
-                                .get(i)
-                                .and_then(|r| r["guard"].as_str())
-                                .filter(|s| !s.is_empty())
-                            {
-                                ui.weak(guard);
-                            }
-                            let goals = routes(&serde_json::json!({"conditions":[c]}))
-                                .into_iter()
-                                .flatten()
-                                .collect::<Vec<_>>();
-                            for id in goals {
-                                ui.horizontal(|ui| {
-                                    badge(
-                                        ui,
-                                        if complete(save, &id) {
-                                            "Met"
-                                        } else if save.is_some() {
-                                            "Not recorded"
-                                        } else {
-                                            ""
-                                        },
-                                        if complete(save, &id) { GREEN } else { MUTED },
-                                    );
-                                    if ui.link(title(data, &id)).clicked() {
-                                        self.selected = display_id(data, &id);
-                                    }
-                                });
-                            }
-                            if let Some(seconds) = delay(c) {
-                                ui.weak(format!("Then wait {}", duration(Some(seconds))));
-                            }
-                            if let Some(item) = c
-                                .strip_prefix("Add ")
-                                .and_then(|s| s.split_once(" to inventory").map(|(item, _)| item))
-                                && ui.small_button("Find on Map").clicked()
-                            {
-                                *action = Some(Action::Map {
-                                    tech: Some(item.into()),
-                                    position: None,
-                                });
-                            }
-                        }
+                        ui.strong("Trigger Routes");
+                        ui.weak("Any one route can schedule this event. Inputs on a route are all required.");
+                        self.progression_tree(ui, data, save, &rules, action);
                     });
                     if let Some(effects) = event["effects"].as_array().filter(|v| !v.is_empty()) {
                         card(ui, |ui| {
@@ -465,137 +592,333 @@ impl Dashboard {
             });
         });
     }
-    fn progression_diagram(
+    /// Full selected-centred DAG: all ancestors and descendants, OR
+    /// routes converge on numbered junctions, AND inputs share a
+    /// junction, forbidden edges are red, ordered edges gold numbered.
+    fn progression_diagram(&mut self, ui: &mut egui::Ui, data: &Knowledge, save: Option<&Value>) {
+        let (nodes, edges) = progression_graph(data, &self.selected);
+        if nodes.len() <= 1 && edges.is_empty() {
+            ui.weak("No progression connections were recovered for this event.");
+            return;
+        }
+        use std::collections::BTreeMap;
+        let min_layer = nodes.iter().map(|(_, l)| *l).min().unwrap_or(0);
+        let max_layer = nodes.iter().map(|(_, l)| *l).max().unwrap_or(0);
+        let mut columns: BTreeMap<i32, Vec<String>> = BTreeMap::new();
+        for (id, layer) in &nodes {
+            columns.entry(*layer).or_default().push(id.clone());
+        }
+        for ids in columns.values_mut() {
+            ids.sort_by_key(|id| title(data, id).to_lowercase());
+        }
+        let rows = columns.values().map(Vec::len).max().unwrap_or(1);
+        let col_w = 196.;
+        let row_h = 58.;
+        let width = ((max_layer - min_layer + 1) as f32 * col_w).max(ui.available_width());
+        let height = rows as f32 * row_h + 30.;
+        ui.weak(format!(
+            "{} connected events, {} connections. Routes are alternatives (OR), inputs on one route are all required (AND).",
+            nodes.len(), edges.len()
+        ));
+        egui::ScrollArea::horizontal()
+            .id_salt("progression-diagram")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+                let mut pos: BTreeMap<String, egui::Rect> = BTreeMap::new();
+                for (layer, ids) in &columns {
+                    let x = rect.left() + (layer - min_layer) as f32 * col_w + col_w / 2.;
+                    let total = ids.len() as f32 * row_h;
+                    for (i, id) in ids.iter().enumerate() {
+                        let y = rect.top() + (height - 30. - total) / 2. + row_h * (i as f32 + 0.5);
+                        pos.insert(id.clone(), egui::Rect::from_center_size(
+                            Pos2::new(x, y), egui::vec2(col_w - 34., 46.)));
+                    }
+                }
+                // Route junctions just left of each target node.
+                let mut junctions: BTreeMap<(String, usize), Pos2> = BTreeMap::new();
+                for edge in &edges {
+                    if let Some(target) = pos.get(&edge.to) {
+                        junctions.entry((edge.to.clone(), edge.route))
+                            .or_insert(Pos2::new(target.left() - 13., target.center().y));
+                    }
+                }
+                // Offset junctions when a target has several routes.
+                let mut per_target: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+                for (to, route) in junctions.keys() { per_target.entry(to.clone()).or_default().push(*route); }
+                for (to, routes) in &per_target {
+                    if routes.len() > 1 {
+                        for (i, route) in routes.iter().enumerate() {
+                            if let Some(point) = junctions.get_mut(&(to.clone(), *route)) {
+                                point.y += (i as f32 - (routes.len() - 1) as f32 / 2.) * 16.;
+                            }
+                        }
+                    }
+                }
+                for edge in &edges {
+                    let (Some(from), Some(to)) = (pos.get(&edge.from), pos.get(&edge.to)) else { continue };
+                    let junction = junctions[&(edge.to.clone(), edge.route)];
+                    let done = data.events.iter().find(|e| e["id"] == edge.from)
+                        .map(|e| event_complete(save, e))
+                        .unwrap_or_else(|| complete(save, &edge.from));
+                    let (color, width_px) = match &edge.kind {
+                        EdgeKind::Forbidden => (RED(), 1.6_f32),
+                        EdgeKind::Ordered(_) => (GOLD(), 1.6_f32),
+                        EdgeKind::Required if done => (GREEN(), 2_f32),
+                        EdgeKind::Required => (crate::ui_polish::WIDGET_HOVER_STROKE(), 1_f32),
+                    };
+                    let stroke = Stroke::new(width_px, color);
+                    let a = from.right_center();
+                    let mid_x = (a.x + junction.x) / 2.;
+                    let painter = ui.painter();
+                    if edge.kind == EdgeKind::Forbidden {
+                        // Dashed red line with a cross at the junction.
+                        let mut t = 0.;
+                        let total = (junction - a).length();
+                        while t < total {
+                            let start = a + (junction - a) * (t / total.max(1.));
+                            let end = a + (junction - a) * ((t + 7.).min(total) / total.max(1.));
+                            painter.line_segment([start, end], stroke);
+                            t += 12.;
+                        }
+                        painter.line_segment([junction + egui::vec2(-4., -4.), junction + egui::vec2(4., 4.)], stroke);
+                        painter.line_segment([junction + egui::vec2(-4., 4.), junction + egui::vec2(4., -4.)], stroke);
+                    } else {
+                        painter.line_segment([a, Pos2::new(mid_x, a.y)], stroke);
+                        painter.line_segment([Pos2::new(mid_x, a.y), Pos2::new(mid_x, junction.y)], stroke);
+                        painter.line_segment([Pos2::new(mid_x, junction.y), junction], stroke);
+                    }
+                    if let EdgeKind::Ordered(index) = edge.kind {
+                        painter.text(
+                            Pos2::new(mid_x, (a.y + junction.y) / 2.),
+                            egui::Align2::CENTER_CENTER,
+                            format!("{}", index + 1),
+                            crate::ui_polish::diagram_font(ui, 0.72),
+                            GOLD(),
+                        );
+                    }
+                    let _ = to;
+                }
+                for ((to, route), point) in &junctions {
+                    let target = pos[to];
+                    ui.painter().arrow(*point, target.left_center() - *point,
+                        Stroke::new(1.4_f32, ACCENT()));
+                    ui.painter().circle_filled(*point, 8., crate::ui_polish::CARD_FILL());
+                    ui.painter().circle_stroke(*point, 8., Stroke::new(1_f32, ACCENT()));
+                    ui.painter().text(*point, egui::Align2::CENTER_CENTER,
+                        format!("{}", route + 1),
+                        crate::ui_polish::diagram_font(ui, 0.66), ACCENT());
+                }
+                for (id, layer) in &nodes {
+                    let r = pos[id];
+                    let done = data.events.iter().find(|e| e["id"] == *id)
+                        .map(|e| event_complete(save, e))
+                        .unwrap_or_else(|| complete(save, id));
+                    let color = if *layer == 0 { ACCENT() } else if done { GREEN() } else { MUTED() };
+                    ui.painter().rect_filled(r, crate::ui_polish::CARD_RADIUS, crate::ui_polish::CARD_FILL());
+                    ui.painter().rect_stroke(r, crate::ui_polish::CARD_RADIUS,
+                        Stroke::new(if *layer == 0 { 2_f32 } else { 1_f32 }, color),
+                        egui::StrokeKind::Inside);
+                    let galley = ui.painter().layout(title(data, id),
+                        crate::ui_polish::diagram_font(ui, 0.72), color, r.width() - 12.);
+                    ui.painter().with_clip_rect(r.shrink(4.)).galley(
+                        r.min + egui::vec2(6., 5.), galley, color);
+                    if ui.interact(r, ui.id().with(("progression-node", id)), egui::Sense::click())
+                        .on_hover_text(title(data, id)).clicked() {
+                        self.selected = display_id(data, id);
+                    }
+                }
+                ui.painter().text(rect.left_bottom(), egui::Align2::LEFT_BOTTOM,
+                    "Earlier / Selected / Next, numbered circles are alternative routes, red dashed must not complete, gold numbered are ordered",
+                    crate::ui_polish::diagram_font(ui, 0.61), MUTED());
+            });
+    }
+    /// Recursive OR/AND tree for the selected event. Every connected
+    /// event expands once; repeats link back instead of re-expanding,
+    /// so shared prerequisites cannot blow up the tree.
+    fn progression_tree(
         &mut self,
         ui: &mut egui::Ui,
         data: &Knowledge,
         save: Option<&Value>,
-        conditions: &[Value],
-        next: &[String],
+        rules: &crate::planning::Data,
+        action: &mut Option<Action>,
     ) {
-        let h = (conditions.len().max(next.len()).clamp(1, 5) as f32 * 74.).max(120.);
-        let (rect, _) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), h + 25.),
-            egui::Sense::hover(),
+        let mut expanded = BTreeSet::new();
+        let selected = self.selected.clone();
+        self.tree_event(
+            ui,
+            data,
+            save,
+            rules,
+            action,
+            &selected,
+            0,
+            &mut expanded,
+            &mut vec![],
         );
-        let w = (rect.width() / 3. - 12.).max(35.);
-        let mut nodes = vec![];
-        for (i, c) in conditions
-            .iter()
-            .filter_map(Value::as_str)
-            .take(5)
-            .enumerate()
-        {
-            let r = egui::Rect::from_center_size(
-                Pos2::new(
-                    rect.left() + rect.width() / 6.,
-                    rect.top() + h * (i as f32 + 0.5) / conditions.len().clamp(1, 5) as f32,
-                ),
-                egui::vec2(w, 62.),
-            );
-            let name = format!(
-                "{}{}",
-                condition_name(data, c),
-                delay(c)
-                    .map(|s| format!("\n+ {}", duration(Some(s))))
-                    .unwrap_or_default()
-            );
-            let id = routes(&serde_json::json!({"conditions":[c]}))
-                .first()
-                .filter(|v| v.len() == 1)
-                .map(|v| v[0].clone());
-            nodes.push((0, id, name, r));
-        }
-        nodes.push((
-            1,
-            Some(self.selected.clone()),
-            title(data, &self.selected),
-            egui::Rect::from_center_size(
-                Pos2::new(rect.center().x, rect.top() + h / 2.),
-                egui::vec2(w, 62.),
-            ),
-        ));
-        for (i, id) in next.iter().take(5).enumerate() {
-            let r = egui::Rect::from_center_size(
-                Pos2::new(
-                    rect.right() - rect.width() / 6.,
-                    rect.top() + h * (i as f32 + 0.5) / next.len().clamp(1, 5) as f32,
-                ),
-                egui::vec2(w, 62.),
-            );
-            nodes.push((2, Some(id.clone()), title(data, id), r));
-        }
-        let center = nodes.iter().find(|n| n.0 == 1).unwrap().3.center();
-        for (col, _, _, r) in &nodes {
-            if *col != 1 {
-                let (a, b) = if *col == 0 {
-                    (r.right_center(), center - egui::vec2(w / 2., 0.))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn tree_event(
+        &mut self,
+        ui: &mut egui::Ui,
+        data: &Knowledge,
+        save: Option<&Value>,
+        rules: &crate::planning::Data,
+        action: &mut Option<Action>,
+        id: &str,
+        depth: usize,
+        expanded: &mut BTreeSet<String>,
+        path: &mut Vec<String>,
+    ) {
+        let indent = depth as f32 * 18.;
+        ui.horizontal(|ui| {
+            ui.add_space(indent);
+            let done = data
+                .events
+                .iter()
+                .find(|e| e["id"] == id)
+                .map(|e| event_complete(save, e))
+                .unwrap_or_else(|| complete(save, id));
+            badge(
+                ui,
+                if done {
+                    "Done"
+                } else if save.is_some() {
+                    "Not recorded"
                 } else {
-                    (center + egui::vec2(w / 2., 0.), r.left_center())
-                };
-                ui.painter().arrow(
-                    a,
-                    b - a,
-                    Stroke::new(1_f32, crate::ui_polish::WIDGET_HOVER_STROKE),
-                );
+                    ""
+                },
+                if done { GREEN() } else { MUTED() },
+            );
+            if ui.link(title(data, id)).clicked() {
+                self.selected = display_id(data, id);
             }
-        }
-        for (col, id, name, r) in nodes {
-            let done = id.as_deref().is_some_and(|id| {
-                data.events
-                    .iter()
-                    .find(|e| e["id"] == id)
-                    .map(|e| event_complete(save, e))
-                    .unwrap_or_else(|| complete(save, id))
+        });
+        if path.contains(&id.to_owned()) {
+            ui.horizontal(|ui| {
+                ui.add_space(indent + 18.);
+                ui.weak("Cycle in imported routes.");
             });
-            let color = if done {
-                GREEN
-            } else if col == 1 {
-                ACCENT
-            } else {
-                MUTED
-            };
-            ui.painter().rect_filled(
-                r,
-                crate::ui_polish::CARD_RADIUS,
-                crate::ui_polish::CARD_FILL,
-            );
-            ui.painter().rect_stroke(
-                r,
-                crate::ui_polish::CARD_RADIUS,
-                Stroke::new(1_f32, color),
-                egui::StrokeKind::Inside,
-            );
-            let galley = ui.painter().layout(
-                name,
-                crate::ui_polish::diagram_font(ui, 0.72),
-                color,
-                w - 12.,
-            );
-            ui.painter().with_clip_rect(r.shrink(4.)).galley(
-                r.min + egui::vec2(6., 5.),
-                galley,
-                color,
-            );
-            if let Some(id) = id
-                && ui
-                    .interact(
-                        r,
-                        ui.id().with(("progression", col, &id, r.top().to_bits())),
-                        egui::Sense::click(),
-                    )
-                    .clicked()
-            {
-                self.selected = display_id(data, &id);
+            return;
+        }
+        if !expanded.insert(id.to_owned()) {
+            ui.horizontal(|ui| {
+                ui.add_space(indent + 18.);
+                ui.weak("Shown above.");
+            });
+            return;
+        }
+        let Some(event) = data.events.iter().find(|e| e["id"] == id).cloned() else {
+            return;
+        };
+        for (tech, mode) in blueprint_unlocks(&event) {
+            ui.horizontal(|ui| {
+                ui.add_space(indent + 18.);
+                ui.label(format!(
+                    "{} {}",
+                    if mode == Some(1) {
+                        "Unlocks blueprint:"
+                    } else {
+                        "Blueprint progress:"
+                    },
+                    rules.name(&tech)
+                ));
+                if ui.small_button("Open Blueprint").clicked() {
+                    *action = Some(Action::Blueprint(tech.clone()));
+                }
+            });
+        }
+        let routes = parse_routes(&event);
+        if routes.is_empty() {
+            ui.horizontal(|ui| {
+                ui.add_space(indent + 18.);
+                ui.weak("No trigger route recovered.");
+            });
+            return;
+        }
+        path.push(id.to_owned());
+        for (index, route) in routes.iter().enumerate() {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(indent + 18.);
+                badge(ui, &format!("Route {}", index + 1), ACCENT());
+                if routes.len() > 1 {
+                    ui.weak("OR");
+                }
+                if !route.kind.is_empty() {
+                    ui.weak(&route.kind);
+                }
+                let condition = if route.condition.is_empty() {
+                    String::new()
+                } else {
+                    condition_name(data, &route.condition)
+                };
+                if !condition.is_empty() {
+                    ui.label(condition);
+                }
+                if let Some(seconds) = route.delay {
+                    ui.weak(format!("Then wait {}", duration(Some(seconds))));
+                }
+            });
+            if !route.guard.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.add_space(indent + 36.);
+                    ui.weak(&route.guard);
+                });
+            }
+            if !route.required.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.add_space(indent + 36.);
+                    ui.weak("All required (AND):");
+                });
+                for required in &route.required {
+                    self.tree_event(
+                        ui,
+                        data,
+                        save,
+                        rules,
+                        action,
+                        &display_id(data, required),
+                        depth + 2,
+                        expanded,
+                        path,
+                    );
+                }
+            }
+            if !route.ordered.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.add_space(indent + 36.);
+                    ui.weak("In order:");
+                });
+                for (i, ordered) in route.ordered.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.add_space(indent + 54.);
+                        badge(ui, &format!("{}", i + 1), GOLD());
+                    });
+                    self.tree_event(
+                        ui,
+                        data,
+                        save,
+                        rules,
+                        action,
+                        &display_id(data, ordered),
+                        depth + 3,
+                        expanded,
+                        path,
+                    );
+                }
+            }
+            for forbidden in &route.forbidden {
+                ui.horizontal(|ui| {
+                    ui.add_space(indent + 36.);
+                    badge(ui, "Must not complete", RED());
+                    if ui.link(title(data, forbidden)).clicked() {
+                        self.selected = display_id(data, forbidden);
+                    }
+                });
             }
         }
-        ui.painter().text(
-            rect.left_bottom(),
-            egui::Align2::LEFT_BOTTOM,
-            "Triggers / Selected / Next",
-            crate::ui_polish::diagram_font(ui, 0.61),
-            MUTED,
-        );
+        path.pop();
     }
 }
 #[cfg(test)]
@@ -637,22 +960,6 @@ mod tests {
         );
     }
     #[test]
-    fn earlier_connections_include_complete_radio_chain_without_playback_duplicates() {
-        let data = Knowledge {
-            events: vec![
-                serde_json::json!({"id":"RadioOne","routes":[{"required":["Start"]}]}),
-                serde_json::json!({"id":"RadioTwo","routes":[{"required":["OnPlayRadioOne"]}]}),
-                serde_json::json!({"id":"RadioThree","routes":[{"required":["OnPlayRadioTwo"]}]}),
-                serde_json::json!({"id":"Destroy","routes":[{"required":["OnPlayRadioThree"]}]}),
-            ],
-            ..Default::default()
-        };
-        assert_eq!(
-            earlier_steps(&data, "Destroy"),
-            vec!["Start", "RadioOne", "RadioTwo", "RadioThree"]
-        );
-    }
-    #[test]
     fn cyclic_import_cannot_recurse_forever() {
         let data = Knowledge {
             events: vec![
@@ -661,6 +968,46 @@ mod tests {
             ],
             ..Default::default()
         };
-        assert_eq!(earlier_steps(&data, "A"), vec!["B"]);
+        let (nodes, _) = progression_graph(&data, "A");
+        assert_eq!(nodes.len(), 2);
+    }
+    #[test]
+    fn graph_has_no_node_cap_and_keeps_or_and_forbidden_ordered() {
+        let mut events = vec![serde_json::json!({"id":"Target","routes":[
+            {"required":["A","B"],"forbidden":["X"],"ordered_predecessors":["O1","O2"]},
+            {"required":["C"]}
+        ],"blueprint_unlocks":[{"tech":"Seamoth","mode":1}]})];
+        for id in ["A", "B", "C", "X", "O1", "O2"] {
+            events.push(serde_json::json!({"id":id,"routes":[]}));
+        }
+        for i in 0..9 {
+            events.push(serde_json::json!({"id":format!("Next{i}"),
+                "routes":[{"required":["Target"]}]}));
+        }
+        let data = Knowledge {
+            events,
+            ..Default::default()
+        };
+        let (nodes, edges) = progression_graph(&data, "Target");
+        assert_eq!(nodes.len(), 16);
+        assert!(
+            edges
+                .iter()
+                .any(|e| e.kind == EdgeKind::Forbidden && e.from == "X")
+        );
+        assert!(
+            edges
+                .iter()
+                .any(|e| e.kind == EdgeKind::Ordered(1) && e.from == "O1" && e.to == "O2")
+        );
+        // Alternative routes stay separate junctions.
+        assert!(edges.iter().any(|e| e.route == 0 && e.from == "A"));
+        assert!(edges.iter().any(|e| e.route == 1 && e.from == "C"));
+        let route = &parse_routes(&data.events[0])[0];
+        assert_eq!(route.inputs(), vec!["A", "B", "O1", "O2"]);
+        assert_eq!(
+            blueprint_unlocks(&data.events[0]),
+            vec![("Seamoth".into(), Some(1))]
+        );
     }
 }

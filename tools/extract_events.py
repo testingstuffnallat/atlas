@@ -266,6 +266,10 @@ def extract(dump, pda, language, tech_enum, code, output):
                 + item(n)
                 + "."
             )
+            if tech.get(n):
+                r.setdefault("blueprint_unlocks", []).append(
+                    dict(tech=tech[n], mode=unlock)
+                )
         for data in re.findall(
             r"UnlockItemData data\n(.*?)(?=\n\t{4,6}[^\t]|\Z)", block, re.S
         ):

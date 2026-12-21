@@ -875,6 +875,7 @@ def cleanup_import_work(scratch, build, defer=True, logger=None):
         "terrain-cache",
         "base-models",
         "object-models",
+        "fragment-models",
         "base-planner",
         "asset-export-cache",
         "event-audio-cache",

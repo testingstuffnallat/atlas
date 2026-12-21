@@ -435,7 +435,7 @@ impl Dashboard {
                 for (col, result) in cols.iter_mut().zip(&comparison.results) {
                     card(col, |ui| {
                         ui.strong(&result.site.name);
-                        ui.colored_label(ACCENT, pretty(&result.biome));
+                        ui.colored_label(ACCENT(), pretty(&result.biome));
                         ui.label(format!("Depth {:.0} m", (-result.site.position[1]).max(0.)));
                         ui.label(format!(
                             "Water estimate {}",
@@ -470,9 +470,9 @@ impl Dashboard {
                                 None => "Radiation: no save reading",
                             },
                             if result.radiation == Some(true) {
-                                RED
+                                RED()
                             } else {
-                                MUTED
+                                MUTED()
                             },
                         );
                         if ui.small_button("Find on Map").clicked() {
@@ -526,7 +526,7 @@ impl Dashboard {
                                                 }
                                                 for (_, name, count) in drops {
                                                     ui.colored_label(
-                                                        ACCENT,
+                                                        ACCENT(),
                                                         format!("{name} × {}", floor_count(*count)),
                                                     );
                                                 }
@@ -560,21 +560,21 @@ fn radar(ui: &mut egui::Ui, counts: [f64; 4], maximum: f64) {
         let edge = center + dir * radius;
         ui.painter().line_segment(
             [center, edge],
-            Stroke::new(1_f32, crate::ui_polish::WIDGET_STROKE),
+            Stroke::new(1_f32, crate::ui_polish::WIDGET_STROKE()),
         );
         ui.painter().text(
             center + dir * (radius + 15.),
             egui::Align2::CENTER_CENTER,
             format!("{}\n{}", names[i], floor_count(*n)),
             crate::ui_polish::diagram_font(ui, 0.56),
-            MUTED,
+            MUTED(),
         );
         points.push(center + dir * (radius * (*n as f32 / max).sqrt()).max(2.));
     }
     ui.painter().add(egui::Shape::convex_polygon(
         points,
-        ACCENT.gamma_multiply(0.16),
-        Stroke::new(1.5_f32, ACCENT),
+        ACCENT().gamma_multiply(0.16),
+        Stroke::new(1.5_f32, ACCENT()),
     ));
 }
 fn floor_count(value: f64) -> u64 {

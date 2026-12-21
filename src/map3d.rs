@@ -1380,9 +1380,11 @@ impl Viewer {
                         .wrap(),
                     );
                 });
-                if !self.detail_status.is_empty() {
-                    ui.weak(&self.detail_status);
-                }
+                // Always occupy the detail-status row so its first
+                // appearance does not shrink the 3D viewport.
+                ui.add(
+                    egui::Label::new(egui::RichText::new(&self.detail_status).weak()).truncate(),
+                );
                 let (response, painter) = ui.allocate_painter(
                     egui::vec2(
                         panel_rect.width(),
@@ -1570,7 +1572,7 @@ impl Viewer {
                         egui::Align2::LEFT_TOP,
                         "Inside cave",
                         crate::ui_polish::diagram_font(ui, 0.78),
-                        crate::ui_polish::TEXT,
+                        crate::ui_polish::TEXT(),
                     );
                 }
                 if self.map_render_debug != debug::MapRenderDebug::Off {

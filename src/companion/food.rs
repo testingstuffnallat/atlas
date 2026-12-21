@@ -51,7 +51,7 @@ impl Dashboard {
             },
         );
         let query = crate::ui_polish::normalised_query(&self.search);
-        let rows = data
+        let mut rows = data
             .guide
             .foods
             .iter()
@@ -66,6 +66,58 @@ impl Dashboard {
                     }
             })
             .collect::<Vec<_>>();
+        let harvest_output = |food: &crate::companion_data::Food| {
+            data.guide
+                .resources
+                .iter()
+                .find(|r| r.tech == food.tech && r.category == "harvest")
+                .and_then(|r| r.statistics.get("harvest_output_tech"))
+                .and_then(Value::as_str)
+        };
+        let groups_of = |food: &crate::companion_data::Food| -> Vec<&'static str> {
+            if self.food_mode != 0 {
+                crate::companion_data::garden_groups(
+                    food,
+                    &data.ingredient_techs,
+                    harvest_output(food),
+                )
+            } else {
+                vec![crate::companion_data::food_group(
+                    food,
+                    data.recipe_categories.get(&food.tech).map(String::as_str),
+                    false,
+                )]
+            }
+        };
+        let group_of = |food: &crate::companion_data::Food| groups_of(food)[0];
+        rows.sort_by(|a, b| {
+            let order = |food: &crate::companion_data::Food| {
+                crate::companion_data::FOOD_GROUP_ORDER
+                    .iter()
+                    .position(|g| *g == group_of(food))
+                    .unwrap_or(99)
+            };
+            order(a)
+                .cmp(&order(b))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        // Flatten group headers into the virtualised list; each header
+        // occupies one exact-height row like the item cards.
+        enum Row<'a> {
+            Header(&'static str, usize),
+            Item(&'a crate::companion_data::Food),
+        }
+        let mut flat: Vec<Row> = Vec::new();
+        for group in crate::companion_data::FOOD_GROUP_ORDER {
+            let items: Vec<_> = rows
+                .iter()
+                .filter(|f| groups_of(f).contains(&group))
+                .collect();
+            if !items.is_empty() {
+                flat.push(Row::Header(group, items.len()));
+                flat.extend(items.into_iter().map(|f| Row::Item(f)));
+            }
+        }
         ui.weak(format!("{} matching items", rows.len()));
         // List/detail split matching the other Tools tabs, widened for
         // the card contents: icon, name/badges and the count control
@@ -106,10 +158,26 @@ impl Dashboard {
                         ui,
                         "food-catalog",
                         row_height,
-                        rows.len(),
+                        flat.len(),
                         |ui, range| {
                             for i in range {
-                                let food = rows[i];
+                                let food = match flat[i] {
+                                    Row::Header(group, count) => {
+                                        crate::ui_polish::exact_height_row(
+                                            ui,
+                                            group,
+                                            row_height,
+                                            |ui| {
+                                                ui.horizontal_centered(|ui| {
+                                                    ui.strong(group);
+                                                    ui.weak(format!("({count})"));
+                                                });
+                                            },
+                                        );
+                                        continue;
+                                    }
+                                    Row::Item(food) => food,
+                                };
                                 // Allocate exactly the declared row
                                 // height: the virtualised scroll area
                                 // positions rows and sizes its extent
@@ -123,7 +191,7 @@ impl Dashboard {
                                         crate::ui_polish::selectable_frame(
                                             ui,
                                             self.selected == food.tech,
-                                            crate::ui_polish::CARD_FILL,
+                                            crate::ui_polish::CARD_FILL(),
                                             CARD_MARGIN,
                                             |ui| {
                                                 // Fill the declared row height
@@ -184,9 +252,9 @@ impl Dashboard {
                                                                         ),
                                                                         if f.is_some_and(|v| v < 0.)
                                                                         {
-                                                                            RED
+                                                                            RED()
                                                                         } else {
-                                                                            GREEN
+                                                                            GREEN()
                                                                         },
                                                                     );
                                                                     badge(
@@ -197,9 +265,9 @@ impl Dashboard {
                                                                         ),
                                                                         if w.is_some_and(|v| v < 0.)
                                                                         {
-                                                                            RED
+                                                                            RED()
                                                                         } else {
-                                                                            ACCENT
+                                                                            ACCENT()
                                                                         },
                                                                     );
                                                                 });
@@ -375,9 +443,9 @@ impl Dashboard {
                                                 );
                                                 ui.colored_label(
                                                     if value.is_some_and(|v| v < 0.) {
-                                                        RED
+                                                        RED()
                                                     } else {
-                                                        ACCENT
+                                                        ACCENT()
                                                     },
                                                     amount(value, ""),
                                                 );
@@ -466,14 +534,14 @@ impl Dashboard {
                     data.guide.survival.food_per_second,
                     food,
                     self.starting_food,
-                    GREEN,
+                    GREEN(),
                 ),
                 (
                     "Water",
                     data.guide.survival.water_per_second,
                     water,
                     self.starting_water,
-                    ACCENT,
+                    ACCENT(),
                 ),
             ] {
                 if let Some(rate) = rate {
@@ -483,7 +551,7 @@ impl Dashboard {
                     } else {
                         1.
                     };
-                    let status_color = if packed < needed { GOLD } else { color };
+                    let status_color = if packed < needed { GOLD() } else { color };
                     // Keep status on the dark panel instead of crossing the bright
                     // filled and unfilled portions of the meter.
                     ui.horizontal_wrapped(|ui| {
@@ -509,7 +577,10 @@ impl Dashboard {
             }
             ui.weak("Spoilage included; meals spaced evenly through the trip.");
             if unknown {
-                ui.colored_label(GOLD, "Some packed items have unavailable nutrition values.");
+                ui.colored_label(
+                    GOLD(),
+                    "Some packed items have unavailable nutrition values.",
+                );
             }
         });
     }
@@ -555,7 +626,11 @@ impl Dashboard {
                     .entry(tech.clone())
                     .or_insert(crop.harvest_count.unwrap_or(1));
                 ui.horizontal(|ui| {
-                    ui.label("Food at first harvest");
+                    ui.label(if crop.harvest_count.is_some() {
+                        "Food at first harvest"
+                    } else {
+                        "Food at first harvest (assumed, edit if known)"
+                    });
                     ui.add(egui::DragValue::new(quantity).range(1..=100000));
                 });
                 let growth = crop.growth_seconds;
@@ -581,7 +656,7 @@ impl Dashboard {
                     ));
                 } else {
                     incomplete = true;
-                    ui.colored_label(GOLD, "Growth time unavailable.");
+                    ui.colored_label(GOLD(), "Growth time unavailable.");
                 }
                 if crop.fruit_interval.is_none() {
                     ui.weak("One harvest counted; regrowth is not assumed.");
@@ -603,7 +678,7 @@ impl Dashboard {
             ));
             if incomplete {
                 ui.colored_label(
-                    GOLD,
+                    GOLD(),
                     "Estimate incomplete: choose a harvest food and check missing growth times.",
                 );
             }

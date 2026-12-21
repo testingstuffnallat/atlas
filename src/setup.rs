@@ -762,7 +762,7 @@ impl Setup {
         }
         if self.error.is_some() && !pending.is_empty() {
             ui.colored_label(
-                crate::ui_polish::RED,
+                crate::ui_polish::RED(),
                 format!(
                     "Import stopped — {} step{} did not run.",
                     pending.len(),
@@ -1013,7 +1013,7 @@ impl Setup {
                         }
                         ui.separator(); ui.strong("Other Data");
                         for (key, label) in [("encyclopedia", "Encyclopedia entries, images and details"),
-                            ("crafting", "Crafting recipes and icons"), ("base-planner", "Base Planning catalogue, rules and models"), ("planning", "Blueprint, scanner, temperature and fuel rules"), ("field-guide", "Farming, food and resource renewal"), ("aurora-models", "Aurora models and textures"), ("base-models", "Alien and Degasi base models"), ("object-models", "Wreck, lifepod and static prop models"), ("event-entries", "Events and radio message entries"), ("audio", "Event/radio audio and music")] {
+                            ("crafting", "Crafting recipes and icons"), ("base-planner", "Base Planning catalogue, rules and models"), ("planning", "Blueprint, scanner, temperature and fuel rules"), ("fragment-models", "Fragment models and textures"), ("field-guide", "Farming, food and resource renewal"), ("aurora-models", "Aurora models and textures"), ("base-models", "Alien and Degasi base models"), ("object-models", "Wreck, lifepod and static prop models"), ("event-entries", "Events and radio message entries"), ("audio", "Event/radio audio and music")] {
                             if !crate::data_manager::part_available(key) { continue; }
                             let mut selected = self.setup_sections.contains(key);
                             if ui.checkbox(&mut selected, label).changed() {
@@ -1105,7 +1105,7 @@ impl Setup {
                     ui.weak("Rough estimates; downloads and disk speed affect time.");
                     let deleting = matches!(&self.mode, ImportMode::Profile(request) if request.action == "delete");
                     if deleting {
-                        ui.colored_label(crate::ui_polish::RED, "This permanently deletes the selected imported map data. It can be imported again from your game.");
+                        ui.colored_label(crate::ui_polish::RED(), "This permanently deletes the selected imported map data. It can be imported again from your game.");
                     }
                     let start = if deleting {
                         ui.add(crate::ui_polish::danger_button(action))
@@ -1388,6 +1388,7 @@ fn step_label(name: &str) -> String {
         "extract_aurora_shape.py" | "extract_aurora_hazards.py" => "Aurora",
         "extract_routes_placement.py" => "Routes and placement",
         "extract_planning.py" => "Tools rules",
+        "extract_fragment_models.py" => "Fragment models",
         "extract_base_planner.py" => "Base Planning catalogue",
         "extract_aurora_models.py" => "Aurora models",
         "extract_structure_models.py" => "Structure models",

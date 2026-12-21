@@ -3623,6 +3623,8 @@ class Importer:
             self.encyclopedia()
         if "planning" in ids:
             self.planning()
+        if "fragment-models" in ids:
+            self.fragment_models()
         if "recipes" in ids:
             self.schema()
             self.recipes(icons="icons" in ids)
@@ -3977,6 +3979,7 @@ class Importer:
         "base-planner",
         "base-models",
         "object-models",
+        "fragment-models",
         "section-cache",
         "terrain-cache",
         "terrain-colours-materials",
@@ -4325,6 +4328,7 @@ class Importer:
             "base-models",
             "object-models",
             "planning",
+            "fragment-models",
             "field-guide",
             "base-planner",
         ):
@@ -4447,6 +4451,21 @@ class Importer:
         for key in ("base-models", "object-models"):
             if key in present:
                 nodes.append((key, ["map"], {}, addon(key, supplied_by=("map",))))
+        if "fragment-models" in present:
+            # Reads published metadata/catalog, plus planning.json scan
+            # routes when planning is part of this setup; without it the
+            # extractor falls back to the catalog Fragment kind.
+            nodes.append(
+                (
+                    "fragment-models",
+                    deps("map", "planning"),
+                    {},
+                    addon(
+                        "fragment-models",
+                        supplied_by=deps("map", "planning"),
+                    ),
+                )
+            )
         return nodes
 
     def execute_setup(self, identities, addons, textures=None):
@@ -4493,6 +4512,7 @@ class Importer:
             "base-models",
             "object-models",
             "planning",
+            "fragment-models",
             "field-guide",
             "base-planner",
         }:
@@ -5146,6 +5166,46 @@ class Importer:
             self.build / "work/object-models",
             "--categories",
             "wreck,lifepod,prop",
+            "--assetstudio",
+            self.args.assetstudio,
+            "--dotnet",
+            self.args.dotnet,
+            "--schema-probe",
+            self.args.schema_probe or HERE / "SchemaProbe/published/SchemaProbe.dll",
+        )
+
+    def fragment_models(self):
+        self.step("Importing fragment models and textures")
+        self.schema()
+        ent = self.build / "work/fragment-models-enttech"
+        self.asset(
+            self.game / "resources.assets",
+            ent,
+            "-m",
+            "dump",
+            "-t",
+            "monoBehaviour",
+            # Identical to the encyclopedia-reference/resources dump, so
+            # one cached export serves every EntTechData consumer.
+            "--filter-by-name",
+            "WorldEntityData,EntTechData",
+            "-g",
+            "none",
+        )
+        self.tool(
+            "extract_fragment_models.py",
+            "--game",
+            self.game,
+            "--data",
+            self.output,
+            "--output",
+            self.build / "data/fragment-models",
+            "--work",
+            self.build / "work/fragment-models",
+            "--enttech",
+            ent / "EntTechData.txt",
+            "--enum",
+            self.build / "evidence/TechType.cs",
             "--assetstudio",
             self.args.assetstudio,
             "--dotnet",

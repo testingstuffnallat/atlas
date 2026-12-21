@@ -66,7 +66,7 @@ impl Dashboard {
         let c = r.center();
         let p = ui.painter();
         if matches!(category, "grow" | "regrow" | "food") {
-            let color = GREEN;
+            let color = GREEN();
             p.line_segment(
                 [c + egui::vec2(0., 14.), c - egui::vec2(0., 11.)],
                 Stroke::new(2_f32, color),
@@ -90,16 +90,16 @@ impl Dashboard {
                     c + egui::vec2(9., 0.),
                     c + egui::vec2(-3., 9.),
                 ],
-                ACCENT.gamma_multiply(0.4),
-                Stroke::new(1_f32, ACCENT),
+                ACCENT().gamma_multiply(0.4),
+                Stroke::new(1_f32, ACCENT()),
             ));
             p.line_segment(
                 [c + egui::vec2(9., 0.), c + egui::vec2(15., -8.)],
-                Stroke::new(2_f32, ACCENT),
+                Stroke::new(2_f32, ACCENT()),
             );
             p.line_segment(
                 [c + egui::vec2(9., 0.), c + egui::vec2(15., 8.)],
-                Stroke::new(2_f32, ACCENT),
+                Stroke::new(2_f32, ACCENT()),
             );
         } else {
             p.add(egui::Shape::convex_polygon(
@@ -110,8 +110,8 @@ impl Dashboard {
                     c + egui::vec2(-9., 12.),
                     c + egui::vec2(-13., -4.),
                 ],
-                GOLD.gamma_multiply(0.3),
-                Stroke::new(1.5_f32, GOLD),
+                GOLD().gamma_multiply(0.3),
+                Stroke::new(1.5_f32, GOLD()),
             ));
         }
         response.on_hover_text("Category symbol — no inventory icon in the imported data");

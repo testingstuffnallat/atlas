@@ -24,6 +24,24 @@ class ScriptProgressTests(unittest.TestCase):
         self.assertIn("extract_encyclopedia.py", scripts)
         self.assertNotIn("extract_model_textures.py", scripts)
 
+    def test_fragment_models_plan_is_optional_and_separate_from_map(self):
+        from data_sections import CATALOG, selected
+
+        scripts = plan(argparse.Namespace(section="fragment-models"), "subnautica")
+        self.assertEqual(scripts, ["extract_fragment_models.py"])
+        self.assertNotIn(
+            "extract_fragment_models.py",
+            plan(argparse.Namespace(section="map"), "subnautica"),
+        )
+        part = next(p for p in CATALOG if p["key"] == "fragment-models")
+        self.assertEqual(part["group"], "Planning")
+        self.assertEqual(part["files"], ["fragment-models"])
+        self.assertEqual(part["requires"], ["metadata.json", "catalog.json"])
+        self.assertEqual(
+            [p["key"] for p in selected("fragment-models", "below-zero")],
+            ["fragment-models"],
+        )
+
     def test_below_zero_plan_excludes_subnautica_only_scripts(self):
         scripts = plan(argparse.Namespace(), "below-zero")
         self.assertNotIn("prepare_ion_cubes.py", scripts)

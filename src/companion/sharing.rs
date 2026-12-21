@@ -161,7 +161,7 @@ impl Dashboard {
                     });
                     if self.replace && self.confirm_replace_base {
                         ui.colored_label(
-                            crate::ui_polish::RED,
+                            crate::ui_polish::RED(),
                             "Replace the current base plan with this design? Unsaved changes to it are discarded. You can undo with Ctrl/Cmd+Z in Base Planning.",
                         );
                         ui.horizontal(|ui| {
@@ -268,7 +268,7 @@ pub(super) fn base_diagram(ui: &mut egui::Ui, plan: &Value) {
     painter.rect_filled(
         rect,
         crate::ui_polish::CARD_RADIUS,
-        crate::ui_polish::TEXT_EDIT_FILL,
+        crate::ui_polish::TEXT_EDIT_FILL(),
     );
     let scale = ((rect.width() - 30.) / (maxx - minx + 15.))
         .min((rect.height() - 30.) / (maxz - minz + 15.));
@@ -278,12 +278,12 @@ pub(super) fn base_diagram(ui: &mut egui::Ui, plan: &Value) {
         let r = (scale * 2.).clamp(2., 12.);
         if tech.contains("Room") || tech.contains("Moonpool") {
             painter.circle_filled(p, r, DIAGRAM_ROOM_FILL);
-            painter.circle_stroke(p, r, Stroke::new(1_f32, ACCENT));
+            painter.circle_stroke(p, r, Stroke::new(1_f32, ACCENT()));
         } else {
             painter.rect_filled(
                 egui::Rect::from_center_size(p, egui::vec2(r * 1.5, r * 1.5)),
                 2.,
-                ACCENT,
+                ACCENT(),
             );
         }
     }
@@ -292,7 +292,7 @@ pub(super) fn base_diagram(ui: &mut egui::Ui, plan: &Value) {
         egui::Align2::LEFT_BOTTOM,
         "Layout preview, top down",
         crate::ui_polish::diagram_font(ui, 0.61),
-        MUTED,
+        MUTED(),
     );
 }
 #[cfg(test)]

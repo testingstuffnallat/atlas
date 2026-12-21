@@ -117,10 +117,10 @@ impl Saves {
             ui.label(egui::RichText::new(format!("Save: {name}")).small())
                 .on_hover_text(folder);
             if save["coverage"]["partial"].as_bool() == Some(true) {
-                ui.colored_label(crate::ui_polish::GOLD, "Partial read").on_hover_text("Some records or positions could not be read. Open Save details for counts.");
+                ui.colored_label(crate::ui_polish::GOLD(), "Partial read").on_hover_text("Some records or positions could not be read. Open Save details for counts.");
             }
             if self.error.is_some() {
-                ui.colored_label(crate::ui_polish::GOLD, "Previous save, refresh failed");
+                ui.colored_label(crate::ui_polish::GOLD(), "Previous save, refresh failed");
             } else if self.receiver.is_some() {
                 crate::ui_polish::loading_row(ui, "Refreshing…");
             } else if let Some(age) = self.loaded.and_then(|time| time.elapsed().ok()) {
@@ -365,7 +365,7 @@ pub fn coverage_ui(ui: &mut egui::Ui, save: &Value) {
         .unwrap_or_default();
     if skipped > 0 || unresolved > 0 {
         ui.colored_label(
-            crate::ui_polish::GOLD,
+            crate::ui_polish::GOLD(),
             format!(
                 "Partial read: {} skipped, {} unresolved positions",
                 crate::format::plural(skipped, "record", "records"),

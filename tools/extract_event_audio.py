@@ -78,12 +78,18 @@ def discover(folder, document, bank_events=()):
     def add(record, event, source):
         if not event:
             return
+        # Classify by the cue itself, not the record it attaches to:
+        # narration/radio cues are voice even on text-only records, and
+        # pickup jingles stay sound even on voiced records.
+        leaf = event.rsplit("/", 1)[-1]
         kind = (
             "music"
-            if "/music/" in event
-            or re.search(r"music", source.rsplit(":", 1)[-1], re.I)
+            if "/music/" in event or "_music" in event
             else "voice"
-            if record.get("message") or record.get("category") in ("Radio", "Contacts")
+            if "/VO/" in event
+            or "/voice/" in event
+            or "/radio/" in event
+            or leaf.startswith(("Ency_", "Radio"))
             else "sound"
         )
         track = dict(
@@ -310,10 +316,14 @@ def discover(folder, document, bank_events=()):
             for part in ("/music/", "_music", "/story/", "/radio/", "sunbeam")
         ):
             continue
+        leaf = event.rsplit("/", 1)[-1]
+        # Narration cues are Ency_<entry id>; attach them to that
+        # entry's event record instead of a separate bank-audio row.
+        candidates = {normalize(leaf), normalize(leaf.removeprefix("Ency_"))}
         matches = [
             record
             for record in records.values()
-            if normalize(record["id"]) == normalize(event.rsplit("/", 1)[-1])
+            if normalize(record["id"]) in candidates
         ]
         if len(matches) == 1:
             record = matches[0]
@@ -592,6 +602,10 @@ class Renderer:
             api("FMOD_Studio_EventInstance_SetPaused", [P, I])(inst, True)
             api("FMOD_Studio_EventInstance_Start", [P])(inst)
             api("FMOD_Studio_System_FlushCommands", [P])(system)
+            # Streaming voices load asynchronously; while the timeline is
+            # held paused, flush sample loading again so a slow stream
+            # cannot be raced past silently in NRT rendering.
+            api("FMOD_Studio_System_FlushSampleLoading", [P])(system)
             # No fixed priming sleep: FlushCommands plus the per-block
             # sleep(0) in the update loop let streaming/codec workers refill
             # while the timeline is held paused, and startup frames are
@@ -856,16 +870,65 @@ def render_event(renderer, event, file):
             for d in (0.0, -30.0, -500.0, -1200.0)
             for hour in (0.0, 12.0)
         ]
+        writable = [p for p in info if not p["flags"] & 3]
         trials += [
             {p["name"]: v}
-            for p in info
-            if not p["flags"] & 3
+            for p in writable
             for v in (
                 p["minimum"],
                 (p["minimum"] + p["maximum"]) / 2,
                 p["maximum"],
             )
         ]
+        # Some cues only sound when several parameters move together
+        # (for example a biome music layer gated by depth and time).
+        # Probe every writable parameter at once, not just one at a time.
+        for pick in ("minimum", "maximum"):
+            trials.append({p["name"]: p[pick] for p in writable})
+        trials.append(
+            {
+                p["name"]: p.get(
+                    "default", (p["minimum"] + p["maximum"]) / 2
+                )
+                for p in writable
+            }
+        )
+        trials.append(
+            {
+                p["name"]: (p["minimum"] + p["maximum"]) / 2
+                for p in writable
+            }
+        )
+        # Mixed corners too: a cue can be gated on one parameter at its
+        # minimum while another is at its maximum. All min/max corners
+        # for up to five writable parameters, pairwise corners beyond
+        # that, so probing stays bounded.
+        import itertools
+
+        if 1 < len(writable) <= 5:
+            for corner in itertools.product(("minimum", "maximum"), repeat=len(writable)):
+                trials.append(
+                    {p["name"]: p[pick] for p, pick in zip(writable, corner)}
+                )
+        elif len(writable) > 5:
+            for first, second in itertools.combinations(writable, 2):
+                for pick_first in ("minimum", "maximum"):
+                    for pick_second in ("minimum", "maximum"):
+                        trials.append(
+                            {
+                                first["name"]: first[pick_first],
+                                second["name"]: second[pick_second],
+                            }
+                        )
+        # Deduplicate identical trials, preserving order.
+        seen = set()
+        unique = []
+        for trial in trials:
+            key = tuple(sorted(trial.items()))
+            if key not in seen:
+                seen.add(key)
+                unique.append(trial)
+        trials = unique
         for trial in trials:
             renderer.render(event, file, parameters=trial)
             if audible(file):

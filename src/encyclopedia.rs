@@ -403,9 +403,9 @@ impl Encyclopedia {
                             ui,
                             if obtained { "Obtained" } else { "Not obtained" },
                             if obtained {
-                                crate::ui_polish::GREEN
+                                crate::ui_polish::GREEN()
                             } else {
-                                crate::ui_polish::MUTED
+                                crate::ui_polish::MUTED()
                             },
                         );
                     }
@@ -665,9 +665,12 @@ fn load_entry_audio(root: &Path) -> HashMap<String, Vec<crate::audio::Track>> {
         .values()
         .flatten()
         .filter_map(|track| {
+            // Narration cues live under .../VO/Ency_<id> and, for a
+            // few entries, directly under .../story/Ency_<id>.
             let key = track
                 .source_event
-                .strip_prefix("event:/player/story/VO/Ency_")?;
+                .rsplit_once("/Ency_")
+                .map(|(_, key)| key)?;
             if key.is_empty() || !crate::audio::valid_relative(&track.path) {
                 return None;
             }
@@ -1300,9 +1303,9 @@ fn tree_ui(
                     // Green means obtained (done) only; missing is muted,
                     // not red (red is for destructive actions).
                     let color = if crate::saves::contains(save, "encyclopedia", &entry.id) {
-                        crate::ui_polish::GREEN
+                        crate::ui_polish::GREEN()
                     } else {
-                        crate::ui_polish::MUTED
+                        crate::ui_polish::MUTED()
                     };
                     RichText::new(&entry.title).color(color)
                 } else {

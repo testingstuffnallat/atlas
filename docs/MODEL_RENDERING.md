@@ -19,7 +19,8 @@ This assessment is based on the selected game's prefab paths, world placement da
 | Type | Feasibility | Work still needed |
 | --- | --- | --- |
 | Wrecks, wrecked lifepods and static debris props | Implemented as the optional `object-models` dataset | Uses authored nested prefabs and fixed world placements; scripted door states are not simulated. |
-| Rocks, outcrops, deposits, fragments and loose items | Strong candidates for static previews | Match actual prefab variants and quantity/state. A possible spawn slot is not evidence that an object exists there. |
+| Blueprint fragments | Implemented as the optional `fragment-models` dataset | Every prefab variant of each fragment TechType from planning scan routes (catalog Fragment kind without planning), grouped by tech in `fragment-models/index.json` with omitted variants reported. |
+| Rocks, outcrops, deposits and loose items | Strong candidates for static previews | Match actual prefab variants and quantity/state. A possible spawn slot is not evidence that an object exists there. |
 | Saved vehicles | Static models are feasible | Compose modules/attachments and save transforms. Authored vehicle positions are not a substitute for the loaded save. |
 | Player-built bases | Feasible as modular assemblies | Match saved construction pieces, orientation, build completion and attached objects; avoid showing unbuilt geometry. |
 | Flora and coral | Static geometry/material previews are feasible for many prefabs | Alpha cutouts, double-sided leaves, billboards, wind and growth shaders require additional handling. |

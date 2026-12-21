@@ -34,12 +34,16 @@ pub(crate) mod map_category {
     pub(crate) const MATERIAL: Color32 = Color32::from_rgb(110, 208, 214);
     pub(crate) const OUTCROP: Color32 = Color32::from_rgb(236, 202, 120);
     pub(crate) const FRAGMENT: Color32 = Color32::from_rgb(172, 138, 218);
-    pub(crate) const BASE: Color32 = crate::ui_polish::TEXT;
+    pub(crate) fn base() -> Color32 {
+        crate::ui_polish::TEXT()
+    }
     pub(crate) const LIFEPOD: Color32 = Color32::from_rgb(218, 122, 158);
     pub(crate) const LARGE_WRECK: Color32 = Color32::from_rgb(222, 178, 128);
     pub(crate) const WRECK: Color32 = Color32::from_rgb(196, 138, 104);
     pub(crate) const LANDMARK: Color32 = Color32::from_rgb(198, 118, 196);
-    pub(crate) const OTHER: Color32 = crate::ui_polish::MUTED;
+    pub(crate) fn other() -> Color32 {
+        crate::ui_polish::MUTED()
+    }
 }
 /// Non-category map marker colours, named for what they encode.
 pub(crate) const MAP_SLOT: Color32 = Color32::from_rgb(130, 180, 224);
@@ -294,12 +298,12 @@ pub(crate) fn kind_color(k: Kind) -> Color32 {
         Kind::Material => c::MATERIAL,
         Kind::Outcrop => c::OUTCROP,
         Kind::Fragment => c::FRAGMENT,
-        Kind::Base => c::BASE,
+        Kind::Base => c::base(),
         Kind::Lifepod => c::LIFEPOD,
         Kind::LargeWreck => c::LARGE_WRECK,
         Kind::Wreck => c::WRECK,
         Kind::Landmark => c::LANDMARK,
-        Kind::Other => c::OTHER,
+        Kind::Other => c::other(),
     }
 }
 /// Resolve a requested map layer to a main biome layer, or `None` if it
@@ -371,7 +375,7 @@ pub(crate) fn right_check(
             label,
             egui::TextStyle::Body.resolve(ui.style()),
             if inspected {
-                crate::ui_polish::GOLD
+                crate::ui_polish::GOLD()
             } else {
                 color
             },
@@ -1141,7 +1145,7 @@ impl Atlas {
                         if inside.get(y * self.meta.width + x).copied().unwrap_or(true) {
                             Color32::TRANSPARENT
                         } else {
-                            crate::ui_polish::TEXT_EDIT_FILL
+                            crate::ui_polish::TEXT_EDIT_FILL()
                         },
                     );
                 }
@@ -1236,7 +1240,7 @@ impl Atlas {
                 row.slots
             ),
             &mut enabled,
-            crate::ui_polish::MUTED,
+            crate::ui_polish::MUTED(),
             self.inspect_entity.is_some_and(|i| row.ids.contains(&i)),
             "Click name to inspect; checkbox shows or hides on the map",
         );
@@ -1544,7 +1548,7 @@ impl Atlas {
                 return;
             };
             ui.heading(pin.name.clone());
-            crate::ui_polish::badge(ui, "Marker", crate::ui_polish::MUTED);
+            crate::ui_polish::badge(ui, "Marker", crate::ui_polish::MUTED());
             ui.text_edit_singleline(&mut pin.name);
             ui.horizontal(|ui| {
                 ui.label("Colour");
@@ -1715,7 +1719,7 @@ impl Atlas {
             Pick::Object(i) => {
                 let p = self.objects[i];
                 ui.heading(self.names.label(&self.meta.types[p.entity]));
-                crate::ui_polish::badge(ui, "Placed object", crate::ui_polish::MUTED);
+                crate::ui_polish::badge(ui, "Placed object", crate::ui_polish::MUTED());
                 if self.names.show_paths {
                     ui.label(
                         egui::RichText::new(&self.meta.types[p.entity].prefab)
@@ -1777,7 +1781,7 @@ impl Atlas {
             ui.label(
                 RichText::new("Possible contents")
                     .strong()
-                    .color(crate::ui_polish::GOLD),
+                    .color(crate::ui_polish::GOLD()),
             );
             ui.label(egui::RichText::new("Weights below are source weight ÷ slot density, before normalisation and player-progress restrictions. These are possibilities, not guaranteed objects.").small().weak());
             if let Some(candidates) = self.meta.candidates.get(&s.biome.to_string()) {

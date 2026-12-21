@@ -67,6 +67,7 @@ pub enum Action {
         plan: Value,
         replace: bool,
     },
+    Blueprint(String),
 }
 pub struct ShareInput {
     pub base: Value,
@@ -160,6 +161,13 @@ impl Dashboard {
         self.comparison = None;
     }
 
+    /// Open an event in Progression (blueprint cross-link).
+    pub fn select_event(&mut self, id: String) {
+        self.view = View::Timeline;
+        self.selected = id.strip_prefix("OnPlay").map(str::to_owned).unwrap_or(id);
+        self.search.clear();
+        self.event_filter.clear();
+    }
     pub fn report(&mut self, message: String) {
         self.status = Some(message);
     }
@@ -262,7 +270,7 @@ impl Dashboard {
             crate::ui_polish::page_header(ui, self.view.title());
             if let Some(status) = &self.status {
                 ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(MUTED, status);
+                    ui.colored_label(MUTED(), status);
                 });
             }
             if let Some(error) = &self.cache.error {
@@ -335,6 +343,8 @@ impl Dashboard {
                 ("grow", "Growable"),
                 ("regrow", "Regrowing"),
                 ("breeding", "Breeding"),
+                ("hatching", "Hatching"),
+                ("harvest", "Knife Harvest"),
                 ("creature-produced", "Creature-produced"),
                 ("consumed", "Consumed"),
                 ("unknown", "Unknown"),
@@ -351,9 +361,24 @@ impl Dashboard {
                 (self.resource_filter.is_empty()
                     || (self.resource_filter == "supported" && r.category != "unknown")
                     || r.category == self.resource_filter)
-                    && format!("{} {}", r.name, r.rule)
-                        .to_lowercase()
-                        .contains(&crate::ui_polish::normalised_query(&self.search))
+                    && format!(
+                        "{} {} {} {} {}",
+                        r.name,
+                        r.rule,
+                        r.trigger.as_deref().unwrap_or_default(),
+                        r.inputs
+                            .iter()
+                            .map(|l| l.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                        r.outputs
+                            .iter()
+                            .map(|l| l.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    )
+                    .to_lowercase()
+                    .contains(&crate::ui_polish::normalised_query(&self.search))
             })
             .collect();
         ui.weak(crate::format::plural(
@@ -380,9 +405,9 @@ impl Dashboard {
                             ui,
                             &pretty(&r.category),
                             if r.category == "unknown" {
-                                MUTED
+                                MUTED()
                             } else {
-                                ACCENT
+                                ACCENT()
                             },
                         );
                         if ui.small_button("Find on Map").clicked() {
@@ -393,6 +418,38 @@ impl Dashboard {
                         }
                     });
                     ui.label(&r.rule);
+                    if !r.inputs.is_empty() || !r.outputs.is_empty() {
+                        let link_text = |links: &[crate::companion_data::ResourceLink]| {
+                            links
+                                .iter()
+                                .map(|l| {
+                                    let mut text = l.name.clone();
+                                    if let Some(q) = l.quantity.filter(|q| *q != 1.0) {
+                                        text = format!("{q:.0} × {text}");
+                                    }
+                                    if let Some(h) = l.hardness {
+                                        text = format!("{text} (hardness {h})");
+                                    }
+                                    text
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        };
+                        let mut line = String::new();
+                        if !r.inputs.is_empty() {
+                            line += &format!("Uses: {}", link_text(&r.inputs));
+                        }
+                        if !r.outputs.is_empty() {
+                            if !line.is_empty() {
+                                line += "  ·  ";
+                            }
+                            line += &format!("Produces: {}", link_text(&r.outputs));
+                        }
+                        ui.weak(line);
+                    }
+                    if let Some(trigger) = &r.trigger {
+                        ui.weak(format!("Trigger: {trigger}"));
+                    }
                     if !r.statistics.is_empty() {
                         egui::CollapsingHeader::new("Details")
                             .id_salt(("renewal", &r.tech, &r.rule))
@@ -409,6 +466,21 @@ impl Dashboard {
                                                 | "breeding_interval_seconds" => "Interval".into(),
                                                 "plant_tech" => "Plant grown".into(),
                                                 "output_tech" => "Produces".into(),
+                                                "hatch_seconds" => "Hatch Time".into(),
+                                                "knife_cuts" => "Survival Knife Cuts".into(),
+                                                "thermoblade_cuts" => "Thermoblade Cuts".into(),
+                                                "knife_damage" => "Survival Knife Damage".into(),
+                                                "thermoblade_damage" => "Thermoblade Damage".into(),
+                                                "plant_health" => "Plant Health".into(),
+                                                "final_cut_bonus" => "Final Cut Bonus".into(),
+                                                "containment_slots" => "Containment Slots".into(),
+                                                "containment_capacity" => {
+                                                    "Containment Capacity".into()
+                                                }
+                                                "containment_capacity_large" => {
+                                                    "Large Containment Capacity".into()
+                                                }
+                                                "chance_multiplier" => "Chance Multiplier".into(),
                                                 _ => pretty(key),
                                             };
                                             ui.weak(name);
@@ -421,6 +493,14 @@ impl Dashboard {
                                                         if *b { "Yes" } else { "No" }.into()
                                                     }
                                                     Value::String(s) => pretty(s),
+                                                    Value::Array(items) => items
+                                                        .iter()
+                                                        .map(|item| match item {
+                                                            Value::String(s) => pretty(s),
+                                                            other => other.to_string(),
+                                                        })
+                                                        .collect::<Vec<_>>()
+                                                        .join(", "),
                                                     _ => value.to_string(),
                                                 }
                                             });
@@ -482,7 +562,7 @@ impl Dashboard {
         if let Some(warnings) = base["warnings"].as_array() {
             for warning in warnings {
                 if let Some(s) = warning.as_str() {
-                    ui.colored_label(GOLD, s);
+                    ui.colored_label(GOLD(), s);
                 }
             }
         }
@@ -491,7 +571,7 @@ impl Dashboard {
                 .on_disabled_hover_text("This saved base has no rooms to import.");
         } else if self.confirm_replace_base {
             ui.colored_label(
-                crate::ui_polish::RED,
+                crate::ui_polish::RED(),
                 "Replace the current base plan with this saved base? Unsaved changes to it are discarded. You can undo with Ctrl/Cmd+Z in Base Planning.",
             );
             ui.horizontal(|ui| {

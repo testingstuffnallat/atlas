@@ -151,6 +151,7 @@ pub(crate) struct Unfinished {
     pub(crate) map_3d: bool,
     pub(crate) object_renders: bool,
     pub(crate) alien_arches: bool,
+    pub(crate) blueprint_fragments: bool,
     pub(crate) mcp: bool,
 }
 /// Coordinates independent screens and app-wide import/preferences state.
@@ -166,6 +167,8 @@ pub(crate) struct DistributionApp {
     pub(crate) base_planner: base_planner::Planner,
     pub(crate) events: events::Events,
     pub(crate) text_size: f32,
+    pub(crate) theme_name: crate::ui_polish::ThemeName,
+    pub(crate) theme_dark: bool,
     pub(crate) marker_scale: f32,
     /// Show the map Temperature section. Off by default; hiding it
     /// also forces the temperature overlay off.
@@ -362,6 +365,11 @@ impl DistributionApp {
                     self.open_setup(setup::Setup::section_import("map".into()));
                 }
             }
+            companion::Action::Blueprint(tech) => {
+                self.companion.view = companion::View::Blueprints;
+                self.planning_tools.select_blueprint(tech);
+                self.screen = AppScreen::PlanningTools;
+            }
             companion::Action::Base { plan, replace } => {
                 match self.base_planner.load_shared(plan, replace) {
                     Ok(()) => self.screen = AppScreen::BasePlanning,
@@ -412,7 +420,10 @@ impl DistributionApp {
             // must never keep running with its controls hidden.
             unfinished.mcp = true;
         }
-        apply_atlas_theme(ctx, text_size);
+        let theme_name =
+            crate::ui_polish::ThemeName::from_key(preferences["theme"].as_str().unwrap_or("atlas"));
+        let theme_dark = preferences["theme_dark"].as_bool().unwrap_or(true);
+        apply_theme(ctx, text_size, theme_name, theme_dark);
         let data = storage::data_dir();
         // Read and parse the manifest once, with a size cap; it is small
         // metadata, never a dataset.
@@ -527,6 +538,8 @@ impl DistributionApp {
             base_planner,
             events: events::Events::new_lazy(data.clone()),
             text_size,
+            theme_name,
+            theme_dark,
             marker_scale,
             show_temperature: preferences["show_temperature"].as_bool().unwrap_or(false),
             display: serde_json::from_value(preferences["display"].clone()).unwrap_or_default(),
@@ -568,7 +581,7 @@ impl DistributionApp {
         }));
     }
     pub(crate) fn save_preferences(&self) {
-        let mut known = serde_json::json!({"text_size":self.text_size,"marker_scale":self.marker_scale,"show_temperature":self.show_temperature,"display":self.display,"unfinished":self.unfinished,"selected_map_profile":self.selected_map_profile});
+        let mut known = serde_json::json!({"text_size":self.text_size,"theme":self.theme_name.key(),"theme_dark":self.theme_dark,"marker_scale":self.marker_scale,"show_temperature":self.show_temperature,"display":self.display,"unfinished":self.unfinished,"selected_map_profile":self.selected_map_profile});
         // Only write the atlas-owned toggles when an atlas actually
         // loaded. Writing defaults for a failed load used to reset a
         // stored false to true; leaving the keys out of `known` keeps
@@ -973,7 +986,7 @@ impl DistributionApp {
                 }
                 if let Some(atlas) = &mut self.atlas {
                     if atlas.placing_site {
-                        ui.colored_label(crate::ui_polish::GOLD, "Choose a base site on the map");
+                        ui.colored_label(crate::ui_polish::GOLD(), "Choose a base site on the map");
                         if ui.button("Cancel").clicked() {
                             atlas.placing_site = false;
                         }
@@ -1126,6 +1139,33 @@ impl DistributionApp {
                     true,
                     sections_open,
                     |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Theme");
+                            let mut changed = false;
+                            egui::ComboBox::from_id_salt("theme-name")
+                                .selected_text(self.theme_name.label())
+                                .show_ui(ui, |ui| {
+                                    for theme in crate::ui_polish::ThemeName::ALL {
+                                        changed |= ui
+                                            .selectable_value(
+                                                &mut self.theme_name,
+                                                theme,
+                                                theme.label(),
+                                            )
+                                            .changed();
+                                    }
+                                });
+                            changed |= ui
+                                .selectable_value(&mut self.theme_dark, true, "Dark")
+                                .changed();
+                            changed |= ui
+                                .selectable_value(&mut self.theme_dark, false, "Light")
+                                .changed();
+                            if changed {
+                                apply_theme(ctx, self.text_size, self.theme_name, self.theme_dark);
+                                self.save_preferences();
+                            }
+                        });
                         crate::ui_polish::slider(
                             ui,
                             egui::Slider::new(&mut self.marker_scale, 0.5..=3.0)
@@ -1218,6 +1258,10 @@ impl DistributionApp {
                             ui.checkbox(&mut self.unfinished.object_renders, "Object Renders");
                         }
                         ui.checkbox(&mut self.unfinished.alien_arches, "Alien Arches");
+                        ui.checkbox(
+                            &mut self.unfinished.blueprint_fragments,
+                            "Blueprint Fragments",
+                        );
                         if ui
                             .checkbox(&mut self.unfinished.mcp, "AI Control (MCP)")
                             .changed()
@@ -1791,10 +1835,14 @@ impl eframe::App for DistributionApp {
                         } else {
                             planning::ToolPage::Blueprints
                         },
+                        self.unfinished.blueprint_fragments,
                     ) {
                         match action {
                             planning::Action::Import => {
                                 self.open_setup(setup::Setup::section_import("planning".into()))
+                            }
+                            planning::Action::Event(id) => {
+                                self.companion.select_event(id);
                             }
                             planning::Action::Map(tech) => {
                                 if let Some(atlas) = &mut self.atlas {
@@ -1886,36 +1934,46 @@ pub(crate) fn atlas_visuals() -> egui::Visuals {
             fg_stroke: egui::Stroke::new(1_f32, fg),
             expansion,
         };
-    let mut visuals = egui::Visuals::dark();
-    visuals.dark_mode = true;
+    let dark = crate::ui_polish::current_palette().dark;
+    let mut visuals = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    visuals.dark_mode = dark;
     visuals.override_text_color = None;
-    visuals.weak_text_color = Some(ui::MUTED);
+    visuals.weak_text_color = Some(ui::MUTED());
     // Ignored while weak_text_color is set; kept explicit so removing
     // the colour could not silently change weak-text contrast.
     visuals.weak_text_alpha = 1.0;
-    visuals.widgets.noninteractive = widget(ui::PANEL_FILL, ui::SEPARATOR, ui::TEXT, 0.);
-    visuals.widgets.inactive = widget(ui::WIDGET_FILL, ui::WIDGET_STROKE, ui::TEXT, 0.);
-    visuals.widgets.hovered = widget(ui::WIDGET_HOVER_FILL, ui::WIDGET_HOVER_STROKE, ui::TEXT, 1.);
-    visuals.widgets.active = widget(ui::WIDGET_ACTIVE_FILL, ui::ACCENT, ui::TEXT, 1.);
-    visuals.widgets.open = widget(ui::WIDGET_HOVER_FILL, ui::WIDGET_STROKE, ui::TEXT, 0.);
-    // Selection matches the framed selectable rows (SELECTED_FILL).
-    visuals.selection.bg_fill = ui::SELECTED_FILL;
-    visuals.selection.stroke = egui::Stroke::new(1_f32, ui::TEXT);
-    visuals.hyperlink_color = ui::ACCENT;
-    visuals.faint_bg_color = ui::FAINT_FILL;
+    visuals.widgets.noninteractive = widget(ui::PANEL_FILL(), ui::SEPARATOR(), ui::TEXT(), 0.);
+    visuals.widgets.inactive = widget(ui::WIDGET_FILL(), ui::WIDGET_STROKE(), ui::TEXT(), 0.);
+    visuals.widgets.hovered = widget(
+        ui::WIDGET_HOVER_FILL(),
+        ui::WIDGET_HOVER_STROKE(),
+        ui::TEXT(),
+        1.,
+    );
+    visuals.widgets.active = widget(ui::WIDGET_ACTIVE_FILL(), ui::ACCENT(), ui::TEXT(), 1.);
+    visuals.widgets.open = widget(ui::WIDGET_HOVER_FILL(), ui::WIDGET_STROKE(), ui::TEXT(), 0.);
+    // Selection matches the framed selectable rows (SELECTED_FILL()).
+    visuals.selection.bg_fill = ui::SELECTED_FILL();
+    visuals.selection.stroke = egui::Stroke::new(1_f32, ui::TEXT());
+    visuals.hyperlink_color = ui::ACCENT();
+    visuals.faint_bg_color = ui::FAINT_FILL();
     // Scrollbar tracks use extreme_bg_color; panel fill keeps them
     // from reading as a black bar on the panel edge.
-    visuals.extreme_bg_color = ui::PANEL_FILL;
-    visuals.text_edit_bg_color = Some(ui::TEXT_EDIT_FILL);
-    visuals.code_bg_color = ui::TEXT_EDIT_FILL;
-    visuals.warn_fg_color = ui::GOLD;
-    visuals.error_fg_color = ui::RED;
-    visuals.window_fill = ui::WINDOW_FILL;
-    visuals.window_stroke = egui::Stroke::new(1_f32, ui::CARD_STROKE);
+    visuals.extreme_bg_color = ui::PANEL_FILL();
+    visuals.text_edit_bg_color = Some(ui::TEXT_EDIT_FILL());
+    visuals.code_bg_color = ui::TEXT_EDIT_FILL();
+    visuals.warn_fg_color = ui::GOLD();
+    visuals.error_fg_color = ui::RED();
+    visuals.window_fill = ui::WINDOW_FILL();
+    visuals.window_stroke = egui::Stroke::new(1_f32, ui::CARD_STROKE());
     visuals.window_corner_radius = egui::CornerRadius::same(ui::WINDOW_RADIUS);
     visuals.menu_corner_radius = egui::CornerRadius::same(ui::MENU_RADIUS);
-    visuals.panel_fill = ui::PANEL_FILL;
-    visuals.text_cursor.stroke = egui::Stroke::new(2_f32, ui::ACCENT);
+    visuals.panel_fill = ui::PANEL_FILL();
+    visuals.text_cursor.stroke = egui::Stroke::new(2_f32, ui::ACCENT());
     visuals.slider_trailing_fill = true;
     // No indent guide lines under collapsing headers, anywhere.
     visuals.indent_has_left_vline = false;
@@ -1927,8 +1985,21 @@ pub(crate) fn atlas_visuals() -> egui::Visuals {
 /// theme so no path can surface egui's light palette or grey defaults.
 /// Base item spacing lives here, so the whole app has one density
 /// from startup instead of changing when map data loads.
+pub(crate) fn apply_theme(
+    ctx: &egui::Context,
+    text_size: f32,
+    theme: crate::ui_polish::ThemeName,
+    dark: bool,
+) {
+    crate::ui_polish::set_palette(theme, dark);
+    apply_atlas_theme(ctx, text_size);
+}
 pub(crate) fn apply_atlas_theme(ctx: &egui::Context, text_size: f32) {
-    ctx.set_theme(egui::Theme::Dark);
+    ctx.set_theme(if crate::ui_polish::current_palette().dark {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    });
     ctx.all_styles_mut(|style| {
         style.visuals = atlas_visuals();
         style.spacing.item_spacing = crate::ui_polish::ITEM_SPACING;
@@ -1971,34 +2042,34 @@ mod game_parity_tests {
             assert!(visuals.dark_mode);
             // Full theme from tokens, not egui's grey defaults:
             // windows/popups, text edits, selection, widgets, links.
-            assert_eq!(visuals.panel_fill, crate::ui_polish::PANEL_FILL);
-            assert_eq!(visuals.window_fill, crate::ui_polish::WINDOW_FILL);
+            assert_eq!(visuals.panel_fill, crate::ui_polish::PANEL_FILL());
+            assert_eq!(visuals.window_fill, crate::ui_polish::WINDOW_FILL());
             assert_eq!(
                 visuals.text_edit_bg_color,
-                Some(crate::ui_polish::TEXT_EDIT_FILL)
+                Some(crate::ui_polish::TEXT_EDIT_FILL())
             );
-            assert_eq!(visuals.extreme_bg_color, crate::ui_polish::PANEL_FILL);
-            assert_eq!(visuals.selection.bg_fill, crate::ui_polish::SELECTED_FILL);
-            assert_eq!(visuals.hyperlink_color, crate::ui_polish::ACCENT);
-            assert_eq!(visuals.faint_bg_color, crate::ui_polish::FAINT_FILL);
-            assert_eq!(visuals.weak_text_color, Some(crate::ui_polish::MUTED));
-            assert_eq!(visuals.error_fg_color, crate::ui_polish::RED);
-            assert_eq!(visuals.warn_fg_color, crate::ui_polish::GOLD);
+            assert_eq!(visuals.extreme_bg_color, crate::ui_polish::PANEL_FILL());
+            assert_eq!(visuals.selection.bg_fill, crate::ui_polish::SELECTED_FILL());
+            assert_eq!(visuals.hyperlink_color, crate::ui_polish::ACCENT());
+            assert_eq!(visuals.faint_bg_color, crate::ui_polish::FAINT_FILL());
+            assert_eq!(visuals.weak_text_color, Some(crate::ui_polish::MUTED()));
+            assert_eq!(visuals.error_fg_color, crate::ui_polish::RED());
+            assert_eq!(visuals.warn_fg_color, crate::ui_polish::GOLD());
             assert_eq!(
                 visuals.widgets.noninteractive.fg_stroke.color,
-                crate::ui_polish::TEXT
+                crate::ui_polish::TEXT()
             );
             assert_eq!(
                 visuals.widgets.inactive.bg_fill,
-                crate::ui_polish::WIDGET_FILL
+                crate::ui_polish::WIDGET_FILL()
             );
             assert_eq!(
                 visuals.widgets.hovered.bg_fill,
-                crate::ui_polish::WIDGET_HOVER_FILL
+                crate::ui_polish::WIDGET_HOVER_FILL()
             );
             assert_eq!(
                 visuals.widgets.active.bg_fill,
-                crate::ui_polish::WIDGET_ACTIVE_FILL
+                crate::ui_polish::WIDGET_ACTIVE_FILL()
             );
             // Base spacing comes from the theme in both style slots,
             // so density cannot depend on map data loading.
@@ -2010,7 +2081,10 @@ mod game_parity_tests {
         // A later system appearance change cannot resurface light mode.
         let _ = ctx.run(light_input(), |_| {});
         assert_eq!(ctx.theme(), egui::Theme::Dark);
-        assert_eq!(ctx.style().visuals.panel_fill, crate::ui_polish::PANEL_FILL);
+        assert_eq!(
+            ctx.style().visuals.panel_fill,
+            crate::ui_polish::PANEL_FILL()
+        );
     }
     #[test]
     fn saving_preferences_preserves_unknown_keys_and_unloaded_toggles() {

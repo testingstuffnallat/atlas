@@ -62,7 +62,7 @@ pub fn row(
                         .desired_width(bar_width)
                         .desired_height(BAR_HEIGHT)
                         .corner_radius(BAR_RADIUS)
-                        .fill(crate::ui_polish::ACCENT),
+                        .fill(crate::ui_polish::ACCENT()),
                     );
                     let pct_width = crate::ui_polish::text_width(ui, &status_text) + TEXT_PAD;
                     ui.allocate_ui_with_layout(

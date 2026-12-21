@@ -87,6 +87,7 @@ pub fn section(key: &str) -> (f64, f64) {
         "crafting" => (40., 60.),
         "event-entries" | "events" => (5., 30.),
         "planning" => (25., 45.),
+        "fragment-models" => (120., 180.),
         "field-guide" => (25., 60.),
         "terrain" | "mesh3d" | "map" | "all" => (500., 300.),
         key if key.contains("model") => (600., 300.),

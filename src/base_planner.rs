@@ -714,7 +714,7 @@ impl Planner {
         // exclude them are never mistaken for the whole plan.
         if let Some(notice) = saves::partition_notice(saves::suspended_partition_count(&self.plan))
         {
-            ui.colored_label(crate::ui_polish::RED, notice);
+            ui.colored_label(crate::ui_polish::RED(), notice);
         }
         ui.horizontal(|ui| {
             ui.weak(format!(
@@ -1084,7 +1084,7 @@ impl Planner {
             .unwrap_or(id);
         let text = RichText::new(crate::format::remaining_quantity(name, remaining, total)).color(
             if checked {
-                crate::ui_polish::MUTED
+                crate::ui_polish::MUTED()
             } else {
                 ui.visuals().text_color()
             },
@@ -1318,9 +1318,9 @@ impl Planner {
                         "Total integrity",
                         format!("{:.2}", summary.integrity + 0.),
                         if summary.integrity >= 0. {
-                            crate::ui_polish::GREEN
+                            crate::ui_polish::GREEN()
                         } else {
-                            crate::ui_polish::RED
+                            crate::ui_polish::RED()
                         },
                     );
                 });
@@ -1328,9 +1328,9 @@ impl Planner {
                     for (i, network) in summary.networks.iter().enumerate() {
                         ui.colored_label(
                             if network.integrity >= 0. {
-                                crate::ui_polish::MUTED
+                                crate::ui_polish::MUTED()
                             } else {
-                                crate::ui_polish::RED
+                                crate::ui_polish::RED()
                             },
                             format!(
                                 "Base {}, {} pieces, {:.2} integrity",
@@ -1498,19 +1498,19 @@ impl Planner {
                         ui,
                         "Production",
                         crate::format::power_rate(summary.production),
-                        crate::ui_polish::GREEN,
+                        crate::ui_polish::GREEN(),
                     );
                     crate::ui_polish::stat(
                         ui,
                         "Consumption",
                         crate::format::power_rate(summary.consumption),
-                        crate::ui_polish::GOLD,
+                        crate::ui_polish::GOLD(),
                     );
                     crate::ui_polish::stat(
                         ui,
                         "Capacity",
                         crate::format::power(summary.capacity),
-                        crate::ui_polish::ACCENT,
+                        crate::ui_polish::ACCENT(),
                     );
                     ui.separator();
                     crate::ui_polish::stat(
@@ -1518,9 +1518,9 @@ impl Planner {
                         "Balance",
                         crate::format::power_rate_signed(summary.production - summary.consumption),
                         if summary.production >= summary.consumption {
-                            crate::ui_polish::GREEN
+                            crate::ui_polish::GREEN()
                         } else {
-                            crate::ui_polish::RED
+                            crate::ui_polish::RED()
                         },
                     );
                 });
@@ -1591,7 +1591,7 @@ impl Planner {
         let mut instances = self.build_instances();
         for instance in &mut instances {
             if self.selected_ids.contains(&instance.id) {
-                instance.color = crate::ui_polish::color_tint(crate::ui_polish::ACCENT);
+                instance.color = crate::ui_polish::color_tint(crate::ui_polish::ACCENT());
             }
         }
         let instances: Arc<[Instance]> = instances.into();
@@ -2010,13 +2010,13 @@ impl Planner {
                             },
                             crate::format::piece_name(&piece.name)
                         ),
-                        crate::ui_polish::ACCENT,
+                        crate::ui_polish::ACCENT(),
                     );
                 } else if !self.selected_ids.is_empty() {
                     crate::ui_polish::badge(
                         ui,
                         &format!("{} selected", self.selected_ids.len()),
-                        crate::ui_polish::ACCENT,
+                        crate::ui_polish::ACCENT(),
                     );
                 }
                 ui.checkbox(&mut self.show_ghost, "Placement Preview");
@@ -2357,9 +2357,9 @@ impl Planner {
                                 yaw,
                                 bounds: piece.bounds,
                                 color: if valid.is_ok() {
-                                    crate::ui_polish::color_tint(crate::ui_polish::GREEN)
+                                    crate::ui_polish::color_tint(crate::ui_polish::GREEN())
                                 } else {
-                                    crate::ui_polish::color_tint(crate::ui_polish::RED)
+                                    crate::ui_polish::color_tint(crate::ui_polish::RED())
                                 },
                             });
                         }
@@ -2495,9 +2495,9 @@ impl Planner {
                                 yaw: candidate.yaw as f32 * 90.,
                                 bounds: piece.bounds,
                                 color: if valid.is_ok() {
-                                    crate::ui_polish::color_tint(crate::ui_polish::GREEN)
+                                    crate::ui_polish::color_tint(crate::ui_polish::GREEN())
                                 } else {
-                                    crate::ui_polish::color_tint(crate::ui_polish::RED)
+                                    crate::ui_polish::color_tint(crate::ui_polish::RED())
                                 },
                             });
                         }
@@ -2536,7 +2536,7 @@ impl Planner {
                     egui::Align2::LEFT_BOTTOM,
                     message,
                     crate::ui_polish::diagram_font(ui, 0.89),
-                    crate::ui_polish::RED,
+                    crate::ui_polish::RED(),
                 );
             }
         });
@@ -3004,7 +3004,7 @@ mod tests {
         assert!(
             selected
                 .iter()
-                .all(|i| i.color == crate::ui_polish::color_tint(crate::ui_polish::ACCENT))
+                .all(|i| i.color == crate::ui_polish::color_tint(crate::ui_polish::ACCENT()))
         );
         app.plan.depth = 300.;
         app.instances();

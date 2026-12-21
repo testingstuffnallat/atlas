@@ -578,7 +578,7 @@ impl View {
                 egui::Align2::LEFT_TOP,
                 "Loading models…",
                 crate::ui_polish::diagram_font(ui, 0.83),
-                crate::ui_polish::MUTED,
+                crate::ui_polish::MUTED(),
             );
         }
         if let Some(error) = self.error.as_ref().or_else(|| self.failed.values().next()) {
@@ -587,7 +587,7 @@ impl View {
                 egui::Align2::LEFT_BOTTOM,
                 error,
                 crate::ui_polish::diagram_font(ui, 0.78),
-                crate::ui_polish::RED,
+                crate::ui_polish::RED(),
             );
         }
     }
@@ -1372,9 +1372,9 @@ mod native_tests {
             let mut colors = Vec::new();
             for tint in [
                 None,
-                Some(crate::ui_polish::color_tint(crate::ui_polish::RED)),
+                Some(crate::ui_polish::color_tint(crate::ui_polish::RED())),
                 None,
-                Some(crate::ui_polish::color_tint(crate::ui_polish::GREEN)),
+                Some(crate::ui_polish::color_tint(crate::ui_polish::GREEN())),
                 None,
             ] {
                 let mut instances = vec![base.clone()];

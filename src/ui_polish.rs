@@ -11,48 +11,212 @@
 use eframe::egui::{self, Color32, RichText};
 
 // ---------------------------------------------------------------- palette
-/// Primary text on the deep-blue panels.
-pub const TEXT: Color32 = Color32::from_rgb(220, 232, 239);
-/// The one muted/secondary text colour (weak text, hints, captions).
-pub const MUTED: Color32 = Color32::from_rgb(151, 176, 189);
-/// Interactive accent: links, selection ring, progress fill.
-pub const ACCENT: Color32 = Color32::from_rgb(65, 211, 223);
-/// Status: good / complete / known.
-pub const GREEN: Color32 = Color32::from_rgb(91, 220, 155);
-/// Status: warning / attention / manual.
-pub const GOLD: Color32 = Color32::from_rgb(248, 197, 95);
-/// Status: error / destructive / missing.
-pub const RED: Color32 = Color32::from_rgb(247, 124, 128);
-
-/// Side/central panel background.
-pub const PANEL_FILL: Color32 = Color32::from_rgb(9, 28, 43);
-/// Window/dialog and popup background: a step lighter than the panel
-/// so dialogs read as floating above it.
-pub const WINDOW_FILL: Color32 = Color32::from_rgb(10, 36, 52);
-/// Card background and its stroke.
-pub const CARD_FILL: Color32 = Color32::from_rgb(6, 35, 48);
-pub const CARD_STROKE: Color32 = Color32::from_rgb(30, 64, 77);
-/// Unselected list-row background (selected rows use `SELECTED_FILL`).
-pub const ROW_FILL: Color32 = Color32::from_rgb(14, 37, 53);
-/// Selected row / selectable-label background, shared with the theme's
-/// selection colour so framed rows and plain selectable labels match.
-/// Green (`GREEN`) means done/obtained only; selection is always this
-/// fill (or egui's selectable state), never green or gold.
-pub const SELECTED_FILL: Color32 = Color32::from_rgb(21, 63, 77);
-/// Button/control background at rest, on hover and while active.
-pub const WIDGET_FILL: Color32 = Color32::from_rgb(13, 44, 61);
-pub const WIDGET_HOVER_FILL: Color32 = Color32::from_rgb(17, 52, 68);
-pub const WIDGET_ACTIVE_FILL: Color32 = Color32::from_rgb(25, 74, 90);
-/// Control outline at rest and on hover.
-pub const WIDGET_STROKE: Color32 = Color32::from_rgb(38, 78, 94);
-pub const WIDGET_HOVER_STROKE: Color32 = Color32::from_rgb(70, 120, 140);
-/// Text-edit background: darker than the panel, still blue (egui's
-/// near-black default read as a hole in the panel).
-pub const TEXT_EDIT_FILL: Color32 = Color32::from_rgb(4, 24, 36);
-/// Barely-different background: striped grid rows, code.
-pub const FAINT_FILL: Color32 = Color32::from_rgb(12, 40, 56);
-/// Separator / noninteractive outline.
-pub const SEPARATOR: Color32 = Color32::from_rgb(30, 64, 77);
+/// Selectable themes. Every theme has a dark and a light variant;
+/// Atlas dark is the default and matches the original palette exactly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemeName {
+    Atlas,
+    PastelPink,
+    HotPink,
+    Graphite,
+    Midnight,
+    Ice,
+    GitHub,
+}
+impl ThemeName {
+    pub const ALL: [ThemeName; 7] = [
+        ThemeName::Atlas,
+        ThemeName::PastelPink,
+        ThemeName::HotPink,
+        ThemeName::Graphite,
+        ThemeName::Midnight,
+        ThemeName::Ice,
+        ThemeName::GitHub,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemeName::Atlas => "Atlas",
+            ThemeName::PastelPink => "Pastel Pink",
+            ThemeName::HotPink => "Hot Pink",
+            ThemeName::Graphite => "Graphite",
+            ThemeName::Midnight => "Midnight",
+            ThemeName::Ice => "Ice",
+            ThemeName::GitHub => "GitHub",
+        }
+    }
+    pub fn key(self) -> &'static str {
+        match self {
+            ThemeName::Atlas => "atlas",
+            ThemeName::PastelPink => "pastel-pink",
+            ThemeName::HotPink => "hot-pink",
+            ThemeName::Graphite => "graphite",
+            ThemeName::Midnight => "midnight",
+            ThemeName::Ice => "ice",
+            ThemeName::GitHub => "github",
+        }
+    }
+    pub fn from_key(key: &str) -> ThemeName {
+        ThemeName::ALL
+            .into_iter()
+            .find(|t| t.key() == key)
+            .unwrap_or(ThemeName::Atlas)
+    }
+    /// (panel base, accent) per variant; shades derive by mixing.
+    fn seeds(self, dark: bool) -> ([u8; 3], [u8; 3]) {
+        match (self, dark) {
+            (ThemeName::Atlas, true) => ([9, 28, 43], [65, 211, 223]),
+            (ThemeName::Atlas, false) => ([232, 242, 247], [0, 119, 140]),
+            (ThemeName::PastelPink, true) => ([43, 26, 38], [244, 170, 200]),
+            (ThemeName::PastelPink, false) => ([253, 238, 245], [190, 80, 130]),
+            (ThemeName::HotPink, true) => ([38, 8, 26], [255, 45, 150]),
+            (ThemeName::HotPink, false) => ([255, 235, 246], [215, 0, 110]),
+            (ThemeName::Graphite, true) => ([32, 33, 36], [170, 180, 195]),
+            (ThemeName::Graphite, false) => ([240, 241, 243], [70, 80, 95]),
+            (ThemeName::Midnight, true) => ([0, 0, 0], [120, 170, 255]),
+            (ThemeName::Midnight, false) => ([245, 247, 255], [40, 70, 180]),
+            (ThemeName::Ice, true) => ([10, 34, 48], [150, 225, 245]),
+            (ThemeName::Ice, false) => ([238, 249, 253], [0, 130, 170]),
+            (ThemeName::GitHub, true) => ([13, 17, 23], [47, 129, 247]),
+            (ThemeName::GitHub, false) => ([255, 255, 255], [9, 105, 218]),
+        }
+    }
+}
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub dark: bool,
+    pub text: Color32,
+    pub muted: Color32,
+    pub accent: Color32,
+    pub green: Color32,
+    pub gold: Color32,
+    pub red: Color32,
+    pub panel_fill: Color32,
+    pub window_fill: Color32,
+    pub card_fill: Color32,
+    pub card_stroke: Color32,
+    pub row_fill: Color32,
+    pub selected_fill: Color32,
+    pub widget_fill: Color32,
+    pub widget_hover_fill: Color32,
+    pub widget_active_fill: Color32,
+    pub widget_stroke: Color32,
+    pub widget_hover_stroke: Color32,
+    pub text_edit_fill: Color32,
+    pub faint_fill: Color32,
+    pub separator: Color32,
+}
+fn mix(a: [u8; 3], b: [u8; 3], t: f32) -> Color32 {
+    Color32::from_rgb(
+        (a[0] as f32 + (b[0] as f32 - a[0] as f32) * t) as u8,
+        (a[1] as f32 + (b[1] as f32 - a[1] as f32) * t) as u8,
+        (a[2] as f32 + (b[2] as f32 - a[2] as f32) * t) as u8,
+    )
+}
+pub fn palette(theme: ThemeName, dark: bool) -> Palette {
+    if theme == ThemeName::Atlas && dark {
+        // Original palette, unchanged.
+        let c = Color32::from_rgb;
+        return Palette {
+            dark,
+            text: c(220, 232, 239),
+            muted: c(151, 176, 189),
+            accent: c(65, 211, 223),
+            green: c(91, 220, 155),
+            gold: c(248, 197, 95),
+            red: c(247, 124, 128),
+            panel_fill: c(9, 28, 43),
+            window_fill: c(10, 36, 52),
+            card_fill: c(6, 35, 48),
+            card_stroke: c(30, 64, 77),
+            row_fill: c(14, 37, 53),
+            selected_fill: c(21, 63, 77),
+            widget_fill: c(13, 44, 61),
+            widget_hover_fill: c(17, 52, 68),
+            widget_active_fill: c(25, 74, 90),
+            widget_stroke: c(38, 78, 94),
+            widget_hover_stroke: c(70, 120, 140),
+            text_edit_fill: c(4, 24, 36),
+            faint_fill: c(12, 40, 56),
+            separator: c(30, 64, 77),
+        };
+    }
+    let (base, accent) = theme.seeds(dark);
+    let toward = if dark { [255, 255, 255] } else { [0, 0, 0] };
+    let away = if dark { [0, 0, 0] } else { [255, 255, 255] };
+    Palette {
+        dark,
+        text: mix(base, toward, 0.92),
+        muted: mix(base, toward, 0.62),
+        accent: Color32::from_rgb(accent[0], accent[1], accent[2]),
+        green: if dark {
+            Color32::from_rgb(91, 220, 155)
+        } else {
+            Color32::from_rgb(20, 130, 70)
+        },
+        gold: if dark {
+            Color32::from_rgb(248, 197, 95)
+        } else {
+            Color32::from_rgb(160, 105, 0)
+        },
+        red: if dark {
+            Color32::from_rgb(247, 124, 128)
+        } else {
+            Color32::from_rgb(190, 35, 45)
+        },
+        panel_fill: mix(base, base, 0.),
+        window_fill: mix(base, toward, 0.06),
+        card_fill: mix(base, away, 0.18),
+        card_stroke: mix(base, toward, 0.22),
+        row_fill: mix(base, toward, 0.04),
+        selected_fill: mix(base, accent, 0.32),
+        widget_fill: mix(base, toward, 0.09),
+        widget_hover_fill: mix(base, toward, 0.15),
+        widget_active_fill: mix(base, accent, 0.28),
+        widget_stroke: mix(base, toward, 0.26),
+        widget_hover_stroke: mix(base, toward, 0.42),
+        text_edit_fill: mix(base, away, 0.30),
+        faint_fill: mix(base, toward, 0.05),
+        separator: mix(base, toward, 0.20),
+    }
+}
+thread_local! {
+    static CURRENT: std::cell::Cell<Palette> =
+        std::cell::Cell::new(palette(ThemeName::Atlas, true));
+}
+pub fn set_palette(theme: ThemeName, dark: bool) {
+    CURRENT.with(|c| c.set(palette(theme, dark)));
+}
+pub fn current_palette() -> Palette {
+    CURRENT.with(|c| c.get())
+}
+macro_rules! token {
+    ($name:ident, $field:ident) => {
+        #[allow(non_snake_case)]
+        pub fn $name() -> Color32 {
+            current_palette().$field
+        }
+    };
+}
+token!(TEXT, text);
+token!(MUTED, muted);
+token!(ACCENT, accent);
+token!(GREEN, green);
+token!(GOLD, gold);
+token!(RED, red);
+token!(PANEL_FILL, panel_fill);
+token!(WINDOW_FILL, window_fill);
+token!(CARD_FILL, card_fill);
+token!(CARD_STROKE, card_stroke);
+token!(ROW_FILL, row_fill);
+token!(SELECTED_FILL, selected_fill);
+token!(WIDGET_FILL, widget_fill);
+token!(WIDGET_HOVER_FILL, widget_hover_fill);
+token!(WIDGET_ACTIVE_FILL, widget_active_fill);
+token!(WIDGET_STROKE, widget_stroke);
+token!(WIDGET_HOVER_STROKE, widget_hover_stroke);
+token!(TEXT_EDIT_FILL, text_edit_fill);
+token!(FAINT_FILL, faint_fill);
+token!(SEPARATOR, separator);
 
 // ------------------------------------------------------- spacing & shape
 pub const SPACE_XS: f32 = 4.;
@@ -330,7 +494,7 @@ pub fn path_field(
     let width = (ui.available_width() - reserved).clamp(80.0, 720.0);
     let mut edit = egui::TextEdit::singleline(path).desired_width(width);
     if let Some(hint) = hint {
-        edit = edit.hint_text(RichText::new(hint).color(MUTED));
+        edit = edit.hint_text(RichText::new(hint).color(MUTED()));
     }
     ui.add(edit)
 }
@@ -374,8 +538,8 @@ pub fn labelled_path_field(
 ///   row's label selects/inspects, the checkbox toggles. Mode switches
 ///   are selectable values, not checkboxes.
 pub fn danger_button(text: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(text).color(RED))
-        .fill(RED.gamma_multiply(0.14))
+    egui::Button::new(RichText::new(text).color(RED()))
+        .fill(RED().gamma_multiply(0.14))
         .wrap_mode(egui::TextWrapMode::Extend)
 }
 
@@ -479,8 +643,8 @@ pub fn expand_collapse_all(ui: &mut egui::Ui, open: &mut Option<bool>) {
 // ------------------------------------------------------------------ card
 fn card_frame<R>(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui) -> R) -> R {
     egui::Frame::new()
-        .fill(CARD_FILL)
-        .stroke(egui::Stroke::new(1_f32, CARD_STROKE))
+        .fill(CARD_FILL())
+        .stroke(egui::Stroke::new(1_f32, CARD_STROKE()))
         .inner_margin(CARD_MARGIN)
         .corner_radius(CARD_RADIUS)
         .show(ui, |ui| {
@@ -504,8 +668,8 @@ pub fn card<R>(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui) -> R) -> R
 pub fn metric_card(ui: &mut egui::Ui, title: &str, value: &str, color: Color32) {
     let body = egui::TextStyle::Body.resolve(ui.style()).size;
     egui::Frame::new()
-        .fill(CARD_FILL)
-        .stroke(egui::Stroke::new(1_f32, CARD_STROKE))
+        .fill(CARD_FILL())
+        .stroke(egui::Stroke::new(1_f32, CARD_STROKE()))
         .inner_margin(CARD_MARGIN)
         .corner_radius(CARD_RADIUS)
         .show(ui, |ui| {
@@ -523,7 +687,7 @@ pub fn metric_row(ui: &mut egui::Ui, values: &[(&str, String)]) {
     }
     ui.columns(values.len(), |cols| {
         for (col, (name, value)) in cols.iter_mut().zip(values) {
-            metric_card(col, name, value, ACCENT);
+            metric_card(col, name, value, ACCENT());
         }
     });
     ui.add_space(SPACE_SM);
@@ -590,7 +754,7 @@ fn search_field_impl(
     ui.horizontal(|ui| {
         let response = ui.add(
             egui::TextEdit::singleline(query)
-                .hint_text(RichText::new(hint).color(MUTED))
+                .hint_text(RichText::new(hint).color(MUTED()))
                 .desired_width((ui.available_width() - 36.).max(80.)),
         );
         if focus_shortcut {
@@ -625,7 +789,7 @@ pub fn loading_row(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) {
 }
 /// Error line in the palette red.
 pub fn error_label(ui: &mut egui::Ui, text: impl Into<RichText>) -> egui::Response {
-    ui.colored_label(RED, text)
+    ui.colored_label(RED(), text)
 }
 
 // ------------------------------------------------------------ selectable row
@@ -640,7 +804,7 @@ pub fn selectable_frame<R>(
 ) -> R {
     egui::Frame::new()
         .fill(if selected {
-            SELECTED_FILL
+            SELECTED_FILL()
         } else {
             unselected_fill
         })
@@ -665,7 +829,7 @@ pub fn stat(ui: &mut egui::Ui, label: &str, value: impl Into<String>, color: Col
     paint_truncated(
         ui,
         egui::Rect::from_min_size(rect.min, egui::vec2(label_width, height)),
-        RichText::new(label).color(MUTED),
+        RichText::new(label).color(MUTED()),
         false,
     );
     paint_truncated(
@@ -847,7 +1011,7 @@ pub fn bar_row_fill(
         .desired_width(bar_width)
         .desired_height(bar_height)
         .corner_radius(BAR_RADIUS)
-        .fill(fill.unwrap_or(ACCENT));
+        .fill(fill.unwrap_or(ACCENT()));
     ui.put(bar_rect, bar);
     let status_rect = egui::Rect::from_min_size(
         egui::pos2(rect.right() - status_width, rect.top()),
@@ -943,21 +1107,21 @@ pub fn map_caption(
     text: &str,
     font: egui::FontId,
 ) {
-    let galley = painter.layout_no_wrap(text.into(), font, TEXT);
+    let galley = painter.layout_no_wrap(text.into(), font, TEXT());
     let rect = anchor.anchor_size(pos, galley.size());
     painter.rect_filled(
         rect.expand2(egui::vec2(5., 3.)),
         3.,
         Color32::from_rgba_unmultiplied(2, 17, 25, 205),
     );
-    painter.galley(rect.min, galley, TEXT);
+    painter.galley(rect.min, galley, TEXT());
 }
 /// X/Z only, no depth/elevation: player-placed markers are map
 /// annotations, not surveyed objects.
 pub fn coordinates_xz(ui: &mut egui::Ui, p: [f32; 2]) {
     ui.horizontal_wrapped(|ui| {
         for (axis, value) in ["X", "Z"].into_iter().zip(p) {
-            ui.label(RichText::new(axis).small().color(MUTED));
+            ui.label(RichText::new(axis).small().color(MUTED()));
             ui.label(RichText::new(format!("{value:.1}")).monospace());
         }
     });
@@ -966,7 +1130,7 @@ pub fn coordinates_xz(ui: &mut egui::Ui, p: [f32; 2]) {
 pub fn coordinates(ui: &mut egui::Ui, p: [f32; 3]) {
     ui.horizontal_wrapped(|ui| {
         for (axis, value) in ["X", "Y", "Z"].into_iter().zip(p) {
-            ui.label(RichText::new(axis).small().color(MUTED));
+            ui.label(RichText::new(axis).small().color(MUTED()));
             ui.label(RichText::new(format!("{value:.1}")).monospace());
         }
     });
@@ -975,7 +1139,7 @@ pub fn coordinates(ui: &mut egui::Ui, p: [f32; 3]) {
             ui,
             if p[1] > 0. { "Elevation" } else { "Depth" },
             format!("{:.1} m", p[1].abs()),
-            ACCENT,
+            ACCENT(),
         );
     }
 }
@@ -1323,7 +1487,7 @@ pub fn resizable_section_enabled<R>(
             egui::pos2(rect.right(), rect.center().y),
         ],
         if hovered {
-            egui::Stroke::new(2.5_f32, ACCENT)
+            egui::Stroke::new(2.5_f32, ACCENT())
         } else {
             separator
         },
@@ -1350,8 +1514,29 @@ pub fn resizable_section_enabled<R>(
 mod tests {
     use super::*;
     #[test]
+    fn every_theme_has_dark_and_light_variants() {
+        for theme in ThemeName::ALL {
+            assert_eq!(ThemeName::from_key(theme.key()), theme);
+            let dark = palette(theme, true);
+            let light = palette(theme, false);
+            assert!(dark.dark && !light.dark);
+            assert_ne!(dark.panel_fill, light.panel_fill);
+            assert_ne!(dark.text, light.text);
+        }
+        // Atlas dark is the original palette; Midnight dark is pure black.
+        assert_eq!(
+            palette(ThemeName::Atlas, true).panel_fill,
+            Color32::from_rgb(9, 28, 43)
+        );
+        assert_eq!(
+            palette(ThemeName::Midnight, true).panel_fill,
+            Color32::BLACK
+        );
+        assert_eq!(ThemeName::from_key("unknown"), ThemeName::Atlas);
+    }
+    #[test]
     fn palette_tokens_are_distinct_and_tints_match() {
-        let palette = [TEXT, MUTED, ACCENT, GREEN, GOLD, RED];
+        let palette = [TEXT(), MUTED(), ACCENT(), GREEN(), GOLD(), RED()];
         for (i, a) in palette.iter().enumerate() {
             for b in &palette[i + 1..] {
                 assert_ne!(a, b);
@@ -1359,9 +1544,9 @@ mod tests {
         }
         // Ghost tints are the palette colours as multipliers, never
         // pure primaries.
-        assert_eq!(color_tint(GREEN), [91. / 255., 220. / 255., 155. / 255.]);
-        assert!(color_tint(RED).iter().all(|v| *v < 1.));
-        assert!(color_tint(ACCENT).iter().all(|v| *v > 0.));
+        assert_eq!(color_tint(GREEN()), [91. / 255., 220. / 255., 155. / 255.]);
+        assert!(color_tint(RED()).iter().all(|v| *v < 1.));
+        assert!(color_tint(ACCENT()).iter().all(|v| *v > 0.));
     }
 
     #[test]
@@ -1485,12 +1670,12 @@ mod tests {
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         search_field(ui, &mut query, "Search items…");
-                        let badge_response = badge(ui, "Raw material", GOLD);
+                        let badge_response = badge(ui, "Raw material", GOLD());
                         assert!(badge_response.rect.width() > 40.);
-                        metric_card(ui, "Blueprints", "242", ACCENT);
+                        metric_card(ui, "Blueprints", "242", ACCENT());
                         metric_row(ui, &[("Recorded", "12".into()), ("Remaining", "3".into())]);
                         bar_row(ui, Some("Export"), Some(0.5), "50%", BAR_HEIGHT);
-                        bar_row_fill(ui, None, Some(1.2), "Done", BAR_HEIGHT_LG, Some(GREEN));
+                        bar_row_fill(ui, None, Some(1.2), "Done", BAR_HEIGHT_LG, Some(GREEN()));
                         empty_state(ui, "No matching items.");
                         loading_row(ui, "Loading tools data…");
                         error_label(ui, "Something failed");
@@ -1499,7 +1684,7 @@ mod tests {
                             ui.label("500 power");
                             ui.end_row();
                         });
-                        selectable_frame(ui, true, ROW_FILL, 5., |ui| {
+                        selectable_frame(ui, true, ROW_FILL(), 5., |ui| {
                             ui.label("Selected row");
                         });
                         combo_box(ui, "test-combo", "Whole Plan", |ui| {
@@ -1693,10 +1878,10 @@ mod tests {
                                 "2000 m",
                             );
                             card(ui, |ui| {
-                                stat(ui, "Total integrity", "12.34", GREEN);
-                                stat(ui, "Production", "1234.56 /s", GREEN);
-                                stat(ui, "Consumption", "9876.54 /s", GOLD);
-                                stat(ui, "Capacity", "100000 power", ACCENT);
+                                stat(ui, "Total integrity", "12.34", GREEN());
+                                stat(ui, "Production", "1234.56 /s", GREEN());
+                                stat(ui, "Consumption", "9876.54 /s", GOLD());
+                                stat(ui, "Capacity", "100000 power", ACCENT());
                             });
                         });
                     });
@@ -2393,7 +2578,7 @@ mod tests {
                                     "A very long encyclopedia entry name that must not wrap",
                                     "A very long encyclopedia entry name that must not wrap",
                                 );
-                                stat(ui, "Total integrity", "12.34", GREEN);
+                                stat(ui, "Total integrity", "12.34", GREEN());
                             });
                         });
                 },

@@ -381,7 +381,7 @@ fn tools_sidebar_is_fixed_width_and_entries_fit() {
             assert!(
                 out.shapes.iter().any(|s| match &s.shape {
                     egui::Shape::Rect(r) => {
-                        r.fill == crate::ui_polish::SELECTED_FILL && r.rect.contains(food)
+                        r.fill == crate::ui_polish::SELECTED_FILL() && r.rect.contains(food)
                     }
                     _ => false,
                 }),
@@ -446,10 +446,11 @@ fn food_and_garden_lists_fill_height_and_scroll_to_last_item() {
                 .iter()
                 .filter_map(|s| match &s.shape {
                     egui::Shape::Rect(r)
-                        if (r.fill == crate::ui_polish::CARD_FILL
-                            || r.fill == crate::ui_polish::SELECTED_FILL)
+                        if (r.fill == crate::ui_polish::CARD_FILL()
+                            || r.fill == crate::ui_polish::SELECTED_FILL())
                             && r.rect.width() > 200.0
                             && r.rect.width() < size.x * 0.75
+                            && r.rect.left() < 400.0
                             && r.rect.height() < 140.0 =>
                     {
                         Some(r.rect)
@@ -459,16 +460,21 @@ fn food_and_garden_lists_fill_height_and_scroll_to_last_item() {
                 .collect();
             cards.sort_by(|a, b| a.top().total_cmp(&b.top()));
             cards.dedup_by(|a, b| (a.top() - b.top()).abs() < 1.0);
-            assert!(cards.len() > 2, "only {} cards at {size:?}", cards.len());
-            let stride = cards[1].top() - cards[0].top();
+            assert!(cards.len() >= 2, "only {} cards at {size:?}", cards.len());
+            let stride = cards
+                .windows(2)
+                .map(|pair| pair[1].top() - pair[0].top())
+                .fold(f32::INFINITY, f32::min);
             for pair in cards.windows(2) {
+                // A group header row between cards doubles the stride.
+                let gap = pair[1].top() - pair[0].top();
                 assert!(
-                    ((pair[1].top() - pair[0].top()) - stride).abs() < 1.0,
+                    (gap - stride).abs() < 1.0 || (gap - stride * 2.0).abs() < 1.0,
                     "uneven card stride at {size:?} {text_size}pt: {cards:?}"
                 );
                 assert!(
                     (pair[0].height() - (stride - crate::ui_polish::ITEM_SPACING.y)).abs() < 1.0,
-                    "card height {} vs stride {stride}",
+                    "card height {} vs stride {stride} cards {cards:?} size {size:?} {text_size}pt",
                     pair[0].height()
                 );
             }
@@ -486,9 +492,8 @@ fn food_and_garden_lists_fill_height_and_scroll_to_last_item() {
                 .iter()
                 .find_map(|s| match &s.shape {
                     egui::Shape::Text(t)
-                        if t.galley
-                            .text()
-                            .starts_with("Very long food item name number 1") =>
+                        if t.galley.text()
+                            == "Very long food item name number 0 that truncates" =>
                     {
                         Some(t.pos + egui::vec2(10., 5.))
                     }
@@ -512,7 +517,7 @@ fn food_and_garden_lists_fill_height_and_scroll_to_last_item() {
                     size,
                 );
             }
-            assert_eq!(d.selected, "Food1", "card click at {size:?} {text_size}pt");
+            assert_eq!(d.selected, "Food0", "card click at {size:?} {text_size}pt");
             // Scroll to the end: the final item is reachable and its
             // card sits at the bottom with no blank band below it.
             let hover = Pos2::new(cards[0].center().x, size.y * 0.6);
@@ -534,7 +539,7 @@ fn food_and_garden_lists_fill_height_and_scroll_to_last_item() {
                 )
                 .0;
             }
-            let last_name = "Very long food item name number 59 that truncates";
+            let last_name = "Very long food item name number 9 that truncates";
             let last_pos = out
                 .shapes
                 .iter()
@@ -542,7 +547,7 @@ fn food_and_garden_lists_fill_height_and_scroll_to_last_item() {
                     egui::Shape::Text(t)
                         if t.galley
                             .text()
-                            .starts_with("Very long food item name number 59") =>
+                            .starts_with("Very long food item name number 9 ") =>
                     {
                         Some(t.pos)
                     }

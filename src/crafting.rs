@@ -255,7 +255,7 @@ impl Crafting {
             crate::ui_polish::selectable_frame(
                 ui,
                 count > 0,
-                crate::ui_polish::ROW_FILL,
+                crate::ui_polish::ROW_FILL(),
                 10.,
                 |ui| {
                     ui.horizontal(|ui| {
@@ -283,7 +283,7 @@ impl Crafting {
                                     item.category.clone()
                                 })
                                 .small()
-                                .color(MUTED),
+                                .color(MUTED()),
                             );
                         });
                         if crate::ui_polish::icon_button(
@@ -358,7 +358,7 @@ impl Crafting {
         let mut checked = total > 0 && remaining == 0;
         ui.horizontal(|ui| {
             let text = RichText::new(label).color(if checked {
-                MUTED
+                MUTED()
             } else {
                 ui.visuals().text_color()
             });
@@ -408,7 +408,7 @@ impl Crafting {
                     node.quantity,
                 );
                 let count = RichText::new(crate::format::remaining_times(remaining, node.quantity))
-                    .color(if covered { MUTED } else { ACCENT })
+                    .color(if covered { MUTED() } else { ACCENT() })
                     .strong();
                 ui.label(if covered {
                     count.strikethrough()
@@ -423,11 +423,11 @@ impl Crafting {
                         "Ready to craft"
                     },
                     if covered {
-                        MUTED
+                        MUTED()
                     } else if item.ingredients.is_empty() {
-                        GOLD
+                        GOLD()
                     } else {
-                        crate::ui_polish::ACCENT
+                        crate::ui_polish::ACCENT()
                     },
                 );
             });
@@ -461,7 +461,7 @@ impl Crafting {
                                 crate::format::grouped(node.batches * item.output - node.quantity)
                             ))
                             .small()
-                            .color(MUTED),
+                            .color(MUTED()),
                         );
                     }
                     if !item.linked_items.is_empty() {
@@ -471,7 +471,7 @@ impl Crafting {
                                 item.linked_items.join(", ")
                             ))
                             .small()
-                            .color(MUTED),
+                            .color(MUTED()),
                         );
                     }
                     for (i, child) in node.children.iter().enumerate() {
@@ -625,7 +625,7 @@ impl Crafting {
                     ui.label(
                         RichText::new(format!("{} matching items", items.len()))
                             .small()
-                            .color(MUTED),
+                            .color(MUTED()),
                     );
                     crate::ui_polish::resizable_section_state(
                         ui,
@@ -692,7 +692,7 @@ impl Crafting {
             } else {
                 format!("{} selected items, {} total requested, {} of {} checklist items complete", self.plan.selected.len(), self.plan.selected.values().sum::<u64>(), complete, self.checklist.checklist.total.len())
             };
-            ui.label(RichText::new(summary).color(MUTED));
+            ui.label(RichText::new(summary).color(MUTED()));
             ui.horizontal(|ui| { ui.selectable_value(&mut self.totals, false, "Crafting hierarchy"); ui.selectable_value(&mut self.totals, true, "Materials by step"); });
             crate::ui_polish::central_scroll(ui, "crafting-plan", |ui| {
                 // Inside the central scroll: an auto-fitted supplies

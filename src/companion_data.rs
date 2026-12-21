@@ -26,12 +26,23 @@ pub struct Food {
 }
 #[derive(Default, Deserialize, Clone)]
 #[serde(default)]
+pub struct ResourceLink {
+    pub tech: String,
+    pub name: String,
+    pub quantity: Option<f64>,
+    pub hardness: Option<f64>,
+}
+#[derive(Default, Deserialize, Clone)]
+#[serde(default)]
 pub struct Resource {
     pub tech: String,
     pub name: String,
     pub category: String,
     pub rule: String,
     pub statistics: std::collections::BTreeMap<String, Value>,
+    pub inputs: Vec<ResourceLink>,
+    pub outputs: Vec<ResourceLink>,
+    pub trigger: Option<String>,
 }
 /// Missing extracted rates remain unknown rather than becoming zero.
 #[derive(Default, Deserialize)]
@@ -62,6 +73,8 @@ pub struct Knowledge {
     pub acquisition: std::collections::BTreeSet<String>,
     pub default_entries: std::collections::BTreeSet<String>,
     pub craftable: std::collections::BTreeSet<String>,
+    pub recipe_categories: std::collections::BTreeMap<String, String>,
+    pub ingredient_techs: std::collections::BTreeSet<String>,
 }
 const FILES: [&str; 8] = [
     "field-guide.json",
@@ -160,6 +173,34 @@ fn assemble(values: &[Arc<Value>], revisions: &[u64]) -> Result<Knowledge, Strin
             }
         }
     }
+    let recipe_categories = values[7]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            Some((
+                r["tech_type"].as_str()?.to_owned(),
+                r["category"].as_str()?.to_owned(),
+            ))
+        })
+        .collect();
+    let ingredient_techs = {
+        let recipes = values[7].as_array().cloned().unwrap_or_default();
+        let tech_by_id: std::collections::BTreeMap<String, String> = recipes
+            .iter()
+            .filter_map(|r| {
+                Some((
+                    r["id"].as_str()?.to_owned(),
+                    r["tech_type"].as_str()?.to_owned(),
+                ))
+            })
+            .collect();
+        recipes
+            .iter()
+            .flat_map(|r| r["ingredients"].as_array().cloned().unwrap_or_default())
+            .filter_map(|i| tech_by_id.get(i["item"].as_str()?).cloned())
+            .collect()
+    };
     let craftable = values[7]
         .as_array()
         .into_iter()
@@ -174,6 +215,8 @@ fn assemble(values: &[Arc<Value>], revisions: &[u64]) -> Result<Knowledge, Strin
         acquisition,
         default_entries,
         craftable,
+        recipe_categories,
+        ingredient_techs,
         entries: list(1, "entries"),
         events,
         sites: list(3, "sites"),
@@ -182,6 +225,71 @@ fn assemble(values: &[Arc<Value>], revisions: &[u64]) -> Result<Knowledge, Strin
         icons_revision: revisions[5],
     })
 }
+/// Game-based Food/Garden group for an item. Recipe category is the
+/// game's own classification; habitat/growth decide plant groups.
+pub fn food_group(food: &Food, recipe_category: Option<&str>, garden: bool) -> &'static str {
+    if garden {
+        return "Decorative";
+    }
+    match recipe_category {
+        Some("Cooked Food") => "Cooked",
+        Some("Cured Food") => "Cured",
+        Some("Water") => "Water and Drinks",
+        _ if food.water.is_some_and(|w| w > 0.) && food.food.is_none_or(|f| f <= 0.) => {
+            "Water and Drinks"
+        }
+        _ if food.growth_seconds.is_some()
+            || food.land == Some(true)
+            || food.water_crop == Some(true) =>
+        {
+            "Plants and Produce"
+        }
+        Some("Raw materials") => "Raw Fish",
+        _ if food.food.is_some() => "Snacks and Rations",
+        _ => "Miscellaneous",
+    }
+}
+/// Garden groups: an item can be both a resource and edible.
+/// Decorative is only for plants with neither use.
+pub fn garden_groups(
+    food: &Food,
+    ingredient_techs: &std::collections::BTreeSet<String>,
+    harvest_output: Option<&str>,
+) -> Vec<&'static str> {
+    let mut groups = Vec::new();
+    let resource = ingredient_techs.contains(&food.tech)
+        || food
+            .plant_tech
+            .as_deref()
+            .is_some_and(|t| ingredient_techs.contains(t))
+        || food
+            .map_tech
+            .as_deref()
+            .is_some_and(|t| ingredient_techs.contains(t))
+        || harvest_output.is_some_and(|t| ingredient_techs.contains(t));
+    if resource {
+        groups.push("Resource");
+    }
+    if food.food.is_some() || food.water.is_some() {
+        groups.push("Edible");
+    }
+    if groups.is_empty() {
+        groups.push("Decorative");
+    }
+    groups
+}
+pub const FOOD_GROUP_ORDER: [&str; 10] = [
+    "Cooked",
+    "Cured",
+    "Raw Fish",
+    "Plants and Produce",
+    "Water and Drinks",
+    "Snacks and Rations",
+    "Resource",
+    "Edible",
+    "Decorative",
+    "Miscellaneous",
+];
 pub fn label(row: &Value, key: &str) -> String {
     row[key].as_str().unwrap_or("").to_owned()
 }

@@ -307,7 +307,7 @@ impl Events {
                         crate::ui_polish::badge(
                             ui,
                             &format!("{} remaining, saved clock", duration(remaining)),
-                            crate::ui_polish::GOLD,
+                            crate::ui_polish::GOLD(),
                         );
                     }
                     if !event.message.is_empty() {
@@ -347,15 +347,15 @@ impl Events {
                                                 ui,
                                                 if state == Some(true) { "Met" } else { "Unmet" },
                                                 if state == Some(true) {
-                                                    crate::ui_polish::GREEN
+                                                    crate::ui_polish::GREEN()
                                                 } else {
-                                                    crate::ui_polish::RED
+                                                    crate::ui_polish::RED()
                                                 },
                                             );
                                             ui.label(
                                                 RichText::new(label)
                                                     .small()
-                                                    .color(crate::ui_polish::MUTED),
+                                                    .color(crate::ui_polish::MUTED()),
                                             );
                                         });
                                     }
@@ -459,13 +459,13 @@ fn event_row(
 fn event_badge(save: &serde_json::Value, id: &str) -> (String, egui::Color32) {
     let status = crate::saves::event_status(save, id);
     let (label, color) = match status {
-        "Played" => ("Played", crate::ui_polish::GREEN),
-        "Recorded in PDA" => ("PDA", crate::ui_polish::GREEN),
-        "Goal completed" => ("Complete", crate::ui_polish::GREEN),
-        "Queued on radio" => ("Queued", crate::ui_polish::GOLD),
-        "Scheduled" => ("Scheduled", crate::ui_polish::GOLD),
-        "Not tracked" => ("Unknown", crate::ui_polish::MUTED),
-        _ => ("Not recorded", crate::ui_polish::RED),
+        "Played" => ("Played", crate::ui_polish::GREEN()),
+        "Recorded in PDA" => ("PDA", crate::ui_polish::GREEN()),
+        "Goal completed" => ("Complete", crate::ui_polish::GREEN()),
+        "Queued on radio" => ("Queued", crate::ui_polish::GOLD()),
+        "Scheduled" => ("Scheduled", crate::ui_polish::GOLD()),
+        "Not tracked" => ("Unknown", crate::ui_polish::MUTED()),
+        _ => ("Not recorded", crate::ui_polish::RED()),
     };
     let text = crate::saves::scheduled_remaining(save, id)
         .map(|seconds| {

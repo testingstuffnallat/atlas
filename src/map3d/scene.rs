@@ -104,7 +104,7 @@ impl Scene {
             let c = if kinds.len() == 1 {
                 kind_color(*kinds.first().unwrap())
             } else {
-                crate::ui_polish::GOLD
+                crate::ui_polish::GOLD()
             };
             scene.point(slot.position, c, 3.0 * a.marker_scale, Some(Pick::Slot(i)));
         }
@@ -170,7 +170,7 @@ impl Scene {
                 scene.sphere(
                     saved_position(rad),
                     rad["current_radius"].as_f64().unwrap_or_default() as f32,
-                    crate::ui_polish::GREEN,
+                    crate::ui_polish::GREEN(),
                 );
             }
         }

@@ -279,6 +279,18 @@
     "requires": []
   },
   {
+    "key": "fragment-models",
+    "group": "Planning",
+    "label": "Fragment models and textures",
+    "files": [
+      "fragment-models"
+    ],
+    "requires": [
+      "metadata.json",
+      "catalog.json"
+    ]
+  },
+  {
     "key": "field-guide",
     "group": "Planning",
     "label": "Farming, food and resource renewal",

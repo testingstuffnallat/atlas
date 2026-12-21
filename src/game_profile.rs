@@ -120,7 +120,7 @@ pub fn switch_ui(
             painter.rect_stroke(
                 outer,
                 geo::OUTER_RADIUS,
-                egui::Stroke::new(1.0_f32, crate::ui_polish::CARD_STROKE),
+                egui::Stroke::new(1.0_f32, crate::ui_polish::CARD_STROKE()),
                 egui::StrokeKind::Inside,
             );
             for (index, game) in [Game::Subnautica, Game::BelowZero].into_iter().enumerate() {
@@ -143,7 +143,7 @@ pub fn switch_ui(
                 // SN in deep-sea teal, BZ in Sector Zero ice; the import
                 // placeholder sits on a muted dark disc.
                 let base = if not_imported {
-                    crate::ui_polish::WIDGET_HOVER_FILL
+                    crate::ui_polish::WIDGET_HOVER_FILL()
                 } else {
                     match game {
                         Game::Subnautica => egui::Color32::from_rgb(10, 110, 130),
@@ -209,9 +209,9 @@ pub fn switch_ui(
                         egui::Stroke::new(
                             1.5_f32,
                             if busy {
-                                crate::ui_polish::ACCENT.gamma_multiply(0.4)
+                                crate::ui_polish::ACCENT().gamma_multiply(0.4)
                             } else {
-                                crate::ui_polish::ACCENT
+                                crate::ui_polish::ACCENT()
                             },
                         ),
                         egui::StrokeKind::Middle,
@@ -237,9 +237,9 @@ pub fn switch_ui(
 fn draw_import_glyph(painter: &eframe::egui::Painter, rect: eframe::egui::Rect, highlighted: bool) {
     use eframe::egui;
     let color = if highlighted {
-        crate::ui_polish::ACCENT
+        crate::ui_polish::ACCENT()
     } else {
-        crate::ui_polish::MUTED
+        crate::ui_polish::MUTED()
     };
     let stroke = egui::Stroke::new(2.0_f32, color);
     let centre = rect.center();
