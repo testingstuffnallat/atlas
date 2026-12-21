@@ -152,6 +152,7 @@ pub(crate) struct Unfinished {
     pub(crate) object_renders: bool,
     pub(crate) alien_arches: bool,
     pub(crate) blueprint_fragments: bool,
+    pub(crate) blueprint_list_icons: bool,
     pub(crate) mcp: bool,
 }
 /// Coordinates independent screens and app-wide import/preferences state.
@@ -1301,6 +1302,10 @@ impl DistributionApp {
                             &mut self.unfinished.blueprint_fragments,
                             "Blueprint Fragments",
                         );
+                        ui.checkbox(
+                            &mut self.unfinished.blueprint_list_icons,
+                            "Blueprint List Icons",
+                        );
                         if ui
                             .checkbox(&mut self.unfinished.mcp, "AI Control (MCP)")
                             .changed()
@@ -1922,7 +1927,10 @@ impl eframe::App for DistributionApp {
                         } else {
                             planning::ToolPage::Blueprints
                         },
-                        self.unfinished.blueprint_fragments,
+                        planning::ToolOptions {
+                            blueprint_fragments: self.unfinished.blueprint_fragments,
+                            blueprint_list_icons: self.unfinished.blueprint_list_icons,
+                        },
                     ) {
                         match action {
                             planning::Action::Import => {

@@ -160,6 +160,19 @@ impl Events {
             .default_width(crate::ui_polish::LIST_SIDEBAR.default)
             .width_range(crate::ui_polish::LIST_SIDEBAR.range())
             .show(ctx, |ui| {
+                // Pin the content to the panel width the user chose:
+                // unpinned, the search hint, category headers and
+                // badge rows report a minimum width at large text
+                // sizes, so dragging the divider narrower only
+                // shrank the panel part-way before content expanded
+                // the frame back. Other list sidebars get this
+                // pinning from `sidebar_scroll_pill`; Events keeps
+                // its header fixed above the list scroll, so pin
+                // here instead.
+                let width = ui.available_width();
+                ui.set_width(width);
+                ui.set_max_width(width);
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                 crate::ui_polish::page_header(ui, crate::game_profile::capabilities().events_title);
                 import = ui
                     .button(if document.media_version == 0 {
@@ -177,7 +190,7 @@ impl Events {
                     "{} matching events",
                     groups.values().map(Vec::len).sum::<usize>()
                 ));
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.small_button("Expand All").clicked() {
                         self.closed.clear();
                     }
@@ -398,14 +411,22 @@ impl Events {
                         false,
                         None,
                         |ui| {
-                            ui.label(format!("Record ID: {}", event.id));
+                            ui.add(
+                                egui::Label::new(format!("Record ID: {}", event.id))
+                                    .wrap()
+                                    .halign(egui::Align::Min),
+                            );
                             ui.collapsing("Raw conditions and effects", |ui| {
                                 for text in event.conditions.iter().chain(&event.effects) {
-                                    ui.label(text);
+                                    ui.add(egui::Label::new(text).wrap().halign(egui::Align::Min));
                                 }
                             });
                             if self.display.file_paths && !event.source.is_empty() {
-                                ui.label(&event.source);
+                                ui.add(
+                                    egui::Label::new(&event.source)
+                                        .wrap()
+                                        .halign(egui::Align::Min),
+                                );
                             }
                             if !event.code.is_empty() {
                                 ui.collapsing("Extracted Trigger Code", |ui| {
@@ -712,6 +733,87 @@ mod tests {
             // not drift right frame after frame.
             assert!(detail_x < 420.0, "detail panel pushed to x={detail_x}");
         }
+    }
+    #[test]
+    fn event_sidebar_can_be_dragged_narrower_without_content_expanding_it() {
+        let mut app = Events::new(PathBuf::from("/no-events"));
+        let mut events = String::new();
+        for i in 0..30 {
+            events.push_str(&format!(
+                r#"{{"id":"e{i}","title":"A very long event name number {i} that keeps going and going with lots of words","category":"Radio messages and story events with a long category name","message":"hello"}},"#
+            ));
+        }
+        events.pop();
+        app.document = Some(
+            serde_json::from_str(&format!(r#"{{"schema_version":1,"events":[{events}]}}"#))
+                .unwrap(),
+        );
+        app.error = None;
+        app.selected = Some(0);
+        app.save = Some(std::sync::Arc::new(serde_json::json!({})));
+        let ctx = egui::Context::default();
+        crate::apply_atlas_theme(&ctx, 26.0);
+        let frame = |app: &mut Events, events: Vec<egui::Event>| {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1100.0, 750.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.ui(ctx);
+                },
+            );
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == "hello" => Some(text.pos.x),
+                    _ => None,
+                })
+                .expect("detail message is rendered")
+        };
+        let before = frame(&mut app, Vec::new());
+        // Drag the sidebar divider from its default edge to well past
+        // the minimum width; the panel should shrink to the minimum
+        // and stay there instead of content expanding it back.
+        let start = egui::pos2(before - 12.0, 375.0);
+        let end = egui::pos2(120.0, 375.0);
+        frame(&mut app, vec![egui::Event::PointerMoved(start)]);
+        frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        frame(&mut app, vec![egui::Event::PointerMoved(end)]);
+        frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let mut after = 0.0;
+        for _ in 0..5 {
+            after = frame(&mut app, Vec::new());
+        }
+        assert!(
+            after < before - 40.0,
+            "sidebar did not shrink when dragged: detail x {before} -> {after}"
+        );
+        assert!(
+            after < crate::ui_polish::LIST_SIDEBAR.min + 60.0,
+            "sidebar expanded back over detail: detail x={after}"
+        );
     }
     #[test]
     fn message_paragraphs_are_left_aligned() {

@@ -755,6 +755,12 @@ pub enum ToolPage {
     Blueprints,
     Fuel,
 }
+/// Opt-in Unfinished features affecting the blueprint tools.
+#[derive(Clone, Copy, Default)]
+pub struct ToolOptions {
+    pub blueprint_fragments: bool,
+    pub blueprint_list_icons: bool,
+}
 /// A compact left-to-right route diagram, with geometric arrows that work with every font.
 fn tool_route(ui: &mut egui::Ui, nodes: &[(String, String)], color: Color32) {
     if nodes.is_empty() {
@@ -1133,7 +1139,7 @@ impl Tools {
         save: Option<&Value>,
         base_load: f32,
         page: ToolPage,
-        blueprint_fragments: bool,
+        options: ToolOptions,
     ) -> Option<Action> {
         let reference = load_state(root, ctx);
         let data = reference.data;
@@ -1164,7 +1170,14 @@ impl Tools {
             }
             match page {
                 ToolPage::Blueprints => {
-                    self.blueprints(ui, &data, save, root, blueprint_fragments, &mut action)
+                    self.blueprints(
+                        ui,
+                        &data,
+                        save,
+                        root,
+                        options,
+                        &mut action,
+                    )
                 }
                 ToolPage::Fuel => self.fuel(ui, &data, base_load),
             }
@@ -1177,7 +1190,7 @@ impl Tools {
         data: &Data,
         save: Option<&Value>,
         root: &Path,
-        blueprint_fragments: bool,
+        options: ToolOptions,
         action: &mut Option<Action>,
     ) {
         // Extracted game sprites for unlock sources, loaded once per
@@ -1318,13 +1331,15 @@ impl Tools {
                                     let known = known(tech);
                                     let display = data.blueprint_label(tech);
                                     ui.horizontal(|ui| {
-                                        for (source, label) in data.display_sources(tech) {
-                                            source_icon(
-                                                ui,
-                                                &label,
-                                                source_textures.get(&source).cloned().flatten(),
-                                                crate::ui_polish::entry_height(ui, 34.),
-                                            );
+                                        if options.blueprint_list_icons {
+                                            for (source, label) in data.display_sources(tech) {
+                                                source_icon(
+                                                    ui,
+                                                    &label,
+                                                    source_textures.get(&source).cloned().flatten(),
+                                                    crate::ui_polish::entry_height(ui, 34.),
+                                                );
+                                            }
                                         }
                                         let label = RichText::new(&display).color(if known {
                                             ACCENT()
@@ -1438,7 +1453,7 @@ impl Tools {
                     }
                 }
                 crate::ui_polish::central_scroll(ui, "blueprint-routes", |ui| {
-                    if blueprint_fragments {
+                    if options.blueprint_fragments {
                         self.fragment_list(ui, data, root, action);
                     }
                     blueprint_ui(ui, data, save, &self.selected, &mut BTreeSet::new(), action);
@@ -2950,7 +2965,17 @@ mod tests {
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             assert!(
                 tools
-                    .ui(ctx, &root, None, 0., ToolPage::Blueprints, true)
+                    .ui(
+                        ctx,
+                        &root,
+                        None,
+                        0.,
+                        ToolPage::Blueprints,
+                        ToolOptions {
+                            blueprint_fragments: true,
+                            blueprint_list_icons: false,
+                        },
+                    )
                     .is_none()
             );
         });
@@ -2969,7 +2994,17 @@ mod tests {
         };
         let save = serde_json::json!({"known_tech":[]});
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            tools.ui(ctx, &root, Some(&save), 1., ToolPage::Blueprints, true);
+            tools.ui(
+                ctx,
+                &root,
+                Some(&save),
+                1.,
+                ToolPage::Blueprints,
+                ToolOptions {
+                    blueprint_fragments: true,
+                    blueprint_list_icons: false,
+                },
+            );
         });
         tools.fuel_kind = "bioreactor".into();
         tools.fuel = "Fuel".into();
@@ -2977,7 +3012,7 @@ mod tests {
         tools.load = 1.;
         tools.reactors = 1;
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            tools.ui(ctx, &root, None, 1., ToolPage::Fuel, false);
+            tools.ui(ctx, &root, None, 1., ToolPage::Fuel, ToolOptions::default());
         });
         let data = load_for_test(&root);
         let mut power = PowerSimulation::default();

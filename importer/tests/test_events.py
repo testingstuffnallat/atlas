@@ -99,7 +99,9 @@ class EventsTests(unittest.TestCase):
                     "CompoundGoal",
                     [
                         goal("RadioFinal", 1, 15)
-                        + '\t\t\t\tstring data = "OnPlayRadioPrevious"\n'
+                        + '\t\t\t\tstring data = "OnPlayRadioPrevious"\n',
+                        goal("SelfDownload", 2, 5)
+                        + '\t\t\t\tstring data = "SelfDownload"\n',
                     ],
                 ),
                 encoding="utf-8",
@@ -127,9 +129,14 @@ class EventsTests(unittest.TestCase):
                 custom, encoding="utf-8"
             )
             pda = root / "pda.txt"
-            pda.write_text("List`1 log\n\t\tint size = 0\n", encoding="utf-8")
+            pda.write_text(
+                "List`1 log\n\t\tint size = 2\n"
+                '\t\t\t\tstring key = "Test_Radio1"\n'
+                '\t\t\t\tstring key = "RealLog"\n',
+                encoding="utf-8",
+            )
             language = root / "english.json"
-            language.write_text("{}", encoding="utf-8")
+            language.write_text('{"RealLog": "A real entry"}', encoding="utf-8")
             enum = root / "TechType.cs"
             enum.write_text("", encoding="utf-8")
             for name in ["CrashedShipExploder", "LeakingRadiation", "SeaEmperor"]:
@@ -169,6 +176,20 @@ class EventsTests(unittest.TestCase):
             self.assertNotEqual(
                 events["NearDestruction"]["routes"][0]["guard"],
                 events["FarDestruction"]["routes"][0]["guard"],
+            )
+            # Empty test catalogue placeholders are not events, but
+            # real catalogue entries remain.
+            self.assertNotIn("Test_Radio1", events)
+            self.assertIn("RealLog", events)
+            # A compound goal preconditioning on itself is delayed
+            # self-execution, not a self-loop connection.
+            self.assertEqual(events["SelfDownload"]["routes"][0]["required"], [])
+            self.assertIn(
+                "Triggered directly", events["SelfDownload"]["routes"][0]["condition"]
+            )
+            self.assertNotIn(
+                "Can satisfy a prerequisite for SelfDownload.",
+                events["SelfDownload"]["effects"],
             )
 
     def test_shared_planning_dump_layout_is_resolved(self):

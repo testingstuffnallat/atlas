@@ -175,7 +175,17 @@ def extract(dump, pda, language, tech_enum, code, output):
     if len(keys) != field(logsection, "size", "int"):
         raise ValueError("Incomplete PDA log array")
     for key in keys:
-        record(json.loads(key))
+        key = json.loads(key)
+        # Catalogue placeholders (Test_Radio1-4 in the shipped data)
+        # carry no message and no trigger; do not publish them as
+        # events unless a real goal table references the key later,
+        # in which case record() creates it then. Explicit name rule:
+        # reachability cannot be proven from the catalogue alone.
+        if re.match(r"(?i)(test|deprecated|unused|obsolete)[_\-]", key) and not clean(
+            lang.get(key, lang.get("EncyDesc_" + key, ""))
+        ):
+            continue
+        record(key)
     for name, kind in [
         ("BiomeGoalData", "BiomeGoal"),
         ("ItemGoalData", "ItemGoal"),
@@ -202,11 +212,34 @@ def extract(dump, pda, language, tech_enum, code, output):
                         r'^\s*string data = ("(?:\\.|[^"\\])*")', block, re.M
                     )
                 ]
-                condition = (
-                    "All prerequisite story goals completed: "
-                    + ", ".join(required)
-                    + "."
-                )
+                # A compound goal listing itself as a precondition
+                # is delayed self-execution: completing the goal
+                # (e.g. using a data terminal) schedules its own
+                # PDA/encyclopedia execution after the delay. It is
+                # not a prerequisite connection to another event, so
+                # do not publish a self-loop route.
+                self_precondition = key in required
+                required = [r for r in required if r != key]
+                if self_precondition and not required:
+                    condition = (
+                        "Triggered directly outside the global story "
+                        "tables; its compound goal then schedules this "
+                        "entry after the delay."
+                    )
+                elif self_precondition:
+                    condition = (
+                        "All prerequisite story goals completed: "
+                        + ", ".join(required)
+                        + ". This goal must also have been triggered "
+                        "directly; its compound goal schedules this "
+                        "entry after the delay."
+                    )
+                else:
+                    condition = (
+                        "All prerequisite story goals completed: "
+                        + ", ".join(required)
+                        + "."
+                    )
                 for prerequisite in required:
                     record(prerequisite)["effects"].append(
                         "Can satisfy a prerequisite for " + key + "."

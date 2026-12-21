@@ -9,97 +9,144 @@
 <body>
 <header id="toolbar">
   <strong id="game-title">Atlas Map</strong>
-  <button id="toggle-explore" type="button">Explore</button>
-  <button id="toggle-info" type="button">Information</button>
-  <button id="fit" type="button">Fit Map</button>
+  <button id="toggle-explore" type="button" aria-pressed="true">Explore</button>
+  <button id="toggle-info" type="button" aria-pressed="true">Information</button>
   <span id="status" role="status"></span>
 </header>
 <main>
   <aside id="panel" aria-label="Explore">
-    <details open><summary>Markers</summary>
-      <label><input type="checkbox" id="opt-markers" checked> Show Markers</label>
-      <div id="marker-list"></div>
-      <button id="add-marker" type="button">Add Marker</button>
-    </details>
-    <details open><summary>Map</summary>
-      <label>Biomes <span id="layer-name"></span></label>
-      <input id="layer-slider" type="range" min="0" max="5" step="1" value="0">
-      <label>Layer <select id="layer"></select></label>
-      <label><input type="checkbox" id="mode-biome" checked> Biome Map</label>
-      <label><input type="checkbox" id="mode-depth"> Depth Map</label>
-      <label id="floating-island-row"><input type="checkbox" id="opt-floating-island" checked> Render Floating Island</label>
-      <label><input type="checkbox" id="opt-sites" checked> Sites</label>
-      <label><input type="checkbox" id="opt-current-layer" checked> Only Current Layer</label>
-      <label><input type="checkbox" id="opt-group-dense"> Group Dense Objects</label>
-      <label>Layer Resolution <select id="layer-resolution"><option value="1024" selected>1024px</option><option value="2048">2048px</option><option value="4096">4096px</option></select></label>
-      <p class="note">Excluded: themes, terrain textures, object models, save data, Small Caves and Height Slice derived views, brine pools, temperature, alien arches, and export.</p>
-    </details>
-    <details open><summary>Overlays</summary>
-      <label><input type="checkbox" id="opt-grid"> Grid</label>
-      <label><input type="checkbox" id="opt-borders" checked> Biome Borders</label>
-      <label><input type="checkbox" id="opt-crater"> <span id="crater-label">Outline Crater</span></label>
-      <label><input type="checkbox" id="opt-radiation" disabled> Radiation Radius</label>
-      <div id="radiation-controls" hidden>
-        <input id="radiation-radius" type="range" min="0" max="0" step="1" value="0">
-        <span id="radiation-value"></span>
-        <button id="radiation-initial" type="button">Initial</button>
-        <button id="radiation-maximum" type="button">Maximum</button>
-        <button id="radiation-cleared" type="button">Cleared</button>
-      </div>
-      <label><input type="checkbox" id="opt-explosion" disabled> Explosion Damage Radius</label>
-      <label><input type="checkbox" id="opt-treaders" disabled> Sea Treader Path</label>
-      <label><input type="checkbox" id="opt-grazing" disabled> Sea Treader Grazing Zones</label>
-      <label id="lifepod-row"><input type="checkbox" id="opt-lifepod" disabled> Lifepod 5 Start Area</label>
-      <label><input type="checkbox" id="opt-vehicle" disabled> Vehicle Bay Exclusion Zone</label>
-      <label id="aurora-row"><input type="checkbox" id="opt-aurora" disabled> Aurora</label>
-      <div id="aurora-controls" hidden>
-        <button id="aurora-before" type="button">Before Explosion</button>
-        <button id="aurora-after" type="button">After Explosion</button>
-      </div>
-    </details>
-    <details open><summary>Scanner Room Coverage</summary>
-      <label><input type="checkbox" id="opt-scanner" disabled> Show Scanner Coverage</label>
-      <button id="place-scanner" type="button" disabled>Place scanner on map</button>
-      <button id="remove-scanners" type="button" disabled>Remove all scanners</button>
-      <label>Target <input id="scanner-target" list="scanner-targets" placeholder="Search scanner targets" autocomplete="off"></label>
-      <datalist id="scanner-targets"></datalist>
-      <div id="scanner-list"></div>
-      <div id="scanner-count" class="note"></div>
-    </details>
-    <details open><summary>Object Filters</summary>
-      <input id="search" type="search" placeholder="Search name, tech or prefab" autocomplete="off">
-      <div id="match-count" class="note"></div>
-      <button id="clear-selection" type="button">Clear Selection</button>
-      <label><input type="checkbox" id="opt-objects" checked> Display Static Objects</label>
-      <label><input type="checkbox" id="opt-slots"> Display Object Slots</label>
-    </details>
-    <details open class="grow"><summary>Objects</summary>
-      <div id="object-list" role="listbox" aria-label="Object types"></div>
-    </details>
-    <section id="goto">
+    <div id="panel-scroll">
+      <details id="markers-section">
+        <summary>Markers</summary>
+        <label><input type="checkbox" id="opt-markers" checked> Show Markers</label>
+        <button id="add-marker" type="button" aria-pressed="false">Place marker on map</button>
+        <div id="marker-list"></div>
+      </details>
+      <details id="map-section" open>
+        <summary>Map</summary>
+        <div class="mode-row" role="tablist" aria-label="Map mode">
+          <button type="button" class="selected" aria-selected="true">Biomes</button>
+        </div>
+        <strong id="layer-name"></strong>
+        <input id="layer-slider" type="range" min="1" max="5" step="1" value="1" aria-label="Biome layer">
+        <details class="subsection">
+          <summary>Options</summary>
+          <label><input type="checkbox" id="mode-biome" checked> Biome Map</label>
+          <label><input type="checkbox" id="mode-depth" checked> Depth Map</label>
+          <label><input type="checkbox" id="opt-group-dense"> Group Dense Objects</label>
+          <label id="floating-island-row"><input type="checkbox" id="opt-floating-island" checked> Render Floating Island</label>
+          <label><input type="checkbox" id="opt-current-layer"> Only Display Objects in Current Layer</label>
+          <label>Layer Resolution
+            <select id="layer-resolution">
+              <option value="1024" selected>1024px</option>
+              <option value="2048">2048px</option>
+              <option value="4096">4096px</option>
+            </select>
+          </label>
+        </details>
+        <details class="subsection">
+          <summary>Overlays</summary>
+          <label><input type="checkbox" id="opt-grid"> Grid</label>
+          <label><input type="checkbox" id="opt-borders"> Biome Borders</label>
+          <label><input type="checkbox" id="opt-crater"> <span id="crater-label">Outline Crater</span></label>
+          <div id="hazard-controls" hidden>
+            <label title="Horizontal reach at all depths; actual exposure varies. Does not read your save."><input type="checkbox" id="opt-radiation"> Radiation Radius</label>
+            <div id="radiation-controls" hidden>
+              <label>Radius <span id="radiation-value"></span>
+                <input id="radiation-radius" type="range" min="0" max="0" step="1" value="0">
+              </label>
+              <div class="button-row">
+                <button id="radiation-initial" type="button">Initial</button>
+                <button id="radiation-maximum" type="button">Maximum</button>
+                <button id="radiation-cleared" type="button">Cleared</button>
+              </div>
+            </div>
+            <label><input type="checkbox" id="opt-explosion"> Explosion Damage Radius</label>
+          </div>
+          <div id="treader-controls" hidden>
+            <label><input type="checkbox" id="opt-treaders"> Sea Treader Path</label>
+            <label><input type="checkbox" id="opt-grazing"> Sea Treader Grazing Zones</label>
+          </div>
+          <label id="lifepod-row" hidden><input type="checkbox" id="opt-lifepod"> Lifepod 5 Start Area</label>
+          <div id="vehicle-controls" hidden>
+            <label><input type="checkbox" id="opt-vehicle"> Vehicle Bay Exclusion Zone</label>
+          </div>
+          <div id="vehicle-unavailable" class="note" hidden>Import base-planner data to show the Vehicle Bay exclusion zone.</div>
+          <div id="aurora-controls-wrap" hidden>
+            <label><input type="checkbox" id="opt-aurora" checked> Aurora</label>
+            <div id="aurora-controls" class="button-row" hidden>
+              <button id="aurora-before" type="button" aria-pressed="false">Before Explosion</button>
+              <button id="aurora-after" type="button" aria-pressed="true" class="selected">After Explosion</button>
+            </div>
+          </div>
+        </details>
+        <details class="subsection" id="scanner-section">
+          <summary>Scanner Room Coverage</summary>
+          <div id="scanner-unavailable" class="note" hidden>Import the Tools section in Import data.</div>
+          <div id="scanner-controls" hidden>
+            <label><input type="checkbox" id="opt-scanner"> Show Scanner Coverage</label>
+            <button id="place-scanner" type="button">Place scanner on map</button>
+            <div id="scanner-placing" hidden>
+              <div>Click a position on the 2D map.</div>
+              <button id="cancel-scanner" type="button">Cancel Placement</button>
+            </div>
+            <button id="remove-scanners" type="button" class="danger" disabled title="No scanners are placed.">Remove all scanners…</button>
+            <label>Target
+              <input id="scanner-target" list="scanner-targets" placeholder="Select resource / object" autocomplete="off">
+            </label>
+            <datalist id="scanner-targets"></datalist>
+            <div id="scanner-target-count" class="note"></div>
+            <div id="scanner-capacity" class="note" hidden>Reimport the Tools section to read upgrade capacity.</div>
+            <div id="scanner-list"></div>
+            <div id="scanner-count"></div>
+          </div>
+        </details>
+      </details>
+      <details id="filters-section">
+        <summary>Object Filters</summary>
+        <button id="clear-filters" type="button">Clear Filters</button>
+        <div id="filter-list"></div>
+      </details>
+      <details id="objects-section" open>
+        <summary>Objects</summary>
+        <label><input type="checkbox" id="opt-objects" checked> Display Static Objects</label>
+        <label><input type="checkbox" id="opt-slots" checked> Display Object Slots</label>
+        <label id="all-slots-row"><input type="checkbox" id="opt-all-slots"> Show all Object Slots</label>
+        <button id="clear-selection" type="button">Clear Selection</button>
+        <input id="search" type="search" placeholder="Search objects…" autocomplete="off">
+        <div class="button-row">
+          <button id="expand-objects" type="button">Expand All</button>
+          <button id="collapse-objects" type="button">Collapse All</button>
+        </div>
+        <div id="object-list" aria-label="Object types"></div>
+        <div id="match-count" class="note"></div>
+      </details>
+    </div>
+    <section id="goto" aria-label="Goto">
       <strong>Goto</strong>
-      <input id="goto-x" inputmode="decimal" placeholder="X">
-      <input id="goto-z" inputmode="decimal" placeholder="Z">
-      <button id="goto-button" type="button">Go To</button>
-      <button id="goto-clear" type="button">Clear</button>
+      <input id="goto-x" inputmode="decimal" placeholder="X" aria-label="Goto X">
+      <input id="goto-z" inputmode="decimal" placeholder="Y" aria-label="Goto Y">
+      <button id="goto-button" type="button" disabled title="Enter both coordinates first.">Go</button>
+      <button id="goto-clear" type="button" disabled title="No marker is set. Use Go first.">Clear</button>
     </section>
   </aside>
   <div id="centre">
     <div id="map-wrap">
       <canvas id="map"></canvas>
-      <div id="readout">X 0, Z 0</div>
-      <div id="scale-bar"><span></span>100m</div>
+      <div id="readout" hidden></div>
+      <div id="scale-bar" hidden><span></span><label>100 m</label></div>
       <div id="compass" aria-hidden="true"><span class="n">N</span><span class="e">E</span><span class="s">S</span><span class="w">W</span></div>
     </div>
-    <footer id="map-footer">
-      <span id="counts"></span>
-    </footer>
+    <footer id="map-footer"><span id="counts" title=""></span></footer>
   </div>
   <aside id="info-panel" aria-label="Information">
-    <details open><summary>Biome</summary><div id="biome-data">Click the map.</div></details>
-    <details open><summary>Object Data</summary><div id="object-data">Select an object, slot, site or marker.</div></details>
-    <details open><summary>Marker Colours</summary><div id="marker-colours" class="note">Select a marker to change its colour.</div></details>
-    <details open><summary>Biome Legend</summary><div id="biome-legend"></div></details>
+    <div id="info-scroll">
+      <details open><summary>Biome</summary><div id="biome-data" class="note">Select a biome.</div></details>
+      <details open><summary>Object Data</summary><div id="object-data">Select a marker to inspect it.</div></details>
+      <details><summary>Marker Colours</summary><div id="marker-colours"></div></details>
+      <details><summary>Biome Legend</summary><div id="biome-legend"></div></details>
+      <div id="info-counts" class="note"></div>
+    </div>
   </aside>
 </main>
 <script src="app.js"></script>

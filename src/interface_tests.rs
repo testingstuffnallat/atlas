@@ -270,20 +270,29 @@ fn unfinished_features_default_off_and_preferences_roundtrip() {
     let flags: Unfinished = serde_json::from_str("{}").unwrap();
     assert!(!flags.map_3d);
     assert!(
-        !flags.object_renders && !flags.alien_arches && !flags.blueprint_fragments && !flags.mcp
+        !flags.object_renders
+            && !flags.alien_arches
+            && !flags.blueprint_fragments
+            && !flags.blueprint_list_icons
+            && !flags.mcp
     );
     let flags = Unfinished {
         map_3d: true,
         object_renders: true,
         alien_arches: true,
         blueprint_fragments: true,
+        blueprint_list_icons: true,
         mcp: true,
     };
     let saved = serde_json::to_vec(&flags).unwrap();
     let loaded: Unfinished = serde_json::from_slice(&saved).unwrap();
     assert!(loaded.map_3d);
     assert!(
-        loaded.object_renders && loaded.alien_arches && loaded.blueprint_fragments && loaded.mcp
+        loaded.object_renders
+            && loaded.alien_arches
+            && loaded.blueprint_fragments
+            && loaded.blueprint_list_icons
+            && loaded.mcp
     );
 }
 #[test]

@@ -246,6 +246,7 @@ NATIVE_EXCLUDE = {
         "BELOW_ZERO_SUPPORT.md",
         "MODEL_RENDERING.md",
         "INVENTORY_TOOL.md",
+        "EVENT_REACHABILITY_AUDIT.md",
     },
     "assets": {
         # Embedded in the binary (include_str!/include_bytes!) or copied
@@ -256,7 +257,11 @@ NATIVE_EXCLUDE = {
         "Atlas.ico",
         "Atlas.rc",
     },
-    "tools": {"generate_base_plan_benchmark.py", "atlas_inventory.py"},
+    "tools": {
+        "generate_base_plan_benchmark.py",
+        "atlas_inventory.py",
+        "event_reachability_audit.py",
+    },
 }
 
 

@@ -13,11 +13,12 @@
 //! pages cannot casually read the imported map data.
 
 use atlas_core::{
-    CaveBatch, MapLayer, Metadata, Slot, assets, classify_layer, map_index, placements,
+    CaveBatch, Kind, MapLayer, Metadata, Placement, REGION_NONE, Slot, assets, batch_at,
+    classify_layer, display_name, inventory_for_regions, kind, map_index, placements,
     slots as parse_slots, spawn_probabilities,
 };
 use serde::Deserialize;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::{
@@ -61,6 +62,11 @@ struct Data {
     overlays_json: Arc<Vec<u8>>,
     slots: Vec<Slot>,
     slot_layers: Vec<MapLayer>,
+    all_slots_bin: Arc<Vec<u8>>,
+    tech_info: serde_json::Value,
+    batches: BTreeMap<[i32; 3], String>,
+    layer_region_names: Vec<Vec<String>>,
+    biome_inventories: Vec<[serde_json::Value; 2]>,
     slots_cache: Mutex<BTreeMap<usize, Arc<Vec<u8>>>>,
     slots_lock: Mutex<()>,
     images: Mutex<ImageCache>,
@@ -165,9 +171,17 @@ struct SiteFile {
 
 #[derive(Deserialize)]
 struct SiteRecord {
+    #[serde(default)]
+    id: String,
     name: String,
     kind: String,
     position_xyz: [f32; 3],
+    #[serde(default)]
+    prefab: String,
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    properties: BTreeMap<String, String>,
 }
 
 /// Parse and validate authored sites, trimmed to what the map draws
@@ -197,10 +211,25 @@ fn sites_json(
         {
             return Err("Imported overlay sites are invalid".into());
         }
+        if site.id.chars().count() > 200
+            || site.prefab.chars().count() > 512
+            || site.source.chars().count() > 512
+            || site.properties.len() > 128
+            || site
+                .properties
+                .iter()
+                .any(|(key, value)| key.chars().count() > 200 || value.chars().count() > 2000)
+        {
+            return Err("Imported overlay sites are invalid".into());
+        }
         trimmed.push(serde_json::json!({
+            "id": site.id,
             "name": site.name,
             "kind": site.kind,
             "position_xyz": site.position_xyz,
+            "prefab": site.prefab,
+            "source": site.source,
+            "properties": site.properties,
             "layer": classify_layer(meta, batches, site.position_xyz, None).index(),
         }));
     }
@@ -376,6 +405,179 @@ fn bake_mask_png(
     Ok(png)
 }
 
+fn colour_hex(colour: eframe::egui::Color32) -> String {
+    format!("#{:02x}{:02x}{:02x}", colour.r(), colour.g(), colour.b())
+}
+
+fn layer_region_names(meta: &Metadata, batches: &BTreeMap<[i32; 3], String>) -> Vec<Vec<String>> {
+    MapLayer::MAJOR
+        .into_iter()
+        .map(|layer| {
+            let mut names = if layer == MapLayer::Surface {
+                meta.biomes.clone()
+            } else if layer == MapLayer::Land {
+                vec!["Land".into()]
+            } else {
+                batches
+                    .values()
+                    .filter(|name| meta.cave_layer(name) == Some(layer))
+                    .cloned()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect()
+            };
+            if layer.is_deep() {
+                names.push(meta.layer_name(layer));
+            }
+            names
+        })
+        .collect()
+}
+
+fn layer_regions(
+    meta: &Metadata,
+    batches: &BTreeMap<[i32; 3], String>,
+    layer: MapLayer,
+    names: &[String],
+    biomes: &[u8],
+    heights: &[f32],
+) -> Vec<u16> {
+    let mut regions = vec![REGION_NONE; heights.len()];
+    for (index, height) in heights.iter().enumerate() {
+        if layer == MapLayer::Surface {
+            regions[index] = biomes[index] as u16;
+            continue;
+        }
+        if !height.is_finite() {
+            continue;
+        }
+        if layer == MapLayer::Land {
+            if *height > 0.1 {
+                regions[index] = 0;
+            }
+            continue;
+        }
+        let x = meta.origin[0]
+            + ((index % meta.width) as f32 + 0.5) * (meta.world_size / meta.width as f32);
+        let z = meta.origin[2]
+            + ((index / meta.width) as f32 + 0.5) * (meta.world_size / meta.height as f32);
+        let name = batches.get(&batch_at(meta, [x, *height + 0.01, z]));
+        regions[index] = name
+            .and_then(|name| names.iter().position(|value| value == name))
+            .unwrap_or(names.len() - 1) as u16;
+    }
+    regions
+}
+
+fn inventory_json(
+    meta: &Metadata,
+    names: &[String],
+    regions: &[u16],
+    objects: &[Placement],
+    slots: &[Slot],
+) -> serde_json::Value {
+    let inventory = inventory_for_regions(
+        meta,
+        regions,
+        names,
+        objects,
+        slots,
+        crate::map_screen::MAP_DEPTH_MIN_Y,
+        crate::map_screen::MAP_DEPTH_MAX_Y,
+    );
+    serde_json::Value::Array(
+        inventory
+            .into_iter()
+            .map(|categories| {
+                serde_json::Value::Array(
+                    categories
+                        .into_iter()
+                        .map(|(kind, rows)| {
+                            serde_json::json!({
+                                "kind": kind.label(),
+                                "colour": colour_hex(crate::map_screen::kind_color(kind)),
+                                "rows": rows.into_iter().map(|(name, row)| {
+                                    serde_json::json!({
+                                        "name": name.replace(" · Variant ", ", Variant "),
+                                        "ids": row.entities.into_iter().collect::<Vec<_>>(),
+                                        "placed": row.placements,
+                                        "slots": row.slots,
+                                    })
+                                }).collect::<Vec<_>>(),
+                            })
+                        })
+                        .collect(),
+                )
+            })
+            .collect(),
+    )
+}
+
+fn object_groups_json(
+    meta: &Metadata,
+    objects: &[Placement],
+    slots: &[Slot],
+    names: &crate::identifiers::Names,
+) -> serde_json::Value {
+    let mut grouped: BTreeMap<(Kind, String), Vec<usize>> = BTreeMap::new();
+    for (index, entity) in meta.types.iter().enumerate() {
+        grouped
+            .entry((kind(entity), display_name(entity).to_owned()))
+            .or_default()
+            .push(index);
+    }
+    let mut counts = vec![0usize; meta.types.len()];
+    for object in objects {
+        counts[object.entity] += 1;
+    }
+    let mut slot_counts: BTreeMap<(u32, u32), usize> = BTreeMap::new();
+    for slot in slots {
+        if slot.density > 0.0 {
+            *slot_counts.entry((slot.biome, slot.mask)).or_default() += 1;
+        }
+    }
+    let groups: Vec<_> = grouped
+        .into_iter()
+        .map(|((kind, name), ids)| {
+            let placed: usize = ids.iter().map(|index| counts[*index]).sum();
+            let possible: usize = slot_counts
+                .iter()
+                .filter(|((biome, mask), _)| {
+                    meta.candidates.get(&biome.to_string()).is_some_and(|candidates| {
+                        candidates.iter().any(|candidate| {
+                            ids.contains(&candidate.entity) && mask & (1 << candidate.slot) != 0
+                        })
+                    })
+                })
+                .map(|(_, count)| count)
+                .sum();
+            let haystack = crate::map_screen::group_haystack(
+                kind.label(),
+                &name,
+                ids.iter().flat_map(|index| {
+                    let entity = &meta.types[*index];
+                    [
+                        entity.name.clone(),
+                        entity.tech.clone(),
+                        names.internal(entity),
+                    ]
+                }),
+            );
+            serde_json::json!({
+                "kind": kind.label(),
+                "kind_index": Kind::ALL.iter().position(|value| *value == kind).unwrap_or(usize::MAX),
+                "colour": colour_hex(crate::map_screen::kind_color(kind)),
+                "name": name.replace(" · Variant ", ", Variant "),
+                "ids": ids,
+                "placed": placed,
+                "slots": possible,
+                "search": haystack,
+            })
+        })
+        .collect();
+    serde_json::Value::Array(groups)
+}
+
 impl Data {
     fn from_imported() -> Result<Self, String> {
         if !assets::is_loaded() {
@@ -420,6 +622,7 @@ impl Data {
                 .checked_mul(24)
                 .ok_or("Imported objects overflow")?,
         );
+        let mut object_layers = Vec::with_capacity(objects.len());
         for object in &objects {
             if object.entity >= meta.types.len()
                 || object.source >= meta.sources.len()
@@ -433,6 +636,7 @@ impl Data {
             objects_bin.extend_from_slice(&(object.entity as u32).to_le_bytes());
             objects_bin.extend_from_slice(&(object.source as u32).to_le_bytes());
             let layer = classify_layer(&meta, &batches, object.position, None);
+            object_layers.push(layer);
             objects_bin.extend_from_slice(&(layer.index() as u32).to_le_bytes());
         }
         // Spawn slots are parsed and classified once, with the
@@ -457,16 +661,64 @@ impl Data {
                 tag.map(String::as_str),
             ));
         }
-        let mut slot_counts = vec![0usize; meta.types.len()];
-        for slot in &slots {
-            if let Some(candidates) = meta.candidates.get(&slot.biome.to_string()) {
-                let mut seen = std::collections::BTreeSet::new();
-                for candidate in candidates {
-                    if seen.insert(candidate.entity) && candidate.entity < slot_counts.len() {
-                        slot_counts[candidate.entity] += 1;
-                    }
-                }
+        // All slots in one binary response, so Show all Object Slots,
+        // slot colours, picking and Possible contents use the same
+        // records as desktop instead of per-entity duplicates.
+        // Record: x, y, z, biome, mask, density, source, layer, index.
+        let mut all_slots_bin = Vec::with_capacity(
+            slots
+                .len()
+                .checked_mul(36)
+                .ok_or("Imported slots overflow")?,
+        );
+        for (index, (slot, layer)) in slots.iter().zip(&slot_layers).enumerate() {
+            for value in slot.position {
+                all_slots_bin.extend_from_slice(&value.to_le_bytes());
             }
+            all_slots_bin.extend_from_slice(&slot.biome.to_le_bytes());
+            all_slots_bin.extend_from_slice(&slot.mask.to_le_bytes());
+            all_slots_bin.extend_from_slice(&slot.density.to_le_bytes());
+            all_slots_bin.extend_from_slice(&(slot.source as u32).to_le_bytes());
+            all_slots_bin.extend_from_slice(&(layer.index() as u32).to_le_bytes());
+            all_slots_bin.extend_from_slice(&(index as u32).to_le_bytes());
+        }
+        let names = crate::identifiers::Names::load();
+        let filters = crate::filters::TypeFilters::load();
+        let layer_region_names = layer_region_names(&meta, &batches);
+        let mut biome_inventories = Vec::with_capacity(MapLayer::MAJOR.len());
+        for layer in MapLayer::MAJOR {
+            let depth = asset_bytes(layer.storage_file().ok_or("Layer has no raster")?)?;
+            let heights: Vec<f32> = depth
+                .chunks_exact(4)
+                .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+                .collect();
+            let region_names = &layer_region_names[layer.index()];
+            let regions = layer_regions(&meta, &batches, layer, region_names, biomes, &heights);
+            let in_layer = |item_layer: MapLayer| {
+                item_layer == layer || layer == MapLayer::Surface && item_layer == MapLayer::Land
+            };
+            let current_objects: Vec<_> = objects
+                .iter()
+                .zip(&object_layers)
+                .filter(|(_, item_layer)| in_layer(**item_layer))
+                .map(|(object, _)| *object)
+                .collect();
+            let current_slots: Vec<_> = slots
+                .iter()
+                .zip(&slot_layers)
+                .filter(|(_, item_layer)| in_layer(**item_layer))
+                .map(|(slot, _)| *slot)
+                .collect();
+            biome_inventories.push([
+                inventory_json(&meta, region_names, &regions, &objects, &slots),
+                inventory_json(
+                    &meta,
+                    region_names,
+                    &regions,
+                    &current_objects,
+                    &current_slots,
+                ),
+            ]);
         }
         let layers: Vec<_> = MapLayer::MAJOR
             .into_iter()
@@ -474,13 +726,58 @@ impl Data {
                 serde_json::json!({
                     "id": layer.id(),
                     "name": meta.layer_name(layer),
+                    "regions": layer_region_names[layer.index()],
+                    "region_colours": layer_region_names[layer.index()].iter().enumerate().map(|(index, _)| colour_hex(crate::map_screen::color(index))).collect::<Vec<_>>(),
                 })
             })
             .collect();
         let types: Vec<_> = meta
             .types
             .iter()
-            .map(|t| serde_json::json!({"id": t.id, "name": t.name, "tech": t.tech, "prefab": t.prefab}))
+            .map(|entity| {
+                let entity_kind = kind(entity);
+                let capabilities: Vec<_> = crate::filters::TypeFilters::options()
+                    .into_iter()
+                    .map(|(key, _)| key)
+                    .filter(|key| {
+                        filters.properties[&entity.id][*key].as_bool() == Some(true)
+                            || *key == entity_kind.label()
+                    })
+                    .collect();
+                serde_json::json!({
+                    "id": entity.id,
+                    "name": entity.name,
+                    "display": display_name(entity),
+                    "tech": entity.tech,
+                    "prefab": entity.prefab,
+                    "kind": entity_kind.label(),
+                    "kind_index": Kind::ALL.iter().position(|value| *value == entity_kind).unwrap_or(usize::MAX),
+                    "colour": colour_hex(crate::map_screen::kind_color(entity_kind)),
+                    "internal": names.internal(entity),
+                    "capabilities": capabilities,
+                    "pickupable": filters.pickupable(entity),
+                })
+            })
+            .collect();
+        let candidates: BTreeMap<_, Vec<_>> = meta
+            .candidates
+            .iter()
+            .map(|(biome, candidates)| {
+                (
+                    biome.clone(),
+                    candidates
+                        .iter()
+                        .map(|candidate| {
+                            serde_json::json!({
+                                "entity": candidate.entity,
+                                "count": candidate.count,
+                                "weight": candidate.weight,
+                                "slot": candidate.slot,
+                            })
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            })
             .collect();
         let meta_json = serde_json::to_vec(&serde_json::json!({
             "game": meta.game().map(|g| g.label()).unwrap_or("Atlas"),
@@ -492,10 +789,20 @@ impl Data {
             "layers": layers,
             "types": types,
             "sources": meta.sources,
-            "biome_colours": meta.biomes.iter().enumerate().map(|(i,_)| { let c=crate::map_screen::color(i); format!("#{:02x}{:02x}{:02x}",c.r(),c.g(),c.b()) }).collect::<Vec<_>>(),
-            "slot_counts": slot_counts,
+            "biome_colours": meta.biomes.iter().enumerate().map(|(i,_)| colour_hex(crate::map_screen::color(i))).collect::<Vec<_>>(),
+            "groups": object_groups_json(&meta, &objects, &slots, &names),
+            "categories": Kind::ALL.into_iter().map(|kind| serde_json::json!({"label": kind.label(), "colour": colour_hex(crate::map_screen::kind_color(kind))})).collect::<Vec<_>>(),
+            "filters": crate::filters::TypeFilters::options().into_iter().map(|(key, label)| serde_json::json!({"key": key, "label": label})).collect::<Vec<_>>(),
+            "slot_biomes": meta.slot_biomes,
+            "candidates": candidates,
+            "object_total": objects.len(),
+            "slot_total": slots.len(),
+            "lifepod_start": meta.capabilities().lifepod_start,
+            "aurora_available": meta.capabilities().aurora,
         }))
         .map_err(|e| e.to_string())?;
+        let tech_info: serde_json::Value = serde_json::from_str(asset_text("tech-info.json")?)
+            .map_err(|e| format!("Imported tech info is unreadable: {e}"))?;
         let sites_json = sites_json(asset_text("overlay-sites.json")?, &meta, &batches)?;
         let overlays_json = serde_json::to_vec(&overlays_payload(&meta, biomes, |name| {
             assets::optional_bytes(name).map(<[u8]>::to_vec)
@@ -509,6 +816,11 @@ impl Data {
             overlays_json: Arc::new(overlays_json),
             slots,
             slot_layers,
+            all_slots_bin: Arc::new(all_slots_bin),
+            tech_info,
+            batches,
+            layer_region_names,
+            biome_inventories,
             slots_cache: Mutex::new(BTreeMap::new()),
             slots_lock: Mutex::new(()),
             images: Mutex::new(ImageCache::default()),
@@ -523,7 +835,9 @@ impl Data {
         side: usize,
         island: bool,
     ) -> Result<Arc<Vec<u8>>, String> {
-        if !matches!(mode, "biome" | "depth" | "borders") || !IMAGE_SIDES.contains(&side) {
+        if !matches!(mode, "biome" | "depth" | "neutral" | "borders")
+            || !IMAGE_SIDES.contains(&side)
+        {
             return Err("Unknown layer image mode".into());
         }
         let file = layer.storage_file().ok_or("Layer has no raster")?;
@@ -657,31 +971,77 @@ impl Data {
         out
     }
 
-    fn point(&self, layer: MapLayer, x: f32, z: f32) -> Option<Vec<u8>> {
+    fn point(
+        &self,
+        layer: MapLayer,
+        only_current: bool,
+        include_inventory: bool,
+        x: f32,
+        z: f32,
+    ) -> Option<Vec<u8>> {
         let file = layer.storage_file()?;
         Some(point_json(
-            &self.meta,
-            layer,
-            asset_bytes("biomes.bin").ok()?,
-            asset_bytes(file).ok()?,
+            PointContext {
+                meta: &self.meta,
+                batches: &self.batches,
+                region_names: &self.layer_region_names[layer.index()],
+                inventory: include_inventory
+                    .then(|| &self.biome_inventories[layer.index()][usize::from(only_current)]),
+                layer,
+                biomes: asset_bytes("biomes.bin").ok()?,
+                depth: asset_bytes(file).ok()?,
+            },
             x,
             z,
         ))
+    }
+
+    fn entity_json(&self, entity: usize) -> Option<Vec<u8>> {
+        let record = self.meta.types.get(entity)?;
+        let mut properties = BTreeMap::new();
+        for source in [
+            self.tech_info["by_tech"].get(&record.tech),
+            self.tech_info["by_entity"].get(&record.id),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(values) = source.as_object() {
+                for (key, value) in values {
+                    if value.as_str().is_none_or(|value| !value.trim().is_empty()) {
+                        properties.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+        }
+        serde_json::to_vec(&serde_json::json!({"properties": properties})).ok()
     }
 }
 
 /// Biome and height at a point on one layer's raster. A layer with
 /// no surface at the point (a cave layer's empty space, land below
 /// the shoreline) reports neither, rather than the surface height.
-fn point_json(
-    meta: &Metadata,
+struct PointContext<'a> {
+    meta: &'a Metadata,
+    batches: &'a BTreeMap<[i32; 3], String>,
+    region_names: &'a [String],
+    inventory: Option<&'a serde_json::Value>,
     layer: MapLayer,
-    biomes: &[u8],
-    depth: &[u8],
-    x: f32,
-    z: f32,
-) -> Vec<u8> {
-    let (biome, height) = match map_index(meta, x, z) {
+    biomes: &'a [u8],
+    depth: &'a [u8],
+}
+
+fn point_json(context: PointContext<'_>, x: f32, z: f32) -> Vec<u8> {
+    let PointContext {
+        meta,
+        batches,
+        region_names,
+        inventory,
+        layer,
+        biomes,
+        depth,
+    } = context;
+    let (region, height) = match map_index(meta, x, z) {
         Some(index) => {
             let height = index
                 .checked_mul(4)
@@ -690,18 +1050,36 @@ fn point_json(
                 .map(f32::from_le_bytes)
                 .filter(|height| height.is_finite())
                 .filter(|height| layer != MapLayer::Land || *height > 0.1);
-            let biome = height.and_then(|_| {
-                biomes
-                    .get(index)
-                    .and_then(|index| meta.biomes.get(*index as usize))
-                    .cloned()
+            let region = height.and_then(|height| {
+                if layer == MapLayer::Surface {
+                    biomes.get(index).map(|index| *index as usize)
+                } else if layer == MapLayer::Land {
+                    Some(0)
+                } else {
+                    let name = batches.get(&batch_at(meta, [x, height + 0.01, z]));
+                    Some(
+                        name.and_then(|name| region_names.iter().position(|value| value == name))
+                            .unwrap_or(region_names.len() - 1),
+                    )
+                }
             });
-            (biome, height)
+            (region, height)
         }
         None => (None, None),
     };
-    serde_json::to_vec(&serde_json::json!({"biome": biome, "height": height}))
-        .unwrap_or_else(|_| b"{\"biome\":null,\"height\":null}".to_vec())
+    let biome = region.and_then(|region| region_names.get(region).cloned());
+    let categories = region
+        .and_then(|region| inventory.and_then(|inventory| inventory.get(region).cloned()))
+        .unwrap_or_else(|| serde_json::json!([]));
+    serde_json::to_vec(&serde_json::json!({
+        "biome": biome,
+        "region": region,
+        "height": height,
+        "categories": categories,
+    }))
+    .unwrap_or_else(|_| {
+        b"{\"biome\":null,\"region\":null,\"height\":null,\"categories\":[]}".to_vec()
+    })
 }
 
 fn image_step(width: usize, height: usize, side: usize) -> usize {
@@ -724,7 +1102,7 @@ fn bake_png(
         || meta.height == 0
         || !meta.world_size.is_finite()
         || meta.world_size <= 0.0
-        || !matches!(mode, "biome" | "depth" | "borders")
+        || !matches!(mode, "biome" | "depth" | "neutral" | "borders")
         || !IMAGE_SIDES.contains(&side)
     {
         return Err("Imported map geometry is invalid".into());
@@ -808,7 +1186,7 @@ fn bake_png(
             }
             let colour = crate::map_screen::color(region);
             let [mut r, mut g, mut b, _] = colour.to_array();
-            if mode == "depth" {
+            if mode == "depth" || mode == "neutral" {
                 let h = height_at(index);
                 if !h.is_finite() {
                     rgba[out..out + 4].copy_from_slice(&[6, 21, 33, 255]);
@@ -835,9 +1213,16 @@ fn bake_png(
                 let pigment = |channel: u8| {
                     ((95.0 + 160.0 * channel as f32 / 255.0) * light).clamp(0.0, 255.0) as u8
                 };
-                r = pigment(r);
-                g = pigment(g);
-                b = pigment(b);
+                if mode == "neutral" {
+                    let shade = (255.0 * light).clamp(0.0, 255.0) as u8;
+                    r = shade;
+                    g = shade;
+                    b = shade;
+                } else {
+                    r = pigment(r);
+                    g = pigment(g);
+                    b = pigment(b);
+                }
             }
             rgba[out..out + 4].copy_from_slice(&[r, g, b, 255]);
         }
@@ -963,6 +1348,16 @@ fn route(data: &Data, path: &str, query: &str) -> Response {
         "/api/objects.bin" => {
             Response::ok_shared("application/octet-stream", data.objects_bin.clone())
         }
+        "/api/slots.bin" => {
+            Response::ok_shared("application/octet-stream", data.all_slots_bin.clone())
+        }
+        "/api/entity" => match query_value(query, "entity")
+            .and_then(|value| value.parse().ok())
+            .and_then(|entity| data.entity_json(entity))
+        {
+            Some(entity) => Response::ok_owned("application/json", entity),
+            None => Response::not_found(),
+        },
         "/api/sites.json" => Response::ok_shared("application/json", data.sites_json.clone()),
         "/api/overlays.json" => Response::ok_shared("application/json", data.overlays_json.clone()),
         "/api/overlay/lifepod.png" | "/api/overlay/vehicle.png" => {
@@ -997,11 +1392,43 @@ fn route(data: &Data, path: &str, query: &str) -> Response {
             } else {
                 Some(MapLayer::Surface)
             };
-            match (layer, parse("x"), parse("z")) {
-                (Some(layer), Some(x), Some(z)) => match data.point(layer, x, z) {
-                    Some(point) => Response::ok_owned("application/json", point),
-                    None => Response::internal_error(),
-                },
+            let only_current = if query.split('&').any(|pair| {
+                pair.split_once('=')
+                    .is_some_and(|(name, _)| name == "only_current")
+            }) {
+                match query_value(query, "only_current") {
+                    Some("1") => Some(true),
+                    Some("0") => Some(false),
+                    _ => None,
+                }
+            } else {
+                Some(false)
+            };
+            let include_inventory = if query.split('&').any(|pair| {
+                pair.split_once('=')
+                    .is_some_and(|(name, _)| name == "inventory")
+            }) {
+                match query_value(query, "inventory") {
+                    Some("1") => Some(true),
+                    Some("0") => Some(false),
+                    _ => None,
+                }
+            } else {
+                Some(false)
+            };
+            match (
+                layer,
+                only_current,
+                include_inventory,
+                parse("x"),
+                parse("z"),
+            ) {
+                (Some(layer), Some(only_current), Some(include_inventory), Some(x), Some(z)) => {
+                    match data.point(layer, only_current, include_inventory, x, z) {
+                        Some(point) => Response::ok_owned("application/json", point),
+                        None => Response::internal_error(),
+                    }
+                }
                 _ => Response::not_found(),
             }
         }
@@ -1033,7 +1460,7 @@ fn route(data: &Data, path: &str, query: &str) -> Response {
                 };
                 if let Some(layer) = MapLayer::from_id(parts[2])
                     && layer.is_major()
-                    && matches!(mode, "biome" | "depth" | "borders")
+                    && matches!(mode, "biome" | "depth" | "neutral" | "borders")
                     && let Some(side) = side
                     && let Some(island) = island
                 {
@@ -1621,6 +2048,14 @@ mod tests {
             overlays_json: Arc::new(b"{}".to_vec()),
             slots: Vec::new(),
             slot_layers: Vec::new(),
+            all_slots_bin: Arc::new(Vec::new()),
+            tech_info: serde_json::json!({}),
+            batches: BTreeMap::new(),
+            layer_region_names: vec![vec!["safe".into(), "void".into()]; MapLayer::MAJOR.len()],
+            biome_inventories: vec![
+                [serde_json::json!([[], []]), serde_json::json!([[], []])];
+                MapLayer::MAJOR.len()
+            ],
             slots_cache: Mutex::new(BTreeMap::new()),
             slots_lock: Mutex::new(()),
             images: Mutex::new(ImageCache::default()),
@@ -1686,6 +2121,18 @@ mod tests {
                 &meta,
                 MapLayer::Surface,
                 "depth",
+                1024,
+                &biomes,
+                &depth,
+                None
+            )
+            .is_ok()
+        );
+        assert!(
+            bake_png(
+                &meta,
+                MapLayer::Surface,
+                "neutral",
                 1024,
                 &biomes,
                 &depth,
@@ -1778,13 +2225,16 @@ mod tests {
         // Sites: typed, finite, named, and classified by layer.
         let batches = BTreeMap::new();
         let valid = sites_json(
-            r#"{"sites":[{"name":"Wreck","kind":"DataBox","position_xyz":[0,10,0],"prefab":"x"}]}"#,
+            r#"{"sites":[{"id":"object:3","name":"Wreck","kind":"DataBox","position_xyz":[0,10,0],"prefab":"x","source":"batch","properties":{"Depth":"10"}}]}"#,
             &meta,
             &batches,
         )
         .unwrap();
         let valid: serde_json::Value = serde_json::from_slice(&valid).unwrap();
         assert_eq!(valid["sites"][0]["layer"], MapLayer::Land.index());
+        assert_eq!(valid["sites"][0]["id"], "object:3");
+        assert_eq!(valid["sites"][0]["prefab"], "x");
+        assert_eq!(valid["sites"][0]["properties"]["Depth"], "10");
         let excluded = sites_json(
             r#"{"sites":[{"name":"Arch","kind":"AlienArch","position_xyz":[0,0,0]},{"name":"Brine","kind":"BrinePool","position_xyz":[0,0,0]}]}"#,
             &meta,
@@ -1803,6 +2253,116 @@ mod tests {
         ] {
             assert!(sites_json(invalid, &meta, &batches).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn object_groups_merge_variants_and_count_possible_slots_once() {
+        let mut meta = synthetic_meta();
+        meta.types = vec![
+            atlas_core::Entity {
+                id: "a".into(),
+                name: "Shared · Variant 1".into(),
+                prefab: "A.prefab".into(),
+                tech: "Shared".into(),
+            },
+            atlas_core::Entity {
+                id: "b".into(),
+                name: "Shared · Variant 1".into(),
+                prefab: "B.prefab".into(),
+                tech: "Shared".into(),
+            },
+            atlas_core::Entity {
+                id: "c".into(),
+                name: "Zero".into(),
+                prefab: "C.prefab".into(),
+                tech: String::new(),
+            },
+        ];
+        meta.candidates.insert(
+            "1".into(),
+            vec![
+                atlas_core::Candidate {
+                    entity: 0,
+                    count: 1,
+                    weight: 1.0,
+                    slot: 0,
+                },
+                atlas_core::Candidate {
+                    entity: 1,
+                    count: 1,
+                    weight: 1.0,
+                    slot: 0,
+                },
+                atlas_core::Candidate {
+                    entity: 2,
+                    count: 1,
+                    weight: 1.0,
+                    slot: 1,
+                },
+            ],
+        );
+        let objects = vec![Placement {
+            position: [0.0, -10.0, 0.0],
+            entity: 0,
+            source: 0,
+        }];
+        let slots = vec![
+            Slot {
+                position: [0.0, -10.0, 0.0],
+                biome: 1,
+                mask: 1,
+                density: 1.0,
+                source: 0,
+            },
+            Slot {
+                position: [1.0, -10.0, 0.0],
+                biome: 1,
+                mask: 1,
+                density: 0.0,
+                source: 0,
+            },
+            Slot {
+                position: [2.0, -10.0, 0.0],
+                biome: 1,
+                mask: 2,
+                density: 1.0,
+                source: 0,
+            },
+        ];
+        let names = crate::identifiers::Names {
+            show_techtype: false,
+            show_techtype_id: false,
+            show_prefab: false,
+            show_paths: false,
+            entries: BTreeMap::new(),
+        };
+        let groups = object_groups_json(&meta, &objects, &slots, &names);
+        let shared = groups
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|group| group["name"] == "Shared, Variant 1")
+            .unwrap();
+        assert_eq!(shared["ids"], serde_json::json!([0, 1]));
+        assert_eq!(shared["placed"], 1);
+        assert_eq!(shared["slots"], 1);
+        assert!(shared["search"].as_str().unwrap().contains("shared"));
+        let zero = groups
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|group| group["name"] == "Zero")
+            .unwrap();
+        assert_eq!(zero["placed"], 0);
+        assert_eq!(zero["slots"], 1);
+        let inventory = inventory_json(&meta, &meta.biomes, &[0; 16], &objects, &slots);
+        assert!(inventory[0].as_array().unwrap().iter().any(|category| {
+            category["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["name"] == "Shared, Variant 1" && row["placed"] == 1)
+        }));
     }
 
     #[test]
@@ -1848,11 +2408,18 @@ mod tests {
             .iter()
             .flat_map(|h| h.to_le_bytes())
             .collect();
+        let batches = BTreeMap::new();
+        let inventory = serde_json::json!([[], []]);
         let point: serde_json::Value = serde_json::from_slice(&point_json(
-            &meta,
-            MapLayer::Surface,
-            &biomes,
-            &surface,
+            PointContext {
+                meta: &meta,
+                batches: &batches,
+                region_names: &meta.biomes,
+                inventory: Some(&inventory),
+                layer: MapLayer::Surface,
+                biomes: &biomes,
+                depth: &surface,
+            },
             -2048.0,
             -2048.0,
         ))
@@ -1862,10 +2429,15 @@ mod tests {
         // The cave layer has no surface here: no height, no biome,
         // rather than the surface readout.
         let point: serde_json::Value = serde_json::from_slice(&point_json(
-            &meta,
-            MapLayer::MidCaves,
-            &biomes,
-            &cave,
+            PointContext {
+                meta: &meta,
+                batches: &batches,
+                region_names: &meta.biomes,
+                inventory: Some(&inventory),
+                layer: MapLayer::MidCaves,
+                biomes: &biomes,
+                depth: &cave,
+            },
             -2048.0,
             -2048.0,
         ))
@@ -1873,11 +2445,18 @@ mod tests {
         assert_eq!(point["height"], serde_json::Value::Null);
         assert_eq!(point["biome"], serde_json::Value::Null);
         // Land below the shoreline reports neither either.
+        let land_names = ["Land".to_owned()];
+        let land_inventory = serde_json::json!([[]]);
         let point: serde_json::Value = serde_json::from_slice(&point_json(
-            &meta,
-            MapLayer::Land,
-            &biomes,
-            &surface,
+            PointContext {
+                meta: &meta,
+                batches: &batches,
+                region_names: &land_names,
+                inventory: Some(&land_inventory),
+                layer: MapLayer::Land,
+                biomes: &biomes,
+                depth: &surface,
+            },
             -2048.0,
             -2048.0,
         ))

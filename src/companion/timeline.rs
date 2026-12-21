@@ -66,6 +66,17 @@ fn strings(value: &Value) -> Vec<String> {
 }
 fn parse_routes(event: &Value) -> Vec<Route> {
     let mut parsed = parse_routes_raw(event);
+    // Self-preconditions in old imports are delayed self-execution
+    // (completing the goal schedules its own entry), not a
+    // prerequisite connection; never show a self-loop in the tree.
+    let own_id = event["id"].as_str().unwrap_or_default();
+    if !own_id.is_empty() {
+        for route in &mut parsed {
+            route.required.retain(|id| id != own_id);
+            route.forbidden.retain(|id| id != own_id);
+            route.ordered.retain(|id| id != own_id);
+        }
+    }
     // Old imports can carry many textually identical routes (item
     // routes whose subject was collapsed into one condition string);
     // show each distinct route once.
@@ -1297,6 +1308,16 @@ mod tests {
                 ("Ion battery".into(), Some(1))
             ]
         );
+    }
+    #[test]
+    fn self_preconditions_are_not_shown_as_connections() {
+        let event = serde_json::json!({"id":"Download","routes":[
+            {"required":["Download","Other"],"forbidden":["Download"],"ordered_predecessors":["Download","First"]}
+        ]});
+        let route = &parse_routes(&event)[0];
+        assert_eq!(route.required, vec!["Other"]);
+        assert!(route.forbidden.is_empty());
+        assert_eq!(route.ordered, vec!["First"]);
     }
     #[test]
     fn forbidden_edges_do_not_layer_or_pull_their_own_chain() {

@@ -1,12 +1,17 @@
 # Atlas web map
 
 A local, browser version of the Atlas 2D map: biome and depth layers,
-placed objects, spawn slots, authored sites, custom markers and Go To.
+placed objects, spawn slots, authored sites, custom markers and Goto.
 
-Layout mirrors the desktop Map: Explore panel (Markers, Map,
-Overlays, Scanner Room Coverage, Object Filters, Objects, Goto),
+Layout mirrors the desktop Map: Explore panel (Markers, Map with
+Options, Overlays and Scanner Room Coverage subsections, Object
+Filters, Objects, and Goto pinned below the scrolling sections),
 centre map with footer counts, and Information panel (Biome, Object
-Data, Marker Colours, Biome Legend).
+Data, Marker Colours, Biome Legend). Objects use the desktop
+category grouping, merged variants, placed/slot counts, search,
+capability filters and category checkboxes. Authored sites follow
+the selected object prefabs, as on desktop; there is no separate
+Sites toggle.
 
 Overlays include Grid, Biome Borders, Outline Crater/World Edge,
 Radiation Radius, Explosion Damage Radius, Sea Treader Path and
@@ -21,8 +26,10 @@ Excluded, by request or because the data is not served: themes
 Renders, save data and the Save Data section, Small Caves and Height
 Slice derived views, brine pools, temperature, alien arches, and
 export. Layer images default to 1024px, with 2048px and 4096px
-options for sharper deep zoom. Markers and scanners are browser
-localStorage, not synced with desktop pins or scanners.
+options for sharper deep zoom. Markers, scanners and visited state are browser
+localStorage, not synced with desktop pins, scanners or visited
+state. The Aurora overlay is the authored footprint polygon, not
+the excluded object model.
 
 ## How it runs
 

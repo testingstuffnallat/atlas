@@ -1,63 +1,50 @@
 "use strict";
 // Atlas web map: 2D biome/depth map served locally by the desktop app
-// from already-imported data. No terrain textures, object models or
-// save data are requested or shown.
+// from already-imported data. Terrain textures, object models, save
+// data, themes, Small Caves, Height Slice, brine pools, temperature,
+// alien arches and export are excluded; everything else mirrors the
+// desktop Map panel, Object Filters, Objects grouping and inspector.
 const $ = (id) => document.getElementById(id);
 const canvas = $("map");
 const ctx = canvas.getContext("2d");
 
-// Markers live in localStorage, which may hold anything: corrupt
-// JSON, another shape entirely, or entries from an older version.
-// Validate every entry on load and bound count and name length so
-// storage quota failures stay recoverable instead of fatal.
 const MARKER_STORAGE_KEY = "atlas-web-markers";
+const SCANNER_STORAGE_KEY = "atlas-web-scanners";
+const VISITED_STORAGE_KEY = "atlas-web-visited";
+const VIEW_STORAGE_KEY = "atlas-web-view";
 const MAX_MARKERS = 500;
 const MAX_MARKER_NAME = 80;
-const DEFAULT_MARKER_COLOUR = "#e8c877";
+const DEFAULT_MARKER_COLOUR = "#f8c55f";
+const VISITED_COLOUR = "#8c9ba5";
+const GOLD = "#e8c877";
+const ACCENT = "#57b7d6";
 
 function validMarker(value) {
-  if (!value || typeof value !== "object" || typeof value.name !== "string") {
-    return null;
-  }
+  if (!value || typeof value !== "object" || typeof value.name !== "string") return null;
   const name = value.name.trim().slice(0, MAX_MARKER_NAME);
   if (!name || !Number.isFinite(value.x) || !Number.isFinite(value.z) ||
-      Math.abs(value.x) > 1e6 || Math.abs(value.z) > 1e6) {
-    return null;
-  }
+      Math.abs(value.x) > 1e6 || Math.abs(value.z) > 1e6) return null;
   const colour = typeof value.colour === "string" &&
     /^#[0-9a-f]{6}$/i.test(value.colour) ? value.colour : DEFAULT_MARKER_COLOUR;
-  return { name, x: value.x, z: value.z, y: Number.isFinite(value.y)?value.y:0, colour };
+  const hasY = value.hasY === true && Number.isFinite(value.y) ||
+    value.hasY === undefined && Number.isFinite(value.y) && value.y !== 0;
+  return { name, x: value.x, z: value.z, y: hasY ? value.y : null, colour };
 }
-
 function loadMarkers() {
   try {
     const parsed = JSON.parse(localStorage.getItem(MARKER_STORAGE_KEY) || "[]");
-    if (!Array.isArray(parsed)) return [];
-    return parsed.map(validMarker).filter(Boolean).slice(0, MAX_MARKERS);
-  } catch {
-    return [];
-  }
+    return Array.isArray(parsed)
+      ? parsed.map(validMarker).filter(Boolean).slice(0, MAX_MARKERS) : [];
+  } catch { return []; }
 }
-
-// Commit a marker change only once it is stored; on quota or
-// unavailable storage the previous markers stay untouched.
 function saveMarkers(next) {
   const text = JSON.stringify(next);
-  if (text.length > 256 * 1024) {
-    setStatus("Too many markers to save");
-    return false;
-  }
-  try {
-    localStorage.setItem(MARKER_STORAGE_KEY, text);
-  } catch {
-    setStatus("Could not save markers, storage is full or unavailable");
-    return false;
-  }
+  if (text.length > 256 * 1024) { setStatus("Too many markers to save"); return false; }
+  try { localStorage.setItem(MARKER_STORAGE_KEY, text); }
+  catch { setStatus("Could not save markers, storage is full or unavailable"); return false; }
   state.markers = next;
   return true;
 }
-
-const SCANNER_STORAGE_KEY = "atlas-web-scanners";
 function loadScanners() {
   try {
     const parsed = JSON.parse(localStorage.getItem(SCANNER_STORAGE_KEY) || "[]");
@@ -75,28 +62,43 @@ function loadScanners() {
 function saveScanners() {
   try { localStorage.setItem(SCANNER_STORAGE_KEY, JSON.stringify(state.scanners)); } catch {}
 }
+function loadVisited() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(VISITED_STORAGE_KEY) || "[]");
+    return new Set(Array.isArray(parsed)
+      ? parsed.filter((key) => typeof key === "string").slice(0, 200000) : []);
+  } catch { return new Set(); }
+}
+function saveVisited() {
+  try { localStorage.setItem(VISITED_STORAGE_KEY, JSON.stringify([...state.visited])); } catch {}
+}
 
 const state = {
   meta: null,
-  objects: [],        // {x,y,z,entity,source,layer}
-  byEntity: new Map(),// entity -> [object indices]
+  objects: [],
+  byEntity: new Map(),
   sites: [],
-  slots: [],          // {x,y,z,probability,layer} for the selected entity
+  siteLinkedObjects: new Set(),
+  slots: [],
   layer: "surface",
-  mode: "biome",
   image: null,
   borders: null,
-  center: [0, 0],     // world x,z
-  scale: 0.2,         // pixels per metre
-  visible: new Set(), // entity indices toggled on
-  selectedEntity: null,
-  selectedObject: null,
+  center: [0, 0],
+  zoom: 1,
+  scale: 0.2,
+  visible: new Set(),
+  filters: new Set(),
+  categoryOpen: new Map(),
+  biomeCategoryOpen: new Map(),
+  searchSavedOpen: null,
+  inspectEntity: null,
+  pick: null,
+  selectedBiome: null,
+  selectedBiomePoint: null,
   markers: loadMarkers(),
   placingMarker: false,
-  selectedMarker: null,
-  lastReadout: null,
+  visited: loadVisited(),
   gotoMarker: null,
-  slotsByEntity: new Map(),
   overlays: null,
   lifepodImage: null,
   vehicleImage: null,
@@ -104,79 +106,146 @@ const state = {
   scanners: loadScanners(),
   placingScanner: false,
   scannerTarget: "",
-  scannerSlots: [],
-};
-
-// Same categorical palette as the desktop map (map_screen::color).
-const PALETTE = [
-  [47,118,133],[45,90,74],[119,93,94],[85,108,144],[95,83,125],
-  [75,112,173],[45,99,111],[109,151,161],[125,65,45],[67,77,88],
-  [133,110,62],[13,33,48],[65,105,100],[151,133,96],[111,49,70],
-  [96,112,106],[111,111,70],[83,49,73],[79,95,103],
-];
-const colour = (i) => {
-  const c = PALETTE[Math.abs(i) % PALETTE.length];
-  return `rgb(${c[0]},${c[1]},${c[2]})`;
+  scannerTargets: [],
+  entityProperties: new Map(),
+  slotCountsByBiomeMask: new Map(),
+  drawnCount: 0,
+  visibleObjectCount: 0,
+  visibleSlotCount: 0,
 };
 
 function setStatus(text) { $("status").textContent = text; }
-
-// Async loads race each other when the user changes layer, entity
-// or pointer position quickly. Each load takes a generation number
-// and only the latest generation may apply its result or status.
 let layerGeneration = 0;
-let slotsGeneration = 0;
 let readoutGeneration = 0;
+let biomeGeneration = 0;
 
-// One layer predicate for objects, slots, sites, picking and
-// centring, matching the desktop map: the surface layer includes
-// land, every other layer is exact. Item layers arrive as indices
-// into meta.layers.
-function inCurrentLayer(layerIndex) {
-  if (document.getElementById("opt-current-layer") && !$("opt-current-layer").checked) return true;
-  const layers = state.meta ? state.meta.layers : [];
-  const id = layers[layerIndex] && layers[layerIndex].id;
+function layerIndex(id = state.layer) {
+  return state.meta ? state.meta.layers.findIndex((layer) => layer.id === id) : -1;
+}
+function layerId(index) {
+  return state.meta?.layers[index]?.id || "";
+}
+function inCurrentLayer(itemLayerIndex) {
+  if (!$("opt-current-layer").checked) return true;
+  const id = layerId(itemLayerIndex);
   return id === state.layer || (state.layer === "surface" && id === "land");
+}
+function exactLayer(itemLayerIndex) {
+  return layerId(itemLayerIndex) === state.layer;
+}
+function entityName(entity) {
+  const type = state.meta?.types[entity];
+  return type ? (type.display || type.name || type.tech || type.id) : `Entity ${entity}`;
+}
+function filterMatches(entity) {
+  if (!state.filters.size) return true;
+  const capabilities = state.meta.types[entity]?.capabilities || [];
+  return capabilities.some((key) => state.filters.has(key));
+}
+function selectedPrefabs() {
+  const prefabs = new Set();
+  if (!$("opt-objects").checked) return prefabs;
+  for (const entity of state.visible) {
+    if (filterMatches(entity)) prefabs.add(state.meta.types[entity].prefab);
+  }
+  return prefabs;
+}
+function siteEnabled(site, prefabs = selectedPrefabs()) {
+  return prefabs.has(site.prefab);
+}
+function siteVisitKey(site) {
+  if (site.visitKey) return site.visitKey;
+  return site.id?.startsWith("object:") ? site.id : `site:${site.id || site.name}`;
+}
+function visibleObjectIndices() {
+  if (!$("opt-objects").checked) return [];
+  const indices = [];
+  for (const entity of state.visible) {
+    if (!filterMatches(entity)) continue;
+    for (const index of state.byEntity.get(entity) || []) {
+      if (inCurrentLayer(state.objects[index].layer)) indices.push(index);
+    }
+  }
+  return indices;
+}
+function slotCandidates(slot) {
+  return state.meta.candidates[String(slot.biome)] || [];
+}
+function slotEligible(candidate, slot) {
+  return slot.density > 0 && (slot.mask & (1 << candidate.slot)) !== 0;
+}
+function visibleSlotIndices() {
+  if (!$("opt-slots").checked) return [];
+  const all = $("opt-all-slots").checked;
+  const indices = [];
+  for (const slot of state.slots) {
+    if (!inCurrentLayer(slot.layer)) continue;
+    if (all || slotCandidates(slot).some((candidate) =>
+      state.visible.has(candidate.entity) && filterMatches(candidate.entity) &&
+      slotEligible(candidate, slot))) indices.push(slot.index);
+  }
+  return indices;
+}
+function stableMarkers(indices, position) {
+  if (!$("opt-group-dense").checked) return indices;
+  const cell = Math.max(0.25, 2 ** Math.ceil(Math.log2(5 / state.scale)));
+  const seen = new Set();
+  return indices.filter((index) => {
+    const [x, z] = position(index);
+    const key = `${Math.floor(x / cell)},${Math.floor(z / cell)}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 function validMeta(meta) {
   const finite = (value) => typeof value === "number" && Number.isFinite(value);
+  const stringArray = (value) => Array.isArray(value) &&
+    value.every((item) => typeof item === "string");
   if (!meta || typeof meta !== "object" || !finite(meta.world_size) || meta.world_size <= 0 ||
       !Array.isArray(meta.origin) || meta.origin.length !== 3 || !meta.origin.every(finite) ||
-      !Array.isArray(meta.layers) || meta.layers.length === 0 ||
+      typeof meta.game !== "string" || !stringArray(meta.biomes) || !stringArray(meta.sources) ||
+      !Array.isArray(meta.layers) || meta.layers.length !== 6 ||
       !meta.layers.every((layer) => layer && typeof layer.id === "string" &&
-        typeof layer.name === "string") ||
-      typeof meta.game !== "string" ||
-      !Array.isArray(meta.types) ||
-      !meta.types.every((type) => type &&
-        ["id", "name", "tech", "prefab"].every((key) => typeof type[key] === "string")) ||
-      !Array.isArray(meta.sources) ||
-      !meta.sources.every((source) => typeof source === "string") ||
-      !Array.isArray(meta.biomes) ||
-      !meta.biomes.every((biome) => typeof biome === "string")) {
+        typeof layer.name === "string" && stringArray(layer.regions) &&
+        stringArray(layer.region_colours)) ||
+      !Array.isArray(meta.types) || !meta.types.every((type) => type &&
+        ["id", "name", "display", "tech", "prefab", "kind", "colour", "internal", "pickupable"]
+          .every((key) => typeof type[key] === "string") &&
+        Number.isInteger(type.kind_index) && stringArray(type.capabilities)) ||
+      !Array.isArray(meta.groups) || !meta.groups.every((group) => group &&
+        typeof group.kind === "string" && typeof group.colour === "string" &&
+        typeof group.name === "string" && typeof group.search === "string" &&
+        Number.isInteger(group.kind_index) && Number.isInteger(group.placed) &&
+        Number.isInteger(group.slots) && Array.isArray(group.ids) &&
+        group.ids.every((id) => Number.isInteger(id) && id >= 0 && id < meta.types.length)) ||
+      !Array.isArray(meta.categories) || !meta.categories.every((category) =>
+        category && typeof category.label === "string" && typeof category.colour === "string") ||
+      !Array.isArray(meta.filters) || !meta.filters.every((filter) =>
+        filter && typeof filter.key === "string" && typeof filter.label === "string") ||
+      !meta.slot_biomes || typeof meta.slot_biomes !== "object" ||
+      !meta.candidates || typeof meta.candidates !== "object" ||
+      !Number.isInteger(meta.object_total) || !Number.isInteger(meta.slot_total)) {
     throw new Error("Imported map metadata is invalid");
   }
-  if (!meta.layers.some((layer) => layer.id === state.layer)) {
-    state.layer = meta.layers[0].id;
-  }
+  if (!meta.layers.some((layer) => layer.id === state.layer)) state.layer = "surface";
   return meta;
 }
-
 function validSite(site) {
   return site && typeof site.name === "string" && site.name !== "" &&
-    typeof site.kind === "string" &&
+    typeof site.kind === "string" && typeof site.prefab === "string" &&
     Array.isArray(site.position_xyz) && site.position_xyz.length === 3 &&
-    site.position_xyz.every((value) => Number.isFinite(value)) &&
+    site.position_xyz.every(Number.isFinite) &&
     Number.isInteger(site.layer) && site.layer >= 0 &&
-    site.layer < state.meta.layers.length;
+    site.layer < state.meta.layers.length &&
+    (!site.properties || typeof site.properties === "object");
 }
-
 async function fetchJson(url) {
   const response = await fetch(url);
   if (!response.ok) throw new Error(`${url}: ${response.status}`);
   return response.json();
 }
-
 function loadImage(url) {
   return new Promise((resolve, reject) => {
     const image = new Image();
@@ -185,17 +254,22 @@ function loadImage(url) {
     image.src = url;
   });
 }
-
+function layerImageMode() {
+  if ($("mode-depth").checked) return $("mode-biome").checked ? "depth" : "neutral";
+  return $("mode-biome").checked ? "biome" : null;
+}
 async function loadLayerImage() {
+  if (!state.meta) return false;
   const generation = ++layerGeneration;
-  const layer = state.layer, mode = $("mode-biome").checked ? "biome" : $("mode-depth").checked ? "depth" : "none"; state.mode=mode;
+  const layer = state.layer;
+  const mode = layerImageMode();
   setStatus("Loading layer…");
   try {
-    const base = `api/layer/${layer}`;
     const island = $("opt-floating-island").checked ? 1 : 0;
+    const size = $("layer-resolution").value;
     const [image, borders] = await Promise.all([
-      mode === "none" ? Promise.resolve(null) : loadImage(`${base}/${mode}.png?size=${$("layer-resolution").value}&island=${island}`),
-      loadImage(`${base}/borders.png?size=${$("layer-resolution").value}&island=${island}`).catch(() => null),
+      mode ? loadImage(`api/layer/${layer}/${mode}.png?size=${size}&island=${island}`) : null,
+      loadImage(`api/layer/${layer}/borders.png?size=${size}&island=${island}`).catch(() => null),
     ]);
     if (generation !== layerGeneration) return false;
     state.image = image;
@@ -210,7 +284,11 @@ async function loadLayerImage() {
     return false;
   }
 }
-
+function updateScale() {
+  if (!state.meta || !canvas.clientWidth || !canvas.clientHeight) return;
+  const base = Math.min(canvas.clientWidth, canvas.clientHeight) / state.meta.world_size;
+  state.scale = base * state.zoom;
+}
 function worldToScreen(x, z) {
   return [
     canvas.clientWidth / 2 + (x - state.center[0]) * state.scale,
@@ -223,38 +301,21 @@ function screenToWorld(px, py) {
     state.center[1] - (py - canvas.clientHeight / 2) / state.scale,
   ];
 }
-
-function fitMap() {
-  if (!state.meta || canvas.clientWidth === 0 || canvas.clientHeight === 0) return;
-  const size = state.meta.world_size;
-  state.center = [
-    state.meta.origin[0] + size / 2,
-    state.meta.origin[2] + size / 2,
-  ];
-  state.scale = Math.min(20, Math.max(0.02,
-    Math.min(canvas.clientWidth, canvas.clientHeight) / size * 0.98));
-  scheduleDraw();
+function inView(px, py, margin = 20) {
+  return px >= -margin && py >= -margin &&
+    px <= canvas.clientWidth + margin && py <= canvas.clientHeight + margin;
 }
-
-// Coalesce redraws to one per animation frame: pointer and wheel
-// events can fire far faster than the display refreshes.
 let drawFrame = null;
 function scheduleDraw() {
   if (drawFrame !== null) return;
-  drawFrame = requestAnimationFrame(() => {
-    drawFrame = null;
-    draw();
-  });
+  drawFrame = requestAnimationFrame(() => { drawFrame = null; draw(); });
 }
 
 function draw() {
   const ratio = window.devicePixelRatio || 1;
   const width = canvas.clientWidth, height = canvas.clientHeight;
-  if (width === 0 || height === 0) return;
-  // Round the backing store to whole device pixels and compare
-  // against the rounded size: comparing against the fractional
-  // product resets (and clears) the canvas on every draw whenever
-  // the ratio does not divide the CSS size evenly.
+  if (!width || !height) return;
+  updateScale();
   const pixelWidth = Math.max(1, Math.round(width * ratio));
   const pixelHeight = Math.max(1, Math.round(height * ratio));
   if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
@@ -266,30 +327,37 @@ function draw() {
   ctx.fillRect(0, 0, width, height);
   if (!state.meta) return;
   const meta = state.meta;
-  // Raster row 0 is the southern edge; the server flips it so image
-  // top is north, matching the desktop map.
   const [left, top] = worldToScreen(meta.origin[0], meta.origin[2] + meta.world_size);
   const size = meta.world_size * state.scale;
   ctx.imageSmoothingEnabled = true;
   if (state.image) ctx.drawImage(state.image, left, top, size, size);
+  drawOverlays();
   if ($("opt-borders").checked && state.borders) {
-    ctx.globalAlpha = 0.55;
+    ctx.globalAlpha = 0.82;
     ctx.drawImage(state.borders, left, top, size, size);
     ctx.globalAlpha = 1;
   }
-  drawOverlays();
   if ($("opt-grid").checked) drawGrid();
-  if ($("opt-slots").checked) drawSlots();
-  if ($("opt-sites").checked) drawSites();
-  if ($("opt-objects").checked) drawObjects();
+  state.drawnCount = drawSitesAndObjects();
   if ($("opt-markers").checked) drawMarkers();
-  if (state.gotoMarker) { const [px,py]=worldToScreen(state.gotoMarker[0],state.gotoMarker[1]); ctx.strokeStyle="#e8c877"; ctx.beginPath(); ctx.moveTo(px-12,py);ctx.lineTo(px+12,py);ctx.moveTo(px,py-12);ctx.lineTo(px,py+12);ctx.stroke(); }
-  $("counts").textContent = `${state.objects.length.toLocaleString()} placed, ${state.slots.length.toLocaleString()} slots shown, ${state.visible.size} types selected`;
-  const bar=$("scale-bar"); if(bar) bar.querySelector("span").style.width = `${100*state.scale}px`;
+  drawPickAndGoto();
+  updateCounts();
+  const bar = $("scale-bar");
+  const barWidth = 100 * state.scale;
+  bar.hidden = !(barWidth < width * 0.8);
+  bar.querySelector("span").style.width = `${barWidth}px`;
   saveView();
 }
-
-
+function updateCounts() {
+  const text = `${state.visibleObjectCount.toLocaleString()} placed, ` +
+    `${state.visibleSlotCount.toLocaleString()} slots, ` +
+    `${state.drawnCount.toLocaleString()} drawn`;
+  $("counts").textContent = text;
+  $("counts").title = text;
+  $("info-counts").textContent =
+    `${state.meta.object_total.toLocaleString()} ${state.meta.object_total === 1 ? "placement" : "placements"}, ` +
+    `${state.meta.slot_total.toLocaleString()} ${state.meta.slot_total === 1 ? "slot" : "slots"}`;
+}
 function overlayCircle(x, z, radius, fill, stroke) {
   if (!(radius > 0)) return;
   const [px, py] = worldToScreen(x, z);
@@ -305,10 +373,12 @@ function drawOverlays() {
   const [left, top] = worldToScreen(meta.origin[0], meta.origin[2] + meta.world_size);
   const size = meta.world_size * state.scale;
   const surfaceOrLand = state.layer === "surface" || state.layer === "land";
-  if ($("opt-vehicle").checked && state.layer === "surface" && state.vehicleImage && overlays.vehicle) {
-    const v = overlays.vehicle;
-    const [vx, vy] = worldToScreen(v.origin_xz[0], v.origin_xz[1] + v.world_size);
-    ctx.drawImage(state.vehicleImage, vx, vy, v.world_size * state.scale, v.world_size * state.scale);
+  if ($("opt-vehicle").checked && state.layer === "surface" &&
+      state.vehicleImage && overlays.vehicle) {
+    const vehicle = overlays.vehicle;
+    const [vx, vy] = worldToScreen(vehicle.origin_xz[0], vehicle.origin_xz[1] + vehicle.world_size);
+    ctx.drawImage(state.vehicleImage, vx, vy,
+      vehicle.world_size * state.scale, vehicle.world_size * state.scale);
   }
   if ($("opt-lifepod").checked && state.layer === "surface" && state.lifepodImage) {
     ctx.drawImage(state.lifepodImage, left, top, size, size);
@@ -327,33 +397,25 @@ function drawOverlays() {
       ctx.closePath(); ctx.fill(); ctx.stroke();
     }
   }
-  if ($("opt-crater").checked && Array.isArray(overlays.crater)) {
-    ctx.strokeStyle = "#e8c877"; ctx.lineWidth = 1.5; ctx.beginPath();
-    for (const segment of overlays.crater) {
-      const [ax, ay] = worldToScreen(segment[0][0], segment[0][1]);
-      const [bx, by] = worldToScreen(segment[1][0], segment[1][1]);
-      ctx.moveTo(ax, ay); ctx.lineTo(bx, by);
-    }
-    ctx.stroke(); ctx.lineWidth = 1;
-  }
   if (surfaceOrLand && overlays.hazards) {
     if ($("opt-radiation").checked) {
-      const r = overlays.hazards.radiation;
-      overlayCircle(r.center_xyz[0], r.center_xyz[2], Number($("radiation-radius").value),
-        "rgba(216,150,216,0.10)", "#d896d8");
+      const radiation = overlays.hazards.radiation;
+      overlayCircle(radiation.center_xyz[0], radiation.center_xyz[2],
+        Number($("radiation-radius").value), "rgba(216,150,216,0.10)", "#d896d8");
     }
     if ($("opt-explosion").checked) {
-      const e = overlays.hazards.explosion;
-      overlayCircle(e.center_xyz[0], e.center_xyz[2], e.damage_radius,
-        "rgba(232,140,124,0.10)", "#e88c7c");
+      const explosion = overlays.hazards.explosion;
+      overlayCircle(explosion.center_xyz[0], explosion.center_xyz[2],
+        explosion.damage_radius, "rgba(232,140,124,0.10)", "#e88c7c");
     }
   }
   if (state.layer === "surface" && overlays.treaders) {
     const colours = ["#eed48c", "#e8b080"];
     if ($("opt-grazing").checked) {
       overlays.treaders.paths.forEach((path, index) => {
-        path.points_xyz.forEach((point, i) => {
-          const radius = Math.max(path.grazing_ranges?.[i] || 0, overlays.treaders.min_leash_distance || 0);
+        path.points_xyz.forEach((point, pointIndex) => {
+          const radius = Math.max(path.grazing_ranges?.[pointIndex] || 0,
+            overlays.treaders.min_leash_distance || 0);
           overlayCircle(point[0], point[2], radius,
             index === 0 ? "rgba(238,212,140,0.10)" : "rgba(232,176,128,0.10)",
             colours[Math.min(index, 1)]);
@@ -362,17 +424,27 @@ function drawOverlays() {
     }
     if ($("opt-treaders").checked) {
       overlays.treaders.paths.forEach((path, index) => {
-        ctx.strokeStyle = colours[Math.min(index, 1)]; ctx.lineWidth = 1.6;
+        ctx.strokeStyle = colours[Math.min(index, 1)];
+        ctx.lineWidth = 1.6;
         ctx.beginPath();
-        path.points_xyz.forEach((point, i) => {
+        path.points_xyz.forEach((point, pointIndex) => {
           const [px, py] = worldToScreen(point[0], point[2]);
-          if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+          if (pointIndex === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
         });
         ctx.stroke(); ctx.lineWidth = 1;
       });
     }
   }
   drawScanners();
+  if ($("opt-crater").checked && Array.isArray(overlays.crater)) {
+    ctx.strokeStyle = GOLD; ctx.lineWidth = 1.5; ctx.beginPath();
+    for (const segment of overlays.crater) {
+      const [ax, ay] = worldToScreen(segment[0][0], segment[0][1]);
+      const [bx, by] = worldToScreen(segment[1][0], segment[1][1]);
+      ctx.moveTo(ax, ay); ctx.lineTo(bx, by);
+    }
+    ctx.stroke(); ctx.lineWidth = 1;
+  }
 }
 function scannerRules(scanner) {
   const rules = state.overlays?.scanner;
@@ -385,20 +457,33 @@ function scannerRules(scanner) {
 function scannerCovered(position) {
   return state.scanners.some((scanner) => {
     const rules = scannerRules(scanner);
-    return rules && Math.hypot(position[0]-scanner.x, position[1]-scanner.y, position[2]-scanner.z) <= rules.range;
+    return rules && Math.hypot(position[0] - scanner.x,
+      position[1] - scanner.y, position[2] - scanner.z) <= rules.range;
   });
+}
+function scannerSlotExpected(slot) {
+  const candidates = slotCandidates(slot).filter((candidate) =>
+    state.meta.types[candidate.entity]?.tech === state.scannerTarget &&
+    slotEligible(candidate, slot));
+  if (!candidates.length || slot.density <= 0) return 0;
+  const all = slotCandidates(slot).filter((candidate) => slotEligible(candidate, slot));
+  const totalWeight = all.reduce((sum, candidate) => sum + candidate.weight, 0);
+  if (!(totalWeight > 0)) return 0;
+  return candidates.reduce((sum, candidate) =>
+    sum + candidate.weight / totalWeight * candidate.count, 0);
 }
 function drawScanners() {
   if (!$("opt-scanner").checked) return;
   for (const scanner of state.scanners) {
     const rules = scannerRules(scanner);
     if (!rules) continue;
-    overlayCircle(scanner.x, scanner.z, rules.range, "rgba(65,211,223,0.07)", "#57b7d6");
+    overlayCircle(scanner.x, scanner.z, rules.range,
+      "rgba(65,211,223,0.07)", ACCENT);
     const [px, py] = worldToScreen(scanner.x, scanner.z);
-    ctx.fillStyle = "#ffffff"; ctx.beginPath(); ctx.arc(px, py, 4, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#ffffff";
+    ctx.beginPath(); ctx.arc(px, py, 4, 0, Math.PI * 2); ctx.fill();
   }
   if (!state.scannerTarget) return;
-  let drawn = 0;
   ctx.fillStyle = "#7dd87d";
   for (const object of state.objects) {
     if (state.meta.types[object.entity]?.tech !== state.scannerTarget) continue;
@@ -406,33 +491,61 @@ function drawScanners() {
     const [px, py] = worldToScreen(object.x, object.z);
     if (!inView(px, py)) continue;
     ctx.beginPath(); ctx.arc(px, py, 2.5, 0, Math.PI * 2); ctx.fill();
-    if (++drawn >= 5000) break;
   }
-  ctx.fillStyle = "#e8c877";
-  for (const slot of state.scannerSlots) {
+  ctx.fillStyle = GOLD;
+  for (const slot of state.slots) {
+    if (!scannerSlotExpected(slot)) continue;
     if (!scannerCovered([slot.x, slot.y, slot.z])) continue;
     const [px, py] = worldToScreen(slot.x, slot.z);
     if (!inView(px, py)) continue;
     ctx.beginPath(); ctx.arc(px, py, 1.5, 0, Math.PI * 2); ctx.fill();
-    if (++drawn >= 5000) break;
   }
 }
 function renderScanners() {
   const list = $("scanner-list");
   list.textContent = "";
   const capacity = state.overlays?.scanner?.upgrade_slots || 0;
+  $("scanner-capacity").hidden = capacity !== 0;
   state.scanners.forEach((scanner, index) => {
+    scanner.range = Math.min(scanner.range, capacity);
+    scanner.speed = Math.min(scanner.speed, capacity - scanner.range);
     const row = document.createElement("div");
+    row.className = "scanner-row";
+    const heading = document.createElement("div");
+    heading.className = "scanner-heading";
     const title = document.createElement("strong");
-    const rules = scannerRules(scanner);
-    title.textContent = `Scanner ${index + 1} (${Math.round(scanner.x)}, ${Math.round(scanner.y)}, ${Math.round(scanner.z)})` +
-      (rules ? `, ${Math.round(rules.range)} m range, ${Math.round(rules.interval)}s scan interval` : "");
-    row.append(title);
+    title.textContent = `Scanner ${index + 1}`;
+    const remove = document.createElement("button");
+    remove.type = "button"; remove.className = "danger"; remove.textContent = "Remove";
+    remove.addEventListener("click", () => {
+      state.scanners.splice(index, 1);
+      saveScanners(); renderScanners(); updateScannerCount(); scheduleDraw();
+    });
+    heading.append(title, remove);
+    row.append(heading);
+    const coordinates = document.createElement("div");
+    coordinates.className = "scanner-coordinate-row";
+    for (const axis of ["x", "y", "z"]) {
+      const label = document.createElement("label");
+      label.textContent = `${axis.toUpperCase()} `;
+      const input = document.createElement("input");
+      input.type = "number"; input.step = "1"; input.value = String(Math.round(scanner[axis]));
+      input.addEventListener("change", () => {
+        const value = Number(input.value);
+        if (!Number.isFinite(value)) { input.value = String(Math.round(scanner[axis])); return; }
+        scanner[axis] = value;
+        saveScanners(); updateScannerCount(); scheduleDraw();
+      });
+      label.append(input); coordinates.append(label);
+    }
+    row.append(coordinates);
     for (const key of ["range", "speed"]) {
       const label = document.createElement("label");
-      label.textContent = key === "range" ? "Range upgrades " : "Speed upgrades ";
+      label.textContent = key === "range" ? "Range upgrades" : "Speed upgrades";
       const input = document.createElement("input");
-      input.type = "range"; input.min = "0"; input.max = String(capacity); input.value = String(scanner[key]);
+      input.type = "range"; input.min = "0";
+      input.max = String(key === "range" ? capacity : capacity - scanner.range);
+      input.value = String(scanner[key]);
       input.addEventListener("input", () => {
         scanner[key] = Number(input.value);
         scanner.range = Math.min(scanner.range, capacity);
@@ -441,20 +554,23 @@ function renderScanners() {
       });
       label.append(input); row.append(label);
     }
-    const remove = document.createElement("button");
-    remove.type = "button"; remove.textContent = "Remove";
-    remove.addEventListener("click", () => {
-      state.scanners.splice(index, 1);
-      saveScanners(); renderScanners(); updateScannerCount(); scheduleDraw();
-    });
-    row.append(remove);
+    const rules = scannerRules(scanner);
+    if (rules) {
+      const detail = document.createElement("div");
+      detail.className = "note";
+      detail.textContent = `${Math.round(rules.range)} m range, ${Math.round(rules.interval)}s scan interval`;
+      row.append(detail);
+    }
     list.append(row);
   });
-  $("remove-scanners").disabled = state.scanners.length === 0;
+  const removeAll = $("remove-scanners");
+  removeAll.disabled = state.scanners.length === 0;
+  removeAll.title = removeAll.disabled ? "No scanners are placed." : "";
+  $("scanner-placing").hidden = !state.placingScanner;
 }
 function updateScannerCount() {
-  if (!state.scannerTarget || !state.scanners.length) {
-    $("scanner-count").textContent = state.scanners.length ? "Select a target." : "";
+  if (!state.scannerTarget) {
+    $("scanner-count").textContent = "Expected in coverage: 0";
     return;
   }
   let placed = 0, expected = 0;
@@ -462,504 +578,948 @@ function updateScannerCount() {
     if (state.meta.types[object.entity]?.tech === state.scannerTarget &&
         scannerCovered([object.x, object.y, object.z])) placed += 1;
   }
-  for (const slot of state.scannerSlots) {
-    if (scannerCovered([slot.x, slot.y, slot.z])) expected += slot.probability;
+  for (const slot of state.slots) {
+    if (scannerCovered([slot.x, slot.y, slot.z])) expected += scannerSlotExpected(slot);
   }
-  $("scanner-count").textContent = `Expected in coverage: ${Math.floor(placed + expected + 1e-7)}`;
-}
-async function loadScannerSlots() {
-  state.scannerSlots = [];
-  if (!state.scannerTarget) { updateScannerCount(); return; }
-  const entities = state.meta.types
-    .map((type, entity) => type.tech === state.scannerTarget ? entity : -1)
-    .filter((entity) => entity >= 0);
-  for (const entity of entities) {
-    try {
-      state.scannerSlots.push(...await fetchSlots(entity));
-    } catch { /* count falls back to placed objects */ }
-  }
-  updateScannerCount(); scheduleDraw();
+  $("scanner-count").textContent =
+    `Expected in coverage: ${Math.floor(placed + expected + 1e-7).toLocaleString()}`;
 }
 function applyOverlays(overlays) {
   state.overlays = overlays && typeof overlays === "object" ? overlays : null;
   if (!state.overlays) return;
   $("crater-label").textContent = overlays.world_edge_label || "Outline Crater";
   $("floating-island-row").hidden = !overlays.floating_island;
+  $("hazard-controls").hidden = !overlays.hazards;
+  $("treader-controls").hidden = !overlays.treaders;
   $("lifepod-row").hidden = !overlays.lifepod_available;
-  $("aurora-row").hidden = !overlays.aurora_available;
-  $("opt-radiation").disabled = !overlays.hazards;
-  $("opt-explosion").disabled = !overlays.hazards;
-  $("opt-treaders").disabled = !overlays.treaders;
-  $("opt-grazing").disabled = !overlays.treaders;
   $("opt-lifepod").disabled = !overlays.lifepod;
-  $("opt-vehicle").disabled = !overlays.vehicle;
+  $("vehicle-controls").hidden = !overlays.vehicle;
+  $("vehicle-unavailable").hidden = Boolean(overlays.vehicle);
+  $("aurora-controls-wrap").hidden = !overlays.aurora_available;
   $("opt-aurora").disabled = !overlays.aurora;
+  $("opt-aurora").checked = Boolean(overlays.aurora);
+  updateAuroraControls();
   if (overlays.hazards) {
     const slider = $("radiation-radius");
     slider.max = String(overlays.hazards.radiation.max_radius);
     slider.value = String(overlays.hazards.radiation.max_radius);
-    $("radiation-value").textContent = `${Math.round(slider.value)} m`;
+    $("radiation-value").textContent = `${Math.round(Number(slider.value))} m`;
   }
   const scannerAvailable = Boolean(overlays.scanner);
-  $("opt-scanner").disabled = !scannerAvailable;
-  $("place-scanner").disabled = !scannerAvailable;
+  $("scanner-unavailable").hidden = scannerAvailable;
+  $("scanner-controls").hidden = !scannerAvailable;
   if (scannerAvailable) {
     const targets = new Map();
     for (const type of state.meta.types) {
-      if (type.tech && !targets.has(type.tech)) targets.set(type.tech, type.name || type.tech);
+      if (type.tech && !targets.has(type.tech)) targets.set(type.tech, type.display || type.tech);
     }
+    state.scannerTargets = [...targets]
+      .map(([tech, name]) => ({ tech, name }))
+      .sort((a, b) => a.name.localeCompare(b.name));
     const datalist = $("scanner-targets");
-    for (const [tech, name] of [...targets].sort((a, b) => a[1].localeCompare(b[1]))) {
+    datalist.textContent = "";
+    for (const target of state.scannerTargets) {
       const option = document.createElement("option");
-      option.value = tech; option.label = name;
+      option.value = target.name;
+      option.label = target.tech;
+      option.dataset.tech = target.tech;
       datalist.append(option);
     }
+    $("scanner-target-count").textContent = `${state.scannerTargets.length.toLocaleString()} targets`;
   }
   renderScanners(); updateScannerCount();
-  if (overlays.lifepod) loadImage("api/overlay/lifepod.png").then((image) => { state.lifepodImage = image; scheduleDraw(); }).catch(() => {});
-  if (overlays.vehicle) loadImage("api/overlay/vehicle.png").then((image) => { state.vehicleImage = image; scheduleDraw(); }).catch(() => {});
+  if (overlays.lifepod) loadImage("api/overlay/lifepod.png")
+    .then((image) => { state.lifepodImage = image; scheduleDraw(); }).catch(() => {});
+  if (overlays.vehicle) loadImage("api/overlay/vehicle.png")
+    .then((image) => { state.vehicleImage = image; scheduleDraw(); }).catch(() => {});
 }
-
+function updateAuroraControls() {
+  const show = $("opt-aurora").checked &&
+    Boolean(state.overlays?.aurora?.intact_polygons?.length);
+  $("aurora-controls").hidden = !show;
+  $("aurora-before").classList.toggle("selected", !state.auroraExploded);
+  $("aurora-before").setAttribute("aria-pressed", String(!state.auroraExploded));
+  $("aurora-after").classList.toggle("selected", state.auroraExploded);
+  $("aurora-after").setAttribute("aria-pressed", String(state.auroraExploded));
+}
 function drawGrid() {
-  const step = state.scale > 1 ? 100 : state.scale > 0.25 ? 500 : 1000;
-  const [minX, maxZ] = screenToWorld(0, 0);
-  const [maxX, minZ] = screenToWorld(canvas.clientWidth, canvas.clientHeight);
-  ctx.strokeStyle = "rgba(220,238,248,0.18)";
-  ctx.fillStyle = "rgba(220,238,248,0.55)";
-  ctx.font = "11px system-ui";
+  const step = state.zoom > 12 ? 50 : state.zoom > 4 ? 100 : 500;
+  ctx.strokeStyle = "rgba(255,255,255,0.14)";
+  ctx.lineWidth = 0.5;
   ctx.beginPath();
-  for (let x = Math.ceil(minX / step) * step; x <= maxX; x += step) {
-    const [px] = worldToScreen(x, 0);
-    ctx.moveTo(px, 0); ctx.lineTo(px, canvas.clientHeight);
-    ctx.fillText(String(x), px + 3, 14);
-  }
-  for (let z = Math.ceil(minZ / step) * step; z <= maxZ; z += step) {
-    const [, py] = worldToScreen(0, z);
-    ctx.moveTo(0, py); ctx.lineTo(canvas.clientWidth, py);
-    ctx.fillText(String(z), 4, py - 3);
-  }
-  ctx.stroke();
-}
-
-function inView(px, py, margin = 20) {
-  return px >= -margin && py >= -margin &&
-    px <= canvas.clientWidth + margin && py <= canvas.clientHeight + margin;
-}
-
-function drawObjects() {
-  if ($("opt-group-dense").checked && state.scale < 0.25) {
-    const cells=new Map();
-    for (const entity of state.visible) for (const index of state.byEntity.get(entity)||[]) { const o=state.objects[index]; if(!inCurrentLayer(o.layer))continue; const [px,py]=worldToScreen(o.x,o.z); if(!inView(px,py))continue; const k=`${Math.floor(px/28)},${Math.floor(py/28)}`; cells.set(k,(cells.get(k)||0)+1); }
-    ctx.fillStyle="#57b7d6"; ctx.font="11px system-ui";
-    for (const [k,n] of cells) { const [cx,cy]=k.split(",").map(Number); ctx.beginPath();ctx.arc(cx*28+14,cy*28+14,Math.min(14,5+Math.log10(n+1)*5),0,Math.PI*2);ctx.fill(); ctx.fillStyle="#061521";ctx.fillText(String(n),cx*28+8,cy*28+18);ctx.fillStyle="#57b7d6"; }
-    return;
-  }
-  // One path per entity colour instead of a fill and stroke per
-  // object; the selected object is drawn larger, separately.
-  let selected = null;
-  for (const entity of state.visible) {
-    ctx.beginPath();
-    let any = false;
-    for (const index of state.byEntity.get(entity) || []) {
-      const object = state.objects[index];
-      if (!inCurrentLayer(object.layer)) continue;
-      const [px, py] = worldToScreen(object.x, object.z);
-      if (!inView(px, py)) continue;
-      if (index === state.selectedObject) {
-        selected = [px, py, entity];
-        continue;
-      }
-      ctx.moveTo(px + 3.5, py);
-      ctx.arc(px, py, 3.5, 0, Math.PI * 2);
-      any = true;
+  for (let value = -4000; value <= 4000; value += step) {
+    const [px] = worldToScreen(value, 0);
+    if (px >= 0 && px <= canvas.clientWidth) {
+      ctx.moveTo(px, 0); ctx.lineTo(px, canvas.clientHeight);
     }
-    if (any) {
-      ctx.fillStyle = colour(entity);
-      ctx.strokeStyle = "rgba(0,0,0,0.65)";
-      ctx.fill();
-      ctx.stroke();
+    const [, py] = worldToScreen(0, value);
+    if (py >= 0 && py <= canvas.clientHeight) {
+      ctx.moveTo(0, py); ctx.lineTo(canvas.clientWidth, py);
     }
   }
-  if (selected) {
-    const [px, py, entity] = selected;
-    ctx.fillStyle = colour(entity);
-    ctx.strokeStyle = "rgba(0,0,0,0.65)";
-    ctx.beginPath();
-    ctx.arc(px, py, 6, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-  }
+  ctx.stroke(); ctx.lineWidth = 1;
 }
 
-function drawSlots() {
-  ctx.fillStyle = "rgba(232,200,119,0.85)";
-  ctx.beginPath();
-  for (const slot of state.slots) {
-    if (!inCurrentLayer(slot.layer)) continue;
-    const [px, py] = worldToScreen(slot.x, slot.z);
-    if (!inView(px, py)) continue;
-    ctx.moveTo(px + 2.5, py);
-    ctx.arc(px, py, 2.5, 0, Math.PI * 2);
-  }
-  ctx.fill();
-}
-
-function drawSites() {
-  ctx.font = "11px system-ui";
-  const visible = [];
-  ctx.beginPath();
+const SITE_COLOURS = {
+  ThermalVent: "#dc9266",
+  Geyser: "#68b0de",
+  PDA: "#96c4e4",
+  DataBox: "#eed79a",
+};
+function drawSitesAndObjects() {
+  const prefabs = selectedPrefabs();
+  const suppressedObjects = new Set(state.sites
+    .filter((site) => site.linkedObject !== undefined && SITE_COLOURS[site.kind] &&
+      siteEnabled(site, prefabs) && exactLayer(site.layer))
+    .map((site) => site.linkedObject));
+  let drawn = 0;
   for (const site of state.sites) {
-    if (!inCurrentLayer(site.layer)) continue;
+    if (!SITE_COLOURS[site.kind] || !siteEnabled(site, prefabs) ||
+        !exactLayer(site.layer)) continue;
     const [px, py] = worldToScreen(site.position_xyz[0], site.position_xyz[2]);
-    if (!inView(px, py)) continue;
-    visible.push([site, px, py]);
-    ctx.moveTo(px, py - 6);
-    ctx.lineTo(px + 5, py + 4);
-    ctx.lineTo(px - 5, py + 4);
-    ctx.closePath();
-  }
-  if (visible.length) {
-    ctx.fillStyle = "#e8c877";
-    ctx.strokeStyle = "rgba(0,0,0,0.7)";
-    ctx.fill();
-    ctx.stroke();
-  }
-  if (state.scale > 0.35) {
-    ctx.fillStyle = "#dceef8";
-    for (const [site, px, py] of visible) {
-      ctx.fillText(site.name, px + 8, py + 4);
+    if (!inView(px, py, 8)) continue;
+    ctx.fillStyle = state.visited.has(siteVisitKey(site))
+      ? VISITED_COLOUR : SITE_COLOURS[site.kind];
+    if (site.kind === "ThermalVent") {
+      ctx.beginPath();
+      ctx.moveTo(px, py - 3.5); ctx.lineTo(px - 3, py + 2.5); ctx.lineTo(px + 3, py + 2.5);
+      ctx.closePath(); ctx.fill();
+    } else if (site.kind === "Geyser") {
+      ctx.beginPath(); ctx.arc(px, py, 3, 0, Math.PI * 2); ctx.fill();
+    } else {
+      const height = site.kind === "PDA" ? 7 : 5;
+      ctx.fillRect(px - 2.5, py - height / 2, 5, height);
     }
+    drawn += 1;
   }
+  const objectIndices = visibleObjectIndices();
+  const slotIndices = visibleSlotIndices();
+  state.visibleObjectCount = objectIndices.length;
+  state.visibleSlotCount = slotIndices.length;
+  const drawObjects = stableMarkers(objectIndices,
+    (index) => [state.objects[index].x, state.objects[index].z]);
+  const drawSlots = stableMarkers(slotIndices,
+    (index) => [state.slots[index].x, state.slots[index].z]);
+  for (const index of drawObjects) {
+    if (suppressedObjects.has(index)) continue;
+    const object = state.objects[index];
+    const [px, py] = worldToScreen(object.x, object.z);
+    if (!inView(px, py, 4)) continue;
+    ctx.fillStyle = state.visited.has(`object:${index}`)
+      ? VISITED_COLOUR : state.meta.types[object.entity].colour;
+    ctx.beginPath(); ctx.arc(px, py, 1.8, 0, Math.PI * 2); ctx.fill();
+    drawn += 1;
+  }
+  for (const index of drawSlots) {
+    const slot = state.slots[index];
+    const [px, py] = worldToScreen(slot.x, slot.z);
+    if (!inView(px, py, 4)) continue;
+    let colour = GOLD;
+    if (!state.visited.has(`slot:${index}`)) {
+      const kinds = new Set(slotCandidates(slot)
+        .filter((candidate) => slotEligible(candidate, slot) &&
+          (state.visible.has(candidate.entity) || $("opt-all-slots").checked))
+        .map((candidate) => state.meta.types[candidate.entity].kind));
+      if (kinds.size === 1) {
+        const kind = [...kinds][0];
+        colour = state.meta.categories.find((category) => category.label === kind)?.colour || GOLD;
+      }
+    } else colour = VISITED_COLOUR;
+    ctx.fillStyle = colour;
+    ctx.fillRect(px - 1.2, py - 1.2, 2.4, 2.4);
+    drawn += 1;
+  }
+  return drawn;
 }
-
 function drawMarkers() {
   ctx.font = "12px system-ui";
-  const visible = [];
-  const byColour = new Map();
   state.markers.forEach((marker, index) => {
     const [px, py] = worldToScreen(marker.x, marker.z);
-    if (!inView(px, py)) return;
-    visible.push([marker, index, px, py]);
-    if (!byColour.has(marker.colour)) byColour.set(marker.colour, []);
-    byColour.get(marker.colour).push([px, py]);
-  });
-  ctx.strokeStyle = "rgba(0,0,0,0.7)";
-  for (const [markerColour, points] of byColour) {
-    ctx.fillStyle = markerColour;
+    if (!inView(px, py, 24)) return;
+    const selected = state.pick?.type === "marker" && state.pick.index === index;
+    ctx.fillStyle = marker.colour;
     ctx.beginPath();
-    for (const [px, py] of points) {
-      ctx.moveTo(px + 6, py);
-      ctx.arc(px, py, 6, 0, Math.PI * 2);
-    }
-    ctx.fill();
-    ctx.stroke();
-  }
-  ctx.fillStyle = "#dceef8";
-  for (const [marker, index, px, py] of visible) {
-    if (index === state.selectedMarker) {
-      ctx.strokeStyle = "#57b7d6";
-      ctx.beginPath();
-      ctx.arc(px, py, 10, 0, Math.PI * 2);
-      ctx.stroke();
-    }
-    ctx.fillText(marker.name, px + 9, py + 4);
-  }
-}
-
-function showMarker(index) {
-  const marker = state.markers[index];
-  if (!marker) return;
-  state.selectedMarker = index;
-  state.selectedObject = null;
-  $("object-data").innerHTML = "";
-  const title = document.createElement("strong");
-  title.textContent = marker.name;
-  const detail = document.createElement("div");
-  detail.textContent = `Marker, X ${marker.x.toFixed(1)}, Y ${(marker.y||0).toFixed(1)}, Z ${marker.z.toFixed(1)}`;
-  const actions = document.createElement("div");
-  actions.className = "marker-actions";
-  const rename = document.createElement("button");
-  rename.type = "button";
-  rename.textContent = "Rename Marker";
-  rename.addEventListener("click", () => {
-    const name = prompt("Marker name", marker.name);
-    if (name === null) return;
-    const renamed = validMarker({ ...marker, name });
-    if (!renamed) {
-      setStatus("Marker name cannot be empty");
-      return;
-    }
-    const next = [...state.markers];
-    next[index] = renamed;
-    if (saveMarkers(next)) {
-      setStatus("Marker renamed");
-      showMarker(index);
-    }
+    ctx.moveTo(px, py); ctx.lineTo(px - 5, py - 9); ctx.lineTo(px + 5, py - 9);
+    ctx.closePath(); ctx.fill();
+    ctx.beginPath(); ctx.arc(px, py - 10, selected ? 7.5 : 6, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#0d1b26";
+    ctx.beginPath(); ctx.arc(px, py - 10, 2.3, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = marker.colour;
+    ctx.fillText(marker.name, px + 9, py - 6);
   });
-  const remove = document.createElement("button");
-  remove.type = "button";
-  remove.textContent = "Delete Marker";
-  remove.addEventListener("click", () => {
-    if (!confirm(`Delete marker "${marker.name}"?`)) return;
-    const next = state.markers.filter((_, other) => other !== index);
-    if (saveMarkers(next)) {
-      state.selectedMarker = null;
-      $("object-data").textContent = "Select an object or marker.";
-      setStatus("Marker deleted");
-      scheduleDraw();
+}
+function pickPosition() {
+  if (!state.pick) return null;
+  if (state.pick.type === "marker") {
+    const marker = state.markers[state.pick.index];
+    return marker ? [marker.x, marker.z] : null;
+  }
+  if (state.pick.type === "object") {
+    const object = state.objects[state.pick.index];
+    return object ? [object.x, object.z] : null;
+  }
+  if (state.pick.type === "slot") {
+    const slot = state.slots[state.pick.index];
+    return slot ? [slot.x, slot.z] : null;
+  }
+  if (state.pick.type === "site") {
+    const site = state.sites[state.pick.index];
+    return site ? [site.position_xyz[0], site.position_xyz[2]] : null;
+  }
+  return null;
+}
+function drawPickAndGoto() {
+  if (state.gotoMarker) {
+    const [px, py] = worldToScreen(state.gotoMarker[0], state.gotoMarker[1]);
+    ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 2; ctx.beginPath();
+    for (const x of [-1, 1]) for (const y of [-1, 1]) {
+      ctx.moveTo(px + x * 4, py + y * 4);
+      ctx.lineTo(px + x * 10, py + y * 10);
     }
-  });
-  const centre=document.createElement("button"); centre.type="button"; centre.textContent="Centre"; centre.onclick=()=>{state.center=[marker.x,marker.z];scheduleDraw();};
-  const copy=document.createElement("button"); copy.type="button"; copy.textContent="Copy Coordinates"; copy.onclick=()=>navigator.clipboard&&navigator.clipboard.writeText(`${marker.x}, ${marker.y||0}, ${marker.z}`);
-  actions.append(rename, remove, centre, copy);
-  const colourInput=document.createElement("input"); colourInput.type="color"; colourInput.value=marker.colour;
-  colourInput.oninput=()=>{const next=[...state.markers];next[index]={...marker,colour:colourInput.value};if(saveMarkers(next)){renderMarkers();scheduleDraw();}};
-  $("marker-colours").replaceChildren(colourInput);
-  $("object-data").append(title, detail, actions);
-  scheduleDraw();
+    ctx.stroke(); ctx.lineWidth = 1;
+  }
+  if (state.pick?.type === "marker" && !$("opt-markers").checked) return;
+  const position = pickPosition();
+  if (!position) return;
+  const [px, py] = worldToScreen(position[0], position[1]);
+  ctx.strokeStyle = "rgba(0,12,20,0.86)"; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.arc(px, py, 8, 0, Math.PI * 2); ctx.stroke();
+  ctx.strokeStyle = ACCENT; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(px, py, 8, 0, Math.PI * 2); ctx.stroke();
+  ctx.strokeStyle = "#000000"; ctx.lineWidth = 3; ctx.beginPath();
+  ctx.moveTo(px - 4, py); ctx.lineTo(px + 4, py);
+  ctx.moveTo(px, py - 4); ctx.lineTo(px, py + 4); ctx.stroke();
+  ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 1; ctx.beginPath();
+  ctx.moveTo(px - 4, py); ctx.lineTo(px + 4, py);
+  ctx.moveTo(px, py - 4); ctx.lineTo(px, py + 4); ctx.stroke();
 }
-
-function renderMarkers(){ const list=$("marker-list"); if(!list)return; list.textContent=""; state.markers.forEach((m,i)=>{const b=document.createElement("button");b.type="button";b.textContent=`${m.name} (${Math.round(m.x)}, ${Math.round(m.z)})`;b.onclick=()=>{showMarker(i);state.center=[m.x,m.z];scheduleDraw();};list.append(b);}); }
-function saveView(){ try{localStorage.setItem("atlas-web-view",JSON.stringify({layer:state.layer,center:state.center,scale:state.scale,visible:[...state.visible],resolution:$("layer-resolution").value}));}catch{} }
-function entityName(entity) {
-  const type = state.meta.types[entity];
-  return type ? (type.name || type.tech || type.id) : `Entity ${entity}`;
+function saveView() {
+  if (!state.meta) return;
+  try {
+    localStorage.setItem(VIEW_STORAGE_KEY, JSON.stringify({
+      layer: state.layer, center: state.center, zoom: state.zoom,
+      visible: [...state.visible], resolution: $("layer-resolution").value,
+    }));
+  } catch {}
 }
-
-function renderObjectList() {
-  const query = $("search").value.trim().toLowerCase();
-  const rows = [...state.byEntity.entries()]
-    .map(([entity, indices]) => ({ entity, count: indices.length, name: entityName(entity) }))
-    .filter((row) => { const t=state.meta.types[row.entity]||{}; return !query || [row.name,t.tech,t.prefab,t.id].join(" ").toLowerCase().includes(query); })
-    .sort((a, b) => a.name.localeCompare(b.name))
-    .slice(0, 2000);
-  $("match-count").textContent = `${rows.length} matching types`;
-  const list = $("object-list");
+function renderMarkers() {
+  const list = $("marker-list");
   list.textContent = "";
-  for (const row of rows) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "object-row" + (row.entity === state.selectedEntity ? " selected" : "");
+  state.markers.forEach((marker, index) => {
+    const row = document.createElement("div");
+    row.className = "marker-row" +
+      (state.pick?.type === "marker" && state.pick.index === index ? " selected" : "");
     const dot = document.createElement("span");
-    dot.className = "dot"; dot.style.background = colour(row.entity);
-    const name = document.createElement("span");
-    name.className = "name"; name.textContent = row.name; name.title = row.name;
-    const count = document.createElement("span");
-    count.className = "count"; count.textContent = `${row.count.toLocaleString()} placed, ${((state.meta.slot_counts||[])[row.entity]||0).toLocaleString()} slots`;
-    const toggle = document.createElement("input");
-    toggle.type = "checkbox";
-    toggle.checked = state.visible.has(row.entity);
-    toggle.title = "Show on map";
-    toggle.addEventListener("click", (event) => {
-      event.stopPropagation();
-      if (toggle.checked) state.visible.add(row.entity);
-      else state.visible.delete(row.entity);
+    dot.className = "marker-dot"; dot.style.background = marker.colour;
+    const name = document.createElement("button");
+    name.type = "button"; name.className = "marker-name";
+    name.textContent = marker.name; name.title = "Select";
+    name.addEventListener("click", () => selectMarker(index, false));
+    const show = document.createElement("button");
+    show.type = "button"; show.className = "marker-icon";
+    show.textContent = "◎"; show.title = "Show"; show.setAttribute("aria-label", `Show ${marker.name}`);
+    show.addEventListener("click", () => {
+      $("opt-markers").checked = true;
+      state.center = [marker.x, marker.z];
+      state.zoom = 5;
+      selectMarker(index, false);
       scheduleDraw();
     });
-    button.append(dot, name, count, toggle);
-    button.addEventListener("click", () => selectEntity(row.entity, true));
-    list.append(button);
-  }
+    const remove = document.createElement("button");
+    remove.type = "button"; remove.className = "marker-icon marker-remove";
+    remove.textContent = "×"; remove.title = "Remove";
+    remove.setAttribute("aria-label", `Remove ${marker.name}`);
+    remove.addEventListener("click", () => removeMarker(index));
+    row.append(dot, name, show, remove);
+    list.append(row);
+  });
+  const placing = $("add-marker");
+  placing.classList.toggle("active", state.placingMarker);
+  placing.setAttribute("aria-pressed", String(state.placingMarker));
 }
-
-async function selectEntity(entity, centre) {
-  if (!state.meta) return;
-  state.selectedEntity = entity;
-  state.selectedMarker = null;
-  state.selectedObject = null;
-  state.visible.add(entity);
-  renderObjectList();
-  const indices = state.byEntity.get(entity) || [];
-  const type = state.meta.types[entity] || {};
-  $("object-data").innerHTML = "";
-  const title = document.createElement("strong");
-  title.textContent = entityName(entity);
-  const onLayer = indices.filter(
-    (index) => inCurrentLayer(state.objects[index].layer));
-  const detail = document.createElement("div");
-  detail.textContent =
-    `${indices.length.toLocaleString()} placed, ` +
-    `${onLayer.length.toLocaleString()} on this layer` +
-    (type.tech ? `, ${type.tech}` : "") +
-    (type.prefab ? `, ${type.prefab}` : "");
-  $("object-data").append(title, detail);
-  if (centre && onLayer.length) {
-    const object = state.objects[onLayer[0]];
-    state.center = [object.x, object.z];
-    state.scale = Math.max(state.scale, 0.6);
-  }
-  if ($("opt-slots").checked) await loadSlots(entity);
-  if (state.selectedEntity === entity) scheduleDraw();
-}
-
-async function loadSlots(entity) {
-  // Load slots for every visible type, mirroring desktop multi-select.
-  const entities=[...state.visible];
-  if (entities.length>1) { state.slots=[]; for (const e of entities) { if(!state.slotsByEntity.has(e)) await loadSlotsFor(e); state.slots.push(...(state.slotsByEntity.get(e)||[])); } scheduleDraw(); return; }
-  return loadSlotsFor(entity);
-}
-async function fetchSlots(entity) {
-  if (state.slotsByEntity.has(entity)) return state.slotsByEntity.get(entity);
-  const response = await fetch(`api/slots?entity=${entity}`);
-  if (!response.ok) throw new Error(String(response.status));
-  const view = new DataView(await response.arrayBuffer());
-  if (view.byteLength % 20 !== 0) throw new Error("Truncated spawn slots");
-  const slots = [];
-  for (let offset = 0; offset + 20 <= view.byteLength; offset += 20) {
-    const slot = {
-      x: view.getFloat32(offset, true),
-      y: view.getFloat32(offset + 4, true),
-      z: view.getFloat32(offset + 8, true),
-      probability: view.getFloat32(offset + 12, true),
-      layer: view.getUint32(offset + 16, true),
-    };
-    if ([slot.x, slot.y, slot.z, slot.probability].every(Number.isFinite) &&
-        slot.layer < state.meta.layers.length) {
-      slots.push(slot);
-    }
-  }
-  state.slotsByEntity.set(entity, slots);
-  return slots;
-}
-async function loadSlotsFor(entity) {
-  const generation = ++slotsGeneration;
-  const current = () => generation === slotsGeneration &&
-    $("opt-slots").checked;
-  setStatus("Loading spawn slots…");
-  try {
-    const slots = await fetchSlots(entity);
-    if (!current()) return;
-    state.slots = slots;
-    setStatus(`${state.slots.length.toLocaleString()} spawn slots`);
-  } catch (error) {
-    if (!current()) return;
-    state.slots = [];
-    setStatus(`Spawn slots unavailable: ${error.message}`);
-  }
-}
-
-function showObject(index) {
-  const object = state.objects[index];
-  state.selectedObject = index;
-  state.selectedMarker = null;
-  state.selectedEntity = object.entity;
-  const depth = object.y >= 0
-    ? `Elevation - ${Math.round(object.y)}M`
-    : `Depth - ${Math.round(-object.y)}M`;
-  $("object-data").innerHTML = "";
-  const title = document.createElement("strong");
-  title.textContent = entityName(object.entity);
-  const detail = document.createElement("div");
-  detail.textContent =
-    `X ${object.x.toFixed(1)}, Z ${object.z.toFixed(1)}, ${depth}` +
-    (state.meta.sources[object.source] ? `, ${state.meta.sources[object.source]}` : "");
-  $("object-data").append(title, detail);
+function selectMarker(index, reveal = true) {
+  if (!state.markers[index]) return;
+  state.pick = { type: "marker", index };
+  state.inspectEntity = null;
+  if (reveal) $("markers-section").open = true;
+  renderMarkers();
+  renderObjectData();
   renderObjectList();
   scheduleDraw();
 }
+function removeMarker(index) {
+  const next = state.markers.filter((_, other) => other !== index);
+  if (!saveMarkers(next)) return;
+  if (state.pick?.type === "marker") {
+    if (state.pick.index === index) state.pick = null;
+    else if (state.pick.index > index) state.pick.index -= 1;
+  }
+  renderMarkers();
+  renderObjectData();
+  scheduleDraw();
+}
+function coordinatesText(position) {
+  return position.map((value) => value.toFixed(1)).join(" ");
+}
+function copyCoordinates(position) {
+  if (navigator.clipboard) navigator.clipboard.writeText(coordinatesText(position));
+}
+function element(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+function visitedCheckbox(key) {
+  const label = element("label");
+  const input = document.createElement("input");
+  input.type = "checkbox"; input.checked = state.visited.has(key);
+  input.addEventListener("change", () => {
+    if (input.checked) state.visited.add(key); else state.visited.delete(key);
+    saveVisited(); scheduleDraw();
+  });
+  label.append(input, document.createTextNode(" Visited / Collected"));
+  return label;
+}
+function copyButton(position) {
+  const button = element("button", "Copy Coordinates");
+  button.type = "button";
+  button.addEventListener("click", () => copyCoordinates(position));
+  return button;
+}
+async function loadEntityProperties(entity) {
+  if (state.entityProperties.has(entity)) return state.entityProperties.get(entity);
+  try {
+    const data = await fetchJson(`api/entity?entity=${entity}`);
+    const properties = data && typeof data.properties === "object" ? data.properties : {};
+    state.entityProperties.set(entity, properties);
+    return properties;
+  } catch {
+    state.entityProperties.set(entity, {});
+    return {};
+  }
+}
+function renderTechnicalDetails(container, entity) {
+  const details = element("details", undefined, "technical-details");
+  details.append(element("summary", "Technical Details"));
+  const body = element("div");
+  body.append(element("div", "Loading…", "note"));
+  details.append(body);
+  container.append(details);
+  loadEntityProperties(entity).then((properties) => {
+    if (!details.isConnected) return;
+    body.textContent = "";
+    const type = state.meta.types[entity];
+    const variants = state.meta.groups.find((group) => group.ids.includes(entity))?.ids || [entity];
+    if (variants.length > 1) {
+      const label = element("label", "Object variant ");
+      const select = document.createElement("select");
+      variants.forEach((variant, index) => {
+        const option = element("option", `Variant ${index + 1}`);
+        option.value = String(variant);
+        option.selected = variant === entity;
+        select.append(option);
+      });
+      select.addEventListener("change", () => {
+        state.inspectEntity = Number(select.value);
+        renderObjectData(); renderObjectList(); scheduleDraw();
+      });
+      label.append(select); body.append(label);
+    }
+    body.append(element("strong", entityName(entity)));
+    const pickupable = element("div", `Pickupable: ${type.pickupable}`);
+    pickupable.title = "The game's default for this object. Scripts, containment and inventory room can change whether pickup succeeds.";
+    body.append(pickupable);
+    const entries = Object.entries(properties)
+      .filter(([, value]) => typeof value !== "string" || value.trim() !== "");
+    if (!entries.length) body.append(element("div", "No additional properties.", "note"));
+    else {
+      const grid = element("div", undefined, "stat-grid");
+      for (const [key, value] of entries) {
+        let label = key;
+        if (key.includes("WaterParkCreatureData · ")) label = key.split(" · ").at(-1);
+        else label = key.replace("FleeOnDamage · ", "Escape, ")
+          .replace("DropTool · Bleeder damage", "Damage to attached bleeders");
+        const keyNode = element("div", label.replaceAll(" · ", ", "));
+        keyNode.title = key.replaceAll(" · ", ", ");
+        grid.append(keyNode, element("div", typeof value === "string" ? value : JSON.stringify(value)));
+      }
+      body.append(grid);
+    }
+    const site = state.sites.find((candidate) => candidate.prefab === type.prefab);
+    if (site?.properties) {
+      for (const [key, value] of Object.entries(site.properties)) {
+        body.append(element("div", `${key}: ${value}`));
+      }
+    }
+  });
+}
+function renderObjectData() {
+  const container = $("object-data");
+  container.textContent = "";
+  if (state.pick?.type === "marker") {
+    const index = state.pick.index;
+    const marker = state.markers[index];
+    if (!marker) { container.textContent = "Select a marker to inspect it."; return; }
+    container.append(element("h3", marker.name), element("span", "Marker", "badge"));
+    const nameRow = element("div", undefined, "marker-edit-row");
+    const nameInput = document.createElement("input");
+    nameInput.type = "text"; nameInput.value = marker.name; nameInput.maxLength = MAX_MARKER_NAME;
+    nameInput.setAttribute("aria-label", "Marker name");
+    nameInput.addEventListener("change", () => {
+      const renamed = validMarker({ ...marker, name: nameInput.value });
+      if (!renamed) { nameInput.value = marker.name; return; }
+      const next = [...state.markers]; next[index] = renamed;
+      if (saveMarkers(next)) { renderMarkers(); renderObjectData(); scheduleDraw(); }
+    });
+    nameRow.append(nameInput);
+    const colourLabel = element("label", "Colour ");
+    const colourInput = document.createElement("input");
+    colourInput.type = "color"; colourInput.value = marker.colour;
+    colourInput.addEventListener("input", () => {
+      const next = [...state.markers];
+      next[index] = { ...state.markers[index], colour: colourInput.value };
+      if (saveMarkers(next)) { renderMarkers(); scheduleDraw(); }
+    });
+    colourLabel.append(colourInput);
+    nameRow.append(colourLabel);
+    container.append(nameRow);
+    const coordinates = element("div", undefined, "coordinate-row");
+    const axes = [["X", "x"], ...(marker.y === null ? [] : [["Y", "y"]]), ["Z", "z"]];
+    for (const [labelText, axis] of axes) {
+      const label = element("label", `${labelText} `);
+      const input = document.createElement("input");
+      input.type = "number"; input.step = "1"; input.value = String(marker[axis]);
+      input.addEventListener("change", () => {
+        const value = Number(input.value);
+        if (!Number.isFinite(value)) { input.value = String(marker[axis]); return; }
+        const next = [...state.markers];
+        next[index] = { ...state.markers[index], [axis]: value };
+        if (saveMarkers(next)) { renderObjectData(); scheduleDraw(); }
+      });
+      label.append(input); coordinates.append(label);
+    }
+    container.append(coordinates);
+    container.append(element("div", `X ${marker.x.toFixed(1)}, Z ${marker.z.toFixed(1)}`));
+    const actions = element("div", undefined, "button-row");
+    actions.append(copyButton([marker.x, marker.y || 0, marker.z]));
+    const remove = element("button", "Remove", "danger");
+    remove.type = "button";
+    remove.addEventListener("click", () => removeMarker(index));
+    actions.append(remove);
+    container.append(actions);
+    return;
+  }
+  if (state.pick?.type === "site") {
+    const site = state.sites[state.pick.index];
+    if (!site) { container.textContent = "Select a marker to inspect it."; return; }
+    container.append(element("h3", site.name));
+    container.append(element("div",
+      `X ${site.position_xyz[0].toFixed(1)}, Y ${site.position_xyz[1].toFixed(1)}, Z ${site.position_xyz[2].toFixed(1)}`));
+    container.append(visitedCheckbox(siteVisitKey(site)), copyButton(site.position_xyz));
+    const details = element("details", undefined, "technical-details");
+    details.append(element("summary", "Technical Details"));
+    details.append(element("strong", site.name));
+    for (const [key, value] of Object.entries(site.properties || {})) {
+      details.append(element("div", `${key}: ${value}`));
+    }
+    container.append(details);
+    return;
+  }
+  if (!state.pick && state.inspectEntity === null) {
+    container.textContent = "Select a marker to inspect it.";
+    return;
+  }
+  if (state.pick?.type === "object") {
+    const object = state.objects[state.pick.index];
+    container.append(element("h3", entityName(object.entity)),
+      element("span", "Placed object", "badge"));
+    container.append(element("div",
+      `X ${object.x.toFixed(1)}, Y ${object.y.toFixed(1)}, Z ${object.z.toFixed(1)}`));
+    container.append(visitedCheckbox(`object:${state.pick.index}`),
+      copyButton([object.x, object.y, object.z]));
+  } else if (state.pick?.type === "slot") {
+    const slot = state.slots[state.pick.index];
+    container.append(element("h3", "Possible Spawn Slot"));
+    container.append(element("div",
+      state.meta.slot_biomes[String(slot.biome)] || String(slot.biome)));
+    const allowed = ["Small", "Medium", "Large", "Tall", "Creature"]
+      .filter((_, index) => slot.mask & (1 << index)).join(", ");
+    container.append(element("div", `Allowed types: ${allowed}, Density ${slot.density.toFixed(3)}`));
+    container.append(element("div",
+      `X ${slot.x.toFixed(1)}, Y ${slot.y.toFixed(1)}, Z ${slot.z.toFixed(1)}`));
+    container.append(visitedCheckbox(`slot:${state.pick.index}`),
+      copyButton([slot.x, slot.y, slot.z]));
+    container.append(element("hr"));
+    const heading = element("strong", "Possible contents");
+    heading.style.color = GOLD;
+    container.append(heading);
+    container.append(element("div",
+      "Weights below are source weight ÷ slot density, before normalisation and player-progress restrictions. These are possibilities, not guaranteed objects.",
+      "note"));
+    for (const candidate of slotCandidates(slot).filter((item) => slotEligible(item, slot))) {
+      const name = entityName(candidate.entity);
+      const quantity = candidate.count > 1 ? `${name} × ${candidate.count}` : name;
+      const button = element("button",
+        `${quantity}, weight ${(candidate.weight / slot.density).toFixed(4)}`);
+      button.type = "button";
+      if (state.inspectEntity === candidate.entity) button.classList.add("selected");
+      button.addEventListener("click", () => {
+        state.inspectEntity = candidate.entity;
+        renderObjectData(); renderObjectList(); scheduleDraw();
+      });
+      container.append(button);
+    }
+  } else if (state.inspectEntity !== null) {
+    container.append(element("h3", entityName(state.inspectEntity)));
+  }
+  if (state.inspectEntity !== null) renderTechnicalDetails(container, state.inspectEntity);
+  else if (state.pick?.type === "slot") {
+    const details = element("details", undefined, "technical-details");
+    details.append(element("summary", "Technical Details"),
+      element("div", "Select an object.", "note"));
+    container.append(details);
+  }
+}
 
-// Pointer interaction: drag to pan, wheel to zoom, click to select.
-// One primary pointer owns the drag; cancellation ends it cleanly
-// instead of leaving a stuck pan for the next move.
-let drag = null; const pointers=new Map(); let pinchDistance=0;
+const FILTER_HELP = {
+  Item: "An enabled root Pickupable component exists; scripts may currently prevent pickup.",
+  Pickupable: "The enabled root Pickupable component starts with isPickupable set to true.",
+  Scannable: "Has a matching entry in the game's scanner table. Unknown TechTypes are omitted.",
+  Interactive: "Has an enabled component implementing the game's hand interaction interface.",
+  Scenery: "Browsing classification from the game's prefab paths and extracted components.",
+  Technical: "Browsing classification from the game's prefab paths and extracted components.",
+};
+function renderFilters() {
+  const list = $("filter-list");
+  list.textContent = "";
+  for (const filter of state.meta.filters) {
+    const label = element("label");
+    label.title = FILTER_HELP[filter.key] ||
+      "Match this type in the object browser and biome inventory.";
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.checked = state.filters.has(filter.key);
+    input.addEventListener("change", () => {
+      if (input.checked) state.filters.add(filter.key);
+      else state.filters.delete(filter.key);
+      renderObjectList();
+      renderBiome();
+      scheduleDraw();
+    });
+    label.append(input, document.createTextNode(` ${filter.label}`));
+    list.append(label);
+  }
+}
+function filteredGroupRow(group) {
+  const ids = group.ids.filter(filterMatches);
+  if (!ids.length) return null;
+  let placed = group.placed, slots = group.slots;
+  if (ids.length !== group.ids.length) {
+    placed = ids.reduce((sum, entity) => sum + (state.byEntity.get(entity)?.length || 0), 0);
+    slots = 0;
+    for (const [key, count] of state.slotCountsByBiomeMask) {
+      const [biome, mask] = key.split(",").map(Number);
+      const candidates = state.meta.candidates[String(biome)] || [];
+      if (candidates.some((candidate) => ids.includes(candidate.entity) &&
+          (mask & (1 << candidate.slot)) !== 0)) slots += count;
+    }
+  }
+  return { name: group.name, ids, placed, slots };
+}
+function categoryElement({ label, colour, ids, rows, open, onToggle, scope }) {
+  const wrapper = element("div", undefined, "category");
+  const header = element("div", undefined, "category-header");
+  const toggle = element("button", open ? "▾" : "▸", "category-toggle");
+  toggle.type = "button";
+  toggle.setAttribute("aria-expanded", String(open));
+  toggle.setAttribute("aria-label", `${open ? "Collapse" : "Expand"} ${label}`);
+  const name = element("button", label, "category-name");
+  name.type = "button";
+  name.style.color = colour;
+  const hint = scope === "objects"
+    ? "Click name to expand or collapse; checkbox shows or hides the whole category"
+    : "Click name to expand or collapse; checkbox shows or hides the whole category";
+  name.title = `${label}\n${hint}`;
+  const checkbox = document.createElement("input");
+  checkbox.type = "checkbox";
+  checkbox.checked = ids.length > 0 && ids.every((id) => state.visible.has(id));
+  checkbox.title = hint;
+  checkbox.setAttribute("aria-label", `Show or hide ${label}`);
+  const toggleOpen = () => onToggle(!open);
+  toggle.addEventListener("click", toggleOpen);
+  name.addEventListener("click", toggleOpen);
+  checkbox.addEventListener("change", () => {
+    for (const id of ids) {
+      if (checkbox.checked) state.visible.add(id); else state.visible.delete(id);
+    }
+    renderObjectList(); renderBiome(); scheduleDraw();
+  });
+  header.append(toggle, name, checkbox);
+  wrapper.append(header);
+  if (open) {
+    const children = element("div", undefined, "category-children");
+    for (const row of rows) children.append(objectRowElement(row));
+    wrapper.append(children);
+  }
+  return wrapper;
+}
+function objectRowElement(row) {
+  const wrapper = element("div", undefined, "object-row");
+  const label = `${row.name} (${row.placed}/${row.slots})`;
+  const name = element("button", label, "object-name" +
+    (row.ids.includes(state.inspectEntity) ? " inspected" : ""));
+  name.type = "button";
+  name.title = `${label}\nClick name to inspect; checkbox shows or hides on the map`;
+  name.addEventListener("click", () => {
+    state.inspectEntity = row.ids[0];
+    renderObjectData(); renderObjectList(); renderBiome(); scheduleDraw();
+  });
+  const checkbox = document.createElement("input");
+  checkbox.type = "checkbox";
+  checkbox.checked = row.ids.length > 0 && row.ids.every((id) => state.visible.has(id));
+  checkbox.title = "Click name to inspect; checkbox shows or hides on the map";
+  checkbox.setAttribute("aria-label", `Show or hide ${row.name}`);
+  checkbox.addEventListener("change", () => {
+    state.inspectEntity = row.ids[0];
+    for (const id of row.ids) {
+      if (checkbox.checked) state.visible.add(id); else state.visible.delete(id);
+    }
+    renderObjectData(); renderObjectList(); renderBiome(); scheduleDraw();
+  });
+  wrapper.append(name, checkbox);
+  return wrapper;
+}
+function renderObjectList() {
+  if (!state.meta) return;
+  const query = $("search").value.trim().toLowerCase();
+  const searching = query.length > 0;
+  if (searching && state.searchSavedOpen === null) {
+    state.searchSavedOpen = new Map(state.categoryOpen);
+  }
+  if (!searching && state.searchSavedOpen !== null) {
+    state.categoryOpen = state.searchSavedOpen;
+    state.searchSavedOpen = null;
+  }
+  $("expand-objects").disabled = searching;
+  $("collapse-objects").disabled = searching;
+  const list = $("object-list");
+  list.textContent = "";
+  let matchingTypes = 0;
+  const groupsByKind = new Map();
+  for (const group of state.meta.groups) {
+    if (!groupsByKind.has(group.kind_index)) groupsByKind.set(group.kind_index, []);
+    groupsByKind.get(group.kind_index).push(group);
+  }
+  state.meta.categories.forEach((category, kindIndex) => {
+    const groups = (groupsByKind.get(kindIndex) || [])
+      .filter((group) => group.ids.some(filterMatches) &&
+        (!searching || group.search.includes(query)));
+    if (!groups.length) return;
+    matchingTypes += groups.length;
+    const rows = groups.map(filteredGroupRow).filter(Boolean);
+    const ids = [...new Set((groupsByKind.get(kindIndex) || [])
+      .flatMap((group) => group.ids).filter(filterMatches))];
+    const open = searching ? true : Boolean(state.categoryOpen.get(category.label));
+    list.append(categoryElement({
+      label: category.label,
+      colour: category.colour,
+      ids,
+      rows,
+      open,
+      scope: "objects",
+      onToggle: (next) => {
+        if (searching) return;
+        state.categoryOpen.set(category.label, next);
+        renderObjectList();
+      },
+    }));
+  });
+  $("match-count").textContent = `${matchingTypes.toLocaleString()} matching object types`;
+}
+function renderBiome() {
+  const container = $("biome-data");
+  container.textContent = "";
+  if (!state.selectedBiome) {
+    container.className = "note";
+    container.textContent = "Select a biome.";
+    return;
+  }
+  container.className = "";
+  const layer = state.meta.layers[layerIndex()];
+  const heading = element("strong", state.selectedBiome.name);
+  heading.style.color = layer.region_colours[state.selectedBiome.region] || ACCENT;
+  container.append(heading);
+  const categories = [...state.selectedBiome.categories]
+    .sort((a, b) => state.meta.categories.findIndex((c) => c.label === a.kind) -
+      state.meta.categories.findIndex((c) => c.label === b.kind));
+  for (const category of categories) {
+    const rows = category.rows
+      .filter((row) => row.ids.some(filterMatches))
+      .map((row) => ({
+        name: row.name,
+        ids: row.ids.filter(filterMatches),
+        placed: row.placed,
+        slots: row.slots,
+      }));
+    if (!rows.length) continue;
+    const ids = [...new Set(rows.flatMap((row) => row.ids))];
+    const open = state.biomeCategoryOpen.has(category.kind)
+      ? state.biomeCategoryOpen.get(category.kind)
+      : category.kind !== "Other / Scenery";
+    container.append(categoryElement({
+      label: category.kind,
+      colour: category.colour,
+      ids,
+      rows,
+      open,
+      scope: "biome",
+      onToggle: (next) => {
+        state.biomeCategoryOpen.set(category.kind, next);
+        renderBiome();
+      },
+    }));
+  }
+}
+function renderLegendAndColours() {
+  const colours = $("marker-colours");
+  colours.textContent = "";
+  for (const category of state.meta.categories) {
+    const row = element("div", category.label, "legend-row");
+    row.style.color = category.colour;
+    colours.append(row);
+  }
+  if (state.meta.lifepod_start) {
+    const row = element("div", "Lifepod 5 possible start area", "legend-row");
+    row.style.color = "#da7a9e";
+    colours.append(row);
+  }
+  colours.append(element("div",
+    "Dots = placement, Small squares = possible slot, Grey = visited", "note"));
+  renderBiomeLegend();
+}
+function renderBiomeLegend() {
+  const legend = $("biome-legend");
+  legend.textContent = "";
+  const layer = state.meta.layers[layerIndex()];
+  layer.regions.forEach((name, index) => {
+    const row = element("div", name, "legend-row");
+    row.style.color = layer.region_colours[index] || ACCENT;
+    legend.append(row);
+  });
+}
+async function selectBiomeAt(x, z) {
+  const generation = ++biomeGeneration;
+  const layer = state.layer;
+  const onlyCurrent = $("opt-current-layer").checked ? 1 : 0;
+  try {
+    const point = await fetchJson(
+      `api/point?x=${x.toFixed(1)}&z=${z.toFixed(1)}&layer=${encodeURIComponent(layer)}&only_current=${onlyCurrent}&inventory=1`);
+    if (generation !== biomeGeneration || layer !== state.layer) return null;
+    if (!point || typeof point.biome !== "string" ||
+        !Number.isInteger(point.region) || !Array.isArray(point.categories)) {
+      state.selectedBiome = null;
+      state.selectedBiomePoint = [x, z];
+    } else {
+      state.selectedBiome = {
+        name: point.biome, region: point.region, categories: point.categories,
+      };
+      state.selectedBiomePoint = [x, z];
+    }
+    renderBiome();
+    return point;
+  } catch {
+    if (generation === biomeGeneration) {
+      state.selectedBiome = null;
+      renderBiome();
+    }
+    return null;
+  }
+}
+function updateLayerControls() {
+  const index = layerIndex();
+  const sliderIndex = Math.min(5, Math.max(1, index));
+  $("layer-slider").value = String(sliderIndex);
+  $("layer-name").textContent = state.meta.layers[sliderIndex].name;
+  renderBiomeLegend();
+}
+async function setLayer(id) {
+  if (!state.meta.layers.some((layer) => layer.id === id)) return;
+  state.layer = id;
+  updateLayerControls();
+  state.pick = null;
+  state.selectedBiome = null;
+  state.selectedBiomePoint = null;
+  renderObjectData();
+  renderBiome();
+  renderMarkers();
+  await loadLayerImage();
+  scheduleDraw();
+}
+function updateAllSlotsControl() {
+  const enabled = $("opt-slots").checked;
+  const input = $("opt-all-slots");
+  input.disabled = !enabled;
+  $("all-slots-row").title = enabled ? "" : "Enable Display Object Slots first.";
+}
+function updateGotoControls() {
+  const xText = $("goto-x").value.trim(), zText = $("goto-z").value.trim();
+  const valid = xText !== "" && zText !== "" &&
+    Number.isFinite(Number(xText)) && Number.isFinite(Number(zText));
+  const go = $("goto-button"), clear = $("goto-clear");
+  go.disabled = !valid;
+  go.title = valid ? "" : "Enter both coordinates first.";
+  clear.disabled = !state.gotoMarker;
+  clear.title = state.gotoMarker ? "" : "No marker is set. Use Go first.";
+}
+function goTo() {
+  const xText = $("goto-x").value.trim(), zText = $("goto-z").value.trim();
+  const x = Number(xText), z = Number(zText);
+  if (xText === "" || zText === "" || !Number.isFinite(x) || !Number.isFinite(z)) return;
+  state.center = [x, z];
+  state.gotoMarker = [x, z];
+  state.zoom = 5;
+  updateGotoControls();
+  scheduleDraw();
+}
+
+let drag = null;
+const pointers = new Map();
+let pinchDistance = 0;
 canvas.addEventListener("pointerdown", (event) => {
-  pointers.set(event.pointerId,[event.clientX,event.clientY]);
-  if (pointers.size===2){const p=[...pointers.values()];pinchDistance=Math.hypot(p[0][0]-p[1][0],p[0][1]-p[1][1]);drag=null;return;}
+  pointers.set(event.pointerId, [event.clientX, event.clientY]);
+  if (pointers.size === 2) {
+    const points = [...pointers.values()];
+    pinchDistance = Math.hypot(points[0][0] - points[1][0], points[0][1] - points[1][1]);
+    drag = null;
+    return;
+  }
   if (drag || event.button !== 0 || !event.isPrimary) return;
   drag = { id: event.pointerId, x: event.clientX, y: event.clientY, moved: false };
-  try {
-    canvas.setPointerCapture(event.pointerId);
-  } catch { /* pointer already gone; pointercancel will clear the drag */ }
+  try { canvas.setPointerCapture(event.pointerId); } catch {}
 });
 canvas.addEventListener("pointermove", (event) => {
-  if(pointers.has(event.pointerId))pointers.set(event.pointerId,[event.clientX,event.clientY]);
-  if(pointers.size===2){const p=[...pointers.values()];const d=Math.hypot(p[0][0]-p[1][0],p[0][1]-p[1][1]);if(pinchDistance>0)state.scale=Math.min(20,Math.max(0.02,state.scale*d/pinchDistance));pinchDistance=d;scheduleDraw();return;}
+  if (pointers.has(event.pointerId)) pointers.set(event.pointerId, [event.clientX, event.clientY]);
+  if (pointers.size === 2) {
+    const points = [...pointers.values()];
+    const distance = Math.hypot(points[0][0] - points[1][0], points[0][1] - points[1][1]);
+    if (pinchDistance > 0) {
+      state.zoom = Math.min(150, Math.max(0.4, state.zoom * distance / pinchDistance));
+    }
+    pinchDistance = distance;
+    scheduleDraw();
+    return;
+  }
   const rect = canvas.getBoundingClientRect();
-  const px = event.clientX - rect.left, py = event.clientY - rect.top;
-  const [x, z] = screenToWorld(px, py);
+  const [x, z] = screenToWorld(event.clientX - rect.left, event.clientY - rect.top);
   updateReadout(x, z);
   if (!drag || event.pointerId !== drag.id) return;
   const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
   if (Math.abs(dx) + Math.abs(dy) > 3) drag.moved = true;
   if (drag.moved) {
+    updateScale();
     state.center[0] -= dx / state.scale;
     state.center[1] += dy / state.scale;
     drag.x = event.clientX; drag.y = event.clientY;
     scheduleDraw();
   }
 });
-canvas.addEventListener("pointerup", (event) => {
+function nearestPick(px, py) {
+  updateScale();
+  const prefabs = selectedPrefabs();
+  let nearest = null;
+  const consider = (distanceSquared, pick, limit, tieWins = false) => {
+    if (distanceSquared < limit &&
+        (!nearest || distanceSquared < nearest.distance ||
+          tieWins && distanceSquared <= nearest.distance)) {
+      nearest = { distance: distanceSquared, pick };
+    }
+  };
+  for (const [index, site] of state.sites.entries()) {
+    if (!SITE_COLOURS[site.kind] || !siteEnabled(site, prefabs) ||
+        !exactLayer(site.layer)) continue;
+    const [sx, sy] = worldToScreen(site.position_xyz[0], site.position_xyz[2]);
+    consider((px - sx) ** 2 + (py - sy) ** 2, { type: "site", index }, 100);
+  }
+  const objectIndices = stableMarkers(visibleObjectIndices(),
+    (index) => [state.objects[index].x, state.objects[index].z]);
+  const slotIndices = stableMarkers(visibleSlotIndices(),
+    (index) => [state.slots[index].x, state.slots[index].z]);
+  for (const index of objectIndices) {
+    if (suppressedObjects.has(index)) continue;
+    const object = state.objects[index];
+    const [sx, sy] = worldToScreen(object.x, object.z);
+    consider((px - sx) ** 2 + (py - sy) ** 2, { type: "object", index }, 100);
+  }
+  for (const index of slotIndices) {
+    const slot = state.slots[index];
+    const [sx, sy] = worldToScreen(slot.x, slot.z);
+    consider((px - sx) ** 2 + (py - sy) ** 2, { type: "slot", index }, 100);
+  }
+  if ($("opt-markers").checked) {
+    state.markers.forEach((marker, index) => {
+      const [sx, sy] = worldToScreen(marker.x, marker.z);
+      const distance = Math.min((px - sx) ** 2 + (py - sy) ** 2,
+        (px - sx) ** 2 + (py - (sy - 10)) ** 2);
+      consider(distance, { type: "marker", index }, 144, true);
+    });
+  }
+  return nearest?.pick || null;
+}
+canvas.addEventListener("pointerup", async (event) => {
   pointers.delete(event.pointerId);
   if (!drag || event.pointerId !== drag.id) return;
   const wasDrag = drag.moved;
   drag = null;
   if (wasDrag || event.button !== 0) return;
   const rect = canvas.getBoundingClientRect();
-  const [x, z] = screenToWorld(event.clientX - rect.left, event.clientY - rect.top);
+  const px = event.clientX - rect.left, py = event.clientY - rect.top;
+  const [x, z] = screenToWorld(px, py);
   if (state.placingScanner) {
     state.placingScanner = false;
-    // Desktop places the scanner at the terrain height clicked.
-    fetchJson(`api/point?x=${x.toFixed(1)}&z=${z.toFixed(1)}&layer=${encodeURIComponent(state.layer)}`)
-      .catch(() => null)
-      .then((point) => {
-        state.scanners.push({ x, y: Number.isFinite(point?.height) ? point.height : 0, z, range: 0, speed: 0 });
-        $("opt-scanner").checked = true;
-        saveScanners(); renderScanners(); updateScannerCount(); scheduleDraw();
-      });
+    renderScanners();
+    const point = await fetchJson(
+      `api/point?x=${x.toFixed(1)}&z=${z.toFixed(1)}&layer=${encodeURIComponent(state.layer)}&only_current=${$("opt-current-layer").checked ? 1 : 0}`)
+      .catch(() => null);
+    state.scanners.push({
+      x, y: Number.isFinite(point?.height) ? point.height : 0, z, range: 0, speed: 0,
+    });
+    saveScanners(); renderScanners(); updateScannerCount(); scheduleDraw();
     return;
   }
   if (state.placingMarker) {
     state.placingMarker = false;
-    const name = prompt("Marker name", "Marker");
-    const marker = name === null ? null : validMarker({
-      name, x, z, colour: DEFAULT_MARKER_COLOUR,
-    });
-    if (!marker) {
-      setStatus("Marker not added");
-    } else if (state.markers.length >= MAX_MARKERS) {
+    if (state.markers.length >= MAX_MARKERS) {
       setStatus(`Marker limit reached (${MAX_MARKERS})`);
-    } else if (saveMarkers([...state.markers, marker])) {
-      setStatus("Marker added");
-      showMarker(state.markers.length - 1);
+      renderMarkers(); scheduleDraw();
       return;
     }
-    scheduleDraw();
+    const marker = validMarker({
+      name: `Marker ${state.markers.length + 1}`, x, z, colour: DEFAULT_MARKER_COLOUR,
+    });
+    if (marker && saveMarkers([...state.markers, marker])) {
+      selectMarker(state.markers.length - 1, true);
+    } else {
+      renderMarkers(); scheduleDraw();
+    }
     return;
   }
-  // Markers first: they are the way to rename or delete one.
-  if ($("opt-markers").checked) {
-    let bestMarker = null, bestMarkerDistance = 10 / state.scale;
-    state.markers.forEach((marker, index) => {
-      const distance = Math.hypot(marker.x - x, marker.z - z);
-      if (distance < bestMarkerDistance) {
-        bestMarker = index;
-        bestMarkerDistance = distance;
-      }
-    });
-    if (bestMarker !== null) {
-      showMarker(bestMarker);
-      return;
-    }
+  state.pick = nearestPick(px, py);
+  if (state.pick?.type === "object") {
+    state.inspectEntity = state.objects[state.pick.index].entity;
+  } else if (state.pick?.type === "marker" || state.pick?.type === "site") {
+    state.inspectEntity = null;
+    if (state.pick.type === "marker") $("markers-section").open = true;
   }
-  // Nearest visible object on this layer within a few pixels.
-  let best = null, bestDistance = 12 / state.scale;
-  if ($("opt-objects").checked) {
-    for (const entity of state.visible) {
-      for (const index of state.byEntity.get(entity) || []) {
-        const object = state.objects[index];
-        if (!inCurrentLayer(object.layer)) continue;
-        const distance = Math.hypot(object.x - x, object.z - z);
-        if (distance < bestDistance) { best = index; bestDistance = distance; }
-      }
-    }
-  }
-  if (best !== null) { showObject(best); return; }
-  if ($("opt-sites").checked) { let bs=null,bd=12/state.scale; for(const site of state.sites){if(!inCurrentLayer(site.layer))continue;const d=Math.hypot(site.position_xyz[0]-x,site.position_xyz[2]-z);if(d<bd){bs=site;bd=d;}} if(bs){$("object-data").textContent=`${bs.name}, ${bs.kind}, X ${bs.position_xyz[0].toFixed(1)}, Y ${bs.position_xyz[1].toFixed(1)}, Z ${bs.position_xyz[2].toFixed(1)}`;return;} }
-  if ($("opt-slots").checked) { let bs=null,bd=12/state.scale; for(const slot of state.slots){if(!inCurrentLayer(slot.layer))continue;const d=Math.hypot(slot.x-x,slot.z-z);if(d<bd){bs=slot;bd=d;}} if(bs){$("object-data").textContent=`Spawn slot, X ${bs.x.toFixed(1)}, Y ${bs.y.toFixed(1)}, Z ${bs.z.toFixed(1)}, probability ${(bs.probability*100).toFixed(1)}%`;return;} }
-  fetchJson(`api/point?x=${x.toFixed(1)}&z=${z.toFixed(1)}&layer=${encodeURIComponent(state.layer)}`).then(point=>{ $("biome-data").textContent = point.biome ? `${point.biome}, ${point.height===null?"":point.height>=0?`Elevation ${Math.round(point.height)}m`:`Depth ${Math.round(-point.height)}m`}` : "No biome here."; }).catch(()=>{});
+  renderMarkers();
+  renderObjectData();
+  renderObjectList();
+  await selectBiomeAt(x, z);
+  scheduleDraw();
 });
 for (const type of ["pointercancel", "lostpointercapture"]) {
   canvas.addEventListener(type, (event) => {
+    pointers.delete(event.pointerId);
     if (drag && event.pointerId === drag.id) drag = null;
   });
 }
@@ -967,24 +1527,19 @@ canvas.addEventListener("pointerleave", () => {
   if (drag) return;
   readoutGeneration += 1;
   clearTimeout(readoutTimer);
-  state.lastReadout = null;
-  $("readout").textContent = "X 0, Z 0";
+  $("readout").hidden = true;
 });
 canvas.addEventListener("wheel", (event) => {
   event.preventDefault();
   const rect = canvas.getBoundingClientRect();
   const px = event.clientX - rect.left, py = event.clientY - rect.top;
+  updateScale();
   const [beforeX, beforeZ] = screenToWorld(px, py);
-  // deltaY is in pixels, lines or pages depending on deltaMode
-  // (line mode is what Firefox reports for a wheel notch), and a
-  // ctrl-wheel pinch reports small pixel deltas that need a
-  // stronger factor.
-  const unit = event.deltaMode === 1 ? 33
-    : event.deltaMode === 2 ? canvas.clientHeight
-    : 1;
+  const unit = event.deltaMode === 1 ? 33 : event.deltaMode === 2 ? canvas.clientHeight : 1;
   const delta = Math.max(-1000, Math.min(1000, event.deltaY * unit));
-  const speed = event.ctrlKey ? 0.01 : 0.0015;
-  state.scale = Math.min(20, Math.max(0.02, state.scale * Math.exp(-delta * speed)));
+  const speed = event.ctrlKey ? 0.01 : 0.002;
+  state.zoom = Math.min(150, Math.max(0.4, state.zoom * Math.exp(-delta * speed)));
+  updateScale();
   const [afterX, afterZ] = screenToWorld(px, py);
   state.center[0] += beforeX - afterX;
   state.center[1] += beforeZ - afterZ;
@@ -995,25 +1550,21 @@ let readoutTimer = null;
 function updateReadout(x, z) {
   const generation = ++readoutGeneration;
   const layer = state.layer;
-  state.lastReadout = [x, z];
-  $("readout").textContent = `X ${Math.round(x)}, Z ${Math.round(z)}`;
+  const readout = $("readout");
+  readout.hidden = false;
+  readout.textContent = `X ${Math.round(x)}, Z ${Math.round(z)}`;
   clearTimeout(readoutTimer);
   readoutTimer = setTimeout(async () => {
     try {
       const point = await fetchJson(
-        `api/point?x=${x.toFixed(1)}&z=${z.toFixed(1)}&layer=${encodeURIComponent(layer)}`);
-      if (generation !== readoutGeneration) return;
-      if (!point || (point.height !== null && !Number.isFinite(point.height)) ||
-          (point.biome !== null && typeof point.biome !== "string")) {
-        return;
-      }
+        `api/point?x=${x.toFixed(1)}&z=${z.toFixed(1)}&layer=${encodeURIComponent(layer)}&only_current=${$("opt-current-layer").checked ? 1 : 0}`);
+      if (generation !== readoutGeneration || layer !== state.layer) return;
+      if (!point || (point.height !== null && !Number.isFinite(point.height))) return;
       const depth = point.height === null ? "" :
-        point.height >= 0 ? `, Elevation - ${Math.round(point.height)}M`
-                          : `, Depth - ${Math.round(-point.height)}M`;
-      $("readout").textContent =
-        `X ${Math.round(x)}, Z ${Math.round(z)}${depth}` +
-        (point.biome ? `, ${point.biome}` : "");
-    } catch { /* readout keeps coordinates */ }
+        point.height > 0 ? `\nElevation - ${Math.round(point.height)}M`
+          : `\nDepth - ${Math.round(-point.height)}M`;
+      readout.textContent = `X ${Math.round(x)}, Z ${Math.round(z)}${depth}`;
+    } catch {}
   }, 160);
 }
 
@@ -1023,140 +1574,227 @@ async function init() {
     state.meta = validMeta(await fetchJson("api/meta.json"));
     $("game-title").textContent = `Atlas Map, ${state.meta.game}`;
     document.title = `Atlas Map, ${state.meta.game}`;
-    const layerSelect = $("layer");
-    for (const layer of state.meta.layers) {
-      const option = document.createElement("option");
-      option.value = layer.id;
-      option.textContent = layer.name;
-      layerSelect.append(option);
-    }
-    layerSelect.value = state.layer;
-    const [objectsBuffer, sites, overlays] = await Promise.all([
-      fetch("api/objects.bin").then((r) => {
-        if (!r.ok) throw new Error(`objects: ${r.status}`);
-        return r.arrayBuffer();
+    const [objectsBuffer, slotsBuffer, sites, overlays] = await Promise.all([
+      fetch("api/objects.bin").then((response) => {
+        if (!response.ok) throw new Error(`objects: ${response.status}`);
+        return response.arrayBuffer();
+      }),
+      fetch("api/slots.bin").then((response) => {
+        if (!response.ok) throw new Error(`slots: ${response.status}`);
+        return response.arrayBuffer();
       }),
       fetchJson("api/sites.json").catch(() => null),
       fetchJson("api/overlays.json").catch(() => null),
     ]);
-    const view = new DataView(objectsBuffer);
-    if (view.byteLength % 24 !== 0) throw new Error("Truncated objects");
-    for (let offset = 0; offset + 24 <= view.byteLength; offset += 24) {
+    const objectView = new DataView(objectsBuffer);
+    if (objectView.byteLength % 24 !== 0) throw new Error("Truncated objects");
+    for (let offset = 0; offset + 24 <= objectView.byteLength; offset += 24) {
       const object = {
-        x: view.getFloat32(offset, true),
-        y: view.getFloat32(offset + 4, true),
-        z: view.getFloat32(offset + 8, true),
-        entity: view.getUint32(offset + 12, true),
-        source: view.getUint32(offset + 16, true),
-        layer: view.getUint32(offset + 20, true),
+        x: objectView.getFloat32(offset, true),
+        y: objectView.getFloat32(offset + 4, true),
+        z: objectView.getFloat32(offset + 8, true),
+        entity: objectView.getUint32(offset + 12, true),
+        source: objectView.getUint32(offset + 16, true),
+        layer: objectView.getUint32(offset + 20, true),
       };
       if (![object.x, object.y, object.z].every(Number.isFinite) ||
           object.entity >= state.meta.types.length ||
           object.source >= state.meta.sources.length ||
-          object.layer >= state.meta.layers.length) {
-        continue;
-      }
+          object.layer >= state.meta.layers.length) continue;
       const index = state.objects.length;
       state.objects.push(object);
       if (!state.byEntity.has(object.entity)) state.byEntity.set(object.entity, []);
       state.byEntity.get(object.entity).push(index);
     }
-    state.sites = (sites && Array.isArray(sites.sites) ? sites.sites : [])
-      .filter(validSite);
-    renderObjectList(); renderMarkers(); applyOverlays(overlays);
-    const legend=$("biome-legend"); state.meta.biomes.forEach((b,i)=>{const d=document.createElement("div");const dot=document.createElement("span");dot.className="dot";dot.style.background=(state.meta.biome_colours||[])[i]||colour(i);dot.style.width="9px";dot.style.height="9px";dot.style.borderRadius="50%";d.append(dot,document.createTextNode(b));legend.append(d);});
-    fitMap();
-    try{const v=JSON.parse(localStorage.getItem("atlas-web-view")||"null"); if(v&&state.meta.layers.some(l=>l.id===v.layer)){state.layer=v.layer;$("layer").value=v.layer;if(Array.isArray(v.center))state.center=v.center;if(Number.isFinite(v.scale))state.scale=v.scale;if(Array.isArray(v.visible))state.visible=new Set(v.visible.filter(Number.isInteger));if(["1024","2048","4096"].includes(v.resolution))$("layer-resolution").value=v.resolution;renderObjectList();}}catch{}
+    const slotView = new DataView(slotsBuffer);
+    if (slotView.byteLength % 36 !== 0) throw new Error("Truncated spawn slots");
+    for (let offset = 0; offset + 36 <= slotView.byteLength; offset += 36) {
+      const slot = {
+        x: slotView.getFloat32(offset, true),
+        y: slotView.getFloat32(offset + 4, true),
+        z: slotView.getFloat32(offset + 8, true),
+        biome: slotView.getUint32(offset + 12, true),
+        mask: slotView.getUint32(offset + 16, true),
+        density: slotView.getFloat32(offset + 20, true),
+        source: slotView.getUint32(offset + 24, true),
+        layer: slotView.getUint32(offset + 28, true),
+        index: slotView.getUint32(offset + 32, true),
+      };
+      if ([slot.x, slot.y, slot.z, slot.density].every(Number.isFinite) &&
+          slot.source < state.meta.sources.length &&
+          slot.layer < state.meta.layers.length &&
+          slot.index === state.slots.length) state.slots.push(slot);
+    }
+    for (const slot of state.slots) {
+      if (slot.density <= 0) continue;
+      const key = `${slot.biome},${slot.mask}`;
+      state.slotCountsByBiomeMask.set(key,
+        (state.slotCountsByBiomeMask.get(key) || 0) + 1);
+    }
+    state.sites = (sites && Array.isArray(sites.sites) ? sites.sites : []).filter(validSite);
+    const positionsByPrefab = new Map();
+    state.objects.forEach((object, index) => {
+      const prefab = state.meta.types[object.entity].prefab;
+      if (!positionsByPrefab.has(prefab)) positionsByPrefab.set(prefab, []);
+      positionsByPrefab.get(prefab).push(index);
+    });
+    for (const site of state.sites) {
+      if (site.id?.startsWith("object:")) {
+        const index = Number(site.id.slice("object:".length));
+        if (Number.isInteger(index) && state.objects[index]) {
+          site.linkedObject = index;
+          site.visitKey = site.id;
+          state.siteLinkedObjects.add(index);
+        }
+        continue;
+      }
+      const linked = (positionsByPrefab.get(site.prefab) || []).find((index) => {
+        const object = state.objects[index];
+        return Math.abs(object.x - site.position_xyz[0]) < 0.02 &&
+          Math.abs(object.y - site.position_xyz[1]) < 0.02 &&
+          Math.abs(object.z - site.position_xyz[2]) < 0.02;
+      });
+      if (linked !== undefined) {
+        site.linkedObject = linked;
+        site.visitKey = `object:${linked}`;
+        state.siteLinkedObjects.add(linked);
+      }
+    }
+    try {
+      const view = JSON.parse(localStorage.getItem(VIEW_STORAGE_KEY) || "null");
+      if (view && state.meta.layers.some((layer) => layer.id === view.layer)) {
+        state.layer = view.layer === "land" ? "surface" : view.layer;
+        if (Array.isArray(view.center) && view.center.every(Number.isFinite)) {
+          state.center = view.center;
+        }
+        if (Number.isFinite(view.zoom)) {
+          state.zoom = Math.min(150, Math.max(0.4, view.zoom));
+        } else if (Number.isFinite(view.scale) && canvas.clientWidth && canvas.clientHeight) {
+          const base = Math.min(canvas.clientWidth, canvas.clientHeight) / state.meta.world_size;
+          state.zoom = Math.min(150, Math.max(0.4, view.scale / base));
+        }
+        if (Array.isArray(view.visible)) {
+          state.visible = new Set(view.visible.filter((entity) =>
+            Number.isInteger(entity) && entity >= 0 && entity < state.meta.types.length));
+        }
+        if (["1024", "2048", "4096"].includes(view.resolution)) {
+          $("layer-resolution").value = view.resolution;
+        }
+      }
+    } catch {}
+    updateLayerControls();
+    updateAllSlotsControl();
+    updateGotoControls();
+    renderFilters();
+    renderObjectList();
+    renderMarkers();
+    renderBiome();
+    renderObjectData();
+    renderLegendAndColours();
+    applyOverlays(overlays);
     if (await loadLayerImage()) {
-      setStatus(
-        `${state.objects.length.toLocaleString()} objects, ` +
+      setStatus(`${state.objects.length.toLocaleString()} objects, ` +
         `${state.sites.length.toLocaleString()} sites` +
         (sites ? "" : ", sites unavailable"));
     }
+    scheduleDraw();
   } catch (error) {
     setStatus(`Could not load map data: ${error.message}`);
   }
 }
 
-$("layer").addEventListener("change", (event) => {
-  state.layer = event.target.value;
-  $("layer-slider").value = state.meta.layers.findIndex(l=>l.id===state.layer);
-  $("layer-name").textContent = event.target.selectedOptions[0].textContent;
-  scheduleDraw();
-  if (state.lastReadout) updateReadout(state.lastReadout[0], state.lastReadout[1]);
-  loadLayerImage();
+$("layer-slider").addEventListener("input", (event) => {
+  const layer = state.meta?.layers[Number(event.target.value)];
+  if (layer) setLayer(layer.id);
 });
-for (const mode of ["biome", "depth"]) $(`mode-${mode}`).addEventListener("change", loadLayerImage);
-$("layer-resolution").addEventListener("change", loadLayerImage);
-$("layer-slider").addEventListener("input", (e)=>{ const layer=state.meta.layers[Number(e.target.value)]; if(layer){$("layer").value=layer.id;$("layer").dispatchEvent(new Event("change"));} });
-$("toggle-explore").addEventListener("click",()=>{$("panel").classList.toggle("hidden");scheduleDraw();});
-$("toggle-info").addEventListener("click",()=>{$("info-panel").classList.toggle("hidden");$("info-panel").classList.toggle("shown");scheduleDraw();});
-$("clear-selection").addEventListener("click",()=>{state.visible.clear();state.selectedEntity=null;state.slots=[];renderObjectList();scheduleDraw();});
-$("goto-clear").addEventListener("click",()=>{state.gotoMarker=null;scheduleDraw();});
-for (const id of ["opt-borders", "opt-grid", "opt-objects", "opt-sites", "opt-markers", "opt-current-layer", "opt-group-dense"]) {
-  $(id).addEventListener("change", scheduleDraw);
+for (const id of ["mode-biome", "mode-depth", "layer-resolution", "opt-floating-island"]) {
+  $(id).addEventListener("change", loadLayerImage);
 }
-$("opt-slots").addEventListener("change", async (event) => {
-  if (event.target.checked && state.selectedEntity !== null) {
-    await loadSlots(state.selectedEntity);
-  } else if (!event.target.checked) {
-    slotsGeneration += 1;
-    setStatus("");
-  }
+$("toggle-explore").addEventListener("click", () => {
+  const panel = $("panel");
+  panel.classList.toggle("hidden");
+  $("toggle-explore").setAttribute("aria-pressed", String(!panel.classList.contains("hidden")));
   scheduleDraw();
+});
+$("toggle-info").addEventListener("click", () => {
+  const panel = $("info-panel");
+  if (window.innerWidth <= 900) panel.classList.toggle("shown");
+  else panel.classList.toggle("hidden");
+  const shown = window.innerWidth <= 900
+    ? panel.classList.contains("shown") : !panel.classList.contains("hidden");
+  $("toggle-info").setAttribute("aria-pressed", String(shown));
+  scheduleDraw();
+});
+$("clear-filters").addEventListener("click", () => {
+  state.filters.clear();
+  renderFilters(); renderObjectList(); renderBiome(); scheduleDraw();
+});
+$("clear-selection").addEventListener("click", () => {
+  state.visible.clear();
+  state.selectedBiome = null;
+  state.selectedBiomePoint = null;
+  state.pick = null;
+  state.inspectEntity = null;
+  renderObjectList(); renderBiome(); renderObjectData(); renderMarkers(); scheduleDraw();
+});
+$("expand-objects").addEventListener("click", () => {
+  for (const category of state.meta.categories) state.categoryOpen.set(category.label, true);
+  renderObjectList();
+});
+$("collapse-objects").addEventListener("click", () => {
+  for (const category of state.meta.categories) state.categoryOpen.set(category.label, false);
+  renderObjectList();
 });
 $("search").addEventListener("input", renderObjectList);
-$("fit").addEventListener("click", fitMap);
-function goTo() {
-  const x = Number($("goto-x").value), z = Number($("goto-z").value);
-  if (!Number.isFinite(x) || !Number.isFinite(z) || !state.meta) return;
-  const clamp = (value, origin) =>
-    Math.min(origin + state.meta.world_size, Math.max(origin, value));
-  state.center = [clamp(x, state.meta.origin[0]), clamp(z, state.meta.origin[2])];
-  state.scale = Math.max(state.scale, 0.8); state.gotoMarker=[...state.center];
-  scheduleDraw();
-}
-$("goto-button").addEventListener("click", goTo);
-for (const id of ["goto-x", "goto-z"]) {
-  $(id).addEventListener("keydown", (event) => { if (event.key === "Enter") goTo(); });
-}
-$("add-marker").addEventListener("click", () => {
-  if (state.placingScanner) {
-    state.placingScanner = false;
-    // Desktop places the scanner at the terrain height clicked.
-    fetchJson(`api/point?x=${x.toFixed(1)}&z=${z.toFixed(1)}&layer=${encodeURIComponent(state.layer)}`)
-      .catch(() => null)
-      .then((point) => {
-        state.scanners.push({ x, y: Number.isFinite(point?.height) ? point.height : 0, z, range: 0, speed: 0 });
-        $("opt-scanner").checked = true;
-        saveScanners(); renderScanners(); updateScannerCount(); scheduleDraw();
-      });
-    return;
-  }
-  if (state.placingMarker) {
-    state.placingMarker = false;
-    setStatus("");
-  } else if (state.markers.length >= MAX_MARKERS) {
-    setStatus(`Marker limit reached (${MAX_MARKERS})`);
-  } else {
-    state.placingMarker = true;
-    setStatus("Click the map to place the marker");
-  }
-});
-
-for (const id of ["opt-crater", "opt-radiation", "opt-explosion", "opt-treaders", "opt-grazing", "opt-lifepod", "opt-vehicle", "opt-aurora", "opt-scanner"]) {
+for (const id of ["opt-borders", "opt-grid", "opt-objects", "opt-markers",
+                  "opt-group-dense", "opt-crater", "opt-radiation",
+                  "opt-explosion", "opt-treaders", "opt-grazing",
+                  "opt-lifepod", "opt-vehicle", "opt-scanner"]) {
   $(id).addEventListener("change", () => {
     $("radiation-controls").hidden = !$("opt-radiation").checked;
-    $("aurora-controls").hidden = !$("opt-aurora").checked;
     scheduleDraw();
   });
 }
-$("opt-floating-island").addEventListener("change", loadLayerImage);
-$("radiation-radius").addEventListener("input", (event) => {
-  $("radiation-value").textContent = `${Math.round(event.target.value)} m`;
+$("opt-slots").addEventListener("change", () => {
+  updateAllSlotsControl();
   scheduleDraw();
 });
-for (const [id, key] of [["radiation-initial", "start_radius"], ["radiation-maximum", "max_radius"]]) {
+$("opt-all-slots").addEventListener("change", scheduleDraw);
+$("opt-current-layer").addEventListener("change", () => {
+  state.pick = null;
+  state.selectedBiome = null;
+  state.selectedBiomePoint = null;
+  renderObjectData(); renderMarkers(); renderBiome();
+  scheduleDraw();
+});
+$("opt-aurora").addEventListener("change", () => {
+  updateAuroraControls();
+  scheduleDraw();
+});
+$("goto-button").addEventListener("click", goTo);
+$("goto-clear").addEventListener("click", () => {
+  state.gotoMarker = null;
+  updateGotoControls();
+  scheduleDraw();
+});
+for (const id of ["goto-x", "goto-z"]) {
+  $(id).addEventListener("input", updateGotoControls);
+  $(id).addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !$("goto-button").disabled) goTo();
+  });
+}
+$("add-marker").addEventListener("click", () => {
+  state.placingMarker = !state.placingMarker;
+  if (state.placingMarker) $("opt-markers").checked = true;
+  renderMarkers();
+  scheduleDraw();
+});
+$("radiation-radius").addEventListener("input", (event) => {
+  $("radiation-value").textContent = `${Math.round(Number(event.target.value))} m`;
+  scheduleDraw();
+});
+for (const [id, key] of [["radiation-initial", "start_radius"],
+                         ["radiation-maximum", "max_radius"]]) {
   $(id).addEventListener("click", () => {
     const slider = $("radiation-radius");
     slider.value = String(state.overlays.hazards.radiation[key]);
@@ -1168,20 +1806,59 @@ $("radiation-cleared").addEventListener("click", () => {
   slider.value = "0";
   slider.dispatchEvent(new Event("input"));
 });
-$("aurora-before").addEventListener("click", () => { state.auroraExploded = false; scheduleDraw(); });
-$("aurora-after").addEventListener("click", () => { state.auroraExploded = true; scheduleDraw(); });
+$("aurora-before").addEventListener("click", () => {
+  state.auroraExploded = false; updateAuroraControls(); scheduleDraw();
+});
+$("aurora-after").addEventListener("click", () => {
+  state.auroraExploded = true; updateAuroraControls(); scheduleDraw();
+});
 $("place-scanner").addEventListener("click", () => {
-  state.placingScanner = !state.placingScanner;
-  setStatus(state.placingScanner ? "Click the map to place the scanner" : "");
+  state.placingScanner = true;
+  renderScanners();
+});
+$("cancel-scanner").addEventListener("click", () => {
+  state.placingScanner = false;
+  renderScanners();
 });
 $("remove-scanners").addEventListener("click", () => {
-  if (!confirm("Remove all scanners? This cannot be undone.")) return;
+  if (!confirm(`Remove all ${state.scanners.length} placed scanners? This cannot be undone.`)) return;
   state.scanners = [];
   saveScanners(); renderScanners(); updateScannerCount(); scheduleDraw();
 });
+function scannerTargetMatches(query) {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return state.scannerTargets;
+  return state.scannerTargets.filter((target) =>
+    target.name.toLowerCase().includes(needle) ||
+    target.tech.toLowerCase().includes(needle));
+}
+$("scanner-target").addEventListener("input", (event) => {
+  const matches = scannerTargetMatches(event.target.value);
+  $("scanner-target-count").textContent = `${matches.length.toLocaleString()} targets`;
+  const exact = state.scannerTargets.find((target) =>
+    target.name === event.target.value || target.tech === event.target.value);
+  state.scannerTarget = exact?.tech || "";
+  updateScannerCount(); scheduleDraw();
+});
+$("scanner-target").addEventListener("keydown", (event) => {
+  if (event.key !== "Enter") return;
+  const first = scannerTargetMatches(event.target.value)[0];
+  if (!first) return;
+  event.preventDefault();
+  event.target.value = first.name;
+  state.scannerTarget = first.tech;
+  $("scanner-target-count").textContent =
+    `${scannerTargetMatches(first.name).length.toLocaleString()} targets`;
+  updateScannerCount(); scheduleDraw();
+});
 $("scanner-target").addEventListener("change", (event) => {
-  state.scannerTarget = event.target.value.trim();
-  loadScannerSlots();
+  const exact = state.scannerTargets.find((target) =>
+    target.name === event.target.value || target.tech === event.target.value);
+  if (exact) {
+    event.target.value = exact.name;
+    state.scannerTarget = exact.tech;
+  }
+  updateScannerCount(); scheduleDraw();
 });
 window.addEventListener("resize", scheduleDraw);
 init();

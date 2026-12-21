@@ -276,7 +276,13 @@ def extract_events(dump, pda, language, tech_enum, output):
     pda_node = parse(current_pda["text"])
     for log in pda_node.child("log").array():
         key = log.get("key", "")
-        if key:
+        # Skip empty catalogue placeholders (test/deprecated keys
+        # with no message) unless a current goal table references
+        # them later, in which case record() creates them then.
+        if key and not (
+            re.match(r"(?i)(test|deprecated|unused|obsolete)[_\-]", key)
+            and not clean(lang.get(key, lang.get("EncyDesc_" + key, "")))
+        ):
             record(key, 0)
 
     def keys(node):
@@ -313,6 +319,21 @@ def extract_events(dump, pda, language, tech_enum, output):
         required = list(
             dict.fromkeys([*required, *keys(goal.child("preconditionGoals"))])
         )
+        # Self-preconditions are delayed self-execution, not a
+        # prerequisite connection; never publish a self-loop.
+        if key in required:
+            required = [r for r in required if r != key]
+            condition += (
+                " This goal must also have been triggered directly; "
+                "it then schedules this entry after the delay."
+            )
+        forbidden = [f for f in forbidden if f != key]
+        if extra.get("ordered_predecessors"):
+            extra["ordered_predecessors"] = [
+                predecessor
+                for predecessor in extra["ordered_predecessors"]
+                if predecessor != key
+            ]
         delay = goal.get("delay", 0)
         route = dict(
             kind=extra.pop("route_kind", "condition"),
