@@ -11,6 +11,12 @@ from pathlib import Path
 import xml.etree.ElementTree as ET
 
 # ---------- file tree ----------
+def _rel(root,path):
+    # Inventory paths are always POSIX-style so inventories taken on
+    # Windows and macOS/Linux compare equal (Windows str(Path) uses
+    # backslashes, which also broke the tools tests there).
+    return path.relative_to(root).as_posix()
+
 def file_tree(root, hashes=False):
     rows=[]
     for base, dirs, files in os.walk(root):
@@ -21,8 +27,8 @@ def file_tree(root, hashes=False):
             p=Path(base)/name
             try: st=p.lstat()
             except OSError as e:
-                rows.append({"path":str(p.relative_to(root)),"error":str(e)}); continue
-            row={"path":str(p.relative_to(root)),"size":st.st_size}
+                rows.append({"path":_rel(root,p),"error":str(e)}); continue
+            row={"path":_rel(root,p),"size":st.st_size}
             if hashes and p.is_file() and not p.is_symlink():
                 h=hashlib.sha256()
                 with p.open("rb") as f:
@@ -67,8 +73,8 @@ def find_catalogs(root):
     out=[]
     for p in sorted(root.rglob("catalog.*")):
         if p.is_file() and p.suffix.lower() in (".json",".bin",""):
-            try: out.append({"path":str(p.relative_to(root)),**catalog_names(p)})
-            except Exception as e: out.append({"path":str(p.relative_to(root)),"error":str(e)})
+            try: out.append({"path":_rel(root,p),**catalog_names(p)})
+            except Exception as e: out.append({"path":_rel(root,p),"error":str(e)})
     return out
 
 # ---------- .NET metadata (ECMA-335, names only) ----------
@@ -174,7 +180,7 @@ def managed_inventory(root):
         # Managed assemblies only; native DLLs have no CLI header and are skipped.
         try: info=dotnet_names(p)
         except Exception: continue
-        out.append({"path":str(p.relative_to(root)),**info})
+        out.append({"path":_rel(root,p),**info})
     return out
 
 # ---------- optional AssetStudio asset lists (names only) ----------
@@ -204,10 +210,10 @@ def assetstudio_names(root, dll, dotnet="dotnet", limit=None):
                             if name: names.append({"name":name,"type":el.get("Type") or el.get("type"),
                                                    "container":el.get("Container")})
                     except ET.ParseError: pass
-                results.append({"path":str(bundle.relative_to(root)),"returncode":proc.returncode,
+                results.append({"path":_rel(root,bundle),"returncode":proc.returncode,
                                 "assets":names,"stderr_tail":proc.stderr[-500:] if proc.returncode else ""})
             except Exception as e:
-                results.append({"path":str(bundle.relative_to(root)),"error":str(e)})
+                results.append({"path":_rel(root,bundle),"error":str(e)})
             print(f"AssetStudio {i+1}/{len(bundles)} {bundle.name}",file=sys.stderr)
     return results
 

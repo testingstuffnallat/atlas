@@ -13,6 +13,8 @@ class InventoryTests(unittest.TestCase):
             rows=inv.file_tree(root)
             self.assertEqual([r["path"] for r in rows],
                              ["StreamingAssets/aa/catalog.json","a.txt"])
+            # Paths are POSIX-style on every OS, including Windows.
+            self.assertTrue(all("\\" not in r["path"] for r in rows))
             self.assertNotIn("secret",json.dumps(rows))
             cats=inv.find_catalogs(root)
             self.assertEqual(cats[0]["internal_ids"][1],"Assets/UI/PDA.prefab")
