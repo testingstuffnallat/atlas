@@ -185,14 +185,41 @@ pub fn palette(theme: ThemeName, dark: bool) -> Palette {
 static CURRENT: std::sync::RwLock<Option<(ThemeName, bool, Palette)>> =
     std::sync::RwLock::new(None);
 static LIST_ENTRY: std::sync::RwLock<(bool, f32)> = std::sync::RwLock::new((false, 1.0));
+// Tests run in parallel in one process, so a test flipping the
+// process-global palette/list-entry options races every other test
+// reading them (a dark-theme test flipping the palette
+// mid-assertion made the light-theme test fail intermittently in
+// CI: left: Dark, right: Light). In test builds, setters write a
+// thread-local override instead, restoring per-test isolation;
+// production keeps the process-global behaviour workers need.
+#[cfg(test)]
+thread_local! {
+    static TEST_CURRENT: std::cell::Cell<Option<(ThemeName, bool, Palette)>> =
+        const { std::cell::Cell::new(None) };
+    static TEST_LIST_ENTRY: std::cell::Cell<Option<(bool, f32)>> =
+        const { std::cell::Cell::new(None) };
+}
 pub fn set_list_entry_options(wrap: bool, scale: f32) {
-    *LIST_ENTRY.write().unwrap() = (wrap, scale.clamp(0.75, 1.75));
+    let options = (wrap, scale.clamp(0.75, 1.75));
+    #[cfg(test)]
+    TEST_LIST_ENTRY.with(|cell| cell.set(Some(options)));
+    #[cfg(not(test))]
+    {
+        *LIST_ENTRY.write().unwrap() = options;
+    }
+}
+fn list_entry_options() -> (bool, f32) {
+    #[cfg(test)]
+    if let Some(options) = TEST_LIST_ENTRY.with(|cell| cell.get()) {
+        return options;
+    }
+    *LIST_ENTRY.read().unwrap()
 }
 pub fn list_entry_wrap() -> bool {
-    LIST_ENTRY.read().unwrap().0
+    list_entry_options().0
 }
 pub fn list_entry_scale() -> f32 {
-    LIST_ENTRY.read().unwrap().1
+    list_entry_options().1
 }
 /// Height for a list entry designed at `base`, honouring text size
 /// and the Appearance entry scale.
@@ -200,19 +227,28 @@ pub fn entry_height(ui: &egui::Ui, base: f32) -> f32 {
     scaled_height(ui, base) * list_entry_scale()
 }
 pub fn set_palette(theme: ThemeName, dark: bool) {
-    *CURRENT.write().unwrap() = Some((theme, dark, palette(theme, dark)));
+    let selected = (theme, dark, palette(theme, dark));
+    #[cfg(test)]
+    TEST_CURRENT.with(|cell| cell.set(Some(selected)));
+    #[cfg(not(test))]
+    {
+        *CURRENT.write().unwrap() = Some(selected);
+    }
+}
+fn selected_palette() -> Option<(ThemeName, bool, Palette)> {
+    #[cfg(test)]
+    if let Some(selected) = TEST_CURRENT.with(|cell| cell.get()) {
+        return Some(selected);
+    }
+    *CURRENT.read().unwrap()
 }
 pub fn current_theme() -> (ThemeName, bool) {
-    CURRENT
-        .read()
-        .unwrap()
+    selected_palette()
         .map(|(t, d, _)| (t, d))
         .unwrap_or((ThemeName::Atlas, true))
 }
 pub fn current_palette() -> Palette {
-    CURRENT
-        .read()
-        .unwrap()
+    selected_palette()
         .map(|(_, _, p)| p)
         .unwrap_or_else(|| palette(ThemeName::Atlas, true))
 }

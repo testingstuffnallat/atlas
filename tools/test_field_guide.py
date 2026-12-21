@@ -352,6 +352,47 @@ class FieldGuideTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "no food or garden"):
                 extract(root, root, root / "output.json")
 
+    def test_gas_pod_production_does_not_shadow_output_path(self):
+        # Regression: the GasoPod loop reused the name `output` for
+        # its produced tech, overwriting the destination path, so a
+        # real import crashed at the final write with
+        # "'NoneType' object has no attribute 'parent'".
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            code = root / "code"
+            code.mkdir()
+            (root / "encyclopedia-prefab-data.json").write_text(
+                json.dumps(
+                    {
+                        "by_tech": {
+                            "Fruit": {
+                                "scalars": {
+                                    "Eatable": {"foodValue": 10},
+                                    "GrowingPlant": {"growthDuration": 100},
+                                }
+                            },
+                            "GasPlant": {
+                                "scalars": {
+                                    "GasoPod": {
+                                        "minTimeBetweenPayloads": 5,
+                                        "scaredTriggerValue": 1,
+                                    }
+                                }
+                            },
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            result = extract(root, code, root / "output.json")
+            self.assertTrue((root / "output.json").is_file())
+            gas = next(
+                r
+                for r in result["resources"]
+                if r["tech"] == "GasPlant" and r["category"] != "unknown"
+            )
+            self.assertIsNone(gas["statistics"]["output_tech"])
+
     def test_missing_reference_data_reports_import_requirement(self):
         with tempfile.TemporaryDirectory() as temp:
             with self.assertRaisesRegex(ValueError, "Encyclopedia"):

@@ -147,12 +147,14 @@ fn blueprint_unlocks(event: &Value) -> Vec<(String, Option<i64>)> {
             .flatten()
             .filter_map(Value::as_str)
         {
-            for prefix in [
-                "Make blueprint available: ",
-                "Add scanner blueprint progress/unlockable: ",
+            for (prefix, mode) in [
+                ("Make blueprint available: ", 1),
+                ("Add scanner blueprint progress/unlockable: ", 0),
             ] {
                 if let Some(tech) = effect.strip_prefix(prefix) {
-                    let item = (tech.trim_end_matches('.').to_owned(), None);
+                    // Legacy effect text carries the localized name
+                    // and the mode in its prefix; keep both.
+                    let item = (tech.trim_end_matches('.').to_owned(), Some(mode));
                     if !out.contains(&item) {
                         out.push(item);
                     }
@@ -1080,6 +1082,10 @@ impl Dashboard {
             return;
         };
         for (tech, mode) in &snapshot.index.unlocks[event_index] {
+            // Legacy unlocks name the localized label; resolve it to
+            // the canonical tech so Open Blueprint lands on a real
+            // entry. An ambiguous label gets no button.
+            let resolved = rules.resolve_tech(tech);
             ui.horizontal(|ui| {
                 ui.add_space(indent + 18.);
                 ui.label(format!(
@@ -1089,10 +1095,12 @@ impl Dashboard {
                     } else {
                         "Blueprint progress:"
                     },
-                    rules.name(tech)
+                    resolved.as_deref().map(|t| rules.name(t)).unwrap_or(tech)
                 ));
-                if ui.small_button("Open Blueprint").clicked() {
-                    *action = Some(Action::Blueprint(tech.clone()));
+                if let Some(resolved) = resolved
+                    && ui.small_button("Open Blueprint").clicked()
+                {
+                    *action = Some(Action::Blueprint(resolved));
                 }
             });
         }
@@ -1275,6 +1283,19 @@ mod tests {
         assert_eq!(
             blueprint_unlocks(&data.events[0]),
             vec![("Seamoth".into(), Some(1))]
+        );
+        // Legacy effect text keeps its mode: make-available is a
+        // full unlock, scanner progress is progress.
+        let legacy = serde_json::json!({"effects":[
+            "Add scanner blueprint progress/unlockable: Mobile vehicle bay.",
+            "Make blueprint available: Ion battery."
+        ]});
+        assert_eq!(
+            blueprint_unlocks(&legacy),
+            vec![
+                ("Mobile vehicle bay".into(), Some(0)),
+                ("Ion battery".into(), Some(1))
+            ]
         );
     }
     #[test]

@@ -728,18 +728,22 @@ def extract(context, code, output, tech_data=None):
         gas = scalar(tech, "GasoPod")
         if not gas:
             continue
-        output = prefab_reference(tech, "GasoPod", "podPrefab") or prefab_reference(tech, "GasoPod", "podPrefabReference")
+        # Not `output`: that is the destination path for the whole
+        # extraction, and shadowing it here broke the final write.
+        gas_output = prefab_reference(
+            tech, "GasoPod", "podPrefab"
+        ) or prefab_reference(tech, "GasoPod", "podPrefabReference")
         production(
             tech,
             "Drops gas pods when startled.",
             dict(
-                output_tech=output,
+                output_tech=gas_output,
                 minimum_interval_seconds=number(gas.get("minTimeBetweenPayloads")),
                 scared_trigger_value=number(gas.get("scaredTriggerValue")),
             ),
             ["GasoPod"],
             [],
-            output,
+            gas_output,
             "Startled",
         )
     treader = code_text(code, "SeaTreaderSounds")

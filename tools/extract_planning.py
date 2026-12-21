@@ -139,6 +139,12 @@ def extract(evidence, dump, language, output, context=None):
             context_document = json.loads(events.read_text(encoding="utf-8-sig"))
             # Effect text embeds the localized item name; invert the
             # language table, dropping ambiguous localized names.
+            # Labels first: effect text was generated from the label,
+            # so a label must win over a same-named deprecated tech
+            # ("Bioreactor" is BaseBioReactor's label and also a
+            # deprecated tech id, which used to make it ambiguous
+            # and drop Lifepod 17's progress route). Tech self-names
+            # only fill keys no label claims.
             localized = {}
             ambiguous = set()
             for tech_name in enum.values():
@@ -146,9 +152,11 @@ def extract(evidence, dump, language, output, context=None):
                 if label in localized and localized[label] != tech_name:
                     ambiguous.add(label)
                 localized.setdefault(label, tech_name)
-                localized.setdefault(tech_name, tech_name)
             for label in ambiguous:
                 localized.pop(label, None)
+            for tech_name in enum.values():
+                if tech_name not in ambiguous:
+                    localized.setdefault(tech_name, tech_name)
             for event in context_document.get("events", []) if isinstance(context_document, dict) else []:
                 if not isinstance(event, dict) or not event.get("id"):
                     continue

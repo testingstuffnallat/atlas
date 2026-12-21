@@ -16,7 +16,7 @@ class PlanningExtractionTests(unittest.TestCase):
             evidence.mkdir()
             dump.mkdir()
             (evidence / "TechType.cs").write_text(
-                "Ore = 1,\nPart = 2,\nFragment = 3,\nFuel = 4,\n", encoding="utf-8"
+                "Ore = 1,\nPart = 2,\nFragment = 3,\nFuel = 4,\nLegacy = 5,\nBaseLegacy = 6,\nTwinA = 7,\nTwinB = 8,\n", encoding="utf-8"
             )
             (evidence / "MapRoomFunctionality.cs").write_text(
                 "scanRange = Mathf.Min(90f, 30f + count * 20f);\nscanInterval = Mathf.Max(2f, 12f - count * 3f);",
@@ -38,7 +38,7 @@ class PlanningExtractionTests(unittest.TestCase):
                 encoding="utf-8",
             )
             (root / "language.json").write_text(
-                '{"Part":"Test component"}', encoding="utf-8"
+                '{"Part":"Test component","Legacy":"Deprecated","BaseLegacy":"Legacy","TwinA":"Twin","TwinB":"Twin"}', encoding="utf-8"
             )
             (root / "overlay-sites.json").write_text(
                 json.dumps(
@@ -71,6 +71,8 @@ class PlanningExtractionTests(unittest.TestCase):
                                 "effects": [
                                     "Make blueprint available: Ore.",
                                     "Add scanner blueprint progress/unlockable: Test component.",
+                                    "Add scanner blueprint progress/unlockable: Legacy.",
+                                    "Add scanner blueprint progress/unlockable: Twin.",
                                 ],
                             }
                         ]
@@ -100,6 +102,15 @@ class PlanningExtractionTests(unittest.TestCase):
                 [{"kind": "event", "id": "Goal", "name": "Goal", "mode": 0}],
             )
             self.assertNotIn("Missing", result["blueprints"])
+            # A label shared with a deprecated tech id resolves to
+            # the labelled tech, not ambiguous; a label shared by
+            # two techs stays unmapped.
+            self.assertEqual(
+                [r for r in result["blueprints"]["BaseLegacy"] if r["kind"] == "event"],
+                [{"kind": "event", "id": "Goal", "name": "Goal", "mode": 0}],
+            )
+            self.assertNotIn("TwinA", result["blueprints"])
+            self.assertNotIn("TwinB", result["blueprints"])
             self.assertEqual(result["fuels"]["bioreactor"]["Fuel"], 123)
             self.assertIsNone(result["day"]["sunrise"])
             self.assertEqual(result["temperature"]["biomes"], {})

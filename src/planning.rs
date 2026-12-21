@@ -131,15 +131,12 @@ fn build(values: &[Arc<Value>], revisions: &[u64]) -> Result<Data, String> {
             data.schema_version,
             SUPPORTED_SCHEMA_VERSION,
         )?;
-        // Old imports could carry localized display names as blueprint
-        // targets; they can never be known techs and duplicate the
-        // canonical entry, so drop them when tech ids are present.
-        if !data.tech_ids.is_empty() {
-            data.blueprints
-                .retain(|tech, _| data.tech_ids.contains_key(tech));
-            data.default_blueprints
-                .retain(|tech| data.tech_ids.contains_key(tech));
-        }
+        // Old imports carried localized display names as blueprint
+        // targets. Those routes are often the only copy of an event
+        // unlock (Lifepod 17's blueprint progress), so remap them to
+        // the canonical tech instead of dropping them; only labels
+        // that are ambiguous or unknown are dropped.
+        data.remap_legacy_blueprints();
         // Construction grouping joins recipes at runtime; sections are
         // imported independently, so a missing recipes file just means
         // every blueprint falls into the Other group.
@@ -535,6 +532,66 @@ pub(crate) fn load_for_test(root: &Path) -> Arc<Data> {
 impl Data {
     pub fn name<'a>(&'a self, tech: &'a str) -> &'a str {
         self.names.get(tech).map(String::as_str).unwrap_or(tech)
+    }
+    /// Resolve a tech id or a legacy localized display name to the
+    /// canonical tech. A label shared by several techs is ambiguous
+    /// and resolves to nothing rather than guessing.
+    pub fn resolve_tech(&self, name: &str) -> Option<String> {
+        // A unique label wins over a same-named tech id: legacy
+        // effect text was generated from the label, and a deprecated
+        // tech can share its name with a current label ("Bioreactor"
+        // the deprecated tech vs BaseBioReactor's label).
+        let mut found: Option<&String> = None;
+        for (tech, label) in &self.names {
+            if label == name && self.tech_ids.contains_key(tech) {
+                if found.is_some_and(|existing| existing != tech) {
+                    return None;
+                }
+                found = Some(tech);
+            }
+        }
+        if let Some(tech) = found {
+            return Some(tech.clone());
+        }
+        self.tech_ids.contains_key(name).then(|| name.to_owned())
+    }
+    fn remap_legacy_blueprints(&mut self) {
+        if self.tech_ids.is_empty() {
+            return;
+        }
+        let legacy: Vec<String> = self
+            .blueprints
+            .keys()
+            .filter(|tech| self.resolve_tech(tech).as_deref() != Some(tech.as_str()))
+            .cloned()
+            .collect();
+        for label in legacy {
+            let routes = self.blueprints.remove(&label).unwrap_or_default();
+            if let Some(tech) = self.resolve_tech(&label) {
+                let existing = self.blueprints.entry(tech).or_default();
+                for route in routes {
+                    let duplicate = existing.iter().any(|other| {
+                        other.kind == route.kind
+                            && other.id == route.id
+                            && other.tech == route.tech
+                            && other.name == route.name
+                            && other.source == route.source
+                    });
+                    if !duplicate {
+                        existing.push(route);
+                    }
+                }
+            }
+        }
+        let mut defaults: Vec<String> = Vec::new();
+        for tech in std::mem::take(&mut self.default_blueprints) {
+            if let Some(resolved) = self.resolve_tech(&tech)
+                && !defaults.contains(&resolved)
+            {
+                defaults.push(resolved);
+            }
+        }
+        self.default_blueprints = defaults;
     }
     pub fn known(&self, save: Option<&Value>, tech: &str) -> bool {
         self.default_set.contains(tech)
@@ -2723,6 +2780,54 @@ mod tests {
             "Battery charger (ChargerB)"
         );
         assert_eq!(blueprint_label(&data, "ChargerA", false), "Battery charger");
+    }
+    #[test]
+    fn legacy_localized_blueprint_routes_remap_to_canonical_tech() {
+        // Old planning.json keyed event routes by localized name;
+        // dropping them hid Lifepod 17's blueprint progress.
+        let mut data: Data = serde_json::from_value(json!({
+            "tech_ids": {"Constructor": 1, "BaseBioReactor": 2, "Bioreactor": 3,
+                         "FiltrationMachine": 4, "BaseFiltrationMachine": 5},
+            "names": {"Constructor": "Mobile vehicle bay",
+                      "BaseBioReactor": "Bioreactor",
+                      "Bioreactor": "Deprecated",
+                      "FiltrationMachine": "Water filtration machine",
+                      "BaseFiltrationMachine": "Water filtration machine"},
+            "blueprints": {
+                "Constructor": [{"kind": "scan", "tech": "ConstructorFragment"}],
+                "Mobile vehicle bay": [{"kind": "event", "id": "LifepodSeaglide",
+                                        "name": "Lifepod 17 Crew Log"}],
+                "Bioreactor": [{"kind": "event", "id": "LifepodSeaglide",
+                                "name": "Lifepod 17 Crew Log"}],
+                "Water filtration machine": [{"kind": "event", "id": "Wreck",
+                                              "name": "Wreck log"}]
+            }
+        }))
+        .unwrap();
+        data.remap_legacy_blueprints();
+        data.build_indexes();
+        assert!(!data.blueprints.contains_key("Mobile vehicle bay"));
+        assert!(
+            data.blueprints["Constructor"]
+                .iter()
+                .any(|r| r.kind == "event" && r.id == "LifepodSeaglide")
+        );
+        assert!(
+            data.blueprints["BaseBioReactor"]
+                .iter()
+                .any(|r| r.kind == "event" && r.id == "LifepodSeaglide")
+        );
+        // Ambiguous label: dropped rather than guessed.
+        assert!(!data.blueprints.contains_key("Water filtration machine"));
+        assert_eq!(
+            data.resolve_tech("Mobile vehicle bay").as_deref(),
+            Some("Constructor")
+        );
+        assert_eq!(data.resolve_tech("Water filtration machine"), None);
+        assert_eq!(
+            data.resolve_tech("Constructor").as_deref(),
+            Some("Constructor")
+        );
     }
     #[test]
     fn temperature_scale_goes_negative_for_below_zero() {
