@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Atlas Map</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header id="toolbar">
+  <strong id="game-title">Atlas Map</strong>
+  <label>Layer
+    <select id="layer"></select>
+  </label>
+  <div class="segmented" role="group" aria-label="Map mode">
+    <button id="mode-biome" class="active" type="button">Biome Map</button>
+    <button id="mode-depth" type="button">Depth Map</button>
+  </div>
+  <button id="fit" type="button">Fit Map</button>
+  <button id="export" type="button">Export PNG</button>
+  <span id="status" role="status"></span>
+</header>
+<main>
+  <aside id="panel">
+    <section>
+      <h2>Map Options</h2>
+      <label><input type="checkbox" id="opt-borders" checked> Biome Borders</label>
+      <label><input type="checkbox" id="opt-grid"> Grid</label>
+      <label><input type="checkbox" id="opt-objects" checked> Objects</label>
+      <label><input type="checkbox" id="opt-slots"> Spawn Slots</label>
+      <label><input type="checkbox" id="opt-sites" checked> Sites</label>
+      <label><input type="checkbox" id="opt-markers" checked> Show Markers</label>
+      <p class="note">Local web map from imported data. No terrain textures, object models or save data.</p>
+    </section>
+    <section class="grow">
+      <h2>Objects</h2>
+      <input id="search" type="search" placeholder="Search objects" autocomplete="off">
+      <div id="object-list" role="listbox" aria-label="Object types"></div>
+    </section>
+    <section>
+      <h2>Object Data</h2>
+      <div id="object-data">Select an object or marker.</div>
+    </section>
+    <section id="goto">
+      <input id="goto-x" inputmode="decimal" placeholder="X">
+      <input id="goto-z" inputmode="decimal" placeholder="Z">
+      <button id="goto-button" type="button">Go To</button>
+      <button id="add-marker" type="button">Add Marker</button>
+    </section>
+  </aside>
+  <div id="map-wrap">
+    <canvas id="map"></canvas>
+    <div id="readout">X 0, Z 0</div>
+    <div id="compass" aria-hidden="true"><span class="n">N</span><span class="e">E</span><span class="s">S</span><span class="w">W</span></div>
+  </div>
+</main>
+<script src="app.js"></script>
+</body>
+</html>

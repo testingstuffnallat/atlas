@@ -57,6 +57,7 @@ mod storage;
 mod structures;
 mod terrain_colours;
 mod ui_polish;
+mod web_map;
 mod worker;
 use atlas_core::*;
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Stroke, Vec2};

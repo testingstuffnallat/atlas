@@ -180,6 +180,9 @@ pub(crate) struct DistributionApp {
     pub(crate) unfinished: Unfinished,
     pub(crate) debug: debug::Options,
     pub(crate) debug_status: String,
+    /// Running local web map server, started from Settings → Debug.
+    /// Dropping it (Stop, or closing Atlas) stops the server.
+    pub(crate) web_map: Option<crate::web_map::Server>,
     pub(crate) resource_monitor: debug_resources::ResourceMonitor,
     pub(crate) screen: AppScreen,
     pub(crate) setup: setup::Setup,
@@ -547,6 +550,7 @@ impl DistributionApp {
             unfinished,
             debug: debug::Options::load(&setup::app_dir()),
             debug_status: String::new(),
+            web_map: None,
             resource_monitor: debug_resources::ResourceMonitor::new(setup::app_dir()),
             screen: initial_screen,
             setup: setup::Setup::new(error.clone()),
@@ -1367,6 +1371,44 @@ impl DistributionApp {
                                     .changed();
                             }
                         });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Web Map")
+                                .on_hover_text("Serve the 2D map in your browser from the imported map data, on this computer only. No terrain textures, object models or save data.");
+                            if self.web_map.is_none() {
+                                if ui.button("Start Web Map").clicked() {
+                                    match crate::web_map::Server::start() {
+                                        Ok(server) => {
+                                            self.debug_status =
+                                                format!("Web map running at {}", server.url());
+                                            self.web_map = Some(server);
+                                        }
+                                        Err(error) => {
+                                            self.debug_status =
+                                                format!("Web map could not start: {error}");
+                                        }
+                                    }
+                                }
+                            } else {
+                                if ui.button("Stop Web Map").clicked() {
+                                    self.web_map = None;
+                                    self.debug_status = "Web map stopped.".into();
+                                }
+                                if ui.button("Open Web Map").clicked()
+                                    && let Some(server) = &self.web_map
+                                {
+                                    server.open_in_browser();
+                                }
+                                if ui.button("Copy Web Map URL").clicked()
+                                    && let Some(server) = &self.web_map
+                                {
+                                    ui.ctx().copy_text(server.url().to_owned());
+                                    self.debug_status = "Web map URL copied.".into();
+                                }
+                            }
+                        });
+                        if let Some(server) = &self.web_map {
+                            ui.weak(server.url());
+                        }
                         if ui.button("Copy Debug Summary").clicked() {
                             ui.ctx().copy_text(format!(
                                 "Atlas {}\nGame: {}\nResource Monitor: {}\nSmaller Export Sections: {}\nEncyclopedia Curve Previews: {}\nRuntime Log: {} ({})\nExport Progress View: {}\nMap Render Debug: {}\nApp folder: {}\nMap import: {}",
