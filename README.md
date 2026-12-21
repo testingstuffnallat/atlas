@@ -94,7 +94,7 @@ In a `data` subfolder of:
 - Windows: `%LOCALAPPDATA%\Atlas`
 - Linux: `~/.local/share/Atlas` (or your `XDG_DATA_HOME`)
 
-Settings can move this folder, but existing files are not moved for you.
+Settings can change this folder. The folder you choose then holds everything Atlas writes, imported data for both games, settings, logs, tools and import work, and nothing is written to the default folder above. Existing files are not moved for you, apart from an older imported dataset in the chosen folder being reorganised into its `data` subfolder.
 
 </details>
 

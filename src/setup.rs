@@ -19,12 +19,10 @@ use std::{
 };
 
 // Application identity is independent of the supported game.
-pub fn app_dir() -> PathBuf {
-    if let Some(path) =
-        std::env::var_os("ATLAS_HOME").or_else(|| std::env::var_os("ATLAS_DISTRIBUTION_HOME"))
-    {
-        return path.into();
-    }
+
+/// Platform default Atlas folder, before any custom data directory.
+/// On macOS this is `~/Library/Application Support/Atlas`.
+pub fn default_app_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     let base = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("APPDATA"))
@@ -54,6 +52,28 @@ pub fn app_dir() -> PathBuf {
     .clone()
 }
 
+/// The one Atlas root for this process: the custom data directory when
+/// one is set, otherwise the platform default. Every Atlas-owned file
+/// (settings, logs, tools, import work, imported data) lives under
+/// this root, so a custom directory receives all of them and nothing
+/// is written to the default folder. Frozen per process so changing
+/// the saved preference cannot redirect a running import or cache.
+pub fn app_dir() -> PathBuf {
+    if let Some(path) =
+        std::env::var_os("ATLAS_HOME").or_else(|| std::env::var_os("ATLAS_DISTRIBUTION_HOME"))
+    {
+        return path.into();
+    }
+    #[cfg(test)]
+    return default_app_dir();
+    #[cfg(not(test))]
+    {
+        static ROOT: OnceLock<PathBuf> = OnceLock::new();
+        ROOT.get_or_init(|| crate::storage::configured_root(&default_app_dir()))
+            .clone()
+    }
+}
+
 /// Rename only an unambiguous previous home. Never merge or overwrite an Atlas
 /// folder; if migration fails, retain access to the old data instead of losing it.
 fn migrate_home(base: &Path) -> PathBuf {
@@ -75,7 +95,7 @@ pub fn relocated_path(path: PathBuf) -> PathBuf {
     if path.exists() {
         return path;
     }
-    let home = app_dir();
+    let home = default_app_dir();
     if let Some(base) = home.parent()
         && let Ok(relative) = path.strip_prefix(base.join("Subnautica Atlas Distribution"))
     {
@@ -464,6 +484,9 @@ impl Setup {
                     root: resources(),
                     home: app_dir(),
                     data: crate::storage::data_dir(),
+                    scratch: app_dir()
+                        .join("import-work")
+                        .join(crate::game_profile::active().id()),
                     mode: self.mode.clone(),
                     cancel_file: self.cancel_file.clone(),
                     log_file: self.log_file.clone(),

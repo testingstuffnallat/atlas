@@ -89,6 +89,7 @@ pub(super) struct ImportOptions {
     pub(super) root: PathBuf,
     pub(super) home: PathBuf,
     pub(super) data: PathBuf,
+    pub(super) scratch: PathBuf,
     pub(super) mode: ImportMode,
     pub(super) cancel_file: PathBuf,
     pub(super) log_file: PathBuf,
@@ -97,6 +98,24 @@ pub(super) struct ImportOptions {
 /// Stable, discoverable home for the full timestamped import log:
 /// `<Atlas app folder>/atlas-import.log`, next to the tools/data folders
 /// rather than buried in the importer's scratch directory.
+/// Keep every child-process cache and temporary file inside the
+/// Atlas root: tool downloads, .NET/NuGet/pip caches and TMPDIR
+/// must not leak into the platform default folder or system temp
+/// when a custom data directory is set.
+fn root_env(command: &mut Command, home: &Path) {
+    let tmp = home.join("tmp");
+    let _ = std::fs::create_dir_all(&tmp);
+    command
+        .env("TMPDIR", &tmp)
+        .env("TEMP", &tmp)
+        .env("TMP", &tmp)
+        .env("XDG_CACHE_HOME", home.join("cache"))
+        .env("DOTNET_CLI_HOME", home.join("tools/dotnet-home"))
+        .env("NUGET_PACKAGES", home.join("tools/nuget"))
+        .env("PIP_CACHE_DIR", home.join("tools/pip-cache"))
+        .env("PYTHONDONTWRITEBYTECODE", "1");
+}
+
 pub(super) fn import_log_path(home: &Path) -> PathBuf {
     home.join("atlas-import.log")
 }
@@ -437,11 +456,14 @@ fn run_import_inner(
         && request.action == "delete"
     {
         let mut command = crate::process::command(&options.python);
+        root_env(&mut command, &options.home);
         command
             .arg("-u")
             .arg(&importer)
             .arg("--output")
             .arg(options.data.clone())
+            .arg("--scratch")
+            .arg(options.scratch.clone())
             .arg("--cancel-file")
             .arg(&cancel);
         profile_arguments(&mut command, request);
@@ -449,6 +471,7 @@ fn run_import_inner(
         return Ok(());
     }
     let mut command = crate::process::command(&options.python);
+    root_env(&mut command, &options.home);
     command
         .arg("-u")
         .arg(bootstrap)
@@ -490,6 +513,7 @@ fn run_import_inner(
         .and_then(|v| v.as_str())
         .unwrap_or(&options.python);
     let mut command = crate::process::command(python);
+    root_env(&mut command, &options.home);
     command
         .arg("-u")
         .arg(importer)
@@ -505,6 +529,8 @@ fn run_import_inner(
         .arg(options.game)
         .arg("--output")
         .arg(options.data.clone())
+        .arg("--scratch")
+        .arg(options.scratch.clone())
         .arg("--tool-config")
         .arg(config)
         .arg("--cancel-file")

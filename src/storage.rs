@@ -1,7 +1,14 @@
-//! Imported datasets can live on a separate disk; settings and tool runtimes stay
-//! in the application directory. Freeze the path for this process so changing the
-//! saved preference cannot redirect a running import or an already opened cache.
-//! Each game has its own frozen root; switching games selects that game's root.
+//! One Atlas root holds everything Atlas writes: imported data for
+//! both games, settings, logs, downloaded tools and import work.
+//! Choosing a custom data directory makes that folder the root, so
+//! nothing is written to the platform default folder (on macOS,
+//! `~/Library/Application Support/Atlas`) while it is set.
+//!
+//! The only file kept outside the root is a tiny pointer naming it,
+//! stored in the OS config location (macOS `~/Library/Preferences`,
+//! Windows `%APPDATA%`, Linux `$XDG_CONFIG_HOME`): without it Atlas
+//! could not find the custom folder on the next launch. Existing
+//! files are never moved when the root changes.
 use eframe::egui;
 use std::{
     path::{Path, PathBuf},
@@ -19,41 +26,145 @@ static CONFIG_ERROR: OnceLock<Option<String>> = OnceLock::new();
 pub fn config_error() -> Option<&'static str> {
     CONFIG_ERROR.get().and_then(|e| e.as_deref())
 }
-fn configured(home: &Path, game: crate::game_profile::Game) -> PathBuf {
-    let fallback = game.state_at(home).join("data");
-    let path = home.join(game.storage_file());
-    let Ok(bytes) = std::fs::read(&path) else {
-        return fallback;
-    };
+
+fn set_config_error(message: String) {
+    let _ = CONFIG_ERROR.set(Some(message));
+}
+
+/// Where the root pointer lives. Deliberately outside the default
+/// data folder so a custom root means no writes there at all.
+pub fn pointer_path() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("APPDATA")
+        .or_else(|| std::env::var_os("LOCALAPPDATA"))
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    #[cfg(target_os = "macos")]
+    let base = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Library/Preferences");
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir)
+                .join(".config")
+        });
+    base.join("Atlas/data-directory.json")
+}
+
+fn read_config(path: &Path) -> Option<PathBuf> {
+    let bytes = std::fs::read(path).ok()?;
     match serde_json::from_slice::<Config>(&bytes)
         .map(|c| crate::setup::relocated_path(c.data_directory))
     {
-        Ok(directory) if directory.is_absolute() => directory,
+        Ok(directory) if directory.is_absolute() => Some(directory),
         Ok(_) => {
-            let _ = CONFIG_ERROR.set(Some(format!(
+            set_config_error(format!(
                 "Saved data folder in {} is not an absolute path; using the default folder.",
                 path.display()
-            )));
-            fallback
+            ));
+            None
         }
         Err(error) => {
-            let _ = CONFIG_ERROR.set(Some(format!(
+            set_config_error(format!(
                 "Saved storage setting {} is unreadable ({error}); using the default data folder. Your imported data has not been deleted.",
                 path.display()
-            )));
-            fallback
+            ));
+            None
         }
     }
 }
+
+/// Custom roots chosen by older builds, which stored a per-game
+/// imported-data folder inside the default Atlas folder.
+fn legacy_roots(default: &Path) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for game in crate::game_profile::Game::ALL {
+        if let Some(directory) = read_config(&default.join(game.storage_file()))
+            && directory != game.state_at(default).join("data")
+            && !roots.contains(&directory)
+        {
+            roots.push(directory);
+        }
+    }
+    roots
+}
+
+/// Resolve the Atlas root: pointer first, then a single legacy
+/// per-game custom folder (adopted as the root, so its imported data
+/// stays put and everything else joins it), else the default.
+/// Two different legacy folders cannot both be the one root; that
+/// case keeps the default root and per-game data folders until the
+/// user chooses a folder again, which then applies to everything.
+#[cfg_attr(test, allow(dead_code))]
+pub fn configured_root(default: &Path) -> PathBuf {
+    configured_root_at(&pointer_path(), default)
+}
+
+fn configured_root_at(pointer: &Path, default: &Path) -> PathBuf {
+    if let Some(root) = read_config(pointer) {
+        return root;
+    }
+    let legacy = legacy_roots(default);
+    if legacy.len() == 1 {
+        let root = legacy.into_iter().next().unwrap();
+        // A legacy folder was the dataset itself; move that dataset
+        // into its subfolder inside the same folder so settings,
+        // tools and import work can live beside it without being
+        // mistaken for dataset files. Best effort: on failure the
+        // dataset stays readable where it was.
+        if let Err(error) = migrate_flat_dataset(&root) {
+            set_config_error(error);
+        }
+        return root;
+    }
+    default.to_owned()
+}
+
+fn manifest_game(directory: &Path) -> Option<crate::game_profile::Game> {
+    let bytes = std::fs::read(directory.join("manifest.json")).ok()?;
+    let value = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+    crate::game_profile::Game::from_legacy_id(value["game_id"].as_str()).ok()
+}
+
 pub fn data_dir() -> PathBuf {
     data_dir_for(crate::game_profile::active())
 }
-/// Import cache root for either game, not just the active one.
+/// Imported-data folder for either game, inside the Atlas root.
+/// A legacy flat data folder adopted as the root keeps its dataset
+/// at the root itself; every other layout uses `<state>/data`.
 pub fn data_dir_for(game: crate::game_profile::Game) -> PathBuf {
     static ROOTS: [OnceLock<PathBuf>; 2] = [OnceLock::new(), OnceLock::new()];
     ROOTS[game.index()]
-        .get_or_init(|| configured(&crate::setup::app_dir(), game))
+        .get_or_init(|| {
+            data_dir_at(
+                &crate::setup::app_dir(),
+                &crate::setup::default_app_dir(),
+                game,
+            )
+        })
         .clone()
+}
+
+fn data_dir_at(root: &Path, default: &Path, game: crate::game_profile::Game) -> PathBuf {
+    if root == default {
+        // No custom root (or two conflicting legacy folders): honour
+        // a legacy per-game custom data folder if one was saved.
+        if let Some(directory) = read_config(&default.join(game.storage_file())) {
+            return directory;
+        }
+        return game.state_at(default).join("data");
+    }
+    if manifest_game(root) == Some(game)
+        && manifest_game(&game.state_at(root).join("data")) != Some(game)
+    {
+        return root.to_owned();
+    }
+    game.state_at(root).join("data")
 }
 
 /// Operating systems and file managers drop hidden metadata into folders that
@@ -82,31 +193,123 @@ fn is_ignorable_metadata(name: &std::ffi::OsStr) -> bool {
         )
 }
 
-/// Check writability without touching imported files. Persist only after validation.
-fn save_location(home: &Path, directory: &Path) -> Result<(), String> {
+/// A folder Atlas already owns: a root from an earlier run, or a
+/// legacy flat imported-data folder.
+fn looks_like_atlas_root(directory: &Path) -> bool {
+    directory.join("manifest.json").is_file()
+        || directory.join("data/manifest.json").is_file()
+        || directory
+            .join("games/below-zero/data/manifest.json")
+            .is_file()
+        || (directory.join("appearance.json").is_file()
+            && directory.join("preferences.json").is_file())
+        || directory.join("tools/tool-config.json").is_file()
+}
+
+/// Move a legacy flat dataset (manifest at the root) into
+/// `<state>/data` inside the same folder. Only entries the manifest
+/// lists, plus the manifest and map profiles, are moved; anything
+/// else in the folder is left alone. No-op when there is no flat
+/// dataset or the subfolder already holds one.
+fn migrate_flat_dataset(root: &Path) -> Result<bool, String> {
+    let Some(game) = manifest_game(root) else {
+        return Ok(false);
+    };
+    let destination = game.state_at(root).join("data");
+    if destination.join("manifest.json").is_file() {
+        return Ok(false);
+    }
+    let bytes = std::fs::read(root.join("manifest.json")).map_err(|e| e.to_string())?;
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|e| format!("Invalid data manifest: {e}"))?;
+    let mut entries: Vec<String> = vec!["manifest.json".into(), "map-imports".into()];
+    if let Some(files) = manifest["files"].as_object() {
+        for relative in files.keys() {
+            if let Some(top) = relative.split('/').next()
+                && !top.is_empty()
+                && top != ".."
+                && !entries.iter().any(|e| e == top)
+            {
+                entries.push(top.to_owned());
+            }
+        }
+    }
+    // The destination's own ancestors (data, games/below-zero) must
+    // never be moved into themselves.
+    entries.retain(|entry| !destination.starts_with(root.join(entry)));
+    for entry in &entries {
+        if root.join(entry).exists() && destination.join(entry).exists() {
+            return Err(format!(
+                "Could not reorganise the existing dataset in {}: {} already exists in {}. Nothing was moved.",
+                root.display(),
+                entry,
+                destination.display()
+            ));
+        }
+    }
+    std::fs::create_dir_all(&destination).map_err(|e| e.to_string())?;
+    let mut moved: Vec<String> = Vec::new();
+    for entry in &entries {
+        let from = root.join(entry);
+        if from.exists() {
+            if let Err(error) = std::fs::rename(&from, destination.join(entry)) {
+                // Roll back what already moved, best effort.
+                for done in &moved {
+                    let _ = std::fs::rename(destination.join(done), root.join(done));
+                }
+                return Err(format!(
+                    "Could not reorganise the existing dataset in {}: {error}. Nothing was moved.",
+                    root.display()
+                ));
+            }
+            moved.push(entry.clone());
+        }
+    }
+    Ok(true)
+}
+
+fn validate_manifest_at(directory: &Path) -> Result<(), String> {
+    for candidate in [
+        directory.to_owned(),
+        directory.join("data"),
+        directory.join("games/below-zero/data"),
+    ] {
+        let path = candidate.join("manifest.json");
+        if path.is_file() {
+            let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+            let manifest: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("Invalid data manifest: {e}"))?;
+            // Either game's dataset may live in the root; only the
+            // game identity must be recognisable.
+            crate::game_profile::Game::from_legacy_id(manifest["game_id"].as_str())?;
+        }
+    }
+    Ok(())
+}
+
+/// Check writability without touching existing files. Persist only
+/// after validation. Choosing the default folder clears the pointer
+/// (and legacy per-game pointers) instead of writing one.
+fn save_location(pointer: &Path, default: &Path, directory: &Path) -> Result<(), String> {
     if !directory.is_absolute() {
         return Err("Choose an absolute folder path.".into());
     }
     std::fs::create_dir_all(directory).map_err(|e| format!("Cannot create data folder: {e}"))?;
     let directory = directory.canonicalize().map_err(|e| e.to_string())?;
     // Avoid selecting a game installation or an unrelated nonempty folder.
-    if !directory.join("manifest.json").is_file() {
+    if !looks_like_atlas_root(&directory) {
         for entry in std::fs::read_dir(&directory).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
             if !is_ignorable_metadata(&entry.file_name()) {
                 return Err(format!(
-                    "That folder is not empty: it contains {}. Choose an empty folder or an Atlas data folder containing manifest.json.",
+                    "That folder is not empty: it contains {}. Choose an empty folder or an existing Atlas folder.",
                     entry.file_name().to_string_lossy()
                 ));
             }
         }
     }
-    if directory.join("manifest.json").is_file() {
-        let bytes = std::fs::read(directory.join("manifest.json")).map_err(|e| e.to_string())?;
-        let manifest =
-            serde_json::from_slice(&bytes).map_err(|e| format!("Invalid data manifest: {e}"))?;
-        crate::game_profile::validate_manifest(&manifest, crate::game_profile::active())?;
-    }
+    validate_manifest_at(&directory)?;
+    migrate_flat_dataset(&directory)?;
     let probe = directory.join(format!(".atlas-write-check-{}", std::process::id()));
     let file = std::fs::OpenOptions::new()
         .write(true)
@@ -115,13 +318,26 @@ fn save_location(home: &Path, directory: &Path) -> Result<(), String> {
         .map_err(|e| format!("Data folder is not writable: {e}"))?;
     drop(file);
     std::fs::remove_file(probe).map_err(|e| e.to_string())?;
-    crate::persistence::write_json(
-        &home.join(crate::game_profile::active().storage_file()),
-        &Config {
-            data_directory: directory,
-        },
-    )
-    .map_err(|e| format!("Cannot save storage setting: {e}"))
+    let default_canonical = default
+        .canonicalize()
+        .unwrap_or_else(|_| default.to_owned());
+    if directory == default_canonical {
+        let _ = std::fs::remove_file(pointer);
+    } else {
+        crate::persistence::write_json(
+            pointer,
+            &Config {
+                data_directory: directory,
+            },
+        )
+        .map_err(|e| format!("Cannot save storage setting: {e}"))?;
+    }
+    // Legacy per-game pointers inside the default folder must not
+    // resurrect an old folder on the next launch.
+    for game in crate::game_profile::Game::ALL {
+        let _ = std::fs::remove_file(default.join(game.storage_file()));
+    }
+    Ok(())
 }
 
 pub struct Settings {
@@ -132,7 +348,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            path: data_dir().display().to_string(),
+            path: crate::setup::app_dir().display().to_string(),
             error: config_error().map(str::to_owned),
             picker: None,
         }
@@ -153,9 +369,12 @@ impl Settings {
                 .request_repaint_after(std::time::Duration::from_millis(100));
         }
         ui.label(
-            egui::RichText::new(format!("Current folder: {}", data_dir().display()))
-                .small()
-                .weak(),
+            egui::RichText::new(format!(
+                "Current folder: {}",
+                crate::setup::app_dir().display()
+            ))
+            .small()
+            .weak(),
         );
         ui.horizontal_wrapped(|ui| {
             let reserved = crate::ui_polish::button_width(ui, "Choose folder…")
@@ -175,13 +394,10 @@ impl Settings {
                 ));
             }
             if ui.button("Default").clicked() {
-                self.path = crate::game_profile::state_dir()
-                    .join("data")
-                    .display()
-                    .to_string();
+                self.path = crate::setup::default_app_dir().display().to_string();
             }
         });
-        ui.label(egui::RichText::new("Choose an empty folder or an existing Atlas data folder. Existing data is not moved.").small().weak());
+        ui.label(egui::RichText::new("Everything Atlas writes goes in this folder: imported data for both games, settings, logs, tools and import work. Choose an empty folder or an existing Atlas folder. Existing files are not moved.").small().weak());
         if busy {
             ui.label(
                 egui::RichText::new(
@@ -191,7 +407,7 @@ impl Settings {
                 .weak(),
             );
         }
-        let changed = Path::new(&self.path) != data_dir();
+        let changed = Path::new(&self.path) != crate::setup::app_dir();
         let use_folder = ui.add_enabled(
             !busy && changed && self.picker.is_none(),
             egui::Button::new("Use folder and restart"),
@@ -210,7 +426,11 @@ impl Settings {
                 .on_disabled_hover_text("A folder picker is already open.");
         }
         if use_folder.clicked() {
-            match save_location(&crate::setup::app_dir(), Path::new(&self.path)) {
+            match save_location(
+                &pointer_path(),
+                &crate::setup::default_app_dir(),
+                Path::new(&self.path),
+            ) {
                 Ok(()) => {
                     self.error = None;
                     return true;
@@ -228,59 +448,91 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game_profile::Game;
+
+    fn fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let temp =
+            std::env::temp_dir().join(format!("atlas-storage-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let default = temp.join("default");
+        let pointer = temp.join("config/Atlas/data-directory.json");
+        std::fs::create_dir_all(&default).unwrap();
+        (temp, default, pointer)
+    }
+
     #[test]
-    fn storage_selection_persists_without_moving_data() {
-        let temp = std::env::temp_dir().join(format!("atlas-storage-{}", std::process::id()));
-        let home = temp.join("home");
+    fn custom_root_holds_everything_and_pointer_lives_outside_default() {
+        let (temp, default, pointer) = fixture("root");
         let target = temp.join("external");
-        std::fs::create_dir_all(crate::game_profile::active().state_at(&home).join("data"))
-            .unwrap();
-        std::fs::write(home.join("data/original"), "unchanged").unwrap();
+        assert_eq!(configured_root_at(&pointer, &default), default);
+        save_location(&pointer, &default, &target).unwrap();
+        let root = target.canonicalize().unwrap();
+        assert_eq!(configured_root_at(&pointer, &default), root);
+        // Imported data for both games sits inside the one root.
         assert_eq!(
-            configured(&home, crate::game_profile::active()),
-            crate::game_profile::active().state_at(&home).join("data")
+            data_dir_at(&root, &default, Game::Subnautica),
+            root.join("data")
         );
-        save_location(&home, &target).unwrap();
         assert_eq!(
-            configured(&home, crate::game_profile::active()),
-            target.canonicalize().unwrap()
+            data_dir_at(&root, &default, Game::BelowZero),
+            root.join("games/below-zero/data")
         );
-        assert!(home.join("data/original").is_file());
-        assert!(save_location(&home, Path::new("relative")).is_err());
-        std::fs::write(target.join("unrelated"), "keep").unwrap();
-        assert!(save_location(&home, &target).is_err());
-        std::fs::write(target.join("manifest.json"), "{}").unwrap();
-        save_location(&home, &target).unwrap();
-        std::fs::write(target.join("manifest.json"), r#"{"game_id":"below-zero"}"#).unwrap();
-        assert!(save_location(&home, &target).is_err());
-        assert_eq!(
-            configured(&home, crate::game_profile::active()),
-            target.canonicalize().unwrap()
-        );
+        // Nothing was written into the default folder.
+        assert_eq!(std::fs::read_dir(&default).unwrap().count(), 0);
+        assert!(pointer.is_file());
+        // Choosing the default again clears the pointer.
+        save_location(&pointer, &default, &default).unwrap();
+        assert!(!pointer.exists());
+        assert_eq!(configured_root_at(&pointer, &default), default);
         std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]
-    fn folder_with_only_os_metadata_counts_as_empty() {
-        let temp =
-            std::env::temp_dir().join(format!("atlas-storage-metadata-{}", std::process::id()));
-        let home = temp.join("home");
+    fn legacy_flat_data_folder_is_adopted_as_root() {
+        let (temp, default, pointer) = fixture("legacy");
         let target = temp.join("external");
         std::fs::create_dir_all(&target).unwrap();
-        // Finder creates .DS_Store in folders that look empty; a stale
-        // write-check probe from an interrupted attempt must not block retry.
-        std::fs::write(target.join(".DS_Store"), "metadata").unwrap();
-        std::fs::write(target.join(".localized"), "").unwrap();
-        std::fs::write(target.join(".atlas-write-check-123"), "").unwrap();
-        save_location(&home, &target).unwrap();
+        std::fs::write(target.join("manifest.json"), r#"{"game_id":"subnautica"}"#).unwrap();
+        // Older build: per-game pointer inside the default folder.
+        crate::persistence::write_json(
+            &default.join(Game::Subnautica.storage_file()),
+            &Config {
+                data_directory: target.clone(),
+            },
+        )
+        .unwrap();
+        let root = configured_root_at(&pointer, &default);
+        assert_eq!(root, target);
+        // The flat dataset is reorganised into data/ inside the
+        // same folder; the other game gets its folder there too.
+        assert!(root.join("data/manifest.json").is_file());
         assert_eq!(
-            configured(&home, crate::game_profile::active()),
-            target.canonicalize().unwrap()
+            data_dir_at(&root, &default, Game::Subnautica),
+            root.join("data")
         );
-        // A real entry still blocks, and the error names it.
+        assert_eq!(
+            data_dir_at(&root, &default, Game::BelowZero),
+            root.join("games/below-zero/data")
+        );
+        // Re-choosing it writes the new pointer and removes the
+        // legacy pointer from the default folder.
+        save_location(&pointer, &default, &target).unwrap();
+        assert!(pointer.is_file());
+        assert!(!default.join(Game::Subnautica.storage_file()).exists());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn unrelated_nonempty_folder_is_rejected_by_name() {
+        let (temp, default, pointer) = fixture("reject");
+        let target = temp.join("external");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join(".DS_Store"), "metadata").unwrap();
+        save_location(&pointer, &default, &target).unwrap();
         std::fs::write(target.join("unrelated.txt"), "keep").unwrap();
-        let error = save_location(&home, &target).unwrap_err();
+        let error = save_location(&pointer, &default, &target).unwrap_err();
         assert!(error.contains("unrelated.txt"), "{error}");
+        assert!(save_location(&pointer, &default, Path::new("relative")).is_err());
         std::fs::remove_dir_all(temp).unwrap();
     }
 }

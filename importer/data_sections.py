@@ -803,7 +803,7 @@ def sweep_deferred(parent, logger=None, background=True):
     return found
 
 
-def activate_tree(ready, output, logger=None, defer=True):
+def activate_tree(ready, output, logger=None, defer=True, backup_root=None):
     """Swap a validated ready tree into place, all-or-nothing.
 
     Immutable map-imports profiles are renamed from the current
@@ -816,7 +816,12 @@ def activate_tree(ready, output, logger=None, defer=True):
     import uuid
 
     ready, output = Path(ready), Path(output)
-    fixed_backup = output.parent / (output.name + ".previous")
+    # Backups normally sit beside the output; a caller that must keep
+    # every file inside one root passes backup_root inside that root.
+    backup_dir = Path(backup_root) if backup_root is not None else output.parent
+    if backup_root is not None:
+        ensure_dir(backup_dir, parents=True, exist_ok=True)
+    fixed_backup = backup_dir / (output.name + ".previous")
     if not output.exists() and fixed_backup.exists():
         # A crashed activation left the dataset in the backup slot.
         fixed_backup.replace(output)
@@ -834,7 +839,7 @@ def activate_tree(ready, output, logger=None, defer=True):
             )
         profiles.replace(ready / "map-imports")
         moved_profiles = True
-    backup = output.parent / (output.name + ".previous-" + uuid.uuid4().hex[:8])
+    backup = backup_dir / (output.name + ".previous-" + uuid.uuid4().hex[:8])
     had_output = output.exists()
     if had_output:
         output.replace(backup)

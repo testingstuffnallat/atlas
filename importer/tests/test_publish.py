@@ -164,6 +164,27 @@ class ActivationTests(unittest.TestCase):
             sections.activate_tree(ready, root / "data", defer=False)
             self.assertEqual((root / "data/new.json").read_bytes(), b"new")
 
+    def test_backup_root_keeps_activation_inside_custom_folder(self):
+        # Dataset and import work both live inside the chosen
+        # folder; activation backups must not appear beside it.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "custom"
+            output = root / "data"
+            output.mkdir(parents=True)
+            (output / "old.json").write_bytes(b"old")
+            scratch = root / "import-work/subnautica"
+            ready = scratch / "data.ready-x"
+            ready.mkdir(parents=True)
+            (ready / "new.json").write_bytes(b"new")
+            sections.activate_tree(
+                ready, output, defer=False, backup_root=scratch
+            )
+            self.assertEqual((output / "new.json").read_bytes(), b"new")
+            self.assertEqual(
+                sorted(entry.name for entry in root.iterdir()),
+                ["data", "import-work"],
+            )
+
     def test_deferred_trash_is_swept(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

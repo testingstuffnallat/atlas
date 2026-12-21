@@ -20,7 +20,7 @@ python3 tools/event_reachability_audit.py "/path/to/SubnauticaZero" -o ~/Desktop
 Use the folder containing `Subnautica.app`/`Subnautica_Data`, the `.app`
 itself, or the data folder. The tool finds AssetStudioModCLI and
 SchemaProbe from Atlas's own tool config
-(`~/Library/Application Support/Atlas/tools/tool-config.json` on Mac)
+(`~/Library/Application Support/Atlas/tools/tool-config.json` on Mac, or `tools/tool-config.json` inside a custom data directory chosen in Settings)
 if you have run an Atlas import once. Otherwise pass them explicitly:
 
 ```sh

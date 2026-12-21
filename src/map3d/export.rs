@@ -475,8 +475,11 @@ impl Background {
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|e| e.to_string())?
             .as_nanos();
-        let directory =
-            std::env::temp_dir().join(format!("atlas-png-{}-{stamp}", std::process::id()));
+        // Export work stays inside the Atlas root, not system temp,
+        // so a custom data directory contains it too.
+        let parent = crate::setup::app_dir().join("export-work");
+        std::fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
+        let directory = parent.join(format!("atlas-png-{}-{stamp}", std::process::id()));
         create_private_export_directory(&directory)?;
         let spawn = (|| {
             let path = directory.join("request.json");

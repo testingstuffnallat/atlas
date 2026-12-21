@@ -1417,10 +1417,20 @@ class Importer:
         if self.output == self.game or self.game in self.output.parents:
             raise ValueError("Generated data must be outside the game directory")
         sections.ensure_dir(self.output.parent, parents=True, exist_ok=True)
-        self.scratch = self.output.parent / (
-            "map-import-work"
-            if getattr(args, "map_profile", None)
-            else self.output.name + ".import-work"
+        # Import work lives in the caller-provided scratch folder
+        # (inside the Atlas root) when given, so a custom data
+        # directory contains the work as well as the result. The
+        # sibling default keeps standalone importer runs unchanged.
+        scratch_arg = getattr(args, "scratch", None)
+        self.scratch = (
+            Path(scratch_arg).expanduser().resolve()
+            if scratch_arg
+            else self.output.parent
+            / (
+                "map-import-work"
+                if getattr(args, "map_profile", None)
+                else self.output.name + ".import-work"
+            )
         )
         sections.ensure_dir(self.scratch, parents=True, exist_ok=True)
         # Background deletion from a previous import may not have
@@ -3822,7 +3832,7 @@ class Importer:
                 ),
                 progress=None,
             )
-        ready = self.output.parent / (self.output.name + ".ready-" + uuid.uuid4().hex)
+        ready = getattr(self, "scratch", self.output.parent) / (self.output.name + ".ready-" + uuid.uuid4().hex)
         try:
             for job in jobs:
                 self._merge_publish_job(job)
@@ -4658,7 +4668,7 @@ class Importer:
             # node's alone. Activation into map-imports is serialised
             # with addon publication so a swap cannot lose it.
             target = self.output / "map-imports" / first["id"]
-            stage = self.output.parent / ("map-profile.ready-" + uuid.uuid4().hex)
+            stage = getattr(self, "scratch", self.output.parent) / ("map-profile.ready-" + uuid.uuid4().hex)
             try:
                 sections.ensure_dir(stage)
                 for name in (*map_profiles.MAP_FILES, "mesh3d", "terrain-colours"):
@@ -5474,7 +5484,7 @@ class Importer:
 
     def publish(self, counts, validated=False):
         self.finalising("Copying completed datasets", 0.0)
-        ready = self.output.parent / (self.output.name + ".ready-" + uuid.uuid4().hex)
+        ready = getattr(self, "scratch", self.output.parent) / (self.output.name + ".ready-" + uuid.uuid4().hex)
         sections.ensure_dir(ready)
         names = REQUIRED_FILES + [
             "mesh3d",
@@ -5585,7 +5595,7 @@ class Importer:
         def log(message):
             emit(stage="Finalising import", message=message, progress=None)
 
-        result = sections.activate_tree(ready, self.output, logger=log)
+        result = sections.activate_tree(ready, self.output, logger=log, backup_root=getattr(self, "scratch", None))
         if result["deferred"]:
             self.finalising(
                 "Previous data version queued for background removal", 0.87
@@ -5626,6 +5636,7 @@ def main(argv=None):
     )
     p.add_argument("--rasterizers", type=Path)
     p.add_argument("--cancel-file", type=Path)
+    p.add_argument("--scratch", type=Path, help="Import work folder (inside the Atlas data directory)")
     p.add_argument("--keep-work", action="store_true")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument(

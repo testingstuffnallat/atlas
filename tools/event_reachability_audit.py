@@ -281,7 +281,25 @@ def find_bundles(root):
 
 def tool_config_candidates():
     home = Path.home()
-    candidates = [
+    candidates = []
+    # A custom Atlas data directory holds tools/ itself; the pointer
+    # naming it lives in the OS config location.
+    pointers = [
+        home / "Library/Preferences/Atlas/data-directory.json",
+        home / ".config/Atlas/data-directory.json",
+    ]
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        pointers.append(Path(appdata) / "Atlas/data-directory.json")
+    for pointer in pointers:
+        try:
+            root = json.loads(pointer.read_text(encoding="utf-8-sig"))[
+                "data_directory"
+            ]
+            candidates.append(Path(root) / "tools/tool-config.json")
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    candidates += [
         home / "Library/Application Support/Atlas/tools/tool-config.json",
         home / ".local/share/Atlas/tools/tool-config.json",
     ]
