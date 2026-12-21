@@ -164,6 +164,32 @@ fn navigation_and_food_views_are_interactive() {
     std::fs::remove_dir_all(root).unwrap();
 }
 #[test]
+fn food_groups_collapse_and_reopen_from_their_header() {
+    let root = fixture();
+    let ctx = egui::Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let mut d = Dashboard {
+        manual_path: root.join("completion.json"),
+        ..Default::default()
+    };
+    d.food_closed.insert("0|Snacks and Rations".into());
+    frame(&mut d, &ctx, &root, vec![]);
+    let (out, _) = frame(&mut d, &ctx, &root, vec![]);
+    let header = position(&out, "Snacks and Rations");
+    assert!(
+        !out.shapes.iter().any(|s| matches!(
+            &s.shape,
+            egui::Shape::Text(t) if t.galley.text() == "Test food"
+        )),
+        "closed group still shows its items"
+    );
+    click(&mut d, &ctx, &root, header);
+    assert!(d.food_closed.is_empty());
+    let (out, _) = frame(&mut d, &ctx, &root, vec![]);
+    position(&out, "Test food");
+    std::fs::remove_dir_all(root).unwrap();
+}
+#[test]
 fn completion_marks_and_single_file_preview_do_not_apply_the_plan() {
     let root = fixture();
     let ctx = egui::Context::default();

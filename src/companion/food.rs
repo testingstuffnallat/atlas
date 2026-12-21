@@ -102,23 +102,51 @@ impl Dashboard {
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
         // Flatten group headers into the virtualised list; each header
-        // occupies one exact-height row like the item cards.
+        // occupies one exact-height row like the item cards. Groups
+        // are collapsible: a closed group contributes only its header
+        // row. While searching, matching groups are forced open and
+        // the closed set is untouched, so clearing the search
+        // restores the previous state exactly.
+        let searching = !query.is_empty();
+        let food_mode = self.food_mode;
+        let group_key = move |group: &str| format!("{food_mode}|{group}");
+        let group_open = |closed: &std::collections::BTreeSet<String>, group: &str| {
+            searching || !closed.contains(&group_key(group))
+        };
         enum Row<'a> {
-            Header(&'static str, usize),
-            Item(&'a crate::companion_data::Food),
+            Header(&'static str, usize, bool),
+            Item(&'static str, &'a crate::companion_data::Food),
         }
         let mut flat: Vec<Row> = Vec::new();
+        let mut visible_groups: Vec<&'static str> = Vec::new();
         for group in crate::companion_data::FOOD_GROUP_ORDER {
             let items: Vec<_> = rows
                 .iter()
                 .filter(|f| groups_of(f).contains(&group))
                 .collect();
             if !items.is_empty() {
-                flat.push(Row::Header(group, items.len()));
-                flat.extend(items.into_iter().map(|f| Row::Item(f)));
+                visible_groups.push(group);
+                let open = group_open(&self.food_closed, group);
+                flat.push(Row::Header(group, items.len(), open));
+                if open {
+                    flat.extend(items.into_iter().map(|f| Row::Item(group, f)));
+                }
             }
         }
-        ui.weak(format!("{} matching items", rows.len()));
+        ui.horizontal(|ui| {
+            ui.weak(format!("{} matching items", rows.len()));
+            let mut expand_all = None;
+            crate::ui_polish::expand_collapse_all(ui, &mut expand_all);
+            if let Some(open) = expand_all {
+                for group in &visible_groups {
+                    if open {
+                        self.food_closed.remove(&group_key(group));
+                    } else {
+                        self.food_closed.insert(group_key(group));
+                    }
+                }
+            }
+        });
         // List/detail split matching the other Tools tabs, widened for
         // the card contents: icon, name/badges and the count control
         // each get a reserved width, so nothing overflows the pane or
@@ -161,22 +189,27 @@ impl Dashboard {
                         flat.len(),
                         |ui, range| {
                             for i in range {
-                                let food = match flat[i] {
-                                    Row::Header(group, count) => {
-                                        crate::ui_polish::exact_height_row(
+                                let (group, food) = match flat[i] {
+                                    Row::Header(group, count, open) => {
+                                        let clicked = crate::ui_polish::exact_height_row(
                                             ui,
-                                            group,
+                                            ("food-group", self.food_mode, group),
                                             row_height,
                                             |ui| {
-                                                ui.horizontal_centered(|ui| {
-                                                    ui.strong(group);
-                                                    ui.weak(format!("({count})"));
-                                                });
+                                                crate::ui_polish::group_header_row(
+                                                    ui, group, count, open,
+                                                )
                                             },
                                         );
+                                        if clicked && !searching {
+                                            let key = group_key(group);
+                                            if !self.food_closed.remove(&key) {
+                                                self.food_closed.insert(key);
+                                            }
+                                        }
                                         continue;
                                     }
-                                    Row::Item(food) => food,
+                                    Row::Item(group, food) => (group, food),
                                 };
                                 // Allocate exactly the declared row
                                 // height: the virtualised scroll area
@@ -185,7 +218,7 @@ impl Dashboard {
                                 // leave a blank band at the bottom.
                                 crate::ui_polish::exact_height_row(
                                     ui,
-                                    &food.tech,
+                                    (group, &food.tech),
                                     row_height,
                                     |ui| {
                                         crate::ui_polish::selectable_frame(

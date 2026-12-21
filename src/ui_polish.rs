@@ -629,6 +629,46 @@ pub fn search_keyboard(ctx: &egui::Context, search: &mut String, response: &egui
 /// Sets `open` to `Some(true/false)` for one frame; the caller passes it
 /// to its sections and resets it to `None` afterwards so individual
 /// headers stay user-controlled.
+/// Clickable group header for virtualised lists, where a real
+/// CollapsingHeader cannot own the rows below it. Returns true when
+/// clicked; the caller owns the open/closed state.
+pub fn group_header_row(ui: &mut egui::Ui, title: &str, count: usize, open: bool) -> bool {
+    let response = ui
+        .horizontal_centered(|ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+            let centre = rect.center();
+            let points = if open {
+                vec![
+                    centre + egui::vec2(-5.0, -3.0),
+                    centre + egui::vec2(5.0, -3.0),
+                    centre + egui::vec2(0.0, 4.0),
+                ]
+            } else {
+                vec![
+                    centre + egui::vec2(-3.0, -5.0),
+                    centre + egui::vec2(-3.0, 5.0),
+                    centre + egui::vec2(4.0, 0.0),
+                ]
+            };
+            ui.painter().add(egui::Shape::convex_polygon(
+                points,
+                MUTED(),
+                egui::Stroke::NONE,
+            ));
+            ui.strong(title);
+            ui.weak(format!("({count})"));
+        })
+        .response;
+    let response = ui.interact(
+        response.rect,
+        ui.id().with(("group-header", title)),
+        egui::Sense::click(),
+    );
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
+
 pub fn expand_collapse_all(ui: &mut egui::Ui, open: &mut Option<bool>) {
     ui.horizontal(|ui| {
         if ui.small_button("Expand All").clicked() {

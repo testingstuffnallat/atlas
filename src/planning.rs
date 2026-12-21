@@ -534,6 +534,7 @@ pub struct Tools {
     search: String,
     available_first: bool,
     group: String,
+    closed_groups: BTreeSet<String>,
     selected: String,
     fragment_rotation: BTreeMap<String, (f32, f32)>,
     fragment_meshes: BTreeMap<String, Option<std::sync::Arc<FragmentMesh>>>,
@@ -956,42 +957,79 @@ impl Tools {
                         .map(|t| (*t).clone())
                         .collect();
                     let groups = data.grouped(&filtered, &self.group, |t| data.known(save, t));
+                    if self.group != "az" {
+                        let mut expand_all = None;
+                        crate::ui_polish::expand_collapse_all(ui, &mut expand_all);
+                        if let Some(open) = expand_all {
+                            for (group, _) in &groups {
+                                let key = format!("{}|{group}", self.group);
+                                if open {
+                                    self.closed_groups.remove(&key);
+                                } else {
+                                    self.closed_groups.insert(key);
+                                }
+                            }
+                        }
+                    }
+                    let searching = !query.is_empty();
                     crate::ui_polish::bounded_list_scroll(ui, "blueprint-catalog", None, |ui| {
                         for (group, techs) in &groups {
-                            if self.group != "az" {
-                                ui.weak(format!("{group} ({})", techs.len()));
-                            }
-                            for tech in techs {
-                                let known = data.known(save, tech);
-                                let duplicate = name_counts
-                                    .get(&data.name(tech).to_lowercase())
-                                    .is_some_and(|count| *count > 1);
-                                let display = blueprint_label(data, tech, duplicate);
-                                ui.horizontal(|ui| {
-                                    for source in data.sources(tech) {
-                                        source_icon(ui, source);
-                                    }
-                                    let label = RichText::new(&display).color(if known {
-                                        ACCENT()
-                                    } else {
-                                        ui.visuals().text_color()
-                                    });
-                                    if ui
-                                        .add_sized(
-                                            [
-                                                ui.available_width(),
-                                                crate::ui_polish::scaled_height(ui, 34.),
-                                            ],
-                                            egui::Button::selectable(self.selected == *tech, label)
+                            let key = format!("{}|{group}", self.group);
+                            let open = searching || !self.closed_groups.contains(&key);
+                            let mut show_rows = |ui: &mut egui::Ui| {
+                                for tech in techs {
+                                    let known = data.known(save, tech);
+                                    let duplicate = name_counts
+                                        .get(&data.name(tech).to_lowercase())
+                                        .is_some_and(|count| *count > 1);
+                                    let display = blueprint_label(data, tech, duplicate);
+                                    ui.horizontal(|ui| {
+                                        for source in data.sources(tech) {
+                                            source_icon(ui, source);
+                                        }
+                                        let label = RichText::new(&display).color(if known {
+                                            ACCENT()
+                                        } else {
+                                            ui.visuals().text_color()
+                                        });
+                                        if ui
+                                            .add_sized(
+                                                [
+                                                    ui.available_width(),
+                                                    crate::ui_polish::scaled_height(ui, 34.),
+                                                ],
+                                                egui::Button::selectable(
+                                                    self.selected == *tech,
+                                                    label,
+                                                )
                                                 .right_text(if known { "Available" } else { "" })
                                                 .truncate(),
-                                        )
-                                        .on_hover_text(&display)
-                                        .clicked()
-                                    {
-                                        self.selected = tech.clone();
+                                            )
+                                            .on_hover_text(&display)
+                                            .clicked()
+                                        {
+                                            self.selected = tech.clone();
+                                        }
+                                    });
+                                }
+                            };
+                            if self.group == "az" {
+                                show_rows(ui);
+                            } else {
+                                let header = egui::CollapsingHeader::new(format!(
+                                    "{group} ({})",
+                                    techs.len()
+                                ))
+                                .id_salt(("blueprint-group", &self.group, group))
+                                .open(Some(open))
+                                .show(ui, show_rows);
+                                if header.header_response.clicked() && !searching {
+                                    if open {
+                                        self.closed_groups.insert(key);
+                                    } else {
+                                        self.closed_groups.remove(&key);
                                     }
-                                });
+                                }
                             }
                         }
                     });

@@ -108,6 +108,8 @@ pub struct Dashboard {
     base_index: usize,
     confirm_replace_base: bool,
     completion_closed: BTreeSet<String>,
+    food_closed: BTreeSet<String>,
+    resource_closed: BTreeSet<String>,
 }
 impl Default for Dashboard {
     fn default() -> Self {
@@ -151,6 +153,8 @@ impl Default for Dashboard {
             base_index: 0,
             confirm_replace_base: false,
             completion_closed: Default::default(),
+            food_closed: Default::default(),
+            resource_closed: Default::default(),
         }
     }
 }
@@ -381,136 +385,225 @@ impl Dashboard {
                     .contains(&crate::ui_polish::normalised_query(&self.search))
             })
             .collect();
-        ui.weak(crate::format::plural(
-            rows.len(),
-            "matching record",
-            "matching records",
-        ));
+        // Group records by category in the filter order, so All and
+        // Known Methods read as sections instead of one long list.
+        // Groups are collapsible; searching forces matches open
+        // without touching the closed set.
+        const CATEGORY_ORDER: [&str; 8] = [
+            "grow",
+            "regrow",
+            "breeding",
+            "hatching",
+            "harvest",
+            "creature-produced",
+            "consumed",
+            "unknown",
+        ];
+        let mut groups: Vec<(&str, Vec<_>)> = Vec::new();
+        for category in CATEGORY_ORDER {
+            let items: Vec<_> = rows
+                .iter()
+                .filter(|r| r.category == category)
+                .copied()
+                .collect();
+            if !items.is_empty() {
+                groups.push((category, items));
+            }
+        }
+        for r in &rows {
+            if !CATEGORY_ORDER.contains(&r.category.as_str())
+                && !groups.iter().any(|(c, _)| *c == r.category)
+            {
+                groups.push((
+                    r.category.as_str(),
+                    rows.iter()
+                        .filter(|item| item.category == r.category)
+                        .copied()
+                        .collect(),
+                ));
+            }
+        }
+        let searching = !crate::ui_polish::normalised_query(&self.search).is_empty();
+        ui.horizontal(|ui| {
+            ui.weak(crate::format::plural(
+                rows.len(),
+                "matching record",
+                "matching records",
+            ));
+            let mut expand_all = None;
+            crate::ui_polish::expand_collapse_all(ui, &mut expand_all);
+            if let Some(open) = expand_all {
+                for (category, _) in &groups {
+                    if open {
+                        self.resource_closed.remove(*category);
+                    } else {
+                        self.resource_closed.insert((*category).to_owned());
+                    }
+                }
+            }
+        });
         crate::ui_polish::central_scroll(ui, "resources-list", |ui| {
-            for r in rows {
-                card(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        self.item_icon(ui, data, root, &r.tech, &r.category);
-                        let reserved = crate::ui_polish::text_width(ui, &pretty(&r.category))
-                            + crate::ui_polish::BADGE_HORIZONTAL_PADDING
-                            + crate::ui_polish::small_button_width(ui, "Find on Map")
-                            + ui.spacing().item_spacing.x * 2.0;
-                        crate::ui_polish::truncated_label(
-                            ui,
-                            (ui.available_width() - reserved).max(60.0),
-                            egui::RichText::new(&r.name).strong(),
-                            &r.name,
-                        );
-                        badge(
-                            ui,
-                            &pretty(&r.category),
-                            if r.category == "unknown" {
-                                MUTED()
-                            } else {
-                                ACCENT()
-                            },
-                        );
-                        if ui.small_button("Find on Map").clicked() {
-                            *action = Some(Action::Map {
-                                tech: Some(r.tech.clone()),
-                                position: None,
-                            });
-                        }
-                    });
-                    ui.label(&r.rule);
-                    if !r.inputs.is_empty() || !r.outputs.is_empty() {
-                        let link_text = |links: &[crate::companion_data::ResourceLink]| {
-                            links
-                                .iter()
-                                .map(|l| {
-                                    let mut text = l.name.clone();
-                                    if let Some(q) = l.quantity.filter(|q| *q != 1.0) {
-                                        text = format!("{q:.0} × {text}");
-                                    }
-                                    if let Some(h) = l.hardness {
-                                        text = format!("{text} (hardness {h})");
-                                    }
-                                    text
-                                })
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        };
-                        let mut line = String::new();
-                        if !r.inputs.is_empty() {
-                            line += &format!("Uses: {}", link_text(&r.inputs));
-                        }
-                        if !r.outputs.is_empty() {
-                            if !line.is_empty() {
-                                line += "  ·  ";
-                            }
-                            line += &format!("Produces: {}", link_text(&r.outputs));
-                        }
-                        ui.weak(line);
-                    }
-                    if let Some(trigger) = &r.trigger {
-                        ui.weak(format!("Trigger: {trigger}"));
-                    }
-                    if !r.statistics.is_empty() {
-                        egui::CollapsingHeader::new("Details")
-                            .id_salt(("renewal", &r.tech, &r.rule))
-                            .show(ui, |ui| {
-                                crate::ui_polish::stat_grid(
+            for (category, items) in &groups {
+                let open = searching || !self.resource_closed.contains(*category);
+                let show_cards = |ui: &mut egui::Ui| {
+                    for r in items {
+                        card(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                self.item_icon(ui, data, root, &r.tech, &r.category);
+                                let reserved =
+                                    crate::ui_polish::text_width(ui, &pretty(&r.category))
+                                        + crate::ui_polish::BADGE_HORIZONTAL_PADDING
+                                        + crate::ui_polish::small_button_width(ui, "Find on Map")
+                                        + ui.spacing().item_spacing.x * 2.0;
+                                crate::ui_polish::truncated_label(
                                     ui,
-                                    ("renewal-stats", &r.tech, &r.rule),
-                                    |ui| {
-                                        for (key, value) in &r.statistics {
-                                            let name = match key.as_str() {
-                                                "growth_seconds" => "Growth Time".into(),
-                                                "maturity_seconds" => "Time to maturity".into(),
-                                                "interval_seconds"
-                                                | "breeding_interval_seconds" => "Interval".into(),
-                                                "plant_tech" => "Plant grown".into(),
-                                                "output_tech" => "Produces".into(),
-                                                "hatch_seconds" => "Hatch Time".into(),
-                                                "knife_cuts" => "Survival Knife Cuts".into(),
-                                                "thermoblade_cuts" => "Thermoblade Cuts".into(),
-                                                "knife_damage" => "Survival Knife Damage".into(),
-                                                "thermoblade_damage" => "Thermoblade Damage".into(),
-                                                "plant_health" => "Plant Health".into(),
-                                                "final_cut_bonus" => "Final Cut Bonus".into(),
-                                                "containment_slots" => "Containment Slots".into(),
-                                                "containment_capacity" => {
-                                                    "Containment Capacity".into()
-                                                }
-                                                "containment_capacity_large" => {
-                                                    "Large Containment Capacity".into()
-                                                }
-                                                "chance_multiplier" => "Chance Multiplier".into(),
-                                                _ => pretty(key),
-                                            };
-                                            ui.weak(name);
-                                            ui.label(if key.ends_with("_seconds") {
-                                                duration(value.as_f64())
-                                            } else {
-                                                match value {
-                                                    Value::Null => "Unknown".into(),
-                                                    Value::Bool(b) => {
-                                                        if *b { "Yes" } else { "No" }.into()
-                                                    }
-                                                    Value::String(s) => pretty(s),
-                                                    Value::Array(items) => items
-                                                        .iter()
-                                                        .map(|item| match item {
-                                                            Value::String(s) => pretty(s),
-                                                            other => other.to_string(),
-                                                        })
-                                                        .collect::<Vec<_>>()
-                                                        .join(", "),
-                                                    _ => value.to_string(),
-                                                }
-                                            });
-                                            ui.end_row();
-                                        }
+                                    (ui.available_width() - reserved).max(60.0),
+                                    egui::RichText::new(&r.name).strong(),
+                                    &r.name,
+                                );
+                                badge(
+                                    ui,
+                                    &pretty(&r.category),
+                                    if r.category == "unknown" {
+                                        MUTED()
+                                    } else {
+                                        ACCENT()
                                     },
                                 );
+                                if ui.small_button("Find on Map").clicked() {
+                                    *action = Some(Action::Map {
+                                        tech: Some(r.tech.clone()),
+                                        position: None,
+                                    });
+                                }
                             });
+                            ui.label(&r.rule);
+                            if !r.inputs.is_empty() || !r.outputs.is_empty() {
+                                let link_text =
+                                    |links: &[crate::companion_data::ResourceLink]| {
+                                        links
+                                            .iter()
+                                            .map(|l| {
+                                                let mut text = l.name.clone();
+                                                if let Some(q) = l.quantity.filter(|q| *q != 1.0) {
+                                                    text = format!("{q:.0} × {text}");
+                                                }
+                                                if let Some(h) = l.hardness {
+                                                    text = format!("{text} (hardness {h})");
+                                                }
+                                                text
+                                            })
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    };
+                                let mut line = String::new();
+                                if !r.inputs.is_empty() {
+                                    line += &format!("Uses: {}", link_text(&r.inputs));
+                                }
+                                if !r.outputs.is_empty() {
+                                    if !line.is_empty() {
+                                        line += "  ·  ";
+                                    }
+                                    line += &format!("Produces: {}", link_text(&r.outputs));
+                                }
+                                ui.weak(line);
+                            }
+                            if let Some(trigger) = &r.trigger {
+                                ui.weak(format!("Trigger: {trigger}"));
+                            }
+                            if !r.statistics.is_empty() {
+                                egui::CollapsingHeader::new("Details")
+                                    .id_salt(("renewal", &r.tech, &r.rule))
+                                    .show(ui, |ui| {
+                                        crate::ui_polish::stat_grid(
+                                            ui,
+                                            ("renewal-stats", &r.tech, &r.rule),
+                                            |ui| {
+                                                for (key, value) in &r.statistics {
+                                                    let name = match key.as_str() {
+                                                        "growth_seconds" => "Growth Time".into(),
+                                                        "maturity_seconds" => {
+                                                            "Time to maturity".into()
+                                                        }
+                                                        "interval_seconds"
+                                                        | "breeding_interval_seconds" => {
+                                                            "Interval".into()
+                                                        }
+                                                        "plant_tech" => "Plant grown".into(),
+                                                        "output_tech" => "Produces".into(),
+                                                        "hatch_seconds" => "Hatch Time".into(),
+                                                        "knife_cuts" => {
+                                                            "Survival Knife Cuts".into()
+                                                        }
+                                                        "thermoblade_cuts" => {
+                                                            "Thermoblade Cuts".into()
+                                                        }
+                                                        "knife_damage" => {
+                                                            "Survival Knife Damage".into()
+                                                        }
+                                                        "thermoblade_damage" => {
+                                                            "Thermoblade Damage".into()
+                                                        }
+                                                        "plant_health" => "Plant Health".into(),
+                                                        "final_cut_bonus" => {
+                                                            "Final Cut Bonus".into()
+                                                        }
+                                                        "containment_slots" => {
+                                                            "Containment Slots".into()
+                                                        }
+                                                        "containment_capacity" => {
+                                                            "Containment Capacity".into()
+                                                        }
+                                                        "containment_capacity_large" => {
+                                                            "Large Containment Capacity".into()
+                                                        }
+                                                        "chance_multiplier" => {
+                                                            "Chance Multiplier".into()
+                                                        }
+                                                        _ => pretty(key),
+                                                    };
+                                                    ui.weak(name);
+                                                    ui.label(if key.ends_with("_seconds") {
+                                                        duration(value.as_f64())
+                                                    } else {
+                                                        match value {
+                                                            Value::Null => "Unknown".into(),
+                                                            Value::Bool(b) => {
+                                                                if *b { "Yes" } else { "No" }.into()
+                                                            }
+                                                            Value::String(s) => pretty(s),
+                                                            Value::Array(items) => items
+                                                                .iter()
+                                                                .map(|item| match item {
+                                                                    Value::String(s) => pretty(s),
+                                                                    other => other.to_string(),
+                                                                })
+                                                                .collect::<Vec<_>>()
+                                                                .join(", "),
+                                                            _ => value.to_string(),
+                                                        }
+                                                    });
+                                                    ui.end_row();
+                                                }
+                                            },
+                                        );
+                                    });
+                            }
+                        });
                     }
-                });
+                };
+                let header =
+                    egui::CollapsingHeader::new(format!("{} ({})", pretty(category), items.len()))
+                        .id_salt(("renewable-group", category))
+                        .open(Some(open))
+                        .show(ui, show_cards);
+                if header.header_response.clicked() && !searching {
+                    if open {
+                        self.resource_closed.insert((*category).to_owned());
+                    } else {
+                        self.resource_closed.remove(*category);
+                    }
+                }
             }
         });
     }
