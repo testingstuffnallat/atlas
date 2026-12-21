@@ -56,6 +56,32 @@ pub fn data_dir_for(game: crate::game_profile::Game) -> PathBuf {
         .clone()
 }
 
+/// Operating systems and file managers drop hidden metadata into folders that
+/// look empty, most notably `.DS_Store` on macOS when a folder is created or
+/// opened in Finder. Those entries, plus a stale Atlas write-check probe from
+/// an interrupted attempt, must not make an otherwise empty folder unusable.
+fn is_ignorable_metadata(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    name.starts_with(".atlas-write-check-")
+        || matches!(
+            name,
+            ".DS_Store"
+                | ".localized"
+                | "Icon\r"
+                | ".fseventsd"
+                | ".Spotlight-V100"
+                | ".Trashes"
+                | ".TemporaryItems"
+                | "Thumbs.db"
+                | "ehthumbs.db"
+                | "desktop.ini"
+                | "$RECYCLE.BIN"
+                | "System Volume Information"
+        )
+}
+
 /// Check writability without touching imported files. Persist only after validation.
 fn save_location(home: &Path, directory: &Path) -> Result<(), String> {
     if !directory.is_absolute() {
@@ -64,11 +90,16 @@ fn save_location(home: &Path, directory: &Path) -> Result<(), String> {
     std::fs::create_dir_all(directory).map_err(|e| format!("Cannot create data folder: {e}"))?;
     let directory = directory.canonicalize().map_err(|e| e.to_string())?;
     // Avoid selecting a game installation or an unrelated nonempty folder.
-    let mut entries = std::fs::read_dir(&directory).map_err(|e| e.to_string())?;
-    if entries.next().is_some() && !directory.join("manifest.json").is_file() {
-        return Err(
-            "Choose an empty folder or an Atlas data folder containing manifest.json.".into(),
-        );
+    if !directory.join("manifest.json").is_file() {
+        for entry in std::fs::read_dir(&directory).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if !is_ignorable_metadata(&entry.file_name()) {
+                return Err(format!(
+                    "That folder is not empty: it contains {}. Choose an empty folder or an Atlas data folder containing manifest.json.",
+                    entry.file_name().to_string_lossy()
+                ));
+            }
+        }
     }
     if directory.join("manifest.json").is_file() {
         let bytes = std::fs::read(directory.join("manifest.json")).map_err(|e| e.to_string())?;
@@ -226,6 +257,30 @@ mod tests {
             configured(&home, crate::game_profile::active()),
             target.canonicalize().unwrap()
         );
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn folder_with_only_os_metadata_counts_as_empty() {
+        let temp =
+            std::env::temp_dir().join(format!("atlas-storage-metadata-{}", std::process::id()));
+        let home = temp.join("home");
+        let target = temp.join("external");
+        std::fs::create_dir_all(&target).unwrap();
+        // Finder creates .DS_Store in folders that look empty; a stale
+        // write-check probe from an interrupted attempt must not block retry.
+        std::fs::write(target.join(".DS_Store"), "metadata").unwrap();
+        std::fs::write(target.join(".localized"), "").unwrap();
+        std::fs::write(target.join(".atlas-write-check-123"), "").unwrap();
+        save_location(&home, &target).unwrap();
+        assert_eq!(
+            configured(&home, crate::game_profile::active()),
+            target.canonicalize().unwrap()
+        );
+        // A real entry still blocks, and the error names it.
+        std::fs::write(target.join("unrelated.txt"), "keep").unwrap();
+        let error = save_location(&home, &target).unwrap_err();
+        assert!(error.contains("unrelated.txt"), "{error}");
         std::fs::remove_dir_all(temp).unwrap();
     }
 }
