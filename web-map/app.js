@@ -26,7 +26,7 @@ function validMarker(value) {
   }
   const colour = typeof value.colour === "string" &&
     /^#[0-9a-f]{6}$/i.test(value.colour) ? value.colour : DEFAULT_MARKER_COLOUR;
-  return { name, x: value.x, z: value.z, colour };
+  return { name, x: value.x, z: value.z, y: Number.isFinite(value.y)?value.y:0, colour };
 }
 
 function loadMarkers() {
@@ -57,6 +57,25 @@ function saveMarkers(next) {
   return true;
 }
 
+const SCANNER_STORAGE_KEY = "atlas-web-scanners";
+function loadScanners() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(SCANNER_STORAGE_KEY) || "[]");
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((scanner) => scanner &&
+      [scanner.x, scanner.y, scanner.z].every(Number.isFinite))
+      .slice(0, 512)
+      .map((scanner) => ({
+        x: scanner.x, y: scanner.y, z: scanner.z,
+        range: Math.min(100, Math.max(0, Math.trunc(scanner.range) || 0)),
+        speed: Math.min(100, Math.max(0, Math.trunc(scanner.speed) || 0)),
+      }));
+  } catch { return []; }
+}
+function saveScanners() {
+  try { localStorage.setItem(SCANNER_STORAGE_KEY, JSON.stringify(state.scanners)); } catch {}
+}
+
 const state = {
   meta: null,
   objects: [],        // {x,y,z,entity,source,layer}
@@ -76,6 +95,16 @@ const state = {
   placingMarker: false,
   selectedMarker: null,
   lastReadout: null,
+  gotoMarker: null,
+  slotsByEntity: new Map(),
+  overlays: null,
+  lifepodImage: null,
+  vehicleImage: null,
+  auroraExploded: true,
+  scanners: loadScanners(),
+  placingScanner: false,
+  scannerTarget: "",
+  scannerSlots: [],
 };
 
 // Same categorical palette as the desktop map (map_screen::color).
@@ -104,6 +133,7 @@ let readoutGeneration = 0;
 // land, every other layer is exact. Item layers arrive as indices
 // into meta.layers.
 function inCurrentLayer(layerIndex) {
+  if (document.getElementById("opt-current-layer") && !$("opt-current-layer").checked) return true;
   const layers = state.meta ? state.meta.layers : [];
   const id = layers[layerIndex] && layers[layerIndex].id;
   return id === state.layer || (state.layer === "surface" && id === "land");
@@ -158,13 +188,14 @@ function loadImage(url) {
 
 async function loadLayerImage() {
   const generation = ++layerGeneration;
-  const layer = state.layer, mode = state.mode;
+  const layer = state.layer, mode = $("mode-biome").checked ? "biome" : $("mode-depth").checked ? "depth" : "none"; state.mode=mode;
   setStatus("Loading layer…");
   try {
     const base = `api/layer/${layer}`;
+    const island = $("opt-floating-island").checked ? 1 : 0;
     const [image, borders] = await Promise.all([
-      loadImage(`${base}/${mode}.png`),
-      loadImage(`${base}/borders.png`).catch(() => null),
+      mode === "none" ? Promise.resolve(null) : loadImage(`${base}/${mode}.png?size=${$("layer-resolution").value}&island=${island}`),
+      loadImage(`${base}/borders.png?size=${$("layer-resolution").value}&island=${island}`).catch(() => null),
     ]);
     if (generation !== layerGeneration) return false;
     state.image = image;
@@ -215,13 +246,6 @@ function scheduleDraw() {
     draw();
   });
 }
-function flushDraw() {
-  if (drawFrame !== null) {
-    cancelAnimationFrame(drawFrame);
-    drawFrame = null;
-  }
-  draw();
-}
 
 function draw() {
   const ratio = window.devicePixelRatio || 1;
@@ -240,24 +264,260 @@ function draw() {
   ctx.setTransform(pixelWidth / width, 0, 0, pixelHeight / height, 0, 0);
   ctx.fillStyle = "#061521";
   ctx.fillRect(0, 0, width, height);
-  if (!state.meta || !state.image) return;
+  if (!state.meta) return;
   const meta = state.meta;
   // Raster row 0 is the southern edge; the server flips it so image
   // top is north, matching the desktop map.
   const [left, top] = worldToScreen(meta.origin[0], meta.origin[2] + meta.world_size);
   const size = meta.world_size * state.scale;
   ctx.imageSmoothingEnabled = true;
-  ctx.drawImage(state.image, left, top, size, size);
+  if (state.image) ctx.drawImage(state.image, left, top, size, size);
   if ($("opt-borders").checked && state.borders) {
     ctx.globalAlpha = 0.55;
     ctx.drawImage(state.borders, left, top, size, size);
     ctx.globalAlpha = 1;
   }
+  drawOverlays();
   if ($("opt-grid").checked) drawGrid();
   if ($("opt-slots").checked) drawSlots();
   if ($("opt-sites").checked) drawSites();
   if ($("opt-objects").checked) drawObjects();
   if ($("opt-markers").checked) drawMarkers();
+  if (state.gotoMarker) { const [px,py]=worldToScreen(state.gotoMarker[0],state.gotoMarker[1]); ctx.strokeStyle="#e8c877"; ctx.beginPath(); ctx.moveTo(px-12,py);ctx.lineTo(px+12,py);ctx.moveTo(px,py-12);ctx.lineTo(px,py+12);ctx.stroke(); }
+  $("counts").textContent = `${state.objects.length.toLocaleString()} placed, ${state.slots.length.toLocaleString()} slots shown, ${state.visible.size} types selected`;
+  const bar=$("scale-bar"); if(bar) bar.querySelector("span").style.width = `${100*state.scale}px`;
+  saveView();
+}
+
+
+function overlayCircle(x, z, radius, fill, stroke) {
+  if (!(radius > 0)) return;
+  const [px, py] = worldToScreen(x, z);
+  ctx.beginPath();
+  ctx.arc(px, py, radius * state.scale, 0, Math.PI * 2);
+  if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke) { ctx.strokeStyle = stroke; ctx.stroke(); }
+}
+function drawOverlays() {
+  const overlays = state.overlays;
+  if (!overlays || !state.meta) return;
+  const meta = state.meta;
+  const [left, top] = worldToScreen(meta.origin[0], meta.origin[2] + meta.world_size);
+  const size = meta.world_size * state.scale;
+  const surfaceOrLand = state.layer === "surface" || state.layer === "land";
+  if ($("opt-vehicle").checked && state.layer === "surface" && state.vehicleImage && overlays.vehicle) {
+    const v = overlays.vehicle;
+    const [vx, vy] = worldToScreen(v.origin_xz[0], v.origin_xz[1] + v.world_size);
+    ctx.drawImage(state.vehicleImage, vx, vy, v.world_size * state.scale, v.world_size * state.scale);
+  }
+  if ($("opt-lifepod").checked && state.layer === "surface" && state.lifepodImage) {
+    ctx.drawImage(state.lifepodImage, left, top, size, size);
+  }
+  if ($("opt-aurora").checked && surfaceOrLand && overlays.aurora) {
+    const rings = state.auroraExploded || !overlays.aurora.intact_polygons?.length
+      ? overlays.aurora.polygons : overlays.aurora.intact_polygons;
+    ctx.fillStyle = "rgba(248,197,95,0.30)";
+    ctx.strokeStyle = "rgba(248,197,95,0.8)";
+    for (const ring of rings || []) {
+      ctx.beginPath();
+      ring.forEach((point, index) => {
+        const [px, py] = worldToScreen(point[0], point[1]);
+        if (index === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      });
+      ctx.closePath(); ctx.fill(); ctx.stroke();
+    }
+  }
+  if ($("opt-crater").checked && Array.isArray(overlays.crater)) {
+    ctx.strokeStyle = "#e8c877"; ctx.lineWidth = 1.5; ctx.beginPath();
+    for (const segment of overlays.crater) {
+      const [ax, ay] = worldToScreen(segment[0][0], segment[0][1]);
+      const [bx, by] = worldToScreen(segment[1][0], segment[1][1]);
+      ctx.moveTo(ax, ay); ctx.lineTo(bx, by);
+    }
+    ctx.stroke(); ctx.lineWidth = 1;
+  }
+  if (surfaceOrLand && overlays.hazards) {
+    if ($("opt-radiation").checked) {
+      const r = overlays.hazards.radiation;
+      overlayCircle(r.center_xyz[0], r.center_xyz[2], Number($("radiation-radius").value),
+        "rgba(216,150,216,0.10)", "#d896d8");
+    }
+    if ($("opt-explosion").checked) {
+      const e = overlays.hazards.explosion;
+      overlayCircle(e.center_xyz[0], e.center_xyz[2], e.damage_radius,
+        "rgba(232,140,124,0.10)", "#e88c7c");
+    }
+  }
+  if (state.layer === "surface" && overlays.treaders) {
+    const colours = ["#eed48c", "#e8b080"];
+    if ($("opt-grazing").checked) {
+      overlays.treaders.paths.forEach((path, index) => {
+        path.points_xyz.forEach((point, i) => {
+          const radius = Math.max(path.grazing_ranges?.[i] || 0, overlays.treaders.min_leash_distance || 0);
+          overlayCircle(point[0], point[2], radius,
+            index === 0 ? "rgba(238,212,140,0.10)" : "rgba(232,176,128,0.10)",
+            colours[Math.min(index, 1)]);
+        });
+      });
+    }
+    if ($("opt-treaders").checked) {
+      overlays.treaders.paths.forEach((path, index) => {
+        ctx.strokeStyle = colours[Math.min(index, 1)]; ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        path.points_xyz.forEach((point, i) => {
+          const [px, py] = worldToScreen(point[0], point[2]);
+          if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+        });
+        ctx.stroke(); ctx.lineWidth = 1;
+      });
+    }
+  }
+  drawScanners();
+}
+function scannerRules(scanner) {
+  const rules = state.overlays?.scanner;
+  if (!rules) return null;
+  return {
+    range: Math.min(rules.range[0], rules.range[1] + scanner.range * rules.range[2]),
+    interval: Math.max(rules.interval[0], rules.interval[1] - scanner.speed * rules.interval[2]),
+  };
+}
+function scannerCovered(position) {
+  return state.scanners.some((scanner) => {
+    const rules = scannerRules(scanner);
+    return rules && Math.hypot(position[0]-scanner.x, position[1]-scanner.y, position[2]-scanner.z) <= rules.range;
+  });
+}
+function drawScanners() {
+  if (!$("opt-scanner").checked) return;
+  for (const scanner of state.scanners) {
+    const rules = scannerRules(scanner);
+    if (!rules) continue;
+    overlayCircle(scanner.x, scanner.z, rules.range, "rgba(65,211,223,0.07)", "#57b7d6");
+    const [px, py] = worldToScreen(scanner.x, scanner.z);
+    ctx.fillStyle = "#ffffff"; ctx.beginPath(); ctx.arc(px, py, 4, 0, Math.PI * 2); ctx.fill();
+  }
+  if (!state.scannerTarget) return;
+  let drawn = 0;
+  ctx.fillStyle = "#7dd87d";
+  for (const object of state.objects) {
+    if (state.meta.types[object.entity]?.tech !== state.scannerTarget) continue;
+    if (!scannerCovered([object.x, object.y, object.z])) continue;
+    const [px, py] = worldToScreen(object.x, object.z);
+    if (!inView(px, py)) continue;
+    ctx.beginPath(); ctx.arc(px, py, 2.5, 0, Math.PI * 2); ctx.fill();
+    if (++drawn >= 5000) break;
+  }
+  ctx.fillStyle = "#e8c877";
+  for (const slot of state.scannerSlots) {
+    if (!scannerCovered([slot.x, slot.y, slot.z])) continue;
+    const [px, py] = worldToScreen(slot.x, slot.z);
+    if (!inView(px, py)) continue;
+    ctx.beginPath(); ctx.arc(px, py, 1.5, 0, Math.PI * 2); ctx.fill();
+    if (++drawn >= 5000) break;
+  }
+}
+function renderScanners() {
+  const list = $("scanner-list");
+  list.textContent = "";
+  const capacity = state.overlays?.scanner?.upgrade_slots || 0;
+  state.scanners.forEach((scanner, index) => {
+    const row = document.createElement("div");
+    const title = document.createElement("strong");
+    const rules = scannerRules(scanner);
+    title.textContent = `Scanner ${index + 1} (${Math.round(scanner.x)}, ${Math.round(scanner.y)}, ${Math.round(scanner.z)})` +
+      (rules ? `, ${Math.round(rules.range)} m range, ${Math.round(rules.interval)}s scan interval` : "");
+    row.append(title);
+    for (const key of ["range", "speed"]) {
+      const label = document.createElement("label");
+      label.textContent = key === "range" ? "Range upgrades " : "Speed upgrades ";
+      const input = document.createElement("input");
+      input.type = "range"; input.min = "0"; input.max = String(capacity); input.value = String(scanner[key]);
+      input.addEventListener("input", () => {
+        scanner[key] = Number(input.value);
+        scanner.range = Math.min(scanner.range, capacity);
+        scanner.speed = Math.min(scanner.speed, capacity - scanner.range);
+        saveScanners(); renderScanners(); updateScannerCount(); scheduleDraw();
+      });
+      label.append(input); row.append(label);
+    }
+    const remove = document.createElement("button");
+    remove.type = "button"; remove.textContent = "Remove";
+    remove.addEventListener("click", () => {
+      state.scanners.splice(index, 1);
+      saveScanners(); renderScanners(); updateScannerCount(); scheduleDraw();
+    });
+    row.append(remove);
+    list.append(row);
+  });
+  $("remove-scanners").disabled = state.scanners.length === 0;
+}
+function updateScannerCount() {
+  if (!state.scannerTarget || !state.scanners.length) {
+    $("scanner-count").textContent = state.scanners.length ? "Select a target." : "";
+    return;
+  }
+  let placed = 0, expected = 0;
+  for (const object of state.objects) {
+    if (state.meta.types[object.entity]?.tech === state.scannerTarget &&
+        scannerCovered([object.x, object.y, object.z])) placed += 1;
+  }
+  for (const slot of state.scannerSlots) {
+    if (scannerCovered([slot.x, slot.y, slot.z])) expected += slot.probability;
+  }
+  $("scanner-count").textContent = `Expected in coverage: ${Math.floor(placed + expected + 1e-7)}`;
+}
+async function loadScannerSlots() {
+  state.scannerSlots = [];
+  if (!state.scannerTarget) { updateScannerCount(); return; }
+  const entities = state.meta.types
+    .map((type, entity) => type.tech === state.scannerTarget ? entity : -1)
+    .filter((entity) => entity >= 0);
+  for (const entity of entities) {
+    try {
+      state.scannerSlots.push(...await fetchSlots(entity));
+    } catch { /* count falls back to placed objects */ }
+  }
+  updateScannerCount(); scheduleDraw();
+}
+function applyOverlays(overlays) {
+  state.overlays = overlays && typeof overlays === "object" ? overlays : null;
+  if (!state.overlays) return;
+  $("crater-label").textContent = overlays.world_edge_label || "Outline Crater";
+  $("floating-island-row").hidden = !overlays.floating_island;
+  $("lifepod-row").hidden = !overlays.lifepod_available;
+  $("aurora-row").hidden = !overlays.aurora_available;
+  $("opt-radiation").disabled = !overlays.hazards;
+  $("opt-explosion").disabled = !overlays.hazards;
+  $("opt-treaders").disabled = !overlays.treaders;
+  $("opt-grazing").disabled = !overlays.treaders;
+  $("opt-lifepod").disabled = !overlays.lifepod;
+  $("opt-vehicle").disabled = !overlays.vehicle;
+  $("opt-aurora").disabled = !overlays.aurora;
+  if (overlays.hazards) {
+    const slider = $("radiation-radius");
+    slider.max = String(overlays.hazards.radiation.max_radius);
+    slider.value = String(overlays.hazards.radiation.max_radius);
+    $("radiation-value").textContent = `${Math.round(slider.value)} m`;
+  }
+  const scannerAvailable = Boolean(overlays.scanner);
+  $("opt-scanner").disabled = !scannerAvailable;
+  $("place-scanner").disabled = !scannerAvailable;
+  if (scannerAvailable) {
+    const targets = new Map();
+    for (const type of state.meta.types) {
+      if (type.tech && !targets.has(type.tech)) targets.set(type.tech, type.name || type.tech);
+    }
+    const datalist = $("scanner-targets");
+    for (const [tech, name] of [...targets].sort((a, b) => a[1].localeCompare(b[1]))) {
+      const option = document.createElement("option");
+      option.value = tech; option.label = name;
+      datalist.append(option);
+    }
+  }
+  renderScanners(); updateScannerCount();
+  if (overlays.lifepod) loadImage("api/overlay/lifepod.png").then((image) => { state.lifepodImage = image; scheduleDraw(); }).catch(() => {});
+  if (overlays.vehicle) loadImage("api/overlay/vehicle.png").then((image) => { state.vehicleImage = image; scheduleDraw(); }).catch(() => {});
 }
 
 function drawGrid() {
@@ -287,6 +547,13 @@ function inView(px, py, margin = 20) {
 }
 
 function drawObjects() {
+  if ($("opt-group-dense").checked && state.scale < 0.25) {
+    const cells=new Map();
+    for (const entity of state.visible) for (const index of state.byEntity.get(entity)||[]) { const o=state.objects[index]; if(!inCurrentLayer(o.layer))continue; const [px,py]=worldToScreen(o.x,o.z); if(!inView(px,py))continue; const k=`${Math.floor(px/28)},${Math.floor(py/28)}`; cells.set(k,(cells.get(k)||0)+1); }
+    ctx.fillStyle="#57b7d6"; ctx.font="11px system-ui";
+    for (const [k,n] of cells) { const [cx,cy]=k.split(",").map(Number); ctx.beginPath();ctx.arc(cx*28+14,cy*28+14,Math.min(14,5+Math.log10(n+1)*5),0,Math.PI*2);ctx.fill(); ctx.fillStyle="#061521";ctx.fillText(String(n),cx*28+8,cy*28+18);ctx.fillStyle="#57b7d6"; }
+    return;
+  }
   // One path per entity colour instead of a fill and stroke per
   // object; the selected object is drawn larger, separately.
   let selected = null;
@@ -408,7 +675,7 @@ function showMarker(index) {
   const title = document.createElement("strong");
   title.textContent = marker.name;
   const detail = document.createElement("div");
-  detail.textContent = `Marker, X ${marker.x.toFixed(1)}, Z ${marker.z.toFixed(1)}`;
+  detail.textContent = `Marker, X ${marker.x.toFixed(1)}, Y ${(marker.y||0).toFixed(1)}, Z ${marker.z.toFixed(1)}`;
   const actions = document.createElement("div");
   actions.className = "marker-actions";
   const rename = document.createElement("button");
@@ -442,11 +709,18 @@ function showMarker(index) {
       scheduleDraw();
     }
   });
-  actions.append(rename, remove);
+  const centre=document.createElement("button"); centre.type="button"; centre.textContent="Centre"; centre.onclick=()=>{state.center=[marker.x,marker.z];scheduleDraw();};
+  const copy=document.createElement("button"); copy.type="button"; copy.textContent="Copy Coordinates"; copy.onclick=()=>navigator.clipboard&&navigator.clipboard.writeText(`${marker.x}, ${marker.y||0}, ${marker.z}`);
+  actions.append(rename, remove, centre, copy);
+  const colourInput=document.createElement("input"); colourInput.type="color"; colourInput.value=marker.colour;
+  colourInput.oninput=()=>{const next=[...state.markers];next[index]={...marker,colour:colourInput.value};if(saveMarkers(next)){renderMarkers();scheduleDraw();}};
+  $("marker-colours").replaceChildren(colourInput);
   $("object-data").append(title, detail, actions);
   scheduleDraw();
 }
 
+function renderMarkers(){ const list=$("marker-list"); if(!list)return; list.textContent=""; state.markers.forEach((m,i)=>{const b=document.createElement("button");b.type="button";b.textContent=`${m.name} (${Math.round(m.x)}, ${Math.round(m.z)})`;b.onclick=()=>{showMarker(i);state.center=[m.x,m.z];scheduleDraw();};list.append(b);}); }
+function saveView(){ try{localStorage.setItem("atlas-web-view",JSON.stringify({layer:state.layer,center:state.center,scale:state.scale,visible:[...state.visible],resolution:$("layer-resolution").value}));}catch{} }
 function entityName(entity) {
   const type = state.meta.types[entity];
   return type ? (type.name || type.tech || type.id) : `Entity ${entity}`;
@@ -456,9 +730,10 @@ function renderObjectList() {
   const query = $("search").value.trim().toLowerCase();
   const rows = [...state.byEntity.entries()]
     .map(([entity, indices]) => ({ entity, count: indices.length, name: entityName(entity) }))
-    .filter((row) => !query || row.name.toLowerCase().includes(query))
+    .filter((row) => { const t=state.meta.types[row.entity]||{}; return !query || [row.name,t.tech,t.prefab,t.id].join(" ").toLowerCase().includes(query); })
     .sort((a, b) => a.name.localeCompare(b.name))
-    .slice(0, 400);
+    .slice(0, 2000);
+  $("match-count").textContent = `${rows.length} matching types`;
   const list = $("object-list");
   list.textContent = "";
   for (const row of rows) {
@@ -470,7 +745,7 @@ function renderObjectList() {
     const name = document.createElement("span");
     name.className = "name"; name.textContent = row.name; name.title = row.name;
     const count = document.createElement("span");
-    count.className = "count"; count.textContent = row.count.toLocaleString();
+    count.className = "count"; count.textContent = `${row.count.toLocaleString()} placed, ${((state.meta.slot_counts||[])[row.entity]||0).toLocaleString()} slots`;
     const toggle = document.createElement("input");
     toggle.type = "checkbox";
     toggle.checked = state.visible.has(row.entity);
@@ -518,29 +793,41 @@ async function selectEntity(entity, centre) {
 }
 
 async function loadSlots(entity) {
+  // Load slots for every visible type, mirroring desktop multi-select.
+  const entities=[...state.visible];
+  if (entities.length>1) { state.slots=[]; for (const e of entities) { if(!state.slotsByEntity.has(e)) await loadSlotsFor(e); state.slots.push(...(state.slotsByEntity.get(e)||[])); } scheduleDraw(); return; }
+  return loadSlotsFor(entity);
+}
+async function fetchSlots(entity) {
+  if (state.slotsByEntity.has(entity)) return state.slotsByEntity.get(entity);
+  const response = await fetch(`api/slots?entity=${entity}`);
+  if (!response.ok) throw new Error(String(response.status));
+  const view = new DataView(await response.arrayBuffer());
+  if (view.byteLength % 20 !== 0) throw new Error("Truncated spawn slots");
+  const slots = [];
+  for (let offset = 0; offset + 20 <= view.byteLength; offset += 20) {
+    const slot = {
+      x: view.getFloat32(offset, true),
+      y: view.getFloat32(offset + 4, true),
+      z: view.getFloat32(offset + 8, true),
+      probability: view.getFloat32(offset + 12, true),
+      layer: view.getUint32(offset + 16, true),
+    };
+    if ([slot.x, slot.y, slot.z, slot.probability].every(Number.isFinite) &&
+        slot.layer < state.meta.layers.length) {
+      slots.push(slot);
+    }
+  }
+  state.slotsByEntity.set(entity, slots);
+  return slots;
+}
+async function loadSlotsFor(entity) {
   const generation = ++slotsGeneration;
   const current = () => generation === slotsGeneration &&
-    state.selectedEntity === entity && $("opt-slots").checked;
+    $("opt-slots").checked;
   setStatus("Loading spawn slots…");
   try {
-    const response = await fetch(`api/slots?entity=${entity}`);
-    if (!response.ok) throw new Error(String(response.status));
-    const view = new DataView(await response.arrayBuffer());
-    if (view.byteLength % 20 !== 0) throw new Error("Truncated spawn slots");
-    const slots = [];
-    for (let offset = 0; offset + 20 <= view.byteLength; offset += 20) {
-      const slot = {
-        x: view.getFloat32(offset, true),
-        y: view.getFloat32(offset + 4, true),
-        z: view.getFloat32(offset + 8, true),
-        probability: view.getFloat32(offset + 12, true),
-        layer: view.getUint32(offset + 16, true),
-      };
-      if ([slot.x, slot.y, slot.z, slot.probability].every(Number.isFinite) &&
-          slot.layer < state.meta.layers.length) {
-        slots.push(slot);
-      }
-    }
+    const slots = await fetchSlots(entity);
     if (!current()) return;
     state.slots = slots;
     setStatus(`${state.slots.length.toLocaleString()} spawn slots`);
@@ -574,8 +861,10 @@ function showObject(index) {
 // Pointer interaction: drag to pan, wheel to zoom, click to select.
 // One primary pointer owns the drag; cancellation ends it cleanly
 // instead of leaving a stuck pan for the next move.
-let drag = null;
+let drag = null; const pointers=new Map(); let pinchDistance=0;
 canvas.addEventListener("pointerdown", (event) => {
+  pointers.set(event.pointerId,[event.clientX,event.clientY]);
+  if (pointers.size===2){const p=[...pointers.values()];pinchDistance=Math.hypot(p[0][0]-p[1][0],p[0][1]-p[1][1]);drag=null;return;}
   if (drag || event.button !== 0 || !event.isPrimary) return;
   drag = { id: event.pointerId, x: event.clientX, y: event.clientY, moved: false };
   try {
@@ -583,6 +872,8 @@ canvas.addEventListener("pointerdown", (event) => {
   } catch { /* pointer already gone; pointercancel will clear the drag */ }
 });
 canvas.addEventListener("pointermove", (event) => {
+  if(pointers.has(event.pointerId))pointers.set(event.pointerId,[event.clientX,event.clientY]);
+  if(pointers.size===2){const p=[...pointers.values()];const d=Math.hypot(p[0][0]-p[1][0],p[0][1]-p[1][1]);if(pinchDistance>0)state.scale=Math.min(20,Math.max(0.02,state.scale*d/pinchDistance));pinchDistance=d;scheduleDraw();return;}
   const rect = canvas.getBoundingClientRect();
   const px = event.clientX - rect.left, py = event.clientY - rect.top;
   const [x, z] = screenToWorld(px, py);
@@ -598,12 +889,25 @@ canvas.addEventListener("pointermove", (event) => {
   }
 });
 canvas.addEventListener("pointerup", (event) => {
+  pointers.delete(event.pointerId);
   if (!drag || event.pointerId !== drag.id) return;
   const wasDrag = drag.moved;
   drag = null;
   if (wasDrag || event.button !== 0) return;
   const rect = canvas.getBoundingClientRect();
   const [x, z] = screenToWorld(event.clientX - rect.left, event.clientY - rect.top);
+  if (state.placingScanner) {
+    state.placingScanner = false;
+    // Desktop places the scanner at the terrain height clicked.
+    fetchJson(`api/point?x=${x.toFixed(1)}&z=${z.toFixed(1)}&layer=${encodeURIComponent(state.layer)}`)
+      .catch(() => null)
+      .then((point) => {
+        state.scanners.push({ x, y: Number.isFinite(point?.height) ? point.height : 0, z, range: 0, speed: 0 });
+        $("opt-scanner").checked = true;
+        saveScanners(); renderScanners(); updateScannerCount(); scheduleDraw();
+      });
+    return;
+  }
   if (state.placingMarker) {
     state.placingMarker = false;
     const name = prompt("Marker name", "Marker");
@@ -649,7 +953,10 @@ canvas.addEventListener("pointerup", (event) => {
       }
     }
   }
-  if (best !== null) showObject(best);
+  if (best !== null) { showObject(best); return; }
+  if ($("opt-sites").checked) { let bs=null,bd=12/state.scale; for(const site of state.sites){if(!inCurrentLayer(site.layer))continue;const d=Math.hypot(site.position_xyz[0]-x,site.position_xyz[2]-z);if(d<bd){bs=site;bd=d;}} if(bs){$("object-data").textContent=`${bs.name}, ${bs.kind}, X ${bs.position_xyz[0].toFixed(1)}, Y ${bs.position_xyz[1].toFixed(1)}, Z ${bs.position_xyz[2].toFixed(1)}`;return;} }
+  if ($("opt-slots").checked) { let bs=null,bd=12/state.scale; for(const slot of state.slots){if(!inCurrentLayer(slot.layer))continue;const d=Math.hypot(slot.x-x,slot.z-z);if(d<bd){bs=slot;bd=d;}} if(bs){$("object-data").textContent=`Spawn slot, X ${bs.x.toFixed(1)}, Y ${bs.y.toFixed(1)}, Z ${bs.z.toFixed(1)}, probability ${(bs.probability*100).toFixed(1)}%`;return;} }
+  fetchJson(`api/point?x=${x.toFixed(1)}&z=${z.toFixed(1)}&layer=${encodeURIComponent(state.layer)}`).then(point=>{ $("biome-data").textContent = point.biome ? `${point.biome}, ${point.height===null?"":point.height>=0?`Elevation ${Math.round(point.height)}m`:`Depth ${Math.round(-point.height)}m`}` : "No biome here."; }).catch(()=>{});
 });
 for (const type of ["pointercancel", "lostpointercapture"]) {
   canvas.addEventListener(type, (event) => {
@@ -724,12 +1031,13 @@ async function init() {
       layerSelect.append(option);
     }
     layerSelect.value = state.layer;
-    const [objectsBuffer, sites] = await Promise.all([
+    const [objectsBuffer, sites, overlays] = await Promise.all([
       fetch("api/objects.bin").then((r) => {
         if (!r.ok) throw new Error(`objects: ${r.status}`);
         return r.arrayBuffer();
       }),
       fetchJson("api/sites.json").catch(() => null),
+      fetchJson("api/overlays.json").catch(() => null),
     ]);
     const view = new DataView(objectsBuffer);
     if (view.byteLength % 24 !== 0) throw new Error("Truncated objects");
@@ -755,8 +1063,10 @@ async function init() {
     }
     state.sites = (sites && Array.isArray(sites.sites) ? sites.sites : [])
       .filter(validSite);
-    renderObjectList();
+    renderObjectList(); renderMarkers(); applyOverlays(overlays);
+    const legend=$("biome-legend"); state.meta.biomes.forEach((b,i)=>{const d=document.createElement("div");const dot=document.createElement("span");dot.className="dot";dot.style.background=(state.meta.biome_colours||[])[i]||colour(i);dot.style.width="9px";dot.style.height="9px";dot.style.borderRadius="50%";d.append(dot,document.createTextNode(b));legend.append(d);});
     fitMap();
+    try{const v=JSON.parse(localStorage.getItem("atlas-web-view")||"null"); if(v&&state.meta.layers.some(l=>l.id===v.layer)){state.layer=v.layer;$("layer").value=v.layer;if(Array.isArray(v.center))state.center=v.center;if(Number.isFinite(v.scale))state.scale=v.scale;if(Array.isArray(v.visible))state.visible=new Set(v.visible.filter(Number.isInteger));if(["1024","2048","4096"].includes(v.resolution))$("layer-resolution").value=v.resolution;renderObjectList();}}catch{}
     if (await loadLayerImage()) {
       setStatus(
         `${state.objects.length.toLocaleString()} objects, ` +
@@ -770,20 +1080,20 @@ async function init() {
 
 $("layer").addEventListener("change", (event) => {
   state.layer = event.target.value;
+  $("layer-slider").value = state.meta.layers.findIndex(l=>l.id===state.layer);
+  $("layer-name").textContent = event.target.selectedOptions[0].textContent;
   scheduleDraw();
   if (state.lastReadout) updateReadout(state.lastReadout[0], state.lastReadout[1]);
   loadLayerImage();
 });
-for (const mode of ["biome", "depth"]) {
-  $(`mode-${mode}`).addEventListener("click", () => {
-    if (state.mode === mode) return;
-    state.mode = mode;
-    $("mode-biome").classList.toggle("active", mode === "biome");
-    $("mode-depth").classList.toggle("active", mode === "depth");
-    loadLayerImage();
-  });
-}
-for (const id of ["opt-borders", "opt-grid", "opt-objects", "opt-sites", "opt-markers"]) {
+for (const mode of ["biome", "depth"]) $(`mode-${mode}`).addEventListener("change", loadLayerImage);
+$("layer-resolution").addEventListener("change", loadLayerImage);
+$("layer-slider").addEventListener("input", (e)=>{ const layer=state.meta.layers[Number(e.target.value)]; if(layer){$("layer").value=layer.id;$("layer").dispatchEvent(new Event("change"));} });
+$("toggle-explore").addEventListener("click",()=>{$("panel").classList.toggle("hidden");scheduleDraw();});
+$("toggle-info").addEventListener("click",()=>{$("info-panel").classList.toggle("hidden");$("info-panel").classList.toggle("shown");scheduleDraw();});
+$("clear-selection").addEventListener("click",()=>{state.visible.clear();state.selectedEntity=null;state.slots=[];renderObjectList();scheduleDraw();});
+$("goto-clear").addEventListener("click",()=>{state.gotoMarker=null;scheduleDraw();});
+for (const id of ["opt-borders", "opt-grid", "opt-objects", "opt-sites", "opt-markers", "opt-current-layer", "opt-group-dense"]) {
   $(id).addEventListener("change", scheduleDraw);
 }
 $("opt-slots").addEventListener("change", async (event) => {
@@ -797,20 +1107,13 @@ $("opt-slots").addEventListener("change", async (event) => {
 });
 $("search").addEventListener("input", renderObjectList);
 $("fit").addEventListener("click", fitMap);
-$("export").addEventListener("click", () => {
-  flushDraw();
-  const link = document.createElement("a");
-  link.download = `atlas-${state.layer}-${state.mode}.png`;
-  link.href = canvas.toDataURL("image/png");
-  link.click();
-});
 function goTo() {
   const x = Number($("goto-x").value), z = Number($("goto-z").value);
   if (!Number.isFinite(x) || !Number.isFinite(z) || !state.meta) return;
   const clamp = (value, origin) =>
     Math.min(origin + state.meta.world_size, Math.max(origin, value));
   state.center = [clamp(x, state.meta.origin[0]), clamp(z, state.meta.origin[2])];
-  state.scale = Math.max(state.scale, 0.8);
+  state.scale = Math.max(state.scale, 0.8); state.gotoMarker=[...state.center];
   scheduleDraw();
 }
 $("goto-button").addEventListener("click", goTo);
@@ -818,6 +1121,18 @@ for (const id of ["goto-x", "goto-z"]) {
   $(id).addEventListener("keydown", (event) => { if (event.key === "Enter") goTo(); });
 }
 $("add-marker").addEventListener("click", () => {
+  if (state.placingScanner) {
+    state.placingScanner = false;
+    // Desktop places the scanner at the terrain height clicked.
+    fetchJson(`api/point?x=${x.toFixed(1)}&z=${z.toFixed(1)}&layer=${encodeURIComponent(state.layer)}`)
+      .catch(() => null)
+      .then((point) => {
+        state.scanners.push({ x, y: Number.isFinite(point?.height) ? point.height : 0, z, range: 0, speed: 0 });
+        $("opt-scanner").checked = true;
+        saveScanners(); renderScanners(); updateScannerCount(); scheduleDraw();
+      });
+    return;
+  }
   if (state.placingMarker) {
     state.placingMarker = false;
     setStatus("");
@@ -827,6 +1142,46 @@ $("add-marker").addEventListener("click", () => {
     state.placingMarker = true;
     setStatus("Click the map to place the marker");
   }
+});
+
+for (const id of ["opt-crater", "opt-radiation", "opt-explosion", "opt-treaders", "opt-grazing", "opt-lifepod", "opt-vehicle", "opt-aurora", "opt-scanner"]) {
+  $(id).addEventListener("change", () => {
+    $("radiation-controls").hidden = !$("opt-radiation").checked;
+    $("aurora-controls").hidden = !$("opt-aurora").checked;
+    scheduleDraw();
+  });
+}
+$("opt-floating-island").addEventListener("change", loadLayerImage);
+$("radiation-radius").addEventListener("input", (event) => {
+  $("radiation-value").textContent = `${Math.round(event.target.value)} m`;
+  scheduleDraw();
+});
+for (const [id, key] of [["radiation-initial", "start_radius"], ["radiation-maximum", "max_radius"]]) {
+  $(id).addEventListener("click", () => {
+    const slider = $("radiation-radius");
+    slider.value = String(state.overlays.hazards.radiation[key]);
+    slider.dispatchEvent(new Event("input"));
+  });
+}
+$("radiation-cleared").addEventListener("click", () => {
+  const slider = $("radiation-radius");
+  slider.value = "0";
+  slider.dispatchEvent(new Event("input"));
+});
+$("aurora-before").addEventListener("click", () => { state.auroraExploded = false; scheduleDraw(); });
+$("aurora-after").addEventListener("click", () => { state.auroraExploded = true; scheduleDraw(); });
+$("place-scanner").addEventListener("click", () => {
+  state.placingScanner = !state.placingScanner;
+  setStatus(state.placingScanner ? "Click the map to place the scanner" : "");
+});
+$("remove-scanners").addEventListener("click", () => {
+  if (!confirm("Remove all scanners? This cannot be undone.")) return;
+  state.scanners = [];
+  saveScanners(); renderScanners(); updateScannerCount(); scheduleDraw();
+});
+$("scanner-target").addEventListener("change", (event) => {
+  state.scannerTarget = event.target.value.trim();
+  loadScannerSlots();
 });
 window.addEventListener("resize", scheduleDraw);
 init();

@@ -85,6 +85,12 @@ def extract(evidence, dump, language, output, context=None):
                 count=int(scan.get("totalFragments", 1)),
                 seconds=float(scan.get("scanTime", 0)),
                 is_fragment=parse_bool(scan.get("isFragment", "")),
+                locked=parse_bool(scan.get("locked", "")),
+                min_fragments=int(scan.get("minFragments", 0) or 0),
+                max_fragments=int(scan.get("maxFragments", 0) or 0),
+                destroy_after_scan=parse_bool(scan.get("destroyAfterScan", "")),
+                encyclopedia=str(scan.get("encyclopedia", "")).strip('"') or None,
+                unlock_story_goal=str(scan.get("unlockStoryGoal", "")).strip('"') or None,
             ),
         )
     for block in re.split(r"^\t{3}\[\d+\]\n", section("analysisTech"), flags=re.M)[1:]:
@@ -93,8 +99,9 @@ def extract(evidence, dump, language, output, context=None):
             r"List`1 unlockTechTypes\n(.*?)(?=\n\t{4}[^\t]|\Z)", block, re.S
         )
         if trigger and unlock:
+            goals = re.findall(r'string data = "([^"]+)"', block.split("storyGoals")[-1]) if "storyGoals" in block else []
             for n in re.findall(r"SInt32 data = (\d+)", unlock[1]):
-                add(tech(n), dict(kind="analysis", tech=tech(trigger[1])))
+                add(tech(n), dict(kind="analysis", tech=tech(trigger[1]), story_goals=goals))
     for block in re.split(r"^\t{3}\[\d+\]\n", section("compoundTech"), flags=re.M)[1:]:
         target = re.search(r"SInt32 techType = (\d+)", block)
         if target:
@@ -252,7 +259,7 @@ def extract(evidence, dump, language, output, context=None):
             ]
         },
         day=dict(
-            seconds=constant(code("DayNightCycle"), "kDayLengthSeconds"),
+            seconds=constant(code("DayNightCycle"), "kDayLengthSeconds") or constant(code("DayNightCycle"), "dayLengthSeconds"),
             sunrise=scalar(day, "sunRiseTime"),
             sunset=scalar(day, "sunSetTime"),
         ),

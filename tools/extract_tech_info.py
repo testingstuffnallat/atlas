@@ -186,7 +186,7 @@ STATS = {
     "growthDuration": "Growth duration (s)",
     "spawnInterval": "Spawn interval (s)",
     "fruitSpawnInterval": "Fruit spawn interval (s)",
-    "waterParkSize": "Alien containment size",
+    "wpPieceCapacity": "Alien containment capacity",
     "maxPlants": "Maximum plants",
     "capacity": "Capacity",
     "minDamage": "Minimum damage",

@@ -709,6 +709,66 @@ pub fn contour_world(meta: &Metadata, point: [f32; 2]) -> [f32; 2] {
 // Bake biome color and terrain shading into one texture rather than stacking opaque maps.
 /// Rebuild surface relief from the imported water-space floor beneath the island.
 /// Keep the original raster cached by the caller so toggling is reversible.
+/// Surface heights with the Floating Island replaced by the
+/// water-space floor beneath it, as the desktop toggle renders.
+/// Bounds are located from the southwest landmass in the land
+/// raster, matching the desktop map. Returns None when the rasters
+/// do not match the metadata.
+pub(crate) fn heights_without_floating_island(
+    meta: &Metadata,
+    surface: &[f32],
+    land: &[f32],
+    caves: &CaveIntervals,
+) -> Option<Vec<f32>> {
+    let pixels = meta.width.checked_mul(meta.height)?;
+    if surface.len() != pixels || land.len() != pixels || pixels == 0 {
+        return None;
+    }
+    let step_x = meta.world_size / meta.width as f32;
+    let step_z = meta.world_size / meta.height as f32;
+    let mut bounds = [
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    for (i, height) in land.iter().enumerate() {
+        if !height.is_finite() || *height < 0.0 {
+            continue;
+        }
+        let x = meta.origin[0] + (i % meta.width) as f32 * step_x;
+        let z = meta.origin[2] + (i / meta.width) as f32 * step_z;
+        if x < 0.0 && z < 0.0 {
+            bounds[0] = bounds[0].min(x - 32.0);
+            bounds[1] = bounds[1].min(z - 32.0);
+            bounds[2] = bounds[2].max(x + step_x + 32.0);
+            bounds[3] = bounds[3].max(z + step_z + 32.0);
+        }
+    }
+    let mut heights = surface.to_vec();
+    if !bounds[0].is_finite() {
+        return Some(heights);
+    }
+    for (i, height) in heights.iter_mut().enumerate() {
+        let x = meta.origin[0] + (i % meta.width) as f32 * step_x;
+        let z = meta.origin[2] + (i / meta.width) as f32 * step_z;
+        if x >= bounds[0] && x <= bounds[2] && z >= bounds[1] && z <= bounds[3] && *height > -100.0
+        {
+            *height = if caves.offsets.len() == pixels + 1 {
+                caves.column(i)
+            } else {
+                &[]
+            }
+            .iter()
+            .map(|pair| pair[0])
+            .filter(|floor| floor.is_finite() && *floor <= -100.0)
+            .max_by(f32::total_cmp)
+            .unwrap_or(f32::NAN);
+        }
+    }
+    Some(heights)
+}
+
 pub fn without_floating_island(
     ctx: &egui::Context,
     meta: &Metadata,

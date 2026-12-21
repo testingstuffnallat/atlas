@@ -38,7 +38,7 @@ def extract(tech_data, enum_path, craft_data, language):
             categories[found[1]] = category
     if not categories:
         raise ValueError("CraftData category metadata missing")
-    blacklist_match = re.search(r"HashSet<TechType> blacklist\b(.*?);", source, re.S)
+    blacklist_match = re.search(r"HashSet<TechType> (?:blacklist|exclusionList)\b(.*?);", source, re.S)
     blacklist = (
         set(re.findall(r"TechType\.(\w+)", blacklist_match[1]))
         if blacklist_match

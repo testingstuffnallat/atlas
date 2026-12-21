@@ -17,7 +17,7 @@ use atlas_core::{
     slots as parse_slots, spawn_probabilities,
 };
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::{
@@ -29,10 +29,14 @@ use std::time::{Duration, Instant};
 const INDEX_HTML: &str = include_str!("../web-map/index.html");
 const APP_JS: &str = include_str!("../web-map/app.js");
 const STYLE_CSS: &str = include_str!("../web-map/style.css");
-/// Longest side of a baked layer image. The desktop map keeps full
-/// import resolution; the browser only needs a legible overview and
-/// object markers carry the detail.
-const MAX_IMAGE_SIDE: usize = 1024;
+/// Layer image resolutions the page may request. 1024 is the
+/// default; 2048 and 4096 are opt-in for sharper deep zoom, at the
+/// cost of larger bakes and downloads.
+const IMAGE_SIDES: [usize; 3] = [1024, 2048, 4096];
+const DEFAULT_IMAGE_SIDE: usize = 1024;
+/// Bound the baked-image cache: a full set of 4096px layers would
+/// otherwise grow without limit as the user browses.
+const MAX_IMAGE_CACHE_BYTES: usize = 192 * 1024 * 1024;
 const MAX_REQUEST_LINE_BYTES: usize = 8 * 1024;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
@@ -54,12 +58,43 @@ struct Data {
     meta_json: Arc<Vec<u8>>,
     objects_bin: Arc<Vec<u8>>,
     sites_json: Arc<Vec<u8>>,
+    overlays_json: Arc<Vec<u8>>,
     slots: Vec<Slot>,
     slot_layers: Vec<MapLayer>,
     slots_cache: Mutex<BTreeMap<usize, Arc<Vec<u8>>>>,
     slots_lock: Mutex<()>,
-    images: Mutex<BTreeMap<String, Arc<Vec<u8>>>>,
+    images: Mutex<ImageCache>,
     bake_lock: Mutex<()>,
+}
+
+#[derive(Default)]
+struct ImageCache {
+    images: BTreeMap<String, Arc<Vec<u8>>>,
+    order: VecDeque<String>,
+    bytes: usize,
+}
+impl ImageCache {
+    fn get(&self, key: &str) -> Option<Arc<Vec<u8>>> {
+        self.images.get(key).cloned()
+    }
+    fn insert(&mut self, key: String, image: Arc<Vec<u8>>) {
+        if let Some(old) = self.images.insert(key.clone(), image.clone()) {
+            self.bytes -= old.len();
+            self.order.retain(|existing| existing != &key);
+        }
+        self.bytes += image.len();
+        self.order.push_back(key);
+        // Evict least-recently-baked first, but always keep the
+        // image just baked even if it alone exceeds the cap.
+        while self.bytes > MAX_IMAGE_CACHE_BYTES && self.order.len() > 1 {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.images.remove(&oldest) {
+                self.bytes -= evicted.len();
+            }
+        }
+    }
 }
 
 fn asset_bytes(name: &str) -> Result<&'static [u8], String> {
@@ -150,6 +185,10 @@ fn sites_json(
     }
     let mut trimmed = Vec::with_capacity(file.sites.len());
     for site in &file.sites {
+        // Brine pools and alien arches are excluded from the web map.
+        if matches!(site.kind.as_str(), "AlienArch" | "BrinePool") {
+            continue;
+        }
         if site.name.trim().is_empty()
             || site.name.chars().count() > 200
             || site.kind.trim().is_empty()
@@ -173,6 +212,168 @@ fn valid_cave_batches(batch_list: &[CaveBatch]) -> bool {
         && batch_list
             .iter()
             .all(|batch| batch.biome.chars().count() <= 128)
+}
+
+fn finite_point(value: &serde_json::Value, len: usize) -> bool {
+    value.as_array().is_some_and(|items| {
+        items.len() == len
+            && items
+                .iter()
+                .all(|item| item.as_f64().is_some_and(f64::is_finite))
+    })
+}
+fn bounded_number(value: &serde_json::Value, max: f64) -> bool {
+    value
+        .as_f64()
+        .is_some_and(|number| number.is_finite() && number.abs() <= max)
+}
+
+/// Overlay data for the page, built at runtime from imported files.
+/// Brine pools, temperature and alien arches are excluded by
+/// request and never read here. An optional overlay whose file is
+/// missing or malformed is reported as null (unavailable) rather
+/// than failing the whole map, matching the desktop toggles.
+fn overlays_payload(
+    meta: &Metadata,
+    biomes: &[u8],
+    get: impl Fn(&str) -> Option<Vec<u8>>,
+) -> serde_json::Value {
+    let capabilities = meta.capabilities();
+    let json =
+        |name: &str| -> Option<serde_json::Value> { serde_json::from_slice(&get(name)?).ok() };
+    let hazards = json("aurora-hazards.json").filter(|value| {
+        finite_point(&value["radiation"]["center_xyz"], 3)
+            && bounded_number(&value["radiation"]["start_radius"], 100_000.0)
+            && bounded_number(&value["radiation"]["max_radius"], 100_000.0)
+            && finite_point(&value["explosion"]["center_xyz"], 3)
+            && bounded_number(&value["explosion"]["damage_radius"], 100_000.0)
+            && bounded_number(&value["explosion"]["force_radius"], 100_000.0)
+    });
+    let treaders = json("sea-treader-paths.json").filter(|value| {
+        value["paths"].as_array().is_some_and(|paths| {
+            paths.len() <= 64
+                && paths.iter().all(|path| {
+                    path["points_xyz"].as_array().is_some_and(|points| {
+                        points.len() <= 100_000 && points.iter().all(|point| finite_point(point, 3))
+                    }) && ["grazing_ranges", "grazing_times"].iter().all(|key| {
+                        path[key].as_array().is_none_or(|items| {
+                            items.len() <= 100_000
+                                && items.iter().all(|item| bounded_number(item, 100_000.0))
+                        })
+                    })
+                })
+        }) && bounded_number(&value["min_leash_distance"], 100_000.0)
+    });
+    let aurora = if capabilities.aurora {
+        json("aurora-shape.json").filter(|value| {
+            ["polygons", "intact_polygons"].iter().all(|key| {
+                value[key].as_array().is_none_or(|rings| {
+                    rings.len() <= 1024
+                        && rings.iter().all(|ring| {
+                            ring.as_array().is_some_and(|points| {
+                                points.len() <= 100_000
+                                    && points.iter().all(|point| finite_point(point, 2))
+                            })
+                        })
+                })
+            }) && value["polygons"]
+                .as_array()
+                .is_some_and(|rings| !rings.is_empty())
+        })
+    } else {
+        None
+    };
+    let vehicle = json("mvb-placement.json").and_then(|value| {
+        let width = value["width"].as_u64()?;
+        let height = value["height"].as_u64()?;
+        let pixels = width.checked_mul(height)?;
+        if width == 0
+            || height == 0
+            || width > 8192
+            || height > 8192
+            || pixels > 64 * 1024 * 1024
+            || !bounded_number(&value["world_size"], 1_000_000.0)
+            || value["world_size"].as_f64()? <= 0.0
+            || !finite_point(&value["origin_xz"], 2)
+            || value["mask_orientation"].as_str() != Some("row0-maxZ")
+            || get("mvb-placement-mask.bin")?.len() as u64 != pixels
+        {
+            return None;
+        }
+        Some(value)
+    });
+    let lifepod = capabilities.lifepod_start
+        && get("lifepod-start-mask.bin").is_some_and(|mask| mask.len() == 512 * 512);
+    let scanner = json("planning.json").and_then(|value| {
+        let scanner = &value["scanner"];
+        let triple = |key: &str| {
+            scanner[key].as_array().is_some_and(|items| {
+                items.len() == 3 && items.iter().all(|item| bounded_number(item, 100_000.0))
+            })
+        };
+        (triple("range") && triple("interval")).then(|| {
+            serde_json::json!({
+                "range": scanner["range"],
+                "interval": scanner["interval"],
+                "upgrade_slots": scanner["upgrade_slots"].as_u64().unwrap_or(0).min(100),
+            })
+        })
+    });
+    let crater: Vec<_> =
+        crate::maps::smooth_segments(&crate::maps::crater_outline_from(meta, biomes))
+            .iter()
+            .map(|segment| {
+                [
+                    crate::maps::contour_world(meta, segment[0]),
+                    crate::maps::contour_world(meta, segment[1]),
+                ]
+            })
+            .collect();
+    serde_json::json!({
+        "world_edge_label": capabilities.world_edge_label,
+        "floating_island": capabilities.floating_island,
+        "aurora_available": capabilities.aurora,
+        "lifepod_available": capabilities.lifepod_start,
+        "hazards": hazards,
+        "treaders": treaders,
+        "aurora": aurora,
+        "vehicle": vehicle,
+        "lifepod": lifepod,
+        "scanner": scanner,
+        "crater": crater,
+    })
+}
+
+fn bake_mask_png(
+    width: usize,
+    height: usize,
+    mask: &[u8],
+    colour: [u8; 4],
+    filled: impl Fn(u8) -> bool,
+) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 || width.checked_mul(height) != Some(mask.len()) {
+        return Err("Overlay mask does not match its metadata".into());
+    }
+    let mut rgba = vec![0u8; mask.len() * 4];
+    for (index, value) in mask.iter().enumerate() {
+        if filled(*value) {
+            rgba[index * 4..index * 4 + 4].copy_from_slice(&colour);
+        }
+    }
+    let mut png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(
+            &mut png,
+            u32::try_from(width).map_err(|_| "Overlay mask overflow")?,
+            u32::try_from(height).map_err(|_| "Overlay mask overflow")?,
+        );
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+        writer.write_image_data(&rgba).map_err(|e| e.to_string())?;
+    }
+    Ok(png)
 }
 
 impl Data {
@@ -256,6 +457,17 @@ impl Data {
                 tag.map(String::as_str),
             ));
         }
+        let mut slot_counts = vec![0usize; meta.types.len()];
+        for slot in &slots {
+            if let Some(candidates) = meta.candidates.get(&slot.biome.to_string()) {
+                let mut seen = std::collections::BTreeSet::new();
+                for candidate in candidates {
+                    if seen.insert(candidate.entity) && candidate.entity < slot_counts.len() {
+                        slot_counts[candidate.entity] += 1;
+                    }
+                }
+            }
+        }
         let layers: Vec<_> = MapLayer::MAJOR
             .into_iter()
             .map(|layer| {
@@ -280,37 +492,105 @@ impl Data {
             "layers": layers,
             "types": types,
             "sources": meta.sources,
+            "biome_colours": meta.biomes.iter().enumerate().map(|(i,_)| { let c=crate::map_screen::color(i); format!("#{:02x}{:02x}{:02x}",c.r(),c.g(),c.b()) }).collect::<Vec<_>>(),
+            "slot_counts": slot_counts,
         }))
         .map_err(|e| e.to_string())?;
         let sites_json = sites_json(asset_text("overlay-sites.json")?, &meta, &batches)?;
+        let overlays_json = serde_json::to_vec(&overlays_payload(&meta, biomes, |name| {
+            assets::optional_bytes(name).map(<[u8]>::to_vec)
+        }))
+        .map_err(|e| e.to_string())?;
         Ok(Self {
             meta,
             meta_json: Arc::new(meta_json),
             objects_bin: Arc::new(objects_bin),
             sites_json: Arc::new(sites_json),
+            overlays_json: Arc::new(overlays_json),
             slots,
             slot_layers,
             slots_cache: Mutex::new(BTreeMap::new()),
             slots_lock: Mutex::new(()),
-            images: Mutex::new(BTreeMap::new()),
+            images: Mutex::new(ImageCache::default()),
             bake_lock: Mutex::new(()),
         })
     }
 
-    fn layer_image(&self, layer: MapLayer, mode: &str) -> Result<Arc<Vec<u8>>, String> {
-        if !matches!(mode, "biome" | "depth" | "borders") {
+    fn layer_image(
+        &self,
+        layer: MapLayer,
+        mode: &str,
+        side: usize,
+        island: bool,
+    ) -> Result<Arc<Vec<u8>>, String> {
+        if !matches!(mode, "biome" | "depth" | "borders") || !IMAGE_SIDES.contains(&side) {
             return Err("Unknown layer image mode".into());
         }
         let file = layer.storage_file().ok_or("Layer has no raster")?;
-        self.cached_image(&format!("{}/{mode}", layer.id()), || {
+        let island =
+            island || layer != MapLayer::Surface || !self.meta.capabilities().floating_island;
+        self.cached_image(&format!("{}/{mode}/{side}/{island}", layer.id()), || {
+            let depth = asset_bytes(file)?;
+            let alternate;
+            let heights = if island {
+                None
+            } else {
+                let parse = |bytes: &[u8]| -> Vec<f32> {
+                    bytes
+                        .chunks_exact(4)
+                        .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+                        .collect()
+                };
+                alternate = crate::maps::heights_without_floating_island(
+                    &self.meta,
+                    &parse(depth),
+                    &parse(asset_bytes("depth-islands.bin")?),
+                    &crate::maps::CaveIntervals::load(),
+                )
+                .ok_or("Imported surface raster does not match metadata")?;
+                Some(alternate.as_slice())
+            };
             bake_png(
                 &self.meta,
                 layer,
                 mode,
+                side,
                 asset_bytes("biomes.bin")?,
-                asset_bytes(file)?,
+                depth,
+                heights,
             )
         })
+    }
+
+    fn overlay_image(&self, name: &str) -> Option<Arc<Vec<u8>>> {
+        self.cached_image(&format!("overlay/{name}"), || match name {
+            "lifepod" if self.meta.capabilities().lifepod_start => bake_mask_png(
+                512,
+                512,
+                asset_bytes("lifepod-start-mask.bin")?,
+                [218, 122, 158, 145],
+                |value| value > 0,
+            ),
+            "vehicle" => {
+                let value: serde_json::Value =
+                    serde_json::from_slice(asset_bytes("mvb-placement.json")?)
+                        .map_err(|e| e.to_string())?;
+                let width = value["width"].as_u64().ok_or("Invalid vehicle mask")? as usize;
+                let height = value["height"].as_u64().ok_or("Invalid vehicle mask")? as usize;
+                if value["mask_orientation"].as_str() != Some("row0-maxZ") {
+                    return Err("Invalid vehicle mask".into());
+                }
+                bake_mask_png(
+                    width,
+                    height,
+                    asset_bytes("mvb-placement-mask.bin")?,
+                    [247, 124, 128, 90],
+                    |value| value == 0,
+                )
+            }
+            _ => Err("Unknown overlay".into()),
+        })
+        .ok()
     }
 
     /// Single-flight image cache: concurrent requests for one layer
@@ -424,6 +704,10 @@ fn point_json(
         .unwrap_or_else(|_| b"{\"biome\":null,\"height\":null}".to_vec())
 }
 
+fn image_step(width: usize, height: usize, side: usize) -> usize {
+    width.max(height).div_ceil(side).max(1)
+}
+
 /// Bake one layer image from the imported rasters, mirroring the
 /// desktop biome/depth colours at browser-friendly resolution.
 /// Output row 0 is north so the page can draw it unflipped.
@@ -431,14 +715,17 @@ fn bake_png(
     meta: &Metadata,
     layer: MapLayer,
     mode: &str,
+    side: usize,
     biomes: &[u8],
     depth: &[u8],
+    heights: Option<&[f32]>,
 ) -> Result<Vec<u8>, String> {
     if meta.width == 0
         || meta.height == 0
         || !meta.world_size.is_finite()
         || meta.world_size <= 0.0
         || !matches!(mode, "biome" | "depth" | "borders")
+        || !IMAGE_SIDES.contains(&side)
     {
         return Err("Imported map geometry is invalid".into());
     }
@@ -447,10 +734,16 @@ fn bake_png(
         .checked_mul(meta.height)
         .ok_or("Map dimensions overflow")?;
     let depth_bytes = pixels.checked_mul(4).ok_or("Map dimensions overflow")?;
-    if biomes.len() != pixels || depth.len() != depth_bytes {
+    if biomes.len() != pixels
+        || depth.len() != depth_bytes
+        || heights.is_some_and(|heights| heights.len() != pixels)
+    {
         return Err("Imported map rasters do not match metadata".into());
     }
     let height_at = |index: usize| {
+        if let Some(heights) = heights {
+            return heights.get(index).copied().unwrap_or(f32::NAN);
+        }
         index
             .checked_mul(4)
             .and_then(|offset| depth.get(offset..offset + 4))
@@ -470,9 +763,7 @@ fn bake_png(
             _ => height_at(index).is_finite().then(biome).flatten(),
         }
     };
-    let step = (meta.width.max(meta.height))
-        .div_ceil(MAX_IMAGE_SIDE)
-        .max(1);
+    let step = image_step(meta.width, meta.height, side);
     let out_w = meta.width.div_ceil(step);
     let out_h = meta.height.div_ceil(step);
     // Depth range from finite samples, excluding spikes by percentile
@@ -673,6 +964,16 @@ fn route(data: &Data, path: &str, query: &str) -> Response {
             Response::ok_shared("application/octet-stream", data.objects_bin.clone())
         }
         "/api/sites.json" => Response::ok_shared("application/json", data.sites_json.clone()),
+        "/api/overlays.json" => Response::ok_shared("application/json", data.overlays_json.clone()),
+        "/api/overlay/lifepod.png" | "/api/overlay/vehicle.png" => {
+            let name = path
+                .trim_start_matches("/api/overlay/")
+                .trim_end_matches(".png");
+            match data.overlay_image(name) {
+                Some(image) => Response::ok_shared("image/png", image),
+                None => Response::not_found(),
+            }
+        }
         "/api/slots" => match query_value(query, "entity")
             .and_then(|v| v.parse().ok())
             .and_then(|entity| data.slots_for(entity))
@@ -709,11 +1010,34 @@ fn route(data: &Data, path: &str, query: &str) -> Response {
             let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
             if parts.len() == 4 && parts[0] == "api" && parts[1] == "layer" {
                 let mode = parts[3].strip_suffix(".png").unwrap_or("");
+                let has = |key: &str| {
+                    query
+                        .split('&')
+                        .any(|pair| pair.split_once('=').is_some_and(|(name, _)| name == key))
+                };
+                let side = if has("size") {
+                    query_value(query, "size")
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .filter(|side| IMAGE_SIDES.contains(side))
+                } else {
+                    Some(DEFAULT_IMAGE_SIDE)
+                };
+                let island = if has("island") {
+                    match query_value(query, "island") {
+                        Some("1") => Some(true),
+                        Some("0") => Some(false),
+                        _ => None,
+                    }
+                } else {
+                    Some(true)
+                };
                 if let Some(layer) = MapLayer::from_id(parts[2])
                     && layer.is_major()
                     && matches!(mode, "biome" | "depth" | "borders")
+                    && let Some(side) = side
+                    && let Some(island) = island
                 {
-                    return match data.layer_image(layer, mode) {
+                    return match data.layer_image(layer, mode, side, island) {
                         Ok(image) => Response::ok_shared("image/png", image),
                         Err(_) => Response::internal_error(),
                     };
@@ -1294,11 +1618,12 @@ mod tests {
             meta_json: Arc::new(b"{}".to_vec()),
             objects_bin: Arc::new(Vec::new()),
             sites_json: Arc::new(b"{\"sites\":[]}".to_vec()),
+            overlays_json: Arc::new(b"{}".to_vec()),
             slots: Vec::new(),
             slot_layers: Vec::new(),
             slots_cache: Mutex::new(BTreeMap::new()),
             slots_lock: Mutex::new(()),
-            images: Mutex::new(BTreeMap::new()),
+            images: Mutex::new(ImageCache::default()),
             bake_lock: Mutex::new(()),
         }
     }
@@ -1334,7 +1659,16 @@ mod tests {
             .iter()
             .flat_map(|h| h.to_le_bytes())
             .collect();
-        let png = bake_png(&meta, MapLayer::Surface, "biome", &biomes, &depth).unwrap();
+        let png = bake_png(
+            &meta,
+            MapLayer::Surface,
+            "biome",
+            1024,
+            &biomes,
+            &depth,
+            None,
+        )
+        .unwrap();
         assert_eq!(&png[1..4], b"PNG");
         let decoder = png::Decoder::new(std::io::Cursor::new(&png));
         let mut reader = decoder.read_info().unwrap();
@@ -1347,9 +1681,39 @@ mod tests {
         assert_eq!(&buffer[0..4], &north);
         assert_eq!(&buffer[48..52], &south);
         // Depth mode and borders also bake; bad rasters are rejected.
-        assert!(bake_png(&meta, MapLayer::Surface, "depth", &biomes, &depth).is_ok());
-        assert!(bake_png(&meta, MapLayer::Surface, "borders", &biomes, &depth).is_ok());
-        assert!(bake_png(&meta, MapLayer::Surface, "biome", &[0], &depth).is_err());
+        assert!(
+            bake_png(
+                &meta,
+                MapLayer::Surface,
+                "depth",
+                1024,
+                &biomes,
+                &depth,
+                None
+            )
+            .is_ok()
+        );
+        assert!(
+            bake_png(
+                &meta,
+                MapLayer::Surface,
+                "borders",
+                1024,
+                &biomes,
+                &depth,
+                None
+            )
+            .is_ok()
+        );
+        assert!(bake_png(&meta, MapLayer::Surface, "biome", 1024, &[0], &depth, None).is_err());
+    }
+
+    #[test]
+    fn layer_resolution_scales_bake_step() {
+        assert_eq!(image_step(4096, 4096, 1024), 4);
+        assert_eq!(image_step(4096, 4096, 2048), 2);
+        assert_eq!(image_step(4096, 4096, 4096), 1);
+        assert_eq!(image_step(512, 512, 4096), 1);
     }
 
     #[test]
@@ -1359,6 +1723,15 @@ mod tests {
         assert_eq!(route(&data, "/app.js", "").status, "200 OK");
         assert_eq!(route(&data, "/api/meta.json", "").body.as_slice(), b"{}");
         assert_eq!(route(&data, "/api/slots", "").status, "404 Not Found");
+        // Only 1024 (default), 2048 and 4096 layer images exist.
+        assert_eq!(
+            route(&data, "/api/layer/surface/biome.png", "size=512").status,
+            "404 Not Found"
+        );
+        assert_eq!(
+            route(&data, "/api/layer/surface/biome.png", "size=4096&size=1024").status,
+            "404 Not Found"
+        );
         assert_eq!(
             route(&data, "/terrain-colours.bin", "").status,
             "404 Not Found"
@@ -1396,12 +1769,12 @@ mod tests {
         let mut zero = synthetic_meta();
         zero.width = 0;
         assert!(validate_meta(&zero).is_err());
-        assert!(bake_png(&zero, MapLayer::Surface, "biome", &[], &[]).is_err());
+        assert!(bake_png(&zero, MapLayer::Surface, "biome", 1024, &[], &[], None).is_err());
         let mut huge = synthetic_meta();
         huge.width = usize::MAX;
         huge.height = 2;
         assert!(validate_meta(&huge).is_err());
-        assert!(bake_png(&huge, MapLayer::Surface, "biome", &[], &[]).is_err());
+        assert!(bake_png(&huge, MapLayer::Surface, "biome", 1024, &[], &[], None).is_err());
         // Sites: typed, finite, named, and classified by layer.
         let batches = BTreeMap::new();
         let valid = sites_json(
@@ -1412,6 +1785,14 @@ mod tests {
         .unwrap();
         let valid: serde_json::Value = serde_json::from_slice(&valid).unwrap();
         assert_eq!(valid["sites"][0]["layer"], MapLayer::Land.index());
+        let excluded = sites_json(
+            r#"{"sites":[{"name":"Arch","kind":"AlienArch","position_xyz":[0,0,0]},{"name":"Brine","kind":"BrinePool","position_xyz":[0,0,0]}]}"#,
+            &meta,
+            &batches,
+        )
+        .unwrap();
+        let excluded: serde_json::Value = serde_json::from_slice(&excluded).unwrap();
+        assert_eq!(excluded["sites"].as_array().unwrap().len(), 0);
         for invalid in [
             "not json",
             r#"{"sites":{}}"#,
@@ -1422,6 +1803,37 @@ mod tests {
         ] {
             assert!(sites_json(invalid, &meta, &batches).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn overlays_payload_includes_rest_and_excludes_brine_temp_arches() {
+        let meta = synthetic_meta();
+        let files: BTreeMap<&str, Vec<u8>> = BTreeMap::from([
+            ("aurora-hazards.json", br#"{"radiation":{"center_xyz":[1,2,3],"start_radius":10,"max_radius":20},"explosion":{"center_xyz":[1,2,3],"damage_radius":5,"force_radius":9}}"#.to_vec()),
+            ("sea-treader-paths.json", br#"{"paths":[{"points_xyz":[[0,0,0],[1,1,1]],"grazing_ranges":[5],"grazing_times":[7]}],"min_leash_distance":3}"#.to_vec()),
+            ("aurora-shape.json", br#"{"polygons":[[[0,0],[1,0],[0,1]]],"intact_polygons":[]}"#.to_vec()),
+            ("mvb-placement.json", br#"{"width":2,"height":2,"world_size":4096,"origin_xz":[-2048,-2048],"mask_orientation":"row0-maxZ"}"#.to_vec()),
+            ("mvb-placement-mask.bin", vec![1, 0, 1, 1]),
+            ("lifepod-start-mask.bin", vec![1; 512 * 512]),
+            ("planning.json", br#"{"scanner":{"range":[500,100,10],"interval":[10,30,1],"upgrade_slots":4},"temperature":{"biomes":{}}}"#.to_vec()),
+            ("world-features.json", br#"{"arches":[],"brine_pools":[]}"#.to_vec()),
+        ]);
+        let payload = overlays_payload(&meta, &[0; 16], |name| files.get(name).cloned());
+        assert_eq!(payload["world_edge_label"], "Outline Crater");
+        assert_eq!(payload["hazards"]["radiation"]["max_radius"], 20);
+        assert_eq!(payload["treaders"]["paths"][0]["grazing_ranges"][0], 5);
+        assert!(payload["aurora"]["polygons"].is_array());
+        assert_eq!(payload["vehicle"]["width"], 2);
+        assert_eq!(payload["lifepod"], true);
+        assert_eq!(payload["scanner"]["upgrade_slots"], 4);
+        let text = payload.to_string();
+        assert!(!text.contains("brine") && !text.contains("temperature") && !text.contains("arch"));
+        // Malformed optional overlays are unavailable, not fatal.
+        let payload = overlays_payload(&meta, &[0; 16], |_| Some(b"nope".to_vec()));
+        assert!(payload["hazards"].is_null() && payload["scanner"].is_null());
+        // Mask bake rejects mismatched dimensions.
+        assert!(bake_mask_png(2, 2, &[1], [0; 4], |v| v > 0).is_err());
+        assert!(bake_mask_png(2, 2, &[1, 0, 0, 0], [9, 9, 9, 9], |v| v > 0).is_ok());
     }
 
     #[test]

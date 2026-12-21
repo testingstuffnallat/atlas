@@ -205,9 +205,6 @@ class CachedExportTests(unittest.TestCase):
             self.assertEqual(index3, index)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 class UiIconTests(unittest.TestCase):
     def test_ui_icons_resolve_generic_sprites_and_trim_padding(self):
         from PIL import Image
@@ -215,7 +212,7 @@ class UiIconTests(unittest.TestCase):
             root, output = Path(tmp) / "sprites", Path(tmp) / "out"
             root.mkdir(); output.mkdir()
             rows = ""
-            for i, name in enumerate(["PDA", "DataBox", "Scanner", "HandIcon", "Fragment", "PDA2Broken"]):
+            for i, name in enumerate(["PDA", "DataBox", "Scanner", "Hand", "ScrollHandle", "SignBlueprint", "unknown", "Fragment", "PDA2Broken"]):
                 image = Image.new("RGBA", (20, 20), (0, 0, 0, 0))
                 for x in range(5, 15):
                     for y in range(5, 15):
@@ -227,7 +224,11 @@ class UiIconTests(unittest.TestCase):
             self.assertEqual(chosen["default"], "PDA")
             self.assertEqual(chosen["data-box"], "DataBox")
             self.assertEqual(chosen["object-scan"], "Scanner")
-            self.assertEqual(chosen["hand"], "HandIcon")
+            self.assertEqual(chosen["hand"], "Hand")
             self.assertEqual(chosen["fragment-scan"], "Fragment")
             with Image.open(output / result["__ui__/default"]) as image:
                 self.assertEqual(image.size, (10, 10))
+
+
+if __name__ == "__main__":
+    unittest.main()

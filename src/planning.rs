@@ -48,6 +48,13 @@ pub struct BlueprintRoute {
     pub is_fragment: Option<bool>,
     pub source: Option<String>,
     pub mode: Option<i64>,
+    pub locked: Option<bool>,
+    pub min_fragments: Option<u64>,
+    pub max_fragments: Option<u64>,
+    pub destroy_after_scan: Option<bool>,
+    pub encyclopedia: Option<String>,
+    pub unlock_story_goal: Option<String>,
+    pub story_goals: Vec<String>,
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -247,6 +254,49 @@ impl Data {
         }
         self.compute_sources(tech)
     }
+    /// Icons to show beside a blueprint: extracted sprites only.
+    /// A combined unlock has no sprite of its own in either game, so
+    /// it shows the unlock icons of each required blueprint instead
+    /// (recursively, cycle-safe, de-duplicated). A route with no
+    /// extracted sprite shows no icon at all, never a drawn symbol.
+    pub fn display_sources(&self, tech: &str) -> Vec<(BlueprintSource, String)> {
+        fn expand(
+            data: &Data,
+            tech: &str,
+            via: Option<&str>,
+            seen: &mut BTreeSet<String>,
+            out: &mut Vec<(BlueprintSource, String)>,
+        ) {
+            if !seen.insert(tech.to_owned()) {
+                return;
+            }
+            for source in data.sources(tech) {
+                if source == BlueprintSource::Compound {
+                    for route in data.blueprints.get(tech).into_iter().flatten() {
+                        if route.kind == "compound" {
+                            for required in &route.requires {
+                                expand(data, required, Some(tech), seen, out);
+                            }
+                        }
+                    }
+                } else {
+                    let label = match via {
+                        Some(_) => {
+                            format!("Combined Unlock: {} ({})", data.name(tech), source.label())
+                        }
+                        None => source.label().to_owned(),
+                    };
+                    if !out.iter().any(|(existing, _)| *existing == source) {
+                        out.push((source, label));
+                    }
+                }
+            }
+            seen.remove(tech);
+        }
+        let mut out = Vec::new();
+        expand(self, tech, None, &mut BTreeSet::new(), &mut out);
+        out
+    }
     fn compute_sources(&self, tech: &str) -> Vec<BlueprintSource> {
         let mut sources = BTreeSet::new();
         if self.default_set.contains(tech)
@@ -424,112 +474,32 @@ impl Data {
         groups
     }
 }
-/// Blueprint source icon: the extracted game sprite when the icon
-/// import provided one, centred in a fixed cell matching the row
-/// height; otherwise a drawn symbol so old imports still work.
+/// Blueprint source icon: the extracted game sprite, centred in a
+/// fixed cell matching the row height. No extracted sprite means no
+/// icon; drawn substitute symbols are not used.
 fn centred_icon_rect(center: egui::Pos2, size: egui::Vec2) -> Rect {
     let scale = 18. / size.x.max(size.y).max(1.);
     Rect::from_center_size(center, size * scale)
 }
 fn source_icon(
     ui: &mut egui::Ui,
-    source: BlueprintSource,
+    label: &str,
     texture: Option<egui::TextureHandle>,
     cell_height: f32,
 ) {
+    let Some(texture) = texture else {
+        return;
+    };
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(20., cell_height), egui::Sense::hover());
-    let c = rect.center();
-    if let Some(texture) = texture {
-        let image_rect = centred_icon_rect(c, texture.size_vec2());
-        ui.painter().image(
-            texture.id(),
-            image_rect,
-            Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)),
-            Color32::WHITE,
-        );
-        response.on_hover_text(source.label());
-        return;
-    }
-    let p = ui.painter();
-    match source {
-        BlueprintSource::FragmentScan | BlueprintSource::ObjectScan => {
-            p.circle_stroke(c + egui::vec2(-2., -2.), 5., Stroke::new(1.8_f32, ACCENT()));
-            p.line_segment(
-                [c + egui::vec2(2., 2.), c + egui::vec2(7., 7.)],
-                Stroke::new(2.2_f32, ACCENT()),
-            );
-            if source == BlueprintSource::FragmentScan {
-                p.circle_filled(c + egui::vec2(-2., -2.), 1.8, ACCENT());
-            }
-        }
-        BlueprintSource::Default => {
-            p.rect_stroke(
-                Rect::from_center_size(c, egui::vec2(11., 15.)),
-                2.,
-                Stroke::new(1.8_f32, ACCENT()),
-                egui::StrokeKind::Inside,
-            );
-            p.line_segment(
-                [c + egui::vec2(-3., -3.), c + egui::vec2(3., -3.)],
-                Stroke::new(1.6_f32, ACCENT()),
-            );
-            p.line_segment(
-                [c + egui::vec2(-3., 1.), c + egui::vec2(3., 1.)],
-                Stroke::new(1.6_f32, ACCENT()),
-            );
-        }
-        BlueprintSource::DataBox => {
-            p.rect_stroke(
-                Rect::from_center_size(c + egui::vec2(0., 2.), egui::vec2(14., 10.)),
-                1.,
-                Stroke::new(1.8_f32, GOLD()),
-                egui::StrokeKind::Inside,
-            );
-            p.line_segment(
-                [c + egui::vec2(-7., -3.), c + egui::vec2(0., -8.)],
-                Stroke::new(1.8_f32, GOLD()),
-            );
-            p.line_segment(
-                [c + egui::vec2(7., -3.), c + egui::vec2(0., -8.)],
-                Stroke::new(1.8_f32, GOLD()),
-            );
-        }
-        BlueprintSource::Hand => {
-            // Simplified palm with fingers.
-            p.circle_filled(c + egui::vec2(0., 3.), 5., GOLD().gamma_multiply(0.7));
-            for x in [-5., -2., 1., 4.] {
-                p.line_segment(
-                    [c + egui::vec2(x, 1.), c + egui::vec2(x, -6.)],
-                    Stroke::new(2.4_f32, GOLD().gamma_multiply(0.7)),
-                );
-            }
-        }
-        BlueprintSource::Event => {
-            p.circle_filled(c, 2., ACCENT());
-            for radius in [5., 8.] {
-                p.circle_stroke(
-                    c,
-                    radius,
-                    Stroke::new(1.4_f32, ACCENT().gamma_multiply(0.7)),
-                );
-            }
-        }
-        BlueprintSource::Compound => {
-            p.circle_stroke(c + egui::vec2(-4., 0.), 4.5, Stroke::new(1.8_f32, ACCENT()));
-            p.circle_stroke(c + egui::vec2(4., 0.), 4.5, Stroke::new(1.8_f32, GOLD()));
-        }
-        BlueprintSource::Other => {
-            p.text(
-                c,
-                egui::Align2::CENTER_CENTER,
-                "?",
-                egui::FontId::proportional(15.),
-                MUTED(),
-            );
-        }
-    }
-    response.on_hover_text(source.label());
+    let image_rect = centred_icon_rect(rect.center(), texture.size_vec2());
+    ui.painter().image(
+        texture.id(),
+        image_rect,
+        Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)),
+        Color32::WHITE,
+    );
+    response.on_hover_text(label);
 }
 pub(crate) fn load_state(root: &Path, ctx: &egui::Context) -> crate::reference_cache::State<Data> {
     CACHE
@@ -1291,10 +1261,10 @@ impl Tools {
                                     let known = known(tech);
                                     let display = data.blueprint_label(tech);
                                     ui.horizontal(|ui| {
-                                        for source in data.sources(tech) {
+                                        for (source, label) in data.display_sources(tech) {
                                             source_icon(
                                                 ui,
-                                                source,
+                                                &label,
                                                 source_textures.get(&source).cloned().flatten(),
                                                 crate::ui_polish::entry_height(ui, 34.),
                                             );
@@ -1357,10 +1327,10 @@ impl Tools {
                 let routes = data.blueprints.get(&self.selected);
                 ui.horizontal(|ui| {
                     ui.heading(data.blueprint_label(&self.selected));
-                    for source in data.sources(&self.selected) {
+                    for (source, label) in data.display_sources(&self.selected) {
                         source_icon(
                             ui,
-                            source,
+                            &label,
                             source_textures.get(&source).cloned().flatten(),
                             crate::ui_polish::entry_height(ui, 34.),
                         );
@@ -2473,6 +2443,47 @@ mod tests {
         .unwrap();
         assert_eq!(data.source_icons.len(), 1);
         assert_eq!(data.icons_revision, 7);
+    }
+    #[test]
+    fn combined_unlock_shows_required_blueprint_icons() {
+        let mut data = Data::default();
+        data.default_blueprints.push("Free".into());
+        data.blueprints.insert(
+            "ScanPart".into(),
+            vec![BlueprintRoute {
+                kind: "scan".into(),
+                tech: "ScanPartFragment".into(),
+                is_fragment: Some(true),
+                ..Default::default()
+            }],
+        );
+        data.blueprints.insert(
+            "Combo".into(),
+            vec![BlueprintRoute {
+                kind: "compound".into(),
+                requires: vec!["Free".into(), "ScanPart".into(), "Combo".into()],
+                ..Default::default()
+            }],
+        );
+        data.blueprints.insert(
+            "EmptyCombo".into(),
+            vec![BlueprintRoute {
+                kind: "compound".into(),
+                ..Default::default()
+            }],
+        );
+        data.build_indexes();
+        let shown = data.display_sources("Combo");
+        assert_eq!(
+            shown.iter().map(|(source, _)| *source).collect::<Vec<_>>(),
+            vec![BlueprintSource::Default, BlueprintSource::FragmentScan]
+        );
+        assert!(
+            shown
+                .iter()
+                .all(|(_, label)| label.starts_with("Combined Unlock:"))
+        );
+        assert!(data.display_sources("EmptyCombo").is_empty());
     }
     #[test]
     fn future_planning_schema_is_rejected_but_absent_means_not_imported() {

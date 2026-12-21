@@ -310,16 +310,14 @@ def extract(context, code, output, tech_data=None):
     # and the default 1x1 uses 1. This is a general mechanic, not a
     # per-creature table: slots come from each tech's imported itemSize.x
     # (absent itemSize means the 1x1 default, as TechData only records
-    # non-default properties). A serialized waterParkSize, where a game
-    # provides one, still wins. Capacity is parsed from decompiled code
-    # only; if no explicit constant/ternary is found it stays unknown.
+    # non-default properties). Inventories prove no waterParkSize field
+    # exists in either game. Capacity: serialized WaterPark
+    # wpPieceCapacity is not in current prefab data, so capacity is
+    # parsed from decompiled code only and stays unknown if unproven.
     park_code = code_text(code, "WaterPark") + "\n" + breed_code
     containment_capacity, large_capacity = containment_capacity_from_code(park_code)
 
     def containment_slots(tech, breeding):
-        explicit = number(breeding.get("waterParkSize"))
-        if explicit is not None:
-            return explicit
         size = tech_entries.get(tech, {}).get("itemSize")
         if isinstance(size, dict) and number(size.get("x")) is not None:
             return number(size["x"])
@@ -396,6 +394,11 @@ def extract(context, code, output, tech_data=None):
                     food=number(eat.get("foodValue")),
                     water=number(eat.get("waterValue")),
                     stomach_volume=number(eat.get("stomachVolume")),
+                    charges=number(eat.get("charges")),
+                    max_charges=number(eat.get("maxCharges")),
+                    health_value=number(eat.get("healthValue")),
+                    cold_meter_value=number(eat.get("coldMeterValue")),
+                    remove_on_use=boolean(eat.get("removeOnUse")),
                     decay_rate=number(eat.get("kDecayRate")),
                     decomposes=boolean(eat.get("decomposes")),
                     growth_seconds=growth,
@@ -447,12 +450,18 @@ def extract(context, code, output, tech_data=None):
                 trigger="Plant in a planter or growbed",
             )
         if fruit:
+            enabled = boolean(fruit.get("defaultFruitSpawnEnabled"))
+            if enabled is None:
+                enabled = boolean(fruit.get("allowFruitSpawnByDefault"))
             resource(
                 "regrow",
-                "One missing fruit returns per interval while regrowth is enabled.",
+                "One missing fruit returns per interval while regrowth is enabled."
+                if enabled is not False
+                else "Fruit regrowth is disabled by default for this plant.",
                 dict(
                     interval_seconds=number(fruit.get("fruitSpawnInterval")),
                     maximum_fruits=fruit_capacity,
+                    regrowth_enabled_by_default=enabled,
                 ),
                 ["FruitPlant"],
             )
@@ -477,6 +486,11 @@ def extract(context, code, output, tech_data=None):
                 if growing is not None and breed_factor
                 else None
             )
+            breeding_output = (
+                prefab_reference(tech, "WaterParkCreatureData", "eggOrChildPrefab")
+                or prefab_reference(tech, "WaterParkCreature", "eggOrChildPrefab")
+                or tech
+            )
             resource(
                 "breeding",
                 "Two mature creatures of the same kind can breed when containment has free space.",
@@ -490,10 +504,11 @@ def extract(context, code, output, tech_data=None):
                     containment_slots=containment_slots(tech, breeding),
                     containment_capacity=containment_capacity,
                     containment_capacity_large=large_capacity,
+                    pickupable_outside=breeding.get("isPickupableOutside"),
                 ),
                 ["WaterParkCreatureData", "WaterParkCreature"],
                 inputs=[link(tech, quantity=2)],
-                outputs=[link(tech, quantity=1)],
+                outputs=[link(breeding_output, quantity=1)],
                 trigger="Two mature creatures in containment with free space",
             )
         death = as_dict(scalars.get("CreatureDeath"))
@@ -708,6 +723,24 @@ def extract(context, code, output, tech_data=None):
             shiny,
             tooth,
             "Biting metal or picking up a shiny object",
+        )
+    for tech in sorted(prefabs):
+        gas = scalar(tech, "GasoPod")
+        if not gas:
+            continue
+        output = prefab_reference(tech, "GasoPod", "podPrefab") or prefab_reference(tech, "GasoPod", "podPrefabReference")
+        production(
+            tech,
+            "Drops gas pods when startled.",
+            dict(
+                output_tech=output,
+                minimum_interval_seconds=number(gas.get("minTimeBetweenPayloads")),
+                scared_trigger_value=number(gas.get("scaredTriggerValue")),
+            ),
+            ["GasoPod"],
+            [],
+            output,
+            "Startled",
         )
     treader = code_text(code, "SeaTreaderSounds")
     if (

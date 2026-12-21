@@ -88,7 +88,7 @@ class PlanningExtractionTests(unittest.TestCase):
             self.assertEqual(result["default_blueprints"], ["Ore"])
             self.assertEqual(
                 result["blueprints"]["Part"][0],
-                {"kind": "scan", "tech": "Fragment", "count": 5, "seconds": 7, "is_fragment": True},
+                {"kind": "scan", "tech": "Fragment", "count": 5, "seconds": 7.0, "is_fragment": True, "locked": False, "min_fragments": 0, "max_fragments": 0, "destroy_after_scan": False, "encyclopedia": None, "unlock_story_goal": None},
             )
             self.assertEqual(result["blueprints"]["Part"][1]["source"], "databox")
             self.assertEqual(

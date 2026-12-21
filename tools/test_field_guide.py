@@ -307,7 +307,7 @@ class FieldGuideTests(unittest.TestCase):
             data = {"by_tech": {
                 "Big": {"scalars": {"Big_WaterParkCreatureData": dict(breed)}},
                 "Small": {"scalars": {"Eatable": {"foodValue": 1}, "GrowingPlant": {"growthDuration": 10}, "Small_WaterParkCreatureData": dict(breed)}},
-                "Explicit": {"scalars": {"Explicit_WaterParkCreatureData": dict(breed, waterParkSize=5)}},
+                "Explicit": {"scalars": {"Explicit_WaterParkCreatureData": dict(breed)}},
             }}
             (root / "encyclopedia-prefab-data.json").write_text(json.dumps(data), encoding="utf-8")
             tech = root / "TechData.txt"
@@ -319,7 +319,7 @@ class FieldGuideTests(unittest.TestCase):
             by = {r["tech"]: r["statistics"] for r in result["resources"] if r["category"] == "breeding"}
             self.assertEqual(by["Big"]["containment_slots"], 4)
             self.assertEqual(by["Small"]["containment_slots"], 1)
-            self.assertEqual(by["Explicit"]["containment_slots"], 5)
+            self.assertEqual(by["Explicit"]["containment_slots"], 2)
             self.assertEqual(by["Big"]["containment_capacity"], 10)
             self.assertEqual(by["Big"]["containment_capacity_large"], 18)
 

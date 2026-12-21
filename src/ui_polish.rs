@@ -179,22 +179,20 @@ pub fn palette(theme: ThemeName, dark: bool) -> Palette {
         separator: mix(base, toward, 0.20),
     }
 }
-thread_local! {
-    static CURRENT: std::cell::Cell<Palette> =
-        std::cell::Cell::new(palette(ThemeName::Atlas, true));
-    /// Appearance list-entry options: wrap entry text instead of
-    /// truncating, and scale entry height/box size. Set from
-    /// preferences at startup and whenever Settings changes them.
-    static LIST_ENTRY: std::cell::Cell<(bool, f32)> = const { std::cell::Cell::new((false, 1.0)) };
-}
+// Process-global, not thread-local: map/import workers build Atlas
+// state off the UI thread, and a thread-local palette silently gave
+// them the Atlas Dark default after launch/import reloads.
+static CURRENT: std::sync::RwLock<Option<(ThemeName, bool, Palette)>> =
+    std::sync::RwLock::new(None);
+static LIST_ENTRY: std::sync::RwLock<(bool, f32)> = std::sync::RwLock::new((false, 1.0));
 pub fn set_list_entry_options(wrap: bool, scale: f32) {
-    LIST_ENTRY.with(|c| c.set((wrap, scale.clamp(0.75, 1.75))));
+    *LIST_ENTRY.write().unwrap() = (wrap, scale.clamp(0.75, 1.75));
 }
 pub fn list_entry_wrap() -> bool {
-    LIST_ENTRY.with(|c| c.get().0)
+    LIST_ENTRY.read().unwrap().0
 }
 pub fn list_entry_scale() -> f32 {
-    LIST_ENTRY.with(|c| c.get().1)
+    LIST_ENTRY.read().unwrap().1
 }
 /// Height for a list entry designed at `base`, honouring text size
 /// and the Appearance entry scale.
@@ -202,10 +200,21 @@ pub fn entry_height(ui: &egui::Ui, base: f32) -> f32 {
     scaled_height(ui, base) * list_entry_scale()
 }
 pub fn set_palette(theme: ThemeName, dark: bool) {
-    CURRENT.with(|c| c.set(palette(theme, dark)));
+    *CURRENT.write().unwrap() = Some((theme, dark, palette(theme, dark)));
+}
+pub fn current_theme() -> (ThemeName, bool) {
+    CURRENT
+        .read()
+        .unwrap()
+        .map(|(t, d, _)| (t, d))
+        .unwrap_or((ThemeName::Atlas, true))
 }
 pub fn current_palette() -> Palette {
-    CURRENT.with(|c| c.get())
+    CURRENT
+        .read()
+        .unwrap()
+        .map(|(_, _, p)| p)
+        .unwrap_or_else(|| palette(ThemeName::Atlas, true))
 }
 macro_rules! token {
     ($name:ident, $field:ident) => {

@@ -459,7 +459,7 @@ def library(game):
         if binding.is_file():
             digest = hashlib.sha256(binding.read_bytes()).digest()
             for directory in dict.fromkeys(libraries):
-                for app in sorted((directory / "common/Subnautica").glob("*.app")):
+                for app in sorted(directory.glob("common/*/*.app")):
                     other = app / "Contents/Resources/Data/Managed/FMODUnity.dll"
                     if (
                         other.is_file()

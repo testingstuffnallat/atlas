@@ -425,9 +425,24 @@ impl DistributionApp {
             // must never keep running with its controls hidden.
             unfinished.mcp = true;
         }
-        let theme_name =
-            crate::ui_polish::ThemeName::from_key(preferences["theme"].as_str().unwrap_or("atlas"));
-        let theme_dark = preferences["theme_dark"].as_bool().unwrap_or(true);
+        // Appearance is global across games: per-game preferences made
+        // switching/importing the other game revert to Atlas Dark.
+        let appearance = persistence::load_state(
+            &setup::app_dir().join("appearance.json"),
+            serde_json::Map::new(),
+        );
+        let theme_name = crate::ui_polish::ThemeName::from_key(
+            appearance
+                .get("theme")
+                .and_then(|v| v.as_str())
+                .or_else(|| preferences["theme"].as_str())
+                .unwrap_or("atlas"),
+        );
+        let theme_dark = appearance
+            .get("theme_dark")
+            .and_then(|v| v.as_bool())
+            .or_else(|| preferences["theme_dark"].as_bool())
+            .unwrap_or(true);
         let wrap_list_entries = preferences["wrap_list_entries"].as_bool().unwrap_or(false);
         let list_entry_scale = preferences["list_entry_scale"]
             .as_f64()
@@ -615,6 +630,10 @@ impl DistributionApp {
         if let Some(merged) = merged_preferences(&self.preferences, known) {
             persistence::save(&game_profile::state_dir().join("preferences.json"), &merged);
         }
+        persistence::save(
+            &setup::app_dir().join("appearance.json"),
+            &serde_json::json!({"theme": self.theme_name.key(), "theme_dark": self.theme_dark}),
+        );
     }
     // Refresh independent tabs after import; an already loaded map may require a restart.
     pub(crate) fn open_setup(&mut self, next: setup::Setup) {
@@ -1610,8 +1629,10 @@ impl eframe::App for DistributionApp {
         // palette with the selected Atlas theme. Reapply only when the
         // context theme disagrees with the selected palette, so a
         // chosen Light theme is not reapplied on every frame.
-        if theme_needs_reapply(ctx) {
-            apply_atlas_theme(ctx, self.text_size);
+        if theme_needs_reapply(ctx)
+            || crate::ui_polish::current_theme() != (self.theme_name, self.theme_dark)
+        {
+            apply_theme(ctx, self.text_size, self.theme_name, self.theme_dark);
         }
         #[cfg(all(debug_assertions, feature = "game-data-tests"))]
         if let Some(path) = std::env::var_os("ATLAS_REVIEW_STATE") {

@@ -491,7 +491,7 @@ def catalog_order(craft):
         m = re.search(r"TechType\.(\w+)", line)
         if m and group in GROUPS:
             rows.append((m[1], group, category))
-    match = re.search(r"HashSet<TechType> blacklist\b(.*?);", craft, re.S)
+    match = re.search(r"HashSet<TechType> (?:blacklist|exclusionList)\b(.*?);", craft, re.S)
     blacklist = set(re.findall(r"TechType\.(\w+)", match[1])) if match else set()
     return [(t, g, c) for t, g, c in rows if t not in blacklist]
 
