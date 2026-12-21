@@ -9,6 +9,8 @@ import argparse
 import base64
 import hashlib
 import json
+import os
+import re
 from pathlib import Path
 import shutil
 import struct
@@ -42,10 +44,10 @@ def atlas_dependencies(catalog, atlas="Items"):
         if ids[row[0]].lower().endswith("/" + atlas.lower() + ".spriteatlas")
     ]
     if len(matches) != 1:
-        raise ValueError("Expected one Items SpriteAtlas catalog entry")
+        raise ValueError(f"Expected one {atlas} SpriteAtlas catalog entry")
     dep = matches[0][2]
     if not 0 <= dep < len(links):
-        raise ValueError("Items atlas has no dependency bucket")
+        raise ValueError(f"{atlas} atlas has no dependency bucket")
     result = []
     for index in links[dep]:
         name = Path(ids[rows[index][0]]).name
@@ -141,6 +143,106 @@ def export_atlas_icons(exported, output, dumps=None):
     return result
 
 
+def atlas_names(catalog):
+    """Every Addressables SpriteAtlas, discovered from the catalog itself."""
+    names = []
+    for value in catalog["m_InternalIds"]:
+        name = Path(value).name
+        if name.lower().endswith(".spriteatlas"):
+            names.append(name[: -len(".spriteatlas")])
+    return sorted(set(names), key=str.casefold)
+
+
+def _normalised(name):
+    return re.sub(r"[^a-z0-9]+", "", name.casefold())
+
+
+# Explicit UI vocabulary: the only hand-written mapping. Sprite identity,
+# atlas membership and file export are all discovered from game data;
+# these terms merely say which authored concept each source represents.
+UI_ICON_TERMS = {
+    "default": ("pda",),
+    "fragment-scan": ("fragment", "scanner"),
+    "object-scan": ("scanner",),
+    "data-box": ("databox",),
+    "hand": ("hand", "pickup"),
+    "event": ("radio", "pda"),
+    "compound": ("blueprint",),
+    "other": ("question", "unknown"),
+}
+
+
+def _candidate_score(name, terms):
+    normalised = _normalised(name)
+    best = None
+    for rank, term in enumerate(terms):
+        if normalised == term:
+            score = (0, rank, len(name))
+        elif normalised.startswith(term) or normalised.endswith(term):
+            score = (1, rank, len(name))
+        elif term in normalised:
+            score = (2, rank, len(name))
+        else:
+            continue
+        # Numbered/broken variants are specific instances, not the
+        # generic UI symbol, unless nothing else exists.
+        if re.search(r"\d|broken|damaged|wreck", name, re.I):
+            score = (score[0] + 3, score[1], score[2])
+        best = score if best is None or score < best else best
+    return best
+
+
+def export_ui_icons(exported, output, dumps=None):
+    """Resolve blueprint-source symbols from every exported game sprite.
+
+    Sprites come from all Addressables atlases plus resources.assets
+    (staged by main). Selection is by normalised authored name; no
+    game data or sprite is bundled with Atlas.
+    """
+    candidates = []
+    for asset in ET.parse(exported / "assets.xml").getroot().findall("Asset"):
+        if asset.findtext("Type") != "Sprite":
+            continue
+        name, path_id = asset.findtext("Name"), asset.findtext("PathID")
+        if not name or not path_id or "/" in name or "\\" in name:
+            continue
+        source = exported / f"{name} @{path_id}.png"
+        if source.is_file():
+            candidates.append((name, source))
+    destination = output / "crafting-icons"
+    ensure_dir(destination, parents=True, exist_ok=True)
+    result, chosen = {}, {}
+    for key, terms in UI_ICON_TERMS.items():
+        ranked = sorted(
+            (
+                (score, name.casefold(), name, source)
+                for name, source in candidates
+                if (score := _candidate_score(name, terms)) is not None
+            ),
+            key=lambda row: row[:2],
+        )
+        for _score, _folded, name, source in ranked:
+            try:
+                with Image.open(source) as image:
+                    if image.format != "PNG" or max(image.size) > 2048 or min(image.size) < 1:
+                        continue
+                    pixels = image.convert("RGBA")
+                    if pixels.getbbox() is None:
+                        continue
+                    # Trim transparent padding so UI centring is by the
+                    # visible glyph, not the authored canvas.
+                    pixels = pixels.crop(pixels.getbbox())
+                    file_name = hashlib.sha256(source.read_bytes()).hexdigest() + ".png"
+                    pixels.save(destination / file_name)
+            except Exception:
+                continue
+            result[f"__ui__/{key}"] = "crafting-icons/" + file_name
+            chosen[key] = name
+            break
+    return result, chosen
+
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ["game", "tool-config", "recipes", "output", "work"]:
@@ -149,7 +251,7 @@ def main():
     config = json.loads(a.tool_config.read_text(encoding="utf-8-sig"))
     aa = a.game / "StreamingAssets/aa"
     catalog = load_catalog(aa / "catalog.json")
-    names = atlas_dependencies(catalog)
+    names = sorted({bundle for atlas in atlas_names(catalog) for bundle in atlas_dependencies(catalog, atlas)})
     stages = a.work / "bundles"
     exported = a.work / "sprites"
     ensure_dir(stages, parents=True, exist_ok=True)
@@ -161,6 +263,17 @@ def main():
         if len(files) != 1:
             raise ValueError("Missing or ambiguous atlas dependency: " + name)
         shutil.copy2(files[0], stages / name)
+    # UI sprites (PDA, hand cursor and friends) may live outside the
+    # Addressables atlases, in the main resources file. Stage it by
+    # hard link where possible so no large copy is made.
+    resources = a.game / "resources.assets"
+    if resources.is_file():
+        staged = stages / "resources.assets"
+        staged.unlink(missing_ok=True)
+        try:
+            os.link(resources, staged)
+        except OSError:
+            shutil.copy2(resources, staged)
     # Sprite PNGs and sprite dumps are two AssetStudio modes over the same
     # staged bundles, so one process cannot produce both; the dump pass is
     # what distinguishes Items-atlas members (m_AtlasTags) from same-name
@@ -218,6 +331,8 @@ def main():
     all_icons.update(
         {item["tech_type"]: item["icon"] for item in recipes if item.get("icon")}
     )
+    ui_icons, ui_chosen = export_ui_icons(exported, a.output, dumps)
+    all_icons.update(ui_icons)
     (a.output / "crafting-icons.json").write_text(
         json.dumps(all_icons, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
@@ -233,6 +348,7 @@ def main():
                 icons=len(all_icons),
                 recipe_icons=sum("icon" in i for i in recipes),
                 missing=missing,
+                ui_icons=ui_chosen,
             )
         )
     )

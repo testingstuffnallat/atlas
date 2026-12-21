@@ -182,6 +182,24 @@ pub fn palette(theme: ThemeName, dark: bool) -> Palette {
 thread_local! {
     static CURRENT: std::cell::Cell<Palette> =
         std::cell::Cell::new(palette(ThemeName::Atlas, true));
+    /// Appearance list-entry options: wrap entry text instead of
+    /// truncating, and scale entry height/box size. Set from
+    /// preferences at startup and whenever Settings changes them.
+    static LIST_ENTRY: std::cell::Cell<(bool, f32)> = const { std::cell::Cell::new((false, 1.0)) };
+}
+pub fn set_list_entry_options(wrap: bool, scale: f32) {
+    LIST_ENTRY.with(|c| c.set((wrap, scale.clamp(0.75, 1.75))));
+}
+pub fn list_entry_wrap() -> bool {
+    LIST_ENTRY.with(|c| c.get().0)
+}
+pub fn list_entry_scale() -> f32 {
+    LIST_ENTRY.with(|c| c.get().1)
+}
+/// Height for a list entry designed at `base`, honouring text size
+/// and the Appearance entry scale.
+pub fn entry_height(ui: &egui::Ui, base: f32) -> f32 {
+    scaled_height(ui, base) * list_entry_scale()
 }
 pub fn set_palette(theme: ThemeName, dark: bool) {
     CURRENT.with(|c| c.set(palette(theme, dark)));
@@ -359,7 +377,8 @@ pub fn row_height(ui: &egui::Ui) -> f32 {
         )
         .size()
         .y;
-    (line + ui.spacing().button_padding.y * 2.0 + 2.0).max(ui.spacing().interact_size.y)
+    ((line + ui.spacing().button_padding.y * 2.0 + 2.0).max(ui.spacing().interact_size.y))
+        * list_entry_scale()
 }
 
 /// Text size the `scaled_height` call-site constants were designed at.
@@ -473,11 +492,14 @@ pub fn selectable_row(
     text: impl Into<egui::WidgetText>,
     full_text: &str,
 ) -> egui::Response {
+    let button = egui::Button::selectable(selected, text).right_text("");
     ui.add_sized(
         [ui.available_width(), row_height(ui)],
-        egui::Button::selectable(selected, text)
-            .right_text("")
-            .truncate(),
+        if list_entry_wrap() {
+            button.wrap()
+        } else {
+            button.truncate()
+        },
     )
     .on_hover_text(full_text)
 }
@@ -977,7 +999,7 @@ pub fn paint_truncated(ui: &egui::Ui, rect: egui::Rect, text: RichText, right: b
     );
     let mut job = (*job).clone();
     job.wrap.max_width = rect.width().max(0.);
-    job.wrap.max_rows = 1;
+    job.wrap.max_rows = if list_entry_wrap() { 0 } else { 1 };
     job.wrap.break_anywhere = true;
     let galley = ui.painter().layout_job(job);
     let x = if right {
@@ -2557,6 +2579,16 @@ mod tests {
                 .unwrap();
         }
         assert!(marker < 170., "old stored height pinned section: {marker}");
+    }
+
+    #[test]
+    fn list_entry_options_clamp_and_scale() {
+        set_list_entry_options(true, 9.0);
+        assert!(list_entry_wrap());
+        assert_eq!(list_entry_scale(), 1.75);
+        set_list_entry_options(false, 1.0);
+        assert!(!list_entry_wrap());
+        assert_eq!(list_entry_scale(), 1.0);
     }
 
     #[test]

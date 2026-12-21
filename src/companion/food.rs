@@ -198,7 +198,7 @@ impl Dashboard {
                 .max(ui.text_style_height(&egui::TextStyle::Body)),
             gap.y,
             ui.spacing().interact_size.y,
-        );
+        ) * crate::ui_polish::list_entry_scale();
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(
                 egui::vec2(list_width, height),

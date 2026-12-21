@@ -84,6 +84,12 @@ pub struct Data {
     pub blueprint_labels: BTreeMap<String, String>,
     #[serde(skip)]
     pub blueprint_search: BTreeMap<String, String>,
+    /// Extracted game sprite paths per blueprint source, from the
+    /// icon import's reserved `__ui__/` keys.
+    #[serde(skip)]
+    pub source_icons: BTreeMap<BlueprintSource, String>,
+    #[serde(skip)]
+    pub icons_revision: u64,
 }
 static CACHE: OnceLock<Mutex<BTreeMap<std::path::PathBuf, crate::reference_cache::Cache<Data>>>> =
     OnceLock::new();
@@ -107,7 +113,7 @@ fn validate(index: usize, value: &Value) -> Result<(), String> {
         )
     }
 }
-fn build(values: &[Arc<Value>], _: &[u64]) -> Result<Data, String> {
+fn build(values: &[Arc<Value>], revisions: &[u64]) -> Result<Data, String> {
     if values[0].is_null() {
         Ok(Data::default())
     } else {
@@ -145,6 +151,27 @@ fn build(values: &[Arc<Value>], _: &[u64]) -> Result<Data, String> {
                 }
             }
         }
+        if let Some(icons) = values.get(2).and_then(|v| v.as_object()) {
+            for source in [
+                BlueprintSource::Default,
+                BlueprintSource::FragmentScan,
+                BlueprintSource::ObjectScan,
+                BlueprintSource::DataBox,
+                BlueprintSource::Hand,
+                BlueprintSource::Event,
+                BlueprintSource::Compound,
+                BlueprintSource::Other,
+            ] {
+                if let Some(path) = icons
+                    .get(&format!("__ui__/{}", source.icon_key()))
+                    .and_then(|v| v.as_str())
+                    .filter(|path| crate::crafting_model::valid_icon_path(path))
+                {
+                    data.source_icons.insert(source, path.into());
+                }
+            }
+        }
+        data.icons_revision = revisions.get(2).copied().unwrap_or(0);
         data.build_indexes();
         Ok(data)
     }
@@ -188,6 +215,18 @@ pub enum BlueprintSource {
     Other,
 }
 impl BlueprintSource {
+    pub fn icon_key(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::FragmentScan => "fragment-scan",
+            Self::ObjectScan => "object-scan",
+            Self::DataBox => "data-box",
+            Self::Hand => "hand",
+            Self::Event => "event",
+            Self::Compound => "compound",
+            Self::Other => "other",
+        }
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::Default => "Default (PDA)",
@@ -385,12 +424,33 @@ impl Data {
         groups
     }
 }
-/// Drawn source icon. Imported UI sprites for PDA, data box and pickup
-/// hand are not in the item icon atlas, so these are drawn symbols with
-/// the source name on hover, like the Renewables category symbols.
-fn source_icon(ui: &mut egui::Ui, source: BlueprintSource) {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(18., 18.), egui::Sense::hover());
+/// Blueprint source icon: the extracted game sprite when the icon
+/// import provided one, centred in a fixed cell matching the row
+/// height; otherwise a drawn symbol so old imports still work.
+fn centred_icon_rect(center: egui::Pos2, size: egui::Vec2) -> Rect {
+    let scale = 18. / size.x.max(size.y).max(1.);
+    Rect::from_center_size(center, size * scale)
+}
+fn source_icon(
+    ui: &mut egui::Ui,
+    source: BlueprintSource,
+    texture: Option<egui::TextureHandle>,
+    cell_height: f32,
+) {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(20., cell_height), egui::Sense::hover());
     let c = rect.center();
+    if let Some(texture) = texture {
+        let image_rect = centred_icon_rect(c, texture.size_vec2());
+        ui.painter().image(
+            texture.id(),
+            image_rect,
+            Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)),
+            Color32::WHITE,
+        );
+        response.on_hover_text(source.label());
+        return;
+    }
     let p = ui.painter();
     match source {
         BlueprintSource::FragmentScan | BlueprintSource::ObjectScan => {
@@ -480,7 +540,7 @@ pub(crate) fn load_state(root: &Path, ctx: &egui::Context) -> crate::reference_c
         .or_default()
         .get(
             root,
-            &["planning.json", "recipes.json"],
+            &["planning.json", "recipes.json", "crafting-icons.json"],
             ctx,
             build,
             validate,
@@ -650,6 +710,7 @@ pub struct Tools {
         FileStamp,
         BTreeMap<String, Vec<FragmentVariant>>,
     )>,
+    icons: crate::icon_cache::Cache,
     fuel_kind: String,
     fuel: String,
     load: f64,
@@ -1092,6 +1153,15 @@ impl Tools {
         blueprint_fragments: bool,
         action: &mut Option<Action>,
     ) {
+        // Extracted game sprites for unlock sources, loaded once per
+        // frame through the bounded icon cache. Revision tracks the
+        // icon index so a reimport refreshes them in-session.
+        let icon_revision = data.icons_revision;
+        let source_textures: BTreeMap<BlueprintSource, Option<egui::TextureHandle>> = data
+            .source_icons
+            .iter()
+            .map(|(source, path)| (*source, self.icons.get(ui.ctx(), root, path, icon_revision)))
+            .collect();
         let known_ids = Data::known_ids(save);
         let known = |tech: &str| data.known_with(&known_ids, tech);
         // Sorted blueprint list from the load-time index; only the
@@ -1222,7 +1292,12 @@ impl Tools {
                                     let display = data.blueprint_label(tech);
                                     ui.horizontal(|ui| {
                                         for source in data.sources(tech) {
-                                            source_icon(ui, source);
+                                            source_icon(
+                                                ui,
+                                                source,
+                                                source_textures.get(&source).cloned().flatten(),
+                                                crate::ui_polish::entry_height(ui, 34.),
+                                            );
                                         }
                                         let label = RichText::new(&display).color(if known {
                                             ACCENT()
@@ -1233,7 +1308,7 @@ impl Tools {
                                             .add_sized(
                                                 [
                                                     ui.available_width(),
-                                                    crate::ui_polish::scaled_height(ui, 34.),
+                                                    crate::ui_polish::entry_height(ui, 34.),
                                                 ],
                                                 egui::Button::selectable(
                                                     self.selected == *tech,
@@ -1283,7 +1358,12 @@ impl Tools {
                 ui.horizontal(|ui| {
                     ui.heading(data.blueprint_label(&self.selected));
                     for source in data.sources(&self.selected) {
-                        source_icon(ui, source);
+                        source_icon(
+                            ui,
+                            source,
+                            source_textures.get(&source).cloned().flatten(),
+                            crate::ui_polish::entry_height(ui, 34.),
+                        );
                     }
                 });
                 ui.colored_label(
@@ -1358,8 +1438,11 @@ impl Tools {
             return;
         }
         ui.add_space(8.);
-        ui.strong("Fragment Models");
-        ui.weak("Drag a preview to rotate it.");
+        ui.horizontal(|ui| {
+            ui.strong("Fragment Models");
+            ui.weak("Drag a preview to rotate it.");
+        });
+        ui.separator();
         // Reload the fragment model index when the data root or the
         // index file changes, so a reimport in the same session is
         // picked up instead of serving the stale index and meshes.
@@ -1518,7 +1601,7 @@ impl Tools {
                                     .add_sized(
                                         [
                                             ui.available_width(),
-                                            crate::ui_polish::scaled_height(ui, 38.),
+                                            crate::ui_polish::entry_height(ui, 38.),
                                         ],
                                         egui::Button::selectable(
                                             self.fuel == *tech,
@@ -1680,10 +1763,29 @@ fn blueprint_ui(
             ui.label("Unlocked");
         } else if let Some(routes) = data.blueprints.get(tech) {
             if routes.len() > 1 {
-                ui.weak("Alternative unlock routes:");
+                ui.strong("Unlock Routes");
             }
+            // Identical data-box routes are separate locations of
+            // the same box type; list them once with a count and
+            // keep every location reachable from the map search.
+            let location_counts: BTreeMap<String, usize> = routes
+                .iter()
+                .filter(|r| r.kind == "location")
+                .fold(BTreeMap::new(), |mut map, r| {
+                    *map.entry(r.name.clone().unwrap_or_default()).or_default() += 1;
+                    map
+                });
+            let mut shown_locations: BTreeMap<String, usize> = BTreeMap::new();
             for route in routes {
-                match route.kind.as_str() {
+                if route.kind == "location" {
+                    let key = route.name.clone().unwrap_or_default();
+                    let count = shown_locations.entry(key).or_default();
+                    *count += 1;
+                    if *count > 1 {
+                        continue;
+                    }
+                }
+                crate::ui_polish::card(ui, |ui| match route.kind.as_str() {
                     "scan" => {
                         let source = route.tech.as_str();
                         let required = route.count.unwrap_or(1);
@@ -1705,9 +1807,18 @@ fn blueprint_ui(
                         }
                     }
                     "location" => {
+                        let locations = location_counts
+                            .get(route.name.as_deref().unwrap_or_default())
+                            .copied()
+                            .unwrap_or(1);
                         ui.label(format!(
-                            "Find data box: {}",
-                            route.name.as_deref().unwrap_or("Data box")
+                            "Find data box: {}{}",
+                            route.name.as_deref().unwrap_or("Data box"),
+                            if locations > 1 {
+                                format!(", {locations} locations")
+                            } else {
+                                String::new()
+                            }
                         ));
                         if ui.button("Find on Map").clicked() {
                             *action = Some(Action::Map(format!("site:{}", route.id.as_str())));
@@ -1737,7 +1848,8 @@ fn blueprint_ui(
                         }
                     }
                     _ => {}
-                }
+                });
+                ui.add_space(6.);
             }
         } else {
             crate::ui_polish::empty_state(
@@ -2338,6 +2450,30 @@ impl PowerSimulation {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn source_icons_are_centred_and_parsed_from_ui_keys() {
+        let centre = egui::pos2(10., 17.);
+        assert_eq!(
+            centred_icon_rect(centre, egui::vec2(128., 64.)).size(),
+            egui::vec2(18., 9.)
+        );
+        assert_eq!(
+            centred_icon_rect(centre, egui::vec2(64., 128.)).center(),
+            centre
+        );
+        let icon = format!("crafting-icons/{}.png", "a".repeat(64));
+        let data = build(
+            &[
+                Arc::new(json!({"schema_version": 1})),
+                Arc::new(Value::Null),
+                Arc::new(json!({"__ui__/default": icon, "__ui__/hand": "../bad.png"})),
+            ],
+            &[0, 0, 7],
+        )
+        .unwrap();
+        assert_eq!(data.source_icons.len(), 1);
+        assert_eq!(data.icons_revision, 7);
+    }
     #[test]
     fn future_planning_schema_is_rejected_but_absent_means_not_imported() {
         assert!(validate(0, &json!({"schema_version": 1})).is_ok());

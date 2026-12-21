@@ -321,6 +321,8 @@ fn top_tabs_switch_screens_and_preserve_map_state() {
         theme_name: crate::ui_polish::ThemeName::Atlas,
         theme_dark: true,
         marker_scale: 1.0,
+        wrap_list_entries: false,
+        list_entry_scale: 1.0,
         show_temperature: false,
         preferences: Default::default(),
         display: Default::default(),

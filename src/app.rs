@@ -170,6 +170,8 @@ pub(crate) struct DistributionApp {
     pub(crate) theme_name: crate::ui_polish::ThemeName,
     pub(crate) theme_dark: bool,
     pub(crate) marker_scale: f32,
+    pub(crate) wrap_list_entries: bool,
+    pub(crate) list_entry_scale: f32,
     /// Show the map Temperature section. Off by default; hiding it
     /// also forces the temperature overlay off.
     pub(crate) show_temperature: bool,
@@ -426,6 +428,13 @@ impl DistributionApp {
         let theme_name =
             crate::ui_polish::ThemeName::from_key(preferences["theme"].as_str().unwrap_or("atlas"));
         let theme_dark = preferences["theme_dark"].as_bool().unwrap_or(true);
+        let wrap_list_entries = preferences["wrap_list_entries"].as_bool().unwrap_or(false);
+        let list_entry_scale = preferences["list_entry_scale"]
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .unwrap_or(1.0)
+            .clamp(0.75, 1.75) as f32;
+        crate::ui_polish::set_list_entry_options(wrap_list_entries, list_entry_scale);
         apply_theme(ctx, text_size, theme_name, theme_dark);
         let data = storage::data_dir();
         // Read and parse the manifest once, with a size cap; it is small
@@ -544,6 +553,8 @@ impl DistributionApp {
             theme_name,
             theme_dark,
             marker_scale,
+            wrap_list_entries,
+            list_entry_scale,
             show_temperature: preferences["show_temperature"].as_bool().unwrap_or(false),
             display: serde_json::from_value(preferences["display"].clone()).unwrap_or_default(),
             preferences,
@@ -585,7 +596,7 @@ impl DistributionApp {
         }));
     }
     pub(crate) fn save_preferences(&self) {
-        let mut known = serde_json::json!({"text_size":self.text_size,"theme":self.theme_name.key(),"theme_dark":self.theme_dark,"marker_scale":self.marker_scale,"show_temperature":self.show_temperature,"display":self.display,"unfinished":self.unfinished,"selected_map_profile":self.selected_map_profile});
+        let mut known = serde_json::json!({"text_size":self.text_size,"theme":self.theme_name.key(),"theme_dark":self.theme_dark,"marker_scale":self.marker_scale,"wrap_list_entries":self.wrap_list_entries,"list_entry_scale":self.list_entry_scale,"show_temperature":self.show_temperature,"display":self.display,"unfinished":self.unfinished,"selected_map_profile":self.selected_map_profile});
         // Only write the atlas-owned toggles when an atlas actually
         // loaded. Writing defaults for a failed load used to reset a
         // stored false to true; leaving the keys out of `known` keeps
@@ -1178,6 +1189,14 @@ impl DistributionApp {
                             "Map Marker Size",
                             "3.00×",
                         );
+                        if ui.checkbox(&mut self.wrap_list_entries, "Wrap List Entry Text").on_hover_text("Wrap long list entries onto more lines instead of truncating them. Taller entries help; see List Entry Size.").changed() {
+                            crate::ui_polish::set_list_entry_options(self.wrap_list_entries, self.list_entry_scale);
+                            self.save_preferences();
+                        }
+                        if crate::ui_polish::slider(ui, egui::Slider::new(&mut self.list_entry_scale, 0.75..=1.75).text("List Entry Size").suffix("×"), "List Entry Size", "1.75×").changed() {
+                            crate::ui_polish::set_list_entry_options(self.wrap_list_entries, self.list_entry_scale);
+                            self.save_preferences();
+                        }
                         if ui
                             .checkbox(&mut self.show_temperature, "Show Temperature in Map")
                             .on_hover_text("Show the Temperature section under the map options. Turning this off also turns the temperature overlay off.")
@@ -1225,23 +1244,20 @@ impl DistributionApp {
                     false,
                     sections_open,
                     |ui| {
-                        for (keys, action) in [
-                            ("Ctrl/Cmd+F", "Focus search on screens that have one"),
-                            ("Escape", "Clear the focused search; cancel a confirmation dialog; cancel the current Base Planning tool"),
-                            ("Ctrl/Cmd+1 to 9", "Switch to that tab, left to right"),
-                            ("Ctrl/Cmd+Tab / Ctrl/Cmd+Shift+Tab", "Next / previous tab"),
-                            ("Ctrl/Cmd+Z", "Undo (Base Planning)"),
-                            ("Ctrl/Cmd+Y or Ctrl/Cmd+Shift+Z", "Redo (Base Planning)"),
-                            ("Ctrl/Cmd+C / X / V", "Copy / cut / paste selected components (Base Planning)"),
-                            ("Delete or Backspace", "Remove selected components (Base Planning)"),
-                            ("Up / Down arrows", "Change base level (Base Planning)"),
-                            ("R", "Rotate the placement (Base Planning)"),
-                            ("W A S D, Space, C", "Move the camera (3D Map)"),
+                        for (group, binds) in [
+                            ("General", &[("Ctrl/Cmd+F", "Focus search"), ("Escape", "Clear search, cancel dialog or tool"), ("Ctrl/Cmd+1 to 9", "Switch tab"), ("Ctrl/Cmd+Tab", "Next tab"), ("Ctrl/Cmd+Shift+Tab", "Previous tab")][..]),
+                            ("Base Planning", &[("Ctrl/Cmd+Z", "Undo"), ("Ctrl/Cmd+Y", "Redo"), ("Ctrl/Cmd+Shift+Z", "Redo"), ("Ctrl/Cmd+C / X / V", "Copy, cut, paste"), ("Delete / Backspace", "Remove selected"), ("Up / Down", "Change base level"), ("R", "Rotate placement")][..]),
+                            ("3D Map", &[("W A S D", "Move camera"), ("Space / C", "Move up / down")][..]),
                         ] {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(egui::RichText::new(keys).monospace().strong());
-                                ui.label(action);
+                            ui.strong(group);
+                            crate::ui_polish::stat_grid(ui, ("keybinds", group), |ui| {
+                                for (keys, action) in binds {
+                                    ui.label(egui::RichText::new(*keys).monospace().strong());
+                                    ui.label(*action);
+                                    ui.end_row();
+                                }
                             });
+                            ui.add_space(crate::ui_polish::SPACE_SM);
                         }
                     },
                 );

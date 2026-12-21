@@ -168,6 +168,13 @@ fn sites_json(
     serde_json::to_vec(&serde_json::json!({"sites": trimmed})).map_err(|error| error.to_string())
 }
 
+fn valid_cave_batches(batch_list: &[CaveBatch]) -> bool {
+    batch_list.len() <= 1_000_000
+        && batch_list
+            .iter()
+            .all(|batch| batch.biome.chars().count() <= 128)
+}
+
 impl Data {
     fn from_imported() -> Result<Self, String> {
         if !assets::is_loaded() {
@@ -197,11 +204,9 @@ impl Data {
         }
         let batch_list: Vec<CaveBatch> = serde_json::from_str(asset_text("cave-batches.json")?)
             .map_err(|e| format!("Imported cave batches are unreadable: {e}"))?;
-        if batch_list.len() > 1_000_000
-            || batch_list
-                .iter()
-                .any(|batch| batch.biome.is_empty() || batch.biome.chars().count() > 128)
-        {
+        // Empty biome is the normal authored state for batches with
+        // no cave classification (most of them); only bound the size.
+        if !valid_cave_batches(&batch_list) {
             return Err("Imported cave batches are invalid".into());
         }
         let batches: BTreeMap<_, _> = batch_list.into_iter().map(|b| (b.batch, b.biome)).collect();
@@ -1256,6 +1261,21 @@ impl Drop for Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cave_batches_with_empty_biome_are_valid() {
+        // Fresh imports: most batches have no cave classification.
+        let batches: Vec<CaveBatch> = serde_json::from_str(
+            r#"[{"batch":[6,14,2],"biome":"","layer":null},{"batch":[13,10,15],"biome":"LavaFalls","layer":"lava-lakes"}]"#,
+        )
+        .unwrap();
+        assert!(valid_cave_batches(&batches));
+        assert!(!valid_cave_batches(&[CaveBatch {
+            batch: [0, 0, 0],
+            biome: "x".repeat(129),
+            layer: None,
+        }]));
+    }
 
     fn synthetic_meta() -> Metadata {
         serde_json::from_value(serde_json::json!({

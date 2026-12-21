@@ -409,11 +409,9 @@ pub fn panel(ui: &mut egui::Ui, root: &Path, busy: bool) -> Option<Request> {
                 ));
                 for (part, ready, enabled) in [
                     ("mesh", status.mesh_ready, core_ready),
-                    (
-                        "textures",
-                        status.textures_ready,
-                        core_ready && status.mesh_ready,
-                    ),
+                    // Textures stay clickable without a mesh: the
+                    // request below queues mesh + textures together.
+                    ("textures", status.textures_ready, core_ready),
                 ] {
                     ui.vertical(|ui| {
                         ui.set_width(pair_width);
@@ -439,18 +437,27 @@ pub fn panel(ui: &mut egui::Ui, root: &Path, busy: bool) -> Option<Request> {
                                     "Wait for the current import to finish.",
                                 );
                             } else if !enabled {
-                                import.on_disabled_hover_text(if part == "textures" {
-                                    "Import the core map data and this mesh first."
+                                import.on_disabled_hover_text("Import the core map data first.");
+                            } else {
+                                let import = if part == "textures" && !status.mesh_ready {
+                                    import.on_hover_text(
+                                        "Imports the matching mesh first, then textures.",
+                                    )
                                 } else {
-                                    "Import the core map data first."
-                                });
-                            } else if import.clicked() {
-                                request = Some(Request {
-                                    background,
-                                    id: status.id.clone(),
-                                    part: part.into(),
-                                    action: if ready { "reimport" } else { "import" }.into(),
-                                });
+                                    import
+                                };
+                                if import.clicked() {
+                                    request = Some(Request {
+                                        background,
+                                        id: status.id.clone(),
+                                        part: if part == "textures" && !status.mesh_ready {
+                                            "all".into()
+                                        } else {
+                                            part.into()
+                                        },
+                                        action: if ready { "reimport" } else { "import" }.into(),
+                                    });
+                                }
                             }
                             let delete = action_button(
                                 ui,

@@ -984,13 +984,15 @@ impl Setup {
                     });
                     if matches!(self.mode, ImportMode::Full) {
                         ui.separator(); ui.strong("Maps");
-                        ui.weak("Select one or more meshes. Textures are optional and require the matching mesh.");
-                        for (source, heading) in [("mini2", "Mini2"), ("full", "Full Mesh")] {
+                        ui.weak("Select one or more map types. Choosing Textures also selects its mesh.");
+                        for (source, heading, description) in [
+                            ("mini2", "Mini2 — Scanner Mesh", "Lightweight scanner-room terrain. Considerably less detail than Full Mesh."),
+                            ("full", "Full Mesh — World Terrain", "Complete world terrain at the selected detail, including sub-metre options."),
+                        ] {
                             if source == "mini2" && !crate::game_profile::capabilities().scanner_terrain { continue; }
-                            ui.label(heading);
-                            if source == "mini2" {
-                                ui.weak("Mini2 maps contain considerably less detail than Full Mesh maps.");
-                            }
+                            ui.add_space(6.);
+                            ui.label(egui::RichText::new(heading).strong().size(ui.text_style_height(&egui::TextStyle::Body) + 3.));
+                            ui.weak(description);
                             for option in crate::map_imports::options().into_iter().filter(|o| o.source == source) {
                                 ui.horizontal(|ui| {
                                     crate::ui_polish::truncated_label(ui, 180f32.min(ui.available_width() * 0.4), egui::RichText::new(&option.label), &option.label);
