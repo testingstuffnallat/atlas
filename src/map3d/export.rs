@@ -34,9 +34,11 @@ pub(super) struct Options {
     depth: bool,
     /// Depth shading frozen when the export is queued or started.
     /// The 3D shader applies relief, ambient, light, neutral and
-    /// tone controls; raster-only sample, local, contour, edge,
-    /// pigment, percentile and void controls cannot affect a mesh
-    /// export equally and are retained here for the frozen record.
+    /// tone controls, with the export's Biome Map option winning
+    /// over a neutral preset so biome tinting shows for every
+    /// preset; raster-only sample, local, contour, edge, pigment,
+    /// percentile and void controls cannot affect a mesh export
+    /// equally and are retained here for the frozen record.
     depth_params: maps::DepthParams,
     exploded: bool,
     fast_png: bool,
@@ -2703,6 +2705,18 @@ mod tests {
         assert_eq!(restored.profile, "full-quarter-m");
         let defaults: Options = serde_json::from_str("{}").unwrap();
         assert!(defaults.texture && defaults.depth);
+        // Missing export options from older queued configurations
+        // keep the full imported edge, with smoothing on.
+        assert!(!defaults.trim_map_edge && defaults.smooth_edges);
+        assert!(!Options::default().trim_map_edge && Options::default().smooth_edges);
+        assert_eq!(
+            defaults.depth_params,
+            maps::DepthPreset::DesktopNew.params()
+        );
+        assert_eq!(
+            Options::default().depth_params,
+            maps::DepthPreset::DesktopNew.params()
+        );
     }
     #[test]
     fn object_render_options_gate_without_losing_dialog_state() {

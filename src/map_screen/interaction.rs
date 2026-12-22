@@ -447,7 +447,7 @@ impl Atlas {
                                             "Scanner Coverage Grid",
                                         ),
                                     )
-                                    .on_hover_text("128 m cells shaded by how many placed scanners cover the cell centre in map view. Actual scanner coverage is spherical, so height still matters.")
+                                    .on_hover_text("128 m cells outlined where placed scanners reach in map view. Fill is clipped to each scanner disc and overlaps darken. Labels show scanners reaching the cell and the percentage covered by at least one disc. Actual scanner coverage is spherical, so height still matters.")
                                     .on_disabled_hover_text("Import the Tools section in Import data to read scanner rules.");
                                     if self.grids.scanner_coverage
                                         && scanner_circles.as_ref().is_some_and(Vec::is_empty)
@@ -465,6 +465,14 @@ impl Atlas {
                                     }
                                 });
                                 ui.collapsing("Overlays", |ui| {
+                                    let mut biome_highlights = self.biome_highlights;
+                                    if ui
+                                        .checkbox(&mut biome_highlights, "Biome Highlights")
+                                        .on_hover_text("Highlight the biome under the pointer and the selected biome. Turning this off keeps biome information and selection.")
+                                        .changed()
+                                    {
+                                        self.set_biome_highlights(ctx, biome_highlights);
+                                    }
                                     ui.checkbox(&mut self.biome_borders, "Biome Borders");
                                     ui.checkbox(&mut self.crater_outline, self.meta.capabilities().world_edge_label);
                                     self.overlays.hazard_controls(ui);
@@ -905,7 +913,10 @@ impl Atlas {
                     .filter(|r| Some(*r) != self.selected_biome);
                 if hovered != self.hover_biome {
                     self.hover_biome = hovered;
-                    self.hover_highlight = self.highlight_texture(ctx, hovered, 22);
+                    self.hover_highlight = self
+                        .biome_highlights
+                        .then(|| self.highlight_texture(ctx, hovered, 22))
+                        .flatten();
                 }
                 painter.rect_filled(rect, 0.0, crate::ui_polish::TEXT_EDIT_FILL());
                 let minx = self.meta.origin[0];
@@ -965,7 +976,9 @@ impl Atlas {
                         );
                     }
                 }
-                if let Some(texture) = &self.hover_highlight {
+                if self.biome_highlights
+                    && let Some(texture) = &self.hover_highlight
+                {
                     painter.image(
                         texture.id(),
                         Rect::from_min_max(screen(minx, maxz), screen(maxx, minz)),
@@ -973,7 +986,9 @@ impl Atlas {
                         Color32::WHITE,
                     );
                 }
-                if let Some(texture) = &self.highlight {
+                if self.biome_highlights
+                    && let Some(texture) = &self.highlight
+                {
                     painter.image(
                         texture.id(),
                         Rect::from_min_max(screen(minx, maxz), screen(maxx, minz)),
@@ -1652,19 +1667,69 @@ impl Atlas {
         if grids.scanner_coverage
             && let Some(circles) = self.planning.scanner_coverage_circles(ctx)
         {
-            let cells = crate::grids::scanner_coverage_cells(&self.meta, &circles);
-            derived(
-                &cells,
-                &|cell| {
-                    Color32::from_rgba_unmultiplied(
-                        65,
-                        211,
-                        223,
-                        (35.0 + cell.value * 35.0).min(150.0) as u8,
-                    )
-                },
-                &|cell| format!("{:.0}", cell.value),
-            );
+            let cells = self.scanner_coverage_cells(&circles).to_vec();
+            // Fill the actual horizontal discs, clipped to the
+            // world, so partial cells are only shaded where
+            // coverage reaches. Each disc uses the same alpha, so
+            // overlaps darken. Cell outlines and labels sit above.
+            let world_rect =
+                egui::Rect::from_two_pos(screen(minx, maxz), screen(maxx, minz)).intersect(rect);
+            let disc_painter = painter.with_clip_rect(world_rect);
+            for (position, range) in &circles {
+                if !position.iter().all(|value| value.is_finite())
+                    || !range.is_finite()
+                    || *range <= 0.0
+                {
+                    continue;
+                }
+                let centre = screen(position[0], position[1]);
+                let radius = range * scale;
+                if centre.x + radius < rect.min.x
+                    || centre.x - radius > rect.max.x
+                    || centre.y + radius < rect.min.y
+                    || centre.y - radius > rect.max.y
+                {
+                    continue;
+                }
+                disc_painter.circle_filled(
+                    centre,
+                    radius,
+                    Color32::from_rgba_unmultiplied(65, 211, 223, 64),
+                );
+            }
+            for cell in &cells {
+                let a = screen(cell.bounds[0], cell.bounds[3]);
+                let b = screen(cell.bounds[2], cell.bounds[1]);
+                let cell_rect = egui::Rect::from_two_pos(a, b);
+                if !rect.intersects(cell_rect) {
+                    continue;
+                }
+                painter.rect_stroke(
+                    cell_rect,
+                    0.0,
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(65, 211, 223, 191)),
+                    egui::StrokeKind::Inside,
+                );
+                if cell_rect.width() >= 56.0 && cell_rect.height() >= 18.0 {
+                    let label = crate::grids::scanner_coverage_label(cell);
+                    let galley =
+                        painter.layout_no_wrap(label, font.clone(), Color32::from_white_alpha(235));
+                    let label_rect = egui::Rect::from_min_size(
+                        cell_rect.min + Vec2::new(1.0, 1.0),
+                        galley.size() + Vec2::new(6.0, 4.0),
+                    );
+                    painter.rect_filled(
+                        label_rect,
+                        0.0,
+                        Color32::from_rgba_unmultiplied(6, 21, 33, 184),
+                    );
+                    painter.galley(
+                        label_rect.min + Vec2::new(3.0, 2.0),
+                        galley,
+                        Color32::from_white_alpha(235),
+                    );
+                }
+            }
         }
         if grids.spawn_density {
             let cells = self.spawn_density_cells().to_vec();

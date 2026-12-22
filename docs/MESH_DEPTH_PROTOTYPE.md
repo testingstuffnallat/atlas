@@ -23,6 +23,11 @@ the output folder with any screenshot: it now records the relief
 range used, sampled height percentiles, and how many pixels were
 filled from the height grid.
 
+Preset names match the depth preset labels, with hyphens accepted
+in place of spaces, so `--preset desktop-classic` selects Desktop
+Classic. The former `--preset desktop-default` spelling remains a
+compatibility alias for that same preset.
+
 Outputs in the chosen output folder, never the repo: mesh-depth PNG,
 height-grid comparison PNG at native grid resolution, optional
 `--crop x,z,size_m` crop, `mesh-depth-metrics.json`, and a

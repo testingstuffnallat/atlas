@@ -18,18 +18,29 @@ Import Tile Grid, Cave Batch Grid, Height Slice Grid, Scanner
 Coverage Grid, Spawn Slot Density Grid and World Edge/Void Grid,
 matching desktop; LOD Grid is shown disabled on both because terrain
 LOD has no fixed lattice. The four derived grids use 128 m cells:
-dominant 100 m surface height band, placed-scanner overlap at the
-cell centre, eligible spawn slots per cell, and void-biome fraction.
-Overlays include Biome Borders, Outline Crater/World Edge,
+dominant 100 m surface height band, placed-scanner discs clipped to
+the cells they reach with reaching-scanner count and covered-cell
+percentage labels, eligible spawn slots per cell, and void-biome
+fraction.
+Overlays include Biome Highlights (hover and selected biome, on by
+default, turning it off keeps biome information and selection),
+Biome Borders, Outline Crater/World Edge,
 Radiation Radius, Explosion Damage Radius, Sea Treader Path and
 Grazing Zones, Lifepod 5 Start Area, Vehicle Bay Exclusion Zone,
 Aurora (before/after), Render Floating Island, and Scanner Room
 Coverage with placeable scanners. Availability follows the game and
 the imported data, as on desktop.
 
+With Biome Map and Depth Map both on, biome tinting applies over
+every depth preset, including neutral Reference and Flat Depth,
+matching desktop; turning Biome Map off returns the preset's
+neutral grey depth shading.
+
 Excluded, by request or because the data is not served: themes
 (Atlas Dark palette only), terrain textures and their toggles
-(Terrain LOD, Trim Map Edge, Smooth Edges), object models and Object
+(Terrain LOD, Trim Map Edge, Smooth Edges; without Trim Map Edge the
+web depth edge shows the full imported terrain, matching the desktop
+toggle-off default), object models and Object
 Renders, save data and the Save Data section, Small Caves and Height
 Slice derived views, brine pools, temperature, alien arches, and
 export. Layer images default to 1024px, with 2048px and 4096px

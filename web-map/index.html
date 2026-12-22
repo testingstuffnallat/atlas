@@ -56,7 +56,7 @@
           <label title="Only the batches classified as caves in the imported data, labelled with their cave biome or layer when zoomed in."><input type="checkbox" id="opt-grid-cave-batch"> Cave Batch Grid</label>
           <label title="128 m cells coloured by the 100 m surface height band containing most of each cell, labelled with that band when zoomed in."><input type="checkbox" id="opt-grid-height-slice"> Height Slice Grid</label>
           <div id="height-slice-unavailable" class="note" hidden>No usable surface heights in this import.</div>
-          <label title="128 m cells shaded by how many placed scanners cover the cell centre in map view. Actual scanner coverage is spherical, so height still matters."><input type="checkbox" id="opt-grid-scanner-coverage"> Scanner Coverage Grid</label>
+          <label title="128 m cells outlined where placed scanners reach in map view. Fill is clipped to each scanner disc and overlaps darken. Labels show scanners reaching the cell and the percentage covered by at least one disc. Actual scanner coverage is spherical, so height still matters."><input type="checkbox" id="opt-grid-scanner-coverage"> Scanner Coverage Grid</label>
           <div id="scanner-grid-unavailable" class="note" hidden>Import the Tools section in Import data to read scanner rules.</div>
           <div id="scanner-grid-empty" class="note" hidden>No scanners are placed.</div>
           <label title="128 m cells shaded and labelled by eligible imported spawn slots per cell, regardless of current object filters."><input type="checkbox" id="opt-grid-spawn-density"> Spawn Slot Density Grid</label>
@@ -65,6 +65,7 @@
         </details>
         <details class="subsection">
           <summary>Overlays</summary>
+          <label title="Highlight the biome under the pointer and the selected biome. Turning this off keeps biome information and selection."><input type="checkbox" id="opt-biome-highlights" checked> Biome Highlights</label>
           <label><input type="checkbox" id="opt-borders"> Biome Borders</label>
           <label><input type="checkbox" id="opt-crater"> <span id="crater-label">Outline Crater</span></label>
           <div id="hazard-controls" hidden>

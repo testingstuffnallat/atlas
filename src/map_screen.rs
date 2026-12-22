@@ -150,6 +150,7 @@ pub(crate) struct Atlas {
     pub(crate) alternate_surface: Option<maps::MapView>,
     pub(crate) surface_has_island: bool,
     pub(crate) only_current_layer: bool,
+    pub(crate) biome_highlights: bool,
     pub(crate) biome_borders: bool,
     pub(crate) hover_biome: Option<usize>,
     pub(crate) hover_highlight: Option<egui::TextureHandle>,
@@ -217,6 +218,11 @@ pub(crate) struct Atlas {
     pub(crate) height_slice_cells: Option<Option<Vec<crate::grids::DerivedGridCell>>>,
     pub(crate) world_edge_cells: Option<Option<Vec<crate::grids::DerivedGridCell>>>,
     pub(crate) spawn_density_cells: Option<Vec<crate::grids::DerivedGridCell>>,
+    /// Scanner Coverage cells keyed by the exact placed-scanner
+    /// discs they were computed from, so exact union-area geometry
+    /// is not recomputed every frame or 3D scene build.
+    pub(crate) scanner_coverage_cache:
+        Option<(Vec<([f32; 2], f32)>, Vec<crate::grids::DerivedGridCell>)>,
     pub(crate) min_y: f32,
     pub(crate) max_y: f32,
     pub(crate) center: [f32; 2],
@@ -632,6 +638,7 @@ impl Atlas {
             alternate_surface: None,
             surface_has_island: true,
             only_current_layer: false,
+            biome_highlights: true,
             biome_borders: false,
             hover_biome: None,
             hover_highlight: None,
@@ -694,6 +701,7 @@ impl Atlas {
             height_slice_cells: None,
             world_edge_cells: None,
             spawn_density_cells: None,
+            scanner_coverage_cache: None,
             min_y: -10000.0,
             max_y: 10000.0,
             center: [0.0, 0.0],
@@ -1105,7 +1113,30 @@ impl Atlas {
     }
     pub(crate) fn select_biome(&mut self, ctx: &egui::Context, region: Option<usize>) {
         self.selected_biome = region;
-        self.highlight = self.highlight_texture(ctx, region, 55);
+        self.highlight = self
+            .biome_highlights
+            .then(|| self.highlight_texture(ctx, region, 55))
+            .flatten();
+    }
+
+    /// Toggle only the hover and selected biome highlight visuals.
+    /// Hover state, biome selection and biome information stay live,
+    /// so turning highlights back on restores both immediately.
+    pub(crate) fn set_biome_highlights(&mut self, ctx: &egui::Context, enabled: bool) {
+        if self.biome_highlights == enabled {
+            return;
+        }
+        self.biome_highlights = enabled;
+        if enabled {
+            self.hover_highlight = self
+                .hover_biome
+                .filter(|region| Some(*region) != self.selected_biome)
+                .and_then(|region| self.highlight_texture(ctx, Some(region), 22));
+            self.highlight = self.highlight_texture(ctx, self.selected_biome, 55);
+        } else {
+            self.hover_highlight = None;
+            self.highlight = None;
+        }
     }
 
     /// Imported detail tile footprints for the Import Tile Grid,
@@ -1148,6 +1179,26 @@ impl Atlas {
                 Some(crate::grids::spawn_density_cells(&self.meta, &self.slots));
         }
         self.spawn_density_cells.as_deref().unwrap_or_default()
+    }
+
+    pub(crate) fn scanner_coverage_cells(
+        &mut self,
+        circles: &[([f32; 2], f32)],
+    ) -> &[crate::grids::DerivedGridCell] {
+        let stale = self
+            .scanner_coverage_cache
+            .as_ref()
+            .is_none_or(|(cached, _)| cached.as_slice() != circles);
+        if stale {
+            self.scanner_coverage_cache = Some((
+                circles.to_vec(),
+                crate::grids::scanner_coverage_cells(&self.meta, circles),
+            ));
+        }
+        self.scanner_coverage_cache
+            .as_ref()
+            .map(|(_, cells)| cells.as_slice())
+            .unwrap_or_default()
     }
 
     /// Biome border segments for the current Smooth Edges setting.

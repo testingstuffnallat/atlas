@@ -339,9 +339,11 @@ impl Scene {
                     rect(cell.bounds, egui::Color32::from_rgb(130, 210, 90));
                 }
             }
+            let mut scanner_circles = Vec::new();
             if a.grids.scanner_coverage {
-                let circles = a.planning.cached_scanner_coverage_circles().to_vec();
-                for cell in crate::grids::scanner_coverage_cells(&a.meta, &circles) {
+                scanner_circles = a.planning.cached_scanner_coverage_circles().to_vec();
+                let circles = &scanner_circles;
+                for cell in a.scanner_coverage_cells(circles).to_vec() {
                     rect(cell.bounds, egui::Color32::from_rgb(65, 211, 223));
                 }
             }
@@ -355,6 +357,61 @@ impl Scene {
             {
                 for cell in &cells {
                     rect(cell.bounds, egui::Color32::from_rgb(235, 80, 80));
+                }
+            }
+            // Actual horizontal disc boundaries at sea level, so
+            // partial cells do not read as fully covered in 3D.
+            // Segments are clipped to the world rectangle; the
+            // 48-segment outline is within about a metre of a
+            // 500 m disc.
+            for (position, range) in scanner_circles {
+                if !position.iter().all(|value| value.is_finite())
+                    || !range.is_finite()
+                    || range <= 0.0
+                {
+                    continue;
+                }
+                let point = |index: usize| {
+                    let angle = index as f32 * std::f32::consts::TAU / 48.0;
+                    [
+                        position[0] + range * angle.cos(),
+                        position[1] + range * angle.sin(),
+                    ]
+                };
+                for index in 0..48 {
+                    let start = point(index);
+                    let end = point(index + 1);
+                    // Liang-Barsky clip to the world rectangle.
+                    let delta = [end[0] - start[0], end[1] - start[1]];
+                    let mut first = 0.0f32;
+                    let mut last = 1.0f32;
+                    let mut visible = true;
+                    for (p, q) in [
+                        (-delta[0], start[0] - minx),
+                        (delta[0], maxx - start[0]),
+                        (-delta[1], start[1] - minz),
+                        (delta[1], maxz - start[1]),
+                    ] {
+                        if p == 0.0 {
+                            visible &= q >= 0.0;
+                        } else {
+                            let ratio = q / p;
+                            if p < 0.0 {
+                                first = first.max(ratio);
+                            } else {
+                                last = last.min(ratio);
+                            }
+                        }
+                    }
+                    if !visible || first > last {
+                        continue;
+                    }
+                    let clipped = |t: f32| [start[0] + delta[0] * t, 0.0, start[1] + delta[1] * t];
+                    scene.line(
+                        clipped(first),
+                        clipped(last),
+                        egui::Color32::from_rgb(65, 211, 223),
+                    );
                 }
             }
         }

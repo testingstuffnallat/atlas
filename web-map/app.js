@@ -102,6 +102,8 @@ const state = {
   pick: null,
   selectedBiome: null,
   selectedBiomePoint: null,
+  hoverBiomeRegion: null,
+  highlightImages: new Map(),
   markers: loadMarkers(),
   placingMarker: false,
   visited: loadVisited(),
@@ -451,8 +453,9 @@ function draw() {
   const size = meta.world_size * state.scale;
   ctx.imageSmoothingEnabled = true;
   if (state.image) ctx.drawImage(state.image, left, top, size, size);
-  drawOverlays();
   if ($("opt-borders").checked && state.borders) drawBiomeBorders();
+  drawBiomeHighlights(left, top, size);
+  drawOverlays();
   drawGrids();
   state.drawnCount = drawSitesAndObjects();
   if ($("opt-markers").checked) drawMarkers();
@@ -513,6 +516,51 @@ function drawBiomeBorders() {
   // Same pale colour and effective alpha as the old baked image:
   // rgba(220, 238, 248, 200) drawn at 0.82 global alpha.
   strokeSegments(state.borders, "rgba(220,238,248,0.64)", BIOME_BORDER_WIDTH);
+}
+function biomeHighlightKey(region) {
+  return `${state.layer}/${region}/${$("layer-resolution").value}`;
+}
+function loadBiomeHighlight(region) {
+  if (!$("opt-biome-highlights").checked || !Number.isInteger(region)) return;
+  const key = biomeHighlightKey(region);
+  const existing = state.highlightImages.get(key);
+  if (existing) {
+    // Refresh recency so the bounded cache keeps current regions.
+    state.highlightImages.delete(key);
+    state.highlightImages.set(key, existing);
+    return;
+  }
+  while (state.highlightImages.size >= 16) {
+    state.highlightImages.delete(state.highlightImages.keys().next().value);
+  }
+  const entry = { image: new Image(), loaded: false };
+  state.highlightImages.set(key, entry);
+  entry.image.onload = () => { entry.loaded = true; scheduleDraw(); };
+  entry.image.onerror = () => { entry.loaded = false; };
+  entry.image.src =
+    `api/layer/${state.layer}/highlight/${region}.png?size=${$("layer-resolution").value}`;
+}
+function loadBiomeHighlights() {
+  loadBiomeHighlight(state.hoverBiomeRegion);
+  loadBiomeHighlight(state.selectedBiome?.region);
+}
+function drawBiomeHighlights(left, top, size) {
+  if (!$("opt-biome-highlights").checked) return;
+  const drawRegion = (region, alpha) => {
+    if (!Number.isInteger(region)) return;
+    const entry = state.highlightImages.get(biomeHighlightKey(region));
+    if (!entry?.loaded) return;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.drawImage(entry.image, left, top, size, size);
+    ctx.restore();
+  };
+  // Desktop alphas: hover 22, selected 55, with no double
+  // highlight when the pointer is over the selected biome.
+  if (state.hoverBiomeRegion !== state.selectedBiome?.region) {
+    drawRegion(state.hoverBiomeRegion, 22 / 255);
+  }
+  drawRegion(state.selectedBiome?.region, 55 / 255);
 }
 function drawOverlays() {
   const overlays = state.overlays;
@@ -820,6 +868,161 @@ function gridLines(min, max, size, phase) {
   for (let value = first; value <= max; value += size) lines.push(value);
   return lines;
 }
+// Scanner Coverage Grid geometry, mirroring src/grids.rs. A cell
+// is included when a scanner disc reaches it with positive area,
+// not only when the disc covers the cell centre. The label value
+// counts scanners reaching the cell; share is the fraction of the
+// cell covered by at least one disc, with overlaps counted once.
+function scannerCircleReachesRect(circle, bounds) {
+  const closestX = Math.min(bounds[2], Math.max(bounds[0], circle.x));
+  const closestZ = Math.min(bounds[3], Math.max(bounds[1], circle.z));
+  return (circle.x - closestX) ** 2 + (circle.z - closestZ) ** 2 <
+    circle.range ** 2;
+}
+function scannerUnionShare(bounds, circles) {
+  const width = bounds[2] - bounds[0], height = bounds[3] - bounds[1];
+  if (!(width > 0) || !(height > 0) || !circles.length) return 0;
+  const sorted = [...circles].sort((a, b) => b.range - a.range);
+  const unionCircles = [];
+  for (const circle of sorted) {
+    const contained = unionCircles.some((kept) =>
+      kept.range > circle.range + 1e-9 &&
+      Math.hypot(circle.x - kept.x, circle.z - kept.z) + circle.range <=
+        kept.range + 1e-9);
+    if (!contained) unionCircles.push(circle);
+  }
+  const corners = [[bounds[0], bounds[1]], [bounds[0], bounds[3]],
+    [bounds[2], bounds[1]], [bounds[2], bounds[3]]];
+  if (unionCircles.some((circle) => corners.every(([x, z]) =>
+    (x - circle.x) ** 2 + (z - circle.z) ** 2 <= circle.range ** 2))) {
+    return 1;
+  }
+  const coveredSpan = (x) => {
+    const intervals = [];
+    for (const circle of unionCircles) {
+      const remaining = circle.range ** 2 - (x - circle.x) ** 2;
+      if (!(remaining > 0)) continue;
+      const dz = Math.sqrt(remaining);
+      const start = Math.max(bounds[1], circle.z - dz);
+      const end = Math.min(bounds[3], circle.z + dz);
+      if (end > start) intervals.push([start, end]);
+    }
+    intervals.sort((a, b) => a[0] - b[0]);
+    let total = 0, current = null;
+    for (const interval of intervals) {
+      if (current && interval[0] <= current[1]) {
+        current[1] = Math.max(current[1], interval[1]);
+      } else {
+        if (current) total += current[1] - current[0];
+        current = [...interval];
+      }
+    }
+    if (current) total += current[1] - current[0];
+    return total;
+  };
+  const breakpoints = [bounds[0], bounds[2]];
+  // Mirror the desktop breakpoint bound: many large discs use
+  // adaptive Simpson over the cell, while small discs keep edge
+  // breakpoints so narrow slivers cannot be missed.
+  const breakpointCircles = unionCircles.length <= 32 ||
+    unionCircles.every((circle) => circle.range < width) ? unionCircles : [];
+  for (const circle of breakpointCircles) {
+    for (const x of [circle.x - circle.range, circle.x + circle.range]) {
+      if (x > bounds[0] && x < bounds[2]) breakpoints.push(x);
+    }
+    for (const z of [bounds[1], bounds[3]]) {
+      const remaining = circle.range ** 2 - (z - circle.z) ** 2;
+      if (!(remaining > 0)) continue;
+      for (const x of [circle.x - Math.sqrt(remaining),
+        circle.x + Math.sqrt(remaining)]) {
+        if (x > bounds[0] && x < bounds[2]) breakpoints.push(x);
+      }
+    }
+  }
+  breakpoints.sort((a, b) => a - b);
+  const uniqueBreakpoints = breakpoints.filter((x, index) =>
+    index === 0 || Math.abs(x - breakpoints[index - 1]) >= 1e-9);
+  const adaptiveSimpson = (start, end, tolerance, depth) => {
+    const middle = (start + end) / 2;
+    const whole = (end - start) / 6 *
+      (coveredSpan(start) + 4 * coveredSpan(middle) + coveredSpan(end));
+    const left = (middle - start) / 6 *
+      (coveredSpan(start) + 4 * coveredSpan((start + middle) / 2) +
+        coveredSpan(middle));
+    const right = (end - middle) / 6 *
+      (coveredSpan(middle) + 4 * coveredSpan((middle + end) / 2) +
+        coveredSpan(end));
+    if (depth === 0 || Math.abs(left + right - whole) <= 15 * tolerance) {
+      return left + right + (left + right - whole) / 15;
+    }
+    return adaptiveSimpson(start, middle, tolerance / 2, depth - 1) +
+      adaptiveSimpson(middle, end, tolerance / 2, depth - 1);
+  };
+  let area = 0;
+  for (let index = 0; index + 1 < uniqueBreakpoints.length; index += 1) {
+    const start = uniqueBreakpoints[index], end = uniqueBreakpoints[index + 1];
+    area += adaptiveSimpson(start, end, (end - start) * height * 1e-7, 14);
+  }
+  return Math.min(1, Math.max(0, area / (width * height)));
+}
+function scannerCoverageLabel(cell) {
+  const percent = cell.share >= 1 ? "100%" :
+    cell.share >= 0.995 ? ">99%" :
+    cell.share < 0.005 ? "<1%" : `${Math.round(cell.share * 100)}%`;
+  return `${cell.value}, ${percent}`;
+}
+let scannerCoverageGridCache = null;
+function scannerCoverageCells(circles, minX, minZ, maxX, maxZ, optionalSize) {
+  const key = JSON.stringify([circles, minX, minZ, maxX, maxZ, optionalSize]);
+  if (scannerCoverageGridCache?.key === key) {
+    return scannerCoverageGridCache.cells;
+  }
+  const unique = new Map();
+  for (const circle of circles) {
+    if (![circle.x, circle.z, circle.range].every(Number.isFinite) ||
+        !(circle.range > 0)) continue;
+    const circleKey = `${circle.x}|${circle.z}|${circle.range}`;
+    const entry = unique.get(circleKey) || { circle, count: 0 };
+    entry.count += 1;
+    unique.set(circleKey, entry);
+  }
+  const valid = [...unique.values()];
+  const side = Math.ceil((maxX - minX) / optionalSize);
+  const boundsFor = (column, row) => [
+    minX + column * optionalSize,
+    minZ + row * optionalSize,
+    Math.min(minX + (column + 1) * optionalSize, maxX),
+    Math.min(minZ + (row + 1) * optionalSize, maxZ),
+  ];
+  const reaching = new Map();
+  valid.forEach(({ circle }, index) => {
+    const firstColumn = Math.min(side - 1, Math.max(0,
+      Math.floor((circle.x - circle.range - minX) / optionalSize)));
+    const lastColumn = Math.min(side - 1, Math.max(0,
+      Math.floor((circle.x + circle.range - minX) / optionalSize)));
+    const firstRow = Math.min(side - 1, Math.max(0,
+      Math.floor((circle.z - circle.range - minZ) / optionalSize)));
+    const lastRow = Math.min(side - 1, Math.max(0,
+      Math.floor((circle.z + circle.range - minZ) / optionalSize)));
+    for (let row = firstRow; row <= lastRow; row += 1) {
+      for (let column = firstColumn; column <= lastColumn; column += 1) {
+        if (!scannerCircleReachesRect(circle, boundsFor(column, row))) continue;
+        const cellKey = row * side + column;
+        if (!reaching.has(cellKey)) reaching.set(cellKey, []);
+        reaching.get(cellKey).push(index);
+      }
+    }
+  });
+  const cells = [...reaching].sort((a, b) => a[0] - b[0]).flatMap(([cell, indices]) => {
+    const bounds = boundsFor(cell % side, Math.floor(cell / side));
+    const share = scannerUnionShare(
+      bounds, indices.map((index) => valid[index].circle));
+    const value = indices.reduce((sum, index) => sum + valid[index].count, 0);
+    return share > 0 ? [{ bounds, value, share }] : [];
+  });
+  scannerCoverageGridCache = { key, cells };
+  return cells;
+}
 // Grids section, mirroring the desktop map: one CSS-pixel lines at
 // every zoom and devicePixelRatio, labels once cells are wide
 // enough on screen. Sizes and cell data come from the server
@@ -919,21 +1122,48 @@ function drawGrids() {
       const rules = scannerRules(scanner);
       return rules ? { x: scanner.x, z: scanner.z, range: rules.range } : null;
     }).filter(Boolean);
-    const side = Math.ceil(state.meta.world_size / optionalSize);
-    const cells = [];
-    for (let row = 0; row < side; row += 1) {
-      for (let column = 0; column < side; column += 1) {
-        const bounds = optionalBounds(column, row);
-        const centreX = (bounds[0] + bounds[2]) / 2;
-        const centreZ = (bounds[1] + bounds[3]) / 2;
-        const value = circles.filter((circle) =>
-          (centreX - circle.x) ** 2 + (centreZ - circle.z) ** 2 <= circle.range ** 2).length;
-        if (value > 0) cells.push({ bounds, value });
+    const cells = scannerCoverageCells(
+      circles, minX, minZ, maxX, maxZ, optionalSize);
+    // Fill the actual horizontal discs, clipped to the world, so
+    // partial cells are only shaded where coverage reaches. Each
+    // disc uses the same alpha, so overlaps darken. Cell outlines
+    // and labels are drawn above the fill.
+    const [worldLeft, worldTop] = worldToScreen(minX, maxZ);
+    const [worldRight, worldBottom] = worldToScreen(maxX, minZ);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(worldLeft, worldTop, worldRight - worldLeft,
+      worldBottom - worldTop);
+    ctx.clip();
+    ctx.fillStyle = `rgba(65,211,223,${64 / 255})`;
+    for (const circle of circles) {
+      if (![circle.x, circle.z, circle.range].every(Number.isFinite) ||
+          !(circle.range > 0)) continue;
+      const [px, py] = worldToScreen(circle.x, circle.z);
+      const radius = circle.range * state.scale;
+      if (px + radius < 0 || px - radius > canvas.clientWidth ||
+          py + radius < 0 || py - radius > canvas.clientHeight) continue;
+      ctx.beginPath();
+      ctx.arc(px, py, radius, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+    for (const cell of cells) {
+      const [ax, ay] = worldToScreen(cell.bounds[0], cell.bounds[3]);
+      const [bx, by] = worldToScreen(cell.bounds[2], cell.bounds[1]);
+      if (bx < 0 || ax > canvas.clientWidth ||
+          by < 0 || ay > canvas.clientHeight) continue;
+      ctx.strokeStyle = "rgba(65,211,223,0.75)";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(ax, ay, bx - ax, by - ay);
+      if (bx - ax >= 56 && by - ay >= 18) {
+        const label = scannerCoverageLabel(cell);
+        ctx.fillStyle = "rgba(6,21,33,0.72)";
+        ctx.fillRect(ax + 1, ay + 1, ctx.measureText(label).width + 6, 15);
+        ctx.fillStyle = "rgba(255,255,255,0.92)";
+        ctx.fillText(label, ax + 4, ay + 13);
       }
     }
-    derived(cells,
-      (cell) => `rgba(65,211,223,${Math.min(150, 35 + cell.value * 35) / 255})`,
-      (cell) => String(cell.value));
   }
   if ($("opt-grid-spawn-density").checked) {
     if (!state.spawnDensityCells || state.spawnDensitySlotCount !== state.slots.length) {
@@ -1665,12 +1895,15 @@ async function selectBiomeAt(x, z) {
       };
       state.selectedBiomePoint = [x, z];
     }
+    loadBiomeHighlight(state.selectedBiome?.region);
     renderBiome();
+    scheduleDraw();
     return point;
   } catch {
     if (generation === biomeGeneration) {
       state.selectedBiome = null;
       renderBiome();
+      scheduleDraw();
     }
     return null;
   }
@@ -1689,6 +1922,7 @@ async function setLayer(id) {
   state.pick = null;
   state.selectedBiome = null;
   state.selectedBiomePoint = null;
+  state.hoverBiomeRegion = null;
   renderObjectData();
   renderBiome();
   renderMarkers();
@@ -1753,6 +1987,7 @@ canvas.addEventListener("pointermove", (event) => {
     const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
     if (Math.abs(dx) + Math.abs(dy) > 3) drag.moved = true;
     if (drag.moved) {
+      state.hoverBiomeRegion = null;
       updateScale();
       state.center[0] -= dx / state.scale;
       state.center[1] += dy / state.scale;
@@ -1870,7 +2105,9 @@ canvas.addEventListener("pointerleave", () => {
   if (drag) return;
   readoutGeneration += 1;
   clearTimeout(readoutTimer);
+  state.hoverBiomeRegion = null;
   $("readout").hidden = true;
+  scheduleDraw();
 });
 canvas.addEventListener("wheel", (event) => {
   event.preventDefault();
@@ -1902,6 +2139,11 @@ function updateReadout(x, z) {
       const point = await fetchJson(
         `api/point?x=${x.toFixed(1)}&z=${z.toFixed(1)}&layer=${encodeURIComponent(layer)}&only_current=${$("opt-current-layer").checked ? 1 : 0}`);
       if (generation !== readoutGeneration || layer !== state.layer) return;
+      const regionCount = state.meta.layers[layerIndex()]?.regions.length || 0;
+      state.hoverBiomeRegion = Number.isInteger(point?.region) &&
+        point.region >= 0 && point.region < regionCount ? point.region : null;
+      loadBiomeHighlight(state.hoverBiomeRegion);
+      scheduleDraw();
       if (!point || (point.height !== null && !Number.isFinite(point.height))) return;
       const depth = point.height === null ? "" :
         point.height > 0 ? `\nElevation - ${Math.round(point.height)}M`
@@ -2076,6 +2318,7 @@ $("clear-selection").addEventListener("click", () => {
   state.visible.clear();
   state.selectedBiome = null;
   state.selectedBiomePoint = null;
+  state.hoverBiomeRegion = null;
   state.pick = null;
   state.inspectEntity = null;
   renderObjectList(); renderBiome(); renderObjectData(); renderMarkers(); scheduleDraw();
@@ -2108,10 +2351,19 @@ $("opt-slots").addEventListener("change", () => {
   scheduleDraw();
 });
 $("opt-all-slots").addEventListener("change", scheduleDraw);
+$("opt-biome-highlights").addEventListener("change", () => {
+  if ($("opt-biome-highlights").checked) loadBiomeHighlights();
+  scheduleDraw();
+});
+$("layer-resolution").addEventListener("change", () => {
+  loadBiomeHighlights();
+  scheduleDraw();
+});
 $("opt-current-layer").addEventListener("change", () => {
   state.pick = null;
   state.selectedBiome = null;
   state.selectedBiomePoint = null;
+  state.hoverBiomeRegion = null;
   renderObjectData(); renderMarkers(); renderBiome();
   scheduleDraw();
 });
@@ -2254,6 +2506,7 @@ const depthChecks = [
 let depthParams = null;
 let depthAppliedParams = null;
 let depthPresets = [];
+let depthResetParams = null;
 let depthSyncing = false;
 function renderDepthControls() {
   const presets = $("depth-presets");
@@ -2273,7 +2526,7 @@ function renderDepthControls() {
   reset.type = "button";
   reset.textContent = "Reset";
   reset.addEventListener("click", () => {
-    depthParams = structuredClone(depthPresets[0].params);
+    depthParams = structuredClone(depthResetParams);
     renderDepthControls();
   });
   presets.append(reset);
@@ -2358,6 +2611,7 @@ async function loadDepthControls() {
     depthParams = payload.params;
     depthAppliedParams = structuredClone(payload.params);
     depthPresets = payload.presets;
+    depthResetParams = payload.reset_params;
     depthVersion = payload.version;
     renderDepthControls();
     // The layer may have loaded before the version was known.
@@ -2381,6 +2635,7 @@ async function pollDepthControls() {
     depthVersion = payload.version;
     depthAppliedParams = structuredClone(payload.params);
     depthPresets = payload.presets;
+    depthResetParams = payload.reset_params;
     if (!hadUnapplied) depthParams = structuredClone(payload.params);
     renderDepthControls();
     await loadLayerImage();

@@ -126,12 +126,10 @@ impl MapView {
         if self.depth_params != params {
             self.rerender_depth(ctx, meta, params);
         }
-        if params.neutral {
-            // The depth texture already is the neutral render.
-            // Computing a second identical raster was the second
-            // multi-second hang after an update appeared.
-            return self.depth.id();
-        }
+        // The depth texture is the Biome Map render, tinted for
+        // every preset, so it is never the neutral render even
+        // when the preset itself is neutral. The grey raster is
+        // built once and cached until parameters change.
         self.neutral
             .get_or_insert_with(|| {
                 let pixels = depth_pixels(
@@ -140,7 +138,7 @@ impl MapView {
                     &self.regions,
                     &self.names,
                     params,
-                    true,
+                    false,
                 );
                 ctx.load_texture(
                     "Neutral terrain",
@@ -173,7 +171,7 @@ impl MapView {
                     &self.regions,
                     &self.names,
                     params,
-                    params.neutral,
+                    true,
                 ),
             ),
             egui::TextureOptions::LINEAR,
@@ -664,9 +662,13 @@ fn simplify_chain(points: &[[f32; 2]], tolerance: f32) -> Vec<[f32; 2]> {
 }
 
 /// Detailed depth-map shading controls shared by desktop, web and
-/// export. Defaults reproduce the original desktop formula exactly.
+/// export. The application default is the Desktop New preset.
+/// Missing fields in an existing saved depth object still fill from
+/// the legacy Desktop Classic values below, so making Desktop New
+/// the fresh-install and Reset default does not rewrite a partial
+/// saved custom or preset setting during migration.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
+#[serde(default = "DepthParams::legacy_default")]
 pub(crate) struct DepthParams {
     pub(crate) relief_strength: f32,
     pub(crate) ambient_fill: f32,
@@ -708,6 +710,16 @@ pub(crate) struct DepthParams {
 }
 impl Default for DepthParams {
     fn default() -> Self {
+        DepthPreset::DesktopNew.params()
+    }
+}
+impl DepthParams {
+    /// Original desktop values. These remain the Desktop Classic
+    /// preset, the base every other preset overrides, the fallback
+    /// for invalid saved values, and the fill for fields missing
+    /// from an older saved depth object. They are no longer the
+    /// application default.
+    fn legacy_default() -> Self {
         Self {
             relief_strength: 0.95,
             ambient_fill: 0.63,
@@ -751,7 +763,7 @@ impl Default for DepthParams {
 }
 impl DepthParams {
     pub(crate) fn sanitized(mut self) -> Self {
-        let d = Self::default();
+        let d = Self::legacy_default();
         let clamp = |v: &mut f32, fallback: f32, lo: f32, hi: f32| {
             *v = if v.is_finite() {
                 v.clamp(lo, hi)
@@ -801,7 +813,7 @@ impl DepthParams {
     }
     pub(crate) fn preset(self) -> DepthPreset {
         [
-            DepthPreset::DesktopDefault,
+            DepthPreset::DesktopClassic,
             DepthPreset::DesktopNew,
             DepthPreset::Soft,
             DepthPreset::Detailed,
@@ -822,7 +834,7 @@ impl DepthParams {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DepthPreset {
-    DesktopDefault,
+    DesktopClassic,
     DesktopNew,
     Soft,
     Detailed,
@@ -834,7 +846,7 @@ pub(crate) enum DepthPreset {
 }
 impl DepthPreset {
     pub(crate) const ALL: [Self; 8] = [
-        Self::DesktopDefault,
+        Self::DesktopClassic,
         Self::DesktopNew,
         Self::Soft,
         Self::Detailed,
@@ -845,7 +857,7 @@ impl DepthPreset {
     ];
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::DesktopDefault => "Desktop Default",
+            Self::DesktopClassic => "Desktop Classic",
             Self::DesktopNew => "Desktop New",
             Self::Soft => "Soft",
             Self::Detailed => "Detailed",
@@ -857,11 +869,11 @@ impl DepthPreset {
         }
     }
     pub(crate) fn params(self) -> DepthParams {
-        let mut p = DepthParams::default();
+        let mut p = DepthParams::legacy_default();
         match self {
-            Self::DesktopDefault | Self::Custom => {}
+            Self::DesktopClassic | Self::Custom => {}
             Self::DesktopNew => {
-                // Desktop Default's pigment and gentle directional
+                // Desktop Classic's pigment and gentle directional
                 // shading, retuned so relative depth carries more
                 // of the image than absolute depth. The first
                 // version only copied Reference's halo-free
@@ -881,7 +893,7 @@ impl DepthPreset {
                 // islands comes from occlusion, not a saturated
                 // hillshade band. On synthetic island geometry the
                 // seabed ring beside the rim deviates from far
-                // seabed by 0.25 under Default, 0.41 under
+                // seabed by 0.25 under Desktop Classic, 0.41 under
                 // Reference and 0.17 here, most of that being the
                 // intended occlusion gradient.
                 //
@@ -1024,6 +1036,19 @@ impl DepthPreset {
                 // reference (3% against 11%), because raising
                 // them re-whitens the centre plateau; the
                 // outlined Aurora is separate object rendering.
+                // Maddy liked this state on the real map but
+                // found the shadows a tad too strong, so the
+                // shadow terms were softened only slightly:
+                // occlusion 0.22 to 0.20, local strength 1.09
+                // to 1.02 with its dark clamp -0.27 to -0.25,
+                // and edge 0.064 to 0.060. On the real 2048
+                // mesh heights that lifts global p10 0.488 to
+                // 0.503 and median 0.751 to 0.756, centre p10
+                // 0.641 to 0.650, Underwater Islands p10 0.276
+                // to 0.316 and the south-west trench p10 0.386
+                // to 0.415, preserving the separation she liked
+                // while taking the hardest black out of enclosed
+                // floors.
                 // Contour shading stays off: the reference is
                 // smooth tonal shading with no drawn lines.
                 p.relief_strength = 1.17;
@@ -1035,11 +1060,11 @@ impl DepthPreset {
                 p.fine_weight = 0.11;
                 p.broad_weight = 0.23;
                 p.local_radius = 96.0;
-                p.local_strength = 1.09;
-                p.local_min = -0.27;
+                p.local_strength = 1.02;
+                p.local_min = -0.25;
                 p.local_max = 0.06;
                 p.occlusion_radius = 64.0;
-                p.occlusion_strength = 0.22;
+                p.occlusion_strength = 0.20;
                 p.occlusion_power = 1.63;
                 p.depth_strength = 0.18;
                 p.depth_curve = 129.0;
@@ -1052,7 +1077,7 @@ impl DepthPreset {
                 p.pigment_strength = 0.0;
                 p.contour_strength = 0.0;
                 p.contour_interval = 12.0;
-                p.edge_strength = 0.064;
+                p.edge_strength = 0.060;
                 p.black_point = 0.08;
                 p.white_point = 0.92;
                 p.percentile_low = 1.0;
@@ -1325,6 +1350,29 @@ pub(crate) fn pigment_channel(channel: f32, light: f32, params: DepthParams) -> 
     (175.0 + params.sanitized().pigment_strength * (original - 175.0)) * light
 }
 
+/// Effective colourisation when the Biome Map toggle is on.
+///
+/// Biome Map is an explicit user toggle, so it wins over a
+/// preset's neutral flag and zero pigment at render time: every
+/// depth preset, including neutral Reference and Flat Depth,
+/// shows biome tinting modulated by its own depth shading. The
+/// stored preset values are not changed, preset detection still
+/// sees them, and turning Biome Map off returns the preset's
+/// neutral grey exactly as before. Pigment is floored at the
+/// original desktop strength of 1 so the tint is clearly
+/// visible; stronger preset or custom pigment above 1 is kept,
+/// while a custom pigment below 1 is overridden while Biome
+/// Map is on, because the toggle is the explicit request for
+/// biome colour.
+pub(crate) fn biome_tinted_params(params: DepthParams, biome_map: bool) -> DepthParams {
+    let mut params = params.sanitized();
+    if biome_map {
+        params.neutral = false;
+        params.pigment_strength = params.pigment_strength.max(1.0);
+    }
+    params
+}
+
 /// Gentle local contrast, separate from directional slope lighting. This is
 /// not a cast shadow: limit its reach and strength around tall formations.
 fn local_height_relief(
@@ -1576,26 +1624,32 @@ fn depth_pixels(
     regions: &[u16],
     names: &[String],
     params: DepthParams,
-    neutral: bool,
+    biome_map: bool,
 ) -> Vec<Color32> {
     DEPTH_RENDER_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let started = std::time::Instant::now();
     let params = params.sanitized();
+    let tint_params = biome_tinted_params(params, biome_map);
     let range = terrain_range_with(heights, regions, names, params);
     let row = |y: usize| {
         let mut depth = Vec::with_capacity(meta.width);
         for x in 0..meta.width {
             let i = y * meta.width + x;
             let h = heights[i];
-            let r = regions[i];
-            if !h.is_finite()
-                || r != REGION_NONE && names.get(r as usize).is_some_and(|name| void_biome(name))
-            {
+            if !h.is_finite() {
                 depth.push(Color32::from_rgb(6, 21, 33));
                 continue;
             }
+            // A void-biome label is not a geometry mask. Imported
+            // terrain continues past the crater/world edge, and
+            // Trim Map Edge is the opt-in cut: the map draws its
+            // mask over this texture only when that toggle is on.
+            // Baking the cut in here trimmed the depth map by
+            // default even with the toggle off. Void Exclusion
+            // still controls only the relief range above, so the
+            // outer abyss does not flatten crater contrast.
             let light = relief_with(heights, meta, x, y, range, params);
-            if neutral {
+            if !biome_map {
                 depth.push(Color32::from_gray((255.0 * light).clamp(0.0, 255.0) as u8));
                 continue;
             }
@@ -1619,7 +1673,7 @@ fn depth_pixels(
                 }
             }
             for v in &mut rgb {
-                *v = pigment_channel(*v / total.max(1.0), light, params);
+                *v = pigment_channel(*v / total.max(1.0), light, tint_params);
             }
             depth.push(Color32::from_rgb(
                 rgb[0].clamp(0.0, 255.0) as u8,
@@ -1661,10 +1715,10 @@ fn depth_pixels(
     };
     if std::env::var_os("ATLAS_DEPTH_TIMING").is_some() {
         eprintln!(
-            "depth render {}x{} neutral={} workers={} in {:?}",
+            "depth render {}x{} biome_map={} workers={} in {:?}",
             meta.width,
             meta.height,
-            neutral,
+            biome_map,
             workers,
             started.elapsed()
         );
@@ -1691,7 +1745,10 @@ fn prepare_view(
         }
     }
     let params = depth_params();
-    let depth = depth_pixels(meta, &heights, &regions, &names, params, params.neutral);
+    // The stored depth texture is the Biome Map render, which is
+    // the default map state; the grey render is built lazily by
+    // neutral_depth when Biome Map is turned off.
+    let depth = depth_pixels(meta, &heights, &regions, &names, params, true);
     let borders = contours(&regions, meta.width, meta.height, names.len());
     let borders_smooth = smooth_segments(&borders);
     PreparedView {
@@ -2638,12 +2695,40 @@ mod tests {
         let deeper = vec![-60.0; 128 * 128];
         let range = [-800.0, 0.0];
         assert!(
-            relief(&shallow, &meta, 64, 64, range) - relief(&deeper, &meta, 64, 64, range) > 0.06
+            relief_with(
+                &shallow,
+                &meta,
+                64,
+                64,
+                range,
+                DepthPreset::DesktopClassic.params()
+            ) - relief_with(
+                &deeper,
+                &meta,
+                64,
+                64,
+                range,
+                DepthPreset::DesktopClassic.params()
+            ) > 0.06
         );
         let mut pool = shallow.clone();
         pool[64 * 128 + 64] -= 10.0;
         assert!(
-            relief(&shallow, &meta, 64, 64, range) - relief(&pool, &meta, 64, 64, range) > 0.03
+            relief_with(
+                &shallow,
+                &meta,
+                64,
+                64,
+                range,
+                DepthPreset::DesktopClassic.params()
+            ) - relief_with(
+                &pool,
+                &meta,
+                64,
+                64,
+                range,
+                DepthPreset::DesktopClassic.params()
+            ) > 0.03
         );
     }
     #[test]
@@ -2653,14 +2738,64 @@ mod tests {
         let deep = vec![-400.0; 128 * 128];
         let range = [-500.0, 0.0];
         assert!(
-            relief(&shallow, &meta, 64, 64, range) > relief(&deep, &meta, 64, 64, range) + 0.12
+            relief_with(
+                &shallow,
+                &meta,
+                64,
+                64,
+                range,
+                DepthPreset::DesktopClassic.params()
+            ) > relief_with(
+                &deep,
+                &meta,
+                64,
+                64,
+                range,
+                DepthPreset::DesktopClassic.params()
+            ) + 0.12
         );
         let mut pit = shallow.clone();
         pit[64 * 128 + 64] = -100.0;
-        assert!(relief(&pit, &meta, 64, 64, range) < relief(&shallow, &meta, 64, 64, range) * 0.92);
+        assert!(
+            relief_with(
+                &pit,
+                &meta,
+                64,
+                64,
+                range,
+                DepthPreset::DesktopClassic.params()
+            ) < relief_with(
+                &shallow,
+                &meta,
+                64,
+                64,
+                range,
+                DepthPreset::DesktopClassic.params()
+            ) * 0.92
+        );
         pit[64 * 128 + 65] = f32::NAN;
-        assert!(relief(&pit, &meta, 64, 64, range).is_finite());
-        assert!(relief(&pit, &meta, 0, 0, range).is_finite());
+        assert!(
+            relief_with(
+                &pit,
+                &meta,
+                64,
+                64,
+                range,
+                DepthPreset::DesktopClassic.params()
+            )
+            .is_finite()
+        );
+        assert!(
+            relief_with(
+                &pit,
+                &meta,
+                0,
+                0,
+                range,
+                DepthPreset::DesktopClassic.params()
+            )
+            .is_finite()
+        );
     }
     #[test]
     fn relief_uses_world_distances_at_different_resolutions() {
@@ -2674,7 +2809,14 @@ mod tests {
                     -200.0 + x * 0.4 + z * 0.2
                 })
                 .collect();
-            values.push(relief(&heights, &meta, size / 2, size / 2, [-300.0, 0.0]));
+            values.push(relief_with(
+                &heights,
+                &meta,
+                size / 2,
+                size / 2,
+                [-300.0, 0.0],
+                DepthPreset::DesktopClassic.params(),
+            ));
         }
         assert!((values[0] - values[1]).abs() < 0.001);
         assert!((values[1] - values[2]).abs() < 0.001);
@@ -2692,8 +2834,21 @@ mod tests {
             .collect();
         for (x, y) in [(96, 64), (32, 64), (64, 96), (64, 32)] {
             assert!(
-                (relief(&raised, &meta, x, y, [-200., 0.])
-                    - relief(&flat, &meta, x, y, [-200., 0.]))
+                (relief_with(
+                    &raised,
+                    &meta,
+                    x,
+                    y,
+                    [-200., 0.],
+                    DepthPreset::DesktopClassic.params()
+                ) - relief_with(
+                    &flat,
+                    &meta,
+                    x,
+                    y,
+                    [-200., 0.],
+                    DepthPreset::DesktopClassic.params()
+                ))
                 .abs()
                     < 0.001
             );
@@ -2702,11 +2857,15 @@ mod tests {
         // neighbourhood, so local relief reports no contrast
         // rather than clamping to a dark halo.
         assert_eq!(
-            local_height_relief(-100., 1., DepthParams::default(), |_, _| 1000.),
+            local_height_relief(-100., 1., DepthPreset::DesktopClassic.params(), |_, _| {
+                1000.
+            }),
             0.0
         );
         assert!(
-            local_height_relief(0., 1., DepthParams::default(), |x, y| x * 2. + y * 3.).abs()
+            local_height_relief(0., 1., DepthPreset::DesktopClassic.params(), |x, y| x * 2.
+                + y * 3.)
+            .abs()
                 < 0.00001
         );
     }
@@ -2753,7 +2912,9 @@ mod tests {
     }
     #[test]
     fn depth_presets_defaults_and_custom_detection() {
-        assert_eq!(DepthParams::default().preset(), DepthPreset::DesktopDefault);
+        assert_eq!(DepthParams::default(), DepthPreset::DesktopNew.params());
+        assert_eq!(DepthParams::default().preset(), DepthPreset::DesktopNew);
+        assert_ne!(DepthPreset::DesktopClassic.params(), DepthParams::default());
         for preset in DepthPreset::ALL {
             assert_eq!(preset.params().preset(), preset, "{}", preset.label());
         }
@@ -2763,8 +2924,8 @@ mod tests {
         let reference = DepthPreset::Reference.params();
         assert!(reference.neutral);
         // Pin Desktop New literally so later Reference or
-        // Desktop Default retunes do not silently change it.
-        let mut expected = DepthParams::default();
+        // Desktop Classic retunes do not silently change it.
+        let mut expected = DepthPreset::DesktopClassic.params();
         expected.relief_strength = 0.85;
         expected.ambient_fill = 0.84;
         expected.light_height = 0.90;
@@ -2787,6 +2948,9 @@ mod tests {
         expected.highlight_rolloff = 1.0;
         expected.black_point = 0.07;
         assert_eq!(DepthPreset::DesktopNew.params(), expected);
+        assert_eq!(DepthParams::default(), expected);
+        assert_eq!(DepthPreset::DesktopClassic.label(), "Desktop Classic");
+        assert_eq!(DepthPreset::ALL[0], DepthPreset::DesktopClassic);
         assert_eq!(DepthPreset::DesktopNew.label(), "Desktop New");
         assert_eq!(DepthPreset::ALL[1], DepthPreset::DesktopNew);
         // The reference is smooth tonal shading. Any contour
@@ -2795,15 +2959,81 @@ mod tests {
         assert_eq!(reference.contour_strength, 0.0);
         assert!(reference.edge_strength > 0.0);
         assert!(reference.occlusion_strength > 0.0);
+        // Pin the softened shadow terms Maddy approved from the
+        // real-map screenshot, so a later retune cannot silently
+        // restore the harder enclosed-floor blacks.
+        assert_eq!(reference.local_strength, 1.02);
+        assert_eq!(reference.local_min, -0.25);
+        assert_eq!(reference.occlusion_strength, 0.20);
+        assert_eq!(reference.edge_strength, 0.060);
         let round_trip: DepthParams =
             serde_json::from_str(&serde_json::to_string(&reference).unwrap()).unwrap();
         assert_eq!(round_trip, reference);
+        // A partial saved object keeps the legacy fill for missing
+        // fields instead of silently becoming Desktop New, while a
+        // complete saved Desktop Classic or custom value round-trips
+        // unchanged.
         let partial: DepthParams = serde_json::from_str(r#"{"ambient_fill":0.5}"#).unwrap();
         assert_eq!(partial.ambient_fill, 0.5);
         assert_eq!(
             partial.relief_strength,
-            DepthParams::default().relief_strength
+            DepthPreset::DesktopClassic.params().relief_strength
         );
+        assert_ne!(partial, DepthParams::default());
+        let saved_classic: DepthParams = serde_json::from_str(
+            &serde_json::to_string(&DepthPreset::DesktopClassic.params()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved_classic, DepthPreset::DesktopClassic.params());
+        assert_eq!(saved_classic.preset(), DepthPreset::DesktopClassic);
+    }
+    #[test]
+    fn biome_map_tints_every_preset_without_changing_preset_values() {
+        for preset in DepthPreset::ALL {
+            let params = preset.params();
+            let tinted = biome_tinted_params(params, true);
+            assert!(!tinted.neutral, "{}", preset.label());
+            assert!(tinted.pigment_strength >= 1.0, "{}", preset.label());
+            // Only colourisation changes; depth shading and the
+            // stored preset values are untouched, so preset
+            // detection still recognises the original params.
+            assert_eq!(tinted.relief_strength, params.relief_strength);
+            assert_eq!(tinted.occlusion_strength, params.occlusion_strength);
+            assert_eq!(params.preset(), preset);
+            // Biome Map off preserves the preset exactly,
+            // including neutral Reference and Flat Depth grey.
+            assert_eq!(biome_tinted_params(params, false), params);
+        }
+        // Stronger custom pigment is kept; weaker is floored so
+        // the explicit Biome Map toggle is clearly visible.
+        let mut custom = DepthParams::default();
+        custom.pigment_strength = 1.6;
+        assert_eq!(biome_tinted_params(custom, true).pigment_strength, 1.6);
+        custom.pigment_strength = 0.2;
+        assert_eq!(biome_tinted_params(custom, true).pigment_strength, 1.0);
+
+        // The raster itself: neutral Reference with Biome Map on
+        // is tinted and biome regions differ, while Biome Map
+        // off is the same grey depth shading as before.
+        let meta = relief_metadata(128);
+        let heights = vec![-100.0; 128 * 128];
+        let regions: Vec<u16> = (0..128 * 128)
+            .map(|i| if i % 128 < 64 { 0 } else { 1 })
+            .collect();
+        let names = vec!["safeShallows".to_string(), "kelpForest".to_string()];
+        let reference = DepthPreset::Reference.params();
+        let tinted = depth_pixels(&meta, &heights, &regions, &names, reference, true);
+        let grey = depth_pixels(&meta, &heights, &regions, &names, reference, false);
+        let left = tinted[64 * 128 + 32];
+        let right = tinted[64 * 128 + 96];
+        assert_ne!(left, right, "biome regions should tint differently");
+        assert!(
+            left.r() != left.g() || left.g() != left.b(),
+            "Reference with Biome Map on should not be grey: {left:?}"
+        );
+        let grey_pixel = grey[64 * 128 + 32];
+        assert_eq!(grey_pixel.r(), grey_pixel.g());
+        assert_eq!(grey_pixel.g(), grey_pixel.b());
     }
     #[test]
     fn highlight_rolloff_compresses_plateau_not_local_contrast() {
@@ -2918,10 +3148,10 @@ mod tests {
                 })
                 .sum::<f32>()
         };
-        let default = lobe(DepthParams::default());
-        let mut no_local = DepthParams::default();
+        let default = lobe(DepthPreset::DesktopClassic.params());
+        let mut no_local = DepthPreset::DesktopClassic.params();
         no_local.local_relief = false;
-        let mut no_broad = DepthParams::default();
+        let mut no_broad = DepthPreset::DesktopClassic.params();
         no_broad.fine_weight = 1.0;
         no_broad.broad_weight = 0.0;
         // The raised circle is a 100 m cliff, so discontinuity-aware
@@ -2971,7 +3201,7 @@ mod tests {
                 })
                 .fold(0.0f32, f32::max)
         };
-        let default = ring_deviation(DepthParams::default());
+        let default = ring_deviation(DepthPreset::DesktopClassic.params());
         let desktop_new = ring_deviation(DepthPreset::DesktopNew.params());
         let reference = ring_deviation(DepthPreset::Reference.params());
         assert!(
@@ -3318,5 +3548,57 @@ mod tests {
         meta.biomes = vec!["safeShallows".into()];
         assert_eq!(trim_inside(&meta, &[0, 0, 0, 0]), vec![true; 4]);
         assert!(void_biome("waterVoid") && !void_biome("voidShallows"));
+    }
+    #[test]
+    fn depth_pixels_keep_finite_void_terrain_until_trim_mask_applies() {
+        let meta = relief_metadata(4);
+        let names = vec!["safeShallows".into(), "void".into()];
+        let regions = vec![
+            0,
+            0,
+            1,
+            1, //
+            0,
+            0,
+            1,
+            1, //
+            0,
+            0,
+            1,
+            1, //
+            0,
+            0,
+            REGION_NONE,
+            1,
+        ];
+        let mut heights = vec![-100.0; 16];
+        heights[14] = f32::NAN;
+        // Void Exclusion is on in the default parameters: it may
+        // exclude void heights from the relief range, but it must
+        // not cut finite imported terrain out of the depth raster.
+        // Trim Map Edge applies trim_inside as a separate mask.
+        for neutral in [false, true] {
+            let pixels = depth_pixels(
+                &meta,
+                &heights,
+                &regions,
+                &names,
+                DepthParams::default(),
+                neutral,
+            );
+            // Output rows are north-first, so the finite void cell
+            // at raster (3, 3) is output pixel 3 and the missing
+            // height at (2, 3) is output pixel 2.
+            assert_ne!(pixels[3], Color32::from_rgb(6, 21, 33), "neutral={neutral}");
+            assert_eq!(pixels[2], Color32::from_rgb(6, 21, 33), "neutral={neutral}");
+        }
+        let mut trim_meta = meta;
+        trim_meta.width = 2;
+        trim_meta.height = 2;
+        trim_meta.biomes = names;
+        assert_eq!(
+            trim_inside(&trim_meta, &[0, 1, 1, 0]),
+            vec![true, false, false, true]
+        );
     }
 }

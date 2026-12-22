@@ -351,9 +351,17 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             "--preset" => {
                 i += 1;
                 let name = args.get(i).ok_or("--preset needs a name")?;
+                let normalized = name.replace('-', " ");
                 preset = DepthPreset::ALL
                     .into_iter()
-                    .find(|p| p.label().eq_ignore_ascii_case(&name.replace('-', " ")))
+                    .find(|p| p.label().eq_ignore_ascii_case(&normalized))
+                    // Compatibility alias for scripts written before
+                    // the preset was renamed to Desktop Classic.
+                    .or_else(|| {
+                        normalized
+                            .eq_ignore_ascii_case("desktop default")
+                            .then_some(DepthPreset::DesktopClassic)
+                    })
                     .ok_or_else(|| format!("unknown preset {name}"))?;
             }
             "--no-compare" => compare = false,
@@ -1245,6 +1253,20 @@ mod tests {
 
     fn tri(v: [[f32; 3]; 3]) -> Triangle {
         Triangle { v }
+    }
+
+    #[test]
+    fn preset_argument_accepts_desktop_classic_and_legacy_alias() {
+        for name in ["desktop-classic", "desktop-default"] {
+            let options = parse_args(&[
+                "profile".to_string(),
+                "output".to_string(),
+                "--preset".to_string(),
+                name.to_string(),
+            ])
+            .unwrap();
+            assert_eq!(options.preset, DepthPreset::DesktopClassic);
+        }
     }
 
     #[test]

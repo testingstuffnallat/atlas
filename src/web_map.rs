@@ -471,6 +471,95 @@ fn bake_mask_png(
     Ok(png)
 }
 
+/// Gold biome highlight mask at browser layer resolution. Output
+/// row 0 is north, matching the layer images; the page applies the
+/// desktop hover or selected alpha when drawing it. Only sampled
+/// output pixels are classified, using the same region rules as
+/// `layer_regions`, so hovering a new region does not rebuild a
+/// full-resolution region raster.
+#[allow(clippy::too_many_arguments)]
+fn bake_highlight_png(
+    meta: &Metadata,
+    batches: &BTreeMap<[i32; 3], String>,
+    layer: MapLayer,
+    names: &[String],
+    biomes: &[u8],
+    depth: &[u8],
+    region: usize,
+    side: usize,
+) -> Result<Vec<u8>, String> {
+    let pixels = meta
+        .width
+        .checked_mul(meta.height)
+        .ok_or("Map dimensions overflow")?;
+    if meta.width == 0
+        || meta.height == 0
+        || biomes.len() != pixels
+        || depth.len() != pixels.checked_mul(4).ok_or("Map dimensions overflow")?
+        || region >= names.len()
+        || !IMAGE_SIDES.contains(&side)
+    {
+        return Err("Imported map geometry is invalid".into());
+    }
+    let height_at = |index: usize| {
+        depth
+            .get(index * 4..index * 4 + 4)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map_or(f32::NAN, f32::from_le_bytes)
+    };
+    let region_at = |x: usize, y: usize| -> Option<usize> {
+        let index = y * meta.width + x;
+        if layer == MapLayer::Surface {
+            return biomes
+                .get(index)
+                .map(|biome| *biome as usize)
+                .filter(|biome| *biome < names.len());
+        }
+        let height = height_at(index);
+        if !height.is_finite() {
+            return None;
+        }
+        if layer == MapLayer::Land {
+            return (height > 0.1).then_some(0);
+        }
+        let world_x = meta.origin[0] + ((x as f32 + 0.5) * (meta.world_size / meta.width as f32));
+        let world_z = meta.origin[2] + ((y as f32 + 0.5) * (meta.world_size / meta.height as f32));
+        let name = batches.get(&batch_at(meta, [world_x, height + 0.01, world_z]));
+        Some(
+            name.and_then(|name| names.iter().position(|value| value == name))
+                .unwrap_or(names.len() - 1),
+        )
+    };
+    let step = image_step(meta.width, meta.height, side);
+    let out_w = meta.width.div_ceil(step);
+    let out_h = meta.height.div_ceil(step);
+    let mut rgba = vec![0u8; out_w * out_h * 4];
+    for out_y in 0..out_h {
+        let y = meta.height - 1 - (out_y * step).min(meta.height - 1);
+        for out_x in 0..out_w {
+            let x = (out_x * step).min(meta.width - 1);
+            if region_at(x, y) == Some(region) {
+                let offset = (out_y * out_w + out_x) * 4;
+                rgba[offset..offset + 4].copy_from_slice(&[248, 226, 160, 255]);
+            }
+        }
+    }
+    let mut png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(
+            &mut png,
+            u32::try_from(out_w).map_err(|_| "Highlight mask overflow")?,
+            u32::try_from(out_h).map_err(|_| "Highlight mask overflow")?,
+        );
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+        writer.write_image_data(&rgba).map_err(|e| e.to_string())?;
+    }
+    Ok(png)
+}
+
 fn colour_hex(colour: eframe::egui::Color32) -> String {
     format!("#{:02x}{:02x}{:02x}", colour.r(), colour.g(), colour.b())
 }
@@ -980,6 +1069,33 @@ impl Data {
         })
     }
 
+    /// Highlight mask for one biome region on one layer, cached
+    /// like the layer images. The page draws the same mask at the
+    /// desktop hover and selected alphas, so one bake serves both.
+    fn layer_highlight(
+        &self,
+        layer: MapLayer,
+        region: usize,
+        side: usize,
+    ) -> Result<Arc<Vec<u8>>, String> {
+        if region >= self.layer_region_names[layer.index()].len() || !IMAGE_SIDES.contains(&side) {
+            return Err("Unknown biome highlight".into());
+        }
+        let file = layer.storage_file().ok_or("Layer has no raster")?;
+        self.cached_image(&format!("{}/highlight/{region}/{side}", layer.id()), || {
+            bake_highlight_png(
+                &self.meta,
+                &self.batches,
+                layer,
+                &self.layer_region_names[layer.index()],
+                asset_bytes("biomes.bin")?,
+                asset_bytes(file)?,
+                region,
+                side,
+            )
+        })
+    }
+
     fn overlay_image(&self, name: &str) -> Option<Arc<Vec<u8>>> {
         self.cached_image(&format!("overlay/{name}"), || match name {
             "lifepod" if self.meta.capabilities().lifepod_start => bake_mask_png(
@@ -1389,21 +1505,25 @@ fn bake_png_with(
                     rgba[out..out + 4].copy_from_slice(&[6, 21, 33, 255]);
                     continue;
                 }
-                if meta
-                    .biomes
-                    .get(biomes[index] as usize)
-                    .is_some_and(|name| crate::maps::void_biome(name))
-                {
-                    rgba[out..out + 4].copy_from_slice(&[6, 21, 33, 255]);
-                    continue;
-                }
+                // Match the desktop depth raster: a void-biome
+                // label does not mask finite imported terrain.
+                // Trim Map Edge is excluded from the web map, so
+                // the web edge follows the desktop toggle-off
+                // default and shows the full imported terrain.
+                // Void Exclusion still applies to the relief
+                // range above, not to pixel visibility.
                 let light =
                     crate::maps::relief_with(relief_heights, meta, x, y, relief_range, params);
+                // Mode "depth" is Depth Map plus Biome Map, so
+                // biome tinting wins over a neutral preset here
+                // exactly as on the desktop; mode "neutral" is
+                // Depth Map with Biome Map off and stays grey.
+                let tint_params = crate::maps::biome_tinted_params(params, mode == "depth");
                 let pigment = |channel: u8| {
-                    crate::maps::pigment_channel(channel as f32, light, params).clamp(0.0, 255.0)
-                        as u8
+                    crate::maps::pigment_channel(channel as f32, light, tint_params)
+                        .clamp(0.0, 255.0) as u8
                 };
-                if mode == "neutral" || params.neutral {
+                if mode == "neutral" {
                     let shade = (255.0 * light).clamp(0.0, 255.0) as u8;
                     r = shade;
                     g = shade;
@@ -1542,6 +1662,11 @@ fn depth_payload() -> Vec<u8> {
         "params": params,
         "preset": params.preset().label(),
         "presets": presets,
+        // Reset is explicitly Desktop New, independent of preset
+        // list order. Current params above may be a saved preset or
+        // custom value and are not changed by this field.
+        "reset_preset": crate::maps::DepthPreset::DesktopNew.label(),
+        "reset_params": crate::maps::DepthParams::default(),
         "version": crate::maps::depth_version(),
     }))
     .unwrap_or_default()
@@ -1650,9 +1775,40 @@ fn route(data: &Data, path: &str, query: &str) -> Response {
             }
         }
         _ => {
-            // /api/layer/{id}/{biome|depth|neutral}.png and
-            // /api/layer/{id}/borders.json
+            // /api/layer/{id}/{biome|depth|neutral}.png,
+            // /api/layer/{id}/borders.json and
+            // /api/layer/{id}/highlight/{region}.png
             let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+            if parts.len() == 5
+                && parts[0] == "api"
+                && parts[1] == "layer"
+                && parts[3] == "highlight"
+            {
+                let has_size = query
+                    .split('&')
+                    .any(|pair| pair.split_once('=').is_some_and(|(name, _)| name == "size"));
+                let side = if has_size {
+                    query_value(query, "size")
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .filter(|side| IMAGE_SIDES.contains(side))
+                } else {
+                    Some(DEFAULT_IMAGE_SIDE)
+                };
+                if let Some(layer) = MapLayer::from_id(parts[2])
+                    && layer.is_major()
+                    && let Some(region) = parts[4]
+                        .strip_suffix(".png")
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .filter(|region| *region < data.layer_region_names[layer.index()].len())
+                    && let Some(side) = side
+                {
+                    return match data.layer_highlight(layer, region, side) {
+                        Ok(image) => Response::ok_shared("image/png", image),
+                        Err(_) => Response::internal_error(),
+                    };
+                }
+                return Response::not_found();
+            }
             if parts.len() == 4 && parts[0] == "api" && parts[1] == "layer" {
                 if parts[3] == "borders.json"
                     && let Some(layer) = MapLayer::from_id(parts[2])
@@ -2402,6 +2558,76 @@ mod tests {
         }));
         assert!(border_segments_json(&meta, MapLayer::Surface, &[0], &depth).is_err());
         assert!(bake_png(&meta, MapLayer::Surface, "biome", 1024, &[0], &depth, None).is_err());
+        // Highlight masks use the desktop gold, flip rows north-first,
+        // and leave other regions transparent.
+        let highlight = bake_highlight_png(
+            &meta,
+            &BTreeMap::new(),
+            MapLayer::Surface,
+            &meta.biomes,
+            &biomes,
+            &depth,
+            1,
+            1024,
+        )
+        .unwrap();
+        let decoder = png::Decoder::new(std::io::Cursor::new(&highlight));
+        let mut reader = decoder.read_info().unwrap();
+        let mut buffer = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buffer).unwrap();
+        assert_eq!((info.width, info.height), (4, 4));
+        assert_eq!(&buffer[0..4], &[248, 226, 160, 255]);
+        assert_eq!(&buffer[48..52], &[0, 0, 0, 0]);
+        assert!(
+            bake_highlight_png(
+                &meta,
+                &BTreeMap::new(),
+                MapLayer::Surface,
+                &meta.biomes,
+                &biomes,
+                &depth,
+                1,
+                512
+            )
+            .is_err()
+        );
+        assert!(
+            bake_highlight_png(
+                &meta,
+                &BTreeMap::new(),
+                MapLayer::Surface,
+                &meta.biomes,
+                &[0],
+                &depth,
+                1,
+                1024
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn web_depth_keeps_finite_void_terrain_like_desktop_trim_off() {
+        let meta = synthetic_meta();
+        // Northern row is void biome. Finite imported terrain
+        // there must shade in both depth modes; only the missing
+        // height is background. The web map has no Trim Map Edge
+        // toggle, so it follows the desktop toggle-off default.
+        let mut biomes = vec![0u8; 16];
+        biomes[12..16].fill(1);
+        let mut heights = [-100.0f32; 16];
+        heights[15] = f32::NAN;
+        let depth: Vec<u8> = heights.iter().flat_map(|h| h.to_le_bytes()).collect();
+        for mode in ["depth", "neutral"] {
+            let png =
+                bake_png(&meta, MapLayer::Surface, mode, 1024, &biomes, &depth, None).unwrap();
+            let decoder = png::Decoder::new(std::io::Cursor::new(&png));
+            let mut reader = decoder.read_info().unwrap();
+            let mut buffer = vec![0; reader.output_buffer_size().unwrap()];
+            reader.next_frame(&mut buffer).unwrap();
+            assert_ne!(&buffer[0..4], &[6, 21, 33, 255], "{mode}");
+            assert_eq!(&buffer[12..16], &[6, 21, 33, 255], "{mode}");
+        }
     }
 
     #[test]
@@ -2494,6 +2720,59 @@ mod tests {
         )
         .unwrap();
         assert_ne!(a, b);
+        // Mode "depth" is Depth Map plus Biome Map: even neutral
+        // Reference and Flat Depth bake biome-tinted, while mode
+        // "neutral" (Biome Map off) stays grey for the same
+        // preset values.
+        for preset in [
+            crate::maps::DepthPreset::Reference,
+            crate::maps::DepthPreset::FlatDepth,
+            crate::maps::DepthPreset::DesktopNew,
+        ] {
+            let params = preset.params();
+            let decode = |png: &[u8]| {
+                let decoder = png::Decoder::new(std::io::Cursor::new(png));
+                let mut reader = decoder.read_info().unwrap();
+                let mut buffer = vec![0; reader.output_buffer_size().unwrap()];
+                reader.next_frame(&mut buffer).unwrap();
+                buffer
+            };
+            let tinted = decode(
+                &bake_png_with(
+                    &meta,
+                    MapLayer::Surface,
+                    "depth",
+                    1024,
+                    &biomes,
+                    &depth,
+                    None,
+                    params,
+                )
+                .unwrap(),
+            );
+            let grey = decode(
+                &bake_png_with(
+                    &meta,
+                    MapLayer::Surface,
+                    "neutral",
+                    1024,
+                    &biomes,
+                    &depth,
+                    None,
+                    params,
+                )
+                .unwrap(),
+            );
+            assert!(
+                tinted[0] != tinted[1] || tinted[1] != tinted[2],
+                "{} with Biome Map on should not bake grey: {:?}",
+                preset.label(),
+                &tinted[..4]
+            );
+            assert_eq!(grey[0], grey[1], "{}", preset.label());
+            assert_eq!(grey[1], grey[2], "{}", preset.label());
+            assert_ne!(tinted, grey, "{}", preset.label());
+        }
         let payload: serde_json::Value = serde_json::from_slice(&depth_payload()).unwrap();
         let names: Vec<_> = payload["presets"]
             .as_array()
@@ -2501,9 +2780,17 @@ mod tests {
             .iter()
             .filter_map(|preset| preset["name"].as_str())
             .collect();
-        assert!(names.contains(&"Desktop New"));
+        assert_eq!(names.first(), Some(&"Desktop Classic"));
+        assert_eq!(names.get(1), Some(&"Desktop New"));
+        assert!(!names.contains(&"Desktop Default"));
         assert!(names.contains(&"Reference"));
         assert!(names.contains(&"No Shadows"));
+        assert_eq!(payload["reset_preset"], "Desktop New");
+        let reset_params: crate::maps::DepthParams =
+            serde_json::from_value(payload["reset_params"].clone()).unwrap();
+        assert_eq!(reset_params, crate::maps::DepthPreset::DesktopNew.params());
+        assert!(APP_JS.contains("depthResetParams"));
+        assert!(!APP_JS.contains("depthPresets[0].params"));
         // The page must bust the browser image cache with the shared
         // version and poll it, or Refresh and desktop changes only
         // appear after a page reload.
@@ -2513,6 +2800,14 @@ mod tests {
         // draw-local suppressed set here broke every map click.
         assert!(!APP_JS.contains("suppressedObjects"));
         assert!(APP_JS.contains("data.suppressed.has(index)"));
+        // Biome Highlights is first in Overlays, checked by default,
+        // and uses the desktop hover and selected alphas.
+        let highlights = INDEX_HTML.find("Biome Highlights").unwrap();
+        let borders = INDEX_HTML.find("Biome Borders").unwrap();
+        assert!(highlights < borders);
+        assert!(INDEX_HTML.contains("id=\"opt-biome-highlights\" checked"));
+        assert!(APP_JS.contains("drawRegion(state.hoverBiomeRegion, 22 / 255)"));
+        assert!(APP_JS.contains("drawRegion(state.selectedBiome?.region, 55 / 255)"));
     }
     #[test]
     fn layer_resolution_scales_bake_step() {
@@ -2536,6 +2831,19 @@ mod tests {
         );
         assert_eq!(
             route(&data, "/api/layer/surface/biome.png", "size=4096&size=1024").status,
+            "404 Not Found"
+        );
+        // Highlight masks only exist for known regions and sizes.
+        assert_eq!(
+            route(&data, "/api/layer/surface/highlight/2.png", "").status,
+            "404 Not Found"
+        );
+        assert_eq!(
+            route(&data, "/api/layer/surface/highlight/0.png", "size=512").status,
+            "404 Not Found"
+        );
+        assert_eq!(
+            route(&data, "/api/layer/nope/highlight/0.png", "").status,
             "404 Not Found"
         );
         assert_eq!(
@@ -2752,6 +3060,15 @@ mod tests {
         assert_eq!(payload["vehicle"]["width"], 2);
         assert_eq!(payload["lifepod"], true);
         assert_eq!(payload["scanner"]["upgrade_slots"], 4);
+        // Scanner Coverage parity: web geometry mirrors the desktop
+        // clipped-disc cells and count, percentage labels, rather
+        // than filling cells whose centre is covered.
+        assert!(APP_JS.contains("function scannerCoverageCells"));
+        assert!(APP_JS.contains("function scannerUnionShare"));
+        assert!(APP_JS.contains("function scannerCoverageLabel"));
+        assert!(APP_JS.contains("Fill the actual horizontal discs, clipped to the world"));
+        assert!(INDEX_HTML.contains("percentage covered by at least one disc"));
+        assert!(!INDEX_HTML.contains("cover the cell centre"));
         let text = payload.to_string();
         assert!(!text.contains("brine") && !text.contains("temperature") && !text.contains("arch"));
         // Malformed optional overlays are unavailable, not fatal.

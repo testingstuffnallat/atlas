@@ -220,8 +220,12 @@ code.
   World Edge/Void grids use 128 m cells counted from the imported
   world origin. Height Slice reports the 100 m surface height band
   containing the most non-void raster samples in each cell. Scanner
-  Coverage counts placed scanners whose horizontal range disc covers
-  the cell centre. Spawn Slot Density counts eligible imported slots
+  Coverage outlines every cell a placed scanner's horizontal range
+  disc reaches with positive area, fills only the disc area clipped
+  to the world, and labels each cell with the number of scanners
+  reaching it plus the percentage of the cell covered by at least
+  one disc, with overlapping discs counted once in that percentage.
+  Spawn Slot Density counts eligible imported slots
   (positive density) per cell, regardless of current filters. World
   Edge/Void reports the fraction of each cell whose imported biome is
   a void or world-edge biome.
@@ -239,3 +243,55 @@ code.
 - Remove by: recording native height-slice, scanner-coverage,
   spawn-density or world-edge cell geometry in imported metadata if
   the game data ever carries it, then reading that geometry directly.
+
+## Biome Map tint over neutral depth presets
+
+- Where: `src/maps.rs` (`biome_tinted_params`, `depth_pixels`), the
+  web layer bake in `src/web_map.rs`, and the 3D/export shader
+  uniforms in `src/map3d/gpu.rs`.
+- Rule: when the Biome Map toggle is on, biome tinting wins over a
+  depth preset's neutral flag and zero pigment at render time, on
+  desktop, web, 3D and export. Raster pigment strength is floored
+  at the original desktop strength of 1, stronger preset or custom
+  pigment is kept, and depth shading itself is unchanged. Stored
+  preset values are not modified. When Biome Map is off, the
+  preset's neutral grey is preserved exactly.
+- Why: Biome Map is an explicit user toggle. Neutral presets such
+  as Reference and Flat Depth previously overrode it silently, so
+  enabling Biome Map appeared to do nothing under those presets.
+- Evidence: Reference and Flat Depth carry `neutral: true` with
+  pigment 0; before this rule the desktop depth texture, web
+  `depth` bake and 3D shader all desaturated regardless of the
+  Biome Map toggle. Checked 23 December 2026.
+- Remove by: giving each preset an explicit biome-tint strength in
+  its own values and removing the render-time floor, if preset
+  authors ever need tint below the original desktop strength while
+  Biome Map is on.
+## Void biome names and Trim Map Edge
+
+- Where: `src/maps.rs` (`void_biome`, `trim_inside`), used by the
+  desktop trim mask, 3D and export GPU discard, crater/world outline,
+  depth relief range and derived grids.
+- Rule: a biome name whose alphanumeric lowercase form ends in
+  `void`, or equals `worldedge`, names the area outside the playable
+  world. That label alone does not mask imported terrain. Desktop
+  and web depth rasters shade every finite imported height; only
+  Trim Map Edge, off by default, applies the void mask as a cut.
+  Smooth Edges, on by default, interpolates that cut and biome
+  edges instead of showing raster stair-steps. The web map excludes
+  both toggles, so it follows the desktop Trim-off default. Depth
+  Void Exclusion controls only whether void heights enter the
+  relief range, not whether finite void terrain is drawn.
+- Why: authored terrain mesh and height raster extend past the
+  crater/world edge into void-labelled cells. Baking the void mask
+  into depth pixels trimmed the map by default even when Trim Map
+  Edge was off.
+- Evidence: Subnautica uses `void` and Below Zero uses `waterVoid`
+  in imported metadata; the suffix form also covers `tundraVoid`
+  and future variants without hiding names such as `voidShallows`.
+  The mesh-depth prototype is the documented exception: it has no
+  Trim Map Edge toggle and masks void cells to background for its
+  reference comparison.
+- Remove by: recording an explicit outside-world flag per biome in
+  imported metadata during extraction, then reading that flag
+  instead of matching biome names.

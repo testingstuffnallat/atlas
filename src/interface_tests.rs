@@ -838,6 +838,7 @@ fn starts_without_selected_objects_or_overlays() {
     assert!(atlas.selected_biome.is_none() && atlas.inspect_entity.is_none());
     assert!(!atlas.start_area && !atlas.show_temperature);
     assert!(atlas.aurora_visible && atlas.biome_map);
+    assert!(atlas.biome_highlights);
     assert!(!atlas.biome_borders);
     assert!(atlas.overlays.none_selected());
 }

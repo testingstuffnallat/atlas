@@ -153,6 +153,7 @@ mod tests {
         assert!(!options.show_only_unused_enabled);
         assert!(!options.runtime_log);
         assert_eq!(options.depth, crate::maps::DepthParams::default());
+        assert_eq!(options.depth.preset(), crate::maps::DepthPreset::DesktopNew);
         assert_eq!(
             options.log_path(Path::new("/atlas")),
             Path::new("/atlas/atlas-runtime.log")
@@ -163,6 +164,27 @@ mod tests {
         assert_eq!(partial.map_render, MapRenderDebug::Off);
         assert!(!partial.encyclopedia_curve_previews);
         assert!(!partial.show_only_unused_enabled);
+        // No saved depth settings means the new application default.
+        assert_eq!(partial.depth.preset(), crate::maps::DepthPreset::DesktopNew);
+        // A complete saved Desktop Classic or custom depth object is
+        // preserved rather than migrated to Desktop New.
+        let saved_classic: Options = serde_json::from_value(serde_json::json!({
+            "depth": crate::maps::DepthPreset::DesktopClassic.params()
+        }))
+        .unwrap();
+        assert_eq!(
+            saved_classic.depth,
+            crate::maps::DepthPreset::DesktopClassic.params()
+        );
+        let mut custom = crate::maps::DepthPreset::Reference.params();
+        custom.ambient_fill += 0.01;
+        let saved_custom: Options =
+            serde_json::from_value(serde_json::json!({ "depth": custom })).unwrap();
+        assert_eq!(saved_custom.depth, custom);
+        assert_eq!(
+            saved_custom.depth.preset(),
+            crate::maps::DepthPreset::Custom
+        );
         let full: Options = serde_json::from_str(
             r#"{"resource_monitor":true,"map_render":"full","export_view":"full","small_export_sections":true,"encyclopedia_curve_previews":true,"show_only_unused_enabled":true,"runtime_log":true,"runtime_log_path":"/tmp/a.log"}"#,
         )

@@ -898,7 +898,16 @@ impl Gpu {
                     } else {
                         0.0
                     },
-                    if depth.neutral { 1.0 } else { 0.0 },
+                    // Biome Map wins over a neutral preset in
+                    // the 3D and export shader too, matching the
+                    // desktop and web rasters; with Biome Map
+                    // off the preset's neutral desaturation is
+                    // preserved.
+                    if depth.neutral && !options.biome {
+                        1.0
+                    } else {
+                        0.0
+                    },
                     0.0,
                 ],
             );

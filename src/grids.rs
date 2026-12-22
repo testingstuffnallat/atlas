@@ -175,10 +175,11 @@ pub(crate) fn parse_import_tiles(bytes: &[u8]) -> Option<Vec<ImportTile>> {
 }
 
 /// One derived optional-grid cell. `value` is grid-specific: the
-/// dominant height-band start, a scanner overlap count, an eligible
-/// spawn-slot count, or a void fraction. `share` is the fraction of
-/// raster samples in the dominant height band and is zero for the
-/// other grids.
+/// dominant height-band start, the number of scanners reaching the
+/// cell, an eligible spawn-slot count, or a void fraction. `share`
+/// is the fraction of raster samples in the dominant height band,
+/// or for Scanner Coverage the fraction of the cell covered by at
+/// least one scanner disc. It is zero for the other grids.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct DerivedGridCell {
     pub(crate) bounds: [f32; 4],
@@ -350,11 +351,15 @@ pub(crate) fn spawn_density_cells(meta: &Metadata, slots: &[Slot]) -> Vec<Derive
         .collect()
 }
 
-/// Scanner Coverage Grid cells: how many placed scanners' horizontal
-/// range discs cover each 128 m cell centre. This is the map-plane
-/// projection of scanner range; actual scanner coverage is a sphere,
-/// so a target above or below the scanner can be out of range even
-/// inside a covered cell.
+/// Scanner Coverage Grid cells: every 128 m cell a placed
+/// scanner's horizontal range disc reaches, not only cells whose
+/// centre is covered. `value` counts scanners reaching the cell
+/// with positive-area overlap. `share` is the fraction of the cell
+/// covered by at least one disc, so partial edge cells are not
+/// presented as fully covered. This is the map-plane projection
+/// of scanner range; actual scanner coverage is a sphere, so a
+/// target above or below the scanner can be out of range even
+/// inside the shaded disc.
 pub(crate) fn scanner_coverage_cells(
     meta: &Metadata,
     circles: &[([f32; 2], f32)],
@@ -362,30 +367,254 @@ pub(crate) fn scanner_coverage_cells(
     let Some((columns, rows)) = optional_grid_shape(meta) else {
         return Vec::new();
     };
-    let mut cells = Vec::new();
-    for row in 0..rows {
-        for column in 0..columns {
-            let bounds = optional_cell_bounds(meta, column, row);
-            let centre = [(bounds[0] + bounds[2]) / 2.0, (bounds[1] + bounds[3]) / 2.0];
-            let count = circles
-                .iter()
-                .filter(|(position, range)| {
-                    range.is_finite()
-                        && *range > 0.0
-                        && (centre[0] - position[0]).powi(2) + (centre[1] - position[1]).powi(2)
-                            <= range * range
-                })
-                .count();
-            if count > 0 {
-                cells.push(DerivedGridCell {
-                    bounds,
-                    value: count as f32,
-                    share: 0.0,
-                });
+    // Dedupe identical discs globally, retaining multiplicity for
+    // the reaching-scanner count. A stack of scanners at one base
+    // then costs one disc of geometry, not one per scanner.
+    let mut unique: BTreeMap<(u64, u64, u64), (([f64; 2], f64), usize)> = BTreeMap::new();
+    for (position, range) in circles {
+        if !position.iter().all(|value| value.is_finite()) || !range.is_finite() || *range <= 0.0 {
+            continue;
+        }
+        let key = (
+            position[0].to_bits() as u64,
+            position[1].to_bits() as u64,
+            range.to_bits() as u64,
+        );
+        unique
+            .entry(key)
+            .or_insert((([position[0] as f64, position[1] as f64], *range as f64), 0))
+            .1 += 1;
+    }
+    let valid: Vec<(([f64; 2], f64), usize)> = unique.into_values().collect();
+    // Index only cells each disc can reach. The previous centre
+    // test scanned every cell for every scanner and then filled
+    // whole cells, which both missed slivers at the disc edge and
+    // overstated coverage beyond it.
+    let mut reaching: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (index, ((position, range), _)) in valid.iter().enumerate() {
+        let first_column = ((position[0] - range - meta.origin[0] as f64)
+            / OPTIONAL_GRID_SIZE as f64)
+            .floor()
+            .clamp(0.0, (columns - 1) as f64) as usize;
+        let last_column = ((position[0] + range - meta.origin[0] as f64)
+            / OPTIONAL_GRID_SIZE as f64)
+            .floor()
+            .clamp(0.0, (columns - 1) as f64) as usize;
+        let first_row = ((position[1] - range - meta.origin[2] as f64) / OPTIONAL_GRID_SIZE as f64)
+            .floor()
+            .clamp(0.0, (rows - 1) as f64) as usize;
+        let last_row = ((position[1] + range - meta.origin[2] as f64) / OPTIONAL_GRID_SIZE as f64)
+            .floor()
+            .clamp(0.0, (rows - 1) as f64) as usize;
+        for row in first_row..=last_row {
+            for column in first_column..=last_column {
+                let bounds = optional_cell_bounds(meta, column, row);
+                if circle_reaches_rect(*position, *range, bounds) {
+                    reaching
+                        .entry(row * columns + column)
+                        .or_default()
+                        .push(index);
+                }
             }
         }
     }
-    cells
+    reaching
+        .into_iter()
+        .filter_map(|(cell, indices)| {
+            let bounds = optional_cell_bounds(meta, cell % columns, cell / columns);
+            let relevant: Vec<_> = indices.iter().map(|index| valid[*index].0).collect();
+            let share = scanner_union_share(bounds, &relevant);
+            (share > 0.0).then_some(DerivedGridCell {
+                bounds,
+                value: indices.iter().map(|index| valid[*index].1).sum::<usize>() as f32,
+                share,
+            })
+        })
+        .collect()
+}
+
+/// Label for a Scanner Coverage cell: scanners reaching the cell,
+/// then the percentage of the cell covered by at least one disc.
+/// Tiny and near-full partial cells keep their partial nature
+/// instead of rounding to a misleading 0% or 100%.
+pub(crate) fn scanner_coverage_label(cell: &DerivedGridCell) -> String {
+    let percent = if cell.share >= 1.0 {
+        "100%".to_owned()
+    } else if cell.share >= 0.995 {
+        ">99%".to_owned()
+    } else if cell.share < 0.005 {
+        "<1%".to_owned()
+    } else {
+        format!("{:.0}%", cell.share * 100.0)
+    };
+    format!("{:.0}, {percent}", cell.value)
+}
+
+fn circle_reaches_rect(position: [f64; 2], range: f64, bounds: [f32; 4]) -> bool {
+    let closest_x = position[0].clamp(bounds[0] as f64, bounds[2] as f64);
+    let closest_z = position[1].clamp(bounds[1] as f64, bounds[3] as f64);
+    let distance_squared = (position[0] - closest_x).powi(2) + (position[1] - closest_z).powi(2);
+    // Strict inequality: a tangent touch has zero covered area and
+    // should not create a labelled cell.
+    distance_squared < range * range
+}
+
+/// Fraction of `bounds` covered by the union of `circles`.
+/// Overlapping discs are counted once. The covered vertical span
+/// is integrated across the cell with adaptive Simpson, split at
+/// disc edges and horizontal cell-edge crossings where the span
+/// changes shape.
+fn scanner_union_share(bounds: [f32; 4], circles: &[([f64; 2], f64)]) -> f32 {
+    let bounds = bounds.map(|value| value as f64);
+    let width = bounds[2] - bounds[0];
+    let height = bounds[3] - bounds[1];
+    if width <= 0.0 || height <= 0.0 || circles.is_empty() {
+        return 0.0;
+    }
+    // Identical or contained discs cannot change the union. This
+    // keeps a stack of scanners at one base from making the area
+    // calculation quadratic in the stack size; their count is
+    // still reported separately in the cell value.
+    let mut sorted = circles.to_vec();
+    sorted.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut union_circles: Vec<([f64; 2], f64)> = Vec::new();
+    for circle in sorted {
+        let contained = union_circles.iter().any(|(position, range)| {
+            // Equal-radius distinct discs cannot contain one
+            // another; identical discs were deduped before here.
+            if *range <= circle.1 + 1e-9 {
+                return false;
+            }
+            let distance =
+                ((circle.0[0] - position[0]).powi(2) + (circle.0[1] - position[1]).powi(2)).sqrt();
+            distance + circle.1 <= *range + 1e-9
+        });
+        if !contained {
+            union_circles.push(circle);
+        }
+    }
+    if union_circles.iter().any(|(position, range)| {
+        [
+            [bounds[0], bounds[1]],
+            [bounds[0], bounds[3]],
+            [bounds[2], bounds[1]],
+            [bounds[2], bounds[3]],
+        ]
+        .iter()
+        .all(|corner| {
+            (corner[0] - position[0]).powi(2) + (corner[1] - position[1]).powi(2) <= range * range
+        })
+    }) {
+        return 1.0;
+    }
+
+    let covered_span = |x: f64| {
+        let mut intervals: Vec<(f64, f64)> = union_circles
+            .iter()
+            .filter_map(|(position, range)| {
+                let dx = x - position[0];
+                let remaining = range * range - dx * dx;
+                (remaining > 0.0).then(|| {
+                    let dz = remaining.sqrt();
+                    (
+                        (position[1] - dz).max(bounds[1]),
+                        (position[1] + dz).min(bounds[3]),
+                    )
+                })
+            })
+            .filter(|(start, end)| end > start)
+            .collect();
+        intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut total = 0.0;
+        let mut current: Option<(f64, f64)> = None;
+        for interval in intervals {
+            match current {
+                Some((start, end)) if interval.0 <= end => {
+                    current = Some((start, end.max(interval.1)));
+                }
+                Some((start, end)) => {
+                    total += end - start;
+                    current = Some(interval);
+                }
+                None => current = Some(interval),
+            }
+        }
+        if let Some((start, end)) = current {
+            total += end - start;
+        }
+        total
+    };
+
+    let mut breakpoints = vec![bounds[0], bounds[2]];
+    // With many large discs, breakpointing every disc edge makes
+    // integration quadratic in scanner count for no visible gain:
+    // adaptive Simpson over the cell still resolves the covered
+    // span to the tolerance below. Small discs keep breakpoints
+    // so narrow slivers cannot be missed between sample points.
+    let breakpoint_circles: &[([f64; 2], f64)] =
+        if union_circles.len() <= 32 || union_circles.iter().all(|(_, range)| *range < width) {
+            &union_circles
+        } else {
+            &[]
+        };
+    for (position, range) in breakpoint_circles {
+        for x in [position[0] - range, position[0] + range] {
+            if x > bounds[0] && x < bounds[2] {
+                breakpoints.push(x);
+            }
+        }
+        for z in [bounds[1], bounds[3]] {
+            let remaining = range * range - (z - position[1]).powi(2);
+            if remaining > 0.0 {
+                for x in [
+                    position[0] - remaining.sqrt(),
+                    position[0] + remaining.sqrt(),
+                ] {
+                    if x > bounds[0] && x < bounds[2] {
+                        breakpoints.push(x);
+                    }
+                }
+            }
+        }
+    }
+    breakpoints.sort_by(|a, b| a.total_cmp(b));
+    breakpoints.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+
+    fn adaptive_simpson(
+        function: &dyn Fn(f64) -> f64,
+        start: f64,
+        end: f64,
+        tolerance: f64,
+        depth: usize,
+    ) -> f64 {
+        let middle = (start + end) / 2.0;
+        let whole =
+            (end - start) / 6.0 * (function(start) + 4.0 * function(middle) + function(end));
+        let left = (middle - start) / 6.0
+            * (function(start) + 4.0 * function((start + middle) / 2.0) + function(middle));
+        let right = (end - middle) / 6.0
+            * (function(middle) + 4.0 * function((middle + end) / 2.0) + function(end));
+        if depth == 0 || (left + right - whole).abs() <= 15.0 * tolerance {
+            left + right + (left + right - whole) / 15.0
+        } else {
+            adaptive_simpson(function, start, middle, tolerance / 2.0, depth - 1)
+                + adaptive_simpson(function, middle, end, tolerance / 2.0, depth - 1)
+        }
+    }
+
+    let area = breakpoints
+        .windows(2)
+        .map(|pair| {
+            adaptive_simpson(
+                &covered_span,
+                pair[0],
+                pair[1],
+                (pair[1] - pair[0]) * height * 1e-7,
+                14,
+            )
+        })
+        .sum::<f64>();
+    (area / (width * height)).clamp(0.0, 1.0) as f32
 }
 
 #[cfg(test)]
@@ -505,6 +734,69 @@ mod tests {
         let scanner = scanner_coverage_cells(&meta, &[([-64.0, -64.0], 10.0)]);
         assert_eq!(scanner.len(), 1);
         assert_eq!(scanner[0].value, 1.0);
+        assert!((scanner[0].share - std::f32::consts::PI * 100.0 / 16_384.0).abs() < 0.0001);
         assert!(world_edge_cells(&meta, &[0; 3]).is_none());
+    }
+    #[test]
+    fn scanner_coverage_uses_disc_area_not_cell_centres() {
+        let meta = synthetic_meta();
+        // Centres of the two lower cells are exactly on this disc,
+        // but only a half-disc lies in each cell.
+        let split = scanner_coverage_cells(&meta, &[([0.0, -64.0], 64.0)]);
+        assert_eq!(split.len(), 2);
+        assert!(split.iter().all(|cell| cell.value == 1.0));
+        assert!(
+            split
+                .iter()
+                .all(|cell| (cell.share - std::f32::consts::PI / 8.0).abs() < 0.0001)
+        );
+        assert_eq!(scanner_coverage_label(&split[0]), "1, 39%");
+
+        // A disc can reach a cell without covering its centre, and
+        // a tangent touch creates no cell at all.
+        let sliver = scanner_coverage_cells(&meta, &[([140.0, -64.0], 20.0)]);
+        assert_eq!(sliver.len(), 1);
+        assert_eq!(sliver[0].bounds, [0.0, -128.0, 128.0, 0.0]);
+        assert!(sliver[0].share > 0.0 && sliver[0].share < 0.02);
+        assert!(scanner_coverage_cells(&meta, &[([148.0, -64.0], 20.0)]).is_empty());
+
+        // Identical discs count separately in the label value but
+        // their union area is counted once.
+        let stacked = scanner_coverage_cells(&meta, &vec![([-64.0, -64.0], 10.0); 512]);
+        assert_eq!(stacked.len(), 1);
+        assert_eq!(stacked[0].value, 512.0);
+        assert!((stacked[0].share - std::f32::consts::PI * 100.0 / 16_384.0).abs() < 0.0001);
+        assert_eq!(scanner_coverage_label(&stacked[0]), "512, 2%");
+
+        // Overlapping but distinct discs also contribute union
+        // area once, while both are counted as reaching the cell.
+        let overlapping =
+            scanner_coverage_cells(&meta, &[([-74.0, -64.0], 20.0), ([-54.0, -64.0], 20.0)]);
+        assert_eq!(overlapping.len(), 1);
+        assert_eq!(overlapping[0].value, 2.0);
+        let one_disc = std::f32::consts::PI * 400.0 / 16_384.0;
+        assert!(overlapping[0].share > one_disc);
+        assert!(overlapping[0].share < one_disc * 2.0);
+
+        // Full and near-full partial labels stay distinct.
+        let full = scanner_coverage_cells(&meta, &[([-64.0, -64.0], 200.0)]);
+        assert!(full.iter().any(|cell| cell.share == 1.0));
+        assert_eq!(
+            scanner_coverage_label(&DerivedGridCell {
+                bounds: [0.0, 0.0, 128.0, 128.0],
+                value: 1.0,
+                share: 0.999,
+            }),
+            "1, >99%"
+        );
+        assert_eq!(
+            scanner_coverage_label(&DerivedGridCell {
+                bounds: [0.0, 0.0, 128.0, 128.0],
+                value: 1.0,
+                share: 0.001,
+            }),
+            "1, <1%"
+        );
+        assert!(scanner_coverage_cells(&meta, &[([f32::NAN, 0.0], 10.0)]).is_empty());
     }
 }
