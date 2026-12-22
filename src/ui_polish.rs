@@ -914,17 +914,30 @@ pub fn text_list_row_height(
     ui: &egui::Ui,
     text: impl Into<egui::WidgetText>,
     width: f32,
-    _right_text: Option<&str>,
+    right_text: Option<&str>,
 ) -> f32 {
     if !list_entry_wrap() {
         return row_height(ui);
     }
     // A trailing status must not turn a name that fits the row on
-    // its own into a two-line row: measure wrapping against the
-    // full inner width, and let the status share the one line
-    // (the name truncates beside it, full text on hover).
+    // its own into a two-line row: that name shares the one line
+    // and truncates beside the status (full text on hover). A name
+    // that wraps even without the status wraps in the width left
+    // beside it, so measure that narrower width or the extra line
+    // the status forces would clip.
+    let text = text.into();
     let inner = (width - ui.spacing().button_padding.x * 2.0).max(1.0);
-    let text_height = wrapped_text_height(ui, text.into(), inner, egui::TextStyle::Button);
+    let one_line = wrapped_text_height(ui, text.clone(), inner, egui::TextStyle::Button)
+        <= egui::TextStyle::Button.resolve(ui.style()).size * 1.3 + 1.0;
+    if one_line {
+        return row_height(ui);
+    }
+    let right = right_text
+        .filter(|text| !text.is_empty())
+        .map(|text| text_width(ui, text) + ui.spacing().item_spacing.x)
+        .unwrap_or(0.0);
+    let text_height =
+        wrapped_text_height(ui, text, (inner - right).max(1.0), egui::TextStyle::Button);
     // List Entry Size scales the one-line baseline (row_height);
     // multiplying the whole wrapped text height by it as well made
     // two-line rows three to four lines tall at large settings.
@@ -1000,10 +1013,13 @@ pub fn selectable_icon_row(
     } else {
         icon_size * icons.len() as f32 + gap * icons.len() as f32
     };
-    let right_width = right_text
-        .map(|(text, _)| text_width(ui, text))
-        .unwrap_or(0.0);
     let inner = (width - padding.x * 2.0 - icons_width).max(24.0);
+    // A long status truncates inside the row instead of painting
+    // back over the name and icons: it may take at most the inner
+    // width left after a minimum name slot and the gap.
+    let right_width = right_text
+        .map(|(text, _)| text_width(ui, text).min((inner - gap - 24.0).max(0.0)))
+        .unwrap_or(0.0);
     let name_width = (inner
         - if right_width > 0.0 {
             right_width + gap
@@ -1094,11 +1110,25 @@ pub fn selectable_icon_row(
         } else {
             rect.center().y
         };
-        painter.text(
-            egui::pos2(rect.right() - padding.x, value_y),
-            egui::Align2::RIGHT_CENTER,
-            value,
-            egui::TextStyle::Button.resolve(ui.style()),
+        // One line, truncated to the width reserved above (the
+        // full inner width when the value sits below the name).
+        let value_width = if value_below { inner } else { right_width };
+        let job = egui::WidgetText::from(RichText::new(value).color(color)).into_layout_job(
+            ui.style(),
+            egui::FontSelection::Style(egui::TextStyle::Button),
+            egui::Align::Max,
+        );
+        let mut job = (*job).clone();
+        job.wrap.max_width = value_width.max(0.0);
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        let galley = painter.layout_job(job);
+        painter.galley(
+            egui::pos2(
+                rect.right() - padding.x - galley.size().x,
+                value_y - galley.size().y / 2.0,
+            ),
+            galley,
             color,
         );
     }
@@ -3673,6 +3703,81 @@ mod tests {
             heights.0,
             heights.2
         );
+    }
+
+    #[test]
+    fn wrapping_name_beside_status_gets_its_extra_line() {
+        // A name that already wraps must be measured in the width
+        // left beside its status, not the full row: measuring the
+        // full width under-counted lines and clipped the last one.
+        // A long status on an icon row truncates inside the row
+        // instead of painting back over the name.
+        let ctx = egui::Context::default();
+        crate::apply_atlas_theme(&ctx, 18.0);
+        set_list_entry_options(true, 1.0);
+        let mut heights = (0.0, 0.0);
+        let mut icon_rect = egui::Rect::NOTHING;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(420., 500.),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    heights.0 = selectable_row_sized(
+                        ui,
+                        false,
+                        "Precursor Prison Aquarium Telepathic Contact",
+                        "Precursor Prison Aquarium Telepathic Contact",
+                        263.,
+                        None,
+                    )
+                    .rect
+                    .height();
+                    heights.1 = selectable_row_sized(
+                        ui,
+                        false,
+                        "Precursor Prison Aquarium Telepathic Contact",
+                        "Precursor Prison Aquarium Telepathic Contact",
+                        263.,
+                        Some("Available"),
+                    )
+                    .rect
+                    .height();
+                    icon_rect = selectable_icon_row(
+                        ui,
+                        false,
+                        RichText::new("Reefback"),
+                        "Reefback",
+                        160.,
+                        &[None],
+                        ICON_LG,
+                        Some(("123456789 power per second", GOLD())),
+                    )
+                    .rect;
+                });
+            },
+        );
+        set_list_entry_options(DEFAULT_LIST_ENTRY_WRAP, 1.0);
+        assert!(
+            heights.1 > heights.0,
+            "status beside a wrapping name adds height: {heights:?}"
+        );
+        for shape in &output.shapes {
+            if let egui::Shape::Text(text) = &shape.shape
+                && text.galley.text().contains("power")
+            {
+                assert!(
+                    text.pos.x >= icon_rect.left() - 1.0
+                        && text.pos.x + text.galley.size().x <= icon_rect.right() + 1.0,
+                    "status {:?} escapes its row {icon_rect:?}",
+                    text.galley.text()
+                );
+            }
+        }
     }
 
     #[test]

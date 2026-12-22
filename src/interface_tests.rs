@@ -40,11 +40,11 @@ fn saved_slot_locations_checkbox_sits_above_loaded_slots_in_save_data() {
     // game-data interface tests; this keeps the single control in
     // the right section without needing imported data.
     let source = include_str!("map_screen/interaction.rs");
-    assert_eq!(source.matches("Show saved slot locations").count(), 1);
+    assert_eq!(source.matches("Show Saved Slot Locations").count(), 1);
     assert!(!source.contains("Unfilled Possible Slots"));
     let matching = source.find("matching object types").unwrap();
     let save_data = source.find("\"Save Data\"").unwrap();
-    let checkbox = source.find("Show saved slot locations").unwrap();
+    let checkbox = source.find("Show Saved Slot Locations").unwrap();
     let loaded = source.find("\"Loaded Slots\"").unwrap();
     assert!(matching < save_data, "Save Data follows Objects");
     assert!(save_data < checkbox, "checkbox is inside Save Data");
@@ -55,6 +55,79 @@ fn saved_slot_locations_checkbox_sits_above_loaded_slots_in_save_data() {
         !between.contains("ui.checkbox"),
         "another checkbox sits between saved slots and Loaded Slots: {between}"
     );
+}
+#[test]
+fn grid_availability_notes_match_on_desktop_and_web() {
+    // A grid the import cannot draw is disabled upfront with the
+    // same note on both maps, not left tickable on desktop while
+    // the web map disables it (or the reverse for empty data).
+    let desktop = include_str!("map_screen/interaction.rs");
+    let web = include_str!("../web-map/index.html");
+    for note in [
+        "No imported detail tiles in this import.",
+        "No cave-classified batches in this import.",
+        "No usable surface heights in this import.",
+        "No eligible spawn slots in this import.",
+        "No void or world-edge cells in this import.",
+    ] {
+        assert!(desktop.contains(note), "desktop grid note: {note}");
+        assert!(web.contains(note), "web grid note: {note}");
+    }
+    let script = include_str!("../web-map/app.js");
+    for id in [
+        "cave-batch-unavailable",
+        "spawn-density-unavailable",
+        "import-tile-unavailable",
+        "height-slice-unavailable",
+        "world-edge-unavailable",
+    ] {
+        assert!(script.contains(id), "web grid availability: {id}");
+        assert!(web.contains(id), "web grid note element: {id}");
+    }
+}
+#[test]
+fn button_only_rows_use_button_group() {
+    // Button-only rows stack whole buttons in a narrow panel via
+    // button_group; a plain horizontal row squeezes the last
+    // button until its label wraps letter by letter.
+    for (source, row) in [
+        (
+            include_str!("encyclopedia.rs"),
+            "button_group(ui, |ui| {\n                            if ui.small_button(\"Expand All\")",
+        ),
+        (
+            include_str!("events.rs"),
+            "button_group(ui, |ui| {\n                    if ui.small_button(\"Expand All\")",
+        ),
+        (
+            include_str!("map_screen.rs"),
+            "button_group(ui, |ui| {\n                if ui.button(\"Copy Coordinates\")",
+        ),
+        (
+            include_str!("data_manager.rs"),
+            "button_group(ui, |ui| {\n                        if ui.button(\"Cancel\")",
+        ),
+    ] {
+        assert!(source.contains(row), "button_group row missing: {row}");
+    }
+}
+#[test]
+fn settings_appearance_and_theme_come_first() {
+    let source = include_str!("app.rs");
+    let appearance = source.find("\"settings-appearance\"").unwrap();
+    for later in ["\"settings-mcp\"", "\"settings-storage\""] {
+        assert!(
+            appearance < source.find(later).unwrap(),
+            "Appearance precedes {later}"
+        );
+    }
+    // Theme is the first control inside Appearance, before its
+    // checkboxes and sliders.
+    let theme = source[appearance..].find("ui.label(\"Theme\")").unwrap();
+    let checkbox = source[appearance..]
+        .find("\"Wrap List Entry Text\"")
+        .unwrap();
+    assert!(theme < checkbox, "Theme precedes Appearance checkboxes");
 }
 #[test]
 fn goto_second_coordinate_is_z_on_desktop_and_web() {

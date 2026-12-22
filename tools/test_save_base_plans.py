@@ -1,7 +1,8 @@
 """Synthetic user-authored layouts; never distribute a real player's save."""
 
 import unittest
-from save_base_plans import extract_base_plans, _sb_ordered
+import save_base_plans
+from save_base_plans import extract_base_plans, _sb_bytes_ordered, _sb_ordered
 
 
 def var(value):
@@ -67,16 +68,62 @@ def set_face(obj, shape, cell, direction, face):
 class SavedBasePlansTests(unittest.TestCase):
     def test_ordered_arrays_preserve_empty_and_repeated_values(self):
         self.assertEqual(
-            _sb_ordered([b"\x01\x01\x00", 1], 4), ([1, 1, 0, 1], 4, False)
+            _sb_ordered([b"\x01\x01\x00", 1], 4),
+            ([1, 1, 0, 1], 4, frozenset(), False),
         )
         with self.assertRaises(ValueError):
             _sb_ordered([b"\x80"], 4)
 
     def test_ordered_arrays_count_huge_trailing_capacity_without_expanding_it(self):
-        values, total, active = _sb_ordered([bytes(2_000_000)], 3)
+        values, total, flags, trailing = _sb_ordered([bytes(2_000_000)], 3)
         self.assertEqual(values, [0, 0, 0])
         self.assertEqual(total, 2_000_000)
-        self.assertFalse(active)
+        self.assertEqual(flags, frozenset())
+        self.assertTrue(trailing)
+
+    def test_multibyte_benign_trailing_entries_are_empty_at_any_size(self):
+        # Zero, one and nine in padded multi-byte encodings are still empty,
+        # including past the old million-entry classification threshold.
+        small = _sb_ordered(
+            [b"\x01\x80\x00\x81\x80\x00\x89\x00"], 1, benign=(0, 1, 9)
+        )
+        self.assertEqual(small, ([1], 4, frozenset(), True))
+        huge = _sb_ordered([b"\x01" + b"\x80\x00" * 1_100_000], 1)
+        self.assertEqual(huge, ([1], 1_100_001, frozenset(), True))
+        active = _sb_ordered([b"\x01\x80\x00\x82\x00"], 1, benign=(0, 1, 9))
+        self.assertEqual(active[2], frozenset({"active"}))
+
+    def test_malformed_trailing_data_is_flagged_not_rejected_at_any_size(self):
+        for remainder in (b"\x80", b"\x80" * 2_000_000, b"\x80" * 10 + b"\x00"):
+            values, total, flags, trailing = _sb_ordered([b"\x01" + remainder], 1)
+            self.assertEqual(values, [1])
+            self.assertEqual(flags, frozenset({"malformed"}))
+            self.assertTrue(trailing)
+        # An incomplete trailing entry adds no complete entry to the total.
+        self.assertEqual(_sb_ordered([b"\x01\x80"], 1)[1], 1)
+
+    def test_trailing_scan_budget_reports_could_not_tell(self):
+        original = save_base_plans._SB_TRAILING_SCAN_BUDGET
+        save_base_plans._SB_TRAILING_SCAN_BUDGET = 4
+        try:
+            self.assertEqual(
+                _sb_ordered([b"\x01" + bytes(100)], 1)[2], frozenset({"capped"})
+            )
+            self.assertEqual(
+                _sb_ordered([b"\x01\x02" + bytes(100)], 1)[2],
+                frozenset({"active"}),
+            )
+            self.assertEqual(
+                _sb_ordered([b"\x01" + bytes(100) + b"\x02"], 1)[2],
+                frozenset({"capped"}),
+            )
+            self.assertEqual(
+                _sb_ordered([1] + [0] * 100, 1)[2], frozenset({"capped"})
+            )
+            self.assertEqual(_sb_ordered([1, 0, 0], 1)[2], frozenset())
+            self.assertEqual(_sb_ordered([1, 2], 1)[2], frozenset({"active"}))
+        finally:
+            save_base_plans._SB_TRAILING_SCAN_BUDGET = original
 
     def test_room_subcells_are_not_duplicated_and_fixed_fittings_are_restored(self):
         obj = fixture(offset=(-2, 0, 3))
@@ -216,6 +263,92 @@ class SavedBasePlansTests(unittest.TestCase):
                 for warning in result["warnings"]
             )
         )
+
+    def test_malformed_trailing_entries_keep_the_declared_base(self):
+        obj = fixture()
+        payload = obj["components"]["Base"]
+        payload[3] = [payload[3][0] + b"\x80"]
+        result = extract_base_plans([obj], {})[0]
+        self.assertEqual(len(result["plan"]["placements"]), 1)
+        self.assertEqual(result["unsupported_count"], 1)
+        self.assertTrue(
+            any(
+                "cell array contained extra data" in warning
+                and "could not tell whether the ignored entries were empty"
+                in warning
+                and "incomplete or invalid" in warning
+                for warning in result["warnings"]
+            )
+        )
+
+    def test_capped_trailing_entries_say_atlas_could_not_tell(self):
+        obj = fixture()
+        payload = obj["components"]["Base"]
+        payload[3] = [payload[3][0] + bytes(100)]
+        original = save_base_plans._SB_TRAILING_SCAN_BUDGET
+        save_base_plans._SB_TRAILING_SCAN_BUDGET = 4
+        try:
+            result = extract_base_plans([obj], {})[0]
+        finally:
+            save_base_plans._SB_TRAILING_SCAN_BUDGET = original
+        self.assertEqual(len(result["plan"]["placements"]), 1)
+        self.assertEqual(result["unsupported_count"], 1)
+        self.assertTrue(
+            any(
+                "could not tell whether the ignored entries were empty" in warning
+                and "too much of it to check" in warning
+                for warning in result["warnings"]
+            )
+        )
+
+    def test_repeated_link_and_mask_chunks_count_in_order(self):
+        self.assertEqual(
+            _sb_bytes_ordered([b"\x01\x02", b"\x03\x00\x00"], 3, "link"),
+            (b"\x01\x02\x03", 5, frozenset(), True),
+        )
+        self.assertEqual(
+            _sb_bytes_ordered([b"\x01", b"\x02"], 1, "mask")[2],
+            frozenset({"active"}),
+        )
+        with self.assertRaisesRegex(ValueError, "link array is not"):
+            _sb_bytes_ordered([9], 9, "link")
+
+        obj = fixture()
+        payload = obj["components"]["Base"]
+        payload[4] = [payload[4][0][:4], payload[4][0][4:]]
+        payload[6] = [bytes([64] * 4), bytes([64] * 5), b"\x00"]
+        result = extract_base_plans([obj], {})[0]
+        self.assertEqual(len(result["plan"]["placements"]), 1)
+        self.assertEqual(result["unsupported_count"], 0)
+        self.assertTrue(
+            any("mask array contained 10 entries" in w for w in result["warnings"])
+        )
+
+    def test_repeated_trailing_link_chunk_is_reported_not_used(self):
+        obj = fixture()
+        payload = obj["components"]["Base"]
+        payload[4] = [payload[4][0], b"\x01"]
+        result = extract_base_plans([obj], {})[0]
+        self.assertEqual(len(result["plan"]["placements"]), 1)
+        self.assertEqual(result["unsupported_count"], 1)
+        self.assertTrue(
+            any(
+                "link array contained 10 entries" in warning
+                and "Some ignored entries were not empty" in warning
+                for warning in result["warnings"]
+            )
+        )
+
+    def test_link_and_mask_in_the_wrong_format_are_rejected_by_name(self):
+        for key, label in ((4, "link"), (6, "mask")):
+            obj = fixture()
+            obj["components"]["Base"][key] = [9]
+            result = extract_base_plans([obj], {})[0]
+            self.assertIsNone(result["plan"])
+            self.assertIn(
+                f"{label} array is not in the expected byte format",
+                result["warnings"][0],
+            )
 
     def test_rejects_incomplete_and_oversized_grid_with_exact_counts(self):
         obj = fixture()

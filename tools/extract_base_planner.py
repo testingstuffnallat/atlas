@@ -478,22 +478,28 @@ def number(text):
 
 def catalog_order(craft):
     """Preserve authored group/category and TechType order, including furniture."""
-    source = craft.split("private static readonly HashSet")[0]
-    group = category = None
-    rows = []
-    for line in source.splitlines():
-        m = re.search(r"TechGroup\.(\w+)", line)
-        if m:
-            group = m[1]
-        m = re.search(r"TechCategory\.(\w+)", line)
-        if m:
-            category = m[1]
-        m = re.search(r"TechType\.(\w+)", line)
-        if m and group in GROUPS:
-            rows.append((m[1], group, category))
     match = re.search(r"HashSet<TechType> (?:blacklist|exclusionList)\b(.*?);", craft, re.S)
     blacklist = set(re.findall(r"TechType\.(\w+)", match[1])) if match else set()
-    return [(t, g, c) for t, g, c in rows if t not in blacklist]
+    # CraftData is not guaranteed to be one entry per line, nor to place
+    # its catalogue before the exclusion set. Remove that set, then scan
+    # every group/category/type token in authored order so entries sharing
+    # a line, or following the set, are not dropped.
+    source = re.sub(
+        r"HashSet<TechType> (?:blacklist|exclusionList)\b.*?;",
+        "",
+        craft,
+        flags=re.S,
+    )
+    group = category = None
+    rows = []
+    for kind, name in re.findall(r"Tech(Group|Category|Type)\.(\w+)", source):
+        if kind == "Group":
+            group = name
+        elif kind == "Category":
+            category = name
+        elif group in GROUPS and name not in blacklist:
+            rows.append((name, group, category))
+    return rows
 
 
 def cell_dimensions(base):

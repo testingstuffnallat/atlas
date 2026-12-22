@@ -796,15 +796,37 @@ function applyOverlays(overlays) {
   state.overlays = overlays && typeof overlays === "object" ? overlays : null;
   if (!state.overlays) return;
   $("crater-label").textContent = overlays.world_edge_label || "Outline Crater";
+  // Grid availability matches the desktop map: a grid this import
+  // cannot draw (missing or empty data) is disabled upfront with
+  // its note visible, and unticked so it cannot claim to be on.
+  const gridAvailable = (id, noteId, available) => {
+    const input = $(id);
+    input.disabled = !available;
+    if (!available) input.checked = false;
+    $(noteId).hidden = available;
+  };
   const importTiles = overlays.grids?.import_tiles;
-  $("opt-grid-import-tile").disabled = !Array.isArray(importTiles);
-  $("import-tile-unavailable").hidden = Array.isArray(importTiles);
+  gridAvailable("opt-grid-import-tile", "import-tile-unavailable",
+    Array.isArray(importTiles) && importTiles.length > 0);
+  const caveBatches = overlays.grids?.cave_batches;
+  gridAvailable("opt-grid-cave-batch", "cave-batch-unavailable",
+    Array.isArray(caveBatches) && caveBatches.length > 0);
   const heightCells = overlays.grids?.height_slice_cells;
-  $("opt-grid-height-slice").disabled = !Array.isArray(heightCells);
-  $("height-slice-unavailable").hidden = Array.isArray(heightCells);
+  gridAvailable("opt-grid-height-slice", "height-slice-unavailable",
+    Array.isArray(heightCells) && heightCells.length > 0);
+  // Eligible means the same test the density grid draws with:
+  // positive density inside the world bounds.
+  const spawnAvailable = state.meta != null && state.slots.some((slot) =>
+    slot.density > 0 &&
+    slot.x >= state.meta.origin[0] &&
+    slot.x < state.meta.origin[0] + state.meta.world_size &&
+    slot.z >= state.meta.origin[2] &&
+    slot.z < state.meta.origin[2] + state.meta.world_size);
+  gridAvailable("opt-grid-spawn-density", "spawn-density-unavailable",
+    spawnAvailable);
   const worldEdgeCells = overlays.grids?.world_edge_cells;
-  $("opt-grid-world-edge").disabled = !Array.isArray(worldEdgeCells);
-  $("world-edge-unavailable").hidden = Array.isArray(worldEdgeCells);
+  gridAvailable("opt-grid-world-edge", "world-edge-unavailable",
+    Array.isArray(worldEdgeCells) && worldEdgeCells.length > 0);
   $("opt-grid-scanner-coverage").disabled = !overlays.scanner;
   $("scanner-grid-unavailable").hidden = Boolean(overlays.scanner);
   $("floating-island-row").hidden = !overlays.floating_island;

@@ -1574,13 +1574,22 @@ impl Viewer {
                         );
                     });
                     ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(&mut self.export_options.grid, "Gridlines (100 m)");
+                        ui.checkbox(&mut self.export_options.grid, "Gridlines (100 m)")
+                            .on_hover_text("Fixed 100 m lines in the exported image, whatever spacing the map Grid is showing.");
                         ui.checkbox(&mut self.export_options.subgrid, "Sub-Gridlines (20 m)");
                         ui.checkbox(&mut self.export_options.borders, "Biome Borders");
                         if atlas.meta.capabilities().aurora {
                             ui.checkbox(&mut self.export_options.aurora, "Aurora");
                         }
                     });
+                    // Only the fixed gridlines above are exported;
+                    // say so when the map is showing other grids
+                    // instead of silently dropping them.
+                    if atlas.grids.any_besides_grid() {
+                        ui.weak(
+                            "Other grids from the Map Grids section are not included in exports.",
+                        );
+                    }
                     if atlas.meta.capabilities().aurora && self.export_options.aurora {
                         crate::ui_polish::button_group(ui, |ui| {
                             ui.label("Aurora:");

@@ -1130,62 +1130,12 @@ impl DistributionApp {
             ui.set_max_width(ui.available_width().min(crate::ui_polish::READING_MAX_WIDTH));
             crate::ui_polish::page_header(ui, "Settings");
                 // Every group is the same style of section. Appearance
-                // (the primary group) is open by default, the rest
-                // closed; Expand/Collapse all overrides for one frame.
+                // comes first, with Theme at its top, and is open by
+                // default; the rest are closed. Expand/Collapse all
+                // overrides for one frame.
                 let mut sections_open = None;
                 crate::ui_polish::expand_collapse_all(ui, &mut sections_open);
                 ui.add_space(crate::ui_polish::SPACE_LG);
-                if self.unfinished.mcp {
-                crate::ui_polish::resizable_section_state(
-                    ui,
-                    "settings-mcp",
-                    "AI Control (MCP)",
-                    crate::ui_polish::SECTION_HEIGHT_SM,
-                    crate::ui_polish::SECTION_MIN_HEIGHT,
-                    false,
-                    sections_open,
-                    |ui| {
-                        let mut changed = ui
-                            .checkbox(&mut self.ai_control.enabled, "Enable local AI control")
-                            .changed();
-                        let allow = ui.add_enabled(
-                            self.ai_control.enabled,
-                            egui::Checkbox::new(
-                                &mut self.ai_control.allow_changes,
-                                "Allow changes to plans, markers, settings and imports",
-                            ),
-                        );
-                        if !self.ai_control.enabled {
-                            allow
-                                .clone()
-                                .on_disabled_hover_text("Enable local AI control first.");
-                        }
-                        changed |= allow.changed();
-                        if changed {
-                            self.ai_control.save();
-                        }
-                        ui.label(&self.ai_control_status);
-                        ui.weak("MCP connects to this window only. Start the MCP client with the Atlas executable and --mcp. Disabling AI control disconnects clients.");
-                        if ui.button("Copy MCP client configuration").clicked()
-                            && let Ok(exe) = std::env::current_exe()
-                        {
-                            ui.ctx().copy_text(serde_json::json!({"mcpServers":{"atlas":{"command":exe,"args":["--mcp"],"env":{"ATLAS_HOME":setup::app_dir()}}}}).to_string());
-                        }
-                    },
-                );
-                }
-                crate::ui_polish::resizable_section_state(
-                    ui,
-                    "settings-storage",
-                    "Import Data Storage",
-                    crate::ui_polish::SECTION_HEIGHT_MD,
-                    crate::ui_polish::SECTION_MIN_HEIGHT,
-                    false,
-                    sections_open,
-                    |ui| {
-                        restart = self.storage.ui(ui, busy);
-                    },
-                );
                 crate::ui_polish::resizable_section_state(
                     ui,
                     "settings-appearance",
@@ -1262,6 +1212,57 @@ impl DistributionApp {
                         {
                             apply_atlas_theme(ctx, self.text_size);
                         }
+                    },
+                );
+                if self.unfinished.mcp {
+                crate::ui_polish::resizable_section_state(
+                    ui,
+                    "settings-mcp",
+                    "AI Control (MCP)",
+                    crate::ui_polish::SECTION_HEIGHT_SM,
+                    crate::ui_polish::SECTION_MIN_HEIGHT,
+                    false,
+                    sections_open,
+                    |ui| {
+                        let mut changed = ui
+                            .checkbox(&mut self.ai_control.enabled, "Enable local AI control")
+                            .changed();
+                        let allow = ui.add_enabled(
+                            self.ai_control.enabled,
+                            egui::Checkbox::new(
+                                &mut self.ai_control.allow_changes,
+                                "Allow changes to plans, markers, settings and imports",
+                            ),
+                        );
+                        if !self.ai_control.enabled {
+                            allow
+                                .clone()
+                                .on_disabled_hover_text("Enable local AI control first.");
+                        }
+                        changed |= allow.changed();
+                        if changed {
+                            self.ai_control.save();
+                        }
+                        ui.label(&self.ai_control_status);
+                        ui.weak("MCP connects to this window only. Start the MCP client with the Atlas executable and --mcp. Disabling AI control disconnects clients.");
+                        if ui.button("Copy MCP client configuration").clicked()
+                            && let Ok(exe) = std::env::current_exe()
+                        {
+                            ui.ctx().copy_text(serde_json::json!({"mcpServers":{"atlas":{"command":exe,"args":["--mcp"],"env":{"ATLAS_HOME":setup::app_dir()}}}}).to_string());
+                        }
+                    },
+                );
+                }
+                crate::ui_polish::resizable_section_state(
+                    ui,
+                    "settings-storage",
+                    "Import Data Storage",
+                    crate::ui_polish::SECTION_HEIGHT_MD,
+                    crate::ui_polish::SECTION_MIN_HEIGHT,
+                    false,
+                    sections_open,
+                    |ui| {
+                        restart = self.storage.ui(ui, busy);
                     },
                 );
                 crate::ui_polish::resizable_section_state(

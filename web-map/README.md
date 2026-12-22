@@ -17,7 +17,8 @@ Grids include Grid, Batch Grid, Coordinate Grid, Chunk Grid,
 Import Tile Grid, Cave Batch Grid, Height Slice Grid, Scanner
 Coverage Grid, Spawn Slot Density Grid and World Edge/Void Grid,
 matching desktop; LOD Grid is shown disabled on both because terrain
-LOD has no fixed lattice. The four derived grids use 128 m cells:
+LOD has no fixed lattice, and a grid the import cannot draw is
+disabled upfront with its reason on both. The four derived grids use 128 m cells:
 dominant 100 m surface height band, placed-scanner discs clipped to
 the cells they reach with reaching-scanner count and covered-cell
 percentage labels, eligible spawn slots per cell, and void-biome

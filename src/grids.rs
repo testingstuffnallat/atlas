@@ -34,9 +34,8 @@ pub(crate) const OPTIONAL_GRID_SIZE: f32 = 128.0;
 /// Vertical band size for the Height Slice Grid.
 pub(crate) const HEIGHT_SLICE_BAND: f32 = 100.0;
 
-/// Which map grids are shown. All default off, matching the
-/// previous single Grid toggle, and none are persisted, also
-/// matching previous behaviour.
+/// Which map grids are shown. All default off and none are
+/// persisted, so each launch starts with a clean map.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct MapGrids {
     pub(crate) grid: bool,
@@ -49,6 +48,23 @@ pub(crate) struct MapGrids {
     pub(crate) scanner_coverage: bool,
     pub(crate) spawn_density: bool,
     pub(crate) world_edge: bool,
+}
+
+impl MapGrids {
+    /// Any grid besides the adaptive Grid is on. PNG export only
+    /// draws its own fixed gridlines, so it uses this to warn that
+    /// the other grids will not be in the exported image.
+    pub(crate) fn any_besides_grid(&self) -> bool {
+        self.batch
+            || self.coordinate
+            || self.chunk
+            || self.import_tile
+            || self.cave_batch
+            || self.height_slice
+            || self.scanner_coverage
+            || self.spawn_density
+            || self.world_edge
+    }
 }
 
 /// Grid line positions along one axis: every `size` metres starting
@@ -217,6 +233,65 @@ fn raster_cell(meta: &Metadata, x: usize, y: usize, columns: usize, rows: usize)
         .floor()
         .clamp(0.0, (rows - 1) as f32) as usize;
     row * columns + column
+}
+
+/// Cheap availability checks for the derived grids, so the Grids
+/// section can disable a grid upfront without deriving every cell
+/// first. Each mirrors its derivation's emptiness exactly: same
+/// shape and length guards, then the first usable sample or slot
+/// settles it.
+pub(crate) fn height_slice_available(meta: &Metadata, biomes: &[u8], heights: &[f32]) -> bool {
+    if optional_grid_shape(meta).is_none() {
+        return false;
+    }
+    let Some(samples) = meta.width.checked_mul(meta.height) else {
+        return false;
+    };
+    if meta.width == 0 || meta.height == 0 || biomes.len() != samples || heights.len() != samples {
+        return false;
+    }
+    biomes.iter().zip(heights).any(|(biome, height)| {
+        height.is_finite()
+            && !meta
+                .biomes
+                .get(*biome as usize)
+                .is_some_and(|name| crate::maps::void_biome(name))
+    })
+}
+
+pub(crate) fn world_edge_available(meta: &Metadata, biomes: &[u8]) -> bool {
+    if optional_grid_shape(meta).is_none() {
+        return false;
+    }
+    let Some(samples) = meta.width.checked_mul(meta.height) else {
+        return false;
+    };
+    if meta.width == 0
+        || meta.height == 0
+        || biomes.len() != samples
+        || !meta.biomes.iter().any(|name| crate::maps::void_biome(name))
+    {
+        return false;
+    }
+    biomes.iter().any(|biome| {
+        meta.biomes
+            .get(*biome as usize)
+            .is_some_and(|name| crate::maps::void_biome(name))
+    })
+}
+
+pub(crate) fn spawn_density_available(meta: &Metadata, slots: &[Slot]) -> bool {
+    let Some((columns, rows)) = optional_grid_shape(meta) else {
+        return false;
+    };
+    slots.iter().any(|slot| {
+        if !slot.density.is_finite() || slot.density <= 0.0 {
+            return false;
+        }
+        let column = ((slot.position[0] - meta.origin[0]) / OPTIONAL_GRID_SIZE).floor();
+        let row = ((slot.position[2] - meta.origin[2]) / OPTIONAL_GRID_SIZE).floor();
+        column >= 0.0 && row >= 0.0 && column < columns as f32 && row < rows as f32
+    })
 }
 
 /// Height Slice Grid cells: for each 128 m cell, the 100 m surface
@@ -637,6 +712,17 @@ mod tests {
     }
 
     #[test]
+    fn any_besides_grid_ignores_the_adaptive_grid() {
+        let mut grids = MapGrids {
+            grid: true,
+            ..Default::default()
+        };
+        assert!(!grids.any_besides_grid());
+        grids.coordinate = true;
+        assert!(grids.any_besides_grid());
+    }
+
+    #[test]
     fn cave_cells_skip_unclassified_and_merge_columns() {
         let batches = vec![
             CaveBatch {
@@ -736,6 +822,15 @@ mod tests {
         assert_eq!(scanner[0].value, 1.0);
         assert!((scanner[0].share - std::f32::consts::PI * 100.0 / 16_384.0).abs() < 0.0001);
         assert!(world_edge_cells(&meta, &[0; 3]).is_none());
+        // Availability checks mirror derivation emptiness.
+        assert!(height_slice_available(&meta, &biomes, &heights));
+        assert!(world_edge_available(&meta, &biomes));
+        assert!(spawn_density_available(&meta, &slots));
+        assert!(!height_slice_available(&meta, &[1; 16], &heights));
+        assert!(!world_edge_available(&meta, &[0; 16]));
+        assert!(!world_edge_available(&meta, &[0; 3]));
+        assert!(!spawn_density_available(&meta, &slots[1..2]));
+        assert!(!spawn_density_available(&meta, &[]));
     }
     #[test]
     fn scanner_coverage_uses_disc_area_not_cell_centres() {

@@ -7,6 +7,18 @@ This module is also embedded ahead of read_save.py, so it has no project imports
 """
 
 import math as _sb_math
+import re as _sb_re
+
+# Trailing-entry classification scans at most this many bytes of a packed or
+# byte array, or this many unpacked entries, per array. Past the budget Atlas
+# reports that it could not tell whether the ignored entries were empty
+# instead of guessing. Counting the trailing total is not capped, and both
+# counting and classification work in bounded chunks or in place, so a huge
+# remainder is never copied or expanded.
+_SB_TRAILING_SCAN_BUDGET = 16_777_216
+_SB_SCAN_CHUNK = 65_536
+_SB_CONTINUATION_BYTES = bytes(range(128, 256))
+_SB_BENIGN_PATTERNS = {}
 
 _SB_CELL = (5.0, 3.5, 5.0)
 _SB_NORMALS = ((0, 0, 1), (0, 0, -1), (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0))
@@ -138,66 +150,170 @@ def _sb_int3(data):
     return tuple(_sb_signed(_sb_one(fields, i, 0)) for i in (1, 2, 3))
 
 
-def _sb_ordered_count(values):
-    """Count packed/unpacked entries without expanding a hostile array."""
+def _sb_packed_count(value):
+    """Count packed entries in bounded chunks without copying the array."""
     total = 0
-    for value in values:
-        if isinstance(value, (bytes, bytearray)):
-            # Every protobuf varint ends in exactly one byte below 128.
-            total += len(bytes(value).translate(None, bytes(range(128, 256))))
-        else:
-            total += 1
+    view = memoryview(value)
+    for start in range(0, len(view), _SB_SCAN_CHUNK):
+        # Every protobuf varint ends in exactly one byte below 128.
+        chunk = bytes(view[start : start + _SB_SCAN_CHUNK])
+        total += len(chunk.translate(None, _SB_CONTINUATION_BYTES))
     return total
 
 
-def _sb_ordered(values, limit, benign=(0,)):
-    """Return the declared prefix, total count and discarded-active flag.
+def _sb_benign_pattern(benign):
+    """Match a run of benign varints, including multi-byte encodings.
 
-    Unlike technology sets, repeated grid values must retain duplicates/order.
-    A saved grid can retain trailing capacity after its declared shape. The
-    shape remains authoritative: decode only its prefix, count the remainder
-    without expanding it, and report whether discarded entries were active.
+    A benign value below 128 is either its single byte, or that byte with the
+    continuation bit set followed by zero-valued continuation bytes and a
+    zero terminator, up to the ten-byte varint limit _sb_varint accepts. The
+    alternatives start with disjoint byte sets, so matching is linear.
     """
-    total = _sb_ordered_count(values)
+    pattern = _SB_BENIGN_PATTERNS.get(benign)
+    if pattern is None:
+        singles = b"".join(
+            _sb_re.escape(bytes([value])) for value in sorted(set(benign))
+        )
+        continuations = b"".join(
+            _sb_re.escape(bytes([value | 128])) for value in sorted(set(benign))
+        )
+        pattern = _sb_re.compile(
+            b"(?:[" + singles + b"]|[" + continuations + rb"]\x80{0,8}\x00)*"
+        )
+        _SB_BENIGN_PATTERNS[benign] = pattern
+    return pattern
+
+
+def _sb_ordered(values, limit, benign=(0,), label="grid"):
+    """Return (prefix, total, trailing flags, has-trailing) for an array.
+
+    Unlike technology sets, repeated grid values must retain duplicates/order,
+    and every repeated occurrence counts in order. A saved grid can retain
+    trailing capacity after its declared shape. The shape remains
+    authoritative: decode only its prefix and count the remainder without
+    expanding or copying it. The same trailing policy applies at every size:
+    flags is empty when every ignored entry is benign (including multi-byte
+    encodings of a benign value), contains "active" when an ignored entry is
+    proven non-benign, "malformed" when ignored data is incomplete or
+    invalid, and "capped" when the scan budget ran out before the ignored
+    entries could be classified. Malformed data inside the declared prefix
+    still raises, because that data is needed; malformed trailing data only
+    sets a flag, because the declared prefix is already usable. Total counts
+    complete entries, so has-trailing also covers an incomplete trailing
+    entry that adds nothing to the total.
+    """
+    benign = tuple(benign)
+    total = 0
     result = []
-    discarded_packed = []
-    discarded_unpacked = []
+    flags = set()
+    budget = _SB_TRAILING_SCAN_BUDGET
+    has_trailing = False
+
+    def classify_packed(value, start):
+        nonlocal budget
+        if "active" in flags or start >= len(value):
+            return
+        if budget <= 0:
+            flags.add("capped")
+            return
+        if benign and all(0 <= item < 128 for item in benign):
+            end = min(len(value), start + budget)
+            stopped = _sb_benign_pattern(benign).match(value, start, end).end()
+            budget -= stopped - start
+            if stopped == len(value):
+                return
+            if stopped == end:
+                flags.add("capped")
+                return
+            try:
+                item, _ = _sb_varint(value, stopped)
+            except ValueError:
+                flags.add("malformed")
+                return
+            # A benign entry here crosses the scan budget; the pattern would
+            # have matched it if it fitted inside the budget.
+            flags.add("active" if item not in benign else "capped")
+            return
+        pos = start
+        while pos < len(value):
+            if budget <= 0:
+                flags.add("capped")
+                return
+            try:
+                item, pos = _sb_varint(value, pos)
+            except ValueError:
+                flags.add("malformed")
+                return
+            budget -= 1
+            if item not in benign:
+                flags.add("active")
+                return
+
     for value in values:
-        if isinstance(value, (bytes, bytearray)):
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            total += _sb_packed_count(value)
             pos = 0
             while pos < len(value) and len(result) < limit:
                 item, pos = _sb_varint(value, pos)
                 result.append(item)
             if pos < len(value):
-                discarded_packed.append(bytes(value[pos:]))
-        elif len(result) < limit:
-            result.append(int(value))
+                has_trailing = True
+                classify_packed(value, pos)
+        elif isinstance(value, int):
+            total += 1
+            if len(result) < limit:
+                result.append(int(value))
+            else:
+                has_trailing = True
+                if "active" not in flags:
+                    if budget <= 0:
+                        flags.add("capped")
+                    else:
+                        budget -= 1
+                        if int(value) not in benign:
+                            flags.add("active")
         else:
-            discarded_unpacked.append(int(value))
-
-    discarded_active = any(item not in benign for item in discarded_unpacked)
-    if total - limit <= 1_000_000:
-        for packed in discarded_packed:
-            pos = 0
-            while pos < len(packed):
-                item, pos = _sb_varint(packed, pos)
-                discarded_active = discarded_active or item not in benign
-    else:
-        # Do not decode an enormous remainder merely to classify a warning.
-        # Single-byte benign values can be removed in C; anything left,
-        # including a multi-byte encoding, is conservatively active.
-        benign_bytes = bytes(value for value in benign if 0 <= value < 128)
-        discarded_active = discarded_active or any(
-            packed.translate(None, benign_bytes) for packed in discarded_packed
-        )
-    return result, total, discarded_active
+            raise ValueError(f"its {label} array contains an entry Atlas cannot read")
+    return result, total, frozenset(flags), has_trailing
 
 
-def _sb_bytes_prefix(value, limit):
-    """Return a raw byte array's declared prefix and trailing diagnostics."""
-    value = bytes(value or b"")
-    discarded = value[limit:]
-    return value[:limit], len(value), bool(discarded.strip(b"\x00"))
+def _sb_bytes_ordered(values, limit, label):
+    """Return a raw byte array's declared prefix and trailing diagnostics.
+
+    Repeated occurrences count in order, exactly as the packed cell, face
+    and glass arrays do in _sb_ordered, instead of only the last occurrence
+    being read and earlier ones silently dropped. The result shape matches
+    _sb_ordered: (prefix, total, trailing flags, has-trailing). Only the
+    declared prefix is copied; the discarded remainder is scanned in bounded
+    chunks in place, never copied whole.
+    """
+    prefix = bytearray()
+    total = 0
+    flags = set()
+    budget = _SB_TRAILING_SCAN_BUDGET
+    has_trailing = False
+    for value in values:
+        if not isinstance(value, (bytes, bytearray, memoryview)):
+            raise ValueError(f"its {label} array is not in the expected byte format")
+        view = memoryview(value)
+        total += len(view)
+        take = min(limit - len(prefix), len(view))
+        if take:
+            prefix.extend(view[:take])
+        if take < len(view):
+            has_trailing = True
+            if "active" not in flags:
+                pos = take
+                while pos < len(view) and budget > 0:
+                    end = min(len(view), pos + _SB_SCAN_CHUNK, pos + budget)
+                    if bytes(view[pos:end]).translate(None, b"\x00"):
+                        flags.add("active")
+                        break
+                    budget -= end - pos
+                    pos = end
+                if pos < len(view) and "active" not in flags:
+                    flags.add("capped")
+    return bytes(prefix), total, frozenset(flags), has_trailing
 
 
 def _sb_rotate(p, yaw):
@@ -311,34 +427,60 @@ def extract_base_plans(objects, labels):
                         f"{dimensions} grid ({expected:,} expected)"
                     )
 
-            def note_trailing(label, total, expected, active):
+            def note_trailing(label, total, expected, flags, has_trailing):
                 nonlocal unsupported
-                if total <= expected:
+                if not has_trailing:
                     return
-                warning = (
-                    f"The saved base {label} array contained {total:,} entries "
-                    f"for a {dimensions} grid ({expected:,} expected). Atlas "
-                    f"used the first {expected:,} and ignored "
-                    f"{total - expected:,} trailing entries."
-                )
-                if active:
+                if total > expected:
+                    warning = (
+                        f"The saved base {label} array contained {total:,} entries "
+                        f"for a {dimensions} grid ({expected:,} expected). Atlas "
+                        f"used the first {expected:,} and ignored "
+                        f"{total - expected:,} trailing entries."
+                    )
+                else:
+                    warning = (
+                        f"The saved base {label} array contained extra data "
+                        f"after the {expected:,} entries expected for a "
+                        f"{dimensions} grid. Atlas used the first "
+                        f"{expected:,} entries and ignored the extra data."
+                    )
+                if flags:
                     unsupported += 1
+                if "active" in flags:
                     warning += (
                         " Some ignored entries were not empty, so check the "
                         "imported layout carefully."
                     )
+                else:
+                    reasons = []
+                    if "malformed" in flags:
+                        reasons.append("some of that data was incomplete or invalid")
+                    if "capped" in flags:
+                        reasons.append("there was too much of it to check")
+                    if reasons:
+                        warning += (
+                            " Atlas could not tell whether the ignored "
+                            "entries were empty because "
+                            + " and ".join(reasons)
+                            + ", so check the imported layout carefully."
+                        )
                 warnings.append(warning)
 
-            cells, cells_total, cells_active = _sb_ordered(payload.get(3, []), n)
-            faces, faces_total, faces_active = _sb_ordered(
-                payload.get(2, []), n * 6, benign=(0, 1, 9)
+            cells, cells_total, cells_flags, cells_trailing = _sb_ordered(
+                payload.get(3, []), n, label="cell"
             )
-            glass, glass_total, glass_active = _sb_ordered(payload.get(7, []), n)
-            links, links_total, links_active = _sb_bytes_prefix(
-                _sb_one(payload, 4, b""), n
+            faces, faces_total, faces_flags, faces_trailing = _sb_ordered(
+                payload.get(2, []), n * 6, benign=(0, 1, 9), label="face"
             )
-            masks, masks_total, masks_active = _sb_bytes_prefix(
-                _sb_one(payload, 6, b""), n
+            glass, glass_total, glass_flags, glass_trailing = _sb_ordered(
+                payload.get(7, []), n, label="glass"
+            )
+            links, links_total, links_flags, links_trailing = _sb_bytes_ordered(
+                payload.get(4, []), n, "link"
+            )
+            masks, masks_total, masks_flags, masks_trailing = _sb_bytes_ordered(
+                payload.get(6, []), n, "mask"
             )
             offset = _sb_int3(_sb_one(payload, 5, b""))
             require_entries("cell", cells_total, n)
@@ -348,11 +490,11 @@ def extract_base_plans(objects, labels):
                 require_entries("mask", masks_total, n)
             if glass_total:
                 require_entries("glass", glass_total, n)
-            note_trailing("cell", cells_total, n, cells_active)
-            note_trailing("face", faces_total, n * 6, faces_active)
-            note_trailing("link", links_total, n, links_active)
-            note_trailing("mask", masks_total, n, masks_active)
-            note_trailing("glass", glass_total, n, glass_active)
+            note_trailing("cell", cells_total, n, cells_flags, cells_trailing)
+            note_trailing("face", faces_total, n * 6, faces_flags, faces_trailing)
+            note_trailing("link", links_total, n, links_flags, links_trailing)
+            note_trailing("mask", masks_total, n, masks_flags, masks_trailing)
+            note_trailing("glass", glass_total, n, glass_flags, glass_trailing)
             point = lambda i: (
                 i % size[0],
                 (i // size[0]) % size[1],

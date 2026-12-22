@@ -331,7 +331,7 @@ impl Encyclopedia {
                         ));
                         // A one-frame override updates each header's own persistent state.
                         let mut panel_open = (query_changed && !query.is_empty()).then_some(true);
-                        ui.horizontal(|ui| {
+                        crate::ui_polish::button_group(ui, |ui| {
                             if ui.small_button("Expand All").clicked() {
                                 all_keys(&self.tree, &mut self.open);
                                 panel_open = Some(true);

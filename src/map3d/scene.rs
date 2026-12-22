@@ -270,8 +270,12 @@ impl Scene {
                 );
             }
         }
-        // Grids section lattices at sea level, matching the 2D map.
-        // Labels are 2D only; the 3D lines use the same colours.
+        // Grids section lattices at sea level, in the 2D map's
+        // colours. Labels are 2D only. Derived cells that carry a
+        // value are filled as well as outlined where the fill can
+        // encode it (height band and share, spawn count); Scanner
+        // Coverage and World Edge/Void stay outlines here, so their
+        // counts and fractions are 2D and web only.
         {
             use crate::grids::{
                 BATCH_GRID_SIZE, CHUNK_GRID_SIZE, COORDINATE_GRID_SIZE, batch_cell_rect, grid_lines,
@@ -288,8 +292,27 @@ impl Scene {
                     scene.line([minx, 0.0, z], [maxx, 0.0, z], colour);
                 }
             };
-            if a.grids.grid || a.grids.coordinate {
-                lattice(COORDINATE_GRID_SIZE, 0.0, 0.0, crate::MAP_GRID);
+            if a.grids.grid {
+                // Adaptive like the 2D Grid, by camera distance
+                // instead of map zoom: the whole world at the
+                // default distance keeps 500 m lines, closer views
+                // step down to 100 m then 50 m.
+                let step = if distance < 700.0 {
+                    50.0
+                } else if distance < 2000.0 {
+                    100.0
+                } else {
+                    COORDINATE_GRID_SIZE
+                };
+                lattice(step, 0.0, 0.0, crate::MAP_GRID);
+            }
+            if a.grids.coordinate {
+                lattice(
+                    COORDINATE_GRID_SIZE,
+                    0.0,
+                    0.0,
+                    egui::Color32::from_rgb(87, 183, 214),
+                );
             }
             if a.grids.batch {
                 lattice(
@@ -307,7 +330,7 @@ impl Scene {
                     egui::Color32::from_rgb(178, 140, 255),
                 );
             }
-            let mut rect = |bounds: [f32; 4], colour: egui::Color32| {
+            fn rect(scene: &mut Scene, bounds: [f32; 4], colour: egui::Color32) {
                 let corners = [
                     [bounds[0], 0.0, bounds[1]],
                     [bounds[2], 0.0, bounds[1]],
@@ -317,11 +340,39 @@ impl Scene {
                 for i in 0..4 {
                     scene.line(corners[i], corners[(i + 1) % 4], colour);
                 }
-            };
+            }
+            // Sea-level fill for a derived cell. The fill pass uses
+            // one fixed alpha, so value is encoded in colour
+            // intensity, scaled by the caller.
+            fn fill(scene: &mut Scene, bounds: [f32; 4], colour: egui::Color32, intensity: f32) {
+                let scale = intensity.clamp(0.0, 1.0);
+                let rgb = [
+                    colour.r() as f32 / 255.0 * scale,
+                    colour.g() as f32 / 255.0 * scale,
+                    colour.b() as f32 / 255.0 * scale,
+                ];
+                let corners = [
+                    [bounds[0], 0.0, bounds[1]],
+                    [bounds[2], 0.0, bounds[1]],
+                    [bounds[2], 0.0, bounds[3]],
+                    [bounds[0], 0.0, bounds[3]],
+                ];
+                for corner in [
+                    corners[0], corners[1], corners[2], corners[0], corners[2], corners[3],
+                ] {
+                    scene
+                        .fills
+                        .extend([corner[0], corner[1], corner[2], rgb[0], rgb[1], rgb[2], 1.0]);
+                }
+            }
             if a.grids.cave_batch {
                 let colour = egui::Color32::from_rgb(255, 140, 190);
                 for cell in a.cave_batch_cells.clone() {
-                    rect(batch_cell_rect(&a.meta, cell.batch_x, cell.batch_z), colour);
+                    rect(
+                        &mut scene,
+                        batch_cell_rect(&a.meta, cell.batch_x, cell.batch_z),
+                        colour,
+                    );
                 }
             }
             if a.grids.import_tile
@@ -329,14 +380,35 @@ impl Scene {
             {
                 let colour = egui::Color32::from_rgb(120, 230, 160);
                 for tile in &tiles {
-                    rect(tile.bounds, colour);
+                    rect(&mut scene, tile.bounds, colour);
                 }
             }
             if a.grids.height_slice
                 && let Some(cells) = a.height_slice_cells().map(<[_]>::to_vec)
             {
                 for cell in &cells {
-                    rect(cell.bounds, egui::Color32::from_rgb(130, 210, 90));
+                    // Same band palette as the 2D map; brightness
+                    // carries the dominant band's share, as alpha
+                    // does there.
+                    let colour = if cell.value <= -600.0 {
+                        egui::Color32::from_rgb(120, 90, 220)
+                    } else if cell.value <= -500.0 {
+                        egui::Color32::from_rgb(70, 120, 230)
+                    } else if cell.value <= -400.0 {
+                        egui::Color32::from_rgb(50, 180, 210)
+                    } else if cell.value <= -300.0 {
+                        egui::Color32::from_rgb(60, 200, 150)
+                    } else if cell.value <= -200.0 {
+                        egui::Color32::from_rgb(130, 210, 90)
+                    } else if cell.value <= -100.0 {
+                        egui::Color32::from_rgb(230, 210, 80)
+                    } else if cell.value < 0.0 {
+                        egui::Color32::from_rgb(240, 150, 70)
+                    } else {
+                        egui::Color32::from_rgb(245, 240, 220)
+                    };
+                    fill(&mut scene, cell.bounds, colour, 0.35 + 0.65 * cell.share);
+                    rect(&mut scene, cell.bounds, colour);
                 }
             }
             let mut scanner_circles = Vec::new();
@@ -344,19 +416,41 @@ impl Scene {
                 scanner_circles = a.planning.cached_scanner_coverage_circles().to_vec();
                 let circles = &scanner_circles;
                 for cell in a.scanner_coverage_cells(circles).to_vec() {
-                    rect(cell.bounds, egui::Color32::from_rgb(65, 211, 223));
+                    rect(
+                        &mut scene,
+                        cell.bounds,
+                        egui::Color32::from_rgb(65, 211, 223),
+                    );
                 }
             }
             if a.grids.spawn_density {
                 for cell in a.spawn_density_cells().to_vec() {
-                    rect(cell.bounds, egui::Color32::from_rgb(248, 197, 95));
+                    // Brightness follows the 2D map's log-scaled
+                    // alpha, so denser cells read brighter.
+                    let intensity =
+                        ((30.0 + 25.0 * (cell.value + 1.0).ln()) / 150.0).clamp(0.2, 1.0);
+                    fill(
+                        &mut scene,
+                        cell.bounds,
+                        egui::Color32::from_rgb(248, 197, 95),
+                        intensity,
+                    );
+                    rect(
+                        &mut scene,
+                        cell.bounds,
+                        egui::Color32::from_rgb(248, 197, 95),
+                    );
                 }
             }
             if a.grids.world_edge
                 && let Some(cells) = a.world_edge_cells().map(<[_]>::to_vec)
             {
                 for cell in &cells {
-                    rect(cell.bounds, egui::Color32::from_rgb(235, 80, 80));
+                    rect(
+                        &mut scene,
+                        cell.bounds,
+                        egui::Color32::from_rgb(235, 80, 80),
+                    );
                 }
             }
             // Actual horizontal disc boundaries at sea level, so

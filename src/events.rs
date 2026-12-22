@@ -437,7 +437,7 @@ impl Events {
                         );
                 }
                 ui.weak(format!("{matching} matching events"));
-                ui.horizontal_wrapped(|ui| {
+                crate::ui_polish::button_group(ui, |ui| {
                     if ui.small_button("Expand All").clicked() {
                         self.closed.clear();
                         self.list_cache = None;

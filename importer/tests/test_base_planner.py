@@ -175,6 +175,20 @@ class BuilderParserTests(unittest.TestCase):
             ],
         )
 
+    def test_catalog_order_beyond_one_entry_per_line(self):
+        source = """private static readonly HashSet<TechType> blacklist = new HashSet<TechType> { TechType.OldRadio };
+TechGroup.BasePieces TechCategory.BasePiece TechType.Foundation TechType.Corridor
+TechGroup.InteriorModules, TechCategory.InteriorModule, TechType.Radio, TechType.OldRadio, TechType.Planter"""
+        self.assertEqual(
+            catalog_order(source),
+            [
+                ("Foundation", "BasePieces", "BasePiece"),
+                ("Corridor", "BasePieces", "BasePiece"),
+                ("Radio", "InteriorModules", "InteriorModule"),
+                ("Planter", "InteriorModules", "InteriorModule"),
+            ],
+        )
+
     def test_cell_dimensions_use_enum_indexes(self):
         source = """public enum CellType : byte { Empty, Room, Corridor = 2 } public static readonly Int3[] CellSize = new Int3[3] { Int3.zero, new Int3(3,1,3), new Int3(1) };"""
         self.assertEqual(enumeration(source, "CellType")["Corridor"], 2)

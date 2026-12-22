@@ -476,12 +476,38 @@ impl Manager {
             });
         });
         if let Some((key, label)) = self.confirm.clone() {
-            egui::Window::new("Delete imported data?").collapsible(false).resizable(false).show(ctx,|ui|{
-   ui.label(format!("Delete {label} ({})?",amount(self.cached_status(root,&key).1)));ui.label("Saved plans, markers and checklists are kept.");
-   if affects_map(&key){ui.label("The map will be unavailable until its missing sections are imported again.");}
-   ui.horizontal(|ui|{if ui.button("Cancel").clicked(){self.confirm=None;}
-let delete=ui.add_enabled(!self.imports_busy, crate::ui_polish::danger_button("Delete Data"));if self.imports_busy{delete.on_disabled_hover_text("Wait for the current import to finish.");}else if delete.clicked(){self.confirm=None;action=Some(Action::Delete(key));}});
-  });
+            egui::Window::new("Delete imported data?")
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label(format!(
+                        "Delete {label} ({})?",
+                        amount(self.cached_status(root, &key).1)
+                    ));
+                    ui.label("Saved plans, markers and checklists are kept.");
+                    if affects_map(&key) {
+                        ui.label(
+                            "The map will be unavailable until its missing sections are imported again.",
+                        );
+                    }
+                    crate::ui_polish::button_group(ui, |ui| {
+                        if ui.button("Cancel").clicked() {
+                            self.confirm = None;
+                        }
+                        let delete = ui.add_enabled(
+                            !self.imports_busy,
+                            crate::ui_polish::danger_button("Delete Data"),
+                        );
+                        if self.imports_busy {
+                            delete.on_disabled_hover_text(
+                                "Wait for the current import to finish.",
+                            );
+                        } else if delete.clicked() {
+                            self.confirm = None;
+                            action = Some(Action::Delete(key));
+                        }
+                    });
+                });
         }
         if self.worker.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));

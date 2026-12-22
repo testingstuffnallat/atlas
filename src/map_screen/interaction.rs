@@ -423,20 +423,68 @@ impl Atlas {
                                         .on_hover_text("128 m Mini2 chunks, counted from world zero. Labels show chunk X and Z indices when zoomed in.");
                                     ui.add_enabled(false, egui::Checkbox::new(&mut false, "LOD Grid"))
                                         .on_disabled_hover_text("Terrain LOD loads detail tiles by distance and budget around the camera, so it has no fixed grid to draw. Import Tile Grid shows the tiles themselves.");
-                                    ui.checkbox(&mut self.grids.import_tile, "Import Tile Grid")
-                                        .on_hover_text("Footprints of the imported detail tiles from the tile index, labelled with tile keys when zoomed in.");
-                                    if self.grids.import_tile
-                                        && matches!(self.import_tiles, Some(None))
-                                    {
-                                        ui.weak("No detail tile index in this import.");
+                                    // Availability is decided upfront, as on
+                                    // the web map: a grid this import cannot
+                                    // draw is disabled with its note visible,
+                                    // not left tickable to explain itself
+                                    // only after it is switched on. Derived
+                                    // grids use the cheap availability
+                                    // checks, so opening this section does
+                                    // not derive every cell.
+                                    let import_tiles_available = self
+                                        .import_tiles()
+                                        .is_some_and(|tiles| !tiles.is_empty());
+                                    if !import_tiles_available {
+                                        self.grids.import_tile = false;
                                     }
-                                    ui.checkbox(&mut self.grids.cave_batch, "Cave Batch Grid")
-                                        .on_hover_text("Only the batches classified as caves in the imported data, labelled with their cave biome or layer when zoomed in.");
-                                    ui.checkbox(&mut self.grids.height_slice, "Height Slice Grid")
-                                        .on_hover_text("128 m cells coloured by the 100 m surface height band containing most of each cell, labelled with that band when zoomed in.");
-                                    if self.grids.height_slice
-                                        && matches!(self.height_slice_cells, Some(None))
-                                    {
+                                    ui.add_enabled(
+                                        import_tiles_available,
+                                        egui::Checkbox::new(
+                                            &mut self.grids.import_tile,
+                                            "Import Tile Grid",
+                                        ),
+                                    )
+                                    .on_hover_text("Footprints of the imported detail tiles from the tile index, labelled with tile keys when zoomed in.")
+                                    .on_disabled_hover_text("No imported detail tiles in this import.");
+                                    if !import_tiles_available {
+                                        ui.weak("No imported detail tiles in this import.");
+                                    }
+                                    let cave_batches_available =
+                                        !self.cave_batch_cells.is_empty();
+                                    if !cave_batches_available {
+                                        self.grids.cave_batch = false;
+                                    }
+                                    ui.add_enabled(
+                                        cave_batches_available,
+                                        egui::Checkbox::new(
+                                            &mut self.grids.cave_batch,
+                                            "Cave Batch Grid",
+                                        ),
+                                    )
+                                    .on_hover_text("Only the batches classified as caves in the imported data, labelled with their cave biome or layer when zoomed in.")
+                                    .on_disabled_hover_text("No cave-classified batches in this import.");
+                                    if !cave_batches_available {
+                                        ui.weak("No cave-classified batches in this import.");
+                                    }
+                                    let height_slice_available =
+                                        crate::grids::height_slice_available(
+                                            &self.meta,
+                                            &self.map_biomes,
+                                            &self.maps[MapLayer::Surface.index()].heights,
+                                        );
+                                    if !height_slice_available {
+                                        self.grids.height_slice = false;
+                                    }
+                                    ui.add_enabled(
+                                        height_slice_available,
+                                        egui::Checkbox::new(
+                                            &mut self.grids.height_slice,
+                                            "Height Slice Grid",
+                                        ),
+                                    )
+                                    .on_hover_text("128 m cells coloured by the 100 m surface height band containing most of each cell, labelled with that band when zoomed in.")
+                                    .on_disabled_hover_text("No usable surface heights in this import.");
+                                    if !height_slice_available {
                                         ui.weak("No usable surface heights in this import.");
                                     }
                                     let scanner_circles = self.planning.scanner_coverage_circles(ctx);
@@ -454,14 +502,45 @@ impl Atlas {
                                     {
                                         ui.weak("No scanners are placed.");
                                     }
-                                    ui.checkbox(&mut self.grids.spawn_density, "Spawn Slot Density Grid")
-                                        .on_hover_text("128 m cells shaded and labelled by eligible imported spawn slots per cell, regardless of current object filters.");
-                                    ui.checkbox(&mut self.grids.world_edge, "World Edge/Void Grid")
-                                        .on_hover_text("128 m cells shaded by the fraction of imported void or world-edge biome in each cell, labelled with that percentage when zoomed in.");
-                                    if self.grids.world_edge
-                                        && matches!(self.world_edge_cells, Some(None))
-                                    {
-                                        ui.weak("No void biome in this import.");
+                                    let spawn_density_available =
+                                        crate::grids::spawn_density_available(
+                                            &self.meta,
+                                            &self.slots,
+                                        );
+                                    if !spawn_density_available {
+                                        self.grids.spawn_density = false;
+                                    }
+                                    ui.add_enabled(
+                                        spawn_density_available,
+                                        egui::Checkbox::new(
+                                            &mut self.grids.spawn_density,
+                                            "Spawn Slot Density Grid",
+                                        ),
+                                    )
+                                    .on_hover_text("128 m cells shaded and labelled by eligible imported spawn slots per cell, regardless of current object filters.")
+                                    .on_disabled_hover_text("No eligible spawn slots in this import.");
+                                    if !spawn_density_available {
+                                        ui.weak("No eligible spawn slots in this import.");
+                                    }
+                                    let world_edge_available =
+                                        crate::grids::world_edge_available(
+                                            &self.meta,
+                                            &self.map_biomes,
+                                        );
+                                    if !world_edge_available {
+                                        self.grids.world_edge = false;
+                                    }
+                                    ui.add_enabled(
+                                        world_edge_available,
+                                        egui::Checkbox::new(
+                                            &mut self.grids.world_edge,
+                                            "World Edge/Void Grid",
+                                        ),
+                                    )
+                                    .on_hover_text("128 m cells shaded by the fraction of imported void or world-edge biome in each cell, labelled with that percentage when zoomed in.")
+                                    .on_disabled_hover_text("No void or world-edge cells in this import.");
+                                    if !world_edge_available {
+                                        ui.weak("No void or world-edge cells in this import.");
                                     }
                                 });
                                 ui.collapsing("Overlays", |ui| {
@@ -630,9 +709,9 @@ impl Atlas {
                                 ui.checkbox(&mut self.save_vehicles, "Vehicles");
                                 ui.checkbox(&mut self.save_bases, "Base Parts");
                                 ui.checkbox(&mut self.save_storage, "Storage");
-                                ui.checkbox(&mut self.locators_across_layers, "Player / vehicles across layers");
+                                ui.checkbox(&mut self.locators_across_layers, "Player / Vehicles Across Layers");
                                 ui.checkbox(&mut self.save_radiation, "Current Radiation Radius");
-                                ui.add_enabled_ui(self.save.is_some(), |ui| { let slots = ui.checkbox(&mut self.save_slots, "Show saved slot locations"); if self.save.is_none() { slots.on_disabled_hover_text("Load a save in Saves first."); } });
+                                ui.add_enabled_ui(self.save.is_some(), |ui| { let slots = ui.checkbox(&mut self.save_slots, "Show Saved Slot Locations"); if self.save.is_none() { slots.on_disabled_hover_text("Load a save in Saves first."); } });
                                 ui.collapsing("Loaded Slots", |ui| {
                                     crate::ui_polish::search_field_secondary(ui, &mut self.loaded_search, "Search loaded objects…");
                                     let query = crate::ui_polish::normalised_query(&self.loaded_search);

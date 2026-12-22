@@ -209,8 +209,9 @@ pub(crate) struct Atlas {
     pub(crate) grids: crate::grids::MapGrids,
     pub(crate) cave_batch_cells: Vec<crate::grids::CaveBatchCell>,
     /// Import tile footprints, loaded lazily the first time the
-    /// Import Tile Grid is switched on. Outer None means not tried
-    /// yet; inner None means no usable tile index in this import.
+    /// Grids section checks availability or the grid draws. Outer
+    /// None means not tried yet; inner None means no usable tile
+    /// index in this import.
     pub(crate) import_tiles: Option<Option<Vec<crate::grids::ImportTile>>>,
     /// Derived optional-grid cells, computed once on first use.
     /// Outer None means not tried yet; inner None means the import
@@ -1691,7 +1692,7 @@ impl Atlas {
             let pos = [pin.position[0], pin.height.unwrap_or(0.0), pin.position[1]];
             crate::ui_polish::coordinates_xz(ui, pin.position);
             let mut remove = false;
-            ui.horizontal(|ui| {
+            crate::ui_polish::button_group(ui, |ui| {
                 if ui.button("Copy Coordinates").clicked() {
                     ui.ctx()
                         .copy_text(format!("{:.1} {:.1} {:.1}", pos[0], pos[1], pos[2]));
