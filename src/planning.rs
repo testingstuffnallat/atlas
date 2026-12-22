@@ -833,7 +833,6 @@ pub enum ToolPage {
 #[derive(Clone, Copy, Default)]
 pub struct ToolOptions {
     pub blueprint_fragments: bool,
-    pub blueprint_list_icons: bool,
 }
 /// A compact left-to-right route diagram, with geometric arrows that work with every font.
 fn tool_route(ui: &mut egui::Ui, nodes: &[(String, String)], color: Color32) {
@@ -1404,16 +1403,6 @@ impl Tools {
                                 for tech in techs {
                                     let known = known(tech);
                                     let display = data.blueprint_label(tech);
-                                    let icons: Vec<_> = if options.blueprint_list_icons {
-                                        data.display_sources(tech)
-                                            .iter()
-                                            .map(|(source, _)| {
-                                                source_textures.get(source).cloned().flatten()
-                                            })
-                                            .collect()
-                                    } else {
-                                        Vec::new()
-                                    };
                                     let label = RichText::new(&display).color(if known {
                                         ACCENT()
                                     } else {
@@ -1425,8 +1414,8 @@ impl Tools {
                                         label,
                                         &display,
                                         ui.available_width(),
-                                        &icons,
-                                        crate::ui_polish::entry_height(ui, 34.),
+                                        &[],
+                                        0.,
                                         if known {
                                             Some(("Available", ACCENT()))
                                         } else {
@@ -1730,7 +1719,7 @@ impl Tools {
                             let mut items: Vec<_> = fuels.iter().collect();
                             items.sort_by(|a, b| b.1.total_cmp(a.1));
                             for (tech, energy) in items {
-                                let icon_size = crate::ui_polish::ICON_SM
+                                let icon_size = crate::ui_polish::ICON_LG
                                     * crate::ui_polish::list_entry_scale();
                                 let icon_path = data.item_icon(tech);
                                 let texture = icon_path.and_then(|path| {
@@ -3363,7 +3352,6 @@ mod tests {
                         ToolPage::Blueprints,
                         ToolOptions {
                             blueprint_fragments: true,
-                            blueprint_list_icons: false,
                         },
                     )
                     .is_none()
@@ -3398,7 +3386,6 @@ mod tests {
                 ToolPage::Blueprints,
                 ToolOptions {
                     blueprint_fragments: true,
-                    blueprint_list_icons: false,
                 },
             );
         });

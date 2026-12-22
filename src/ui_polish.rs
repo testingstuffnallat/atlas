@@ -310,6 +310,7 @@ pub const CARD_MARGIN: f32 = SPACE_MD;
 /// shown, even if the texture is missing, so row text never shifts.
 pub const ICON_SM: f32 = 36.;
 pub const ICON_MD: f32 = 42.;
+pub const ICON_LG: f32 = 48.;
 
 /// Progress-bar heights: inline meter, standard row, headline bar.
 pub const BAR_HEIGHT_SM: f32 = 8.;
@@ -1029,11 +1030,24 @@ pub fn selectable_icon_row(
         ui.allocate_exact_size(egui::vec2(width.max(0.0), height), egui::Sense::click());
     let visuals = ui.style().interact_selectable(&response, selected);
     let painter = ui.painter_at(rect);
+    // Match Food/Garden selectable cards: flat card fill when
+    // unselected, selected fill when selected, and no outline.
+    let fill = if selected {
+        SELECTED_FILL()
+    } else if response.hovered() {
+        WIDGET_HOVER_FILL()
+    } else {
+        CARD_FILL()
+    };
     painter.rect(
         rect,
-        visuals.corner_radius,
-        visuals.bg_fill,
-        visuals.bg_stroke,
+        ROW_RADIUS,
+        fill,
+        if response.has_focus() {
+            egui::Stroke::new(1_f32, ACCENT())
+        } else {
+            egui::Stroke::NONE
+        },
         egui::StrokeKind::Inside,
     );
     let mut x = rect.left() + padding.x;
@@ -3372,6 +3386,59 @@ mod tests {
             variable_visible_range(&[10.0, 30.0, 10.0], 5.0, 12.0, 52.0),
             1..3
         );
+    }
+
+    #[test]
+    fn icon_rows_match_card_fill_and_size_to_icon() {
+        let ctx = egui::Context::default();
+        crate::apply_atlas_theme(&ctx, 18.0);
+        set_list_entry_options(true, 1.0);
+        let mut heights = (0.0, 0.0, 0.0);
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(420., 300.),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    heights.0 = row_height(ui);
+                    heights.1 = selectable_icon_row(
+                        ui,
+                        false,
+                        RichText::new("Alien containment"),
+                        "Alien containment",
+                        360.,
+                        &[],
+                        0.,
+                        None,
+                    )
+                    .rect
+                    .height();
+                    heights.2 = selectable_icon_row(
+                        ui,
+                        false,
+                        RichText::new("Reefback"),
+                        "Reefback",
+                        360.,
+                        &[None],
+                        ICON_LG,
+                        Some(("840 power", GOLD())),
+                    )
+                    .rect
+                    .height();
+                });
+            },
+        );
+        assert_eq!(heights.0, heights.1, "{heights:?}");
+        assert!(heights.2 >= ICON_LG, "{heights:?}");
+        assert!(output.shapes.iter().any(|shape| matches!(
+            &shape.shape,
+            egui::Shape::Rect(rect)
+                if rect.fill == CARD_FILL() && rect.stroke == egui::Stroke::NONE
+        )));
     }
 
     #[test]

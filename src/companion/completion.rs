@@ -235,7 +235,13 @@ impl Dashboard {
         // matching groups are forced open; the closed set is untouched,
         // so clearing the search restores the previous state exactly.
         let mut expand_all = None;
-        crate::ui_polish::expand_collapse_all_enabled(ui, &mut expand_all, !searching);
+        ui.horizontal(|ui| {
+            crate::ui_polish::expand_collapse_all_enabled(ui, &mut expand_all, !searching);
+            ui.add_space(crate::ui_polish::SPACE_MD);
+            ui.colored_label(GREEN(), "Recorded");
+            ui.colored_label(GOLD(), "Marked");
+            ui.label("Remaining");
+        });
         if let Some(open) = expand_all {
             for category in categories.keys() {
                 let key = format!("{group}|{category}");
@@ -282,21 +288,16 @@ impl Dashboard {
                                     }
                                 }
                                 // Title click toggles the manual mark too.
-                                // Measured reserve (badge + Map) so the
+                                // Measured reserve (Map only) so the
                                 // title wraps instead of truncating when enabled.
-                                let badge_text = if recorded {
-                                    "Recorded"
-                                } else if row.manual {
-                                    "Marked"
-                                } else if row.obtained == Some(false) {
-                                    "Not recorded"
+                                // Status is shown by title colour and
+                                // explained once in the legend above.
+                                let reserved = if row.position.is_some() || row.tech.is_some() {
+                                    crate::ui_polish::small_button_width(ui, "Map")
+                                        + ui.spacing().item_spacing.x
                                 } else {
-                                    "Manual"
+                                    0.0
                                 };
-                                let reserved = crate::ui_polish::text_width(ui, badge_text)
-                                    + crate::ui_polish::BADGE_HORIZONTAL_PADDING
-                                    + crate::ui_polish::small_button_width(ui, "Map")
-                                    + ui.spacing().item_spacing.x * 3.0;
                                 let title_color = if recorded {
                                     GREEN()
                                 } else if row.manual {
@@ -335,12 +336,11 @@ impl Dashboard {
                                         self.status = Some(format!("Cannot save checkmarks: {e}"));
                                     }
                                 }
-                                // Bound the right-aligned controls to
-                                // the row height: an unbounded
+                                // Bound the right-aligned Map control
+                                // to the row height: an unbounded
                                 // right-to-left layout inside the
                                 // scroll area inherits the full
-                                // content height and stretches the
-                                // badge into a giant panel.
+                                // content height.
                                 let row_height = crate::ui_polish::list_label_height(
                                     ui,
                                     RichText::new(&row.title),
@@ -361,21 +361,9 @@ impl Dashboard {
                                                 position: row.position,
                                             });
                                         }
-                                        badge(
-                                            ui,
-                                            badge_text,
-                                            if recorded {
-                                                GREEN()
-                                            } else if row.manual {
-                                                GOLD()
-                                            } else {
-                                                MUTED()
-                                            },
-                                        );
                                     },
                                 );
                             });
-                            ui.add_space(4.);
                         }
                     });
                 if header.header_response.clicked() && !searching {

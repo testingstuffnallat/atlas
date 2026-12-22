@@ -1101,6 +1101,7 @@ fn image_step(width: usize, height: usize, side: usize) -> usize {
 /// Bake one layer image from the imported rasters, mirroring the
 /// desktop biome/depth colours at browser-friendly resolution.
 /// Output row 0 is north so the page can draw it unflipped.
+#[cfg(test)]
 fn bake_png(
     meta: &Metadata,
     layer: MapLayer,
@@ -2345,6 +2346,15 @@ mod tests {
             .collect();
         assert!(names.contains(&"Reference"));
         assert!(names.contains(&"No Shadows"));
+        // The page must bust the browser image cache with the shared
+        // version and poll it, or Refresh and desktop changes only
+        // appear after a page reload.
+        assert!(APP_JS.contains("&v=${version}"));
+        assert!(APP_JS.contains("setInterval(pollDepthControls, 1500)"));
+        // Picking shares the cached selection with drawing; a
+        // draw-local suppressed set here broke every map click.
+        assert!(!APP_JS.contains("suppressedObjects"));
+        assert!(APP_JS.contains("data.suppressed.has(index)"));
     }
     #[test]
     fn layer_resolution_scales_bake_step() {

@@ -870,7 +870,7 @@ impl Atlas {
                 self.update_floating_island_depth(ctx);
                 let image = if self.depth_view {
                     Some(if self.biome_map {
-                        self.maps[self.layer.index()].depth.id()
+                        self.maps[self.layer.index()].depth_texture(ctx, &self.meta)
                     } else {
                         self.maps[self.layer.index()].neutral_depth(ctx, &self.meta)
                     })

@@ -152,7 +152,6 @@ pub(crate) struct Unfinished {
     pub(crate) object_renders: bool,
     pub(crate) alien_arches: bool,
     pub(crate) blueprint_fragments: bool,
-    pub(crate) blueprint_list_icons: bool,
     pub(crate) mcp: bool,
 }
 /// Coordinates independent screens and app-wide import/preferences state.
@@ -187,7 +186,7 @@ pub(crate) struct DistributionApp {
     /// Dropping it (Stop, or closing Atlas) stops the server.
     pub(crate) web_map: Option<crate::web_map::Server>,
     pub(crate) depth_window_open: bool,
-    pub(crate) depth_rerender_at: Option<std::time::Instant>,
+    pub(crate) depth_pending: Option<maps::DepthParams>,
     pub(crate) resource_monitor: debug_resources::ResourceMonitor,
     pub(crate) screen: AppScreen,
     pub(crate) setup: setup::Setup,
@@ -219,6 +218,9 @@ pub(crate) struct InitialMap {
     atlas: Atlas,
     selected_profile: String,
     error: Option<String>,
+}
+fn depth_unapplied(applied: maps::DepthParams, pending: Option<maps::DepthParams>) -> bool {
+    pending.is_some_and(|pending| pending.sanitized() != applied.sanitized())
 }
 fn invalidate_map_load_for_data_change(
     map_changed: bool,
@@ -583,7 +585,7 @@ impl DistributionApp {
             debug_status: String::new(),
             web_map: None,
             depth_window_open: false,
-            depth_rerender_at: None,
+            depth_pending: None,
             resource_monitor: debug_resources::ResourceMonitor::new(setup::app_dir()),
             screen: initial_screen,
             setup: setup::Setup::new(error.clone()),
@@ -1308,10 +1310,6 @@ impl DistributionApp {
                             &mut self.unfinished.blueprint_fragments,
                             "Blueprint Fragments",
                         );
-                        ui.checkbox(
-                            &mut self.unfinished.blueprint_list_icons,
-                            "Blueprint List Icons",
-                        );
                         if ui
                             .checkbox(&mut self.unfinished.mcp, "AI Control (MCP)")
                             .changed()
@@ -1580,43 +1578,45 @@ impl DistributionApp {
             self.go_to_screen(screens[next]);
         }
     }
-    fn apply_depth_params(&mut self, params: maps::DepthParams) {
+    fn rerender_depth(&mut self, ctx: &egui::Context, params: maps::DepthParams) {
+        // Exactly one necessary pass: the visible layer only.
+        // Other layers and the floating-island alternate keep their
+        // old parameter stamp and rerender once when shown.
+        if let Some(atlas) = &mut self.atlas {
+            let meta = atlas.meta.clone();
+            let index = atlas.layer.index();
+            if let Some(view) = atlas.maps.get_mut(index) {
+                view.rerender_depth(ctx, &meta, params);
+            }
+        }
+    }
+    /// Manual Refresh is the only desktop path that applies pending
+    /// depth edits, persists them, syncs shared state and rerenders.
+    fn apply_depth_params(&mut self, ctx: &egui::Context, params: maps::DepthParams) {
         let params = params.sanitized();
-        if self.debug.depth != params {
+        let changed = self.debug.depth != params;
+        if changed {
             self.debug.depth = params;
             self.debug.save(&setup::app_dir());
         }
-        if maps::set_depth_params(params) {
-            // Debounce slider drags: rebuilding every layer texture
-            // on each intermediate value would stall the map.
-            self.depth_rerender_at =
-                Some(std::time::Instant::now() + std::time::Duration::from_millis(150));
+        let shared_changed = maps::set_depth_params(params);
+        self.depth_pending = Some(params);
+        if changed || shared_changed {
+            self.rerender_depth(ctx, params);
         }
     }
     fn sync_depth_params(&mut self, ctx: &egui::Context) {
-        // Web edits write the same shared state.
+        // Web Refresh writes the same shared state. Adopt it once,
+        // preserving any separate unapplied desktop edits.
         let shared = maps::depth_params();
         if shared != self.debug.depth {
+            let previous = self.debug.depth;
             self.debug.depth = shared;
             self.debug.save(&setup::app_dir());
-            self.depth_rerender_at =
-                Some(std::time::Instant::now() + std::time::Duration::from_millis(150));
-        }
-        if let Some(at) = self.depth_rerender_at {
-            if std::time::Instant::now() >= at {
-                self.depth_rerender_at = None;
-                if let Some(atlas) = &mut self.atlas {
-                    let meta = atlas.meta.clone();
-                    for view in &mut atlas.maps {
-                        view.rerender_depth(ctx, &meta, shared);
-                    }
-                    if let Some(view) = &mut atlas.alternate_surface {
-                        view.rerender_depth(ctx, &meta, shared);
-                    }
-                }
-            } else {
-                ctx.request_repaint_after(at - std::time::Instant::now());
+            if self.depth_pending.is_none_or(|pending| pending == previous) {
+                self.depth_pending = Some(shared);
             }
+            self.rerender_depth(ctx, shared);
         }
     }
     fn depth_debug_window(&mut self, ctx: &egui::Context) {
@@ -1624,8 +1624,9 @@ impl DistributionApp {
             return;
         }
         let mut open = true;
-        let mut params = self.debug.depth;
+        let mut params = self.depth_pending.unwrap_or(self.debug.depth);
         let mut changed = false;
+        let mut refresh = false;
         egui::Window::new("Depth Map Settings")
             .open(&mut open)
             .resizable(true)
@@ -1648,6 +1649,20 @@ impl DistributionApp {
                     }
                 });
                 ui.label(format!("Preset, {}", params.preset().label()));
+                ui.horizontal(|ui| {
+                    let unapplied = depth_unapplied(self.debug.depth, Some(params));
+                    if ui
+                        .add_enabled(unapplied, egui::Button::new("Refresh"))
+                        .clicked()
+                    {
+                        refresh = true;
+                    }
+                    ui.label(if unapplied {
+                        "Unapplied changes"
+                    } else {
+                        "Applied"
+                    });
+                });
                 ui.separator();
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
@@ -1744,7 +1759,12 @@ impl DistributionApp {
             });
         self.depth_window_open = open;
         if changed {
-            self.apply_depth_params(params);
+            // Sliders, checkboxes and presets edit pending values
+            // only. Nothing rerenders until Refresh is clicked.
+            self.depth_pending = Some(params.sanitized());
+        }
+        if refresh {
+            self.apply_depth_params(ctx, params);
         }
     }
     pub(crate) fn tabs(&mut self, ctx: &egui::Context, gl: Option<&eframe::glow::Context>) {
@@ -2107,7 +2127,6 @@ impl eframe::App for DistributionApp {
                         },
                         planning::ToolOptions {
                             blueprint_fragments: self.unfinished.blueprint_fragments,
-                            blueprint_list_icons: self.unfinished.blueprint_list_icons,
                         },
                     ) {
                         match action {
@@ -2448,6 +2467,15 @@ mod game_parity_tests {
         assert_eq!(view.biome_step, 1);
         assert_eq!(view.zoom, 1.0);
         assert_eq!(view.center, [0.0, 0.0]);
+    }
+    #[test]
+    fn depth_edits_stay_pending_until_refresh() {
+        let applied = maps::DepthParams::default();
+        assert!(!depth_unapplied(applied, None));
+        assert!(!depth_unapplied(applied, Some(applied)));
+        let mut pending = applied;
+        pending.ambient_fill += 0.01;
+        assert!(depth_unapplied(applied, Some(pending)));
     }
     #[test]
     fn collapsing_headers_have_no_indent_guide_line() {

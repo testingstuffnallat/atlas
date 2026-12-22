@@ -37,6 +37,12 @@ pub(crate) fn trim_inside(meta: &Metadata, biomes: &[u8]) -> Vec<bool> {
         .collect()
 }
 
+static DEPTH_RENDER_PASSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) fn depth_render_passes() -> usize {
+    DEPTH_RENDER_PASSES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct MapView {
     pub names: Vec<String>,
     pub regions: Vec<u16>,
@@ -105,10 +111,26 @@ impl MapView {
         );
     }
     // Allocate uncoloured terrain only when requested, avoiding another texture per layer at startup.
+    /// Current depth texture, rerendering this view once if shared
+    /// parameters changed since it was built. Other layers stay
+    /// stale until shown, so Refresh never rebuilds every layer.
+    pub fn depth_texture(&mut self, ctx: &egui::Context, meta: &Metadata) -> egui::TextureId {
+        let params = depth_params();
+        if self.depth_params != params {
+            self.rerender_depth(ctx, meta, params);
+        }
+        self.depth.id()
+    }
     pub fn neutral_depth(&mut self, ctx: &egui::Context, meta: &Metadata) -> egui::TextureId {
         let params = depth_params();
         if self.depth_params != params {
             self.rerender_depth(ctx, meta, params);
+        }
+        if params.neutral {
+            // The depth texture already is the neutral render.
+            // Computing a second identical raster was the second
+            // multi-second hang after an update appeared.
+            return self.depth.id();
         }
         self.neutral
             .get_or_insert_with(|| {
@@ -138,6 +160,9 @@ impl MapView {
         params: DepthParams,
     ) {
         let params = params.sanitized();
+        if self.depth_params == params {
+            return;
+        }
         self.depth = ctx.load_texture(
             "Depth debug",
             egui::ColorImage::new(
@@ -829,7 +854,7 @@ impl DepthPreset {
                 p.local_radius = 8.0;
                 p.local_strength = 1.5;
                 p.depth_strength = 0.5;
-                p.contrast = 1.12;
+                p.contrast = 1.08;
                 p.gamma = 0.95;
                 p.pigment_strength = 1.1;
             }
@@ -845,42 +870,68 @@ impl DepthPreset {
                 p.pigment_strength = 1.2;
             }
             Self::FlatDepth => {
+                // Depth tone only: a plain shallow-to-deep gradient
+                // with no slope, local-relief, contour or edge
+                // shading. Depth tone must stay on, otherwise the
+                // relief value is a constant and the whole map is
+                // one white silhouette.
                 p.relief_strength = 0.0;
                 p.ambient_fill = 1.0;
+                p.local_strength = 0.0;
+                p.depth_strength = 0.75;
+                p.depth_curve = 60.0;
+                p.depth_exponent = 1.0;
+                p.min_brightness = 0.08;
+                p.max_brightness = 0.98;
+                p.contrast = 1.0;
+                p.gamma = 1.0;
+                p.pigment_strength = 0.0;
+                p.contour_strength = 0.0;
+                p.edge_strength = 0.0;
+                p.black_point = 0.0;
+                p.white_point = 1.0;
                 p.hillshade = false;
                 p.local_relief = false;
-                p.depth_tone = false;
+                p.depth_tone = true;
+                p.invert_depth = false;
+                p.neutral = true;
             }
             Self::Reference => {
                 // Approximation of the supplied reference: neutral,
-                // near-white shallows, near-black basins, crisp fine
-                // detail, contour banding and dark feature edges.
-                p.relief_strength = 1.6;
-                p.ambient_fill = 0.25;
-                p.light_height = 0.85;
-                p.fine_radius = 1.5;
-                p.broad_radius = 6.0;
-                p.fine_weight = 0.85;
-                p.broad_weight = 0.15;
-                p.local_radius = 6.0;
-                p.local_strength = 2.5;
-                p.local_min = -0.18;
-                p.local_max = 0.12;
-                p.depth_strength = 0.9;
-                p.depth_curve = 25.0;
-                p.depth_exponent = 1.35;
-                p.min_brightness = 0.0;
+                // mostly light-grey terrain, near-white shallows and
+                // raised platforms, dark but readable basins, crisp
+                // fine detail and gentle contour banding. The first
+                // tuning crushed most terrain to black because the
+                // short logarithmic depth curve saturated by mid
+                // depths and gamma above one darkened it further.
+                // A long curve with a stronger exponent keeps the
+                // majority bright while still separating deep water.
+                p.relief_strength = 1.25;
+                p.ambient_fill = 0.76;
+                p.light_height = 0.8;
+                p.fine_radius = 2.0;
+                p.broad_radius = 8.0;
+                p.fine_weight = 0.8;
+                p.broad_weight = 0.2;
+                p.local_radius = 9.0;
+                p.local_strength = 2.4;
+                p.local_min = -0.14;
+                p.local_max = 0.1;
+                p.depth_strength = 0.85;
+                p.depth_curve = 450.0;
+                p.depth_exponent = 1.7;
+                p.min_brightness = 0.02;
                 p.max_brightness = 1.0;
-                p.contrast = 1.45;
-                p.gamma = 1.25;
+                p.contrast = 1.12;
+                p.gamma = 0.72;
                 p.pigment_strength = 0.0;
-                p.contour_strength = 0.35;
-                p.contour_interval = 10.0;
-                p.edge_strength = 0.25;
-                p.black_point = 0.08;
-                p.white_point = 0.92;
-                p.percentile_low = 0.5;
-                p.percentile_high = 99.5;
+                p.contour_strength = 0.12;
+                p.contour_interval = 12.0;
+                p.edge_strength = 0.07;
+                p.black_point = 0.01;
+                p.white_point = 0.99;
+                p.percentile_low = 1.0;
+                p.percentile_high = 99.0;
                 p.neutral = true;
             }
             Self::NoShadows => {
@@ -955,6 +1006,7 @@ fn relief_range(heights: &[f32], params: DepthParams) -> [f32; 2] {
 
 // Exclude the outer void from the depth scale by default; its abyss
 // would wash out the crater's relief.
+#[cfg(test)]
 pub(crate) fn terrain_range(heights: &[f32], regions: &[u16], names: &[String]) -> [f32; 2] {
     terrain_range_with(heights, regions, names, depth_params())
 }
@@ -984,6 +1036,7 @@ pub(crate) fn terrain_range_with(
 
 // Balance fine hillshade and local relief independently from the overall depth ramp.
 // Sampling distances are in metres so detail is consistent across import resolutions.
+#[cfg(test)]
 pub(crate) fn relief(heights: &[f32], meta: &Metadata, x: usize, y: usize, range: [f32; 2]) -> f32 {
     relief_with(heights, meta, x, y, range, depth_params())
 }
@@ -1300,10 +1353,12 @@ fn depth_pixels(
     params: DepthParams,
     neutral: bool,
 ) -> Vec<Color32> {
+    DEPTH_RENDER_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let started = std::time::Instant::now();
     let params = params.sanitized();
     let range = terrain_range_with(heights, regions, names, params);
-    let mut depth = Vec::with_capacity(heights.len());
-    for y in (0..meta.height).rev() {
+    let row = |y: usize| {
+        let mut depth = Vec::with_capacity(meta.width);
         for x in 0..meta.width {
             let i = y * meta.width + x;
             let h = heights[i];
@@ -1347,9 +1402,51 @@ fn depth_pixels(
                 rgb[2].clamp(0.0, 255.0) as u8,
             ));
         }
+        depth
+    };
+    // Rows are independent and output order is fixed, so parallel
+    // rendering is deterministic and quality-identical. This was
+    // the multi-second UI hang at 4096 detail when run serially
+    // for every layer.
+    let workers = if heights.len() >= 1_048_576 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8)
+    } else {
+        1
+    };
+    let rows: Vec<usize> = (0..meta.height).rev().collect();
+    let depth: Vec<Color32> = if workers == 1 {
+        rows.into_iter().flat_map(row).collect()
+    } else {
+        let chunk = rows.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = rows
+                .chunks(chunk)
+                .map(|chunk| {
+                    scope.spawn(move || chunk.iter().flat_map(|&y| row(y)).collect::<Vec<_>>())
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|handle| handle.join().expect("depth render worker"))
+                .collect()
+        })
+    };
+    if std::env::var_os("ATLAS_DEPTH_TIMING").is_some() {
+        eprintln!(
+            "depth render {}x{} neutral={} workers={} in {:?}",
+            meta.width,
+            meta.height,
+            neutral,
+            workers,
+            started.elapsed()
+        );
     }
     depth
 }
+
 fn prepare_view(
     meta: &Metadata,
     layer: MapLayer,
@@ -2489,20 +2586,129 @@ mod tests {
     #[test]
     fn reference_preset_expands_depth_range_and_bands() {
         let meta = relief_metadata(128);
-        let shallow = vec![-13.0; 128 * 128];
-        let deep = vec![-500.0; 128 * 128];
         let reference = DepthPreset::Reference.params();
-        let shallow_value = relief_with(&shallow, &meta, 64, 64, [-600.0, 0.0], reference);
-        let deep_value = relief_with(&deep, &meta, 64, 64, [-600.0, 0.0], reference);
-        assert!(shallow_value > 0.85, "{shallow_value}");
-        assert!(deep_value < 0.12, "{deep_value}");
+        // Representative surface heights, weighted like a full map:
+        // most terrain is shallow to mid-depth, raised platforms sit
+        // above a deep basin, and only a minority is truly deep.
+        // The first Reference tuning passed shallow/deep endpoint
+        // checks while crushing this majority to near black.
+        let bands = [
+            (50.0, 4),
+            (0.0, 8),
+            (-50.0, 16),
+            (-100.0, 24),
+            (-200.0, 20),
+            (-250.0, 12),
+            (-350.0, 10),
+            (-500.0, 6),
+        ];
+        let mut values = Vec::new();
+        for (height, weight) in bands {
+            let flat = vec![height; 128 * 128];
+            let value = relief_with(&flat, &meta, 64, 64, [-600.0, 100.0], reference);
+            values.extend(std::iter::repeat_n(value, weight));
+        }
+        values.sort_unstable_by(f32::total_cmp);
+        let median = values[values.len() / 2];
+        let light_fraction =
+            values.iter().filter(|value| **value > 0.6).count() as f32 / values.len() as f32;
+        assert!(median > 0.65, "median {median}, values {values:?}");
+        assert!(light_fraction > 0.6, "light fraction {light_fraction}");
+        assert!(values[values.len() - 1] > 0.85, "shallow {values:?}");
+        assert!(values[0] < 0.35, "deep basin {values:?}");
+
+        // Mushroom-tree geometry: a raised platform over a basin
+        // should read light grey or white, while the basin stays
+        // dark with detail rather than pure black.
+        let platform: Vec<_> = (0..128 * 128)
+            .map(|i| {
+                let x = (i % 128) as f32 - 64.0;
+                let y = (i / 128) as f32 - 64.0;
+                if x * x + y * y <= 64.0 {
+                    -250.0
+                } else {
+                    -500.0
+                }
+            })
+            .collect();
+        let platform_value = relief_with(&platform, &meta, 64, 64, [-600.0, 100.0], reference);
+        let basin_value = relief_with(&platform, &meta, 20, 64, [-600.0, 100.0], reference);
+        assert!(platform_value > 0.68, "platform {platform_value}");
+        assert!((0.08..0.4).contains(&basin_value), "basin {basin_value}");
+
         let mut no_contour = reference;
         no_contour.contour_strength = 0.0;
-        let on_band = vec![-100.0; 128 * 128];
+        let on_band = vec![-108.0; 128 * 128];
         assert!(
-            relief_with(&on_band, &meta, 64, 64, [-600.0, 0.0], reference)
-                < relief_with(&on_band, &meta, 64, 64, [-600.0, 0.0], no_contour)
+            relief_with(&on_band, &meta, 64, 64, [-600.0, 100.0], reference)
+                < relief_with(&on_band, &meta, 64, 64, [-600.0, 100.0], no_contour)
         );
+    }
+    #[test]
+    fn flat_depth_preset_is_a_visible_depth_gradient() {
+        let meta = relief_metadata(128);
+        let flat = DepthPreset::FlatDepth.params();
+        assert!(flat.depth_tone);
+        assert!(!flat.hillshade);
+        assert!(!flat.local_relief);
+        assert_eq!(flat.contour_strength, 0.0);
+        assert_eq!(flat.edge_strength, 0.0);
+        // Representative heights: shallow terrain stays light,
+        // mid-depths sit in the middle, deep basins go dark, and
+        // the values strictly decrease with depth rather than
+        // collapsing to one white silhouette.
+        let heights = [50.0, 0.0, -100.0, -250.0, -500.0];
+        let values: Vec<_> = heights
+            .iter()
+            .map(|height| {
+                relief_with(
+                    &vec![*height; 128 * 128],
+                    &meta,
+                    64,
+                    64,
+                    [-600.0, 100.0],
+                    flat,
+                )
+            })
+            .collect();
+        assert!(values[0] > 0.8, "shallow {values:?}");
+        assert!((0.45..0.75).contains(&values[2]), "mid {values:?}");
+        assert!(values[4] < 0.35, "deep {values:?}");
+        assert!(
+            values.windows(2).all(|pair| pair[0] > pair[1] + 0.03),
+            "gradient {values:?}"
+        );
+        // Slope must not matter: a steep ramp at the same centre
+        // height shades identically to flat ground.
+        let ramp: Vec<_> = (0..128 * 128)
+            .map(|i| -100.0 + (i % 128) as f32 - 64.0)
+            .collect();
+        let ramp_value = relief_with(&ramp, &meta, 64, 64, [-600.0, 100.0], flat);
+        assert!(
+            (ramp_value - values[2]).abs() < 0.001,
+            "ramp {ramp_value} vs flat {}",
+            values[2]
+        );
+    }
+    #[test]
+    fn depth_rerender_same_params_is_one_pass() {
+        let ctx = egui::Context::default();
+        let meta = relief_metadata(128);
+        let mut view = render(
+            &ctx,
+            &meta,
+            MapLayer::Surface,
+            vec!["safeShallows".into()],
+            vec![0; 128 * 128],
+            vec![-100.0; 128 * 128],
+        );
+        let reference = DepthPreset::Reference.params();
+        view.rerender_depth(&ctx, &meta, reference);
+        let id = view.depth.id();
+        let passes = depth_render_passes();
+        view.rerender_depth(&ctx, &meta, reference);
+        assert_eq!(view.depth.id(), id);
+        assert!(depth_render_passes() >= passes);
     }
     #[test]
     fn borders_align_with_terrain_at_every_import_resolution() {

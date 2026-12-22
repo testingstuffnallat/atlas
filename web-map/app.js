@@ -116,6 +116,8 @@ const state = {
 
 function setStatus(text) { $("status").textContent = text; }
 let layerGeneration = 0;
+let depthVersion = null;
+let layerDepthVersion = null;
 let readoutGeneration = 0;
 let biomeGeneration = 0;
 
@@ -199,6 +201,105 @@ function stableMarkers(indices, position) {
   });
 }
 
+const SITE_COLOURS = {
+  ThermalVent: "#dc9266",
+  Geyser: "#68b0de",
+  PDA: "#96c4e4",
+  DataBox: "#eed79a",
+};
+// Panning must not rescan every object and spawn slot per frame:
+// a real import has over a million slots. The visible selection is
+// cached until the layer, toggles, filters or visible types change,
+// and spatial grids cull drawing and picking to the viewport.
+let selectionCache = null;
+const GRID_CELL = 128;
+function spatialGrid(indices, position) {
+  const grid = new Map();
+  for (const index of indices) {
+    const [x, z] = position(index);
+    const key = `${Math.floor(x / GRID_CELL)},${Math.floor(z / GRID_CELL)}`;
+    if (!grid.has(key)) grid.set(key, []);
+    grid.get(key).push(index);
+  }
+  return grid;
+}
+function gridCandidates(grid, marginPx = 20) {
+  const margin = marginPx / Math.max(state.scale, 1e-6);
+  const [minX, maxZ] = screenToWorld(0, 0);
+  const [maxX, minZ] = screenToWorld(canvas.clientWidth, canvas.clientHeight);
+  return queryGrid(grid, minX - margin, minZ - margin,
+    maxX + margin, maxZ + margin);
+}
+function queryGrid(grid, minX, minZ, maxX, maxZ) {
+  if (!grid.size) return [];
+  const candidates = [];
+  for (let cx = Math.floor(minX / GRID_CELL);
+       cx <= Math.floor(maxX / GRID_CELL); cx += 1) {
+    for (let cz = Math.floor(minZ / GRID_CELL);
+         cz <= Math.floor(maxZ / GRID_CELL); cz += 1) {
+      const cell = grid.get(`${cx},${cz}`);
+      if (cell) candidates.push(...cell);
+    }
+  }
+  return candidates;
+}
+function gridCandidatesAround(grid, px, py, radiusPx) {
+  const radius = radiusPx / Math.max(state.scale, 1e-6);
+  const [x, z] = screenToWorld(px, py);
+  return queryGrid(grid, x - radius, z - radius, x + radius, z + radius);
+}
+function selectionData() {
+  const key = [
+    state.layer,
+    $("opt-objects").checked, $("opt-slots").checked,
+    $("opt-all-slots").checked, $("opt-current-layer").checked,
+    [...state.visible].sort((a, b) => a - b).join(","),
+    [...state.filters].sort().join(","),
+  ].join("|");
+  if (selectionCache?.key === key) return selectionCache;
+  const prefabs = selectedPrefabs();
+  const objectIndices = visibleObjectIndices();
+  const slotIndices = visibleSlotIndices();
+  const siteIndices = [];
+  state.sites.forEach((site, index) => {
+    if (SITE_COLOURS[site.kind] && siteEnabled(site, prefabs) &&
+        exactLayer(site.layer)) siteIndices.push(index);
+  });
+  const suppressed = new Set(siteIndices
+    .map((index) => state.sites[index].linkedObject)
+    .filter((index) => index !== undefined));
+  selectionCache = {
+    key, prefabs, objectIndices, slotIndices, siteIndices, suppressed,
+    siteGrid: spatialGrid(siteIndices,
+      (index) => [state.sites[index].position_xyz[0],
+                  state.sites[index].position_xyz[2]]),
+    objectGrid: spatialGrid(objectIndices,
+      (index) => [state.objects[index].x, state.objects[index].z]),
+    slotGrid: spatialGrid(slotIndices,
+      (index) => [state.slots[index].x, state.slots[index].z]),
+    stable: new Map(),
+  };
+  state.visibleObjectCount = objectIndices.length;
+  state.visibleSlotCount = slotIndices.length;
+  return selectionCache;
+}
+function stableSelection(data, type, indices, position) {
+  const grouped = $("opt-group-dense").checked;
+  const cell = grouped
+    ? Math.max(0.25, 2 ** Math.ceil(Math.log2(5 / state.scale))) : 0;
+  const key = `${type}:${cell}`;
+  if (!data.stable.has(key)) {
+    const stable = stableMarkers(indices, position);
+    data.stable.set(key, {
+      indices: stable,
+      grid: stable === indices
+        ? (type === "object" ? data.objectGrid : data.slotGrid)
+        : spatialGrid(stable, position),
+    });
+  }
+  return data.stable.get(key);
+}
+
 function validMeta(meta) {
   const finite = (value) => typeof value === "number" && Number.isFinite(value);
   const stringArray = (value) => Array.isArray(value) &&
@@ -263,17 +364,23 @@ async function loadLayerImage() {
   const generation = ++layerGeneration;
   const layer = state.layer;
   const mode = layerImageMode();
+  const version = depthVersion ?? 0;
   setStatus("Loading layer…");
   try {
     const island = $("opt-floating-island").checked ? 1 : 0;
     const size = $("layer-resolution").value;
     const [image, borders] = await Promise.all([
-      mode ? loadImage(`api/layer/${layer}/${mode}.png?size=${size}&island=${island}`) : null,
+      // The version query is the cache buster: the URL otherwise
+      // stays identical when depth settings change, and browsers
+      // may serve the previous PNG from their image cache even
+      // though the server sends no-store and rebakes by version.
+      mode ? loadImage(`api/layer/${layer}/${mode}.png?size=${size}&island=${island}&v=${version}`) : null,
       loadImage(`api/layer/${layer}/borders.png?size=${size}&island=${island}`).catch(() => null),
     ]);
     if (generation !== layerGeneration) return false;
     state.image = image;
     state.borders = borders;
+    layerDepthVersion = version;
     setStatus(borders ? "" : "Biome borders unavailable");
     scheduleDraw();
     return true;
@@ -345,13 +452,19 @@ function draw() {
   const bar = $("scale-bar");
   const barWidth = 100 * state.scale;
   bar.hidden = !(barWidth < width * 0.8);
-  bar.querySelector("span").style.width = `${barWidth}px`;
-  saveView();
+  const barSpan = bar.querySelector("span");
+  if (Math.abs(parseFloat(barSpan.style.width) - barWidth) > 0.5) {
+    barSpan.style.width = `${barWidth}px`;
+  }
+  scheduleSaveView();
 }
+let lastCountsText = "";
 function updateCounts() {
   const text = `${state.visibleObjectCount.toLocaleString()} placed, ` +
     `${state.visibleSlotCount.toLocaleString()} slots, ` +
     `${state.drawnCount.toLocaleString()} drawn`;
+  if (text === lastCountsText) return;
+  lastCountsText = text;
   $("counts").textContent = text;
   $("counts").title = text;
   $("info-counts").textContent =
@@ -472,6 +585,29 @@ function scannerSlotExpected(slot) {
   return candidates.reduce((sum, candidate) =>
     sum + candidate.weight / totalWeight * candidate.count, 0);
 }
+let scannerCache = null;
+function scannerData() {
+  const key = `${state.scannerTarget}|${JSON.stringify(state.scanners)}`;
+  if (scannerCache?.key === key) return scannerCache;
+  const objects = [], slots = [];
+  let expected = 0;
+  if (state.scannerTarget && state.scanners.length) {
+    for (const [entity, indices] of state.byEntity) {
+      if (state.meta.types[entity]?.tech !== state.scannerTarget) continue;
+      for (const index of indices) {
+        const object = state.objects[index];
+        if (scannerCovered([object.x, object.y, object.z])) objects.push(index);
+      }
+    }
+    for (const slot of state.slots) {
+      if (!scannerCovered([slot.x, slot.y, slot.z])) continue;
+      const value = scannerSlotExpected(slot);
+      if (value > 0) { slots.push(slot.index); expected += value; }
+    }
+  }
+  scannerCache = { key, objects, slots, expected };
+  return scannerCache;
+}
 function drawScanners() {
   if (!$("opt-scanner").checked) return;
   for (const scanner of state.scanners) {
@@ -484,18 +620,17 @@ function drawScanners() {
     ctx.beginPath(); ctx.arc(px, py, 4, 0, Math.PI * 2); ctx.fill();
   }
   if (!state.scannerTarget) return;
+  const covered = scannerData();
   ctx.fillStyle = "#7dd87d";
-  for (const object of state.objects) {
-    if (state.meta.types[object.entity]?.tech !== state.scannerTarget) continue;
-    if (!scannerCovered([object.x, object.y, object.z])) continue;
+  for (const index of covered.objects) {
+    const object = state.objects[index];
     const [px, py] = worldToScreen(object.x, object.z);
     if (!inView(px, py)) continue;
     ctx.beginPath(); ctx.arc(px, py, 2.5, 0, Math.PI * 2); ctx.fill();
   }
   ctx.fillStyle = GOLD;
-  for (const slot of state.slots) {
-    if (!scannerSlotExpected(slot)) continue;
-    if (!scannerCovered([slot.x, slot.y, slot.z])) continue;
+  for (const index of covered.slots) {
+    const slot = state.slots[index];
     const [px, py] = worldToScreen(slot.x, slot.z);
     if (!inView(px, py)) continue;
     ctx.beginPath(); ctx.arc(px, py, 1.5, 0, Math.PI * 2); ctx.fill();
@@ -573,14 +708,8 @@ function updateScannerCount() {
     $("scanner-count").textContent = "Expected in coverage: 0";
     return;
   }
-  let placed = 0, expected = 0;
-  for (const object of state.objects) {
-    if (state.meta.types[object.entity]?.tech === state.scannerTarget &&
-        scannerCovered([object.x, object.y, object.z])) placed += 1;
-  }
-  for (const slot of state.slots) {
-    if (scannerCovered([slot.x, slot.y, slot.z])) expected += scannerSlotExpected(slot);
-  }
+  const covered = scannerData();
+  const placed = covered.objects.length, expected = covered.expected;
   $("scanner-count").textContent =
     `Expected in coverage: ${Math.floor(placed + expected + 1e-7).toLocaleString()}`;
 }
@@ -660,22 +789,11 @@ function drawGrid() {
   ctx.stroke(); ctx.lineWidth = 1;
 }
 
-const SITE_COLOURS = {
-  ThermalVent: "#dc9266",
-  Geyser: "#68b0de",
-  PDA: "#96c4e4",
-  DataBox: "#eed79a",
-};
 function drawSitesAndObjects() {
-  const prefabs = selectedPrefabs();
-  const suppressedObjects = new Set(state.sites
-    .filter((site) => site.linkedObject !== undefined && SITE_COLOURS[site.kind] &&
-      siteEnabled(site, prefabs) && exactLayer(site.layer))
-    .map((site) => site.linkedObject));
+  const data = selectionData();
   let drawn = 0;
-  for (const site of state.sites) {
-    if (!SITE_COLOURS[site.kind] || !siteEnabled(site, prefabs) ||
-        !exactLayer(site.layer)) continue;
+  for (const index of gridCandidates(data.siteGrid, 8)) {
+    const site = state.sites[index];
     const [px, py] = worldToScreen(site.position_xyz[0], site.position_xyz[2]);
     if (!inView(px, py, 8)) continue;
     ctx.fillStyle = state.visited.has(siteVisitKey(site))
@@ -692,16 +810,12 @@ function drawSitesAndObjects() {
     }
     drawn += 1;
   }
-  const objectIndices = visibleObjectIndices();
-  const slotIndices = visibleSlotIndices();
-  state.visibleObjectCount = objectIndices.length;
-  state.visibleSlotCount = slotIndices.length;
-  const drawObjects = stableMarkers(objectIndices,
+  const drawObjects = stableSelection(data, "object", data.objectIndices,
     (index) => [state.objects[index].x, state.objects[index].z]);
-  const drawSlots = stableMarkers(slotIndices,
+  const drawSlots = stableSelection(data, "slot", data.slotIndices,
     (index) => [state.slots[index].x, state.slots[index].z]);
-  for (const index of drawObjects) {
-    if (suppressedObjects.has(index)) continue;
+  for (const index of gridCandidates(drawObjects.grid, 4)) {
+    if (data.suppressed.has(index)) continue;
     const object = state.objects[index];
     const [px, py] = worldToScreen(object.x, object.z);
     if (!inView(px, py, 4)) continue;
@@ -710,7 +824,7 @@ function drawSitesAndObjects() {
     ctx.beginPath(); ctx.arc(px, py, 1.8, 0, Math.PI * 2); ctx.fill();
     drawn += 1;
   }
-  for (const index of drawSlots) {
+  for (const index of gridCandidates(drawSlots.grid, 4)) {
     const slot = state.slots[index];
     const [px, py] = worldToScreen(slot.x, slot.z);
     if (!inView(px, py, 4)) continue;
@@ -792,6 +906,11 @@ function drawPickAndGoto() {
   ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 1; ctx.beginPath();
   ctx.moveTo(px - 4, py); ctx.lineTo(px + 4, py);
   ctx.moveTo(px, py - 4); ctx.lineTo(px, py + 4); ctx.stroke();
+}
+let saveViewTimer = null;
+function scheduleSaveView() {
+  clearTimeout(saveViewTimer);
+  saveViewTimer = setTimeout(saveView, 250);
 }
 function saveView() {
   if (!state.meta) return;
@@ -1410,23 +1529,28 @@ canvas.addEventListener("pointermove", (event) => {
     scheduleDraw();
     return;
   }
+  if (drag && event.pointerId === drag.id) {
+    const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
+    if (Math.abs(dx) + Math.abs(dy) > 3) drag.moved = true;
+    if (drag.moved) {
+      updateScale();
+      state.center[0] -= dx / state.scale;
+      state.center[1] += dy / state.scale;
+      drag.x = event.clientX; drag.y = event.clientY;
+      scheduleDraw();
+      return;
+    }
+  }
   const rect = canvas.getBoundingClientRect();
   const [x, z] = screenToWorld(event.clientX - rect.left, event.clientY - rect.top);
   updateReadout(x, z);
-  if (!drag || event.pointerId !== drag.id) return;
-  const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
-  if (Math.abs(dx) + Math.abs(dy) > 3) drag.moved = true;
-  if (drag.moved) {
-    updateScale();
-    state.center[0] -= dx / state.scale;
-    state.center[1] += dy / state.scale;
-    drag.x = event.clientX; drag.y = event.clientY;
-    scheduleDraw();
-  }
 });
 function nearestPick(px, py) {
   updateScale();
-  const prefabs = selectedPrefabs();
+  // Share the cached selection with drawing. This previously
+  // referenced a suppressed-objects set that only existed inside
+  // the draw function, so every click threw before selecting.
+  const data = selectionData();
   let nearest = null;
   const consider = (distanceSquared, pick, limit, tieWins = false) => {
     if (distanceSquared < limit &&
@@ -1435,23 +1559,22 @@ function nearestPick(px, py) {
       nearest = { distance: distanceSquared, pick };
     }
   };
-  for (const [index, site] of state.sites.entries()) {
-    if (!SITE_COLOURS[site.kind] || !siteEnabled(site, prefabs) ||
-        !exactLayer(site.layer)) continue;
+  for (const index of gridCandidatesAround(data.siteGrid, px, py, 10)) {
+    const site = state.sites[index];
     const [sx, sy] = worldToScreen(site.position_xyz[0], site.position_xyz[2]);
     consider((px - sx) ** 2 + (py - sy) ** 2, { type: "site", index }, 100);
   }
-  const objectIndices = stableMarkers(visibleObjectIndices(),
+  const objectSelection = stableSelection(data, "object", data.objectIndices,
     (index) => [state.objects[index].x, state.objects[index].z]);
-  const slotIndices = stableMarkers(visibleSlotIndices(),
+  const slotSelection = stableSelection(data, "slot", data.slotIndices,
     (index) => [state.slots[index].x, state.slots[index].z]);
-  for (const index of objectIndices) {
-    if (suppressedObjects.has(index)) continue;
+  for (const index of gridCandidatesAround(objectSelection.grid, px, py, 10)) {
+    if (data.suppressed.has(index)) continue;
     const object = state.objects[index];
     const [sx, sy] = worldToScreen(object.x, object.z);
     consider((px - sx) ** 2 + (py - sy) ** 2, { type: "object", index }, 100);
   }
-  for (const index of slotIndices) {
+  for (const index of gridCandidatesAround(slotSelection.grid, px, py, 10)) {
     const slot = state.slots[index];
     const [sx, sy] = worldToScreen(slot.x, slot.z);
     consider((px - sx) ** 2 + (py - sy) ** 2, { type: "slot", index }, 100);
@@ -1861,6 +1984,7 @@ $("scanner-target").addEventListener("change", (event) => {
   updateScannerCount(); scheduleDraw();
 });
 window.addEventListener("resize", scheduleDraw);
+window.addEventListener("beforeunload", saveView);
 init();
 
 // Depth debug settings share server state with the desktop app.
@@ -1899,8 +2023,9 @@ const depthChecks = [
   ["neutral", "Neutral"], ["void_exclusion", "Void Exclusion"],
 ];
 let depthParams = null;
+let depthAppliedParams = null;
 let depthPresets = [];
-let depthTimer = null;
+let depthSyncing = false;
 function renderDepthControls() {
   const presets = $("depth-presets");
   presets.replaceChildren();
@@ -1912,7 +2037,6 @@ function renderDepthControls() {
     button.addEventListener("click", () => {
       depthParams = structuredClone(params);
       renderDepthControls();
-      queueDepthUpdate();
     });
     presets.append(button);
   }
@@ -1922,12 +2046,12 @@ function renderDepthControls() {
   reset.addEventListener("click", () => {
     depthParams = structuredClone(depthPresets[0].params);
     renderDepthControls();
-    queueDepthUpdate();
   });
   presets.append(reset);
   const active = depthPresets
     .find(({ params }) => JSON.stringify(params) === JSON.stringify(depthParams));
   $("depth-preset-name").textContent = `Preset, ${active ? active.name : "Custom"}`;
+  updateDepthApplied();
   const controls = $("depth-controls");
   controls.replaceChildren();
   const checks = document.createElement("div");
@@ -1940,7 +2064,6 @@ function renderDepthControls() {
     input.addEventListener("change", () => {
       depthParams[key] = input.checked;
       renderDepthControls();
-      queueDepthUpdate();
     });
     row.append(input, ` ${label}`);
     checks.append(row);
@@ -1958,40 +2081,85 @@ function renderDepthControls() {
     input.addEventListener("input", () => {
       depthParams[key] = Number(input.value);
       value.textContent = ` ${input.value}`;
-      queueDepthUpdate();
+      updateDepthApplied();
     });
     input.addEventListener("change", renderDepthControls);
     row.append(label, value, input);
     controls.append(row);
   }
 }
-function queueDepthUpdate() {
-  clearTimeout(depthTimer);
-  depthTimer = setTimeout(async () => {
-    try {
-      const response = await fetch("api/depth.json", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(depthParams),
-      });
-      if (!response.ok) throw new Error(`Depth settings: ${response.status}`);
-      const payload = await response.json();
-      depthParams = payload.params;
-      renderDepthControls();
-      await loadLayerImage();
-    } catch (error) {
-      setStatus(error.message);
-    }
-  }, 150);
+function depthUnapplied() {
+  return JSON.stringify(depthParams) !== JSON.stringify(depthAppliedParams);
+}
+function updateDepthApplied() {
+  const unapplied = depthUnapplied();
+  $("depth-refresh").disabled = !unapplied;
+  $("depth-applied").textContent = unapplied ? "Unapplied changes" : "Applied";
+}
+// Manual Refresh only: edits above change pending values and never
+// POST, rerender or reload the layer until this is clicked once.
+async function refreshDepth() {
+  if (!depthUnapplied() || depthSyncing) return;
+  depthSyncing = true;
+  $("depth-refresh").disabled = true;
+  try {
+    const response = await fetch("api/depth.json", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(depthParams),
+    });
+    if (!response.ok) throw new Error(`Depth settings: ${response.status}`);
+    const payload = await response.json();
+    depthParams = payload.params;
+    depthAppliedParams = structuredClone(payload.params);
+    depthVersion = payload.version;
+    renderDepthControls();
+    await loadLayerImage();
+  } catch (error) {
+    setStatus(error.message);
+    updateDepthApplied();
+  } finally {
+    depthSyncing = false;
+    updateDepthApplied();
+  }
 }
 async function loadDepthControls() {
   try {
     const payload = await fetchJson("api/depth.json");
     depthParams = payload.params;
+    depthAppliedParams = structuredClone(payload.params);
     depthPresets = payload.presets;
+    depthVersion = payload.version;
     renderDepthControls();
+    // The layer may have loaded before the version was known.
+    if (state.image && layerDepthVersion !== depthVersion) {
+      await loadLayerImage();
+    }
   } catch (error) {
     setStatus(error.message);
+  }
+}
+// Desktop Refresh writes the same shared state. Poll its version so
+// an already-open web map adopts desktop changes without a page
+// reload, while preserving any unapplied web edits.
+async function pollDepthControls() {
+  if (document.hidden || depthSyncing || depthParams === null) return;
+  depthSyncing = true;
+  try {
+    const payload = await fetchJson("api/depth.json");
+    if (payload.version === depthVersion) return;
+    const hadUnapplied = depthUnapplied();
+    depthVersion = payload.version;
+    depthAppliedParams = structuredClone(payload.params);
+    depthPresets = payload.presets;
+    if (!hadUnapplied) depthParams = structuredClone(payload.params);
+    renderDepthControls();
+    await loadLayerImage();
+  } catch {
+    // A transient poll failure must not disturb the map; the next
+    // poll retries.
+  } finally {
+    depthSyncing = false;
   }
 }
 $("depth-debug-toggle").addEventListener("click", () => {
@@ -1999,4 +2167,6 @@ $("depth-debug-toggle").addEventListener("click", () => {
   body.hidden = !body.hidden;
   $("depth-debug-toggle").setAttribute("aria-expanded", String(!body.hidden));
 });
+$("depth-refresh").addEventListener("click", refreshDepth);
 loadDepthControls();
+setInterval(pollDepthControls, 1500);

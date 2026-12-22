@@ -42,6 +42,7 @@ mod map_imports;
 mod map_profile_view;
 mod maps;
 mod mcp;
+mod mesh_depth;
 mod overlays;
 mod persistence;
 mod planning;
@@ -119,6 +120,22 @@ fn main() -> eframe::Result {
         ) {
             eprintln!("{error}");
             std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if std::env::args().nth(1).as_deref() == Some("--mesh-depth-prototype") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        let result = if args.first().map(String::as_str) == Some("--benchmark") {
+            mesh_depth::benchmark()
+        } else {
+            mesh_depth::run(&args)
+        };
+        match result {
+            Ok(message) => println!("{message}"),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
         }
         return Ok(());
     }
