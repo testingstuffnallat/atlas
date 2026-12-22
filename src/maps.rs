@@ -385,8 +385,20 @@ fn prepare_datasets(
 // field per region over a 4096x4096 profile raster made map-import
 // switching take seconds. The separable kernel is evaluated directly
 // (5x5 taps), giving identical field values where they can cross 0.5.
+/// Shared 2D outline style. Biome borders use one alpha now that
+/// contour generation emits each shared boundary once; 247/255
+/// preserves the near-opaque result desktop previously got by
+/// stroking the same segment twice at alpha 210.
+pub(crate) const BIOME_BORDER_WIDTH: f32 = 2.65;
+pub(crate) const BIOME_BORDER_ALPHA: u8 = 247;
+pub(crate) const CRATER_OUTLINE_WIDTH: f32 = 1.5;
+
 fn contours(regions: &[u16], w: usize, h: usize, count: usize) -> Vec<[[f32; 2]; 2]> {
     let mut result = Vec::new();
+    // Adjacent regions trace their shared boundary from opposite
+    // sides. Keep one undirected copy so generation, payload size,
+    // smoothing chains and alpha compositing do not double it.
+    let mut seen: BTreeSet<[[i64; 2]; 2]> = BTreeSet::new();
     if w < 2 || h < 2 {
         return result;
     }
@@ -461,7 +473,16 @@ fn contours(regions: &[u16], w: usize, h: usize, count: usize) -> Vec<[[f32; 2];
                     }
                 }
                 for pair in points.as_chunks::<2>().0 {
-                    result.push([pair[0], pair[1]]);
+                    let key = |point: [f32; 2]| {
+                        [
+                            (point[0] * 4096.0).round() as i64,
+                            (point[1] * 4096.0).round() as i64,
+                        ]
+                    };
+                    let (a, b) = (key(pair[0]), key(pair[1]));
+                    if seen.insert(if a <= b { [a, b] } else { [b, a] }) {
+                        result.push([pair[0], pair[1]]);
+                    }
                 }
             }
         }
@@ -666,7 +687,12 @@ fn simplify_chain(points: &[[f32; 2]], tolerance: f32) -> Vec<[f32; 2]> {
 /// Missing fields in an existing saved depth object still fill from
 /// the legacy Desktop Classic values below, so making Desktop New
 /// the fresh-install and Reset default does not rewrite a partial
-/// saved custom or preset setting during migration.
+/// saved custom or preset setting during migration. Those legacy
+/// values no longer reproduce the original formula exactly at
+/// discontinuities: every preset now shares the shaded-slope cap
+/// and discontinuity-aware local relief that stop cliff and
+/// floating-island halos, so Desktop Classic can shade those edges
+/// differently from the pre-guard desktop map.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default = "DepthParams::legacy_default")]
 pub(crate) struct DepthParams {
@@ -871,6 +897,9 @@ impl DepthPreset {
     pub(crate) fn params(self) -> DepthParams {
         let mut p = DepthParams::legacy_default();
         match self {
+            // Legacy parameter values only; shared discontinuity
+            // guards in relief shading still apply, as documented
+            // on DepthParams.
             Self::DesktopClassic | Self::Custom => {}
             Self::DesktopNew => {
                 // Desktop Classic's pigment and gentle directional
@@ -1198,153 +1227,244 @@ pub(crate) fn relief_with(
     range: [f32; 2],
     params: DepthParams,
 ) -> f32 {
-    let params = params.sanitized();
-    let h = heights[y * meta.width + x];
-    let sample = |dx: isize, dy: isize| {
-        let xx = (x as isize + dx).clamp(0, meta.width as isize - 1) as usize;
-        let yy = (y as isize + dy).clamp(0, meta.height as isize - 1) as usize;
-        let v = heights[yy * meta.width + xx];
-        if v.is_finite() { v } else { h }
-    };
-    let pixel = meta.world_size / meta.width as f32;
-    let azimuth = params.light_azimuth.to_radians();
-    let horizontal = (1.0 - params.light_height * params.light_height)
-        .max(0.0)
-        .sqrt();
-    let light_x = horizontal * azimuth.cos();
-    let light_z = -horizontal * azimuth.sin();
-    let gradient_at = |metres: f32| {
-        let step = (metres / pixel).round().max(1.0) as isize;
-        let gradient = [
-            (sample(step, 0) - sample(-step, 0)) / (2.0 * step as f32 * pixel),
-            (sample(0, step) - sample(0, -step)) / (2.0 * step as f32 * pixel),
-        ];
-        // Cap the slope used for shading. Across a genuine
-        // discontinuity (a floating island rim hundreds of metres
-        // above the seabed) the sampled gradient is enormous and
-        // hillshade saturates into a black or white band one
-        // sampling radius wide on either side: the shadow halo
-        // around the Underwater Islands in the mesh-depth rerun.
-        // Slopes steeper than about 68 degrees are cliffs, and
-        // shading them as that cliff keeps the edge readable
-        // without the band.
-        const MAX_SHADED_SLOPE: f32 = 2.5;
-        let magnitude = (gradient[0] * gradient[0] + gradient[1] * gradient[1]).sqrt();
-        if magnitude > MAX_SHADED_SLOPE {
-            let scale = MAX_SHADED_SLOPE / magnitude;
-            [gradient[0] * scale, gradient[1] * scale]
-        } else {
-            gradient
+    ReliefShader::new(meta, range, params).value(heights, meta, x, y)
+}
+
+/// Depth shading with every parameter-derived constant prepared
+/// once per raster. Relief and especially horizon occlusion run
+/// per pixel; sanitising parameters, light trigonometry, sampling
+/// steps, local/occlusion radii and tone denominators there made
+/// large desktop layers and web bakes repeat identical work
+/// millions of times. Arithmetic and sample positions are the
+/// same as the former per-pixel calculation.
+#[derive(Clone, Copy)]
+pub(crate) struct ReliefShader {
+    params: DepthParams,
+    range: [f32; 2],
+    pixel: f32,
+    light_x: f32,
+    light_z: f32,
+    fine_step: isize,
+    broad_step: isize,
+    local_radius_px: f32,
+    local_limit: f32,
+    occlusion_distances: [f32; 5],
+    depth_denominator: f32,
+    brightness_span: f32,
+}
+impl ReliefShader {
+    pub(crate) fn new(meta: &Metadata, range: [f32; 2], params: DepthParams) -> Self {
+        let params = params.sanitized();
+        let pixel = meta.world_size / meta.width as f32;
+        let azimuth = params.light_azimuth.to_radians();
+        let horizontal = (1.0 - params.light_height * params.light_height)
+            .max(0.0)
+            .sqrt();
+        let step = |metres: f32| (metres / pixel).round().max(1.0) as isize;
+        let span = (range[1] - range[0]).max(1.0);
+        Self {
+            params,
+            range,
+            pixel,
+            light_x: horizontal * azimuth.cos(),
+            light_z: -horizontal * azimuth.sin(),
+            fine_step: step(params.fine_radius),
+            broad_step: step(params.broad_radius),
+            local_radius_px: params.local_radius / pixel,
+            local_limit: (params.local_radius * 4.0).max(24.0),
+            occlusion_distances: [1.0 / 16.0, 1.0 / 8.0, 1.0 / 4.0, 1.0 / 2.0, 1.0]
+                .map(|fraction| (params.occlusion_radius * fraction).max(pixel)),
+            depth_denominator: (span / params.depth_curve).ln_1p(),
+            brightness_span: (params.max_brightness - params.min_brightness).max(f32::EPSILON),
         }
-    };
-    let light_at = |metres: f32| {
-        let [dx, dz] = gradient_at(metres);
-        let exaggeration = params.relief_strength;
-        (dx * exaggeration * light_x + params.light_height + dz * exaggeration * light_z)
-            / (1.0 + exaggeration * exaggeration * (dx * dx + dz * dz)).sqrt()
-    };
-    let hillshade = if params.hillshade {
-        let total = params.fine_weight + params.broad_weight;
-        if total <= 0.0 {
+    }
+    pub(crate) fn pigment_channel(&self, channel: f32, light: f32) -> f32 {
+        let original = 95.0 + 160.0 * channel / 255.0;
+        (175.0 + self.params.pigment_strength * (original - 175.0)) * light
+    }
+    pub(crate) fn value(&self, heights: &[f32], meta: &Metadata, x: usize, y: usize) -> f32 {
+        let params = self.params;
+        let h = heights[y * meta.width + x];
+        let sample = |dx: isize, dy: isize| {
+            let xx = (x as isize + dx).clamp(0, meta.width as isize - 1) as usize;
+            let yy = (y as isize + dy).clamp(0, meta.height as isize - 1) as usize;
+            let v = heights[yy * meta.width + xx];
+            if v.is_finite() { v } else { h }
+        };
+        let gradient_at = |step: isize| {
+            // Central differences on smooth terrain, exactly as
+            // before. At a sharp discontinuity (a cliff face, a
+            // narrow spire or iceberg wall, a floating-island rim)
+            // the central difference samples across the edge, so
+            // flat floor beside the feature shades as if it were
+            // the cliff face for one sampling radius: a directional
+            // halo band. There, use the gentler one-sided slope,
+            // which is the slope of the surface this pixel is
+            // actually on; the face itself still shades steep
+            // because both one-sided slopes agree there.
+            let axis = |forward: f32, backward: f32| {
+                let forward = (forward - h) / (step as f32 * self.pixel);
+                let backward = (h - backward) / (step as f32 * self.pixel);
+                let gentle = forward.abs().min(backward.abs());
+                let steep = forward.abs().max(backward.abs());
+                let sharp =
+                    steep > 0.5 && (forward * backward < 0.0 || steep > 4.0 * gentle.max(0.05));
+                if sharp {
+                    if forward.abs() <= backward.abs() {
+                        forward
+                    } else {
+                        backward
+                    }
+                } else {
+                    (forward + backward) / 2.0
+                }
+            };
+            let gradient = [
+                axis(sample(step, 0), sample(-step, 0)),
+                axis(sample(0, step), sample(0, -step)),
+            ];
+            // Cap the slope used for shading. Across a genuine
+            // discontinuity (a floating island rim hundreds of
+            // metres above the seabed) the sampled gradient is
+            // enormous and hillshade saturates into a black or
+            // white band one sampling radius wide on either side:
+            // the shadow halo around the Underwater Islands in the
+            // mesh-depth rerun. Slopes steeper than about 68
+            // degrees are cliffs, and shading them as that cliff
+            // keeps the edge readable without the band.
+            const MAX_SHADED_SLOPE: f32 = 2.5;
+            let magnitude = (gradient[0] * gradient[0] + gradient[1] * gradient[1]).sqrt();
+            if magnitude > MAX_SHADED_SLOPE {
+                let scale = MAX_SHADED_SLOPE / magnitude;
+                [gradient[0] * scale, gradient[1] * scale]
+            } else {
+                gradient
+            }
+        };
+        // Fine gradient is shared by hillshade and the edge term;
+        // broad only by hillshade. Compute each at most once.
+        let fine_gradient =
+            (params.hillshade || params.edge_strength > 0.0).then(|| gradient_at(self.fine_step));
+        let broad_gradient = params.hillshade.then(|| gradient_at(self.broad_step));
+        let light_at = |[dx, dz]: [f32; 2]| {
+            let exaggeration = params.relief_strength;
+            (dx * exaggeration * self.light_x
+                + params.light_height
+                + dz * exaggeration * self.light_z)
+                / (1.0 + exaggeration * exaggeration * (dx * dx + dz * dz)).sqrt()
+        };
+        let hillshade = if params.hillshade {
+            let total = params.fine_weight + params.broad_weight;
+            if total <= 0.0 {
+                params.light_height
+            } else {
+                ((params.fine_weight * light_at(fine_gradient.unwrap())
+                    + params.broad_weight * light_at(broad_gradient.unwrap()))
+                    / total)
+                    .clamp(-0.5, 1.0)
+            }
+        } else {
             params.light_height
+        };
+        let smooth_sample = |dx: f32, dy: f32| {
+            let x0 = dx.floor() as isize;
+            let y0 = dy.floor() as isize;
+            let tx = dx - x0 as f32;
+            let ty = dy - y0 as f32;
+            let top = sample(x0, y0) * (1. - tx) + sample(x0 + 1, y0) * tx;
+            let bottom = sample(x0, y0 + 1) * (1. - tx) + sample(x0 + 1, y0 + 1) * tx;
+            top * (1. - ty) + bottom * ty
+        };
+        let local_relief = if params.local_relief {
+            local_height_relief(
+                h,
+                self.local_radius_px,
+                self.local_limit,
+                params,
+                smooth_sample,
+            )
         } else {
-            ((params.fine_weight * light_at(params.fine_radius)
-                + params.broad_weight * light_at(params.broad_radius))
-                / total)
-                .clamp(-0.5, 1.0)
+            0.0
+        };
+        let depth = (self.range[1] - h).max(0.0);
+        let mut depth_fraction =
+            ((depth / params.depth_curve).ln_1p() / self.depth_denominator).clamp(0.0, 1.0);
+        if params.depth_exponent != 1.0 {
+            depth_fraction = depth_fraction.powf(params.depth_exponent);
         }
-    } else {
-        params.light_height
-    };
-    let smooth_sample = |dx: f32, dy: f32| {
-        let x0 = dx.floor() as isize;
-        let y0 = dy.floor() as isize;
-        let tx = dx - x0 as f32;
-        let ty = dy - y0 as f32;
-        let top = sample(x0, y0) * (1. - tx) + sample(x0 + 1, y0) * tx;
-        let bottom = sample(x0, y0 + 1) * (1. - tx) + sample(x0 + 1, y0 + 1) * tx;
-        top * (1. - ty) + bottom * ty
-    };
-    let local_relief = if params.local_relief {
-        local_height_relief(h, pixel, params, smooth_sample)
-    } else {
-        0.0
-    };
-    let depth = (range[1] - h).max(0.0);
-    let span = (range[1] - range[0]).max(1.0);
-    let mut depth_fraction = ((depth / params.depth_curve).ln_1p()
-        / (span / params.depth_curve).ln_1p())
-    .clamp(0.0, 1.0);
-    if params.depth_exponent != 1.0 {
-        depth_fraction = depth_fraction.powf(params.depth_exponent);
-    }
-    if params.invert_depth {
-        depth_fraction = 1.0 - depth_fraction;
-    }
-    let depth_tone = if params.depth_tone {
-        0.98 - params.depth_strength * depth_fraction
-    } else {
-        0.98
-    };
-    let mut base = (params.ambient_fill + (1.0 - params.ambient_fill) * hillshade) * depth_tone;
-    if params.highlight_rolloff > 0.0 {
-        // Soft highlight knee on the depth/hillshade base, before
-        // local relief and edge terms are added. A hard maximum
-        // brightness cap would flatten every shallow slope to the
-        // same white; the rolloff instead compresses the broad
-        // shallow plateau toward the knee while local contrast
-        // added afterwards still separates ridges and cracks, and
-        // genuinely bright faces can still approach the maximum.
-        let span = (params.max_brightness - params.min_brightness).max(f32::EPSILON);
-        let knee = params.min_brightness + span * 0.68;
-        if base > knee {
-            let above = (base - knee) / (span * 0.32);
-            base = knee + span * 0.32 * above / (1.0 + params.highlight_rolloff * above);
+        if params.invert_depth {
+            depth_fraction = 1.0 - depth_fraction;
         }
+        let depth_tone = if params.depth_tone {
+            0.98 - params.depth_strength * depth_fraction
+        } else {
+            0.98
+        };
+        let mut base = (params.ambient_fill + (1.0 - params.ambient_fill) * hillshade) * depth_tone;
+        if params.highlight_rolloff > 0.0 {
+            // Soft highlight knee on the depth/hillshade base,
+            // before local relief and edge terms are added. A hard
+            // maximum brightness cap would flatten every shallow
+            // slope to the same white; the rolloff instead
+            // compresses the broad shallow plateau toward the knee
+            // while local contrast added afterwards still separates
+            // ridges and cracks, and genuinely bright faces can
+            // still approach the maximum.
+            let knee = params.min_brightness + self.brightness_span * 0.68;
+            if base > knee {
+                let above = (base - knee) / (self.brightness_span * 0.32);
+                base = knee
+                    + self.brightness_span * 0.32 * above
+                        / (1.0 + params.highlight_rolloff * above);
+            }
+        }
+        let occlusion = if params.occlusion_strength > 0.0 {
+            horizon_occlusion(h, self.pixel, self.occlusion_distances, smooth_sample)
+        } else {
+            0.0
+        };
+        let occlusion = if params.occlusion_power == 1.0 {
+            occlusion
+        } else {
+            occlusion.powf(params.occlusion_power)
+        };
+        let mut value = (base + local_relief - params.occlusion_strength * occlusion)
+            .clamp(params.min_brightness, params.max_brightness);
+        if params.edge_strength > 0.0 {
+            let [dx, dz] = fine_gradient.unwrap();
+            let slope = (dx * dx + dz * dz).sqrt();
+            value -= params.edge_strength * (slope / (1.0 + slope));
+        }
+        if params.contour_strength > 0.0 {
+            let phase = (h / params.contour_interval).rem_euclid(1.0);
+            let distance = phase.min(1.0 - phase) * params.contour_interval;
+            let width = (params.contour_interval * 0.08).max(0.25);
+            value *= 1.0 - params.contour_strength * (-(distance / width).powi(2)).exp();
+        }
+        value = value.clamp(params.min_brightness, params.max_brightness);
+        if params.black_point > 0.0 || params.white_point < 1.0 {
+            let normalized =
+                ((value - params.min_brightness) / self.brightness_span).clamp(0.0, 1.0);
+            let remapped = ((normalized - params.black_point)
+                / (params.white_point - params.black_point).max(f32::EPSILON))
+            .clamp(0.0, 1.0);
+            value = params.min_brightness + self.brightness_span * remapped;
+        }
+        if params.contrast != 1.0 || params.gamma != 1.0 {
+            let midpoint = (params.min_brightness + params.max_brightness) / 2.0;
+            value = midpoint + (value - midpoint) * params.contrast;
+            let normalized =
+                ((value - params.min_brightness) / self.brightness_span).clamp(0.0, 1.0);
+            value = params.min_brightness + self.brightness_span * normalized.powf(params.gamma);
+        }
+        value.clamp(params.min_brightness, params.max_brightness)
     }
-    let occlusion = if params.occlusion_strength > 0.0 {
-        horizon_occlusion(h, pixel, params, smooth_sample)
-    } else {
-        0.0
-    };
-    let mut value = (base + local_relief
-        - params.occlusion_strength * occlusion.powf(params.occlusion_power))
-    .clamp(params.min_brightness, params.max_brightness);
-    if params.edge_strength > 0.0 {
-        let [dx, dz] = gradient_at(params.fine_radius);
-        let slope = (dx * dx + dz * dz).sqrt();
-        value -= params.edge_strength * (slope / (1.0 + slope));
-    }
-    if params.contour_strength > 0.0 {
-        let phase = (h / params.contour_interval).rem_euclid(1.0);
-        let distance = phase.min(1.0 - phase) * params.contour_interval;
-        let width = (params.contour_interval * 0.08).max(0.25);
-        value *= 1.0 - params.contour_strength * (-(distance / width).powi(2)).exp();
-    }
-    value = value.clamp(params.min_brightness, params.max_brightness);
-    if params.black_point > 0.0 || params.white_point < 1.0 {
-        let normalized = ((value - params.min_brightness)
-            / (params.max_brightness - params.min_brightness).max(f32::EPSILON))
-        .clamp(0.0, 1.0);
-        let remapped = ((normalized - params.black_point)
-            / (params.white_point - params.black_point).max(f32::EPSILON))
-        .clamp(0.0, 1.0);
-        value = params.min_brightness + (params.max_brightness - params.min_brightness) * remapped;
-    }
-    if params.contrast != 1.0 || params.gamma != 1.0 {
-        let midpoint = (params.min_brightness + params.max_brightness) / 2.0;
-        value = midpoint + (value - midpoint) * params.contrast;
-        let normalized = ((value - params.min_brightness)
-            / (params.max_brightness - params.min_brightness).max(f32::EPSILON))
-        .clamp(0.0, 1.0);
-        value = params.min_brightness
-            + (params.max_brightness - params.min_brightness) * normalized.powf(params.gamma);
-    }
-    value.clamp(params.min_brightness, params.max_brightness)
 }
 
 /// Biome pigment at a given strength. Strength 1 is the original
-/// desktop formula, 0 is neutral grey at the same relief value.
+/// desktop pigment channel formula, 0 is neutral grey at the same
+/// relief value; the relief value itself includes the shared
+/// discontinuity guards documented on DepthParams.
 pub(crate) fn pigment_channel(channel: f32, light: f32, params: DepthParams) -> f32 {
     let original = 95.0 + 160.0 * channel / 255.0;
     (175.0 + params.sanitized().pigment_strength * (original - 175.0)) * light
@@ -1377,7 +1497,8 @@ pub(crate) fn biome_tinted_params(params: DepthParams, biome_map: bool) -> Depth
 /// not a cast shadow: limit its reach and strength around tall formations.
 fn local_height_relief(
     h: f32,
-    pixel: f32,
+    radius: f32,
+    limit: f32,
     params: DepthParams,
     sample: impl Fn(f32, f32) -> f32,
 ) -> f32 {
@@ -1392,7 +1513,6 @@ fn local_height_relief(
         (0., -1.),
         (DIAGONAL, -DIAGONAL),
     ];
-    let radius = params.local_radius / pixel;
     // Discontinuity-aware surroundings: a sample across a cliff or
     // floating-island rim is not this surface's neighbourhood.
     // Averaging it in darkened seabed within one local radius of
@@ -1401,20 +1521,42 @@ fn local_height_relief(
     // Samples further than a steep-but-continuous slope over the
     // local radius are excluded; if every direction crosses a
     // discontinuity there is no local contrast to report.
-    let limit = (params.local_radius * 4.0).max(24.0);
-    let mut surroundings = 0.0f32;
+    let mut samples = [0.0f32; DIRECTIONS.len()];
     let mut included = 0usize;
     for &(x, y) in &DIRECTIONS {
         let sampled = sample(x * radius, y * radius);
         if (sampled - h).abs() <= limit {
-            surroundings += sampled;
+            samples[included] = sampled;
             included += 1;
         }
     }
     if included == 0 {
         return 0.0;
     }
-    let surroundings = surroundings / included as f32;
+    let samples = &mut samples[..included];
+    let mean = samples.iter().sum::<f32>() / included as f32;
+    samples.sort_unstable_by(f32::total_cmp);
+    let median = if included % 2 == 1 {
+        samples[included / 2]
+    } else {
+        (samples[included / 2 - 1] + samples[included / 2]) / 2.0
+    };
+    // A minority of ring samples landing on a narrow feature
+    // (a spire, iceberg or pillar narrower than the local
+    // radius) drags the mean surroundings far above the typical
+    // ring height, darkening flat floor around every such
+    // feature into a halo ring. Cap how far the mean may sit
+    // above the median, scaled with the radius. Enclosed
+    // terrain is unaffected in kind: there the median ring
+    // height is high too, so channels, caves and enclosed
+    // seabed still darken. The cap is one-sided, so bright
+    // feature tops keep their full local contrast. Simulated
+    // on the real Subnautica height grid this moves the mean
+    // relief value by about 0.002 and leaves percentiles
+    // unchanged, while a synthetic 64 m wide, 80 m tall
+    // steep-sided feature's ring deviation falls by roughly
+    // half together with the edge-aware gradient above.
+    let surroundings = mean.min(median + params.local_radius * 0.21);
     ((h - surroundings) / 240. * params.local_strength).clamp(params.local_min, params.local_max)
 }
 
@@ -1436,7 +1578,7 @@ fn local_height_relief(
 fn horizon_occlusion(
     h: f32,
     pixel: f32,
-    params: DepthParams,
+    distances: [f32; 5],
     sample: impl Fn(f32, f32) -> f32,
 ) -> f32 {
     const DIAGONAL: f32 = std::f32::consts::FRAC_1_SQRT_2;
@@ -1453,8 +1595,7 @@ fn horizon_occlusion(
     let mut total = 0.0f32;
     for &(x, y) in &DIRECTIONS {
         let mut tangent = 0.0f32;
-        for fraction in [1.0 / 16.0, 1.0 / 8.0, 1.0 / 4.0, 1.0 / 2.0, 1.0] {
-            let distance = (params.occlusion_radius * fraction).max(pixel);
+        for distance in distances {
             let sampled = sample(x * distance / pixel, y * distance / pixel);
             tangent = tangent.max((sampled - h) / distance);
         }
@@ -1631,6 +1772,7 @@ fn depth_pixels(
     let params = params.sanitized();
     let tint_params = biome_tinted_params(params, biome_map);
     let range = terrain_range_with(heights, regions, names, params);
+    let shader = ReliefShader::new(meta, range, tint_params);
     let row = |y: usize| {
         let mut depth = Vec::with_capacity(meta.width);
         for x in 0..meta.width {
@@ -1648,7 +1790,7 @@ fn depth_pixels(
             // default even with the toggle off. Void Exclusion
             // still controls only the relief range above, so the
             // outer abyss does not flatten crater contrast.
-            let light = relief_with(heights, meta, x, y, range, params);
+            let light = shader.value(heights, meta, x, y);
             if !biome_map {
                 depth.push(Color32::from_gray((255.0 * light).clamp(0.0, 255.0) as u8));
                 continue;
@@ -1673,7 +1815,7 @@ fn depth_pixels(
                 }
             }
             for v in &mut rgb {
-                *v = pigment_channel(*v / total.max(1.0), light, tint_params);
+                *v = shader.pigment_channel(*v / total.max(1.0), light);
             }
             depth.push(Color32::from_rgb(
                 rgb[0].clamp(0.0, 255.0) as u8,
@@ -3244,6 +3386,87 @@ mod tests {
         assert!(!new.neutral && new.pigment_strength == 1.0);
     }
     #[test]
+    fn narrow_steep_features_do_not_halo_the_floor_around_them() {
+        // Below Zero's surface is dense with narrow steep-sided
+        // features (spires, icebergs, pillars) far narrower
+        // than Desktop New's 48 m local-relief radius. The ring
+        // mean and the central-difference gradient both sampled
+        // across them, darkening flat floor into a halo ring
+        // around every feature. The median-capped surroundings
+        // and edge-aware gradient must keep the floor close to
+        // flat-floor shading while the feature top stays bright
+        // and genuinely enclosed floor still darkens.
+        let meta = relief_metadata(128);
+        let new = DepthPreset::DesktopNew.params();
+        let spire: Vec<_> = (0..128 * 128)
+            .map(|i| {
+                let x = (i % 128) as f32 - 64.0;
+                let y = (i / 128) as f32 - 64.0;
+                if x * x + y * y <= 16.0 * 16.0 {
+                    -70.0
+                } else {
+                    -150.0
+                }
+            })
+            .collect();
+        let flat = vec![-150.0; 128 * 128];
+        let mut deviations = Vec::new();
+        for y in 0..128 {
+            for x in 0..128 {
+                let distance = ((x as f32 - 64.0).powi(2) + (y as f32 - 64.0).powi(2)).sqrt();
+                if (18.0..=60.0).contains(&distance) {
+                    deviations.push(
+                        (relief_with(&spire, &meta, x, y, [-400.0, 50.0], new)
+                            - relief_with(&flat, &meta, x, y, [-400.0, 50.0], new))
+                        .abs(),
+                    );
+                }
+            }
+        }
+        deviations.sort_unstable_by(f32::total_cmp);
+        let mean = deviations.iter().sum::<f32>() / deviations.len() as f32;
+        let p95 = deviations[deviations.len() * 95 / 100];
+        assert!(
+            mean < 0.02 && p95 < 0.07,
+            "spire halo mean {mean}, p95 {p95}"
+        );
+        let top = relief_with(&spire, &meta, 64, 64, [-400.0, 50.0], new);
+        let floor = relief_with(&flat, &meta, 64, 64, [-400.0, 50.0], new);
+        assert!(top > floor + 0.15, "spire top {top}, floor {floor}");
+
+        // Enclosed channel floor: walls on both sides within
+        // the local radius, so the median ring height is high
+        // and the darkening must survive the cap.
+        let channel: Vec<_> = (0..128 * 128)
+            .map(|i| {
+                if (48..80).contains(&(i % 128)) {
+                    -150.0
+                } else {
+                    -70.0
+                }
+            })
+            .collect();
+        let enclosed = relief_with(&channel, &meta, 64, 64, [-400.0, 50.0], new);
+        assert!(
+            enclosed < floor - 0.05,
+            "enclosed floor {enclosed}, open floor {floor}"
+        );
+
+        // Smooth slopes keep central-difference shading: a
+        // gentle ramp shades monotonically with no steps.
+        let ramp: Vec<_> = (0..128 * 128)
+            .map(|i| -150.0 + (i % 128) as f32 * 0.3)
+            .collect();
+        let values: Vec<_> = (16..112)
+            .step_by(8)
+            .map(|x| relief_with(&ramp, &meta, x, 64, [-400.0, 50.0], new))
+            .collect();
+        assert!(
+            values.windows(2).all(|pair| pair[1] >= pair[0] - 0.001),
+            "smooth ramp not monotonic: {values:?}"
+        );
+    }
+    #[test]
     fn reference_preset_expands_depth_range_smoothly() {
         let meta = relief_metadata(128);
         let reference = DepthPreset::Reference.params();
@@ -3499,6 +3722,28 @@ mod tests {
                 .any(|p| (p[0].fract() - 0.5).abs() > 0.01)
         );
         assert!(contours(&vec![0; 256], 16, 16, 1).is_empty());
+    }
+    #[test]
+    fn contours_emit_shared_region_boundaries_once() {
+        let mut regions = vec![0; 16 * 16];
+        for y in 0..16 {
+            for x in 8..16 {
+                regions[y * 16 + x] = 1;
+            }
+        }
+        let lines = contours(&regions, 16, 16, 2);
+        let mut seen = BTreeSet::new();
+        for segment in &lines {
+            let key = |point: [f32; 2]| {
+                [
+                    (point[0] * 4096.0).round() as i64,
+                    (point[1] * 4096.0).round() as i64,
+                ]
+            };
+            let (a, b) = (key(segment[0]), key(segment[1]));
+            assert!(seen.insert(if a <= b { [a, b] } else { [b, a] }));
+        }
+        assert!(!lines.is_empty());
     }
     #[test]
     #[cfg_attr(

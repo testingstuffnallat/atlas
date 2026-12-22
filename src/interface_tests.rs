@@ -148,6 +148,18 @@ fn goto_second_coordinate_is_z_on_desktop_and_web() {
     assert!(script.contains("state.gotoMarker = [x, z];"));
 }
 #[test]
+fn object_data_sits_above_biome_on_desktop_and_web() {
+    let desktop = include_str!("map_screen/interaction.rs");
+    let object_data = desktop.find("\"map-object-data\"").unwrap();
+    let biome = desktop.find("\"map-biome\"").unwrap();
+    assert!(object_data < biome, "desktop Object Data above Biome");
+
+    let web = include_str!("../web-map/index.html");
+    let object_data = web.find("<summary>Object Data</summary>").unwrap();
+    let biome = web.find("<summary>Biome</summary>").unwrap();
+    assert!(object_data < biome, "web Object Data above Biome");
+}
+#[test]
 fn loaded_search_matches_names_categories_and_identifiers() {
     assert!(loaded_matches("peeper", "Fauna", "Peeper:uuid", "Peeper"));
     assert!(loaded_matches("fauna", "Fauna", "Peeper:uuid", "Peeper"));

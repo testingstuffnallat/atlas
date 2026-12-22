@@ -325,8 +325,8 @@ impl Scene {
             if a.grids.chunk {
                 lattice(
                     CHUNK_GRID_SIZE,
-                    0.0,
-                    0.0,
+                    minx,
+                    minz,
                     egui::Color32::from_rgb(178, 140, 255),
                 );
             }

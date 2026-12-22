@@ -2362,7 +2362,12 @@ impl Job {
                     for dy in -radius..=radius {
                         for dx in -radius..=radius {
                             if x + dx >= 0 && y + dy >= 0 {
-                                blend((x + dx) as usize, (y + dy) as usize, [255, 220, 45], 0.85);
+                                blend(
+                                    (x + dx) as usize,
+                                    (y + dy) as usize,
+                                    [248, 197, 95],
+                                    maps::BIOME_BORDER_ALPHA as f32 / 255.,
+                                );
                             }
                         }
                     }

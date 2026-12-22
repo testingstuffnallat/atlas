@@ -259,10 +259,13 @@ code.
   the desktop and web map Grids sections and the seam welder's tile
   coordinates; `batch_at` in `src/lib.rs` uses the same 160 m batch
   stride for layer classification.
-- Rule: source batches are 160 m cells counted from the imported world
-  origin, and Mini2 chunks are 128 m cells counted from world zero.
-- Why: no imported file records either stride or the chunk phase, so
-  the Batch Grid and Chunk Grid cannot derive them from metadata.
+- Rule: source batches are 160 m cells and Mini2 chunks are 128 m
+  cells, both counted from the imported world origin. Chunk labels
+  therefore name the same indices as `Chunk-x-y-z` tile keys.
+- Why: no imported file records either stride, so the Batch Grid and
+  Chunk Grid cannot derive the strides from metadata. The chunk
+  phase follows the seam welder, which places tile-key boundaries at
+  `origin + index * 128 m`.
   Cave Batch Grid cells and Import Tile Grid footprints do come from
   imported data (`cave-batches.json`, `mesh3d/index.json`).
 - Evidence: batch keys and cave batch indices only classify correctly
@@ -280,17 +283,19 @@ code.
   sections.
 - Rule: Height Slice, Scanner Coverage, Spawn Slot Density and
   World Edge/Void grids use 128 m cells counted from the imported
-  world origin. Height Slice reports the 100 m surface height band
-  containing the most non-void raster samples in each cell. Scanner
+  world origin, and edge cells are clipped to the imported world.
+  Height Slice reports the 100 m surface height band containing the
+  most non-void raster samples in each cell. Scanner
   Coverage outlines every cell a placed scanner's horizontal range
   disc reaches with positive area, fills only the disc area clipped
   to the world, and labels each cell with the number of scanners
   reaching it plus the percentage of the cell covered by at least
   one disc, with overlapping discs counted once in that percentage.
   Spawn Slot Density counts eligible imported slots
-  (positive density) per cell, regardless of current filters. World
-  Edge/Void reports the fraction of each cell whose imported biome is
-  a void or world-edge biome.
+  (positive density) per cell, regardless of current filters; it is
+  a count, not an area-normalised density. World Edge/Void reports
+  the fraction of raster samples in each cell whose imported biome
+  is a void or world-edge biome.
 - Why: these are presentation aggregations, not imported geometry.
   The cell and band sizes are Atlas choices, so they are stated here
   rather than presented as game data. Scanner Coverage is a map-plane

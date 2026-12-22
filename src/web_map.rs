@@ -70,7 +70,7 @@ struct Data {
     slots_cache: Mutex<BTreeMap<usize, Arc<Vec<u8>>>>,
     slots_lock: Mutex<()>,
     images: Mutex<ImageCache>,
-    bake_lock: Mutex<()>,
+    bake_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
 }
 
 #[derive(Default)]
@@ -607,9 +607,10 @@ fn layer_regions(
             continue;
         }
         if layer == MapLayer::Land {
-            if *height > 0.1 {
-                regions[index] = 0;
-            }
+            // Desktop treats every finite land-raster sample as the
+            // Land region, including shoreline samples at or below
+            // water level; only non-finite samples are absent.
+            regions[index] = 0;
             continue;
         }
         let x = meta.origin[0]
@@ -990,7 +991,7 @@ impl Data {
             slots_cache: Mutex::new(BTreeMap::new()),
             slots_lock: Mutex::new(()),
             images: Mutex::new(ImageCache::default()),
-            bake_lock: Mutex::new(()),
+            bake_locks: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -1041,6 +1042,8 @@ impl Data {
             };
             bake_png_with(
                 &self.meta,
+                &self.batches,
+                &self.layer_region_names[layer.index()],
                 layer,
                 mode,
                 side,
@@ -1062,6 +1065,8 @@ impl Data {
         self.cached_image(&format!("{}/borders-json", layer.id()), || {
             border_segments_json(
                 &self.meta,
+                &self.batches,
+                &self.layer_region_names[layer.index()],
                 layer,
                 asset_bytes("biomes.bin")?,
                 asset_bytes(file)?,
@@ -1138,13 +1143,39 @@ impl Data {
         if let Some(image) = lock(&self.images).get(key) {
             return Ok(image.clone());
         }
-        let _baking = lock(&self.bake_lock);
-        if let Some(image) = lock(&self.images).get(key) {
-            return Ok(image.clone());
+        // Single-flight per key, not one global bake lock: a slow
+        // occlusion-heavy depth bake for one layer must not block
+        // borders or another layer. Waiters for the same key share
+        // the first result through the cache recheck below.
+        let key_lock = {
+            let mut locks = lock(&self.bake_locks);
+            locks
+                .entry(key.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let result = {
+            let _baking = lock(&key_lock);
+            if let Some(image) = lock(&self.images).get(key) {
+                Ok(image.clone())
+            } else {
+                let image = Arc::new(bake()?);
+                lock(&self.images).insert(key.to_owned(), image.clone());
+                Ok(image)
+            }
+        };
+        // Drop the lock entry when nobody is waiting on it. If
+        // waiters hold clones, the last one to finish cleans up;
+        // keeping it meanwhile prevents a duplicate bake race.
+        let mut locks = lock(&self.bake_locks);
+        if Arc::strong_count(&key_lock) <= 2
+            && locks
+                .get(key)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &key_lock))
+        {
+            locks.remove(key);
         }
-        let image = Arc::new(bake()?);
-        lock(&self.images).insert(key.to_owned(), image.clone());
-        Ok(image)
+        result
     }
 
     /// Spawn slots for one entity as 20-byte records:
@@ -1268,8 +1299,7 @@ fn point_json(context: PointContext<'_>, x: f32, z: f32) -> Vec<u8> {
                 .and_then(|offset| depth.get(offset..offset + 4))
                 .and_then(|bytes| bytes.try_into().ok())
                 .map(f32::from_le_bytes)
-                .filter(|height| height.is_finite())
-                .filter(|height| layer != MapLayer::Land || *height > 0.1);
+                .filter(|height| height.is_finite());
             let region = height.and_then(|height| {
                 if layer == MapLayer::Surface {
                     biomes.get(index).map(|index| *index as usize)
@@ -1306,14 +1336,16 @@ fn image_step(width: usize, height: usize, side: usize) -> usize {
     width.max(height).div_ceil(side).max(1)
 }
 
-/// Border segments for one layer, using the same region rules the
-/// baked border image used: land is one region above water, the
-/// surface uses the biome raster directly, and cave layers only
-/// count cells with a finite height. Coordinates are world X/Z
-/// rounded to a tenth of a metre, far below one screen pixel at
-/// any zoom the page allows, which keeps the payload compact.
+/// Border segments for one layer, using exactly the desktop region
+/// rules: surface biome raster, every finite land sample as Land,
+/// and cave regions from the authored batch at each finite height.
+/// Coordinates are world X/Z rounded to a tenth of a metre, far
+/// below one screen pixel at any zoom the page allows, which keeps
+/// the payload compact.
 fn border_segments_json(
     meta: &Metadata,
+    batches: &BTreeMap<[i32; 3], String>,
+    names: &[String],
     layer: MapLayer,
     biomes: &[u8],
     depth: &[u8],
@@ -1331,31 +1363,21 @@ fn border_segments_json(
     {
         return Err("Imported map rasters do not match metadata".into());
     }
-    let height_at = |index: usize| {
-        depth
-            .get(index * 4..index * 4 + 4)
-            .and_then(|bytes| bytes.try_into().ok())
-            .map_or(f32::NAN, f32::from_le_bytes)
-    };
-    let regions: Vec<u16> = (0..pixels)
-        .map(|index| {
-            let biome = biomes
-                .get(index)
-                .map(|index| *index as usize)
-                .filter(|index| *index < meta.biomes.len());
-            let region = match layer {
-                MapLayer::Land => (height_at(index) > 0.1).then_some(0),
-                MapLayer::Surface => biome,
-                _ => height_at(index).is_finite().then_some(biome).flatten(),
-            };
-            region.map_or(REGION_NONE, |region| region as u16)
-        })
+    if names.is_empty()
+        || biomes
+            .iter()
+            .any(|biome| *biome as usize >= meta.biomes.len())
+    {
+        return Err("Imported map rasters do not match metadata".into());
+    }
+    let heights: Vec<f32> = depth
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
         .collect();
-    let count = if layer == MapLayer::Land {
-        1
-    } else {
-        meta.biomes.len()
-    };
+    let regions = layer_regions(meta, batches, layer, names, biomes, &heights);
+    let count = names.len();
     let round = |value: f32| (value * 10.0).round() / 10.0;
     let segments: Vec<_> =
         crate::maps::smooth_border_segments(&regions, meta.width, meta.height, count)
@@ -1383,8 +1405,12 @@ fn bake_png(
     depth: &[u8],
     heights: Option<&[f32]>,
 ) -> Result<Vec<u8>, String> {
+    let batches = BTreeMap::new();
+    let names = layer_region_names(meta, &batches);
     bake_png_with(
         meta,
+        &batches,
+        &names[layer.index()],
         layer,
         mode,
         side,
@@ -1397,6 +1423,8 @@ fn bake_png(
 #[allow(clippy::too_many_arguments)]
 fn bake_png_with(
     meta: &Metadata,
+    batches: &BTreeMap<[i32; 3], String>,
+    names: &[String],
     layer: MapLayer,
     mode: &str,
     side: usize,
@@ -1436,19 +1464,6 @@ fn bake_png_with(
             .and_then(|bytes| bytes.try_into().ok())
             .map_or(f32::NAN, f32::from_le_bytes)
     };
-    let region_at = |index: usize| -> Option<usize> {
-        let biome = || {
-            biomes
-                .get(index)
-                .map(|index| *index as usize)
-                .filter(|index| *index < meta.biomes.len())
-        };
-        match layer {
-            MapLayer::Land => (height_at(index) > 0.1).then_some(0),
-            MapLayer::Surface => biome(),
-            _ => height_at(index).is_finite().then(biome).flatten(),
-        }
-    };
     let step = image_step(meta.width, meta.height, side);
     let out_w = meta.width.div_ceil(step);
     let out_h = meta.height.div_ceil(step);
@@ -1468,33 +1483,41 @@ fn bake_png_with(
             &decoded_heights
         }
     };
-    let relief_regions: Vec<u16> = biomes
-        .iter()
-        .map(|biome| {
-            let biome = *biome as usize;
-            if biome < meta.biomes.len() {
-                biome as u16
-            } else {
-                REGION_NONE
-            }
-        })
-        .collect();
+    if names.is_empty()
+        || biomes
+            .iter()
+            .any(|biome| *biome as usize >= meta.biomes.len())
+    {
+        return Err("Imported map rasters do not match metadata".into());
+    }
+    // One region definition for biome colour, pigment, void range
+    // and borders, matching the desktop layer view. Cave colours
+    // therefore come from authored batches, not the surface biome
+    // above them, and finite shoreline land stays Land.
+    let relief_regions = layer_regions(meta, batches, layer, names, biomes, relief_heights);
     let relief_range =
-        crate::maps::terrain_range_with(relief_heights, &relief_regions, &meta.biomes, params);
-    let rgba_len = out_w
-        .checked_mul(out_h)
-        .and_then(|pixels| pixels.checked_mul(4))
-        .ok_or("Map dimensions overflow")?;
-    let mut rgba = vec![0u8; rgba_len];
-    for out_y in 0..out_h {
+        crate::maps::terrain_range_with(relief_heights, &relief_regions, names, params);
+    // Mode "depth" is Depth Map plus Biome Map, so biome tinting
+    // wins over a neutral preset here exactly as on the desktop;
+    // mode "neutral" is Depth Map with Biome Map off and stays grey.
+    let tint_params = crate::maps::biome_tinted_params(params, mode == "depth");
+    let shader = crate::maps::ReliefShader::new(meta, relief_range, tint_params);
+    let bake_row = |out_y: usize| -> Vec<u8> {
+        let mut row = vec![0u8; out_w * 4];
         // Flip vertically: raster row 0 is the southern edge.
         let y = meta.height - 1 - (out_y * step).min(meta.height - 1);
         for out_x in 0..out_w {
             let x = (out_x * step).min(meta.width - 1);
             let index = y * meta.width + x;
-            let out = (out_y * out_w + out_x) * 4;
-            let Some(region) = region_at(index) else {
-                rgba[out..out + 4].copy_from_slice(&[6, 21, 33, 255]);
+            let out = out_x * 4;
+            let region = relief_regions[index];
+            if region == REGION_NONE {
+                row[out..out + 4].copy_from_slice(&[6, 21, 33, 255]);
+                continue;
+            }
+            let region = region as usize;
+            let Some(region) = names.get(region).map(|_| region) else {
+                row[out..out + 4].copy_from_slice(&[6, 21, 33, 255]);
                 continue;
             };
             let colour = crate::map_screen::color(region);
@@ -1502,7 +1525,7 @@ fn bake_png_with(
             if mode == "depth" || mode == "neutral" {
                 let h = height_at(index);
                 if !h.is_finite() {
-                    rgba[out..out + 4].copy_from_slice(&[6, 21, 33, 255]);
+                    row[out..out + 4].copy_from_slice(&[6, 21, 33, 255]);
                     continue;
                 }
                 // Match the desktop depth raster: a void-biome
@@ -1512,15 +1535,10 @@ fn bake_png_with(
                 // default and shows the full imported terrain.
                 // Void Exclusion still applies to the relief
                 // range above, not to pixel visibility.
-                let light =
-                    crate::maps::relief_with(relief_heights, meta, x, y, relief_range, params);
-                // Mode "depth" is Depth Map plus Biome Map, so
-                // biome tinting wins over a neutral preset here
-                // exactly as on the desktop; mode "neutral" is
-                // Depth Map with Biome Map off and stays grey.
-                let tint_params = crate::maps::biome_tinted_params(params, mode == "depth");
+                let light = shader.value(relief_heights, meta, x, y);
                 let pigment = |channel: u8| {
-                    crate::maps::pigment_channel(channel as f32, light, tint_params)
+                    shader
+                        .pigment_channel(channel as f32, light)
                         .clamp(0.0, 255.0) as u8
                 };
                 if mode == "neutral" {
@@ -1534,9 +1552,41 @@ fn bake_png_with(
                     b = pigment(b);
                 }
             }
-            rgba[out..out + 4].copy_from_slice(&[r, g, b, 255]);
+            row[out..out + 4].copy_from_slice(&[r, g, b, 255]);
         }
-    }
+        row
+    };
+    // Rows are independent and concatenated in fixed order, so a
+    // parallel bake is deterministic and pixel-identical. Cap at
+    // four workers: per-key single-flight already allows different
+    // layers to bake concurrently, and unbounded nesting would
+    // oversubscribe the machine during occlusion-heavy presets.
+    let workers = if out_w.saturating_mul(out_h) >= 262_144 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 4)
+    } else {
+        1
+    };
+    let rows: Vec<usize> = (0..out_h).collect();
+    let rgba: Vec<u8> = if workers == 1 {
+        rows.into_iter().flat_map(bake_row).collect()
+    } else {
+        let chunk = rows.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = rows
+                .chunks(chunk)
+                .map(|chunk| {
+                    scope.spawn(move || chunk.iter().flat_map(|&y| bake_row(y)).collect::<Vec<_>>())
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|handle| handle.join().expect("web layer bake worker"))
+                .collect()
+        })
+    };
     let mut png = Vec::new();
     {
         let out_w = u32::try_from(out_w).map_err(|_| "Map dimensions overflow")?;
@@ -1648,35 +1698,14 @@ fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
 
 /// Route one authenticated request path (token prefix stripped).
 fn depth_payload() -> Vec<u8> {
-    let params = crate::maps::depth_params();
-    let presets: Vec<serde_json::Value> = crate::maps::DepthPreset::ALL
-        .into_iter()
-        .map(|preset| {
-            serde_json::json!({
-                "name": preset.label(),
-                "params": preset.params(),
-            })
-        })
-        .collect();
+    // Depth Map Settings are desktop-only. The web map only needs
+    // the shared applied-state version to rebake its layer image
+    // after a desktop Refresh, so no parameters or presets are
+    // served to the browser.
     serde_json::to_vec(&serde_json::json!({
-        "params": params,
-        "preset": params.preset().label(),
-        "presets": presets,
-        // Reset is explicitly Desktop New, independent of preset
-        // list order. Current params above may be a saved preset or
-        // custom value and are not changed by this field.
-        "reset_preset": crate::maps::DepthPreset::DesktopNew.label(),
-        "reset_params": crate::maps::DepthParams::default(),
         "version": crate::maps::depth_version(),
     }))
     .unwrap_or_default()
-}
-fn route_depth_post(body: &[u8]) -> Response {
-    let Ok(params) = serde_json::from_slice::<crate::maps::DepthParams>(body) else {
-        return Response::bad_request();
-    };
-    crate::maps::set_depth_params(params);
-    Response::ok_owned("application/json", depth_payload())
 }
 fn route(data: &Data, path: &str, query: &str) -> Response {
     match path {
@@ -1922,7 +1951,7 @@ fn read_bounded_line(reader: &mut BufReader<TcpStream>, deadline: Instant, max: 
 /// Validate the headers that matter for a loopback, token-in-URL page:
 /// the authority must be this server (DNS-rebinding defence in depth),
 /// cross-site fetches are refused, and a GET carries no body framing.
-fn validate_headers(lines: &[Vec<u8>], port: u16, method: &str) -> Result<usize, Response> {
+fn validate_headers(lines: &[Vec<u8>], port: u16) -> Result<(), Response> {
     let mut host: Option<String> = None;
     let mut fetch_site: Option<String> = None;
     let mut content_length: Option<String> = None;
@@ -1999,13 +2028,12 @@ fn validate_headers(lines: &[Vec<u8>], port: u16, method: &str) -> Result<usize,
             .map_err(|_| Response::bad_request())?,
         None => 0,
     };
-    if method == "GET" && length != 0 {
+    // The web map is read-only; Depth Map Settings are desktop-only
+    // and no route accepts a request body.
+    if length != 0 {
         return Err(Response::bad_request());
     }
-    if method == "POST" && length > 8192 {
-        return Err(Response::bad_request());
-    }
-    Ok(length)
+    Ok(())
 }
 
 /// Write under an overall deadline: a client reading a byte at a
@@ -2207,7 +2235,7 @@ fn handle(stream: &mut TcpStream, data: &Data, token: &str, port: u16, shared: &
         return;
     }
     let inner_path = &path[token.len() + 1..];
-    if method != "GET" && !(method == "POST" && inner_path == "/api/depth.json") {
+    if method != "GET" {
         respond_early(
             stream,
             &mut reader,
@@ -2249,20 +2277,9 @@ fn handle(stream: &mut TcpStream, data: &Data, token: &str, port: u16, shared: &
             _ => return,
         }
     }
-    let content_length = match validate_headers(&headers, port, method) {
-        Ok(length) => length,
-        Err(response) => {
-            respond_early(stream, &mut reader, &response, false);
-            return;
-        }
-    };
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let _ = reader.get_ref().set_read_timeout(Some(remaining));
-        if reader.read_exact(&mut body).is_err() {
-            return;
-        }
+    if let Err(response) = validate_headers(&headers, port) {
+        respond_early(stream, &mut reader, &response, false);
+        return;
     }
     if shared.stop.load(Ordering::Acquire) {
         return;
@@ -2270,11 +2287,7 @@ fn handle(stream: &mut TcpStream, data: &Data, token: &str, port: u16, shared: &
     // Imported data is validated at start, but a handler must still
     // answer rather than die if anything unexpected panics.
     let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if method == "POST" {
-            route_depth_post(&body)
-        } else {
-            route(data, inner_path, query)
-        }
+        route(data, inner_path, query)
     }))
     .unwrap_or_else(|_| Response::internal_error());
     // A stop that landed while routing or baking wins over the
@@ -2465,7 +2478,7 @@ mod tests {
             slots_cache: Mutex::new(BTreeMap::new()),
             slots_lock: Mutex::new(()),
             images: Mutex::new(ImageCache::default()),
-            bake_lock: Mutex::new(()),
+            bake_locks: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -2548,15 +2561,34 @@ mod tests {
         );
         // Border segments are vectors in world coordinates along
         // the biome boundary, not a baked raster.
+        let batches = BTreeMap::new();
         let segments: Vec<[[f32; 2]; 2]> = serde_json::from_slice(
-            &border_segments_json(&meta, MapLayer::Surface, &biomes, &depth).unwrap(),
+            &border_segments_json(
+                &meta,
+                &batches,
+                &meta.biomes,
+                MapLayer::Surface,
+                &biomes,
+                &depth,
+            )
+            .unwrap(),
         )
         .unwrap();
         assert!(!segments.is_empty());
         assert!(segments.iter().flatten().all(|point| {
             point[0] >= -2048.0 && point[0] <= 2048.0 && point[1] >= -2048.0 && point[1] <= 2048.0
         }));
-        assert!(border_segments_json(&meta, MapLayer::Surface, &[0], &depth).is_err());
+        assert!(
+            border_segments_json(
+                &meta,
+                &batches,
+                &meta.biomes,
+                MapLayer::Surface,
+                &[0],
+                &depth
+            )
+            .is_err()
+        );
         assert!(bake_png(&meta, MapLayer::Surface, "biome", 1024, &[0], &depth, None).is_err());
         // Highlight masks use the desktop gold, flip rows north-first,
         // and leave other regions transparent.
@@ -2697,8 +2729,11 @@ mod tests {
         let default = crate::maps::DepthParams::default();
         let reference = crate::maps::DepthPreset::Reference.params();
         assert_ne!(default.cache_key(), reference.cache_key());
+        let batches = BTreeMap::new();
         let a = bake_png_with(
             &meta,
+            &batches,
+            &meta.biomes,
             MapLayer::Surface,
             "neutral",
             1024,
@@ -2710,6 +2745,8 @@ mod tests {
         .unwrap();
         let b = bake_png_with(
             &meta,
+            &batches,
+            &meta.biomes,
             MapLayer::Surface,
             "neutral",
             1024,
@@ -2774,28 +2811,24 @@ mod tests {
             assert_ne!(tinted, grey, "{}", preset.label());
         }
         let payload: serde_json::Value = serde_json::from_slice(&depth_payload()).unwrap();
-        let names: Vec<_> = payload["presets"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|preset| preset["name"].as_str())
-            .collect();
-        assert_eq!(names.first(), Some(&"Desktop Classic"));
-        assert_eq!(names.get(1), Some(&"Desktop New"));
-        assert!(!names.contains(&"Desktop Default"));
-        assert!(names.contains(&"Reference"));
-        assert!(names.contains(&"No Shadows"));
-        assert_eq!(payload["reset_preset"], "Desktop New");
-        let reset_params: crate::maps::DepthParams =
-            serde_json::from_value(payload["reset_params"].clone()).unwrap();
-        assert_eq!(reset_params, crate::maps::DepthPreset::DesktopNew.params());
-        assert!(APP_JS.contains("depthResetParams"));
-        assert!(!APP_JS.contains("depthPresets[0].params"));
+        assert_eq!(
+            payload.as_object().unwrap().keys().collect::<Vec<_>>(),
+            vec!["version"],
+            "web depth payload must not expose desktop settings"
+        );
+        assert!(payload["version"].is_u64());
         // The page must bust the browser image cache with the shared
-        // version and poll it, or Refresh and desktop changes only
-        // appear after a page reload.
+        // version and poll it, or desktop Refresh changes only
+        // appear after a page reload. Settings controls themselves
+        // are desktop-only and must not return to the web map.
         assert!(APP_JS.contains("&v=${version}"));
-        assert!(APP_JS.contains("setInterval(pollDepthControls, 1500)"));
+        assert!(APP_JS.contains("setInterval(pollDepthVersion, 1500)"));
+        assert!(!APP_JS.contains("depth-debug"));
+        assert!(!APP_JS.contains("depth-presets"));
+        assert!(!APP_JS.contains("method: \"POST\""));
+        assert!(!INDEX_HTML.contains("Depth Map Settings"));
+        assert!(!INDEX_HTML.contains("depth-debug"));
+        assert!(!STYLE_CSS.contains("#depth-debug"));
         // Picking shares the cached selection with drawing; a
         // draw-local suppressed set here broke every map click.
         assert!(!APP_JS.contains("suppressedObjects"));
@@ -3127,7 +3160,8 @@ mod tests {
         .unwrap();
         assert_eq!(point["height"], serde_json::Value::Null);
         assert_eq!(point["biome"], serde_json::Value::Null);
-        // Land below the shoreline reports neither either.
+        // Finite land-raster samples below the shoreline still
+        // report Land, matching the desktop region definition.
         let land_names = ["Land".to_owned()];
         let land_inventory = serde_json::json!([[]]);
         let point: serde_json::Value = serde_json::from_slice(&point_json(
@@ -3144,7 +3178,45 @@ mod tests {
             -2048.0,
         ))
         .unwrap();
-        assert_eq!(point["height"], serde_json::Value::Null);
+        assert_eq!(point["height"], -100.0);
+        assert_eq!(point["biome"], "Land");
+    }
+
+    #[test]
+    fn layer_regions_match_desktop_land_and_cave_rules() {
+        let meta = synthetic_meta();
+        let biomes = vec![0u8; 16];
+        let land_names = ["Land".to_owned()];
+        let land = layer_regions(
+            &meta,
+            &BTreeMap::new(),
+            MapLayer::Land,
+            &land_names,
+            &biomes,
+            &[-1.0, 0.0, 0.05, f32::NAN]
+                .into_iter()
+                .chain([f32::NAN; 12])
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(&land[..4], &[0, 0, 0, REGION_NONE]);
+
+        let mut batches = BTreeMap::new();
+        batches.insert([3, 2, 3], "JellyshroomCaves".to_owned());
+        let names = layer_region_names(&meta, &batches);
+        let cave_names = &names[MapLayer::MidCaves.index()];
+        let cave = layer_regions(
+            &meta,
+            &batches,
+            MapLayer::MidCaves,
+            cave_names,
+            &biomes,
+            &[-100.0; 16],
+        );
+        assert_eq!(cave_names[cave[0] as usize], "JellyshroomCaves");
+        assert_eq!(
+            cave_names[cave[1] as usize],
+            meta.layer_name(MapLayer::MidCaves)
+        );
     }
 
     #[test]

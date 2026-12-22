@@ -21,8 +21,8 @@ use std::collections::BTreeMap;
 /// imported world origin, matching `batch_at`.
 pub(crate) const BATCH_GRID_SIZE: f32 = 160.0;
 /// Mini2 chunk stride in metres, from the `Chunk-x-y-z` tile keys.
-/// Chunk indices count from world zero; imported data carries the
-/// stride only through those keys, with no recorded phase.
+/// Chunk indices count from the imported world origin, matching the
+/// seam welder's tile coordinates (`origin + index * stride`).
 pub(crate) const CHUNK_GRID_SIZE: f32 = 128.0;
 /// Fixed coordinate grid spacing in metres, aligned to world zero
 /// so labels are round world coordinates at every zoom.
@@ -294,8 +294,9 @@ pub(crate) fn spawn_density_available(meta: &Metadata, slots: &[Slot]) -> bool {
     })
 }
 
-/// Height Slice Grid cells: for each 128 m cell, the 100 m surface
-/// height band containing the most non-void raster samples. This is
+/// Height Slice Grid cells: for each Atlas-derived 128 m cell, the
+/// 100 m surface height band containing the most non-void raster
+/// samples in that cell. This is
 /// a dominant band, not an average, so a cell split between a deep
 /// channel and a plateau reports the band most of its surface is in.
 /// Returns None when the surface raster does not match metadata or
@@ -349,8 +350,9 @@ pub(crate) fn height_slice_cells(
     (!cells.is_empty()).then_some(cells)
 }
 
-/// World Edge/Void Grid cells: the fraction of each 128 m cell whose
-/// imported biome is a void/world-edge biome. Only cells containing
+/// World Edge/Void Grid cells: the fraction of raster samples in
+/// each Atlas-derived 128 m cell whose imported biome is a
+/// void/world-edge biome. Only cells containing
 /// some void are returned. Returns None when the biome raster does
 /// not match metadata or names no void biome, so both maps can
 /// disable the toggle instead of drawing an invented edge.
@@ -394,7 +396,8 @@ pub(crate) fn world_edge_cells(meta: &Metadata, biomes: &[u8]) -> Option<Vec<Der
 }
 
 /// Spawn Slot Density Grid cells: eligible imported spawn slots per
-/// 128 m cell. Slots with non-positive density cannot spawn and are
+/// Atlas-derived 128 m cell, as a count rather than an area-normalised
+/// density. Slots with non-positive density cannot spawn and are
 /// excluded; object filters and layer selection do not change the
 /// count, so the grid describes the import rather than the current
 /// selection.
@@ -704,9 +707,14 @@ mod tests {
                 .copied(),
             Some(-2048.0)
         );
-        let chunk = grid_lines(-2048.0, 2048.0, CHUNK_GRID_SIZE, 0.0);
+        let chunk = grid_lines(-2048.0, 2048.0, CHUNK_GRID_SIZE, -2048.0);
         assert_eq!(chunk.len(), 33);
         assert!(chunk.contains(&0.0));
+        // Chunk labels name tile-key indices from the imported
+        // origin, not world-zero indices: at origin -2048 the line
+        // through world zero starts chunk 16, not chunk 0.
+        assert_eq!(grid_index(0.0, CHUNK_GRID_SIZE, -2048.0), 16);
+        assert_eq!(grid_index(-2048.0, CHUNK_GRID_SIZE, -2048.0), 0);
         assert_eq!(grid_index(160.0, BATCH_GRID_SIZE, -2048.0), 14);
         assert!(grid_lines(0.0, 10.0, 0.0, 0.0).is_empty());
     }

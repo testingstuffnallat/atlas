@@ -1311,8 +1311,10 @@ impl Gpu {
                 let dy = (ends[1][1] - ends[0][1]) * h as f32;
                 let length = (dx * dx + dy * dy).sqrt().max(0.001);
                 let offset = [
-                    -dy / length * 2.65 * info.pixels_per_point / w as f32,
-                    dx / length * 2.65 * info.pixels_per_point / h as f32,
+                    -dy / length * crate::maps::BIOME_BORDER_WIDTH * info.pixels_per_point
+                        / w as f32,
+                    dx / length * crate::maps::BIOME_BORDER_WIDTH * info.pixels_per_point
+                        / h as f32,
                 ];
                 let corners = [
                     [ends[0][0] + offset[0], ends[0][1] + offset[1], ends[0][2]],
@@ -1322,7 +1324,12 @@ impl Gpu {
                 ];
                 for i in [0, 1, 2, 2, 1, 3] {
                     border_vertices.extend(corners[i]);
-                    border_vertices.extend([1., 215. / 255., 50. / 255., 1.]);
+                    border_vertices.extend([
+                        248. / 255.,
+                        197. / 255.,
+                        95. / 255.,
+                        crate::maps::BIOME_BORDER_ALPHA as f32 / 255.,
+                    ]);
                 }
             }
             if !border_vertices.is_empty() {

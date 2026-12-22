@@ -420,7 +420,7 @@ impl Atlas {
                                     ui.checkbox(&mut self.grids.coordinate, "Coordinate Grid")
                                         .on_hover_text("Fixed 500 m lines aligned to world zero, labelled with world X and Z coordinates.");
                                     ui.checkbox(&mut self.grids.chunk, "Chunk Grid")
-                                        .on_hover_text("128 m Mini2 chunks, counted from world zero. Labels show chunk X and Z indices when zoomed in.");
+                                        .on_hover_text("128 m Mini2 chunks, counted from the imported world origin like their tile keys. Labels show chunk X and Z indices when zoomed in.");
                                     ui.add_enabled(false, egui::Checkbox::new(&mut false, "LOD Grid"))
                                         .on_disabled_hover_text("Terrain LOD loads detail tiles by distance and budget around the camera, so it has no fixed grid to draw. Import Tile Grid shows the tiles themselves.");
                                     // Availability is decided upfront, as on
@@ -482,7 +482,7 @@ impl Atlas {
                                             "Height Slice Grid",
                                         ),
                                     )
-                                    .on_hover_text("128 m cells coloured by the 100 m surface height band containing most of each cell, labelled with that band when zoomed in.")
+                                    .on_hover_text("Atlas-derived 128 m cells coloured by the 100 m surface height band containing most non-void samples in each cell, labelled with that band when zoomed in.")
                                     .on_disabled_hover_text("No usable surface heights in this import.");
                                     if !height_slice_available {
                                         ui.weak("No usable surface heights in this import.");
@@ -517,7 +517,7 @@ impl Atlas {
                                             "Spawn Slot Density Grid",
                                         ),
                                     )
-                                    .on_hover_text("128 m cells shaded and labelled by eligible imported spawn slots per cell, regardless of current object filters.")
+                                    .on_hover_text("Atlas-derived 128 m cells shaded and labelled by eligible imported spawn slot count per cell, regardless of current object filters.")
                                     .on_disabled_hover_text("No eligible spawn slots in this import.");
                                     if !spawn_density_available {
                                         ui.weak("No eligible spawn slots in this import.");
@@ -537,7 +537,7 @@ impl Atlas {
                                             "World Edge/Void Grid",
                                         ),
                                     )
-                                    .on_hover_text("128 m cells shaded by the fraction of imported void or world-edge biome in each cell, labelled with that percentage when zoomed in.")
+                                    .on_hover_text("Atlas-derived 128 m cells shaded by the fraction of samples with imported void or world-edge biome in each cell, labelled with that percentage when zoomed in.")
                                     .on_disabled_hover_text("No void or world-edge cells in this import.");
                                     if !world_edge_available {
                                         ui.weak("No void or world-edge cells in this import.");
@@ -851,16 +851,6 @@ impl Atlas {
                 crate::ui_polish::sidebar_scroll(ui, "inspector_scroll", |ui| {
                     crate::ui_polish::resizable_section_state(
                         ui,
-                        "map-biome",
-                        "Biome",
-                        crate::ui_polish::SECTION_HEIGHT_MD,
-                        crate::ui_polish::SECTION_MIN_HEIGHT,
-                        true,
-                        None,
-                        |ui| crate::ui_polish::card(ui, |ui| self.biome_panel(ui)),
-                    );
-                    crate::ui_polish::resizable_section_state(
-                        ui,
                         "map-object-data",
                         "Object Data",
                         crate::ui_polish::SECTION_HEIGHT_LG,
@@ -876,6 +866,16 @@ impl Atlas {
                                 }
                             });
                         },
+                    );
+                    crate::ui_polish::resizable_section_state(
+                        ui,
+                        "map-biome",
+                        "Biome",
+                        crate::ui_polish::SECTION_HEIGHT_MD,
+                        crate::ui_polish::SECTION_MIN_HEIGHT,
+                        true,
+                        None,
+                        |ui| crate::ui_polish::card(ui, |ui| self.biome_panel(ui)),
                     );
                     crate::ui_polish::resizable_section_state(
                         ui,
@@ -1049,8 +1049,13 @@ impl Atlas {
                         painter.line_segment(
                             [a, b],
                             Stroke::new(
-                                2.65_f32,
-                                Color32::from_rgba_unmultiplied(248, 197, 95, 210),
+                                maps::BIOME_BORDER_WIDTH,
+                                Color32::from_rgba_unmultiplied(
+                                    248,
+                                    197,
+                                    95,
+                                    maps::BIOME_BORDER_ALPHA,
+                                ),
                             ),
                         );
                     }
@@ -1445,7 +1450,7 @@ impl Atlas {
                                     screen(p[0], p[1])
                                 },
                             ],
-                            Stroke::new(1.5_f32, crate::ui_polish::GOLD()),
+                            Stroke::new(maps::CRATER_OUTLINE_WIDTH, crate::ui_polish::GOLD()),
                         );
                     }
                 }
@@ -1934,12 +1939,12 @@ impl Atlas {
         if grids.chunk {
             let colour = Color32::from_rgba_unmultiplied(178, 140, 255, 128);
             let labelled = CHUNK_GRID_SIZE * scale >= 36.0;
-            lattice(CHUNK_GRID_SIZE, 0.0, 0.0, colour, &|vertical, value| {
+            lattice(CHUNK_GRID_SIZE, minx, minz, colour, &|vertical, value| {
                 labelled.then(|| {
                     format!(
                         "{} {}",
                         if vertical { "Chunk X" } else { "Chunk Z" },
-                        grid_index(value, CHUNK_GRID_SIZE, 0.0)
+                        grid_index(value, CHUNK_GRID_SIZE, if vertical { minx } else { minz })
                     )
                 })
             });

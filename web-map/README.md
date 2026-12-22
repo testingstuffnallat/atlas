@@ -6,8 +6,8 @@ placed objects, spawn slots, authored sites, custom markers and Goto.
 Layout mirrors the desktop Map: Explore panel (Markers, Map with
 Options, Grids, Overlays and Scanner Room Coverage subsections, Object
 Filters, Objects, and Goto pinned below the scrolling sections),
-centre map with footer counts, and Information panel (Biome, Object
-Data, Marker Colours, Biome Legend). Objects use the desktop
+centre map with footer counts, and Information panel (Object Data,
+Biome, Marker Colours, Biome Legend). Objects use the desktop
 category grouping, merged variants, placed/slot counts, search,
 capability filters and category checkboxes. Authored sites follow
 the selected object prefabs, as on desktop; there is no separate
@@ -18,11 +18,13 @@ Import Tile Grid, Cave Batch Grid, Height Slice Grid, Scanner
 Coverage Grid, Spawn Slot Density Grid and World Edge/Void Grid,
 matching desktop; LOD Grid is shown disabled on both because terrain
 LOD has no fixed lattice, and a grid the import cannot draw is
-disabled upfront with its reason on both. The four derived grids use 128 m cells:
-dominant 100 m surface height band, placed-scanner discs clipped to
-the cells they reach with reaching-scanner count and covered-cell
-percentage labels, eligible spawn slots per cell, and void-biome
-fraction.
+disabled upfront with its reason on both. Chunk Grid lines and
+labels count from the imported world origin, matching Mini2 tile
+keys. The four derived grids use Atlas-derived 128 m cells counted
+from that origin: dominant 100 m surface height band among non-void
+samples, placed-scanner discs clipped to the cells they reach with
+reaching-scanner count and covered-cell percentage labels, eligible
+spawn slot count per cell, and void-biome sample fraction.
 Overlays include Biome Highlights (hover and selected biome, on by
 default, turning it off keeps biome information and selection),
 Biome Borders, Outline Crater/World Edge,
@@ -41,11 +43,13 @@ Excluded, by request or because the data is not served: themes
 (Atlas Dark palette only), terrain textures and their toggles
 (Terrain LOD, Trim Map Edge, Smooth Edges; without Trim Map Edge the
 web depth edge shows the full imported terrain, matching the desktop
-toggle-off default), object models and Object
-Renders, save data and the Save Data section, Small Caves and Height
-Slice derived views, brine pools, temperature, alien arches, and
-export. Layer images default to 1024px, with 2048px and 4096px
-options for sharper deep zoom. Markers, scanners and visited state are browser
+toggle-off default), Depth Map Settings
+(desktop only; the web map still renders the shared applied depth
+state and polls its version), object models and Object Renders, save
+data and the Save Data section, Small Caves and Height Slice derived
+views, brine pools, temperature, alien arches, and export. Layer
+images default to 1024px, with 2048px and 4096px options for sharper
+deep zoom. Markers, scanners and visited state are browser
 localStorage, not synced with desktop pins, scanners or visited
 state. The Aurora overlay is the authored footprint polygon, not
 the excluded object model.

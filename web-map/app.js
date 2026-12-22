@@ -23,8 +23,8 @@ const ACCENT = "#57b7d6";
 // zoom, so outlines stay the same crisp width fitted or zoomed in.
 // Biome borders were previously a baked raster that shrank below
 // one pixel at fit-to-world and broke into dotted steps.
-const BIOME_BORDER_WIDTH = 2.25;
-const CRATER_OUTLINE_WIDTH = 2.5;
+const BIOME_BORDER_WIDTH = 2.65;
+const CRATER_OUTLINE_WIDTH = 1.5;
 
 function validMarker(value) {
   if (!value || typeof value !== "object" || typeof value.name !== "string") return null;
@@ -89,7 +89,8 @@ const state = {
   slots: [],
   layer: "surface",
   image: null,
-  borders: null,
+  bordersByLayer: new Map(),
+  bordersPending: new Map(),
   center: [0, 0],
   zoom: 1,
   scale: 0.2,
@@ -378,28 +379,57 @@ async function loadLayerImage() {
   try {
     const island = $("opt-floating-island").checked ? 1 : 0;
     const size = $("layer-resolution").value;
-    const [image, borders] = await Promise.all([
-      // The version query is the cache buster: the URL otherwise
-      // stays identical when depth settings change, and browsers
-      // may serve the previous PNG from their image cache even
-      // though the server sends no-store and rebakes by version.
-      mode ? loadImage(`api/layer/${layer}/${mode}.png?size=${size}&island=${island}&v=${version}`) : null,
-      fetchJson(`api/layer/${layer}/borders.json`)
-        .then((segments) => Array.isArray(segments) ? segments : null)
-        .catch(() => null),
-    ]);
+    // The version query is the cache buster: the URL otherwise
+    // stays identical when depth settings change, and browsers
+    // may serve the previous PNG from their image cache even
+    // though the server sends no-store and rebakes by version.
+    const image = mode
+      ? await loadImage(`api/layer/${layer}/${mode}.png?size=${size}&island=${island}&v=${version}`)
+      : null;
     if (generation !== layerGeneration) return false;
     state.image = image;
-    state.borders = borders;
     layerDepthVersion = version;
-    setStatus(borders ? "" : "Biome borders unavailable");
+    setStatus("");
     scheduleDraw();
+    if ($("opt-borders").checked) void ensureBorders(layer);
     return true;
   } catch (error) {
     if (generation !== layerGeneration) return false;
     setStatus(`Could not load layer: ${error.message}`);
     scheduleDraw();
     return false;
+  }
+}
+// Borders are opt-in and can be a large payload, so fetch them
+// only when Biome Borders is on. Cache per layer for the page
+// session; the server also caches its baked JSON. A failed layer
+// is remembered as unavailable until the toggle is cycled, rather
+// than refetching on every draw or layer visit.
+async function ensureBorders(layer = state.layer) {
+  if (!$("opt-borders").checked || state.bordersByLayer.has(layer)) {
+    if ($("opt-borders").checked && state.bordersByLayer.get(layer) === null &&
+        layer === state.layer) {
+      setStatus("Biome borders unavailable");
+    }
+    scheduleDraw();
+    return;
+  }
+  let pending = state.bordersPending.get(layer);
+  if (!pending) {
+    pending = fetchJson(`api/layer/${layer}/borders.json`)
+      .then((segments) => Array.isArray(segments) ? segments : null)
+      .catch(() => null)
+      .then((segments) => {
+        state.bordersByLayer.set(layer, segments);
+        state.bordersPending.delete(layer);
+        return segments;
+      });
+    state.bordersPending.set(layer, pending);
+  }
+  const segments = await pending;
+  if (layer === state.layer && $("opt-borders").checked) {
+    setStatus(segments ? "" : "Biome borders unavailable");
+    scheduleDraw();
   }
 }
 function updateScale() {
@@ -453,12 +483,18 @@ function draw() {
   const size = meta.world_size * state.scale;
   ctx.imageSmoothingEnabled = true;
   if (state.image) ctx.drawImage(state.image, left, top, size, size);
-  if ($("opt-borders").checked && state.borders) drawBiomeBorders();
+  // Desktop order: terrain, biome borders and highlights,
+  // overlays, grids, objects and markers, then the
+  // crater/world outline.
+  if ($("opt-borders").checked && state.bordersByLayer.get(state.layer)) {
+    drawBiomeBorders();
+  }
   drawBiomeHighlights(left, top, size);
   drawOverlays();
   drawGrids();
   state.drawnCount = drawSitesAndObjects();
   if ($("opt-markers").checked) drawMarkers();
+  drawCraterOutline();
   drawPickAndGoto();
   updateCounts();
   const bar = $("scale-bar");
@@ -513,9 +549,14 @@ function strokeSegments(segments, colour, width) {
   ctx.lineWidth = 1;
 }
 function drawBiomeBorders() {
-  // Same pale colour and effective alpha as the old baked image:
-  // rgba(220, 238, 248, 200) drawn at 0.82 global alpha.
-  strokeSegments(state.borders, "rgba(220,238,248,0.64)", BIOME_BORDER_WIDTH);
+  // Desktop gold at alpha 247/255, emitted once per boundary.
+  strokeSegments(state.bordersByLayer.get(state.layer),
+    "rgba(248,197,95,0.969)", BIOME_BORDER_WIDTH);
+}
+function drawCraterOutline() {
+  if ($("opt-crater").checked && Array.isArray(state.overlays?.crater)) {
+    strokeSegments(state.overlays.crater, "rgba(248,197,95,1)", CRATER_OUTLINE_WIDTH);
+  }
 }
 function biomeHighlightKey(region) {
   return `${state.layer}/${region}/${$("layer-resolution").value}`;
@@ -632,9 +673,6 @@ function drawOverlays() {
     }
   }
   drawScanners();
-  if ($("opt-crater").checked && Array.isArray(overlays.crater)) {
-    strokeSegments(overlays.crater, GOLD, CRATER_OUTLINE_WIDTH);
-  }
 }
 function scannerRules(scanner) {
   const rules = state.overlays?.scanner;
@@ -1061,20 +1099,27 @@ function drawGrids() {
   const maxX = minX + state.meta.world_size;
   const maxZ = minZ + state.meta.world_size;
   ctx.font = "10px system-ui";
+  const [worldLeft, worldTop] = worldToScreen(minX, maxZ);
+  const [worldRight, worldBottom] = worldToScreen(maxX, minZ);
+  const clipLeft = Math.max(0, worldLeft);
+  const clipRight = Math.min(canvas.clientWidth, worldRight);
+  const clipTop = Math.max(0, worldTop);
+  const clipBottom = Math.min(canvas.clientHeight, worldBottom);
   const lattice = (size, phaseX, phaseZ, colour, label) => {
+    if (clipRight < clipLeft || clipBottom < clipTop) return;
     ctx.strokeStyle = colour;
     ctx.fillStyle = colour;
     ctx.lineWidth = 1;
     ctx.beginPath();
     for (const x of gridLines(minX, maxX, size, phaseX)) {
       const [px] = worldToScreen(x, 0);
-      if (px < -1 || px > canvas.clientWidth + 1) continue;
-      ctx.moveTo(px, 0); ctx.lineTo(px, canvas.clientHeight);
+      if (px < clipLeft - 1 || px > clipRight + 1) continue;
+      ctx.moveTo(px, clipTop); ctx.lineTo(px, clipBottom);
     }
     for (const z of gridLines(minZ, maxZ, size, phaseZ)) {
       const [, py] = worldToScreen(0, z);
-      if (py < -1 || py > canvas.clientHeight + 1) continue;
-      ctx.moveTo(0, py); ctx.lineTo(canvas.clientWidth, py);
+      if (py < clipTop - 1 || py > clipBottom + 1) continue;
+      ctx.moveTo(clipLeft, py); ctx.lineTo(clipRight, py);
     }
     ctx.stroke();
     if (!label) return;
@@ -1226,8 +1271,16 @@ function drawGrids() {
     ctx.beginPath();
     const [axisX] = worldToScreen(0, 0);
     const [, axisY] = worldToScreen(0, 0);
-    ctx.moveTo(axisX, 0); ctx.lineTo(axisX, canvas.clientHeight);
-    ctx.moveTo(0, axisY); ctx.lineTo(canvas.clientWidth, axisY);
+    const [worldLeft, worldTop] = worldToScreen(minX, maxZ);
+    const [worldRight, worldBottom] = worldToScreen(maxX, minZ);
+    if (axisX >= worldLeft && axisX <= worldRight) {
+      ctx.moveTo(axisX, Math.max(0, worldTop));
+      ctx.lineTo(axisX, Math.min(canvas.clientHeight, worldBottom));
+    }
+    if (axisY >= worldTop && axisY <= worldBottom) {
+      ctx.moveTo(Math.max(0, worldLeft), axisY);
+      ctx.lineTo(Math.min(canvas.clientWidth, worldRight), axisY);
+    }
     ctx.stroke();
   }
   if ($("opt-grid-batch").checked) {
@@ -1239,9 +1292,9 @@ function drawGrids() {
   }
   if ($("opt-grid-chunk").checked) {
     const labelled = chunkSize * state.scale >= 36;
-    lattice(chunkSize, 0, 0, "rgba(178,140,255,0.50)",
+    lattice(chunkSize, minX, minZ, "rgba(178,140,255,0.50)",
       labelled ? (vertical, value) =>
-        `${vertical ? "Chunk X" : "Chunk Z"} ${Math.round(value / chunkSize)}`
+        `${vertical ? "Chunk X" : "Chunk Z"} ${Math.round((value - (vertical ? minX : minZ)) / chunkSize)}`
         : null);
   }
   if ($("opt-grid-cave-batch").checked && Array.isArray(grids.cave_batches)) {
@@ -2354,7 +2407,19 @@ $("collapse-objects").addEventListener("click", () => {
   renderObjectList();
 });
 $("search").addEventListener("input", renderObjectList);
-for (const id of ["opt-borders", "opt-grid", "opt-grid-batch",
+$("opt-borders").addEventListener("change", () => {
+  if ($("opt-borders").checked) {
+    // Cycling the toggle retries a layer that previously failed.
+    if (state.bordersByLayer.get(state.layer) === null) {
+      state.bordersByLayer.delete(state.layer);
+    }
+    void ensureBorders();
+  } else if ($("status").textContent === "Biome borders unavailable") {
+    setStatus("");
+  }
+  scheduleDraw();
+});
+for (const id of ["opt-grid", "opt-grid-batch",
                   "opt-grid-coordinate", "opt-grid-chunk",
                   "opt-grid-import-tile", "opt-grid-cave-batch",
                   "opt-grid-height-slice", "opt-grid-scanner-coverage",
@@ -2486,156 +2551,14 @@ window.addEventListener("resize", scheduleDraw);
 window.addEventListener("beforeunload", saveView);
 init();
 
-// Depth debug settings share server state with the desktop app.
-const depthFields = [
-  ["relief_strength", "Relief Strength", 0, 3, 0.01],
-  ["ambient_fill", "Ambient Fill", 0, 1, 0.01],
-  ["light_azimuth", "Light Direction", -180, 180, 1],
-  ["light_height", "Light Height", 0.05, 0.99, 0.01],
-  ["fine_radius", "Fine Radius", 0.5, 64, 0.5],
-  ["fine_weight", "Fine Weight", 0, 1, 0.01],
-  ["broad_radius", "Broad Radius", 0.5, 128, 0.5],
-  ["broad_weight", "Broad Weight", 0, 1, 0.01],
-  ["local_radius", "Local Radius", 0.5, 128, 0.5],
-  ["local_strength", "Local Strength", 0, 4, 0.05],
-  ["local_min", "Local Minimum", -0.5, 0, 0.005],
-  ["local_max", "Local Maximum", 0, 0.5, 0.005],
-  ["occlusion_radius", "Occlusion Radius", 8, 512, 1],
-  ["occlusion_strength", "Occlusion Strength", 0, 1.5, 0.01],
-  ["occlusion_power", "Occlusion Power", 0.25, 3, 0.05],
-  ["depth_strength", "Depth Strength", 0, 1, 0.01],
-  ["depth_curve", "Depth Curve", 1, 1000, 1],
-  ["depth_exponent", "Depth Exponent", 0.2, 4, 0.05],
-  ["min_brightness", "Minimum Brightness", 0, 1, 0.01],
-  ["max_brightness", "Maximum Brightness", 0, 1, 0.01],
-  ["black_point", "Black Point", 0, 0.9, 0.01],
-  ["white_point", "White Point", 0.1, 1, 0.01],
-  ["contrast", "Contrast", 0.1, 3, 0.01],
-  ["gamma", "Gamma", 0.1, 3, 0.01],
-  ["highlight_rolloff", "Highlight Rolloff", 0, 2, 0.01],
-  ["pigment_strength", "Pigment Strength", 0, 2, 0.01],
-  ["contour_strength", "Contour Strength", 0, 1, 0.01],
-  ["contour_interval", "Contour Interval", 1, 200, 1],
-  ["edge_strength", "Edge Strength", 0, 1, 0.01],
-  ["percentile_low", "Percentile Low", 0, 49, 0.5],
-  ["percentile_high", "Percentile High", 51, 100, 0.5],
-];
-const depthChecks = [
-  ["hillshade", "Hillshade"], ["local_relief", "Local Relief"],
-  ["depth_tone", "Depth Tone"], ["invert_depth", "Invert Depth"],
-  ["neutral", "Neutral"], ["void_exclusion", "Void Exclusion"],
-];
-let depthParams = null;
-let depthAppliedParams = null;
-let depthPresets = [];
-let depthResetParams = null;
+// Depth Map Settings live on desktop only. The web map polls the
+// shared applied-state version so desktop Refresh changes rebake
+// the layer here without exposing settings controls or payloads.
 let depthSyncing = false;
-function renderDepthControls() {
-  const presets = $("depth-presets");
-  presets.replaceChildren();
-  for (const { name, params } of depthPresets) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.textContent = name;
-    button.className = JSON.stringify(params) === JSON.stringify(depthParams) ? "selected" : "";
-    button.addEventListener("click", () => {
-      depthParams = structuredClone(params);
-      renderDepthControls();
-    });
-    presets.append(button);
-  }
-  const reset = document.createElement("button");
-  reset.type = "button";
-  reset.textContent = "Reset";
-  reset.addEventListener("click", () => {
-    depthParams = structuredClone(depthResetParams);
-    renderDepthControls();
-  });
-  presets.append(reset);
-  const active = depthPresets
-    .find(({ params }) => JSON.stringify(params) === JSON.stringify(depthParams));
-  $("depth-preset-name").textContent = `Preset, ${active ? active.name : "Custom"}`;
-  updateDepthApplied();
-  const controls = $("depth-controls");
-  controls.replaceChildren();
-  const checks = document.createElement("div");
-  checks.className = "depth-checks";
-  for (const [key, label] of depthChecks) {
-    const row = document.createElement("label");
-    const input = document.createElement("input");
-    input.type = "checkbox";
-    input.checked = Boolean(depthParams[key]);
-    input.addEventListener("change", () => {
-      depthParams[key] = input.checked;
-      renderDepthControls();
-    });
-    row.append(input, ` ${label}`);
-    checks.append(row);
-  }
-  controls.append(checks);
-  for (const [key, label, min, max, step] of depthFields) {
-    const row = document.createElement("label");
-    const value = document.createElement("span");
-    value.textContent = ` ${depthParams[key]}`;
-    const input = document.createElement("input");
-    input.type = "range";
-    input.min = min; input.max = max; input.step = step;
-    input.value = depthParams[key];
-    input.setAttribute("aria-label", label);
-    input.addEventListener("input", () => {
-      depthParams[key] = Number(input.value);
-      value.textContent = ` ${input.value}`;
-      updateDepthApplied();
-    });
-    input.addEventListener("change", renderDepthControls);
-    row.append(label, value, input);
-    controls.append(row);
-  }
-}
-function depthUnapplied() {
-  return JSON.stringify(depthParams) !== JSON.stringify(depthAppliedParams);
-}
-function updateDepthApplied() {
-  const unapplied = depthUnapplied();
-  $("depth-refresh").disabled = !unapplied;
-  $("depth-applied").textContent = unapplied ? "Unapplied changes" : "Applied";
-}
-// Manual Refresh only: edits above change pending values and never
-// POST, rerender or reload the layer until this is clicked once.
-async function refreshDepth() {
-  if (!depthUnapplied() || depthSyncing) return;
-  depthSyncing = true;
-  $("depth-refresh").disabled = true;
-  try {
-    const response = await fetch("api/depth.json", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(depthParams),
-    });
-    if (!response.ok) throw new Error(`Depth settings: ${response.status}`);
-    const payload = await response.json();
-    depthParams = payload.params;
-    depthAppliedParams = structuredClone(payload.params);
-    depthVersion = payload.version;
-    renderDepthControls();
-    await loadLayerImage();
-  } catch (error) {
-    setStatus(error.message);
-    updateDepthApplied();
-  } finally {
-    depthSyncing = false;
-    updateDepthApplied();
-  }
-}
-async function loadDepthControls() {
+async function loadDepthVersion() {
   try {
     const payload = await fetchJson("api/depth.json");
-    depthParams = payload.params;
-    depthAppliedParams = structuredClone(payload.params);
-    depthPresets = payload.presets;
-    depthResetParams = payload.reset_params;
     depthVersion = payload.version;
-    renderDepthControls();
     // The layer may have loaded before the version was known.
     if (state.image && layerDepthVersion !== depthVersion) {
       await loadLayerImage();
@@ -2644,22 +2567,13 @@ async function loadDepthControls() {
     setStatus(error.message);
   }
 }
-// Desktop Refresh writes the same shared state. Poll its version so
-// an already-open web map adopts desktop changes without a page
-// reload, while preserving any unapplied web edits.
-async function pollDepthControls() {
-  if (document.hidden || depthSyncing || depthParams === null) return;
+async function pollDepthVersion() {
+  if (document.hidden || depthSyncing) return;
   depthSyncing = true;
   try {
     const payload = await fetchJson("api/depth.json");
     if (payload.version === depthVersion) return;
-    const hadUnapplied = depthUnapplied();
     depthVersion = payload.version;
-    depthAppliedParams = structuredClone(payload.params);
-    depthPresets = payload.presets;
-    depthResetParams = payload.reset_params;
-    if (!hadUnapplied) depthParams = structuredClone(payload.params);
-    renderDepthControls();
     await loadLayerImage();
   } catch {
     // A transient poll failure must not disturb the map; the next
@@ -2668,11 +2582,5 @@ async function pollDepthControls() {
     depthSyncing = false;
   }
 }
-$("depth-debug-toggle").addEventListener("click", () => {
-  const body = $("depth-debug-body");
-  body.hidden = !body.hidden;
-  $("depth-debug-toggle").setAttribute("aria-expanded", String(!body.hidden));
-});
-$("depth-refresh").addEventListener("click", refreshDepth);
-loadDepthControls();
-setInterval(pollDepthControls, 1500);
+loadDepthVersion();
+setInterval(pollDepthVersion, 1500);
