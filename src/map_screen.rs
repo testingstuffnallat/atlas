@@ -1508,7 +1508,14 @@ impl Atlas {
             ui.weak("Select a biome.");
             return;
         };
-        ui.colored_label(color(b), &self.maps[self.layer.index()].names[b]);
+        ui.colored_label(
+            color(b),
+            identifiers::preferred_label(
+                &self.maps[self.layer.index()].names[b],
+                Some(&self.maps[self.layer.index()].names[b]),
+                Some(b as u64),
+            ),
+        );
         let mut categories: Vec<_> = self.biome_inventory[b]
             .iter()
             .map(|(kind, entries)| {
@@ -1549,10 +1556,18 @@ impl Atlas {
         }
     }
     pub(crate) fn site_name(&self, site: &overlays::Site) -> String {
-        if (self.names.show_techtype || self.names.show_techtype_id)
+        if (identifiers::prefer_ids() || self.names.show_techtype || self.names.show_techtype_id)
             && let Some(entity) = self.meta.types.iter().find(|e| e.prefab == site.prefab)
         {
             self.names.label(entity)
+        } else if identifiers::prefer_ids() {
+            let prefab = site
+                .prefab
+                .rsplit('/')
+                .next()
+                .unwrap_or(&site.prefab)
+                .trim_end_matches(".prefab");
+            identifiers::preferred_label(&site.name, Some(prefab), None)
         } else {
             site.name.clone()
         }
@@ -1600,7 +1615,7 @@ impl Atlas {
                                 ui.selectable_value(
                                     &mut chosen,
                                     *id,
-                                    if self.names.show_prefab {self.meta.types[*id].prefab.rsplit('/').next().unwrap_or(&self.meta.types[*id].prefab).to_owned()} else {format!("Variant {}",number+1)},
+                                    if identifiers::prefer_ids() {self.names.label(&self.meta.types[*id])} else if self.names.show_prefab {self.meta.types[*id].prefab.rsplit('/').next().unwrap_or(&self.meta.types[*id].prefab).to_owned()} else {format!("Variant {}",number+1)},
                                 );
                             }
                         });
@@ -1621,7 +1636,7 @@ impl Atlas {
                 {
                     if let Some(values) = key.as_object() {
                         for (key, value) in values {
-                            let display=identifiers::DisplayOptions {tech_name:self.names.show_techtype,tech_id:self.names.show_techtype_id,prefab_info:self.names.show_prefab,file_paths:self.names.show_paths};
+                            let display=identifiers::DisplayOptions {tech_name:self.names.show_techtype,tech_id:self.names.show_techtype_id,prefab_info:self.names.show_prefab,file_paths:self.names.show_paths,prefer_ids:identifiers::prefer_ids()};
                             if !display.allows_field(key,value.as_str().unwrap_or("")) {continue;}
                             if value.as_str().is_none_or(|value|!value.trim().is_empty()) { properties.insert(key, value); }
                         }

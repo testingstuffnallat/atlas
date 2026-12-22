@@ -463,7 +463,10 @@ impl Dashboard {
                 for (col, result) in cols.iter_mut().zip(&comparison.results) {
                     card(col, |ui| {
                         ui.strong(&result.site.name);
-                        ui.colored_label(ACCENT(), pretty(&result.biome));
+                        ui.colored_label(
+                            ACCENT(),
+                            crate::identifiers::id_label(&pretty(&result.biome), &result.biome),
+                        );
                         ui.label(format!("Depth {:.0} m", (-result.site.position[1]).max(0.)));
                         ui.label(format!(
                             "Water estimate {}",
@@ -533,7 +536,14 @@ impl Dashboard {
                             .id_salt(("site-resources", &result.site.name))
                             .show(ui, |ui| {
                                 for (tech, name, count, drops) in &result.resources {
-                                    let heading = format!("{name} × {}", floor_count(*count));
+                                    let heading = format!(
+                                        "{} × {}",
+                                        crate::identifiers::tech_label(
+                                            name,
+                                            tech.strip_prefix("prefab:").unwrap_or(tech),
+                                        ),
+                                        floor_count(*count)
+                                    );
                                     if drops.is_empty() {
                                         if ui
                                             .small_button(&heading)
@@ -556,10 +566,16 @@ impl Dashboard {
                                                         position: Some(result.site.position),
                                                     });
                                                 }
-                                                for (_, name, count) in drops {
+                                                for (tech, name, count) in drops {
                                                     ui.colored_label(
                                                         ACCENT(),
-                                                        format!("{name} × {}", floor_count(*count)),
+                                                        format!(
+                                                            "{} × {}",
+                                                            crate::identifiers::tech_label(
+                                                                name, tech
+                                                            ),
+                                                            floor_count(*count)
+                                                        ),
                                                     );
                                                 }
                                             });
@@ -567,8 +583,12 @@ impl Dashboard {
                                 }
                                 ui.separator();
                                 ui.strong("Expected Materials");
-                                for (_, name, count) in &result.materials {
-                                    ui.label(format!("{name} × {}", floor_count(*count)));
+                                for (tech, name, count) in &result.materials {
+                                    ui.label(format!(
+                                        "{} × {}",
+                                        crate::identifiers::tech_label(name, tech),
+                                        floor_count(*count)
+                                    ));
                                 }
                                 if !result.unknown_yields.is_empty() {
                                     ui.weak(format!(

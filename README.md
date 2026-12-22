@@ -102,6 +102,8 @@ Settings can change this folder. The folder you choose then holds everything Atl
 
 Off by default, enabled individually under **Settings → Unfinished**: the **3D Map** (orbit or first-person terrain, including caves), **Object renders** (models on the map and in PNG exports, import the models first), and **Alien arches** overlays. These do not work all that well at the moment and may be laggy or glitchy.
 
+**Settings → Debug → Prefer IDs** shows TechType or internal IDs and names instead of titles in list items and entries where that identity is available, with numeric IDs in brackets, for example `PrecursorIonCrystal [42]`. It only changes labels, search still matches titles and IDs, and your own names for markers, plans and sites stay as written.
+
 ### What import runs
 
 > [!WARNING]

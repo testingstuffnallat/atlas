@@ -1,3 +1,6 @@
+fn food_label(food: &crate::companion_data::Food) -> String {
+    crate::identifiers::tech_label(&food.name, &food.tech)
+}
 use super::*;
 use crate::companion_model::nutrition;
 impl Dashboard {
@@ -242,7 +245,7 @@ impl Dashboard {
                     }
                     let name_height = crate::ui_polish::wrapped_text_height(
                         ui,
-                        food.name.clone().into(),
+                        food_label(food).into(),
                         text_width,
                         egui::TextStyle::Body,
                     );
@@ -337,12 +340,12 @@ impl Dashboard {
                                                         |ui| {
                                                             if ui
                                                             .add(
-                                                                egui::Label::new(crate::ui_polish::wrapped_list_text(ui, food.name.clone(), text_width, egui::TextStyle::Body))
+                                                                egui::Label::new(crate::ui_polish::wrapped_list_text(ui, food_label(food), text_width, egui::TextStyle::Body))
                                                                     .wrap_mode(if crate::ui_polish::list_entry_wrap() { egui::TextWrapMode::Extend } else { egui::TextWrapMode::Truncate })
                                                                     .halign(egui::Align::Min)
                                                                     .sense(egui::Sense::click()),
                                                             )
-                                                            .on_hover_text(&food.name)
+                                                            .on_hover_text(food_label(food))
                                                             .clicked()
                                                         {
                                                             self.selected = food.tech.clone()
@@ -444,7 +447,7 @@ impl Dashboard {
                     let selected = data.guide.foods.iter().find(|f| f.tech == self.selected);
                     if let Some(food) = selected {
                         card(ui, |ui| {
-                            ui.strong(&food.name);
+                            ui.strong(food_label(food));
                             crate::ui_polish::stat_grid(ui, "food-statistics", |ui| {
                                 for (label, value) in [
                                     ("Fresh Food", amount(food.food, "")),
@@ -705,7 +708,7 @@ impl Dashboard {
                     continue;
                 };
                 ui.separator();
-                ui.label(crate::format::quantity(&crop.name, count));
+                ui.label(crate::format::quantity(&food_label(crop), count));
                 let output = self.farm.outputs.entry(tech.clone()).or_insert_with(|| {
                     if crop.food.is_some() {
                         tech.clone()
@@ -718,13 +721,13 @@ impl Dashboard {
                     .foods
                     .iter()
                     .find(|f| f.tech == *output)
-                    .map(|f| f.name.clone())
+                    .map(|f| food_label(f))
                     .unwrap_or_else(|| "Choose harvested food".into());
                 crate::ui_polish::combo_box(ui, ("harvest-food", &tech), selected_food, |ui| {
                     for f in data.guide.foods.iter().filter(|f| {
                         f.food.is_some() && (f.land == Some(true) || f.water_crop == Some(true))
                     }) {
-                        ui.selectable_value(output, f.tech.clone(), &f.name);
+                        ui.selectable_value(output, f.tech.clone(), food_label(f));
                     }
                 });
                 let quantity = self

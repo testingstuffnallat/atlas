@@ -444,7 +444,7 @@ impl Encyclopedia {
                     };
                     let entry = &self.entries[index];
                     ui.add_space(crate::ui_polish::PAGE_TOP_INSET);
-                    ui.heading(&entry.title);
+                    ui.heading(entry_label(entry));
                     if let Some(save) = &self.save
                         && !entry.id.starts_with("tech:")
                     {
@@ -541,7 +541,9 @@ impl Encyclopedia {
                         ui.push_id(&entry.id, |ui| {
                             acquisition_ui(ui, &entry.details.acquisition, self.display.file_paths);
                             sections_ui(ui, &entry.details.sections, self.display, curve_previews);
-                            if self.display.tech_name && !entry.details.techtypes.is_empty() {
+                            if (self.display.tech_name || self.display.prefer_ids)
+                                && !entry.details.techtypes.is_empty()
+                            {
                                 egui::CollapsingHeader::new("Technical Details").show(ui, |ui| {
                                     ui.label(entry.details.techtypes.join(", "));
                                 });
@@ -811,11 +813,25 @@ fn load_entry_audio(root: &Path) -> HashMap<String, Vec<crate::audio::Track>> {
     result.retain(|_, tracks| !tracks.is_empty());
     result
 }
+fn entry_label(entry: &Entry) -> String {
+    if let Some(tech) = entry.id.strip_prefix("tech:") {
+        crate::identifiers::tech_label(&entry.title, tech)
+    } else {
+        crate::identifiers::id_label(&entry.title, &entry.id)
+    }
+}
 fn search_fields(entry: &Entry) -> Vec<String> {
     let mut fields = vec![
         entry.title.to_lowercase(),
+        entry.id.to_lowercase(),
         plain_text(&entry.body).to_lowercase(),
     ];
+    if let Some(tech) = entry.id.strip_prefix("tech:")
+        && let Some(id) = crate::identifiers::tech_id(tech)
+    {
+        fields.push(id.to_string());
+        fields.push(format!("[{id}]"));
+    }
     fields.extend(
         entry
             .category
@@ -842,6 +858,7 @@ fn matches_query(entry: &Entry, query: &str) -> bool {
     let contains = |value: &str| value.to_lowercase().contains(query);
     query.is_empty()
         || contains(&entry.title)
+        || contains(&entry.id)
         || contains(&plain_text(&entry.body))
         || entry.category.iter().any(|value| contains(value))
         || entry.details.techtypes.iter().any(|value| contains(value))
@@ -1412,6 +1429,7 @@ fn tree_ui(
         match node {
             Node::Entry(index) => {
                 let entry = &entries[*index];
+                let display = entry_label(entry);
                 let label = if let Some(save) = save.filter(|_| !entry.id.starts_with("tech:")) {
                     // Green means obtained (done) only; missing is muted,
                     // not red (red is for destructive actions).
@@ -1420,17 +1438,12 @@ fn tree_ui(
                     } else {
                         crate::ui_polish::MUTED()
                     };
-                    RichText::new(&entry.title).color(color)
+                    RichText::new(&display).color(color)
                 } else {
-                    RichText::new(&entry.title)
+                    RichText::new(&display)
                 };
-                if crate::ui_polish::selectable_row(
-                    ui,
-                    *selected == Some(*index),
-                    label,
-                    &entry.title,
-                )
-                .clicked()
+                if crate::ui_polish::selectable_row(ui, *selected == Some(*index), label, &display)
+                    .clicked()
                 {
                     *selected = Some(*index);
                 }

@@ -57,6 +57,12 @@ impl Piece {
             &self.tech
         }
     }
+    /// Display label honouring Prefer IDs: TechType/internal key
+    /// (with numeric TechType ID in brackets when known) instead of
+    /// the piece title. Identity/selection still use `key()`.
+    pub fn display_label(&self) -> String {
+        crate::identifiers::tech_label(&crate::format::piece_name(&self.name), self.key())
+    }
     pub fn is_cell(&self) -> bool {
         !self.grid_cells.is_empty() || self.kind == "base_cell"
     }

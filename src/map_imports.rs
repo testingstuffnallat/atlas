@@ -114,6 +114,9 @@ fn size(bytes: u64) -> String {
 }
 /// Source column text: the authored label without its detail suffix
 /// ("Full Mesh, 1/2 m" -> "Full Mesh").
+fn display_label(option: &OptionRecord) -> String {
+    crate::identifiers::id_label(source_label(option), &option.id)
+}
 fn source_label(option: &OptionRecord) -> &str {
     option
         .label
@@ -341,7 +344,7 @@ pub fn panel(ui: &mut egui::Ui, root: &Path, busy: bool) -> Option<Request> {
         let delete_width = crate::ui_polish::button_width(ui, "Delete\u{2026}");
         let source_width = catalogue
             .iter()
-            .map(|option| crate::ui_polish::text_width(ui, source_label(option)))
+            .map(|option| crate::ui_polish::text_width(ui, &display_label(option)))
             .fold(crate::ui_polish::text_width(ui, "Source"), f32::max)
             + crate::ui_polish::TEXT_PAD;
         let detail_width = catalogue
@@ -392,7 +395,7 @@ pub fn panel(ui: &mut egui::Ui, root: &Path, busy: bool) -> Option<Request> {
                 crate::ui_polish::left_label(
                     ui,
                     source_width,
-                    egui::RichText::new(source_label(option)),
+                    egui::RichText::new(display_label(option)),
                 )
                 .on_hover_text(&status.label);
                 crate::ui_polish::left_label(

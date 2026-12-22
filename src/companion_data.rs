@@ -219,27 +219,43 @@ fn assemble(values: &[Arc<Value>], revisions: &[u64]) -> Result<Knowledge, Strin
     let food_search = guide
         .foods
         .iter()
-        .map(|food| food.name.to_lowercase())
+        .map(|food| {
+            format!(
+                "{} {} {} {} {}",
+                food.name,
+                food.tech,
+                food.plant_tech.as_deref().unwrap_or_default(),
+                food.map_tech.as_deref().unwrap_or_default(),
+                crate::identifiers::tech_id(&food.tech)
+                    .map(|id| format!("{id} [{id}]"))
+                    .unwrap_or_default()
+            )
+            .to_lowercase()
+        })
         .collect();
     let resource_search = guide
         .resources
         .iter()
         .map(|resource| {
             format!(
-                "{} {} {} {} {}",
+                "{} {} {} {} {} {} {}",
                 resource.name,
+                resource.tech,
+                crate::identifiers::tech_id(&resource.tech)
+                    .map(|id| format!("{id} [{id}]"))
+                    .unwrap_or_default(),
                 resource.rule,
                 resource.trigger.as_deref().unwrap_or_default(),
                 resource
                     .inputs
                     .iter()
-                    .map(|link| link.name.as_str())
+                    .map(|link| format!("{} {}", link.name, link.tech))
                     .collect::<Vec<_>>()
                     .join(" "),
                 resource
                     .outputs
                     .iter()
-                    .map(|link| link.name.as_str())
+                    .map(|link| format!("{} {}", link.name, link.tech))
                     .collect::<Vec<_>>()
                     .join(" ")
             )

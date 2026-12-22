@@ -8,7 +8,7 @@ use std::{
 pub(super) struct BrowseIndex {
     ordered: Vec<Arc<Item>>,
     pub(super) by_id: BTreeMap<String, Arc<Item>>,
-    text: BTreeMap<String, [String; 3]>,
+    text: BTreeMap<String, Vec<String>>,
     unused: BTreeSet<String>,
     cached: Option<(FilterKey, Arc<BrowseResult>)>,
 }
@@ -31,8 +31,13 @@ impl BrowseIndex {
         for item in catalog.items.values() {
             index.text.insert(
                 item.id.clone(),
-                [
+                vec![
                     item.name.to_lowercase(),
+                    item.id.to_lowercase(),
+                    item.tech_type.to_lowercase(),
+                    crate::identifiers::tech_id(&item.tech_type)
+                        .map(|id| format!("{id} [{id}]"))
+                        .unwrap_or_default(),
                     item.category.to_lowercase(),
                     category_path(item).join(" ").to_lowercase(),
                 ],

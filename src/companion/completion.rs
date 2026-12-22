@@ -3,6 +3,7 @@ use super::*;
 struct Row {
     id: String,
     title: String,
+    display: String,
     category: String,
     obtained: Option<bool>,
     position: Option<[f32; 3]>,
@@ -62,6 +63,11 @@ impl Dashboard {
                     rows.push(Row {
                         id: format!("entry:{id}"),
                         title: label(e, "title"),
+                        display: if let Some(tech) = id.strip_prefix("tech:") {
+                            rules.display_name(tech)
+                        } else {
+                            crate::identifiers::id_label(&label(e, "title"), &id)
+                        },
                         category: e["category"]
                             .as_array()
                             .map(|v| {
@@ -95,6 +101,7 @@ impl Dashboard {
                     rows.push(Row {
                         id: format!("blueprint:{tech}"),
                         title: rules.name(tech).into(),
+                        display: rules.display_name(tech),
                         category: "Blueprints".into(),
                         obtained: if rules.known_with(&known_ids, tech) {
                             Some(true)
@@ -114,13 +121,15 @@ impl Dashboard {
                         continue;
                     }
                     let id = label(e, "id");
+                    let title = crate::format::event_display_title(
+                        &id,
+                        &label(e, "title"),
+                        e["message"].as_str().unwrap_or_default(),
+                    );
                     rows.push(Row {
                         id: format!("event:{id}"),
-                        title: crate::format::event_display_title(
-                            &id,
-                            &label(e, "title"),
-                            e["message"].as_str().unwrap_or_default(),
-                        ),
+                        display: crate::identifiers::id_label(&title, &id),
+                        title,
                         category: category.clone(),
                         obtained: save.map(|_| {
                             let lower = id.to_lowercase();
@@ -148,6 +157,18 @@ impl Dashboard {
                     rows.push(Row {
                         id: format!("site:{id}"),
                         title: label(site, "name"),
+                        display: crate::identifiers::id_label(
+                            &label(site, "name"),
+                            if id.is_empty() {
+                                label(site, "prefab")
+                                    .rsplit('/')
+                                    .next()
+                                    .unwrap_or_default()
+                                    .trim_end_matches(".prefab")
+                            } else {
+                                &id
+                            },
+                        ),
                         category: group.clone(),
                         obtained,
                         position: point(site, "position_xyz"),
@@ -214,7 +235,7 @@ impl Dashboard {
         for row in rows {
             if (!self.only_missing || !(row.obtained == Some(true) || row.manual))
                 && (query.is_empty()
-                    || format!("{} {}", row.title, row.category)
+                    || format!("{} {} {} {}", row.title, row.display, row.id, row.category)
                         .to_lowercase()
                         .contains(&query))
             {
@@ -313,18 +334,18 @@ impl Dashboard {
                                 let title = crate::ui_polish::list_label(
                                     ui,
                                     title_width,
-                                    RichText::new(&row.title).color(title_color),
-                                    &row.title,
+                                    RichText::new(&row.display).color(title_color),
+                                    &row.display,
                                 );
                                 if recorded {
                                     title.on_hover_text(format!(
                                         "{}\nRecorded in your save.",
-                                        row.title
+                                        row.display
                                     ));
                                 } else if title
                                     .on_hover_text(format!(
                                         "{}\nClick to mark done manually",
-                                        row.title
+                                        row.display
                                     ))
                                     .clicked()
                                 {
@@ -347,7 +368,7 @@ impl Dashboard {
                                 // content height.
                                 let row_height = crate::ui_polish::list_label_height(
                                     ui,
-                                    RichText::new(&row.title),
+                                    RichText::new(&row.display),
                                     title_width,
                                 );
                                 ui.allocate_ui_with_layout(

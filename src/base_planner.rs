@@ -333,11 +333,14 @@ impl Planner {
                     .iter()
                     .map(|i| {
                         crate::format::quantity(
-                            self.catalog
-                                .items
-                                .get(&i.item)
-                                .map(|i| i.name.as_str())
-                                .unwrap_or(&i.item),
+                            &crate::identifiers::tech_label(
+                                self.catalog
+                                    .items
+                                    .get(&i.item)
+                                    .map(|i| i.name.as_str())
+                                    .unwrap_or(&i.item),
+                                &i.item,
+                            ),
                             i.quantity,
                         )
                     })
@@ -360,10 +363,7 @@ impl Planner {
                 ui.horizontal(|ui| {
                     self.icon(ui, &piece);
                     ui.vertical(|ui| {
-                        if ui
-                            .selectable_label(active, crate::format::piece_name(&piece.name))
-                            .clicked()
-                        {
+                        if ui.selectable_label(active, piece.display_label()).clicked() {
                             if self.selected_piece.as_deref() != Some(piece.key()) {
                                 self.auto_slot = true;
                                 self.slot = 0;
@@ -852,8 +852,10 @@ impl Planner {
                         continue;
                     };
                     let name = rules::find_piece(&self.data.pieces, &placement.tech)
-                        .map(|p| crate::format::piece_name(&p.name))
-                        .unwrap_or(placement.tech);
+                        .map(|p| p.display_label())
+                        .unwrap_or_else(|| {
+                            crate::identifiers::tech_label(&placement.tech, &placement.tech)
+                        });
                     let children: Vec<_> = self
                         .plan
                         .attachments
@@ -896,8 +898,8 @@ impl Planner {
                     .body(|ui| {
                         for (child, tech) in children {
                             let name = rules::find_piece(&self.data.pieces, &tech)
-                                .map(|p| crate::format::piece_name(&p.name))
-                                .unwrap_or(tech);
+                                .map(|p| p.display_label())
+                                .unwrap_or_else(|| crate::identifiers::tech_label(&tech, &tech));
                             ui.horizontal_top(|ui| {
                                 if crate::ui_polish::selectable_row_sized(
                                     ui,
@@ -1062,13 +1064,15 @@ impl Planner {
     ) {
         let explicit = plan.gathered.contains(id);
         let mut checked = total > 0 && remaining == 0;
-        let name = self
-            .catalog
-            .items
-            .get(id)
-            .map(|p| p.name.as_str())
-            .unwrap_or(id);
-        let text = RichText::new(crate::format::remaining_quantity(name, remaining, total)).color(
+        let name = crate::identifiers::tech_label(
+            self.catalog
+                .items
+                .get(id)
+                .map(|p| p.name.as_str())
+                .unwrap_or(id),
+            id,
+        );
+        let text = RichText::new(crate::format::remaining_quantity(&name, remaining, total)).color(
             if checked {
                 crate::ui_polish::MUTED()
             } else {
@@ -1143,7 +1147,7 @@ impl Planner {
         let Some(owner) = rules::find_piece(&self.data.pieces, &parent.tech).cloned() else {
             return;
         };
-        ui.strong(&owner.name);
+        ui.strong(owner.display_label());
         if !owner.is_cell() || owner.cell_type == "Foundation" {
             ui.weak("This piece has no interior.");
             return;
@@ -1220,13 +1224,15 @@ impl Planner {
             ui.push_id(attachment.id, |ui| {
                 ui.horizontal_top(|ui| {
                     let name = rules::find_piece(&self.data.pieces, &attachment.tech)
-                        .map(|p| p.name.as_str())
-                        .unwrap_or(&attachment.tech);
+                        .map(|p| p.display_label())
+                        .unwrap_or_else(|| {
+                            crate::identifiers::tech_label(&attachment.tech, &attachment.tech)
+                        });
                     let width = (ui.available_width()
                         - crate::ui_polish::small_button_width(ui, "Remove")
                         - ui.spacing().item_spacing.x)
                         .max(40.);
-                    crate::ui_polish::list_label(ui, width, egui::RichText::new(name), name);
+                    crate::ui_polish::list_label(ui, width, egui::RichText::new(&name), &name);
                     if remove_button(ui) {
                         remove = Some(attachment.id);
                     }
@@ -1378,11 +1384,7 @@ impl Planner {
                                     .push_id(placement.id, |ui| {
                                         ui.checkbox(
                                             &mut powered,
-                                            format!(
-                                                "{}, {}",
-                                                crate::format::piece_name(&piece.name),
-                                                placement.id
-                                            ),
+                                            format!("{}, {}", piece.display_label(), placement.id),
                                         )
                                     })
                                     .inner
@@ -1428,8 +1430,10 @@ impl Planner {
                     let piece = &self.plan.placements[index];
                     if crate::base_planner_energy::is_thermal(&piece.tech) {
                         let name = rules::find_piece(&self.data.pieces, &piece.tech)
-                            .map(|p| crate::format::piece_name(&p.name))
-                            .unwrap_or_else(|| piece.tech.clone());
+                            .map(|p| p.display_label())
+                            .unwrap_or_else(|| {
+                                crate::identifiers::tech_label(&piece.tech, &piece.tech)
+                            });
                         let mut temperature = piece.temperature;
                         let changed = ui
                             .push_id(piece.id, |ui| {
@@ -1455,8 +1459,10 @@ impl Planner {
                     let piece = &self.plan.attachments[index];
                     if crate::base_planner_energy::is_thermal(&piece.tech) {
                         let name = rules::find_piece(&self.data.pieces, &piece.tech)
-                            .map(|p| crate::format::piece_name(&p.name))
-                            .unwrap_or_else(|| piece.tech.clone());
+                            .map(|p| p.display_label())
+                            .unwrap_or_else(|| {
+                                crate::identifiers::tech_label(&piece.tech, &piece.tech)
+                            });
                         let mut temperature = piece.temperature;
                         let changed = ui
                             .push_id(piece.id, |ui| {
@@ -2015,7 +2021,7 @@ impl Planner {
                             } else {
                                 "Placing"
                             },
-                            crate::format::piece_name(&piece.name)
+                            piece.display_label()
                         ),
                         crate::ui_polish::ACCENT(),
                     );
@@ -2072,10 +2078,14 @@ impl Planner {
                     if Self::catalog_piece_visible(piece)
                         && (query.is_empty()
                             || format!(
-                                "{} {} {}",
+                                "{} {} {} {} {}",
                                 piece.name,
                                 crate::format::piece_name(&piece.name),
-                                piece.tech
+                                piece.tech,
+                                piece.id,
+                                crate::identifiers::tech_id(piece.key())
+                                    .map(|id| format!("[{id}] {id}"))
+                                    .unwrap_or_default()
                             )
                             .to_lowercase()
                             .contains(&query))

@@ -298,7 +298,11 @@ impl Data {
                 } else {
                     let label = match via {
                         Some(_) => {
-                            format!("Combined Unlock: {} ({})", data.name(tech), source.label())
+                            format!(
+                                "Combined Unlock: {} ({})",
+                                data.display_name(tech),
+                                source.label()
+                            )
                         }
                         None => source.label().to_owned(),
                     };
@@ -350,6 +354,9 @@ impl Data {
         sources.into_iter().collect()
     }
     fn build_indexes(&mut self) {
+        crate::identifiers::register_tech_ids(
+            self.tech_ids.iter().map(|(tech, id)| (tech.as_str(), *id)),
+        );
         self.default_set = self.default_blueprints.iter().cloned().collect();
         let mut all: Vec<String> = self
             .blueprints
@@ -385,9 +392,13 @@ impl Data {
                 (
                     tech.clone(),
                     format!(
-                        "{}\n{}",
+                        "{}\n{}\n{}",
                         self.blueprint_labels[tech].to_lowercase(),
-                        tech.to_lowercase()
+                        tech.to_lowercase(),
+                        self.tech_ids
+                            .get(tech)
+                            .map(|id| format!("{id} [{id}]"))
+                            .unwrap_or_default()
                     ),
                 )
             })
@@ -396,6 +407,9 @@ impl Data {
     }
     /// Display label for a blueprint list row.
     pub fn blueprint_label(&self, tech: &str) -> String {
+        if crate::identifiers::prefer_ids() {
+            return self.display_name(tech);
+        }
         self.blueprint_labels
             .get(tech)
             .cloned()
@@ -564,6 +578,15 @@ pub(crate) fn load_for_test(root: &Path) -> Arc<Data> {
 impl Data {
     pub fn name<'a>(&'a self, tech: &'a str) -> &'a str {
         self.names.get(tech).map(String::as_str).unwrap_or(tech)
+    }
+    /// Display-only label honouring Prefer IDs; `name` stays the
+    /// title used for sorting, search and identity resolution.
+    pub fn display_name(&self, tech: &str) -> String {
+        crate::identifiers::preferred_label(
+            self.name(tech),
+            Some(tech),
+            self.tech_ids.get(tech).copied(),
+        )
     }
     /// Imported icon for this exact TechType. A unique
     /// case-insensitive key is accepted because some imports lower-case
@@ -1545,7 +1568,7 @@ impl Tools {
                         tool_route(
                             ui,
                             &[
-                                ("Find fragments".into(), data.name(source).into()),
+                                ("Find fragments".into(), data.display_name(source)),
                                 ("Scan".into(), format!("{done} / {required}")),
                                 (
                                     "Blueprint".into(),
@@ -1627,7 +1650,7 @@ impl Tools {
         for (tech, count, seconds) in scans {
             ui.add_space(6.);
             ui.horizontal_wrapped(|ui| {
-                ui.label(data.name(&tech));
+                ui.label(data.display_name(&tech));
                 ui.weak(format!(
                     "{} scans, {} each",
                     count.unwrap_or(1),
@@ -1781,14 +1804,14 @@ impl Tools {
                                     self.icons.get(ui.ctx(), root, path, data.icons_revision)
                                 });
                                 let hover = if icon_path.is_none() {
-                                    format!("{}\nNo imported icon", data.name(tech))
+                                    format!("{}\nNo imported icon", data.display_name(tech))
                                 } else {
-                                    data.name(tech).to_owned()
+                                    data.display_name(tech)
                                 };
                                 if crate::ui_polish::selectable_icon_row(
                                     ui,
                                     self.fuel == *tech,
-                                    RichText::new(data.name(tech)),
+                                    RichText::new(data.display_name(tech)),
                                     &hover,
                                     ui.available_width(),
                                     &[texture],
@@ -1831,7 +1854,7 @@ impl Tools {
                     crate::ui_polish::empty_detail_state(ui, "Select a fuel.");
                     return;
                 };
-                ui.heading(data.name(&self.fuel));
+                ui.heading(data.display_name(&self.fuel));
                 let required = self.load * self.hours * 3600.;
                 let items = fuel_required(self.load, self.hours, *energy).unwrap_or(0.);
                 let supply = items * energy;
@@ -2189,7 +2212,7 @@ fn blueprint_ui(
         return;
     }
     let known = data.known(save, tech);
-    egui::CollapsingHeader::new(RichText::new(data.name(tech)).color(if known {
+    egui::CollapsingHeader::new(RichText::new(data.display_name(tech)).color(if known {
         ACCENT()
     } else {
         crate::ui_polish::TEXT()
@@ -2230,7 +2253,7 @@ fn blueprint_ui(
                         let done = data.scanned(save, source, tech).min(required);
                         ui.label(format!(
                             "Scan {}, {done}/{required}, {:.1}s per scan",
-                            data.name(source),
+                            data.display_name(source),
                             route.seconds.unwrap_or(0.)
                         ));
                         if ui.button("Find on Map".to_owned()).clicked() {
@@ -2239,7 +2262,7 @@ fn blueprint_ui(
                     }
                     "analysis" => {
                         let source = route.tech.as_str();
-                        ui.label(format!("Acquire / analyse {}", data.name(source)));
+                        ui.label(format!("Acquire / analyse {}", data.display_name(source)));
                         if ui.button("Find on Map").clicked() {
                             *action = Some(Action::Map(source.into()));
                         }
@@ -2513,13 +2536,13 @@ impl MapTools {
             // hundreds of entries in game-data order.
             let targets = scanner_targets(
                 meta.types.iter().map(|e| e.tech.as_str()),
-                |tech| data.name(tech).to_owned(),
+                |tech| data.display_name(tech),
                 &self.target_search,
             );
             let selected_target = if self.target.is_empty() {
                 "Select resource / object".to_owned()
             } else {
-                data.name(&self.target).to_owned()
+                data.display_name(&self.target)
             };
             let target_popup = crate::ui_polish::combo_box_searchable(
                 ui,

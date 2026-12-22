@@ -117,6 +117,7 @@ const state = {
   placingScanner: false,
   scannerTarget: "",
   scannerTargets: [],
+  preferIds: false,
   entityProperties: new Map(),
   slotCountsByBiomeMask: new Map(),
   drawnCount: 0,
@@ -147,7 +148,44 @@ function exactLayer(itemLayerIndex) {
 }
 function entityName(entity) {
   const type = state.meta?.types[entity];
-  return type ? (type.display || type.name || type.tech || type.id) : `Entity ${entity}`;
+  if (!type) return `Entity ${entity}`;
+  // Prefer IDs mirrors the desktop debug option: the server sends the
+  // preferred (TechType/internal, numeric ID in brackets) label beside
+  // the title, and the polled depth payload carries the toggle.
+  if (state.preferIds) return type.preferred || type.internal || type.tech || type.display;
+  return type.display || type.name || type.tech || type.id;
+}
+function preferredRowName(row) {
+  if (!state.preferIds) return row.name;
+  const labels = [...new Set(row.ids.map((id) => entityName(id)))];
+  let name = labels.join(" / ");
+  const variant = row.name.split(", Variant ")[1];
+  if (variant && !name.includes(", Variant ")) name += `, Variant ${variant}`;
+  return name || row.name;
+}
+function siteName(site) {
+  if (!state.preferIds) return site.name;
+  const linked = site.linkedObject !== undefined
+    ? state.objects[site.linkedObject] : null;
+  if (linked) return entityName(linked.entity);
+  const prefab = (site.prefab || "").split("/").at(-1).replace(/\.prefab$/, "");
+  return prefab || site.id || site.name;
+}
+function biomeLabel(name, index) {
+  return state.preferIds && Number.isInteger(index) ? `${name} [${index}]` : name;
+}
+function applyPreferIds(payload) {
+  if (!payload || typeof payload.prefer_ids !== "boolean") return;
+  if (payload.prefer_ids === state.preferIds) return;
+  state.preferIds = payload.prefer_ids;
+  if (!state.meta) return;
+  renderObjectList();
+  renderBiome();
+  renderObjectData();
+  renderLegendAndColours();
+  renderScannerTargets();
+  const selected = state.scannerTargets.find((target) => target.tech === state.scannerTarget);
+  if (selected) $("scanner-target").value = scannerTargetLabel(selected);
 }
 function filterMatches(entity) {
   if (!state.filters.size) return true;
@@ -322,7 +360,7 @@ function validMeta(meta) {
         typeof layer.name === "string" && stringArray(layer.regions) &&
         stringArray(layer.region_colours)) ||
       !Array.isArray(meta.types) || !meta.types.every((type) => type &&
-        ["id", "name", "display", "tech", "prefab", "kind", "colour", "internal", "pickupable"]
+        ["id", "name", "display", "tech", "prefab", "kind", "colour", "internal", "preferred", "pickupable"]
           .every((key) => typeof type[key] === "string") &&
         Number.isInteger(type.kind_index) && stringArray(type.capabilities)) ||
       !Array.isArray(meta.groups) || !meta.groups.every((group) => group &&
@@ -890,20 +928,17 @@ function applyOverlays(overlays) {
   if (scannerAvailable) {
     const targets = new Map();
     for (const type of state.meta.types) {
-      if (type.tech && !targets.has(type.tech)) targets.set(type.tech, type.display || type.tech);
+      if (type.tech && !targets.has(type.tech)) {
+        targets.set(type.tech, {
+          name: type.display || type.tech,
+          preferred: type.preferred || type.tech,
+        });
+      }
     }
     state.scannerTargets = [...targets]
-      .map(([tech, name]) => ({ tech, name }))
+      .map(([tech, target]) => ({ tech, ...target }))
       .sort((a, b) => a.name.localeCompare(b.name));
-    const datalist = $("scanner-targets");
-    datalist.textContent = "";
-    for (const target of state.scannerTargets) {
-      const option = document.createElement("option");
-      option.value = target.name;
-      option.label = target.tech;
-      option.dataset.tech = target.tech;
-      datalist.append(option);
-    }
+    renderScannerTargets();
     $("scanner-target-count").textContent = `${state.scannerTargets.length.toLocaleString()} targets`;
   }
   renderScanners(); updateScannerCount();
@@ -1657,13 +1692,13 @@ function renderObjectData() {
   if (state.pick?.type === "site") {
     const site = state.sites[state.pick.index];
     if (!site) { container.textContent = "Select a marker to inspect it."; return; }
-    container.append(element("h3", site.name));
+    container.append(element("h3", siteName(site)));
     container.append(element("div",
       `X ${site.position_xyz[0].toFixed(1)}, Y ${site.position_xyz[1].toFixed(1)}, Z ${site.position_xyz[2].toFixed(1)}`));
     container.append(visitedCheckbox(siteVisitKey(site)), copyButton(site.position_xyz));
     const details = element("details", undefined, "technical-details");
     details.append(element("summary", "Technical Details"));
-    details.append(element("strong", site.name));
+    details.append(element("strong", siteName(site)));
     for (const [key, value] of Object.entries(site.properties || {})) {
       details.append(element("div", `${key}: ${value}`));
     }
@@ -1685,8 +1720,8 @@ function renderObjectData() {
   } else if (state.pick?.type === "slot") {
     const slot = state.slots[state.pick.index];
     container.append(element("h3", "Possible Spawn Slot"));
-    container.append(element("div",
-      state.meta.slot_biomes[String(slot.biome)] || String(slot.biome)));
+    container.append(element("div", biomeLabel(
+      state.meta.slot_biomes[String(slot.biome)] || String(slot.biome), slot.biome)));
     const allowed = ["Small", "Medium", "Large", "Tall", "Creature"]
       .filter((_, index) => slot.mask & (1 << index)).join(", ");
     container.append(element("div", `Allowed types: ${allowed}, Density ${slot.density.toFixed(3)}`));
@@ -1769,7 +1804,7 @@ function filteredGroupRow(group) {
           (mask & (1 << candidate.slot)) !== 0)) slots += count;
     }
   }
-  return { name: group.name, ids, placed, slots };
+  return { name: group.name, displayName: preferredRowName({ name: group.name, ids }), ids, placed, slots };
 }
 function categoryElement({ label, colour, ids, rows, open, onToggle, scope }) {
   const wrapper = element("div", undefined, "category");
@@ -1810,7 +1845,7 @@ function categoryElement({ label, colour, ids, rows, open, onToggle, scope }) {
 }
 function objectRowElement(row) {
   const wrapper = element("div", undefined, "object-row");
-  const label = `${row.name} (${row.placed}/${row.slots})`;
+  const label = `${row.displayName || row.name} (${row.placed}/${row.slots})`;
   const name = element("button", label, "object-name" +
     (row.ids.includes(state.inspectEntity) ? " inspected" : ""));
   name.type = "button";
@@ -1823,7 +1858,7 @@ function objectRowElement(row) {
   checkbox.type = "checkbox";
   checkbox.checked = row.ids.length > 0 && row.ids.every((id) => state.visible.has(id));
   checkbox.title = "Click name to inspect; checkbox shows or hides on the map";
-  checkbox.setAttribute("aria-label", `Show or hide ${row.name}`);
+  checkbox.setAttribute("aria-label", `Show or hide ${row.displayName || row.name}`);
   checkbox.addEventListener("change", () => {
     state.inspectEntity = row.ids[0];
     for (const id of row.ids) {
@@ -1891,7 +1926,7 @@ function renderBiome() {
   }
   container.className = "";
   const layer = state.meta.layers[layerIndex()];
-  const heading = element("strong", state.selectedBiome.name);
+  const heading = element("strong", biomeLabel(state.selectedBiome.name, state.selectedBiome.region));
   heading.style.color = layer.region_colours[state.selectedBiome.region] || ACCENT;
   container.append(heading);
   const categories = [...state.selectedBiome.categories]
@@ -1902,6 +1937,7 @@ function renderBiome() {
       .filter((row) => row.ids.some(filterMatches))
       .map((row) => ({
         name: row.name,
+        displayName: preferredRowName(row),
         ids: row.ids.filter(filterMatches),
         placed: row.placed,
         slots: row.slots,
@@ -1947,7 +1983,7 @@ function renderBiomeLegend() {
   legend.textContent = "";
   const layer = state.meta.layers[layerIndex()];
   layer.regions.forEach((name, index) => {
-    const row = element("div", name, "legend-row");
+    const row = element("div", biomeLabel(name, index), "legend-row");
     row.style.color = layer.region_colours[index] || ACCENT;
     legend.append(row);
   });
@@ -2512,18 +2548,35 @@ $("remove-scanners").addEventListener("click", () => {
   state.scanners = [];
   saveScanners(); renderScanners(); updateScannerCount(); scheduleDraw();
 });
+function scannerTargetLabel(target) {
+  return state.preferIds ? target.preferred : target.name;
+}
+function renderScannerTargets() {
+  const datalist = $("scanner-targets");
+  if (!datalist) return;
+  datalist.textContent = "";
+  for (const target of state.scannerTargets) {
+    const option = document.createElement("option");
+    option.value = scannerTargetLabel(target);
+    option.label = state.preferIds ? target.name : target.tech;
+    option.dataset.tech = target.tech;
+    datalist.append(option);
+  }
+}
 function scannerTargetMatches(query) {
   const needle = query.trim().toLowerCase();
   if (!needle) return state.scannerTargets;
   return state.scannerTargets.filter((target) =>
     target.name.toLowerCase().includes(needle) ||
-    target.tech.toLowerCase().includes(needle));
+    target.tech.toLowerCase().includes(needle) ||
+    target.preferred.toLowerCase().includes(needle));
 }
 $("scanner-target").addEventListener("input", (event) => {
   const matches = scannerTargetMatches(event.target.value);
   $("scanner-target-count").textContent = `${matches.length.toLocaleString()} targets`;
   const exact = state.scannerTargets.find((target) =>
-    target.name === event.target.value || target.tech === event.target.value);
+    target.name === event.target.value || target.tech === event.target.value ||
+    target.preferred === event.target.value);
   state.scannerTarget = exact?.tech || "";
   updateScannerCount(); scheduleDraw();
 });
@@ -2532,17 +2585,18 @@ $("scanner-target").addEventListener("keydown", (event) => {
   const first = scannerTargetMatches(event.target.value)[0];
   if (!first) return;
   event.preventDefault();
-  event.target.value = first.name;
+  event.target.value = scannerTargetLabel(first);
   state.scannerTarget = first.tech;
   $("scanner-target-count").textContent =
-    `${scannerTargetMatches(first.name).length.toLocaleString()} targets`;
+    `${scannerTargetMatches(scannerTargetLabel(first)).length.toLocaleString()} targets`;
   updateScannerCount(); scheduleDraw();
 });
 $("scanner-target").addEventListener("change", (event) => {
   const exact = state.scannerTargets.find((target) =>
-    target.name === event.target.value || target.tech === event.target.value);
+    target.name === event.target.value || target.tech === event.target.value ||
+    target.preferred === event.target.value);
   if (exact) {
-    event.target.value = exact.name;
+    event.target.value = scannerTargetLabel(exact);
     state.scannerTarget = exact.tech;
   }
   updateScannerCount(); scheduleDraw();
@@ -2558,6 +2612,7 @@ let depthSyncing = false;
 async function loadDepthVersion() {
   try {
     const payload = await fetchJson("api/depth.json");
+    applyPreferIds(payload);
     depthVersion = payload.version;
     // The layer may have loaded before the version was known.
     if (state.image && layerDepthVersion !== depthVersion) {
@@ -2572,6 +2627,7 @@ async function pollDepthVersion() {
   depthSyncing = true;
   try {
     const payload = await fetchJson("api/depth.json");
+    applyPreferIds(payload);
     if (payload.version === depthVersion) return;
     depthVersion = payload.version;
     await loadLayerImage();

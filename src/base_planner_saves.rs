@@ -540,11 +540,15 @@ impl Planner {
                                 ));
                             }
                             let name = path.file_stem().unwrap_or_default().to_string_lossy();
+                            let display = crate::identifiers::id_label(
+                                &name,
+                                &path.file_name().unwrap_or_default().to_string_lossy(),
+                            );
                             if crate::ui_polish::selectable_row_sized(
                                 ui,
                                 false,
-                                name.clone(),
-                                name.as_ref(),
+                                display.clone(),
+                                display.as_str(),
                                 ui.available_width(),
                                 None,
                             )

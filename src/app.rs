@@ -1008,13 +1008,14 @@ impl DistributionApp {
             let label = choices
                 .iter()
                 .find(|s| s.id == selected)
-                .map(|s| s.label.as_str())
-                .unwrap_or("No Map Imports");
+                .map(|s| identifiers::id_label(&s.label, &s.id))
+                .unwrap_or_else(|| "No Map Imports".into());
             egui::ComboBox::from_id_salt("selected_map_profile")
                 .selected_text(label)
                 .show_ui(ui, |ui| {
                     for status in choices {
-                        ui.selectable_value(&mut selected, status.id, status.label);
+                        let display = identifiers::id_label(&status.label, &status.id);
+                        ui.selectable_value(&mut selected, status.id, display);
                     }
                 });
             if let Some(error) = &self.map_error {
@@ -1365,6 +1366,10 @@ impl DistributionApp {
                             )
                             .on_hover_text("Show debug graphs for serialized animation curves in PDA and Game Reference details.")
                             .changed();
+                        changed |= ui
+                            .checkbox(&mut self.debug.prefer_ids, "Prefer IDs")
+                            .on_hover_text("Use TechType or internal IDs and names instead of titles in list items and entries where available. Numeric IDs are shown in [brackets].")
+                            .changed();
                         if ui
                             .checkbox(
                                 &mut self.debug.show_only_unused_enabled,
@@ -1517,13 +1522,14 @@ impl DistributionApp {
                         }
                         if ui.button("Copy Debug Summary").clicked() {
                             ui.ctx().copy_text(format!(
-                                "Atlas {}\nGame: {}\nResource Monitor: {}\nSmaller Export Sections: {}\nEncyclopedia Curve Previews: {}\nEnable Show Only Unused: {}\nRuntime Log: {} ({})\nExport Progress View: {}\nMap Render Debug: {}\nApp folder: {}\nMap import: {}",
+                                "Atlas {}\nGame: {}\nResource Monitor: {}\nSmaller Export Sections: {}\nEncyclopedia Curve Previews: {}\nEnable Show Only Unused: {}\nPrefer IDs: {}\nRuntime Log: {} ({})\nExport Progress View: {}\nMap Render Debug: {}\nApp folder: {}\nMap import: {}",
                                 env!("CARGO_PKG_VERSION"),
                                 game_profile::active().label(),
                                 self.debug.resource_monitor,
                                 self.debug.small_export_sections,
                                 self.debug.encyclopedia_curve_previews,
                                 self.debug.show_only_unused_enabled,
+                                self.debug.prefer_ids,
                                 self.debug.runtime_log,
                                 log_path.display(),
                                 self.debug.export_view.label(),
@@ -2041,6 +2047,8 @@ impl eframe::App for DistributionApp {
         self.map3d.map_render_debug = self.debug.map_render;
         self.map3d.export_view_debug = self.debug.export_view;
         self.map3d.small_export_sections = self.debug.small_export_sections;
+        identifiers::set_prefer_ids(self.debug.prefer_ids);
+        self.display.prefer_ids = self.debug.prefer_ids;
         if let Some(atlas) = &mut self.atlas {
             atlas.map_render_debug = self.debug.map_render;
             self.display.apply(&mut atlas.names);

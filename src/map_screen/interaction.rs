@@ -918,7 +918,14 @@ impl Atlas {
                         |ui| {
                             for (i, name) in self.maps[self.layer.index()].names.iter().enumerate()
                             {
-                                ui.colored_label(color(i), name);
+                                ui.colored_label(
+                                    color(i),
+                                    crate::identifiers::preferred_label(
+                                        name,
+                                        Some(name),
+                                        Some(i as u64),
+                                    ),
+                                );
                             }
                         },
                     );

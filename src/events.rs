@@ -79,7 +79,7 @@ pub struct Events {
     player: crate::audio::Player,
     playing_entry: Option<usize>,
     loaded: bool,
-    prepared_key: Option<(usize, String, String)>,
+    prepared_key: Option<(usize, String, String, bool)>,
     prepared_titles: Vec<String>,
     prepared_search: Vec<String>,
     list_cache: Option<ListCache>,
@@ -206,13 +206,14 @@ impl Events {
                 .last()
                 .map(|event| event.id.clone())
                 .unwrap_or_default(),
+            crate::identifiers::prefer_ids(),
         );
         if self.prepared_key.as_ref() == Some(&key)
             && self.prepared_titles.len() == document.events.len()
         {
             return;
         }
-        self.prepared_titles = document.events.iter().map(display_title).collect();
+        self.prepared_titles = document.events.iter().map(event_label).collect();
         self.prepared_search = document
             .events
             .iter()
@@ -521,7 +522,13 @@ impl Events {
                                                 color,
                                             );
                                             if response
-                                                .on_hover_text(format!("{title}\n{}", event.id))
+                                                .on_hover_text(
+                                                    if crate::identifiers::prefer_ids() {
+                                                        title.clone()
+                                                    } else {
+                                                        format!("{title}\n{}", event.id)
+                                                    },
+                                                )
                                                 .clicked()
                                             {
                                                 self.selected = Some(*index);
@@ -555,7 +562,7 @@ impl Events {
                     };
                     let event = &document.events[index];
                     ui.add_space(crate::ui_polish::PAGE_TOP_INSET);
-                    ui.heading(display_title(event));
+                    ui.heading(event_label(event));
                     if let Some(save) = &self.save {
                         let (text, color) = event_badge(save, &event.id);
                         crate::ui_polish::badge(ui, &text, color);
@@ -829,9 +836,15 @@ fn event_badge(save: &serde_json::Value, id: &str) -> (String, egui::Color32) {
     (text, color)
 }
 // Presentation only: retain the source condition and saved-goal checks intact.
+fn event_label(event: &Event) -> String {
+    crate::identifiers::id_label(&display_title(event), &event.id)
+}
 fn goal_title(id: &str, events: &[Event]) -> String {
     if let Some(key) = id.strip_prefix("OnPlay") {
         return format!("Listen to {}", goal_title(key, events));
+    }
+    if crate::identifiers::prefer_ids() {
+        return id.to_owned();
     }
     events
         .iter()

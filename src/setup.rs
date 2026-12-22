@@ -1154,7 +1154,8 @@ impl Setup {
                             ui.weak(description);
                             for option in crate::map_imports::options().into_iter().filter(|o| o.source == source) {
                                 ui.horizontal_top(|ui| {
-                                    crate::ui_polish::list_label(ui, 180f32.min(ui.available_width() * 0.4), egui::RichText::new(&option.label), &option.label);
+                                    let display = crate::identifiers::id_label(&option.label, &option.id);
+                                    crate::ui_polish::list_label(ui, 180f32.min(ui.available_width() * 0.4), egui::RichText::new(&display), &display);
                                     let mut mesh = self.setup_maps.contains(&option.id);
                                     if ui.checkbox(&mut mesh, "Mesh").changed() {
                                         if mesh { self.setup_maps.insert(option.id.clone()); }
@@ -1177,7 +1178,13 @@ impl Setup {
                             ("crafting", "Crafting recipes and icons"), ("base-planner", "Base Planning catalogue, rules and models"), ("planning", "Blueprint, scanner, temperature and fuel rules"), ("fragment-models", "Fragment models and textures"), ("field-guide", "Farming, food and resource renewal"), ("aurora-models", "Aurora models and textures"), ("base-models", "Alien and Degasi base models"), ("object-models", "Wreck, lifepod and static prop models"), ("event-entries", "Events and radio message entries"), ("audio", "Event/radio audio and music")] {
                             if !crate::data_manager::part_available(key) { continue; }
                             let mut selected = self.setup_sections.contains(key);
-                            if ui.checkbox(&mut selected, label).changed() {
+                            if ui
+                                .checkbox(
+                                    &mut selected,
+                                    crate::identifiers::id_label(label, key),
+                                )
+                                .changed()
+                            {
                                 if selected { self.setup_sections.insert(key.into());if key=="field-guide"{self.setup_sections.insert("encyclopedia".into());self.setup_sections.insert("planning".into());}
                                     if key == "audio" { self.setup_sections.insert("event-entries".into()); } } else { self.setup_sections.remove(key);if matches!(key,"encyclopedia"|"planning"){self.setup_sections.remove("field-guide");}
                                     if key == "event-entries" { self.setup_sections.remove("audio"); } }

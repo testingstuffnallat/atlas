@@ -438,7 +438,11 @@ impl EventIndex {
             by_id.entry(label(event, "id")).or_insert(i);
         }
         let titles: Vec<String> = data.events.iter().map(event_title).collect();
-        let titles_lower = titles.iter().map(|t| t.to_lowercase()).collect();
+        let titles_lower = titles
+            .iter()
+            .zip(&data.events)
+            .map(|(t, event)| format!("{} {}", t, label(event, "id")).to_lowercase())
+            .collect();
         let categories = data
             .events
             .iter()
@@ -460,6 +464,9 @@ impl EventIndex {
     fn title(&self, id: &str) -> String {
         if let Some(radio) = id.strip_prefix("OnPlay") {
             return format!("Listen to {}", self.title(radio));
+        }
+        if crate::identifiers::prefer_ids() {
+            return id.to_owned();
         }
         self.by_id
             .get(id)
@@ -690,7 +697,10 @@ fn condition_name(index: &EventIndex, condition: &str) -> String {
     if let Some(rest) = condition.strip_prefix("Add ")
         && let Some((item, _)) = rest.split_once(" to inventory")
     {
-        return format!("Acquire {}", pretty(item));
+        return format!(
+            "Acquire {}",
+            crate::identifiers::tech_label(&pretty(item), item)
+        );
     }
     condition
         .split(". Then")
@@ -712,8 +722,14 @@ fn effect_name(data: &Knowledge, rules: &crate::planning::Data, text: &str) -> S
             data.entries
                 .iter()
                 .find(|e| e["id"] == id)
-                .map(|e| label(e, "title"))
-                .unwrap_or_else(|| pretty(id))
+                .map(|e| crate::identifiers::id_label(&label(e, "title"), id))
+                .unwrap_or_else(|| {
+                    if crate::identifiers::prefer_ids() {
+                        id.to_owned()
+                    } else {
+                        pretty(id)
+                    }
+                })
         );
     }
     // Effect text carries the localized label, not the tech id:
@@ -722,7 +738,7 @@ fn effect_name(data: &Knowledge, rules: &crate::planning::Data, text: &str) -> S
     let display = |tech: &str| {
         rules
             .resolve_tech(tech)
-            .map(|resolved| rules.name(&resolved).to_owned())
+            .map(|resolved| rules.display_name(&resolved))
             .unwrap_or_else(|| tech.to_owned())
     };
     for prefix in ["Unlock blueprint: ", "Make blueprint available: "] {
@@ -849,11 +865,12 @@ impl Dashboard {
                             } else {
                                 ui.visuals().text_color()
                             };
+                            let display = index.title(&id);
                             if crate::ui_polish::selectable_row(
                                 ui,
                                 self.selected == id,
-                                RichText::new(&index.titles[*i]).color(color),
-                                &index.titles[*i],
+                                RichText::new(&display).color(color),
+                                &display,
                             )
                             .clicked()
                             {
@@ -1162,7 +1179,10 @@ impl Dashboard {
                 ui.label(format!(
                     "{} {}{}",
                     blueprint_mode_label(*mode),
-                    resolved.as_deref().map(|t| rules.name(t)).unwrap_or(tech),
+                    resolved
+                        .as_deref()
+                        .map(|t| rules.display_name(t))
+                        .unwrap_or_else(|| tech.to_owned()),
                     if dead_listing {
                         " (no known unlock route)"
                     } else {

@@ -75,6 +75,13 @@ pub struct Crafting {
     confirm_clear_checklist: bool,
     category_closed: std::collections::BTreeSet<String>,
 }
+fn item_label(item: &Item) -> String {
+    if item.tech_type.trim().is_empty() {
+        crate::identifiers::id_label(&item.name, &item.id)
+    } else {
+        crate::identifiers::tech_label(&item.name, &item.tech_type)
+    }
+}
 impl Crafting {
     /// Resolve crafted food/equipment to gatherable ingredient TechTypes for map links.
     pub fn map_ingredients(&self, tech: &str) -> std::collections::BTreeSet<String> {
@@ -277,11 +284,11 @@ impl Crafting {
                                 + ui.spacing().item_spacing.x * 3.0;
                             ui.set_width((ui.available_width() - stepper).max(90.0));
                             ui.add(
-                                egui::Label::new(RichText::new(&item.name).strong())
+                                egui::Label::new(RichText::new(item_label(item)).strong())
                                     .wrap()
                                     .halign(egui::Align::Min),
                             )
-                            .on_hover_text(&item.name);
+                            .on_hover_text(item_label(item));
                             ui.label(
                                 RichText::new(if item.legacy {
                                     format!("{}, Legacy", item.category)
@@ -295,16 +302,20 @@ impl Crafting {
                         if crate::ui_polish::icon_button(
                             ui,
                             "\u{2212}",
-                            &format!("Remove one {}", item.name),
+                            &format!("Remove one {}", item_label(item)),
                         )
                         .clicked()
                         {
                             count = count.saturating_sub(1);
                         }
                         ui.add(egui::DragValue::new(&mut count).range(0..=9999).speed(0.2))
-                            .on_hover_text(format!("Quantity of {} to craft", item.name));
-                        if crate::ui_polish::icon_button(ui, "+", &format!("Add one {}", item.name))
-                            .clicked()
+                            .on_hover_text(format!("Quantity of {} to craft", item_label(item)));
+                        if crate::ui_polish::icon_button(
+                            ui,
+                            "+",
+                            &format!("Add one {}", item_label(item)),
+                        )
+                        .clicked()
                         {
                             count = count.saturating_add(1).min(9999);
                         }
@@ -409,7 +420,7 @@ impl Crafting {
                     ui,
                     calculation,
                     &node.id,
-                    &item.name,
+                    &item_label(&item),
                     remaining,
                     node.quantity,
                 );
@@ -452,7 +463,11 @@ impl Crafting {
                         ui,
                         calculation,
                         &node.id,
-                        &crate::format::remaining_quantity(&item.name, remaining, node.quantity),
+                        &crate::format::remaining_quantity(
+                            &item_label(&item),
+                            remaining,
+                            node.quantity,
+                        ),
                         remaining,
                         node.quantity,
                     );
@@ -474,7 +489,17 @@ impl Crafting {
                         ui.label(
                             RichText::new(format!(
                                 "Also produces per craft: {}",
-                                item.linked_items.join(", ")
+                                item.linked_items
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(index, title)| {
+                                        item.linked_item_ids
+                                            .get(index)
+                                            .map(|id| crate::identifiers::id_label(title, id))
+                                            .unwrap_or_else(|| title.clone())
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
                             ))
                             .small()
                             .color(MUTED()),
@@ -723,7 +748,7 @@ impl Crafting {
                     crate::ui_polish::resizable_section_state(
                         ui, "crafting-supplies", "Available Supplies and Storage Locations",
                         crate::ui_polish::SECTION_HEIGHT_MD, crate::ui_polish::SECTION_MIN_HEIGHT, false, None, |ui|{
-                        for (id,locations) in &self.stock_locations{if let Some(item)=self.catalog.items.get(id){ui.collapsing(format!("{} × {}",item.name,self.stock[id]),|ui|{
+                        for (id,locations) in &self.stock_locations{if let Some(item)=self.catalog.items.get(id){ui.collapsing(format!("{} × {}",item_label(item),self.stock[id]),|ui|{
                             for (owner,count) in locations{
                                 let marker=self.snapshot.as_ref().and_then(|s|s["map_objects"].as_array()).and_then(|v|v.iter().find(|v|v["id"]==owner.as_str()));
                                 let location=marker.map(|v|format!("{}, {}",v["name"].as_str().unwrap_or(owner),v["position"])).unwrap_or_else(||owner.clone());

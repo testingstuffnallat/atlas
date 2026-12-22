@@ -442,15 +442,19 @@ impl Dashboard {
                                         + crate::ui_polish::BADGE_HORIZONTAL_PADDING
                                         + crate::ui_polish::small_button_width(ui, "Find on Map")
                                         + ui.spacing().item_spacing.x * 2.0;
+                                let display = crate::identifiers::tech_label(&r.name, &r.tech);
                                 crate::ui_polish::list_label(
                                     ui,
                                     (ui.available_width() - reserved).max(60.0),
-                                    egui::RichText::new(&r.name).strong(),
-                                    &r.name,
+                                    egui::RichText::new(&display).strong(),
+                                    &display,
                                 );
                                 badge(
                                     ui,
-                                    &pretty(&r.category),
+                                    &crate::identifiers::id_label(
+                                        &pretty(&r.category),
+                                        &r.category,
+                                    ),
                                     if r.category == "unknown" {
                                         MUTED()
                                     } else {
@@ -471,7 +475,9 @@ impl Dashboard {
                                         links
                                             .iter()
                                             .map(|l| {
-                                                let mut text = l.name.clone();
+                                                let mut text = crate::identifiers::tech_label(
+                                                    &l.name, &l.tech,
+                                                );
                                                 if let Some(q) = l.quantity.filter(|q| *q != 1.0) {
                                                     text = format!("{q:.0} × {text}");
                                                 }
@@ -558,11 +564,29 @@ impl Dashboard {
                                                             Value::Bool(b) => {
                                                                 if *b { "Yes" } else { "No" }.into()
                                                             }
-                                                            Value::String(s) => pretty(s),
+                                                            Value::String(s) => {
+                                                        if key.ends_with("_tech") {
+                                                            crate::identifiers::tech_label(
+                                                                &pretty(s),
+                                                                s,
+                                                            )
+                                                        } else {
+                                                            pretty(s)
+                                                        }
+                                                    }
                                                             Value::Array(items) => items
                                                                 .iter()
                                                                 .map(|item| match item {
-                                                                    Value::String(s) => pretty(s),
+                                                                    Value::String(s) => {
+                                                                        if key.ends_with("_tech") {
+                                                                            crate::identifiers::tech_label(
+                                                                                &pretty(s),
+                                                                                s,
+                                                                            )
+                                                                        } else {
+                                                                            pretty(s)
+                                                                        }
+                                                                    }
                                                                     other => other.to_string(),
                                                                 })
                                                                 .collect::<Vec<_>>()
@@ -579,11 +603,14 @@ impl Dashboard {
                         });
                     }
                 };
-                let header =
-                    egui::CollapsingHeader::new(format!("{} ({})", pretty(category), items.len()))
-                        .id_salt(("renewable-group", category))
-                        .open(Some(open))
-                        .show(ui, show_cards);
+                let header = egui::CollapsingHeader::new(format!(
+                    "{} ({})",
+                    crate::identifiers::id_label(&pretty(category), category),
+                    items.len()
+                ))
+                .id_salt(("renewable-group", category))
+                .open(Some(open))
+                .show(ui, show_cards);
                 if header.header_response.clicked() && !searching {
                     if open {
                         self.resource_closed.insert((*category).to_owned());
@@ -613,13 +640,15 @@ impl Dashboard {
             return;
         }
         self.base_index = self.base_index.min(bases.len() - 1);
+        let base_label =
+            |b: &Value| crate::identifiers::id_label(&label(b, "name"), &label(b, "id"));
         crate::ui_polish::combo_box(
             ui,
             "saved-base-choice",
-            label(&bases[self.base_index], "name"),
+            base_label(&bases[self.base_index]),
             |ui| {
                 for (i, b) in bases.iter().enumerate() {
-                    ui.selectable_value(&mut self.base_index, i, label(b, "name"));
+                    ui.selectable_value(&mut self.base_index, i, base_label(b));
                 }
             },
         );

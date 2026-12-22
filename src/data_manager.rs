@@ -326,8 +326,9 @@ impl Manager {
         let row_height = crate::ui_polish::row_height(ui);
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            crate::ui_polish::list_label(ui, label_width, egui::RichText::new(label), label)
-                .on_hover_text(label);
+            let display = crate::identifiers::id_label(label, key);
+            crate::ui_polish::list_label(ui, label_width, egui::RichText::new(&display), &display)
+                .on_hover_text(&display);
             ui.vertical(|ui| {
                 ui.set_width(status_width);
                 crate::ui_polish::list_label(
@@ -486,7 +487,8 @@ impl Manager {
                 .resizable(false)
                 .show(ctx, |ui| {
                     ui.label(format!(
-                        "Delete {label} ({})?",
+                        "Delete {} ({})?",
+                        crate::identifiers::id_label(&label, &key),
                         amount(self.cached_status(root, &key).1)
                     ));
                     ui.label("Saved plans, markers and checklists are kept.");

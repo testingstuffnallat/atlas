@@ -910,6 +910,7 @@ impl Data {
                     "kind_index": Kind::ALL.iter().position(|value| *value == entity_kind).unwrap_or(usize::MAX),
                     "colour": colour_hex(crate::map_screen::kind_color(entity_kind)),
                     "internal": names.internal(entity),
+                    "preferred": names.preferred_label(entity),
                     "capabilities": capabilities,
                     "pickupable": filters.pickupable(entity),
                 })
@@ -1704,6 +1705,10 @@ fn depth_payload() -> Vec<u8> {
     // served to the browser.
     serde_json::to_vec(&serde_json::json!({
         "version": crate::maps::depth_version(),
+        // Polled with the depth version so toggling Prefer IDs on the
+        // desktop relabels an already-open web map without a reload.
+        // Keep this field if the depth controls leave the web map.
+        "prefer_ids": crate::identifiers::prefer_ids(),
     }))
     .unwrap_or_default()
 }
@@ -2813,7 +2818,7 @@ mod tests {
         let payload: serde_json::Value = serde_json::from_slice(&depth_payload()).unwrap();
         assert_eq!(
             payload.as_object().unwrap().keys().collect::<Vec<_>>(),
-            vec!["version"],
+            vec!["version", "prefer_ids"],
             "web depth payload must not expose desktop settings"
         );
         assert!(payload["version"].is_u64());
@@ -2829,6 +2834,10 @@ mod tests {
         assert!(!INDEX_HTML.contains("Depth Map Settings"));
         assert!(!INDEX_HTML.contains("depth-debug"));
         assert!(!STYLE_CSS.contains("#depth-debug"));
+        // Prefer IDs rides the same poll so an open web map relabels
+        // when the desktop debug option toggles.
+        assert!(payload["prefer_ids"].is_boolean());
+        assert!(APP_JS.contains("applyPreferIds(payload)"));
         // Picking shares the cached selection with drawing; a
         // draw-local suppressed set here broke every map click.
         assert!(!APP_JS.contains("suppressedObjects"));
