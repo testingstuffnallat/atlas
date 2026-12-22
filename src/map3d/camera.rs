@@ -93,6 +93,18 @@ impl Default for Camera {
     }
 }
 impl Camera {
+    /// Fresh 3D map camera: first person, standing where the orbit
+    /// overview eye was, so the opening framing is unchanged and
+    /// only the movement mode differs. Base Planning constructs its
+    /// own first-person camera at plan scale. No camera mode is
+    /// persisted, so this only sets the fresh/default state; an
+    /// explicit Orbit choice in the session is preserved by reset.
+    pub(crate) fn first_person_overview() -> Self {
+        let mut camera = Self::default();
+        camera.position = camera.eye();
+        camera.first_person = true;
+        camera
+    }
     pub(crate) fn eye(&self) -> V3 {
         if self.first_person {
             return self.position;

@@ -450,7 +450,16 @@ fn run_import_inner(
     let bootstrap = options.root.join("distribution/bootstrap_tools.py");
     let importer = options.root.join("importer/import_game.py");
     if !bootstrap.is_file() || !importer.is_file() {
-        return Err("Atlas's importer resources are missing. Use the complete application package, not the executable by itself.".into());
+        let missing = [&bootstrap, &importer]
+            .into_iter()
+            .filter(|path| !path.is_file())
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "Atlas's importer resources are missing under {}. Missing: {missing}. Use the complete application package, or run a source build from inside its checkout.",
+            options.root.display()
+        ));
     }
     if let ImportMode::Profile(request) = &options.mode
         && request.action == "delete"

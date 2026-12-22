@@ -22,9 +22,9 @@ const CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 fn coordinate(key: &str) -> Option<(Cell, f32)> {
     let (key, stride) = if let Some(v) = key.strip_prefix("batch-") {
-        (v, 160.)
+        (v, crate::grids::BATCH_GRID_SIZE)
     } else {
-        (key.strip_prefix("Chunk-")?, 128.)
+        (key.strip_prefix("Chunk-")?, crate::grids::CHUNK_GRID_SIZE)
     };
     let values: Vec<_> = key
         .split('-')

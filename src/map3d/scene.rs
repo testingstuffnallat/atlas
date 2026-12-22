@@ -270,11 +270,92 @@ impl Scene {
                 );
             }
         }
-        if a.grid {
-            for n in (-2000..=2000).step_by(500) {
-                let n = n as f32;
-                scene.line([n, 0.0, -2048.0], [n, 0.0, 2048.0], crate::MAP_GRID);
-                scene.line([-2048.0, 0.0, n], [2048.0, 0.0, n], crate::MAP_GRID);
+        // Grids section lattices at sea level, matching the 2D map.
+        // Labels are 2D only; the 3D lines use the same colours.
+        {
+            use crate::grids::{
+                BATCH_GRID_SIZE, CHUNK_GRID_SIZE, COORDINATE_GRID_SIZE, batch_cell_rect, grid_lines,
+            };
+            let minx = a.meta.origin[0];
+            let minz = a.meta.origin[2];
+            let maxx = minx + a.meta.world_size;
+            let maxz = minz + a.meta.world_size;
+            let mut lattice = |size: f32, phase_x: f32, phase_z: f32, colour: egui::Color32| {
+                for x in grid_lines(minx, maxx, size, phase_x) {
+                    scene.line([x, 0.0, minz], [x, 0.0, maxz], colour);
+                }
+                for z in grid_lines(minz, maxz, size, phase_z) {
+                    scene.line([minx, 0.0, z], [maxx, 0.0, z], colour);
+                }
+            };
+            if a.grids.grid || a.grids.coordinate {
+                lattice(COORDINATE_GRID_SIZE, 0.0, 0.0, crate::MAP_GRID);
+            }
+            if a.grids.batch {
+                lattice(
+                    BATCH_GRID_SIZE,
+                    minx,
+                    minz,
+                    egui::Color32::from_rgb(248, 197, 95),
+                );
+            }
+            if a.grids.chunk {
+                lattice(
+                    CHUNK_GRID_SIZE,
+                    0.0,
+                    0.0,
+                    egui::Color32::from_rgb(178, 140, 255),
+                );
+            }
+            let mut rect = |bounds: [f32; 4], colour: egui::Color32| {
+                let corners = [
+                    [bounds[0], 0.0, bounds[1]],
+                    [bounds[2], 0.0, bounds[1]],
+                    [bounds[2], 0.0, bounds[3]],
+                    [bounds[0], 0.0, bounds[3]],
+                ];
+                for i in 0..4 {
+                    scene.line(corners[i], corners[(i + 1) % 4], colour);
+                }
+            };
+            if a.grids.cave_batch {
+                let colour = egui::Color32::from_rgb(255, 140, 190);
+                for cell in a.cave_batch_cells.clone() {
+                    rect(batch_cell_rect(&a.meta, cell.batch_x, cell.batch_z), colour);
+                }
+            }
+            if a.grids.import_tile
+                && let Some(tiles) = a.import_tiles().map(<[_]>::to_vec)
+            {
+                let colour = egui::Color32::from_rgb(120, 230, 160);
+                for tile in &tiles {
+                    rect(tile.bounds, colour);
+                }
+            }
+            if a.grids.height_slice
+                && let Some(cells) = a.height_slice_cells().map(<[_]>::to_vec)
+            {
+                for cell in &cells {
+                    rect(cell.bounds, egui::Color32::from_rgb(130, 210, 90));
+                }
+            }
+            if a.grids.scanner_coverage {
+                let circles = a.planning.cached_scanner_coverage_circles().to_vec();
+                for cell in crate::grids::scanner_coverage_cells(&a.meta, &circles) {
+                    rect(cell.bounds, egui::Color32::from_rgb(65, 211, 223));
+                }
+            }
+            if a.grids.spawn_density {
+                for cell in a.spawn_density_cells().to_vec() {
+                    rect(cell.bounds, egui::Color32::from_rgb(248, 197, 95));
+                }
+            }
+            if a.grids.world_edge
+                && let Some(cells) = a.world_edge_cells().map(<[_]>::to_vec)
+            {
+                for cell in &cells {
+                    rect(cell.bounds, egui::Color32::from_rgb(235, 80, 80));
+                }
             }
         }
         if a.start_area && a.layer == MapLayer::Surface {

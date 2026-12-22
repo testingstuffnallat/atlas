@@ -86,6 +86,42 @@ code.
 - Remove by: reading the playback completion call directly for every
   radio entry instead of matching the key pattern.
 
+## Encyclopedia resource reachability
+
+- Where: `src/reachability.rs`, `src/encyclopedia.rs`
+  (`entry_is_unused`, `resource_components`).
+- Rule: a scanner-only PDA entry is treated as unused only when every
+  scan target has `ResourceTracker` plus `Pickupable` or
+  `BreakableResource` prefab components, and the already-imported graph
+  has no route to any target: no fixed placement or spawn candidate in
+  `metadata.json`, no resolved world TechType in
+  `entity-identifiers.json`, no current crafting output or ingredient
+  use in `recipes.json`, no field-guide source in `field-guide.json`,
+  and no blueprint or fragment route in `planning.json` or
+  `tech-info.json`. Legacy crafting use does not count as a current
+  route. If any of those evidence files is missing or malformed, the
+  graph hides nothing. A `STATIC` PDA body likewise counts as a
+  placeholder only when no acquisition route and no TechType were
+  recovered, because legitimate scanner entries can have that body.
+- Why: a scanner record and prefab can survive after the object stops
+  being placed or spawned. Absence from world entities alone is not
+  enough, because authored scene objects, creatures, fragments and
+  story objects can also be absent from that list.
+- Evidence: Mercury Ore and Basalt Outcrops have scanner records and
+  resource prefabs, but no world identifier, spawn candidate,
+  field-guide source or current crafting route in the imported data
+  checked 23 December 2026; Mercury Ore is used only by a legacy
+  recipe. The same check leaves the other scanner-only entries without
+  world identifiers visible, including fragments, precursor objects,
+  the Sea Emperor, Cuddlefish, Crashfish, Blood Grass and Stalker
+  Teeth. Hatching Enzymes Old has a `STATIC` body with no acquisition
+  or TechType, while the legitimate Sea Emperor entry has the same
+  body with a scanner route.
+- Remove by: importing an authored spawn/loot graph that directly
+  records every normal route to a scanner target, including nested
+  authored objects and runtime spawners, then classifying by that
+  graph without component-name evidence.
+
 ## Blueprint source sprite names
 
 - Where: `tools/extract_crafting_icons.py` (`UI_ICON_NAMES`,
@@ -154,3 +190,52 @@ code.
   `Story.UnlockBlueprintData` enum itself has not been inspected.
 - Remove by: reading the enum names from decompiled
   `Story.UnlockBlueprintData` at import and mapping by name.
+
+## Batch and chunk grid strides
+
+- Where: `src/grids.rs` (`BATCH_GRID_SIZE`, `CHUNK_GRID_SIZE`), used by
+  the desktop and web map Grids sections and the seam welder's tile
+  coordinates; `batch_at` in `src/lib.rs` uses the same 160 m batch
+  stride for layer classification.
+- Rule: source batches are 160 m cells counted from the imported world
+  origin, and Mini2 chunks are 128 m cells counted from world zero.
+- Why: no imported file records either stride or the chunk phase, so
+  the Batch Grid and Chunk Grid cannot derive them from metadata.
+  Cave Batch Grid cells and Import Tile Grid footprints do come from
+  imported data (`cave-batches.json`, `mesh3d/index.json`).
+- Evidence: batch keys and cave batch indices only classify correctly
+  at 160 m from the origin, and `Chunk-x-y-z` tile keys only weld
+  correctly at a 128 m stride; both have been load-bearing in the
+  importer and viewer since before the grids existed.
+- Remove by: recording batch and chunk geometry in imported metadata
+  during extraction, then reading the strides and phase from there.
+
+## Derived optional grid definitions
+
+- Where: `src/grids.rs` (`OPTIONAL_GRID_SIZE`, `HEIGHT_SLICE_BAND`,
+  `height_slice_cells`, `world_edge_cells`, `spawn_density_cells`,
+  `scanner_coverage_cells`), used by the desktop and web map Grids
+  sections.
+- Rule: Height Slice, Scanner Coverage, Spawn Slot Density and
+  World Edge/Void grids use 128 m cells counted from the imported
+  world origin. Height Slice reports the 100 m surface height band
+  containing the most non-void raster samples in each cell. Scanner
+  Coverage counts placed scanners whose horizontal range disc covers
+  the cell centre. Spawn Slot Density counts eligible imported slots
+  (positive density) per cell, regardless of current filters. World
+  Edge/Void reports the fraction of each cell whose imported biome is
+  a void or world-edge biome.
+- Why: these are presentation aggregations, not imported geometry.
+  The cell and band sizes are Atlas choices, so they are stated here
+  rather than presented as game data. Scanner Coverage is a map-plane
+  projection; actual scanner coverage is spherical, so vertical
+  separation still matters for any real target.
+- Evidence: height and void cells are computed from the imported
+  surface height and biome rasters, spawn density from imported slot
+  positions and densities, and scanner coverage from placed scanners
+  plus imported scanner range rules. Missing surface heights, a
+  missing void biome, or missing scanner rules disable or empty the
+  relevant grid instead of inventing data.
+- Remove by: recording native height-slice, scanner-coverage,
+  spawn-density or world-edge cell geometry in imported metadata if
+  the game data ever carries it, then reading that geometry directly.

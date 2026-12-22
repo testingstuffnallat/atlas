@@ -769,7 +769,7 @@ pub fn run_export_worker(path: Option<PathBuf>) -> eframe::Result {
             atlas.depth_view = config.depth;
             atlas.terrain_colours = config.options.texture;
             atlas.biome_borders = config.options.borders;
-            atlas.grid = config.options.grid;
+            atlas.grids.grid = config.options.grid;
             atlas.aurora_visible = config.options.aurora;
             atlas.aurora_texture = config.options.model;
             atlas.render_wrecks = config.options.wrecks;
@@ -1231,7 +1231,7 @@ impl Queue {
                         .show(ui, |ui| {
                             if let Some(job) = &self.active {
                                 ui.strong("Exporting");
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     ui.label(job.destination.display().to_string());
                                     cancel_active = ui.button("Cancel").clicked();
                                 });
@@ -1446,7 +1446,7 @@ impl Viewer {
             return;
         }
         self.export_options = Options {
-            grid: atlas.grid,
+            grid: atlas.grids.grid,
             biome: atlas.biome_map,
             depth: atlas.depth_view,
             depth_params: maps::depth_params(),
@@ -1580,7 +1580,7 @@ impl Viewer {
                         }
                     });
                     if atlas.meta.capabilities().aurora && self.export_options.aurora {
-                        ui.horizontal(|ui| {
+                        crate::ui_polish::button_group(ui, |ui| {
                             ui.label("Aurora:");
                             ui.selectable_value(
                                 &mut self.export_options.exploded,
@@ -1711,7 +1711,7 @@ impl Viewer {
                     let seconds = 20. + side * side / 180_000. + saved as f64 / 15_000_000.;
                     ui.weak(crate::estimates::range(side * side * 2., seconds));
                     ui.weak("Estimates vary with terrain detail, PNG compression and hardware.");
-                    ui.horizontal(|ui| {
+                    crate::ui_polish::button_group(ui, |ui| {
                         if ui.button("Cancel").clicked() {
                             close = true;
                         }

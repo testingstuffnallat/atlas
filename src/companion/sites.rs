@@ -306,7 +306,7 @@ impl Dashboard {
         action: &mut Option<Action>,
     ) {
         let mut changed = false;
-        ui.horizontal_wrapped(|ui| {
+        crate::ui_polish::button_group(ui, |ui| {
             let pick = ui.add_enabled(
                 self.sites.len() < 4,
                 egui::Button::new("Choose site on map"),

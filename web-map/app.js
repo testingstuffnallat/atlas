@@ -18,6 +18,13 @@ const DEFAULT_MARKER_COLOUR = "#f8c55f";
 const VISITED_COLOUR = "#8c9ba5";
 const GOLD = "#e8c877";
 const ACCENT = "#57b7d6";
+// Outline widths in CSS pixels. The canvas transform scales these by
+// devicePixelRatio, and worldToScreen keeps them independent of map
+// zoom, so outlines stay the same crisp width fitted or zoomed in.
+// Biome borders were previously a baked raster that shrank below
+// one pixel at fit-to-world and broke into dotted steps.
+const BIOME_BORDER_WIDTH = 2.25;
+const CRATER_OUTLINE_WIDTH = 2.5;
 
 function validMarker(value) {
   if (!value || typeof value !== "object" || typeof value.name !== "string") return null;
@@ -375,7 +382,9 @@ async function loadLayerImage() {
       // may serve the previous PNG from their image cache even
       // though the server sends no-store and rebakes by version.
       mode ? loadImage(`api/layer/${layer}/${mode}.png?size=${size}&island=${island}&v=${version}`) : null,
-      loadImage(`api/layer/${layer}/borders.png?size=${size}&island=${island}`).catch(() => null),
+      fetchJson(`api/layer/${layer}/borders.json`)
+        .then((segments) => Array.isArray(segments) ? segments : null)
+        .catch(() => null),
     ]);
     if (generation !== layerGeneration) return false;
     state.image = image;
@@ -430,6 +439,10 @@ function draw() {
     canvas.height = pixelHeight;
   }
   ctx.setTransform(pixelWidth / width, 0, 0, pixelHeight / height, 0, 0);
+  // Round caps and joins stop short outline segments leaving gaps
+  // or spikes at their joints, which read as choppy dotted lines.
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
   ctx.fillStyle = "#061521";
   ctx.fillRect(0, 0, width, height);
   if (!state.meta) return;
@@ -439,12 +452,8 @@ function draw() {
   ctx.imageSmoothingEnabled = true;
   if (state.image) ctx.drawImage(state.image, left, top, size, size);
   drawOverlays();
-  if ($("opt-borders").checked && state.borders) {
-    ctx.globalAlpha = 0.82;
-    ctx.drawImage(state.borders, left, top, size, size);
-    ctx.globalAlpha = 1;
-  }
-  if ($("opt-grid").checked) drawGrid();
+  if ($("opt-borders").checked && state.borders) drawBiomeBorders();
+  drawGrids();
   state.drawnCount = drawSitesAndObjects();
   if ($("opt-markers").checked) drawMarkers();
   drawPickAndGoto();
@@ -478,6 +487,32 @@ function overlayCircle(x, z, radius, fill, stroke) {
   ctx.arc(px, py, radius * state.scale, 0, Math.PI * 2);
   if (fill) { ctx.fillStyle = fill; ctx.fill(); }
   if (stroke) { ctx.strokeStyle = stroke; ctx.stroke(); }
+}
+// Stroke world-coordinate segments at a constant CSS-pixel width,
+// culling segments wholly outside the canvas. One path for the
+// whole set keeps coincident segments from double-darkening.
+function strokeSegments(segments, colour, width) {
+  const margin = width + 2;
+  ctx.strokeStyle = colour;
+  ctx.lineWidth = width;
+  ctx.beginPath();
+  for (const segment of segments) {
+    const [ax, ay] = worldToScreen(segment[0][0], segment[0][1]);
+    const [bx, by] = worldToScreen(segment[1][0], segment[1][1]);
+    if (Math.max(ax, bx) < -margin || Math.min(ax, bx) > canvas.clientWidth + margin ||
+        Math.max(ay, by) < -margin || Math.min(ay, by) > canvas.clientHeight + margin) {
+      continue;
+    }
+    ctx.moveTo(ax, ay);
+    ctx.lineTo(bx, by);
+  }
+  ctx.stroke();
+  ctx.lineWidth = 1;
+}
+function drawBiomeBorders() {
+  // Same pale colour and effective alpha as the old baked image:
+  // rgba(220, 238, 248, 200) drawn at 0.82 global alpha.
+  strokeSegments(state.borders, "rgba(220,238,248,0.64)", BIOME_BORDER_WIDTH);
 }
 function drawOverlays() {
   const overlays = state.overlays;
@@ -550,13 +585,7 @@ function drawOverlays() {
   }
   drawScanners();
   if ($("opt-crater").checked && Array.isArray(overlays.crater)) {
-    ctx.strokeStyle = GOLD; ctx.lineWidth = 1.5; ctx.beginPath();
-    for (const segment of overlays.crater) {
-      const [ax, ay] = worldToScreen(segment[0][0], segment[0][1]);
-      const [bx, by] = worldToScreen(segment[1][0], segment[1][1]);
-      ctx.moveTo(ax, ay); ctx.lineTo(bx, by);
-    }
-    ctx.stroke(); ctx.lineWidth = 1;
+    strokeSegments(overlays.crater, GOLD, CRATER_OUTLINE_WIDTH);
   }
 }
 function scannerRules(scanner) {
@@ -698,6 +727,8 @@ function renderScanners() {
     }
     list.append(row);
   });
+  $("scanner-grid-empty").hidden =
+    !$("opt-grid-scanner-coverage").checked || state.scanners.length > 0;
   const removeAll = $("remove-scanners");
   removeAll.disabled = state.scanners.length === 0;
   removeAll.title = removeAll.disabled ? "No scanners are placed." : "";
@@ -717,6 +748,17 @@ function applyOverlays(overlays) {
   state.overlays = overlays && typeof overlays === "object" ? overlays : null;
   if (!state.overlays) return;
   $("crater-label").textContent = overlays.world_edge_label || "Outline Crater";
+  const importTiles = overlays.grids?.import_tiles;
+  $("opt-grid-import-tile").disabled = !Array.isArray(importTiles);
+  $("import-tile-unavailable").hidden = Array.isArray(importTiles);
+  const heightCells = overlays.grids?.height_slice_cells;
+  $("opt-grid-height-slice").disabled = !Array.isArray(heightCells);
+  $("height-slice-unavailable").hidden = Array.isArray(heightCells);
+  const worldEdgeCells = overlays.grids?.world_edge_cells;
+  $("opt-grid-world-edge").disabled = !Array.isArray(worldEdgeCells);
+  $("world-edge-unavailable").hidden = Array.isArray(worldEdgeCells);
+  $("opt-grid-scanner-coverage").disabled = !overlays.scanner;
+  $("scanner-grid-unavailable").hidden = Boolean(overlays.scanner);
   $("floating-island-row").hidden = !overlays.floating_island;
   $("hazard-controls").hidden = !overlays.hazards;
   $("treader-controls").hidden = !overlays.treaders;
@@ -771,24 +813,202 @@ function updateAuroraControls() {
   $("aurora-after").classList.toggle("selected", state.auroraExploded);
   $("aurora-after").setAttribute("aria-pressed", String(state.auroraExploded));
 }
-function drawGrid() {
-  const step = state.zoom > 12 ? 50 : state.zoom > 4 ? 100 : 500;
-  ctx.strokeStyle = "rgba(255,255,255,0.14)";
-  ctx.lineWidth = 0.5;
-  ctx.beginPath();
-  for (let value = -4000; value <= 4000; value += step) {
-    const [px] = worldToScreen(value, 0);
-    if (px >= 0 && px <= canvas.clientWidth) {
+function gridLines(min, max, size, phase) {
+  const lines = [];
+  if (!(size > 0) || max < min) return lines;
+  const first = phase + Math.ceil((min - phase) / size) * size;
+  for (let value = first; value <= max; value += size) lines.push(value);
+  return lines;
+}
+// Grids section, mirroring the desktop map: one CSS-pixel lines at
+// every zoom and devicePixelRatio, labels once cells are wide
+// enough on screen. Sizes and cell data come from the server
+// payload, which shares definitions with the desktop map.
+function drawGrids() {
+  if (!state.meta) return;
+  $("scanner-grid-empty").hidden =
+    !$("opt-grid-scanner-coverage").checked || state.scanners.length > 0;
+  const grids = state.overlays?.grids || {};
+  const batchSize = grids.batch_size || 160;
+  const chunkSize = grids.chunk_size || 128;
+  const coordinateSize = grids.coordinate_size || 500;
+  const minX = state.meta.origin[0], minZ = state.meta.origin[2];
+  const maxX = minX + state.meta.world_size;
+  const maxZ = minZ + state.meta.world_size;
+  ctx.font = "10px system-ui";
+  const lattice = (size, phaseX, phaseZ, colour, label) => {
+    ctx.strokeStyle = colour;
+    ctx.fillStyle = colour;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (const x of gridLines(minX, maxX, size, phaseX)) {
+      const [px] = worldToScreen(x, 0);
+      if (px < -1 || px > canvas.clientWidth + 1) continue;
       ctx.moveTo(px, 0); ctx.lineTo(px, canvas.clientHeight);
     }
-    const [, py] = worldToScreen(0, value);
-    if (py >= 0 && py <= canvas.clientHeight) {
+    for (const z of gridLines(minZ, maxZ, size, phaseZ)) {
+      const [, py] = worldToScreen(0, z);
+      if (py < -1 || py > canvas.clientHeight + 1) continue;
       ctx.moveTo(0, py); ctx.lineTo(canvas.clientWidth, py);
     }
+    ctx.stroke();
+    if (!label) return;
+    for (const x of gridLines(minX, maxX, size, phaseX)) {
+      const [px] = worldToScreen(x, 0);
+      if (px > 2 && px < canvas.clientWidth - 30) {
+        ctx.fillText(label(true, x), px + 3, 13);
+      }
+    }
+    for (const z of gridLines(minZ, maxZ, size, phaseZ)) {
+      const [, py] = worldToScreen(0, z);
+      if (py > 14 && py < canvas.clientHeight - 2) {
+        ctx.fillText(label(false, z), 3, py - 3);
+      }
+    }
+  };
+  const rect = (bounds, colour, width, label) => {
+    const [ax, ay] = worldToScreen(bounds[0], bounds[3]);
+    const [bx, by] = worldToScreen(bounds[2], bounds[1]);
+    if (bx < 0 || ax > canvas.clientWidth || by < 0 || ay > canvas.clientHeight) return;
+    ctx.strokeStyle = colour;
+    ctx.lineWidth = width;
+    ctx.strokeRect(ax, ay, bx - ax, by - ay);
+    if (label && bx - ax >= 72 && by - ay >= 18) {
+      ctx.fillStyle = colour;
+      ctx.fillText(label, ax + 3, ay + 13);
+    }
+  };
+  const derived = (cells, colour, label) => {
+    for (const cell of cells) {
+      const [ax, ay] = worldToScreen(cell.bounds[0], cell.bounds[3]);
+      const [bx, by] = worldToScreen(cell.bounds[2], cell.bounds[1]);
+      if (bx < 0 || ax > canvas.clientWidth || by < 0 || ay > canvas.clientHeight) continue;
+      ctx.fillStyle = colour(cell);
+      ctx.fillRect(ax, ay, bx - ax, by - ay);
+      ctx.strokeStyle = colour(cell);
+      ctx.lineWidth = 1;
+      ctx.strokeRect(ax, ay, bx - ax, by - ay);
+      if (bx - ax >= 56 && by - ay >= 18) {
+        ctx.fillStyle = "rgba(255,255,255,0.86)";
+        ctx.fillText(label(cell), ax + 3, ay + 13);
+      }
+    }
+  };
+  const optionalSize = grids.optional_size || 128;
+  const optionalBounds = (column, row) => [
+    minX + column * optionalSize,
+    minZ + row * optionalSize,
+    Math.min(minX + (column + 1) * optionalSize, maxX),
+    Math.min(minZ + (row + 1) * optionalSize, maxZ),
+  ];
+  if ($("opt-grid-height-slice").checked && Array.isArray(grids.height_slice_cells)) {
+    const band = grids.height_slice_band || 100;
+    derived(grids.height_slice_cells, (cell) => {
+      const rgb = cell.value <= -600 ? "120,90,220" :
+        cell.value <= -500 ? "70,120,230" :
+        cell.value <= -400 ? "50,180,210" :
+        cell.value <= -300 ? "60,200,150" :
+        cell.value <= -200 ? "130,210,90" :
+        cell.value <= -100 ? "230,210,80" :
+        cell.value < 0 ? "240,150,70" : "245,240,220";
+      return `rgba(${rgb},${(45 + cell.share * 55) / 255})`;
+    }, (cell) => `${cell.value} to ${cell.value + band}`);
   }
-  ctx.stroke(); ctx.lineWidth = 1;
+  if ($("opt-grid-scanner-coverage").checked) {
+    const circles = state.scanners.map((scanner) => {
+      const rules = scannerRules(scanner);
+      return rules ? { x: scanner.x, z: scanner.z, range: rules.range } : null;
+    }).filter(Boolean);
+    const side = Math.ceil(state.meta.world_size / optionalSize);
+    const cells = [];
+    for (let row = 0; row < side; row += 1) {
+      for (let column = 0; column < side; column += 1) {
+        const bounds = optionalBounds(column, row);
+        const centreX = (bounds[0] + bounds[2]) / 2;
+        const centreZ = (bounds[1] + bounds[3]) / 2;
+        const value = circles.filter((circle) =>
+          (centreX - circle.x) ** 2 + (centreZ - circle.z) ** 2 <= circle.range ** 2).length;
+        if (value > 0) cells.push({ bounds, value });
+      }
+    }
+    derived(cells,
+      (cell) => `rgba(65,211,223,${Math.min(150, 35 + cell.value * 35) / 255})`,
+      (cell) => String(cell.value));
+  }
+  if ($("opt-grid-spawn-density").checked) {
+    if (!state.spawnDensityCells || state.spawnDensitySlotCount !== state.slots.length) {
+      const counts = new Map();
+      for (const slot of state.slots) {
+        if (!(slot.density > 0)) continue;
+        const column = Math.floor((slot.x - minX) / optionalSize);
+        const row = Math.floor((slot.z - minZ) / optionalSize);
+        const side = Math.ceil(state.meta.world_size / optionalSize);
+        if (column < 0 || row < 0 || column >= side || row >= side) continue;
+        const key = `${column},${row}`;
+        counts.set(key, (counts.get(key) || 0) + 1);
+      }
+      state.spawnDensityCells = [...counts].map(([key, value]) => {
+        const [column, row] = key.split(",").map(Number);
+        return { bounds: optionalBounds(column, row), value };
+      });
+      state.spawnDensitySlotCount = state.slots.length;
+    }
+    derived(state.spawnDensityCells,
+      (cell) => `rgba(248,197,95,${Math.min(150, 30 + 25 * Math.log(cell.value + 1)) / 255})`,
+      (cell) => String(cell.value));
+  }
+  if ($("opt-grid-world-edge").checked && Array.isArray(grids.world_edge_cells)) {
+    derived(grids.world_edge_cells,
+      (cell) => `rgba(235,80,80,${(35 + cell.value * 110) / 255})`,
+      (cell) => `${Math.round(cell.value * 100)}%`);
+  }
+  if ($("opt-grid").checked) {
+    const step = state.zoom > 12 ? 50 : state.zoom > 4 ? 100 : 500;
+    lattice(step, 0, 0, "rgba(255,255,255,0.12)", null);
+  }
+  if ($("opt-grid-coordinate").checked) {
+    lattice(coordinateSize, 0, 0, "rgba(87,183,214,0.43)",
+      (vertical, value) => `${vertical ? "X" : "Z"} ${Math.round(value)}`);
+    ctx.strokeStyle = "rgba(87,183,214,0.75)";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    const [axisX] = worldToScreen(0, 0);
+    const [, axisY] = worldToScreen(0, 0);
+    ctx.moveTo(axisX, 0); ctx.lineTo(axisX, canvas.clientHeight);
+    ctx.moveTo(0, axisY); ctx.lineTo(canvas.clientWidth, axisY);
+    ctx.stroke();
+  }
+  if ($("opt-grid-batch").checked) {
+    const labelled = batchSize * state.scale >= 36;
+    lattice(batchSize, minX, minZ, "rgba(248,197,95,0.55)",
+      labelled ? (vertical, value) =>
+        `${vertical ? "Batch X" : "Batch Z"} ${Math.round((value - (vertical ? minX : minZ)) / batchSize)}`
+        : null);
+  }
+  if ($("opt-grid-chunk").checked) {
+    const labelled = chunkSize * state.scale >= 36;
+    lattice(chunkSize, 0, 0, "rgba(178,140,255,0.50)",
+      labelled ? (vertical, value) =>
+        `${vertical ? "Chunk X" : "Chunk Z"} ${Math.round(value / chunkSize)}`
+        : null);
+  }
+  if ($("opt-grid-cave-batch").checked && Array.isArray(grids.cave_batches)) {
+    const labelled = batchSize * state.scale >= 72;
+    for (const cell of grids.cave_batches) {
+      const cellMinX = minX + cell.batch[0] * batchSize;
+      const cellMinZ = minZ + cell.batch[1] * batchSize;
+      rect([cellMinX, cellMinZ, cellMinX + batchSize, cellMinZ + batchSize],
+        "rgba(255,140,190,0.67)", 1.25,
+        labelled ? (cell.biome || cell.layer || "") : "");
+    }
+  }
+  if ($("opt-grid-import-tile").checked && Array.isArray(grids.import_tiles)) {
+    for (const tile of grids.import_tiles) {
+      rect(tile.bounds, "rgba(120,230,160,0.59)", 1, tile.key);
+    }
+  }
+  ctx.lineWidth = 1;
 }
-
 function drawSitesAndObjects() {
   const data = selectionData();
   let drawn = 0;
@@ -1869,7 +2089,12 @@ $("collapse-objects").addEventListener("click", () => {
   renderObjectList();
 });
 $("search").addEventListener("input", renderObjectList);
-for (const id of ["opt-borders", "opt-grid", "opt-objects", "opt-markers",
+for (const id of ["opt-borders", "opt-grid", "opt-grid-batch",
+                  "opt-grid-coordinate", "opt-grid-chunk",
+                  "opt-grid-import-tile", "opt-grid-cave-batch",
+                  "opt-grid-height-slice", "opt-grid-scanner-coverage",
+                  "opt-grid-spawn-density", "opt-grid-world-edge",
+                  "opt-objects", "opt-markers",
                   "opt-group-dense", "opt-crater", "opt-radiation",
                   "opt-explosion", "opt-treaders", "opt-grazing",
                   "opt-lifepod", "opt-vehicle", "opt-scanner"]) {
@@ -2001,6 +2226,9 @@ const depthFields = [
   ["local_strength", "Local Strength", 0, 4, 0.05],
   ["local_min", "Local Minimum", -0.5, 0, 0.005],
   ["local_max", "Local Maximum", 0, 0.5, 0.005],
+  ["occlusion_radius", "Occlusion Radius", 8, 512, 1],
+  ["occlusion_strength", "Occlusion Strength", 0, 1.5, 0.01],
+  ["occlusion_power", "Occlusion Power", 0.25, 3, 0.05],
   ["depth_strength", "Depth Strength", 0, 1, 0.01],
   ["depth_curve", "Depth Curve", 1, 1000, 1],
   ["depth_exponent", "Depth Exponent", 0.2, 4, 0.05],

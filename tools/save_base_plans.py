@@ -138,22 +138,66 @@ def _sb_int3(data):
     return tuple(_sb_signed(_sb_one(fields, i, 0)) for i in (1, 2, 3))
 
 
-def _sb_ordered(values, limit):
-    """Unlike technology sets, repeated grid values must retain duplicates/order."""
+def _sb_ordered_count(values):
+    """Count packed/unpacked entries without expanding a hostile array."""
+    total = 0
+    for value in values:
+        if isinstance(value, (bytes, bytearray)):
+            # Every protobuf varint ends in exactly one byte below 128.
+            total += len(bytes(value).translate(None, bytes(range(128, 256))))
+        else:
+            total += 1
+    return total
+
+
+def _sb_ordered(values, limit, benign=(0,)):
+    """Return the declared prefix, total count and discarded-active flag.
+
+    Unlike technology sets, repeated grid values must retain duplicates/order.
+    A saved grid can retain trailing capacity after its declared shape. The
+    shape remains authoritative: decode only its prefix, count the remainder
+    without expanding it, and report whether discarded entries were active.
+    """
+    total = _sb_ordered_count(values)
     result = []
+    discarded_packed = []
+    discarded_unpacked = []
     for value in values:
         if isinstance(value, (bytes, bytearray)):
             pos = 0
-            while pos < len(value):
+            while pos < len(value) and len(result) < limit:
                 item, pos = _sb_varint(value, pos)
                 result.append(item)
-                if len(result) > limit:
-                    raise ValueError("Oversized saved base array")
-        else:
+            if pos < len(value):
+                discarded_packed.append(bytes(value[pos:]))
+        elif len(result) < limit:
             result.append(int(value))
-        if len(result) > limit:
-            raise ValueError("Oversized saved base array")
-    return result
+        else:
+            discarded_unpacked.append(int(value))
+
+    discarded_active = any(item not in benign for item in discarded_unpacked)
+    if total - limit <= 1_000_000:
+        for packed in discarded_packed:
+            pos = 0
+            while pos < len(packed):
+                item, pos = _sb_varint(packed, pos)
+                discarded_active = discarded_active or item not in benign
+    else:
+        # Do not decode an enormous remainder merely to classify a warning.
+        # Single-byte benign values can be removed in C; anything left,
+        # including a multi-byte encoding, is conservatively active.
+        benign_bytes = bytes(value for value in benign if 0 <= value < 128)
+        discarded_active = discarded_active or any(
+            packed.translate(None, benign_bytes) for packed in discarded_packed
+        )
+    return result, total, discarded_active
+
+
+def _sb_bytes_prefix(value, limit):
+    """Return a raw byte array's declared prefix and trailing diagnostics."""
+    value = bytes(value or b"")
+    discarded = value[limit:]
+    return value[:limit], len(value), bool(discarded.strip(b"\x00"))
 
 
 def _sb_rotate(p, yaw):
@@ -244,24 +288,71 @@ def extract_base_plans(objects, labels):
             shape = _sb_fields(_sb_one(payload, 1, b""))
             size = tuple(int(_sb_one(shape, i, 0)) for i in (1, 2, 3))
             n = size[0] * size[1] * size[2]
-            if (
-                any(v <= 0 or v > 4096 for v in size)
-                or n > 500000
-                or int(_sb_one(shape, 4, size[0] * size[1])) != size[0] * size[1]
-            ):
-                raise ValueError("Unsupported saved base dimensions")
-            cells = _sb_ordered(payload.get(3, []), n)
-            faces = _sb_ordered(payload.get(2, []), n * 6)
-            glass = _sb_ordered(payload.get(7, []), n)
-            links = _sb_one(payload, 4, b"")
-            masks = _sb_one(payload, 6, b"")
+            dimensions = "x".join(str(v) for v in size)
+            if any(v <= 0 or v > 4096 for v in size):
+                raise ValueError(
+                    f"its declared grid dimensions are {dimensions}, "
+                    "which Atlas cannot read safely"
+                )
+            if int(_sb_one(shape, 4, size[0] * size[1])) != size[0] * size[1]:
+                raise ValueError(
+                    f"its declared {dimensions} grid has an inconsistent row stride"
+                )
+            if n > 500000:
+                raise ValueError(
+                    f"its declared {dimensions} grid contains {n:,} cells, "
+                    "above Atlas's 500,000-cell safety limit"
+                )
+
+            def require_entries(label, total, expected):
+                if total < expected:
+                    raise ValueError(
+                        f"its {label} array has {total:,} entries for a "
+                        f"{dimensions} grid ({expected:,} expected)"
+                    )
+
+            def note_trailing(label, total, expected, active):
+                nonlocal unsupported
+                if total <= expected:
+                    return
+                warning = (
+                    f"The saved base {label} array contained {total:,} entries "
+                    f"for a {dimensions} grid ({expected:,} expected). Atlas "
+                    f"used the first {expected:,} and ignored "
+                    f"{total - expected:,} trailing entries."
+                )
+                if active:
+                    unsupported += 1
+                    warning += (
+                        " Some ignored entries were not empty, so check the "
+                        "imported layout carefully."
+                    )
+                warnings.append(warning)
+
+            cells, cells_total, cells_active = _sb_ordered(payload.get(3, []), n)
+            faces, faces_total, faces_active = _sb_ordered(
+                payload.get(2, []), n * 6, benign=(0, 1, 9)
+            )
+            glass, glass_total, glass_active = _sb_ordered(payload.get(7, []), n)
+            links, links_total, links_active = _sb_bytes_prefix(
+                _sb_one(payload, 4, b""), n
+            )
+            masks, masks_total, masks_active = _sb_bytes_prefix(
+                _sb_one(payload, 6, b""), n
+            )
             offset = _sb_int3(_sb_one(payload, 5, b""))
-            if len(cells) != n or len(faces) != n * 6 or len(links) != n:
-                raise ValueError("Incomplete saved base grid arrays")
-            if masks and len(masks) != n:
-                raise ValueError("Incomplete saved base mask")
-            if glass and len(glass) != n:
-                raise ValueError("Incomplete saved base glass flags")
+            require_entries("cell", cells_total, n)
+            require_entries("face", faces_total, n * 6)
+            require_entries("link", links_total, n)
+            if masks_total:
+                require_entries("mask", masks_total, n)
+            if glass_total:
+                require_entries("glass", glass_total, n)
+            note_trailing("cell", cells_total, n, cells_active)
+            note_trailing("face", faces_total, n * 6, faces_active)
+            note_trailing("link", links_total, n, links_active)
+            note_trailing("mask", masks_total, n, masks_active)
+            note_trailing("glass", glass_total, n, glass_active)
             point = lambda i: (
                 i % size[0],
                 (i // size[0]) % size[1],
@@ -507,12 +598,18 @@ def extract_base_plans(objects, labels):
                 )
             )
         except (ValueError, TypeError, IndexError, KeyError, OverflowError) as error:
+            detail = str(error).rstrip(".")
             result.append(
                 dict(
                     id=obj["id"],
                     name="Base " + str(len(result) + 1),
                     plan=None,
-                    warnings=[str(error)],
+                    world_origin=None,
+                    warnings=[
+                        "Atlas could not read this saved base: "
+                        f"{detail}. It cannot be added to the planner, and "
+                        "your save was not changed."
+                    ],
                     unsupported_count=1,
                 )
             )

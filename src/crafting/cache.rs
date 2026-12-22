@@ -9,6 +9,7 @@ pub(super) struct BrowseIndex {
     ordered: Vec<Arc<Item>>,
     pub(super) by_id: BTreeMap<String, Arc<Item>>,
     text: BTreeMap<String, [String; 3]>,
+    unused: BTreeSet<String>,
     cached: Option<(FilterKey, Arc<BrowseResult>)>,
 }
 #[derive(PartialEq, Eq)]
@@ -16,6 +17,7 @@ struct FilterKey {
     query: String,
     legacy: bool,
     selected_only: bool,
+    only_unused: bool,
     selected: BTreeSet<String>,
 }
 #[derive(Default)]
@@ -24,7 +26,7 @@ pub(super) struct BrowseResult {
     pub(super) tree: CategoryNode,
 }
 impl BrowseIndex {
-    pub(super) fn new(catalog: &Catalog) -> Self {
+    pub(super) fn new(catalog: &Catalog, evidence: &crate::reachability::Evidence) -> Self {
         let mut index = Self::default();
         for item in catalog.items.values() {
             index.text.insert(
@@ -35,6 +37,10 @@ impl BrowseIndex {
                     category_path(item).join(" ").to_lowercase(),
                 ],
             );
+            if evidence.recipe_is_unused(&item.tech_type, item.legacy, !item.ingredients.is_empty())
+            {
+                index.unused.insert(item.id.clone());
+            }
             let item = Arc::new(item.clone());
             index.by_id.insert(item.id.clone(), item.clone());
             index.ordered.push(item);
@@ -48,11 +54,13 @@ impl BrowseIndex {
         query: String,
         legacy: bool,
         selected_only: bool,
+        only_unused: bool,
     ) -> Arc<BrowseResult> {
         let key = FilterKey {
             query,
             legacy,
             selected_only,
+            only_unused,
             selected: plan.selected.keys().cloned().collect(),
         };
         if let Some((previous, result)) = &self.cached
@@ -63,7 +71,8 @@ impl BrowseIndex {
         let mut result = BrowseResult::default();
         for item in &self.ordered {
             let selected = key.selected.contains(&item.id);
-            if (!item.legacy || legacy || selected)
+            if (!item.legacy || legacy || selected || only_unused)
+                && (!only_unused || self.unused.contains(&item.id))
                 && (!selected_only || selected)
                 && self.text[&item.id]
                     .iter()
@@ -126,7 +135,7 @@ mod tests {
     }
     #[test]
     fn unchanged_inputs_reuse_results_and_edits_invalidate_the_right_cache() {
-        let c=Catalog::parse(r#"[{"id":"a","name":"A","category":"Tools","ingredients":[{"item":"raw","quantity":2}]},{"id":"raw","name":"Raw","category":"Raw materials"}]"#).unwrap();
+        let c=Catalog::parse(r#"[{"id":"a","name":"A","tech_type":"A","category":"Tools","ingredients":[{"item":"raw","quantity":2}]},{"id":"raw","name":"Raw","tech_type":"Raw","category":"Raw materials"},{"id":"orphan","name":"Orphan ore","tech_type":"OrphanOre","category":"Raw materials"},{"id":"old","name":"Old thing","tech_type":"OldThing","category":"Tools","legacy":true,"ingredients":[{"item":"raw","quantity":1}]}]"#).unwrap();
         let mut p = Plan::default();
         p.selected.insert("a".into(), 1);
         let stock = BTreeMap::new();
@@ -170,12 +179,34 @@ mod tests {
         assert_eq!(check.checklist.remaining("a"), 2);
         assert_eq!(check.checklist.remaining("raw"), 4);
         assert_eq!(check.remaining_levels[&0]["raw"], 4);
-        let mut index = BrowseIndex::new(&c);
-        let a = index.filter(&p, "".into(), false, false);
-        let b = index.filter(&p, "".into(), false, false);
+        let evidence = crate::reachability::Evidence::complete_for_test(&["Raw"], &[], &[], &[]);
+        let mut index = BrowseIndex::new(&c, &evidence);
+        let a = index.filter(&p, "".into(), false, false, false);
+        let b = index.filter(&p, "".into(), false, false, false);
         assert!(Arc::ptr_eq(&a, &b));
-        let b = index.filter(&p, "raw".into(), false, false);
-        assert_eq!(b.items.len(), 1);
-        assert_eq!(b.items[0].id, "raw");
+        assert_eq!(
+            a.items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "orphan", "raw"]
+        );
+        let b = index.filter(&p, "raw".into(), false, false, false);
+        assert_eq!(
+            b.items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["orphan", "raw"]
+        );
+        let only_unused = index.filter(&p, "".into(), false, false, true);
+        assert_eq!(
+            only_unused
+                .items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["old", "orphan"]
+        );
     }
 }

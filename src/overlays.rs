@@ -579,7 +579,7 @@ impl Overlays {
                     "",
                     "2000 m",
                 );
-                ui.horizontal(|ui| {
+                crate::ui_polish::button_group(ui, |ui| {
                     if ui.button("Initial").clicked() {
                         self.radiation_radius = self.hazards.radiation.start_radius;
                     }

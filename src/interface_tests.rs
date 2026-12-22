@@ -33,6 +33,47 @@ fn authored_sites_follow_objects_selection() {
     assert!(atlas.overlays.none_selected());
 }
 #[test]
+fn saved_slot_locations_checkbox_sits_above_loaded_slots_in_save_data() {
+    // Placement guard: the checkbox moved out of Unfilled Possible
+    // Slots into Save Data, immediately above Loaded Slots. The
+    // rendered order is exercised by the game-data interface tests;
+    // this keeps the single control in the right section without
+    // needing imported data.
+    let source = include_str!("map_screen/interaction.rs");
+    assert_eq!(source.matches("Show saved slot locations").count(), 1);
+    let unfilled = source.find("Unfilled Possible Slots").unwrap();
+    let save_data = source.find("\"Save Data\"").unwrap();
+    let checkbox = source.find("Show saved slot locations").unwrap();
+    let loaded = source.find("\"Loaded Slots\"").unwrap();
+    assert!(unfilled < save_data, "Save Data follows Objects");
+    assert!(save_data < checkbox, "checkbox is inside Save Data");
+    assert!(checkbox < loaded, "checkbox is above Loaded Slots");
+    // Nothing but the checkbox row sits between it and Loaded Slots.
+    let between = &source[checkbox..loaded];
+    assert!(
+        !between.contains("ui.checkbox"),
+        "another checkbox sits between saved slots and Loaded Slots: {between}"
+    );
+}
+#[test]
+fn goto_second_coordinate_is_z_on_desktop_and_web() {
+    // Map centre is X/Z; Y is elevation. Both Goto rows must label
+    // the second field Z, matching the values they assign.
+    let desktop = include_str!("map_screen/interaction.rs");
+    assert!(desktop.contains("[\"X\", \"Z\"]"), "desktop Goto hints");
+    assert!(desktop.contains("let [Ok(x), Ok(z)] = parsed"));
+    assert!(desktop.contains("self.goto = [x, z];"));
+    let web = include_str!("../web-map/index.html");
+    assert!(
+        web.contains("id=\"goto-z\" inputmode=\"decimal\" placeholder=\"Z\" aria-label=\"Goto Z\""),
+        "web Goto Z field"
+    );
+    assert!(!web.contains("Goto Y"));
+    let script = include_str!("../web-map/app.js");
+    assert!(script.contains("state.center = [x, z];"));
+    assert!(script.contains("state.gotoMarker = [x, z];"));
+}
+#[test]
 fn loaded_search_matches_names_categories_and_identifiers() {
     assert!(loaded_matches("peeper", "Fauna", "Peeper:uuid", "Peeper"));
     assert!(loaded_matches("fauna", "Fauna", "Peeper:uuid", "Peeper"));
@@ -44,6 +85,103 @@ fn loaded_search_matches_names_categories_and_identifiers() {
         "Peeper:uuid",
         "Peeper"
     ));
+}
+#[test]
+fn settings_debug_shows_depth_map_settings_button() {
+    let ctx = egui::Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.0);
+    apply_atlas_theme(&ctx, 18.0);
+    crate::ui_polish::set_list_entry_options(true, 1.0);
+    let mut app = DistributionApp {
+        ai_control: Default::default(),
+        ai_control_status: String::new(),
+        atlas: None,
+        map3d: map3d::Viewer::new(std::env::temp_dir().join("atlas-no-3d")),
+        encyclopedia: encyclopedia::Encyclopedia::new(
+            std::env::temp_dir().join("atlas-no-encyclopedia"),
+        ),
+        planning_tools: Default::default(),
+        companion: Default::default(),
+        crafting: crafting::Crafting::new(
+            std::env::temp_dir().join("atlas-no-crafting"),
+            std::env::temp_dir().join("atlas-crafting-test-state"),
+        ),
+        base_planner: base_planner::Planner::new(
+            std::env::temp_dir().join("atlas-no-planner"),
+            std::env::temp_dir().join("atlas-planner-test-state"),
+        ),
+        events: events::Events::new(std::env::temp_dir().join("atlas-no-events")),
+        text_size: 18.0,
+        theme_name: crate::ui_polish::ThemeName::Atlas,
+        theme_dark: true,
+        marker_scale: 1.0,
+        wrap_list_entries: true,
+        list_entry_scale: 1.0,
+        show_temperature: false,
+        preferences: Default::default(),
+        display: Default::default(),
+        unfinished: Default::default(),
+        debug: Default::default(),
+        debug_status: String::new(),
+        web_map: None,
+        depth_window_open: false,
+        depth_pending: None,
+        resource_monitor: debug_resources::ResourceMonitor::new(std::env::temp_dir()),
+        screen: AppScreen::Settings,
+        setup: setup::Setup::new(None),
+        show_setup: false,
+        background_imports: Vec::new(),
+        data_manager: Default::default(),
+        map_restart: false,
+        selected_map_profile: "legacy".into(),
+        map_choices: None,
+        map_error: None,
+        profile_error: None,
+        saves: Default::default(),
+        storage: Default::default(),
+        game_icons: Default::default(),
+        map_load_job: None,
+        pending_map_profile: None,
+        map_load_generation: 0,
+    };
+    let mut render = |events| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.settings(ctx),
+        )
+    };
+    let output = render(vec![]);
+    let expand = text_position(&output, "Debug");
+    render(vec![
+        egui::Event::PointerMoved(expand),
+        egui::Event::PointerButton {
+            pos: expand,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    render(vec![egui::Event::PointerButton {
+        pos: expand,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    let mut output = render(vec![]);
+    for _ in 0..3 {
+        output = render(vec![]);
+    }
+    let depth = text_position(&output, "Depth Map Settings");
+    let export = text_position(&output, "Export Progress View");
+    let copy = text_position(&output, "Copy Debug Summary");
+    assert!(
+        depth.y < export.y && export.y < copy.y,
+        "Depth Map Settings row overlapped its neighbours: depth={depth:?} export={export:?} copy={copy:?}"
+    );
 }
 #[test]
 #[cfg_attr(

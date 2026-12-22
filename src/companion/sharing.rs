@@ -116,7 +116,7 @@ impl Dashboard {
                     ui.spinner();
                     ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 }
-                ui.horizontal(|ui| {
+                crate::ui_polish::button_group(ui, |ui| {
                     let export = ui.add_enabled(pieces > 0, egui::Button::new("Export Base Plan"));
                     if pieces == 0 {
                         export
@@ -155,7 +155,7 @@ impl Dashboard {
                     // Mode switch, not a checkbox; replacing is
                     // destructive and confirms like the other
                     // Replace current plan paths.
-                    ui.horizontal(|ui| {
+                    crate::ui_polish::button_group(ui, |ui| {
                         ui.selectable_value(&mut self.replace, false, "Add to current plan");
                         ui.selectable_value(&mut self.replace, true, "Replace Current Plan");
                     });
@@ -164,7 +164,7 @@ impl Dashboard {
                             crate::ui_polish::RED(),
                             "Replace the current base plan with this design? Unsaved changes to it are discarded. You can undo with Ctrl/Cmd+Z in Base Planning.",
                         );
-                        ui.horizontal(|ui| {
+                        crate::ui_polish::button_group(ui, |ui| {
                             if ui.button("Cancel").clicked() {
                                 self.confirm_replace_base = false;
                             }

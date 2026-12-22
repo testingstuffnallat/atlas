@@ -1228,6 +1228,41 @@ fn reset_fits_all_bounds_inside_the_view() {
     }
 }
 #[test]
+fn fresh_3d_views_start_in_first_person_and_reset_keeps_explicit_mode() {
+    // 3D map: fresh viewer is first person at the old orbit eye, so
+    // the opening framing is unchanged.
+    let mut viewer = Viewer::new(PathBuf::new());
+    assert!(viewer.camera.first_person);
+    let orbit_eye = Camera::default().eye();
+    for (a, b) in viewer.camera.eye().into_iter().zip(orbit_eye) {
+        assert!(
+            (a - b).abs() < 0.01,
+            "{:?} vs {orbit_eye:?}",
+            viewer.camera.eye()
+        );
+    }
+    // Reset (also Fit Map and first mesh load) keeps first person
+    // and stands at the fitted orbit eye.
+    viewer.reset();
+    assert!(viewer.camera.first_person);
+    assert_eq!(viewer.camera.eye(), viewer.camera.position);
+    // An explicit Orbit choice survives reset too.
+    viewer.camera.set_first_person(false);
+    viewer.reset();
+    assert!(!viewer.camera.first_person);
+    // Base Planning already defaults to first person; guard it, and
+    // its reset preserving an explicit Orbit choice.
+    let mut planner = planner::View::new(PathBuf::new());
+    let view = planner.automation_view(&serde_json::json!({})).unwrap();
+    assert_eq!(view["first_person"], true);
+    planner
+        .automation_view(&serde_json::json!({"first_person": false}))
+        .unwrap();
+    planner.reset();
+    let view = planner.automation_view(&serde_json::json!({})).unwrap();
+    assert_eq!(view["first_person"], false);
+}
+#[test]
 fn camera_stays_finite_at_zoom_and_orbit_limits() {
     let mut camera = Camera::default();
     camera.orbit(egui::vec2(10000.0, 10000.0));

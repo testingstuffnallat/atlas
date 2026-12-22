@@ -622,6 +622,15 @@ impl Data {
                 .flatten()
                 .any(|route| route.kind != "event" || route.mode == Some(1))
     }
+    /// A blueprint row is unused when its only construction recipe is
+    /// legacy, or when planning data recovered no route that actually
+    /// unlocks it. A PDA listing alone is not an unlock route.
+    pub fn blueprint_is_unused(&self, tech: &str) -> bool {
+        self.categories
+            .get(tech)
+            .is_some_and(|category| category == "Legacy Recipes")
+            || !self.has_blueprint_unlock_route(tech)
+    }
     fn remap_legacy_blueprints(&mut self) {
         if self.tech_ids.is_empty() {
             return;
@@ -815,6 +824,7 @@ fn thermal_totals(
 #[derive(Default)]
 pub struct Tools {
     search: String,
+    show_only_unused: bool,
     available_first: bool,
     group: String,
     closed_groups: BTreeSet<String>,
@@ -855,6 +865,7 @@ pub enum ToolPage {
 #[derive(Clone, Copy, Default)]
 pub struct ToolOptions {
     pub blueprint_fragments: bool,
+    pub show_only_unused_enabled: bool,
 }
 /// A compact left-to-right route diagram, with geometric arrows that work with every font.
 fn tool_route(ui: &mut egui::Ui, nodes: &[(String, String)], color: Color32) {
@@ -1219,6 +1230,9 @@ fn reveal_group<'a>(groups: &'a [(String, Vec<String>)], selected: &str) -> Opti
         .map(|(group, _)| group.as_str())
 }
 impl Tools {
+    pub(crate) fn clear_show_only_unused(&mut self) {
+        self.show_only_unused = false;
+    }
     /// Open a blueprint by tech (progression cross-link). The tech
     /// is validated against the imported blueprints when the list
     /// next renders, since the data may not be loaded yet here.
@@ -1236,6 +1250,9 @@ impl Tools {
         page: ToolPage,
         options: ToolOptions,
     ) -> Option<Action> {
+        if !options.show_only_unused_enabled {
+            self.clear_show_only_unused();
+        }
         let reference = load_state(root, ctx);
         let data = reference.data;
         let mut action = None;
@@ -1349,6 +1366,13 @@ impl Tools {
             self.selected.clear();
             self.reveal_selected = false;
         }
+        if self.show_only_unused
+            && !self.selected.is_empty()
+            && !data.blueprint_is_unused(&self.selected)
+        {
+            self.selected.clear();
+            self.reveal_selected = false;
+        }
         let unlocked = all.iter().filter(|t| known(t)).count();
         ui.horizontal_wrapped(|ui| {
             crate::ui_polish::metric_card(ui, "Blueprints", &all.len().to_string(), ACCENT());
@@ -1367,7 +1391,7 @@ impl Tools {
                 |ui| {
                     crate::ui_polish::search_field(ui, &mut self.search, "Search blueprints…");
                     ui.add_space(6.);
-                    ui.horizontal_wrapped(|ui| {
+                    crate::ui_polish::button_group(ui, |ui| {
                         ui.label("Group");
                         for (key, label) in [
                             ("unlock", "Unlock Type"),
@@ -1378,15 +1402,24 @@ impl Tools {
                             ui.selectable_value(&mut self.group, key.into(), label);
                         }
                     });
-                    ui.horizontal(|ui| {
+                    crate::ui_polish::button_group(ui, |ui| {
                         ui.label("Sort");
                         ui.selectable_value(&mut self.available_first, false, "A\u{2013}Z");
                         ui.selectable_value(&mut self.available_first, true, "Available first");
                     });
+                    if options.show_only_unused_enabled {
+                        ui.checkbox(&mut self.show_only_unused, "Show Only Unused")
+                            .on_hover_text(
+                                "Show legacy blueprints and blueprints with no recovered unlock route only.",
+                            );
+                    }
                     let query = crate::ui_polish::normalised_query(&self.search);
                     let filtered: Vec<String> = all
                         .iter()
-                        .filter(|tech| data.blueprint_matches(tech, &query))
+                        .filter(|tech| {
+                            data.blueprint_matches(tech, &query)
+                                && (!self.show_only_unused || data.blueprint_is_unused(tech))
+                        })
                         .cloned()
                         .collect();
                     ui.weak(format!("{} of {} blueprints", filtered.len(), all.len()));
@@ -1702,7 +1735,7 @@ impl Tools {
             self.solar_time = 12.;
             self.solar_count = 1;
         }
-        ui.horizontal_wrapped(|ui| {
+        crate::ui_polish::button_group(ui, |ui| {
             for (kind, label) in [
                 ("bioreactor", "Bioreactor"),
                 ("nuclear", "Nuclear Reactor"),
@@ -2302,6 +2335,7 @@ pub struct MapTools {
     covered: Vec<([f32; 3], bool)>,
     counts: (usize, f64),
     confirm_remove_scanners: bool,
+    coverage_circles: Vec<([f32; 2], f32)>,
     scene_key: (usize, usize, usize),
 }
 impl Default for MapTools {
@@ -2322,6 +2356,7 @@ impl Default for MapTools {
             covered: vec![],
             counts: (0, 0.),
             confirm_remove_scanners: false,
+            coverage_circles: Vec::new(),
             scene_key: (0, 0, 0),
         }
     }
@@ -2391,6 +2426,28 @@ impl MapTools {
             self.target = target.to_owned();
         }
         self.dirty = true;
+    }
+    /// Placed scanner range discs for the Scanner Coverage Grid.
+    /// None means imported scanner rules are unavailable; Some with
+    /// no entries means rules exist but no scanner is placed.
+    pub fn scanner_coverage_circles(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> Option<Vec<([f32; 2], f32)>> {
+        let data = load(&crate::storage::data_dir(), ctx);
+        data.scan_rules(0, 0)?;
+        self.coverage_circles = self
+            .scanners
+            .iter()
+            .filter_map(|scanner| {
+                data.scan_rules(scanner.range, scanner.speed)
+                    .map(|(range, _)| ([scanner.position[0], scanner.position[2]], range))
+            })
+            .collect();
+        Some(self.coverage_circles.clone())
+    }
+    pub fn cached_scanner_coverage_circles(&self) -> &[([f32; 2], f32)] {
+        &self.coverage_circles
     }
     pub fn add(&mut self, position: [f32; 3]) {
         self.scanners.push(Scanner {
@@ -3217,6 +3274,27 @@ mod tests {
         );
     }
     #[test]
+    fn blueprint_unused_means_legacy_only_or_no_unlock_route() {
+        let mut data: Data = serde_json::from_value(json!({
+            "default_blueprints": ["DefaultThing"],
+            "blueprints": {
+                "ScannedThing": [{"kind": "scan", "tech": "Fragment"}],
+                "ListedThing": [{"kind": "event", "id": "Log", "mode": 0}],
+                "GrantedThing": [{"kind": "event", "id": "Terminal", "mode": 1}],
+                "LegacyThing": [{"kind": "scan", "tech": "LegacyFragment"}]
+            }
+        }))
+        .unwrap();
+        data.categories
+            .insert("LegacyThing".into(), "Legacy Recipes".into());
+        data.build_indexes();
+        assert!(!data.blueprint_is_unused("DefaultThing"));
+        assert!(!data.blueprint_is_unused("ScannedThing"));
+        assert!(!data.blueprint_is_unused("GrantedThing"));
+        assert!(data.blueprint_is_unused("ListedThing"));
+        assert!(data.blueprint_is_unused("LegacyThing"));
+    }
+    #[test]
     fn temperature_scale_goes_negative_for_below_zero() {
         let data: Data =
             serde_json::from_value(json!({"temperature":{"biomes":{"ice":-4,"vent":60}}})).unwrap();
@@ -3375,6 +3453,7 @@ mod tests {
                         ToolPage::Blueprints,
                         ToolOptions {
                             blueprint_fragments: true,
+                            show_only_unused_enabled: false,
                         },
                     )
                     .is_none()
@@ -3409,6 +3488,7 @@ mod tests {
                 ToolPage::Blueprints,
                 ToolOptions {
                     blueprint_fragments: true,
+                    show_only_unused_enabled: false,
                 },
             );
         });

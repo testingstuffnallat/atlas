@@ -116,23 +116,66 @@ fn open_folder(folder: &Path) {
     let program = "xdg-open";
     let _ = crate::process::command(program).arg(folder).spawn();
 }
-pub fn resources() -> PathBuf {
-    if let Some(path) = std::env::var_os("ATLAS_DISTRIBUTION_RESOURCES") {
-        return path.into();
+fn has_importer_resources(path: &Path) -> bool {
+    path.join("distribution/bootstrap_tools.py").is_file()
+        && path.join("importer/import_game.py").is_file()
+}
+
+fn resource_candidates(start: &Path) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    // A packaged executable sits beside its resources. A source-built
+    // executable sits under `<checkout>/target/<profile>/`, so walking
+    // ancestors also finds the checkout after it has been renamed or
+    // moved since compilation. The compile-time manifest directory is
+    // deliberately only a last resort: it goes stale when a fresh clone
+    // is built under a temporary name and then moved into place.
+    for ancestor in start.ancestors().take(8) {
+        candidates.push(ancestor.join("../Resources/atlas-distribution"));
+        candidates.push(ancestor.join("resources/atlas-distribution"));
+        candidates.push(ancestor.to_path_buf());
     }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(parent) = exe.parent()
+    candidates
+}
+
+fn resources_from(
+    explicit: Option<PathBuf>,
+    executable: Option<PathBuf>,
+    current_dir: Option<PathBuf>,
+    manifest_dir: PathBuf,
+) -> PathBuf {
+    if let Some(path) = &explicit
+        && has_importer_resources(path)
     {
-        for path in [
-            parent.join("../Resources/atlas-distribution"),
-            parent.join("resources/atlas-distribution"),
-        ] {
-            if path.join("importer/import_game.py").is_file() {
-                return path;
+        return path.clone();
+    }
+    for start in [executable, current_dir].into_iter().flatten() {
+        let start = start.canonicalize().unwrap_or(start);
+        let start = if start.is_file() {
+            start.parent().map(Path::to_path_buf).unwrap_or(start)
+        } else {
+            start
+        };
+        for candidate in resource_candidates(&start) {
+            if has_importer_resources(&candidate) {
+                return candidate;
             }
         }
     }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    if has_importer_resources(&manifest_dir) {
+        return manifest_dir;
+    }
+    // Preserve the explicit or compile-time path for the error message
+    // when nothing usable exists anywhere.
+    explicit.unwrap_or(manifest_dir)
+}
+
+pub fn resources() -> PathBuf {
+    resources_from(
+        std::env::var_os("ATLAS_DISTRIBUTION_RESOURCES").map(PathBuf::from),
+        std::env::current_exe().ok(),
+        std::env::current_dir().ok(),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+    )
 }
 fn python_default(root: &Path) -> String {
     for path in [
@@ -1378,6 +1421,67 @@ mod tests {
     #[test]
     fn wrong_directory_has_actionable_error() {
         assert!(normalize_game(&std::env::temp_dir().join("atlas-no-game-here")).is_err());
+    }
+    fn resource_fixture(name: &str) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("atlas-resources-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("distribution")).unwrap();
+        std::fs::create_dir_all(root.join("importer")).unwrap();
+        std::fs::write(root.join("distribution/bootstrap_tools.py"), []).unwrap();
+        std::fs::write(root.join("importer/import_game.py"), []).unwrap();
+        root
+    }
+    #[test]
+    fn source_binary_finds_checkout_after_it_is_renamed() {
+        // Built in a temporary clone, then the whole checkout moved:
+        // the compile-time manifest path no longer exists, but the
+        // executable still sits under the renamed checkout's target/.
+        let checkout = resource_fixture("renamed-checkout");
+        let exe = checkout.join("target/fast/atlas");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, []).unwrap();
+        let stale_manifest = checkout.with_file_name("atlas-new-temporary");
+        assert_eq!(
+            resources_from(None, Some(exe), None, stale_manifest),
+            checkout.canonicalize().unwrap()
+        );
+        std::fs::remove_dir_all(checkout).unwrap();
+    }
+    #[test]
+    fn packaged_binary_finds_bundled_resources() {
+        let package =
+            std::env::temp_dir().join(format!("atlas-resources-package-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&package);
+        let resources = package.join("resources/atlas-distribution");
+        std::fs::create_dir_all(resources.join("distribution")).unwrap();
+        std::fs::create_dir_all(resources.join("importer")).unwrap();
+        std::fs::write(resources.join("distribution/bootstrap_tools.py"), []).unwrap();
+        std::fs::write(resources.join("importer/import_game.py"), []).unwrap();
+        let exe = package.join("Atlas");
+        std::fs::write(&exe, []).unwrap();
+        assert_eq!(
+            resources_from(None, Some(exe), None, package.join("missing-manifest")),
+            resources
+        );
+        std::fs::remove_dir_all(package).unwrap();
+    }
+    #[test]
+    fn stale_explicit_resources_fall_back_to_checkout() {
+        let checkout = resource_fixture("stale-explicit");
+        let exe = checkout.join("target/release/atlas");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, []).unwrap();
+        assert_eq!(
+            resources_from(
+                Some(checkout.join("gone")),
+                Some(exe),
+                None,
+                checkout.join("also-gone")
+            ),
+            checkout.canonicalize().unwrap()
+        );
+        std::fs::remove_dir_all(checkout).unwrap();
     }
     #[test]
     fn separate_application_directory_never_uses_original_atlas_name() {

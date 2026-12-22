@@ -1182,7 +1182,7 @@ impl DistributionApp {
                     true,
                     sections_open,
                     |ui| {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label("Theme");
                             let mut changed = false;
                             egui::ComboBox::from_id_salt("theme-name")
@@ -1198,12 +1198,15 @@ impl DistributionApp {
                                             .changed();
                                     }
                                 });
-                            changed |= ui
-                                .selectable_value(&mut self.theme_dark, true, "Dark")
-                                .changed();
-                            changed |= ui
-                                .selectable_value(&mut self.theme_dark, false, "Light")
-                                .changed();
+                            changed |= crate::ui_polish::button_group(ui, |ui| {
+                                let dark = ui
+                                    .selectable_value(&mut self.theme_dark, true, "Dark")
+                                    .changed();
+                                let light = ui
+                                    .selectable_value(&mut self.theme_dark, false, "Light")
+                                    .changed();
+                                dark || light
+                            });
                             if changed {
                                 apply_theme(ctx, self.text_size, self.theme_name, self.theme_dark);
                                 self.save_preferences();
@@ -1348,6 +1351,22 @@ impl DistributionApp {
                             )
                             .on_hover_text("Show debug graphs for serialized animation curves in PDA and Game Reference details.")
                             .changed();
+                        if ui
+                            .checkbox(
+                                &mut self.debug.show_only_unused_enabled,
+                                "Enable Show Only Unused",
+                            )
+                            .on_hover_text("Show a Show Only Unused filter in Encyclopedia, Crafting, Events and Blueprints. Turning this off clears any active only-unused filter.")
+                            .changed()
+                        {
+                            changed = true;
+                            if !self.debug.show_only_unused_enabled {
+                                self.encyclopedia.clear_show_only_unused();
+                                self.crafting.clear_show_only_unused();
+                                self.events.clear_show_only_unused();
+                                self.planning_tools.clear_show_only_unused();
+                            }
+                        }
                         if self.debug.small_export_sections {
                             ui.colored_label(
                                 egui::Color32::LIGHT_YELLOW,
@@ -1390,10 +1409,29 @@ impl DistributionApp {
                         if !self.debug_status.is_empty() {
                             ui.weak(&self.debug_status);
                         }
-                        if ui.button("Depth Map Settings").clicked() {
+                        // Explicit measured size: this row sits between
+                        // a wrapping log path and a wrapping control
+                        // row inside an auto-fitting section, and must
+                        // always reserve its own height rather than
+                        // being clipped or overlapped by either.
+                        let depth_button_width =
+                            crate::ui_polish::button_width(ui, "Depth Map Settings")
+                                .min(ui.available_width());
+                        if ui
+                            .add_sized(
+                                [
+                                    depth_button_width,
+                                    crate::ui_polish::row_height(ui)
+                                        / crate::ui_polish::list_entry_scale(),
+                                ],
+                                egui::Button::new("Depth Map Settings")
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                            )
+                            .clicked()
+                        {
                             self.depth_window_open = true;
                         }
-                        ui.horizontal_wrapped(|ui| {
+                        crate::ui_polish::button_group(ui, |ui| {
                             ui.label("Export Progress View")
                                 .on_hover_text("Minimal shows the current section over the live preview. Full also renders the preview at higher resolution with the section grid and coordinates; the resolution is decided when an export is queued.");
                             for mode in [
@@ -1406,7 +1444,7 @@ impl DistributionApp {
                                     .changed();
                             }
                         });
-                        ui.horizontal_wrapped(|ui| {
+                        crate::ui_polish::button_group(ui, |ui| {
                             ui.label("Map Render Debug");
                             for mode in [
                                 debug::MapRenderDebug::Off,
@@ -1418,7 +1456,7 @@ impl DistributionApp {
                                     .changed();
                             }
                         });
-                        ui.horizontal_wrapped(|ui| {
+                        crate::ui_polish::button_group(ui, |ui| {
                             ui.label("Web Map")
                                 .on_hover_text("Serve the 2D map in your browser from the imported map data, on this computer only. No terrain textures, object models or save data.");
                             // A dead accept loop must not leave a live-looking URL behind.
@@ -1465,12 +1503,13 @@ impl DistributionApp {
                         }
                         if ui.button("Copy Debug Summary").clicked() {
                             ui.ctx().copy_text(format!(
-                                "Atlas {}\nGame: {}\nResource Monitor: {}\nSmaller Export Sections: {}\nEncyclopedia Curve Previews: {}\nRuntime Log: {} ({})\nExport Progress View: {}\nMap Render Debug: {}\nApp folder: {}\nMap import: {}",
+                                "Atlas {}\nGame: {}\nResource Monitor: {}\nSmaller Export Sections: {}\nEncyclopedia Curve Previews: {}\nEnable Show Only Unused: {}\nRuntime Log: {} ({})\nExport Progress View: {}\nMap Render Debug: {}\nApp folder: {}\nMap import: {}",
                                 env!("CARGO_PKG_VERSION"),
                                 game_profile::active().label(),
                                 self.debug.resource_monitor,
                                 self.debug.small_export_sections,
                                 self.debug.encyclopedia_curve_previews,
+                                self.debug.show_only_unused_enabled,
                                 self.debug.runtime_log,
                                 log_path.display(),
                                 self.debug.export_view.label(),
@@ -1633,7 +1672,7 @@ impl DistributionApp {
             .default_width(360.0)
             .default_height(640.0)
             .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
+                crate::ui_polish::button_group(ui, |ui| {
                     for preset in maps::DepthPreset::ALL {
                         if ui
                             .selectable_label(params.preset() == preset, preset.label())
@@ -1710,6 +1749,24 @@ impl DistributionApp {
                     slider(ui, "Local Strength", &mut params.local_strength, 0.0..=4.0);
                     slider(ui, "Local Minimum", &mut params.local_min, -0.5..=0.0);
                     slider(ui, "Local Maximum", &mut params.local_max, 0.0..=0.5);
+                    slider(
+                        ui,
+                        "Occlusion Radius",
+                        &mut params.occlusion_radius,
+                        8.0..=512.0,
+                    );
+                    slider(
+                        ui,
+                        "Occlusion Strength",
+                        &mut params.occlusion_strength,
+                        0.0..=1.5,
+                    );
+                    slider(
+                        ui,
+                        "Occlusion Power",
+                        &mut params.occlusion_power,
+                        0.25..=3.0,
+                    );
                     slider(ui, "Depth Strength", &mut params.depth_strength, 0.0..=1.0);
                     slider(ui, "Depth Curve", &mut params.depth_curve, 1.0..=1000.0);
                     slider(ui, "Depth Exponent", &mut params.depth_exponent, 0.2..=4.0);
@@ -2091,6 +2148,7 @@ impl eframe::App for DistributionApp {
                     ctx,
                     frame,
                     self.debug.encyclopedia_curve_previews,
+                    self.debug.show_only_unused_enabled,
                 ) {
                     self.open_setup(setup::Setup::encyclopedia_import());
                 }
@@ -2133,6 +2191,7 @@ impl eframe::App for DistributionApp {
                         },
                         planning::ToolOptions {
                             blueprint_fragments: self.unfinished.blueprint_fragments,
+                            show_only_unused_enabled: self.debug.show_only_unused_enabled,
                         },
                     ) {
                         match action {
@@ -2187,12 +2246,12 @@ impl eframe::App for DistributionApp {
                 }
             }
             AppScreen::Crafting => {
-                if self.crafting.ui(ctx) {
+                if self.crafting.ui(ctx, self.debug.show_only_unused_enabled) {
                     self.open_setup(setup::Setup::crafting_import());
                 }
             }
             AppScreen::Events => {
-                if self.events.ui(ctx) {
+                if self.events.ui(ctx, self.debug.show_only_unused_enabled) {
                     self.open_setup(setup::Setup::events_import());
                 }
             }

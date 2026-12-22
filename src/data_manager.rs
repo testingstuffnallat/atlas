@@ -378,7 +378,7 @@ impl Manager {
         let mut action = None;
         egui::CentralPanel::default().show(ctx, |ui| {
             crate::ui_polish::page_header(ui, "Import Data");
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.weak(root.display().to_string());
                 let refresh = ui.add_enabled(
                     self.status_receiver.is_none(),

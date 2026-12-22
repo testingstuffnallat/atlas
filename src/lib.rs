@@ -1386,7 +1386,7 @@ pub fn map_index(meta: &Metadata, x: f32, z: f32) -> Option<usize> {
     }
     Some((v * meta.height as f32) as usize * meta.width + (u * meta.width as f32) as usize)
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct CaveBatch {
     pub batch: [i32; 3],
     pub biome: String,

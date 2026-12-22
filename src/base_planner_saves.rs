@@ -461,7 +461,7 @@ impl Planner {
             false,
             None,
             |ui| {
-                ui.horizontal_wrapped(|ui| {
+                crate::ui_polish::button_group(ui, |ui| {
                     if ui.button("Save whole plan…").clicked() {
                         self.library
                             .begin_save("My Base Plan".into(), self.snapshot(None));
@@ -648,7 +648,7 @@ impl Planner {
                 .open(&mut open)
                 .show(ctx, |ui| {
                     ui.add(egui::TextEdit::singleline(&mut name).char_limit(100));
-                    ui.horizontal(|ui| {
+                    crate::ui_polish::button_group(ui, |ui| {
                         cancel = ui.button("Cancel").clicked();
                         let rename =
                             ui.add_enabled(!name.trim().is_empty(), egui::Button::new("Rename"));
@@ -684,7 +684,7 @@ impl Planner {
                         "Delete {}?",
                         path.file_stem().unwrap_or_default().to_string_lossy()
                     ));
-                    ui.horizontal(|ui| {
+                    crate::ui_polish::button_group(ui, |ui| {
                         cancel = ui.button("Cancel").clicked();
                         remove = ui.add(crate::ui_polish::danger_button("Delete")).clicked();
                     });
@@ -723,7 +723,7 @@ impl Planner {
                             .hint_text("Name")
                             .char_limit(100),
                     );
-                    ui.horizontal(|ui| {
+                    crate::ui_polish::button_group(ui, |ui| {
                         cancel = ui.button("Cancel").clicked();
                         let save_button = ui
                             .add_enabled(!draft.name.trim().is_empty(), egui::Button::new("Save"));
@@ -786,7 +786,7 @@ impl Planner {
                             crate::ui_polish::RED(),
                             "Replace the current plan? Unsaved changes to it are discarded. You can undo with Ctrl/Cmd+Z.",
                         );
-                        ui.horizontal(|ui| {
+                        crate::ui_polish::button_group(ui, |ui| {
                             if ui.button("Cancel").clicked() {
                                 draft.confirm_replace = false;
                             }
@@ -798,7 +798,7 @@ impl Planner {
                             }
                         });
                     } else {
-                        ui.horizontal(|ui| {
+                        crate::ui_polish::button_group(ui, |ui| {
                             cancel = ui.button("Cancel").clicked();
                             if ui.button("Add to current plan").clicked() {
                                 action = Some(false);

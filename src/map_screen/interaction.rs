@@ -243,7 +243,10 @@ impl Atlas {
                                 // in saved view state.
                                 let height_slice =
                                     self.small_caves && self.cave_step >= names.len();
-                                ui.horizontal(|ui| {
+                                // Whole buttons stack onto the next
+                                // row as the panel narrows; labels
+                                // never wrap inside a button.
+                                crate::ui_polish::button_group(ui, |ui| {
                                     if ui
                                         .selectable_label(!self.small_caves, "Biomes")
                                         .clicked()
@@ -409,8 +412,59 @@ impl Atlas {
                                     if self.meta.capabilities().floating_island { ui.checkbox(&mut self.render_floating_island, "Render Floating Island"); }
                                     if ui.checkbox(&mut self.only_current_layer, "Only Display Objects in Current Layer").changed() { self.reset_map_selection(); }
                                 });
+                                ui.collapsing("Grids", |ui| {
+                                    ui.checkbox(&mut self.grids.grid, "Grid")
+                                        .on_hover_text("Adaptive 500 m, 100 m or 50 m lines as you zoom.");
+                                    ui.checkbox(&mut self.grids.batch, "Batch Grid")
+                                        .on_hover_text("160 m source batches, counted from the world origin. Labels show batch X and Z indices when zoomed in.");
+                                    ui.checkbox(&mut self.grids.coordinate, "Coordinate Grid")
+                                        .on_hover_text("Fixed 500 m lines aligned to world zero, labelled with world X and Z coordinates.");
+                                    ui.checkbox(&mut self.grids.chunk, "Chunk Grid")
+                                        .on_hover_text("128 m Mini2 chunks, counted from world zero. Labels show chunk X and Z indices when zoomed in.");
+                                    ui.add_enabled(false, egui::Checkbox::new(&mut false, "LOD Grid"))
+                                        .on_disabled_hover_text("Terrain LOD loads detail tiles by distance and budget around the camera, so it has no fixed grid to draw. Import Tile Grid shows the tiles themselves.");
+                                    ui.checkbox(&mut self.grids.import_tile, "Import Tile Grid")
+                                        .on_hover_text("Footprints of the imported detail tiles from the tile index, labelled with tile keys when zoomed in.");
+                                    if self.grids.import_tile
+                                        && matches!(self.import_tiles, Some(None))
+                                    {
+                                        ui.weak("No detail tile index in this import.");
+                                    }
+                                    ui.checkbox(&mut self.grids.cave_batch, "Cave Batch Grid")
+                                        .on_hover_text("Only the batches classified as caves in the imported data, labelled with their cave biome or layer when zoomed in.");
+                                    ui.checkbox(&mut self.grids.height_slice, "Height Slice Grid")
+                                        .on_hover_text("128 m cells coloured by the 100 m surface height band containing most of each cell, labelled with that band when zoomed in.");
+                                    if self.grids.height_slice
+                                        && matches!(self.height_slice_cells, Some(None))
+                                    {
+                                        ui.weak("No usable surface heights in this import.");
+                                    }
+                                    let scanner_circles = self.planning.scanner_coverage_circles(ctx);
+                                    ui.add_enabled(
+                                        scanner_circles.is_some(),
+                                        egui::Checkbox::new(
+                                            &mut self.grids.scanner_coverage,
+                                            "Scanner Coverage Grid",
+                                        ),
+                                    )
+                                    .on_hover_text("128 m cells shaded by how many placed scanners cover the cell centre in map view. Actual scanner coverage is spherical, so height still matters.")
+                                    .on_disabled_hover_text("Import the Tools section in Import data to read scanner rules.");
+                                    if self.grids.scanner_coverage
+                                        && scanner_circles.as_ref().is_some_and(Vec::is_empty)
+                                    {
+                                        ui.weak("No scanners are placed.");
+                                    }
+                                    ui.checkbox(&mut self.grids.spawn_density, "Spawn Slot Density Grid")
+                                        .on_hover_text("128 m cells shaded and labelled by eligible imported spawn slots per cell, regardless of current object filters.");
+                                    ui.checkbox(&mut self.grids.world_edge, "World Edge/Void Grid")
+                                        .on_hover_text("128 m cells shaded by the fraction of imported void or world-edge biome in each cell, labelled with that percentage when zoomed in.");
+                                    if self.grids.world_edge
+                                        && matches!(self.world_edge_cells, Some(None))
+                                    {
+                                        ui.weak("No void biome in this import.");
+                                    }
+                                });
                                 ui.collapsing("Overlays", |ui| {
-                                    ui.checkbox(&mut self.grid, "Grid");
                                     ui.checkbox(&mut self.biome_borders, "Biome Borders");
                                     ui.checkbox(&mut self.crater_outline, self.meta.capabilities().world_edge_label);
                                     self.overlays.hazard_controls(ui);
@@ -426,21 +480,15 @@ impl Atlas {
                                     if self.aurora_visible
                                         && !self.aurora_shape.intact_polygons.is_empty()
                                     {
-                                        // Labels never wrap mid-button: at
-                                        // narrow widths the whole After
-                                        // button wraps beneath Before.
-                                        ui.horizontal_wrapped(|ui| {
+                                        crate::ui_polish::button_group(ui, |ui| {
                                             for (value, label) in [
                                                 (false, "Before Explosion"),
                                                 (true, "After Explosion"),
                                             ] {
                                                 if ui
-                                                    .add(
-                                                        egui::Button::selectable(
-                                                            self.aurora_exploded == value,
-                                                            label,
-                                                        )
-                                                        .wrap_mode(egui::TextWrapMode::Extend),
+                                                    .selectable_label(
+                                                        self.aurora_exploded == value,
+                                                        label,
                                                     )
                                                     .clicked()
                                                 {
@@ -557,7 +605,6 @@ impl Atlas {
                                 ui.weak(format!("{matching_types} matching object types"));
                                 if self.meta.capabilities().save_files {
                                 ui.collapsing("Unfilled Possible Slots", |ui| {
-                                    ui.add_enabled_ui(self.save.is_some(), |ui| { let slots = ui.checkbox(&mut self.save_slots, "Show saved slot locations"); if self.save.is_none() { slots.on_disabled_hover_text("Load a save in Saves first."); } });
                                     if let Some(save) = &self.save { ui.label(format!("{} cached possible slots", crate::format::grouped(save["slots"].as_array().map_or(0, Vec::len)))); }
                                 });
                                 }
@@ -582,6 +629,7 @@ impl Atlas {
                                 ui.checkbox(&mut self.save_storage, "Storage");
                                 ui.checkbox(&mut self.locators_across_layers, "Player / vehicles across layers");
                                 ui.checkbox(&mut self.save_radiation, "Current Radiation Radius");
+                                ui.add_enabled_ui(self.save.is_some(), |ui| { let slots = ui.checkbox(&mut self.save_slots, "Show saved slot locations"); if self.save.is_none() { slots.on_disabled_hover_text("Load a save in Saves first."); } });
                                 ui.collapsing("Loaded Slots", |ui| {
                                     crate::ui_polish::search_field_secondary(ui, &mut self.loaded_search, "Search loaded objects…");
                                     let query = crate::ui_polish::normalised_query(&self.loaded_search);
@@ -657,7 +705,9 @@ impl Atlas {
                         // expands it to maximum, defeating resizing.
                         let field_width = ((goto_width - reserved) / 2.0).clamp(0.0, 240.0);
                         let mut submit = false;
-                        for (index, hint) in ["X", "Y"].into_iter().enumerate() {
+                        // Map centre is X/Z (Y is elevation), as on
+                        // the web map's goto-x/goto-z fields.
+                        for (index, hint) in ["X", "Z"].into_iter().enumerate() {
                             let field = ui.add_sized(
                                 [field_width, row_height],
                                 egui::TextEdit::singleline(&mut self.goto_text[index])
@@ -686,9 +736,9 @@ impl Atlas {
                                 .on_disabled_hover_text("Enter both coordinates first.");
                         }
                         if (go.clicked() || (submit && valid))
-                            && let [Ok(x), Ok(y)] = parsed
+                            && let [Ok(x), Ok(z)] = parsed
                         {
-                            self.goto = [x, y];
+                            self.goto = [x, z];
                             self.goto_marker = Some(self.goto);
                             self.center = self.goto;
                             self.zoom = 5.0;
@@ -993,31 +1043,7 @@ impl Atlas {
                         record.paint_fill(&painter, screen);
                     }
                 }
-                if self.grid {
-                    let step = if self.zoom > 12.0 {
-                        50
-                    } else if self.zoom > 4.0 {
-                        100
-                    } else {
-                        500
-                    };
-                    for t in (-4000..=4000).step_by(step) {
-                        let v = t as f32;
-                        let a = screen(v, minz);
-                        let b = screen(v, maxz);
-                        painter.line_segment(
-                            [a, b],
-                            Stroke::new(0.5_f32, Color32::from_white_alpha(35)),
-                        );
-                        let a = screen(minx, v);
-                        let b = screen(maxx, v);
-                        painter.line_segment(
-                            [a, b],
-                            Stroke::new(0.5_f32, Color32::from_white_alpha(35)),
-                        );
-                    }
-                }
-
+                self.paint_grids(ctx, &painter, rect, screen, scale);
                 let mouse = response.hover_pos();
                 let (site_nearest, site_count, site_objects) = self.overlays.paint_sites(
                     &painter,
@@ -1526,6 +1552,322 @@ impl Atlas {
             });
         });
         false
+    }
+    /// Paint the enabled Grids section overlays. Lines are one
+    /// screen point wide at every zoom, matching the web map, and
+    /// labels only appear once cells are wide enough on screen to
+    /// hold them without crowding.
+    fn paint_grids(
+        &mut self,
+        ctx: &egui::Context,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        screen: impl Fn(f32, f32) -> egui::Pos2,
+        scale: f32,
+    ) {
+        use crate::grids::{
+            BATCH_GRID_SIZE, CHUNK_GRID_SIZE, COORDINATE_GRID_SIZE, batch_cell_rect, grid_index,
+            grid_lines,
+        };
+        let grids = self.grids;
+        if !grids.grid
+            && !grids.batch
+            && !grids.coordinate
+            && !grids.chunk
+            && !grids.import_tile
+            && !grids.cave_batch
+            && !grids.height_slice
+            && !grids.scanner_coverage
+            && !grids.spawn_density
+            && !grids.world_edge
+        {
+            return;
+        }
+        let minx = self.meta.origin[0];
+        let minz = self.meta.origin[2];
+        let maxx = minx + self.meta.world_size;
+        let maxz = minz + self.meta.world_size;
+        let font = egui::FontId::proportional(10.0);
+        // Derived optional grids first, so lattice lines and labels
+        // from the other grids stay readable above their fills.
+        let derived =
+            |cells: &[crate::grids::DerivedGridCell],
+             colour: &dyn Fn(&crate::grids::DerivedGridCell) -> Color32,
+             label: &dyn Fn(&crate::grids::DerivedGridCell) -> String| {
+                for cell in cells {
+                    let a = screen(cell.bounds[0], cell.bounds[3]);
+                    let b = screen(cell.bounds[2], cell.bounds[1]);
+                    let cell_rect = egui::Rect::from_two_pos(a, b);
+                    if !rect.intersects(cell_rect) {
+                        continue;
+                    }
+                    let fill = colour(cell);
+                    painter.rect_filled(cell_rect, 0.0, fill);
+                    painter.rect_stroke(
+                        cell_rect,
+                        0.0,
+                        Stroke::new(1.0_f32, fill.gamma_multiply(2.0)),
+                        egui::StrokeKind::Inside,
+                    );
+                    if cell_rect.width() >= 56.0 && cell_rect.height() >= 18.0 {
+                        painter.text(
+                            cell_rect.min + Vec2::new(3.0, 3.0),
+                            egui::Align2::LEFT_TOP,
+                            label(cell),
+                            font.clone(),
+                            Color32::from_white_alpha(220),
+                        );
+                    }
+                }
+            };
+        if grids.height_slice
+            && let Some(cells) = self.height_slice_cells().map(<[_]>::to_vec)
+        {
+            derived(
+                &cells,
+                &|cell| {
+                    let (r, g, b) = if cell.value <= -600.0 {
+                        (120, 90, 220)
+                    } else if cell.value <= -500.0 {
+                        (70, 120, 230)
+                    } else if cell.value <= -400.0 {
+                        (50, 180, 210)
+                    } else if cell.value <= -300.0 {
+                        (60, 200, 150)
+                    } else if cell.value <= -200.0 {
+                        (130, 210, 90)
+                    } else if cell.value <= -100.0 {
+                        (230, 210, 80)
+                    } else if cell.value < 0.0 {
+                        (240, 150, 70)
+                    } else {
+                        (245, 240, 220)
+                    };
+                    Color32::from_rgba_unmultiplied(r, g, b, (45.0 + cell.share * 55.0) as u8)
+                },
+                &|cell| {
+                    format!(
+                        "{:.0} to {:.0}",
+                        cell.value,
+                        cell.value + crate::grids::HEIGHT_SLICE_BAND
+                    )
+                },
+            );
+        }
+        if grids.scanner_coverage
+            && let Some(circles) = self.planning.scanner_coverage_circles(ctx)
+        {
+            let cells = crate::grids::scanner_coverage_cells(&self.meta, &circles);
+            derived(
+                &cells,
+                &|cell| {
+                    Color32::from_rgba_unmultiplied(
+                        65,
+                        211,
+                        223,
+                        (35.0 + cell.value * 35.0).min(150.0) as u8,
+                    )
+                },
+                &|cell| format!("{:.0}", cell.value),
+            );
+        }
+        if grids.spawn_density {
+            let cells = self.spawn_density_cells().to_vec();
+            derived(
+                &cells,
+                &|cell| {
+                    Color32::from_rgba_unmultiplied(
+                        248,
+                        197,
+                        95,
+                        (30.0 + 25.0 * (cell.value + 1.0).ln()).min(150.0) as u8,
+                    )
+                },
+                &|cell| format!("{:.0}", cell.value),
+            );
+        }
+        if grids.world_edge
+            && let Some(cells) = self.world_edge_cells().map(<[_]>::to_vec)
+        {
+            derived(
+                &cells,
+                &|cell| {
+                    Color32::from_rgba_unmultiplied(235, 80, 80, (35.0 + cell.value * 110.0) as u8)
+                },
+                &|cell| format!("{:.0}%", cell.value * 100.0),
+            );
+        }
+        // One lattice of vertical and horizontal lines, optionally
+        // labelled along the top and left edges of the map rect.
+        let lattice = |size: f32,
+                       phase_x: f32,
+                       phase_z: f32,
+                       colour: Color32,
+                       label: &dyn Fn(bool, f32) -> Option<String>| {
+            for x in grid_lines(minx, maxx, size, phase_x) {
+                let a = screen(x, minz);
+                let b = screen(x, maxz);
+                if a.x >= rect.min.x - 1.0 && a.x <= rect.max.x + 1.0 {
+                    painter.line_segment([a, b], Stroke::new(1.0_f32, colour));
+                    if let Some(text) = label(true, x)
+                        && a.x > rect.min.x + 2.0
+                        && a.x < rect.max.x - 30.0
+                    {
+                        painter.text(
+                            egui::Pos2::new(a.x + 3.0, rect.min.y + 3.0),
+                            egui::Align2::LEFT_TOP,
+                            text,
+                            font.clone(),
+                            colour,
+                        );
+                    }
+                }
+            }
+            for z in grid_lines(minz, maxz, size, phase_z) {
+                let a = screen(minx, z);
+                let b = screen(maxx, z);
+                if a.y >= rect.min.y - 1.0 && a.y <= rect.max.y + 1.0 {
+                    painter.line_segment([a, b], Stroke::new(1.0_f32, colour));
+                    if let Some(text) = label(false, z)
+                        && a.y > rect.min.y + 14.0
+                        && a.y < rect.max.y - 2.0
+                    {
+                        painter.text(
+                            egui::Pos2::new(rect.min.x + 3.0, a.y - 12.0),
+                            egui::Align2::LEFT_TOP,
+                            text,
+                            font.clone(),
+                            colour,
+                        );
+                    }
+                }
+            }
+        };
+        if grids.grid {
+            let step = if self.zoom > 12.0 {
+                50.0
+            } else if self.zoom > 4.0 {
+                100.0
+            } else {
+                500.0
+            };
+            lattice(step, 0.0, 0.0, Color32::from_white_alpha(30), &|_, _| None);
+        }
+        if grids.coordinate {
+            let colour = Color32::from_rgba_unmultiplied(87, 183, 214, 110);
+            lattice(
+                COORDINATE_GRID_SIZE,
+                0.0,
+                0.0,
+                colour,
+                &|vertical, value| {
+                    Some(format!(
+                        "{} {}",
+                        if vertical { "X" } else { "Z" },
+                        value.round() as i32
+                    ))
+                },
+            );
+            // World axes through zero, slightly stronger.
+            let axis = Color32::from_rgba_unmultiplied(87, 183, 214, 190);
+            painter.line_segment(
+                [screen(0.0, minz), screen(0.0, maxz)],
+                Stroke::new(1.5_f32, axis),
+            );
+            painter.line_segment(
+                [screen(minx, 0.0), screen(maxx, 0.0)],
+                Stroke::new(1.5_f32, axis),
+            );
+        }
+        if grids.batch {
+            let colour = Color32::from_rgba_unmultiplied(248, 197, 95, 140);
+            let labelled = BATCH_GRID_SIZE * scale >= 36.0;
+            lattice(BATCH_GRID_SIZE, minx, minz, colour, &|vertical, value| {
+                labelled.then(|| {
+                    format!(
+                        "{} {}",
+                        if vertical { "Batch X" } else { "Batch Z" },
+                        grid_index(value, BATCH_GRID_SIZE, if vertical { minx } else { minz })
+                    )
+                })
+            });
+        }
+        if grids.chunk {
+            let colour = Color32::from_rgba_unmultiplied(178, 140, 255, 128);
+            let labelled = CHUNK_GRID_SIZE * scale >= 36.0;
+            lattice(CHUNK_GRID_SIZE, 0.0, 0.0, colour, &|vertical, value| {
+                labelled.then(|| {
+                    format!(
+                        "{} {}",
+                        if vertical { "Chunk X" } else { "Chunk Z" },
+                        grid_index(value, CHUNK_GRID_SIZE, 0.0)
+                    )
+                })
+            });
+        }
+        if grids.cave_batch {
+            let colour = Color32::from_rgba_unmultiplied(255, 140, 190, 170);
+            let labelled = BATCH_GRID_SIZE * scale >= 72.0;
+            for cell in &self.cave_batch_cells {
+                let bounds = batch_cell_rect(&self.meta, cell.batch_x, cell.batch_z);
+                let a = screen(bounds[0], bounds[3]);
+                let b = screen(bounds[2], bounds[1]);
+                let cell_rect = egui::Rect::from_two_pos(a, b);
+                if !rect.intersects(cell_rect) {
+                    continue;
+                }
+                painter.rect_stroke(
+                    cell_rect,
+                    0.0,
+                    Stroke::new(1.25_f32, colour),
+                    egui::StrokeKind::Inside,
+                );
+                if labelled {
+                    let name = if cell.biome.is_empty() {
+                        cell.layer.as_deref().unwrap_or_default()
+                    } else {
+                        &cell.biome
+                    };
+                    if !name.is_empty() {
+                        painter.text(
+                            cell_rect.min + Vec2::new(3.0, 3.0),
+                            egui::Align2::LEFT_TOP,
+                            name,
+                            font.clone(),
+                            colour,
+                        );
+                    }
+                }
+            }
+        }
+        if grids.import_tile {
+            if let Some(tiles) = self.import_tiles().map(<[_]>::to_vec) {
+                let colour = Color32::from_rgba_unmultiplied(120, 230, 160, 150);
+                for tile in &tiles {
+                    let a = screen(tile.bounds[0], tile.bounds[3]);
+                    let b = screen(tile.bounds[2], tile.bounds[1]);
+                    let tile_rect = egui::Rect::from_two_pos(a, b);
+                    if !rect.intersects(tile_rect) {
+                        continue;
+                    }
+                    painter.rect_stroke(
+                        tile_rect,
+                        0.0,
+                        Stroke::new(1.0_f32, colour),
+                        egui::StrokeKind::Inside,
+                    );
+                    if tile_rect.width() >= 72.0 && tile_rect.height() >= 18.0 {
+                        painter.text(
+                            tile_rect.min + Vec2::new(3.0, 3.0),
+                            egui::Align2::LEFT_TOP,
+                            &tile.key,
+                            font.clone(),
+                            colour,
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 

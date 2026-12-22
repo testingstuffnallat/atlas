@@ -92,6 +92,11 @@ pub(crate) struct Options {
     /// Draw Unity AnimationCurve previews beside their serialized fields in
     /// encyclopedia details.
     pub(crate) encyclopedia_curve_previews: bool,
+    /// Reveal the per-list "Show Only Unused" filter in Encyclopedia,
+    /// Crafting, Events and Blueprints. The active filters themselves are
+    /// session state and are cleared whenever this is turned off, so a
+    /// hidden filter can never keep narrowing a list.
+    pub(crate) show_only_unused_enabled: bool,
     /// Structured runtime log (`atlas-runtime.log`). Also set by
     /// launching with `--log`; persisted either way.
     pub(crate) runtime_log: bool,
@@ -145,6 +150,7 @@ mod tests {
         assert_eq!(options.export_view, ExportPreviewDebug::Off);
         assert!(!options.small_export_sections);
         assert!(!options.encyclopedia_curve_previews);
+        assert!(!options.show_only_unused_enabled);
         assert!(!options.runtime_log);
         assert_eq!(options.depth, crate::maps::DepthParams::default());
         assert_eq!(
@@ -156,8 +162,9 @@ mod tests {
         assert!(partial.runtime_log);
         assert_eq!(partial.map_render, MapRenderDebug::Off);
         assert!(!partial.encyclopedia_curve_previews);
+        assert!(!partial.show_only_unused_enabled);
         let full: Options = serde_json::from_str(
-            r#"{"resource_monitor":true,"map_render":"full","export_view":"full","small_export_sections":true,"encyclopedia_curve_previews":true,"runtime_log":true,"runtime_log_path":"/tmp/a.log"}"#,
+            r#"{"resource_monitor":true,"map_render":"full","export_view":"full","small_export_sections":true,"encyclopedia_curve_previews":true,"show_only_unused_enabled":true,"runtime_log":true,"runtime_log_path":"/tmp/a.log"}"#,
         )
         .unwrap();
         assert_eq!(full.map_render, MapRenderDebug::Full);
@@ -169,6 +176,7 @@ mod tests {
         assert_eq!(legacy_off.export_view, ExportPreviewDebug::Off);
         assert!(full.small_export_sections);
         assert!(full.encyclopedia_curve_previews);
+        assert!(full.show_only_unused_enabled);
         assert_eq!(full.log_path(Path::new("/atlas")), Path::new("/tmp/a.log"));
         let saved = serde_json::to_string(&full).unwrap();
         assert_eq!(serde_json::from_str::<Options>(&saved).unwrap(), full);

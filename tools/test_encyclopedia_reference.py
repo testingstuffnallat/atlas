@@ -10,6 +10,7 @@ from extract_encyclopedia_details import (
     evaluate,
     warper_properties,
     update_warper_info,
+    event_acquisition_description,
 )
 from extract_encyclopedia_prefabs import (
     prefab_root,
@@ -22,6 +23,21 @@ from extract_encyclopedia_prefabs import (
 
 
 class ReferenceTests(unittest.TestCase):
+    def test_event_acquisition_keeps_compound_conditions(self):
+        event = {
+            "title": "Synthetic entry",
+            "trigger": "Serialized story condition:",
+            "conditions": [
+                "All prerequisite story goals completed: One, Two. "
+                "Then schedule after 10 game-time seconds."
+            ],
+        }
+        self.assertEqual(
+            event_acquisition_description(event),
+            "Serialized story condition: All prerequisite story goals "
+            "completed: One, Two. Then schedule after 10 game-time seconds.",
+        )
+
     def test_pointer_ids_are_not_statistics(self):
         rows = component_rows(
             "MonoBehaviour Base\n\tPPtr<GameObject> target\n\t\tint m_FileID = 0\n\t\tSInt64 m_PathID = 234\n\tfloat health = 40\n"

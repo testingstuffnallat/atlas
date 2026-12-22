@@ -223,7 +223,7 @@ impl View {
         self.error = None;
     }
     pub fn controls(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
+        crate::ui_polish::button_group(ui, |ui| {
             if ui.button("Reset View").clicked() {
                 self.reset();
             }

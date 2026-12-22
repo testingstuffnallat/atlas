@@ -947,7 +947,7 @@ impl Planner {
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.add(egui::TextEdit::singleline(&mut name).char_limit(100));
-                ui.horizontal(|ui| {
+                crate::ui_polish::button_group(ui, |ui| {
                     cancel = ui.button("Cancel").clicked();
                     let save_button =
                         ui.add_enabled(!name.trim().is_empty(), egui::Button::new("Save"));
@@ -997,7 +997,7 @@ impl Planner {
             selected: self.material_selected.clone(),
             gathered: (*self.plan.gathered).clone(),
         };
-        ui.horizontal(|ui| {
+        crate::ui_polish::button_group(ui, |ui| {
             ui.selectable_value(&mut self.material_steps, false, "Hierarchy");
             ui.selectable_value(&mut self.material_steps, true, "Steps");
         });
@@ -1976,7 +1976,7 @@ impl Planner {
             crate::ui_polish::SECTION_HEIGHT_LG,
             crate::ui_polish::SECTION_MIN_HEIGHT,
             |ui| {
-                ui.horizontal_wrapped(|ui| {
+                crate::ui_polish::button_group(ui, |ui| {
                     ui.selectable_value(&mut self.inspect, false, "Place");
                     ui.selectable_value(&mut self.inspect, true, "Inspect");
                 });

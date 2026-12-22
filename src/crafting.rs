@@ -65,6 +65,7 @@ pub struct Crafting {
     search: String,
     selected_only: bool,
     show_legacy: bool,
+    show_only_unused: bool,
     show_icons: bool,
     totals: bool,
     categories: bool,
@@ -143,6 +144,7 @@ impl Crafting {
             search: String::new(),
             selected_only: false,
             show_legacy: false,
+            show_only_unused: false,
             show_icons: true,
             totals: false,
             categories: true,
@@ -176,6 +178,9 @@ impl Crafting {
     pub fn invalidate(&mut self) {
         self.loaded = false;
     }
+    pub(crate) fn clear_show_only_unused(&mut self) {
+        self.show_only_unused = false;
+    }
     pub fn reload(&mut self) {
         self.loaded = true;
         self.icons.clear();
@@ -196,7 +201,8 @@ impl Crafting {
             .and_then(|s| Catalog::parse(&s))
         {
             Ok(catalog) => {
-                self.browse = cache::BrowseIndex::new(&catalog);
+                let evidence = crate::reachability::Evidence::load(&self.data_dir);
+                self.browse = cache::BrowseIndex::new(&catalog, &evidence);
                 self.catalog = catalog;
                 self.error = None;
                 self.plan.selected.retain(|id, quantity| {
@@ -516,7 +522,10 @@ impl Crafting {
             self.stock_key = key;
         }
     }
-    pub fn ui(&mut self, ctx: &egui::Context) -> bool {
+    pub fn ui(&mut self, ctx: &egui::Context, show_only_unused_enabled: bool) -> bool {
+        if !show_only_unused_enabled {
+            self.clear_show_only_unused();
+        }
         self.ensure_loaded();
         if self.error.is_some() {
             let mut import = false;
@@ -601,7 +610,7 @@ impl Crafting {
                                     self.confirm_reset = true;
                                 }
                             });
-                            ui.horizontal(|ui| {
+                            crate::ui_polish::button_group(ui, |ui| {
                                 ui.selectable_value(&mut self.categories, false, "All items");
                                 ui.selectable_value(&mut self.categories, true, "By category");
                             });
@@ -612,6 +621,12 @@ impl Crafting {
                             );
                             ui.checkbox(&mut self.selected_only, "Show Selected Only");
                             ui.checkbox(&mut self.show_legacy, "Show Legacy Recipes");
+                            if show_only_unused_enabled {
+                                ui.checkbox(&mut self.show_only_unused, "Show Only Unused")
+                                    .on_hover_text(
+                                        "Show legacy and unobtainable items only, instead of adding them to the full list.",
+                                    );
+                            }
                         },
                     );
                     let query = crate::ui_polish::normalised_query(&self.search);
@@ -620,6 +635,7 @@ impl Crafting {
                         query.clone(),
                         self.show_legacy,
                         self.selected_only,
+                        self.show_only_unused,
                     );
                     let items = &browse.items;
                     ui.label(
@@ -697,7 +713,7 @@ impl Crafting {
                 format!("{} selected items, {} total requested, {} of {} checklist items complete", self.plan.selected.len(), self.plan.selected.values().sum::<u64>(), complete, self.checklist.checklist.total.len())
             };
             ui.label(RichText::new(summary).color(MUTED()));
-            ui.horizontal(|ui| { ui.selectable_value(&mut self.totals, false, "Crafting hierarchy"); ui.selectable_value(&mut self.totals, true, "Materials by step"); });
+            crate::ui_polish::button_group(ui, |ui| { ui.selectable_value(&mut self.totals, false, "Crafting hierarchy"); ui.selectable_value(&mut self.totals, true, "Materials by step"); });
             crate::ui_polish::central_scroll(ui, "crafting-plan", |ui| {
                 // Inside the central scroll: an auto-fitted supplies
                 // section taller than the panel must push the plan
@@ -858,7 +874,7 @@ mod tests {
                 ..Default::default()
             },
             |ctx| {
-                app.ui(ctx);
+                app.ui(ctx, false);
             },
         );
         assert!(!output.shapes.is_empty());
@@ -977,7 +993,7 @@ mod tests {
         app.plan.selected.insert("raw".into(), 3);
         let ctx = egui::Context::default();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            assert!(!app.ui(ctx));
+            assert!(!app.ui(ctx, false));
         });
         app.save();
         let reloaded = Crafting::new(data, state.clone());
@@ -1013,7 +1029,7 @@ mod tests {
         assert!(app.error.is_some());
         let ctx = egui::Context::default();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            assert!(!app.ui(ctx));
+            assert!(!app.ui(ctx, false));
         });
     }
 }

@@ -909,25 +909,26 @@ pub(crate) fn wrapped_text_height(
 
 /// The one height for a text-only list row at `width`: the shared
 /// one-line row height, growing only when wrapping is enabled and
-/// the text genuinely needs more lines. `right_text` reserves its
-/// measured width, so a trailing status cannot steal wrapping room.
+/// the text genuinely needs more lines.
 pub fn text_list_row_height(
     ui: &egui::Ui,
     text: impl Into<egui::WidgetText>,
     width: f32,
-    right_text: Option<&str>,
+    _right_text: Option<&str>,
 ) -> f32 {
     if !list_entry_wrap() {
         return row_height(ui);
     }
-    let right = right_text
-        .filter(|text| !text.is_empty())
-        .map(|text| text_width(ui, text) + ui.spacing().item_spacing.x)
-        .unwrap_or(0.0);
-    let inner = (width - ui.spacing().button_padding.x * 2.0 - right).max(1.0);
+    // A trailing status must not turn a name that fits the row on
+    // its own into a two-line row: measure wrapping against the
+    // full inner width, and let the status share the one line
+    // (the name truncates beside it, full text on hover).
+    let inner = (width - ui.spacing().button_padding.x * 2.0).max(1.0);
     let text_height = wrapped_text_height(ui, text.into(), inner, egui::TextStyle::Button);
-    row_height(ui)
-        .max((text_height + ui.spacing().button_padding.y * 2.0 + 2.0) * list_entry_scale())
+    // List Entry Size scales the one-line baseline (row_height);
+    // multiplying the whole wrapped text height by it as well made
+    // two-line rows three to four lines tall at large settings.
+    row_height(ui).max(text_height + ui.spacing().button_padding.y * 2.0 + 2.0)
 }
 
 /// Height for a plain text label inside a list row, using the same
@@ -937,7 +938,7 @@ pub fn list_label_height(ui: &egui::Ui, text: RichText, width: f32) -> f32 {
         return row_height(ui);
     }
     let text_height = wrapped_text_height(ui, text.into(), width, egui::TextStyle::Body);
-    row_height(ui).max((text_height + 2.0) * list_entry_scale())
+    row_height(ui).max(text_height + 2.0)
 }
 
 /// A selectable text-only list row at an explicit width. Short rows
@@ -959,11 +960,14 @@ pub fn selectable_row_sized(
         .map(|text| text_width(ui, text) + ui.spacing().item_spacing.x)
         .unwrap_or(0.0);
     let inner = (width - ui.spacing().button_padding.x * 2.0 - right).max(1.0);
+    let full_inner = (width - ui.spacing().button_padding.x * 2.0).max(1.0);
+    let one_line = wrapped_text_height(ui, text.clone(), full_inner, egui::TextStyle::Button)
+        <= egui::TextStyle::Button.resolve(ui.style()).size * 1.3 + 1.0;
     let text = wrapped_list_text(ui, text, inner, egui::TextStyle::Button);
     let button = egui::Button::selectable(selected, text).right_text(right_text.unwrap_or(""));
     ui.add_sized(
         [width, height],
-        if list_entry_wrap() {
+        if list_entry_wrap() && !one_line {
             button.wrap()
         } else {
             button.truncate()
@@ -1009,23 +1013,36 @@ pub fn selectable_icon_row(
     .max(24.0);
     let plain = text.text().to_owned();
     let name_measured = text_width(ui, &plain);
+    // The value-below layout is for icon rows (fuel values beside a
+    // large icon). On a text-only row it turned one-line blueprint
+    // names with an "Available" status into two-line rows with the
+    // name stranded at the top, so there the status shares the line
+    // and the name truncates beside it instead.
     let value_below = right_width > 0.0
+        && !icons.is_empty()
         && list_entry_wrap()
         && name_measured > name_width
         && name_measured <= inner;
     let effective_name_width = if value_below { inner } else { name_width };
-    let name_job = wrapped_list_job(
+    let mut name_job = wrapped_list_job(
         ui,
         text.into(),
         effective_name_width,
         egui::TextStyle::Button,
     );
+    if icons.is_empty() && right_width > 0.0 && name_measured <= inner {
+        // One-line name squeezed only by the status: keep it one
+        // line (truncated) rather than wrapping it taller.
+        name_job.wrap.max_width = name_width;
+        name_job.wrap.max_rows = 1;
+        name_job.wrap.break_anywhere = true;
+    }
     let name_galley = ui.painter().layout_job(name_job);
     let line_height = egui::TextStyle::Button.resolve(ui.style()).size * 1.3;
     let text_height = name_galley.size().y + if value_below { line_height } else { 0.0 };
     let height = row_height(ui)
         .max(icon_size + padding.y * 2.0)
-        .max((text_height + padding.y * 2.0 + 2.0) * list_entry_scale());
+        .max(text_height + padding.y * 2.0 + 2.0);
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(width.max(0.0), height), egui::Sense::click());
     let visuals = ui.style().interact_selectable(&response, selected);
@@ -1190,7 +1207,7 @@ pub fn confirm_window(
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .show(ctx, |ui| {
             ui.label(body);
-            ui.horizontal(|ui| {
+            button_group(ui, |ui| {
                 if ui.button("Cancel").clicked() {
                     decision = Some(false);
                 }
@@ -1285,6 +1302,23 @@ pub fn group_header_row(ui: &mut egui::Ui, title: &str, count: usize, open: bool
         .clicked()
 }
 
+/// A row of buttons or selectable mode labels that stacks whole
+/// buttons onto following rows when the panel narrows, instead of
+/// squeezing the last button until its label wraps letter by letter
+/// (the Map Biomes / Small Caves / Height Slice bug). Labels keep
+/// their intrinsic one-line width (`TextWrapMode::Extend`, which
+/// egui buttons and selectable labels take from the style), so the
+/// wrapped layout can only move a whole button below its neighbours.
+/// Use for button-only and segmented groups; rows mixing labels,
+/// fields or sliders keep their own measured layout.
+pub fn button_group<R>(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.horizontal_wrapped(|ui| {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+        content(ui)
+    })
+    .inner
+}
+
 pub fn expand_collapse_all(ui: &mut egui::Ui, open: &mut Option<bool>) {
     expand_collapse_all_enabled(ui, open, true);
 }
@@ -1293,7 +1327,14 @@ pub fn expand_collapse_all(ui: &mut egui::Ui, open: &mut Option<bool>) {
 /// mutate the saved closed set invisibly and only take effect
 /// when the search clears.
 pub fn expand_collapse_all_enabled(ui: &mut egui::Ui, open: &mut Option<bool>, enabled: bool) {
-    ui.horizontal(|ui| {
+    // Reserve at least the full row height explicitly: these
+    // buttons sit directly above a bounded scroll list, and a
+    // short allocation let the first list row paint up underneath
+    // them. The button group may still stack taller in a narrow
+    // panel, so top up its natural height rather than fixing it.
+    let height = row_height(ui) / list_entry_scale();
+    let start_y = ui.cursor().top();
+    button_group(ui, |ui| {
         for (label, value) in [("Expand All", true), ("Collapse All", false)] {
             let button = ui.add_enabled(enabled, egui::Button::new(label).small());
             if enabled {
@@ -1305,6 +1346,10 @@ pub fn expand_collapse_all_enabled(ui: &mut egui::Ui, open: &mut Option<bool>, e
             }
         }
     });
+    let used = ui.cursor().top() - start_y;
+    if used < height {
+        ui.add_space(height - used);
+    }
 }
 
 // ------------------------------------------------------------------ card
@@ -1903,8 +1948,14 @@ pub fn bounded_list_scroll<R>(
         .id_salt(id)
         .auto_shrink([false, false])
         .max_width(viewport_width);
+    // Always bound the viewport to the height actually remaining
+    // below the header controls, so the scroll area can never
+    // paint its first row up over them.
+    let remaining = ui.available_height();
     if let Some(max_height) = max_height {
-        area = area.max_height(max_height);
+        area = area.max_height(max_height.min(remaining.max(0.0)));
+    } else if remaining.is_finite() {
+        area = area.max_height(remaining.max(0.0));
     }
     area.show(ui, |ui| {
         let width = (viewport_width - SCROLLBAR_INSET).max(24.);
@@ -3331,6 +3382,87 @@ mod tests {
     }
 
     #[test]
+    fn button_group_stacks_whole_buttons_in_a_narrow_panel() {
+        // The Map layer buttons at the width in Maddy's screenshot:
+        // Biomes and Small Caves fit, Height Slice must move whole
+        // onto the next row instead of wrapping letter by letter.
+        for (panel_width, stacked) in [(420.0, false), (220.0, true), (150.0, true)] {
+            let ctx = egui::Context::default();
+            crate::apply_atlas_theme(&ctx, 18.0);
+            let mut rects = Vec::new();
+            let mut output = None;
+            for _ in 0..3 {
+                output = Some(ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(panel_width + 200.0, 500.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::SidePanel::left("test-button-group")
+                            .exact_width(panel_width)
+                            .show(ctx, |ui| {
+                                // Same wrap-mode scroll column the
+                                // real Map panel uses.
+                                sidebar_scroll(ui, "test-button-group-scroll", |ui| {
+                                    rects = button_group(ui, |ui| {
+                                        ["Biomes", "Small Caves", "Height Slice"]
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(index, label)| {
+                                                ui.selectable_label(index == 0, label).rect
+                                            })
+                                            .collect::<Vec<_>>()
+                                    });
+                                });
+                            });
+                    },
+                ));
+            }
+            let output = output.unwrap();
+            for label in ["Biomes", "Small Caves", "Height Slice"] {
+                let text = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == label => Some(text),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{label} not rendered whole at {panel_width}pt"));
+                assert_eq!(
+                    text.galley.rows.len(),
+                    1,
+                    "{label} wrapped inside its button at {panel_width}pt"
+                );
+            }
+            assert_eq!(rects.len(), 3);
+            for rect in &rects {
+                assert!(
+                    rect.right() <= panel_width + 1.0,
+                    "button {rect:?} escapes the {panel_width}pt panel"
+                );
+                assert!(
+                    rect.height() < 40.0,
+                    "button {rect:?} grew tall at {panel_width}pt"
+                );
+            }
+            if stacked {
+                assert!(
+                    rects[2].top() > rects[0].top(),
+                    "Height Slice did not stack at {panel_width}pt: {rects:?}"
+                );
+            } else {
+                assert!(
+                    (rects[2].top() - rects[0].top()).abs() < 1.0,
+                    "buttons stacked unnecessarily at {panel_width}pt: {rects:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn text_list_rows_share_height_and_wrap_taller() {
         const { assert!(DEFAULT_LIST_ENTRY_WRAP) }
         let ctx = egui::Context::default();
@@ -3439,6 +3571,108 @@ mod tests {
             egui::Shape::Rect(rect)
                 if rect.fill == CARD_FILL() && rect.stroke == egui::Stroke::NONE
         )));
+    }
+
+    #[test]
+    fn status_text_does_not_make_one_line_rows_tall() {
+        // Regression: a one-line blueprint name with an "Available"
+        // status became a two-line row (name at the top, status
+        // below) in a narrow list, and wrapped rows multiplied
+        // their whole text height by List Entry Size on top of the
+        // text size, reaching three to four lines tall.
+        let ctx = egui::Context::default();
+        crate::apply_atlas_theme(&ctx, 18.0);
+        set_list_entry_options(true, 1.0);
+        let mut heights = (0.0, 0.0, 0.0);
+        let mut expand_bottom = 0.0;
+        let mut first_row_top = 0.0;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(420., 500.),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    heights.0 = row_height(ui);
+                    heights.1 = selectable_icon_row(
+                        ui,
+                        false,
+                        RichText::new("Cyclops Hull Blueprint"),
+                        "Cyclops Hull Blueprint",
+                        263.,
+                        &[],
+                        0.,
+                        Some(("Available", ACCENT())),
+                    )
+                    .rect
+                    .height();
+                    let mut open = None;
+                    expand_collapse_all(ui, &mut open);
+                    bounded_list_scroll(ui, "test-status-rows", None, |ui| {
+                        let row = selectable_icon_row(
+                            ui,
+                            false,
+                            RichText::new("Cyclops Hull Blueprint"),
+                            "Cyclops Hull Blueprint",
+                            ui.available_width(),
+                            &[],
+                            0.,
+                            Some(("Available", ACCENT())),
+                        );
+                        first_row_top = row.rect.top();
+                    });
+                });
+            },
+        );
+        for shape in &output.shapes {
+            if let egui::Shape::Text(text) = &shape.shape
+                && text.galley.text() == "Expand All"
+            {
+                expand_bottom = text.pos.y + text.galley.size().y;
+            }
+        }
+        assert_eq!(heights.0, heights.1, "status row heights {heights:?}");
+        assert!(
+            expand_bottom <= first_row_top,
+            "Expand All bottom {expand_bottom} overlaps first row top {first_row_top}"
+        );
+        // Wrapped two-line row at the largest entry scale stays
+        // about two lines, not three or four.
+        set_list_entry_options(true, 1.75);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(420., 500.),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    heights.0 = row_height(ui);
+                    heights.2 = selectable_row_sized(
+                        ui,
+                        false,
+                        "Precursor Prison Aquarium Telepathic Contact",
+                        "Precursor Prison Aquarium Telepathic Contact",
+                        263.,
+                        None,
+                    )
+                    .rect
+                    .height();
+                });
+            },
+        );
+        set_list_entry_options(DEFAULT_LIST_ENTRY_WRAP, 1.0);
+        assert!(
+            heights.2 < heights.0 * 2.2,
+            "wrapped row ballooned: baseline {} wrapped {}",
+            heights.0,
+            heights.2
+        );
     }
 
     #[test]

@@ -345,7 +345,7 @@ impl Dashboard {
             );
             return;
         }
-        ui.horizontal_wrapped(|ui| {
+        crate::ui_polish::button_group(ui, |ui| {
             for (key, name) in [
                 ("", "All"),
                 ("supported", "Known Methods"),
@@ -625,19 +625,8 @@ impl Dashboard {
         );
         let base = &bases[self.base_index];
         let plan = &base["plan"];
-        let rooms = plan["placements"].as_array().map(Vec::len).unwrap_or(0);
-        let pieces = plan["attachments"].as_array().map(Vec::len).unwrap_or(0);
-        metrics(
-            ui,
-            &[
-                ("Base Pieces", rooms.to_string()),
-                ("Interiors", pieces.to_string()),
-                (
-                    "Depth",
-                    format!("{:.0} m", plan["depth"].as_f64().unwrap_or(0.)),
-                ),
-            ],
-        );
+        let rooms = plan["placements"].as_array().map(Vec::len);
+        metrics(ui, &saved_base_metrics(base));
         sharing::base_diagram(ui, plan);
         if let Some(warnings) = base["warnings"].as_array() {
             for warning in warnings {
@@ -646,15 +635,19 @@ impl Dashboard {
                 }
             }
         }
-        if rooms == 0 {
+        if rooms.is_none_or(|rooms| rooms == 0) {
             ui.add_enabled(false, egui::Button::new("Add to current plan"))
-                .on_disabled_hover_text("This saved base has no rooms to import.");
+                .on_disabled_hover_text(if plan.is_object() {
+                    "This saved base has no rooms to import."
+                } else {
+                    "Atlas could not read this saved base, so it cannot be added."
+                });
         } else if self.confirm_replace_base {
             ui.colored_label(
                 crate::ui_polish::RED(),
                 "Replace the current base plan with this saved base? Unsaved changes to it are discarded. You can undo with Ctrl/Cmd+Z in Base Planning.",
             );
-            ui.horizontal(|ui| {
+            crate::ui_polish::button_group(ui, |ui| {
                 if ui.button("Cancel").clicked() {
                     self.confirm_replace_base = false;
                 }
@@ -670,7 +663,7 @@ impl Dashboard {
                 }
             });
         } else {
-            ui.horizontal(|ui| {
+            crate::ui_polish::button_group(ui, |ui| {
                 if ui.button("Add to current plan").clicked() {
                     *action = Some(Action::Base {
                         plan: plan.clone(),
@@ -688,6 +681,29 @@ impl Dashboard {
             });
         }
     }
+}
+fn saved_base_metrics(base: &Value) -> [(&'static str, String); 3] {
+    let plan = &base["plan"];
+    let count = |key: &str| {
+        plan[key]
+            .as_array()
+            .map(|items| items.len().to_string())
+            .unwrap_or_else(|| "—".into())
+    };
+    let depth = if base["world_origin"].is_array() {
+        plan["depth"]
+            .as_f64()
+            .filter(|depth| depth.is_finite())
+            .map(|depth| format!("{depth:.0} m"))
+            .unwrap_or_else(|| "—".into())
+    } else {
+        "—".into()
+    };
+    [
+        ("Base Pieces", count("placements")),
+        ("Interiors", count("attachments")),
+        ("Depth", depth),
+    ]
 }
 fn amount(value: Option<f64>, suffix: &str) -> String {
     value

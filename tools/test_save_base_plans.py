@@ -66,9 +66,17 @@ def set_face(obj, shape, cell, direction, face):
 
 class SavedBasePlansTests(unittest.TestCase):
     def test_ordered_arrays_preserve_empty_and_repeated_values(self):
-        self.assertEqual(_sb_ordered([b"\x01\x01\x00", 1], 4), [1, 1, 0, 1])
+        self.assertEqual(
+            _sb_ordered([b"\x01\x01\x00", 1], 4), ([1, 1, 0, 1], 4, False)
+        )
         with self.assertRaises(ValueError):
             _sb_ordered([b"\x80"], 4)
+
+    def test_ordered_arrays_count_huge_trailing_capacity_without_expanding_it(self):
+        values, total, active = _sb_ordered([bytes(2_000_000)], 3)
+        self.assertEqual(values, [0, 0, 0])
+        self.assertEqual(total, 2_000_000)
+        self.assertFalse(active)
 
     def test_room_subcells_are_not_duplicated_and_fixed_fittings_are_restored(self):
         obj = fixture(offset=(-2, 0, 3))
@@ -149,15 +157,56 @@ class SavedBasePlansTests(unittest.TestCase):
         self.assertEqual(len(result["warnings"]), 2)
         self.assertEqual(result["plan"]["attachments"], [])
 
-    def test_rejects_truncated_and_oversized_grid_instead_of_fabricating_rooms(self):
+    def test_trailing_grid_capacity_does_not_reject_the_declared_base(self):
+        obj = fixture()
+        payload = obj["components"]["Base"]
+        payload[2] = [payload[2][0] + bytes([1] * 12)]
+        payload[3] = [payload[3][0] + bytes(2)]
+        payload[4] = [payload[4][0] + bytes(2)]
+        payload[6] = [bytes([64] * 9 + [0, 0])]
+        payload[7] = [payload[7][0] + bytes(2)]
+        result = extract_base_plans([obj], {})[0]
+        self.assertEqual(len(result["plan"]["placements"]), 1)
+        self.assertEqual(result["unsupported_count"], 0)
+        self.assertTrue(
+            any(
+                "cell array contained 11 entries" in warning
+                and "3x1x3 grid (9 expected)" in warning
+                for warning in result["warnings"]
+            )
+        )
+
+    def test_active_trailing_entries_are_reported_not_silently_imported(self):
+        obj = fixture()
+        payload = obj["components"]["Base"]
+        payload[3] = [payload[3][0] + b"\x01"]
+        result = extract_base_plans([obj], {})[0]
+        self.assertEqual(len(result["plan"]["placements"]), 1)
+        self.assertEqual(result["unsupported_count"], 1)
+        self.assertTrue(
+            any(
+                "Some ignored entries were not empty" in warning
+                for warning in result["warnings"]
+            )
+        )
+
+    def test_rejects_incomplete_and_oversized_grid_with_exact_counts(self):
         obj = fixture()
         obj["components"]["Base"][3] = [b"\x01"]
-        self.assertIsNone(extract_base_plans([obj], {})[0]["plan"])
+        result = extract_base_plans([obj], {})[0]
+        self.assertIsNone(result["plan"])
+        self.assertIsNone(result["world_origin"])
+        self.assertIn("cell array has 1 entries", result["warnings"][0])
+        self.assertIn("your save was not changed", result["warnings"][0])
+
         obj = fixture()
         obj["components"]["Base"][1] = [
-            field(1, 10000) + field(2, 10000) + field(3, 10000)
+            field(1, 1000) + field(2, 1000) + field(3, 1000) + field(4, 1000000)
         ]
-        self.assertIsNone(extract_base_plans([obj], {})[0]["plan"])
+        result = extract_base_plans([obj], {})[0]
+        self.assertIsNone(result["plan"])
+        self.assertIn("1,000,000,000 cells", result["warnings"][0])
+        self.assertIn("500,000-cell safety limit", result["warnings"][0])
 
     def test_no_player_base_is_valid_empty_result(self):
         self.assertEqual(

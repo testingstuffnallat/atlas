@@ -600,3 +600,72 @@ fn food_and_garden_lists_fill_height_and_scroll_to_last_item() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn unreadable_saved_base_shows_unavailable_metrics_not_zeroes() {
+    let unreadable = serde_json::json!({
+        "name": "Base 1",
+        "plan": null,
+        "world_origin": null,
+        "warnings": ["Atlas could not read this saved base."]
+    });
+    assert_eq!(
+        saved_base_metrics(&unreadable),
+        [
+            ("Base Pieces", "—".into()),
+            ("Interiors", "—".into()),
+            ("Depth", "—".into()),
+        ]
+    );
+
+    let empty = serde_json::json!({
+        "name": "Base 1",
+        "plan": {"placements": [], "attachments": [], "depth": 0.0},
+        "world_origin": [0.0, 0.0, 0.0],
+        "warnings": []
+    });
+    assert_eq!(
+        saved_base_metrics(&empty),
+        [
+            ("Base Pieces", "0".into()),
+            ("Interiors", "0".into()),
+            ("Depth", "0 m".into()),
+        ]
+    );
+
+    let ctx = egui::Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let mut dashboard = Dashboard::default();
+    let save = serde_json::json!({"base_plans": [unreadable]});
+    let mut action = None;
+    let output = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                Pos2::ZERO,
+                egui::vec2(900., 700.),
+            )),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                dashboard.saved_bases_ui(ui, Some(&save), &mut action);
+            });
+        },
+    );
+    let texts = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(texts.iter().filter(|text| text.as_str() == "—").count(), 3);
+    assert!(!texts.iter().any(|text| text == "0" || text == "0 m"));
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("Atlas could not read this saved base"))
+    );
+    assert!(action.is_none());
+}

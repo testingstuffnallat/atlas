@@ -74,11 +74,13 @@ pub struct Encyclopedia {
     selected: Option<usize>,
     search: String,
     show_unused: bool,
+    show_only_unused: bool,
+    reachability: crate::reachability::Evidence,
     audio: HashMap<String, Vec<crate::audio::Track>>,
     player: crate::audio::Player,
     last_query: String,
     search_index: Vec<SearchText>,
-    search_cache: Option<(String, bool, std::sync::Arc<SearchMatches>)>,
+    search_cache: Option<(String, bool, bool, std::sync::Arc<SearchMatches>)>,
     saved_open: Option<HashSet<usize>>,
     error: Option<String>,
     image: Option<(String, Result<egui::TextureHandle, String>)>,
@@ -108,6 +110,8 @@ impl Encyclopedia {
             selected: None,
             search: String::new(),
             show_unused: false,
+            show_only_unused: false,
+            reachability: Default::default(),
             audio: HashMap::new(),
             player: Default::default(),
             last_query: String::new(),
@@ -135,6 +139,9 @@ impl Encyclopedia {
     pub fn invalidate(&mut self) {
         self.loaded = false;
     }
+    pub(crate) fn clear_show_only_unused(&mut self) {
+        self.show_only_unused = false;
+    }
     pub fn select_entry(&mut self, id: &str) -> bool {
         self.ensure_loaded();
         let selected = self.entries.iter().position(|e| e.id == id);
@@ -155,6 +162,7 @@ impl Encyclopedia {
     pub fn reload(&mut self) {
         self.loaded = true;
         self.player.stop();
+        self.reachability = crate::reachability::Evidence::load(&self.data_dir);
         self.audio = load_entry_audio(&self.data_dir);
         self.entries.clear();
         self.search_index.clear();
@@ -194,7 +202,7 @@ impl Encyclopedia {
             .iter()
             .map(|entry| SearchText {
                 fields: search_fields(entry),
-                unused: entry_is_unused(entry),
+                unused: entry_is_unused(entry, &self.reachability),
                 reference: entry.id.starts_with("tech:"),
             })
             .collect();
@@ -204,9 +212,10 @@ impl Encyclopedia {
         if self.search_index.len() != self.entries.len() {
             self.rebuild_search_index();
         }
-        if let Some((previous, unused, matches)) = &self.search_cache
+        if let Some((previous, unused, only_unused, matches)) = &self.search_cache
             && previous == query
             && *unused == self.show_unused
+            && *only_unused == self.show_only_unused
         {
             return matches.clone();
         }
@@ -215,34 +224,49 @@ impl Encyclopedia {
             reference: Vec::with_capacity(self.entries.len()),
         };
         for row in &self.search_index {
-            let visible = (self.show_unused || !row.unused)
+            let unused_visible = if self.show_only_unused {
+                row.unused
+            } else {
+                self.show_unused || !row.unused
+            };
+            let visible = unused_visible
                 && (query.is_empty() || row.fields.iter().any(|field| field.contains(query)));
             matches.pda.push(visible && !row.reference);
             matches.reference.push(visible && row.reference);
         }
         let matches = std::sync::Arc::new(matches);
-        self.search_cache = Some((query.to_owned(), self.show_unused, matches.clone()));
+        self.search_cache = Some((
+            query.to_owned(),
+            self.show_unused,
+            self.show_only_unused,
+            matches.clone(),
+        ));
         matches
     }
     /// Returns true when the user requests extraction from their installation.
     #[cfg(test)]
     pub fn ui(&mut self, ctx: &egui::Context) -> bool {
-        self.show(ctx, None, false)
+        self.show(ctx, None, false, false)
     }
     pub fn ui_with_frame(
         &mut self,
         ctx: &egui::Context,
         frame: &eframe::Frame,
         curve_previews: bool,
+        show_only_unused_enabled: bool,
     ) -> bool {
-        self.show(ctx, frame.gl(), curve_previews)
+        self.show(ctx, frame.gl(), curve_previews, show_only_unused_enabled)
     }
     fn show(
         &mut self,
         ctx: &egui::Context,
         _gl: Option<&std::sync::Arc<eframe::glow::Context>>,
         curve_previews: bool,
+        show_only_unused_enabled: bool,
     ) -> bool {
+        if !show_only_unused_enabled {
+            self.clear_show_only_unused();
+        }
         self.ensure_loaded();
         let mut import = false;
         if let Some(error) = &self.error {
@@ -269,11 +293,14 @@ impl Encyclopedia {
             }
             self.last_query = query.clone();
         }
-        if !self.show_unused
-            && self
-                .selected
-                .is_some_and(|i| entry_is_unused(&self.entries[i]))
-        {
+        if self.selected.is_some_and(|i| {
+            let unused = entry_is_unused(&self.entries[i], &self.reachability);
+            if self.show_only_unused {
+                !unused
+            } else {
+                !self.show_unused && unused
+            }
+        }) {
             self.selected = None;
             self.player.stop();
         }
@@ -315,6 +342,12 @@ impl Encyclopedia {
                             }
                         });
                         ui.checkbox(&mut self.show_unused, "Show Unused Entries");
+                        if show_only_unused_enabled {
+                            ui.checkbox(&mut self.show_only_unused, "Show Only Unused")
+                                .on_hover_text(
+                                    "Show unused and unobtainable entries only, instead of adding them to the full list.",
+                                );
+                        }
                         let pda_matches = &matches.pda;
                         let reference_matches = &matches.reference;
                         crate::ui_polish::resizable_section_state(
@@ -517,14 +550,16 @@ impl Encyclopedia {
                 .resizable(true)
                 .default_size([900.0, 650.0])
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui.selectable_label(self.fit, "Fit").clicked() {
-                            self.fit = true;
-                        }
-                        if ui.button("Actual Size").clicked() {
-                            self.fit = false;
-                            self.zoom = 1.0;
-                        }
+                    ui.horizontal_wrapped(|ui| {
+                        crate::ui_polish::button_group(ui, |ui| {
+                            if ui.selectable_label(self.fit, "Fit").clicked() {
+                                self.fit = true;
+                            }
+                            if ui.button("Actual Size").clicked() {
+                                self.fit = false;
+                                self.zoom = 1.0;
+                            }
+                        });
                         if crate::ui_polish::slider(
                             ui,
                             egui::Slider::new(&mut self.zoom, 0.25..=4.0)
@@ -582,28 +617,87 @@ struct Acquisition {
     #[serde(default)]
     source: Option<String>,
 }
-// Restrict this to explicit flags and whole-field placeholder markers. A real
-// story entry mentioning corrupted data or lacking a recovered route stays visible.
-fn entry_is_unused(entry: &Entry) -> bool {
-    if entry.id.starts_with("tech:") {
-        return false;
+// Explicit flags and placeholder markers come first. A marker may be the
+// whole field or an uppercase prefix followed by a separator and a short
+// developer note, as in "CORRUPTED - Info moved elsewhere". A real story
+// entry merely mentioning corrupted data stays visible.
+//
+// "STATIC" needs corroboration: a legitimate scanner entry can have that
+// exact PDA body, so it only counts when Atlas recovered neither an
+// acquisition route nor a TechType for the entry.
+//
+// The reachability graph is deliberately narrow. A PDA entry is only
+// hidden as unobtainable when every recovered route is scanning, every
+// scan target has resource components, and no target has a world,
+// crafting, field-guide or blueprint route. That distinguishes orphaned
+// resource prefabs from authored scene objects, creatures, fragments and
+// story entries that also have no world-entity identifier.
+fn entry_is_unused(entry: &Entry, evidence: &crate::reachability::Evidence) -> bool {
+    if entry.unused || entry.deprecated || entry.enabled == Some(false) {
+        return true;
+    }
+    if let Some(tech) = entry.id.strip_prefix("tech:") {
+        return evidence.tech_is_unused(tech);
     }
     let placeholder = |s: &str| {
-        matches!(
-            plain_text(s)
-                .trim()
-                .trim_matches(['[', ']', '(', ')'])
-                .trim()
-                .to_ascii_uppercase()
-                .as_str(),
-            "CORRUPTED" | "REMOVED" | "UNUSED" | "DEPRECATED" | "OBSOLETE" | "PLACEHOLDER"
-        )
+        let text = plain_text(s);
+        let text = text.trim().trim_matches(['[', ']', '(', ')']).trim();
+        [
+            "CORRUPTED",
+            "REMOVED",
+            "UNUSED",
+            "DEPRECATED",
+            "OBSOLETE",
+            "PLACEHOLDER",
+        ]
+        .iter()
+        .any(|marker| {
+            text == *marker
+                || text
+                    .strip_prefix(marker)
+                    .is_some_and(|rest| rest.trim_start().starts_with(['-', '–', '—', ':', ';']))
+        })
     };
-    entry.unused
-        || entry.deprecated
-        || entry.enabled == Some(false)
-        || placeholder(&entry.title)
-        || placeholder(&entry.body)
+    if placeholder(&entry.title) || placeholder(&entry.body) {
+        return true;
+    }
+    let body = plain_text(&entry.body);
+    if body.trim().trim_matches(['[', ']', '(', ')']).trim() == "STATIC"
+        && entry.details.acquisition.is_empty()
+        && entry.details.techtypes.is_empty()
+    {
+        return true;
+    }
+    !entry.details.acquisition.is_empty()
+        && entry
+            .details
+            .acquisition
+            .iter()
+            .all(|route| route.method == "Scanning")
+        && !entry.details.techtypes.is_empty()
+        && entry
+            .details
+            .techtypes
+            .iter()
+            .all(|tech| resource_components(entry, tech) && evidence.resource_is_unobtainable(tech))
+}
+
+fn resource_components(entry: &Entry, tech: &str) -> bool {
+    let mut tracker = false;
+    let mut harvestable = false;
+    for section in &entry.details.sections {
+        let Some(component) = section
+            .title
+            .strip_prefix(tech)
+            .and_then(|rest| rest.strip_prefix(" — "))
+            .and_then(|rest| rest.strip_suffix(" defaults"))
+        else {
+            continue;
+        };
+        tracker |= component == "ResourceTracker";
+        harvestable |= matches!(component, "Pickupable" | "BreakableResource");
+    }
+    tracker && harvestable
 }
 fn load_entry_audio(root: &Path) -> HashMap<String, Vec<crate::audio::Track>> {
     let mut result: HashMap<String, Vec<crate::audio::Track>> = HashMap::new();
@@ -1574,33 +1668,151 @@ mod tests {
         ];
         app.rebuild_search_index();
         for unused in [false, true] {
-            app.show_unused = unused;
-            for query in ["", "fish", "tools", "removed", "absent"] {
-                let a = app.search_results(query);
-                let b = app.search_results(query);
-                assert!(std::sync::Arc::ptr_eq(&a, &b));
-                for (i, e) in app.entries.iter().enumerate() {
-                    let expected = (unused || !entry_is_unused(e)) && matches_query(e, query);
-                    assert_eq!(a.pda[i] || a.reference[i], expected);
+            for only_unused in [false, true] {
+                app.show_unused = unused;
+                app.show_only_unused = only_unused;
+                for query in ["", "fish", "tools", "removed", "absent"] {
+                    let a = app.search_results(query);
+                    let b = app.search_results(query);
+                    assert!(std::sync::Arc::ptr_eq(&a, &b));
+                    for (i, e) in app.entries.iter().enumerate() {
+                        let entry_unused = entry_is_unused(e, &app.reachability);
+                        let unused_visible = if only_unused {
+                            entry_unused
+                        } else {
+                            unused || !entry_unused
+                        };
+                        let expected = unused_visible && matches_query(e, query);
+                        assert_eq!(a.pda[i] || a.reference[i], expected);
+                    }
                 }
             }
         }
     }
     #[test]
     fn unused_filter_preserves_real_corruption_text_and_unknown_routes() {
+        let evidence = crate::reachability::Evidence::default();
         let mut valid = entry("Valid", &["Technical"]);
         valid.body = "The transmission was corrupted, but some data remains.".into();
-        assert!(!entry_is_unused(&valid));
+        assert!(!entry_is_unused(&valid, &evidence));
         let mut placeholder = entry("Placeholder", &["Technical"]);
         placeholder.body = "<b>CORRUPTED</b>".into();
-        assert!(entry_is_unused(&placeholder));
+        assert!(entry_is_unused(&placeholder, &evidence));
+        placeholder.body = "CORRUPTED - Info moved to display case".into();
+        assert!(entry_is_unused(&placeholder, &evidence));
+        placeholder.body = "CORRUPTED data was recovered from the terminal.".into();
+        assert!(!entry_is_unused(&placeholder, &evidence));
         let mut removed = entry("Removed", &[]);
         removed.title = "REMOVED".into();
-        assert!(entry_is_unused(&removed));
+        assert!(entry_is_unused(&removed, &evidence));
         valid.deprecated = true;
-        assert!(entry_is_unused(&valid));
+        assert!(entry_is_unused(&valid, &evidence));
         valid.id = "tech:DebugThing".into();
-        assert!(!entry_is_unused(&valid));
+        assert!(entry_is_unused(&valid, &evidence));
+    }
+    #[test]
+    fn unused_filter_classifies_orphan_resources_without_hiding_authored_entries() {
+        let evidence = crate::reachability::Evidence::complete_for_test(
+            &["PlacedOre"],
+            &["DroppedOre"],
+            &["SourcedOre"],
+            &["FragmentOre"],
+        );
+        let scanner_entry = |id: &str, tech: &str, components: &[&str]| {
+            let mut value = entry(id, &["Geological Data"]);
+            value.details.techtypes = vec![tech.into()];
+            value.details.acquisition = vec![Acquisition {
+                method: "Scanning".into(),
+                description: format!("Scan {tech}."),
+                source: None,
+            }];
+            value.details.sections = components
+                .iter()
+                .map(|component| DetailSection {
+                    title: format!("{tech} — {component} defaults"),
+                    rows: vec![],
+                    notes: vec![],
+                    source: None,
+                })
+                .collect();
+            value
+        };
+        for (id, tech, components) in [
+            (
+                "Mercury",
+                "MercuryOre",
+                &["ResourceTracker", "Pickupable"][..],
+            ),
+            (
+                "BasaltOutcrops",
+                "BasaltChunk",
+                &["ResourceTracker", "BreakableResource"][..],
+            ),
+        ] {
+            assert!(
+                entry_is_unused(&scanner_entry(id, tech, components), &evidence),
+                "{id}"
+            );
+        }
+        for (id, tech, components) in [
+            (
+                "Placed",
+                "PlacedOre",
+                &["ResourceTracker", "Pickupable"][..],
+            ),
+            (
+                "Dropped",
+                "DroppedOre",
+                &["ResourceTracker", "Pickupable"][..],
+            ),
+            (
+                "Sourced",
+                "SourcedOre",
+                &["ResourceTracker", "Pickupable"][..],
+            ),
+            ("Fragment", "FragmentOre", &["EntityTag", "TechTag"][..]),
+            ("Authored", "PrecursorThing", &[][..]),
+            ("Creature", "CuteFish", &["CreatureUtils", "LiveMixin"][..]),
+            (
+                "Flora",
+                "BloodGrass",
+                &["EntityTag", "LargeWorldEntity"][..],
+            ),
+        ] {
+            assert!(
+                !entry_is_unused(&scanner_entry(id, tech, components), &evidence),
+                "{id}"
+            );
+        }
+        let mut story = scanner_entry(
+            "StoryResource",
+            "MercuryOre",
+            &["ResourceTracker", "Pickupable"],
+        );
+        story.details.acquisition.push(Acquisition {
+            method: "Story".into(),
+            description: "Granted by a story goal.".into(),
+            source: None,
+        });
+        assert!(!entry_is_unused(&story, &evidence));
+    }
+    #[test]
+    fn static_body_needs_no_route_corroboration() {
+        let evidence = crate::reachability::Evidence::default();
+        let mut old = entry("SeaEmperorEggHatchingEnzymes", &["Advanced Theories"]);
+        old.title = "Hatching Enzymes Old".into();
+        old.body = "STATIC".into();
+        assert!(entry_is_unused(&old, &evidence));
+
+        let mut legitimate = entry("SeaEmperorLeviathan", &["Fauna", "Leviathans"]);
+        legitimate.body = "STATIC".into();
+        legitimate.details.techtypes = vec!["SeaEmperor".into()];
+        legitimate.details.acquisition = vec![Acquisition {
+            method: "Scanning".into(),
+            description: "Scan SeaEmperor.".into(),
+            source: None,
+        }];
+        assert!(!entry_is_unused(&legitimate, &evidence));
     }
     #[test]
     fn unused_toggle_reveals_entries_without_changing_imported_data() {

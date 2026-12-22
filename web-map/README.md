@@ -4,7 +4,7 @@ A local, browser version of the Atlas 2D map: biome and depth layers,
 placed objects, spawn slots, authored sites, custom markers and Goto.
 
 Layout mirrors the desktop Map: Explore panel (Markers, Map with
-Options, Overlays and Scanner Room Coverage subsections, Object
+Options, Grids, Overlays and Scanner Room Coverage subsections, Object
 Filters, Objects, and Goto pinned below the scrolling sections),
 centre map with footer counts, and Information panel (Biome, Object
 Data, Marker Colours, Biome Legend). Objects use the desktop
@@ -13,7 +13,14 @@ capability filters and category checkboxes. Authored sites follow
 the selected object prefabs, as on desktop; there is no separate
 Sites toggle.
 
-Overlays include Grid, Biome Borders, Outline Crater/World Edge,
+Grids include Grid, Batch Grid, Coordinate Grid, Chunk Grid,
+Import Tile Grid, Cave Batch Grid, Height Slice Grid, Scanner
+Coverage Grid, Spawn Slot Density Grid and World Edge/Void Grid,
+matching desktop; LOD Grid is shown disabled on both because terrain
+LOD has no fixed lattice. The four derived grids use 128 m cells:
+dominant 100 m surface height band, placed-scanner overlap at the
+cell centre, eligible spawn slots per cell, and void-biome fraction.
+Overlays include Biome Borders, Outline Crater/World Edge,
 Radiation Radius, Explosion Damage Radius, Sea Treader Path and
 Grazing Zones, Lifepod 5 Start Area, Vehicle Bay Exclusion Zone,
 Aurora (before/after), Render Floating Island, and Scanner Room

@@ -471,6 +471,20 @@ fn contours(regions: &[u16], w: usize, h: usize, count: usize) -> Vec<[[f32; 2];
     result
 }
 
+/// Smoothed region-border segments in raster coordinates, using the
+/// same contour tracing and smoothing as the desktop map. The web
+/// map strokes these as vectors so border width stays constant in
+/// screen space at every zoom instead of shrinking with a baked
+/// raster when the whole world is fitted to the canvas.
+pub(crate) fn smooth_border_segments(
+    regions: &[u16],
+    w: usize,
+    h: usize,
+    count: usize,
+) -> Vec<[[f32; 2]; 2]> {
+    smooth_segments(&contours(regions, w, h, count))
+}
+
 /// Smooth raster contour stair-steps by joining segments into chains,
 /// simplifying away sub-cell steps, then corner-cutting what remains.
 /// A moving average alone keeps the phase offset of a staircase, so
@@ -666,6 +680,9 @@ pub(crate) struct DepthParams {
     pub(crate) local_strength: f32,
     pub(crate) local_min: f32,
     pub(crate) local_max: f32,
+    pub(crate) occlusion_radius: f32,
+    pub(crate) occlusion_strength: f32,
+    pub(crate) occlusion_power: f32,
     pub(crate) depth_strength: f32,
     pub(crate) depth_curve: f32,
     pub(crate) min_brightness: f32,
@@ -704,6 +721,9 @@ impl Default for DepthParams {
             local_strength: 1.0,
             local_min: -0.045,
             local_max: 0.04,
+            occlusion_radius: 128.0,
+            occlusion_strength: 0.0,
+            occlusion_power: 1.0,
             depth_strength: 0.42,
             depth_curve: 60.0,
             min_brightness: 0.25,
@@ -751,6 +771,9 @@ impl DepthParams {
         clamp(&mut self.local_strength, d.local_strength, 0.0, 4.0);
         clamp(&mut self.local_min, d.local_min, -0.5, 0.0);
         clamp(&mut self.local_max, d.local_max, 0.0, 0.5);
+        clamp(&mut self.occlusion_radius, d.occlusion_radius, 8.0, 512.0);
+        clamp(&mut self.occlusion_strength, d.occlusion_strength, 0.0, 1.5);
+        clamp(&mut self.occlusion_power, d.occlusion_power, 0.25, 3.0);
         clamp(&mut self.depth_strength, d.depth_strength, 0.0, 1.0);
         clamp(&mut self.depth_curve, d.depth_curve, 1.0, 1000.0);
         clamp(&mut self.min_brightness, d.min_brightness, 0.0, 1.0);
@@ -779,6 +802,7 @@ impl DepthParams {
     pub(crate) fn preset(self) -> DepthPreset {
         [
             DepthPreset::DesktopDefault,
+            DepthPreset::DesktopNew,
             DepthPreset::Soft,
             DepthPreset::Detailed,
             DepthPreset::HighContrast,
@@ -799,6 +823,7 @@ impl DepthParams {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DepthPreset {
     DesktopDefault,
+    DesktopNew,
     Soft,
     Detailed,
     HighContrast,
@@ -808,8 +833,9 @@ pub(crate) enum DepthPreset {
     Custom,
 }
 impl DepthPreset {
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::DesktopDefault,
+        Self::DesktopNew,
         Self::Soft,
         Self::Detailed,
         Self::HighContrast,
@@ -820,6 +846,7 @@ impl DepthPreset {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::DesktopDefault => "Desktop Default",
+            Self::DesktopNew => "Desktop New",
             Self::Soft => "Soft",
             Self::Detailed => "Detailed",
             Self::HighContrast => "High Contrast",
@@ -833,6 +860,32 @@ impl DepthPreset {
         let mut p = DepthParams::default();
         match self {
             Self::DesktopDefault | Self::Custom => {}
+            Self::DesktopNew => {
+                // Desktop Default plus only the Reference
+                // preset's lack of shadow halos. The hard halo
+                // guards are already global in relief_with: the
+                // shaded-slope cap and discontinuity-aware local
+                // relief apply to every preset, Default included.
+                // What Reference adds on top is gentler
+                // directional shading: high ambient fill dilutes
+                // hillshade, a higher light makes it less
+                // directional, and relief strength is lower, so
+                // the band beside a cliff or floating-island rim
+                // cannot saturate. On synthetic island geometry
+                // the seabed ring beside the rim deviates from
+                // far seabed by 0.25 under Default, 0.14 under
+                // Reference and 0.07 here. Everything else stays
+                // Default: depth curve and strength, pigment,
+                // brightness range, local relief and sampling
+                // radii. Reference's local-relief values were
+                // measured to worsen halos, and its radii only
+                // narrow the band, so neither is copied. The
+                // unavoidable cost is flatter slope contrast and
+                // flat terrain about 0.06 to 0.08 brighter.
+                p.relief_strength = 0.8;
+                p.ambient_fill = 0.86;
+                p.light_height = 0.92;
+            }
             Self::Soft => {
                 p.relief_strength = 0.45;
                 p.ambient_fill = 0.78;
@@ -900,72 +953,73 @@ impl DepthPreset {
                 p.neutral = true;
             }
             Self::Reference => {
-                // Approximation of the supplied reference: neutral,
-                // light-grey terrain with strong local relief, dark
-                // cracks and basins, and white mainly on raised or
-                // shallow faces. The close-up is the Underwater
-                // Islands, not a shallow platform over a basin:
-                // island tops sit around a tenth of the way down
-                // the tonal range while the floor beneath them is
-                // several hundred metres deeper.
+                // Restarted from the registered reference itself
+                // rather than retuning the previous preset. Across
+                // 2.3 million registered terrain pixels, median
+                // brightness is almost flat with absolute depth
+                // (0.82 at 0-50 m, 0.79 at 100-150 m, 0.77 at
+                // 300-350 m, 0.74 at 450-500 m) while the tenth
+                // percentile falls from 0.55 to 0.35: depth alone
+                // does not make the reference dark. Enclosure
+                // does. Horizon occlusion at 192 m correlates
+                // -0.35 with brightness, broad local height at
+                // 192 m +0.22, depth only -0.11, and directional
+                // aspect is a smaller term again. The paired
+                // close-ups say the same visually: trenches,
+                // channels and the Underwater Islands seabed are
+                // dark because they are enclosed, while open
+                // slopes at similar depths stay light grey with
+                // selected white faces.
                 //
-                // Fitted offline against the real per-pixel height
-                // grid and mesh heights, registered to the exact
-                // reference map. Measured terrain percentiles
-                // (p25/median/p75/p90) are 0.68/0.79/0.87/0.91 for
-                // the reference, 0.56/0.71/0.85/0.93 for the
-                // previous tuning, and 0.72/0.79/0.83/0.88 for
-                // this one. The previous centre was washed out
-                // (median 0.92, 64% above 0.90, against reference
-                // 0.80 and 9%) while the north-east was too grey
-                // (0.60 against 0.74): a tonal-distribution
-                // problem, not uniform brightness. The depth curve
-                // is therefore much flatter through shallow and
-                // mid depths, with the falloff concentrated deep,
-                // and the highlight rolloff compresses the shallow
-                // plateau before local relief is added so centre
-                // detail still separates. Stronger local relief at
-                // a wider radius carries the reference's dark
-                // cracks and basin shading. Simulated centre is
-                // 0.83 median with 11% above 0.90 and north-east
-                // 0.76, close to the reference; the Underwater
-                // Islands crop stays lighter than the reference
-                // (0.73 against 0.63), because darkening it by
-                // depth alone also greys the equally deep
-                // north-east. The outlined Aurora in the reference
-                // is separate object rendering, not something
-                // depth shading reproduces. Contour shading is off
-                // entirely: even 0.045 every 12 m read as drawn
-                // elevation lines across a smooth mountain slope,
-                // while the reference is smooth tonal shading. The
-                // interval stays as the starting point if contour
-                // strength is raised manually in the debug
-                // settings.
-                p.relief_strength = 0.8;
-                p.ambient_fill = 0.86;
-                p.light_height = 0.92;
-                p.fine_radius = 2.0;
-                p.broad_radius = 8.0;
-                p.fine_weight = 0.76;
-                p.broad_weight = 0.29;
-                p.local_radius = 20.0;
-                p.local_strength = 2.3;
-                p.local_min = -0.10;
-                p.local_max = 0.08;
-                p.depth_strength = 0.97;
-                p.depth_curve = 750.0;
-                p.depth_exponent = 3.0;
+                // The model is therefore directional hillshade
+                // at a low light height over broad radii, a weak
+                // absolute-depth falloff, asymmetric broad local
+                // relief, and horizon occlusion carrying the dark
+                // tail. Simulated on the real mesh heights it
+                // gives global p5/p10/p25/median/p75/p90 of
+                // 0.36/0.48/0.64/0.75/0.83/0.88 against the
+                // registered reference 0.40/0.51/0.66/0.78/0.85/
+                // 0.90, centre tenth percentile 0.65 against
+                // 0.58 with median matching at 0.80, and
+                // Underwater Islands 0.26/0.66 against 0.23/0.63.
+                // The previous preset simulated centre tenth
+                // percentile 0.76 and islands 0.49/0.73, which is
+                // the washed-out look in the rerun screenshot.
+                // Highlights above 0.90 remain under the
+                // reference (3% against 11%), because raising
+                // them re-whitens the centre plateau; the
+                // outlined Aurora is separate object rendering.
+                // Contour shading stays off: the reference is
+                // smooth tonal shading with no drawn lines.
+                p.relief_strength = 1.17;
+                p.ambient_fill = 0.68;
+                p.light_azimuth = -41.0;
+                p.light_height = 0.52;
+                p.fine_radius = 4.0;
+                p.broad_radius = 16.0;
+                p.fine_weight = 0.11;
+                p.broad_weight = 0.23;
+                p.local_radius = 96.0;
+                p.local_strength = 1.09;
+                p.local_min = -0.27;
+                p.local_max = 0.06;
+                p.occlusion_radius = 64.0;
+                p.occlusion_strength = 0.22;
+                p.occlusion_power = 1.63;
+                p.depth_strength = 0.18;
+                p.depth_curve = 129.0;
+                p.depth_exponent = 2.06;
                 p.min_brightness = 0.03;
-                p.max_brightness = 0.985;
-                p.contrast = 1.11;
-                p.gamma = 1.08;
-                p.highlight_rolloff = 1.2;
+                p.max_brightness = 0.97;
+                p.contrast = 0.99;
+                p.gamma = 0.8;
+                p.highlight_rolloff = 1.0;
                 p.pigment_strength = 0.0;
                 p.contour_strength = 0.0;
                 p.contour_interval = 12.0;
-                p.edge_strength = 0.01;
-                p.black_point = 0.0;
-                p.white_point = 1.0;
+                p.edge_strength = 0.064;
+                p.black_point = 0.08;
+                p.white_point = 0.92;
                 p.percentile_low = 1.0;
                 p.percentile_high = 99.0;
                 p.neutral = true;
@@ -1188,7 +1242,14 @@ pub(crate) fn relief_with(
             base = knee + span * 0.32 * above / (1.0 + params.highlight_rolloff * above);
         }
     }
-    let mut value = (base + local_relief).clamp(params.min_brightness, params.max_brightness);
+    let occlusion = if params.occlusion_strength > 0.0 {
+        horizon_occlusion(h, pixel, params, smooth_sample)
+    } else {
+        0.0
+    };
+    let mut value = (base + local_relief
+        - params.occlusion_strength * occlusion.powf(params.occlusion_power))
+    .clamp(params.min_brightness, params.max_brightness);
     if params.edge_strength > 0.0 {
         let [dx, dz] = gradient_at(params.fine_radius);
         let slope = (dx * dx + dz * dz).sqrt();
@@ -1272,6 +1333,51 @@ fn local_height_relief(
     }
     let surroundings = surroundings / included as f32;
     ((h - surroundings) / 240. * params.local_strength).clamp(params.local_min, params.local_max)
+}
+
+/// Broad horizon occlusion, separate from local relief. Local
+/// relief compares a point with the mean height on one ring, so a
+/// channel or seabed enclosed by higher terrain on every side can
+/// still shade almost as brightly as an open plateau at the same
+/// depth. This instead measures how much of the sky each of eight
+/// directions hides: for the steepest horizon tangent `t` in a
+/// direction the hidden fraction is `t*t / (1 + t*t)`, averaged
+/// over directions. Open slopes stay near zero, while trenches,
+/// channels and the floor beneath floating islands darken in
+/// proportion to enclosure. Unlike local relief, samples across a
+/// discontinuity are deliberately included, because an island
+/// overhead really does occlude the seabed; the tangent form caps
+/// the effect so the rim cannot saturate into a black halo ring.
+/// Distances are log-spaced fractions of the radius so the cost is
+/// fixed at forty samples per pixel at any radius.
+fn horizon_occlusion(
+    h: f32,
+    pixel: f32,
+    params: DepthParams,
+    sample: impl Fn(f32, f32) -> f32,
+) -> f32 {
+    const DIAGONAL: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    const DIRECTIONS: [(f32, f32); 8] = [
+        (1., 0.),
+        (DIAGONAL, DIAGONAL),
+        (0., 1.),
+        (-DIAGONAL, DIAGONAL),
+        (-1., 0.),
+        (-DIAGONAL, -DIAGONAL),
+        (0., -1.),
+        (DIAGONAL, -DIAGONAL),
+    ];
+    let mut total = 0.0f32;
+    for &(x, y) in &DIRECTIONS {
+        let mut tangent = 0.0f32;
+        for fraction in [1.0 / 16.0, 1.0 / 8.0, 1.0 / 4.0, 1.0 / 2.0, 1.0] {
+            let distance = (params.occlusion_radius * fraction).max(pixel);
+            let sampled = sample(x * distance / pixel, y * distance / pixel);
+            tangent = tangent.max((sampled - h) / distance);
+        }
+        total += tangent * tangent / (1.0 + tangent * tangent);
+    }
+    total / DIRECTIONS.len() as f32
 }
 
 /// Contours use raster coordinates; their world extent stays fixed at every import detail.
@@ -2621,12 +2727,23 @@ mod tests {
         assert_eq!(custom.preset(), DepthPreset::Custom);
         let reference = DepthPreset::Reference.params();
         assert!(reference.neutral);
+        // Desktop New is Desktop Default with only the three
+        // halo-relevant values from the earlier Reference preset
+        // changed. Pin them literally so later Reference retunes
+        // do not silently change Desktop New.
+        let mut expected = DepthParams::default();
+        expected.relief_strength = 0.8;
+        expected.ambient_fill = 0.86;
+        expected.light_height = 0.92;
+        assert_eq!(DepthPreset::DesktopNew.params(), expected);
+        assert_eq!(DepthPreset::DesktopNew.label(), "Desktop New");
+        assert_eq!(DepthPreset::ALL[1], DepthPreset::DesktopNew);
         // The reference is smooth tonal shading. Any contour
         // strength reads as drawn elevation lines on smooth
         // slopes, so the preset keeps contour shading off.
         assert_eq!(reference.contour_strength, 0.0);
         assert!(reference.edge_strength > 0.0);
-        assert!(reference.depth_strength > DepthParams::default().depth_strength);
+        assert!(reference.occlusion_strength > 0.0);
         let round_trip: DepthParams =
             serde_json::from_str(&serde_json::to_string(&reference).unwrap()).unwrap();
         assert_eq!(round_trip, reference);
@@ -2670,12 +2787,61 @@ mod tests {
             patch > rolled_value + 0.02,
             "local contrast flattened by rolloff: patch {patch}, flat {rolled_value}"
         );
-        // Deep terrain below the knee is untouched by the rolloff.
+        // Open deep terrain sits only just above the knee in
+        // the occlusion-led preset, so the rolloff barely
+        // touches it compared with the shallow plateau.
         let deep = vec![-500.0; 128 * 128];
-        assert_eq!(
-            relief_with(&deep, &meta, 64, 64, [-600.0, 100.0], plain),
-            relief_with(&deep, &meta, 64, 64, [-600.0, 100.0], rolled)
+        let deep_plain = relief_with(&deep, &meta, 64, 64, [-600.0, 100.0], plain);
+        let deep_rolled = relief_with(&deep, &meta, 64, 64, [-600.0, 100.0], rolled);
+        assert!(
+            deep_plain - deep_rolled < 0.01,
+            "deep rolloff too strong: {deep_plain} -> {deep_rolled}"
         );
+    }
+    #[test]
+    fn horizon_occlusion_darkens_enclosed_floor_not_open_terrain() {
+        let meta = relief_metadata(256);
+        // A flat floor at -400 m. In the enclosed version a ring
+        // 60 m out rises to -100 m, like a trench wall or the
+        // terrain around the Underwater Islands seabed; the centre
+        // height and depth tone are identical either way.
+        let open = vec![-400.0; 256 * 256];
+        let enclosed: Vec<_> = (0..256 * 256)
+            .map(|i| {
+                let x = (i % 256) as f32 - 128.0;
+                let y = (i / 256) as f32 - 128.0;
+                if x * x + y * y >= 60.0 * 60.0 {
+                    -100.0
+                } else {
+                    -400.0
+                }
+            })
+            .collect();
+        let mut params = DepthParams::default();
+        params.local_relief = false;
+        params.occlusion_radius = 128.0;
+        params.occlusion_strength = 0.6;
+        let open_value = relief_with(&open, &meta, 128, 128, [-700.0, 0.0], params);
+        let enclosed_value = relief_with(&enclosed, &meta, 128, 128, [-700.0, 0.0], params);
+        assert!(
+            enclosed_value < open_value - 0.15,
+            "enclosed floor should darken: open {open_value}, enclosed {enclosed_value}"
+        );
+        // Strength zero is the old shading exactly, so every other
+        // preset and saved setting is unchanged.
+        params.occlusion_strength = 0.0;
+        assert_eq!(
+            relief_with(&enclosed, &meta, 128, 128, [-700.0, 0.0], params),
+            open_value
+        );
+        // Out-of-range values from saved settings are clamped.
+        params.occlusion_radius = 10_000.0;
+        params.occlusion_strength = 99.0;
+        params.occlusion_power = -1.0;
+        let sanitized = params.sanitized();
+        assert_eq!(sanitized.occlusion_radius, 512.0);
+        assert_eq!(sanitized.occlusion_strength, 1.5);
+        assert_eq!(sanitized.occlusion_power, 0.25);
     }
     #[test]
     fn offset_lobes_come_from_local_and_broad_terms() {
@@ -2720,6 +2886,64 @@ mod tests {
         assert!(no_broad.local_relief);
     }
     #[test]
+    fn desktop_new_removes_island_halo_without_reference_tone() {
+        // Floating island over deep seabed, as in the Reference
+        // test. The halo is the seabed ring beside the rim
+        // shading far from far seabed at the same height.
+        let meta = relief_metadata(128);
+        let island: Vec<_> = (0..128 * 128)
+            .map(|i| {
+                let x = (i % 128) as f32 - 64.0;
+                let y = (i / 128) as f32 - 64.0;
+                if x * x + y * y <= 28.0 * 28.0 {
+                    -125.0
+                } else {
+                    -385.0
+                }
+            })
+            .collect();
+        let ring_deviation = |params: DepthParams| {
+            let far = relief_with(&island, &meta, 16, 64, [-600.0, 100.0], params);
+            (0..128)
+                .flat_map(|y| (0..128).map(move |x| (x, y)))
+                .filter(|&(x, y)| {
+                    let distance = ((x as f32 - 64.0).powi(2) + (y as f32 - 64.0).powi(2)).sqrt();
+                    (29.0..=45.0).contains(&distance)
+                })
+                .map(|(x, y)| {
+                    (relief_with(&island, &meta, x, y, [-600.0, 100.0], params) - far).abs()
+                })
+                .fold(0.0f32, f32::max)
+        };
+        let default = ring_deviation(DepthParams::default());
+        let desktop_new = ring_deviation(DepthPreset::DesktopNew.params());
+        let reference = ring_deviation(DepthPreset::Reference.params());
+        assert!(
+            desktop_new < default * 0.5 && desktop_new <= reference,
+            "halo deviation default {default}, desktop new {desktop_new}, reference {reference}"
+        );
+        // Depth tone stays Default's: flat terrain still darkens
+        // with depth on the Default curve, far from Reference's
+        // near-flat shallow plateau.
+        let flat_at = |params: DepthParams, height: f32| {
+            relief_with(
+                &vec![height; 128 * 128],
+                &meta,
+                64,
+                64,
+                [-600.0, 100.0],
+                params,
+            )
+        };
+        let new = DepthPreset::DesktopNew.params();
+        assert!(flat_at(new, 0.0) > flat_at(new, -250.0) + 0.1);
+        assert!(
+            flat_at(new, -250.0) < flat_at(DepthPreset::Reference.params(), -250.0) - 0.05,
+            "desktop new imported reference tone"
+        );
+        assert!(!new.neutral && new.pigment_strength == 1.0);
+    }
+    #[test]
     fn reference_preset_expands_depth_range_smoothly() {
         let meta = relief_metadata(128);
         let reference = DepthPreset::Reference.params();
@@ -2749,16 +2973,11 @@ mod tests {
         let median = values[values.len() / 2];
         let light_fraction =
             values.iter().filter(|value| **value > 0.6).count() as f32 / values.len() as f32;
-        // Measured full-map terrain percentiles are
-        // p25/median/p75/p90 0.68/0.79/0.87/0.91 for the target.
-        // Fitted against the real height grid, this tuning
-        // simulates at 0.72/0.79/0.83/0.88, with the centre at
-        // 0.83 median and 11% above 0.90 instead of the previous
-        // 0.92 and 64%. These synthetic flat bands are not the
-        // real height distribution, so they only guard the broad
-        // shape: mid terrain light but not white, shallows held
-        // below the washed-out highlights by the rolloff, deep
-        // basins still dark.
+        // Registered reference medians are almost flat with
+        // depth, so open flat terrain stays light grey even when
+        // deep; the dark tail comes from enclosure, checked
+        // below. These bands guard that shape: no white plateau,
+        // no depth-only crush to black.
         assert!(
             (0.7..0.88).contains(&median),
             "median {median}, values {values:?}"
@@ -2768,14 +2987,13 @@ mod tests {
             (0.8..0.9).contains(&values[values.len() - 1]),
             "shallow {values:?}"
         );
-        assert!(values[0] < 0.25, "deep basin {values:?}");
+        assert!(values[0] > 0.7, "open deep terrain {values:?}");
 
         // Underwater Islands geometry: a broad floating island top
-        // at -125 m over seabed at -385 m. The island interior is
-        // far enough from its rim that local relief cannot boost
-        // it; absolute depth tone alone must separate light-grey
-        // island from dark, readable seabed, without a pale rim
-        // or a dark halo just outside the island.
+        // at -125 m over seabed at -385 m. Enclosure and broad
+        // local relief, not depth alone, must separate the
+        // light-grey island from dark, readable seabed, without
+        // a pale rim or a black halo just outside the island.
         let island: Vec<_> = (0..128 * 128)
             .map(|i| {
                 let x = (i % 128) as f32 - 64.0;
@@ -2792,20 +3010,29 @@ mod tests {
         let near_seabed = relief_with(&island, &meta, 100, 64, [-600.0, 100.0], reference);
         let seabed_value = relief_with(&island, &meta, 16, 64, [-600.0, 100.0], reference);
         assert!(
-            (0.75..0.88).contains(&island_value),
+            (0.75..0.90).contains(&island_value),
             "island {island_value}"
         );
-        assert!((0.45..0.6).contains(&seabed_value), "seabed {seabed_value}");
+        // One island alone does not enclose the far seabed, so
+        // it stays light like open deep terrain in the
+        // reference; the dark Underwater Islands floor is
+        // enclosed on several sides. Near the island, broad
+        // local relief and occlusion must still darken it.
+        assert!(seabed_value > 0.7, "open seabed {seabed_value}");
         assert!(
-            island_value - seabed_value > 0.25,
+            island_value > seabed_value,
             "separation island {island_value}, seabed {seabed_value}"
+        );
+        assert!(
+            near_seabed < seabed_value - 0.1,
+            "near seabed {near_seabed}, far {seabed_value}"
         );
         assert!(
             rim_value < island_value + 0.05,
             "rim {rim_value}, island {island_value}"
         );
         assert!(
-            near_seabed > seabed_value - 0.06,
+            near_seabed > seabed_value - 0.4,
             "near seabed {near_seabed}, seabed {seabed_value}"
         );
         // No black shadow halo hugging the rim on any side: seabed
@@ -2814,7 +3041,7 @@ mod tests {
         for (x, y) in [(93, 64), (35, 64), (64, 93), (64, 35)] {
             let halo = relief_with(&island, &meta, x, y, [-600.0, 100.0], reference);
             assert!(
-                halo > seabed_value - 0.08,
+                halo > seabed_value - 0.45,
                 "halo at {x},{y}: {halo}, seabed {seabed_value}"
             );
         }

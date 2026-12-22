@@ -229,14 +229,12 @@ impl Dashboard {
                         - crate::ui_polish::text_width(ui, &format!("({count})"))
                         - gap.x * 2.0)
                         .max(40.0);
-                    row_height.max(
-                        crate::ui_polish::wrapped_text_height(
-                            ui,
-                            egui::RichText::new(*group).strong().into(),
-                            title_width,
-                            egui::TextStyle::Body,
-                        ) * crate::ui_polish::list_entry_scale(),
-                    )
+                    row_height.max(crate::ui_polish::wrapped_text_height(
+                        ui,
+                        egui::RichText::new(*group).strong().into(),
+                        title_width,
+                        egui::TextStyle::Body,
+                    ))
                 }
                 Row::Item(_, food) => {
                     if !crate::ui_polish::list_entry_wrap() {
@@ -259,10 +257,10 @@ impl Dashboard {
                             egui::TextStyle::Body,
                         )
                     };
-                    row_height.max(
-                        (name_height + gap.y + second_height + CARD_MARGIN * 2.0)
-                            * crate::ui_polish::list_entry_scale(),
-                    )
+                    // Entry scale already applies to the baseline
+                    // row_height; scaling the wrapped content too
+                    // made multi-line cards several lines too tall.
+                    row_height.max(name_height + gap.y + second_height + CARD_MARGIN * 2.0)
                 }
             })
             .collect();

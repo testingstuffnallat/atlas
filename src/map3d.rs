@@ -158,7 +158,7 @@ impl Viewer {
             logged_status: None,
             last_paint_decision: None,
             gpu: None,
-            camera: Camera::default(),
+            camera: Camera::first_person_overview(),
             bounds: [-2048.0, -1800.0, -2048.0, 2048.0, 160.0, 2048.0],
             status: None,
             started: false,
@@ -649,7 +649,11 @@ impl Viewer {
         }
     }
     pub(crate) fn reset(&mut self) {
-        self.camera = Camera {
+        // Framing resets; the movement mode the user explicitly
+        // chose does not. Fresh viewers start in first person (see
+        // Camera::first_person_overview), matching Base Planning.
+        let first_person = self.camera.first_person;
+        let mut camera = Camera {
             target: std::array::from_fn(|i| (self.bounds[i] + self.bounds[i + 3]) * 0.5),
             distance: (0.5
                 * ((self.bounds[3] - self.bounds[0]).powi(2)
@@ -661,6 +665,11 @@ impl Viewer {
                 .max(50.0),
             ..Default::default()
         };
+        // Stand at the orbit eye so first person opens on the same
+        // fitted framing instead of the default position.
+        camera.position = camera.eye();
+        camera.first_person = first_person;
+        self.camera = camera;
     }
     fn focus_cave(&mut self, atlas: &Atlas) {
         let map = &atlas.maps[atlas.layer.index()];
@@ -1320,7 +1329,7 @@ impl Viewer {
         egui::CentralPanel::default().show(ctx, |ui| {
             let panel_rect = ui.max_rect();
             if let Some(gpu) = self.gpu.clone() {
-                ui.horizontal_wrapped(|ui| {
+                crate::ui_polish::button_group(ui, |ui| {
                     if ui.button("Reset View").clicked() {
                         self.reset();
                     }

@@ -348,6 +348,71 @@ fn overlays_payload(
             })
         })
     });
+    // Grids section data, shared with the desktop map through
+    // crate::grids. Cave batch cells and import tile footprints
+    // come from imported data; batch and chunk strides are the
+    // documented explicit references. LOD has no fixed lattice,
+    // so it is absent here and the page disables that toggle.
+    let cave_batches: Vec<_> = get("cave-batches.json")
+        .and_then(|bytes| serde_json::from_slice::<Vec<CaveBatch>>(&bytes).ok())
+        .filter(|batches| valid_cave_batches(batches))
+        .map(|batches| {
+            crate::grids::cave_batch_cells(&batches)
+                .into_iter()
+                .map(|cell| {
+                    serde_json::json!({
+                        "batch": [cell.batch_x, cell.batch_z],
+                        "biome": cell.biome,
+                        "layer": cell.layer,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let import_tiles = get("mesh3d/index.json")
+        .and_then(|bytes| crate::grids::parse_import_tiles(&bytes))
+        .map(|tiles| {
+            tiles
+                .into_iter()
+                .map(|tile| serde_json::json!({"key": tile.key, "bounds": tile.bounds}))
+                .collect::<Vec<_>>()
+        });
+    let derived_cells = |cells: Option<Vec<crate::grids::DerivedGridCell>>| {
+        cells.map(|cells| {
+            cells
+                .into_iter()
+                .map(|cell| {
+                    serde_json::json!({
+                        "bounds": cell.bounds,
+                        "value": cell.value,
+                        "share": cell.share,
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let surface_heights = get("depth-surface.bin").and_then(|bytes| {
+        (bytes.len() % 4 == 0).then(|| {
+            bytes
+                .chunks_exact(4)
+                .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+                .collect::<Vec<_>>()
+        })
+    });
+    let height_slice_cells = surface_heights
+        .as_deref()
+        .and_then(|heights| crate::grids::height_slice_cells(meta, biomes, heights));
+    let grids = serde_json::json!({
+        "batch_size": crate::grids::BATCH_GRID_SIZE,
+        "chunk_size": crate::grids::CHUNK_GRID_SIZE,
+        "coordinate_size": crate::grids::COORDINATE_GRID_SIZE,
+        "optional_size": crate::grids::OPTIONAL_GRID_SIZE,
+        "height_slice_band": crate::grids::HEIGHT_SLICE_BAND,
+        "cave_batches": cave_batches,
+        "import_tiles": import_tiles,
+        "height_slice_cells": derived_cells(height_slice_cells),
+        "world_edge_cells": derived_cells(crate::grids::world_edge_cells(meta, biomes)),
+    });
     let crater: Vec<_> =
         crate::maps::smooth_segments(&crate::maps::crater_outline_from(meta, biomes))
             .iter()
@@ -369,6 +434,7 @@ fn overlays_payload(
         "vehicle": vehicle,
         "lifepod": lifepod,
         "scanner": scanner,
+        "grids": grids,
         "crater": crater,
     })
 }
@@ -805,7 +871,18 @@ impl Data {
             .map_err(|e| format!("Imported tech info is unreadable: {e}"))?;
         let sites_json = sites_json(asset_text("overlay-sites.json")?, &meta, &batches)?;
         let overlays_json = serde_json::to_vec(&overlays_payload(&meta, biomes, |name| {
-            assets::optional_bytes(name).map(<[u8]>::to_vec)
+            assets::optional_bytes(name)
+                .map(<[u8]>::to_vec)
+                .or_else(|| {
+                    // The detail tile index is not part of the loaded
+                    // asset cache; read only that one bounded file from
+                    // the imported folder for the Import Tile Grid.
+                    (name == "mesh3d/index.json")
+                        .then(|| assets::loaded_directory())
+                        .flatten()
+                        .and_then(|root| std::fs::read(root.join(name)).ok())
+                        .filter(|bytes| bytes.len() <= 32 * 1024 * 1024)
+                })
         }))
         .map_err(|e| e.to_string())?;
         Ok(Self {
@@ -835,9 +912,7 @@ impl Data {
         side: usize,
         island: bool,
     ) -> Result<Arc<Vec<u8>>, String> {
-        if !matches!(mode, "biome" | "depth" | "neutral" | "borders")
-            || !IMAGE_SIDES.contains(&side)
-        {
+        if !matches!(mode, "biome" | "depth" | "neutral") || !IMAGE_SIDES.contains(&side) {
             return Err("Unknown layer image mode".into());
         }
         let file = layer.storage_file().ok_or("Layer has no raster")?;
@@ -884,6 +959,23 @@ impl Data {
                 depth,
                 heights,
                 params,
+            )
+        })
+    }
+
+    /// Biome border segments for one layer as JSON world-coordinate
+    /// pairs, cached like the layer images. Vector segments let the
+    /// page stroke borders at a constant screen-space width; the
+    /// previous baked PNG shrank below one pixel when the whole
+    /// world was fitted to the canvas and broke into dotted steps.
+    fn layer_borders(&self, layer: MapLayer) -> Result<Arc<Vec<u8>>, String> {
+        let file = layer.storage_file().ok_or("Layer has no raster")?;
+        self.cached_image(&format!("{}/borders-json", layer.id()), || {
+            border_segments_json(
+                &self.meta,
+                layer,
+                asset_bytes("biomes.bin")?,
+                asset_bytes(file)?,
             )
         })
     }
@@ -1098,6 +1190,70 @@ fn image_step(width: usize, height: usize, side: usize) -> usize {
     width.max(height).div_ceil(side).max(1)
 }
 
+/// Border segments for one layer, using the same region rules the
+/// baked border image used: land is one region above water, the
+/// surface uses the biome raster directly, and cave layers only
+/// count cells with a finite height. Coordinates are world X/Z
+/// rounded to a tenth of a metre, far below one screen pixel at
+/// any zoom the page allows, which keeps the payload compact.
+fn border_segments_json(
+    meta: &Metadata,
+    layer: MapLayer,
+    biomes: &[u8],
+    depth: &[u8],
+) -> Result<Vec<u8>, String> {
+    let pixels = meta
+        .width
+        .checked_mul(meta.height)
+        .ok_or("Map dimensions overflow")?;
+    if meta.width < 2
+        || meta.height < 2
+        || !meta.world_size.is_finite()
+        || meta.world_size <= 0.0
+        || biomes.len() != pixels
+        || depth.len() != pixels.checked_mul(4).ok_or("Map dimensions overflow")?
+    {
+        return Err("Imported map rasters do not match metadata".into());
+    }
+    let height_at = |index: usize| {
+        depth
+            .get(index * 4..index * 4 + 4)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map_or(f32::NAN, f32::from_le_bytes)
+    };
+    let regions: Vec<u16> = (0..pixels)
+        .map(|index| {
+            let biome = biomes
+                .get(index)
+                .map(|index| *index as usize)
+                .filter(|index| *index < meta.biomes.len());
+            let region = match layer {
+                MapLayer::Land => (height_at(index) > 0.1).then_some(0),
+                MapLayer::Surface => biome,
+                _ => height_at(index).is_finite().then_some(biome).flatten(),
+            };
+            region.map_or(REGION_NONE, |region| region as u16)
+        })
+        .collect();
+    let count = if layer == MapLayer::Land {
+        1
+    } else {
+        meta.biomes.len()
+    };
+    let round = |value: f32| (value * 10.0).round() / 10.0;
+    let segments: Vec<_> =
+        crate::maps::smooth_border_segments(&regions, meta.width, meta.height, count)
+            .iter()
+            .map(|segment| {
+                segment.map(|point| {
+                    let world = crate::maps::contour_world(meta, point);
+                    [round(world[0]), round(world[1])]
+                })
+            })
+            .collect();
+    serde_json::to_vec(&segments).map_err(|e| e.to_string())
+}
+
 /// Bake one layer image from the imported rasters, mirroring the
 /// desktop biome/depth colours at browser-friendly resolution.
 /// Output row 0 is north so the page can draw it unflipped.
@@ -1138,7 +1294,7 @@ fn bake_png_with(
         || meta.height == 0
         || !meta.world_size.is_finite()
         || meta.world_size <= 0.0
-        || !matches!(mode, "biome" | "depth" | "neutral" | "borders")
+        || !matches!(mode, "biome" | "depth" | "neutral")
         || !IMAGE_SIDES.contains(&side)
     {
         return Err("Imported map geometry is invalid".into());
@@ -1225,14 +1381,6 @@ fn bake_png_with(
                 rgba[out..out + 4].copy_from_slice(&[6, 21, 33, 255]);
                 continue;
             };
-            if mode == "borders" {
-                let edge = (x + 1 < meta.width && region_at(index + 1) != Some(region))
-                    || (y + 1 < meta.height && region_at(index + meta.width) != Some(region));
-                if edge {
-                    rgba[out..out + 4].copy_from_slice(&[220, 238, 248, 200]);
-                }
-                continue;
-            }
             let colour = crate::map_screen::color(region);
             let [mut r, mut g, mut b, _] = colour.to_array();
             if mode == "depth" || mode == "neutral" {
@@ -1502,9 +1650,19 @@ fn route(data: &Data, path: &str, query: &str) -> Response {
             }
         }
         _ => {
-            // /api/layer/{id}/{biome|depth|borders}.png
+            // /api/layer/{id}/{biome|depth|neutral}.png and
+            // /api/layer/{id}/borders.json
             let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
             if parts.len() == 4 && parts[0] == "api" && parts[1] == "layer" {
+                if parts[3] == "borders.json"
+                    && let Some(layer) = MapLayer::from_id(parts[2])
+                    && layer.is_major()
+                {
+                    return match data.layer_borders(layer) {
+                        Ok(segments) => Response::ok_shared("application/json", segments),
+                        Err(_) => Response::internal_error(),
+                    };
+                }
                 let mode = parts[3].strip_suffix(".png").unwrap_or("");
                 let has = |key: &str| {
                     query
@@ -1529,7 +1687,7 @@ fn route(data: &Data, path: &str, query: &str) -> Response {
                 };
                 if let Some(layer) = MapLayer::from_id(parts[2])
                     && layer.is_major()
-                    && matches!(mode, "biome" | "depth" | "neutral" | "borders")
+                    && matches!(mode, "biome" | "depth" | "neutral")
                     && let Some(side) = side
                     && let Some(island) = island
                 {
@@ -2177,7 +2335,7 @@ mod tests {
     }
 
     #[test]
-    fn bake_png_flips_rows_and_marks_borders() {
+    fn bake_png_flips_rows_and_border_segments_follow_regions() {
         let meta = synthetic_meta();
         // Southern row biome 0, northern row biome 1.
         let mut biomes = vec![0u8; 16];
@@ -2207,7 +2365,7 @@ mod tests {
         let south = crate::map_screen::color(0).to_array();
         assert_eq!(&buffer[0..4], &north);
         assert_eq!(&buffer[48..52], &south);
-        // Depth mode and borders also bake; bad rasters are rejected.
+        // Depth modes also bake; bad rasters are rejected.
         assert!(
             bake_png(
                 &meta,
@@ -2232,18 +2390,17 @@ mod tests {
             )
             .is_ok()
         );
-        assert!(
-            bake_png(
-                &meta,
-                MapLayer::Surface,
-                "borders",
-                1024,
-                &biomes,
-                &depth,
-                None
-            )
-            .is_ok()
-        );
+        // Border segments are vectors in world coordinates along
+        // the biome boundary, not a baked raster.
+        let segments: Vec<[[f32; 2]; 2]> = serde_json::from_slice(
+            &border_segments_json(&meta, MapLayer::Surface, &biomes, &depth).unwrap(),
+        )
+        .unwrap();
+        assert!(!segments.is_empty());
+        assert!(segments.iter().flatten().all(|point| {
+            point[0] >= -2048.0 && point[0] <= 2048.0 && point[1] >= -2048.0 && point[1] <= 2048.0
+        }));
+        assert!(border_segments_json(&meta, MapLayer::Surface, &[0], &depth).is_err());
         assert!(bake_png(&meta, MapLayer::Surface, "biome", 1024, &[0], &depth, None).is_err());
     }
 
@@ -2344,6 +2501,7 @@ mod tests {
             .iter()
             .filter_map(|preset| preset["name"].as_str())
             .collect();
+        assert!(names.contains(&"Desktop New"));
         assert!(names.contains(&"Reference"));
         assert!(names.contains(&"No Shadows"));
         // The page must bust the browser image cache with the shared
@@ -2584,6 +2742,13 @@ mod tests {
         assert_eq!(payload["hazards"]["radiation"]["max_radius"], 20);
         assert_eq!(payload["treaders"]["paths"][0]["grazing_ranges"][0], 5);
         assert!(payload["aurora"]["polygons"].is_array());
+        assert_eq!(payload["grids"]["batch_size"], 160.0);
+        assert_eq!(payload["grids"]["chunk_size"], 128.0);
+        assert!(payload["grids"]["cave_batches"].is_array());
+        assert!(payload["grids"]["import_tiles"].is_null());
+        assert_eq!(payload["grids"]["optional_size"], 128.0);
+        assert!(payload["grids"]["height_slice_cells"].is_null());
+        assert!(payload["grids"]["world_edge_cells"].is_array());
         assert_eq!(payload["vehicle"]["width"], 2);
         assert_eq!(payload["lifepod"], true);
         assert_eq!(payload["scanner"]["upgrade_slots"], 4);

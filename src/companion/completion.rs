@@ -18,7 +18,7 @@ impl Dashboard {
         save: Option<&Value>,
         action: &mut Option<Action>,
     ) {
-        ui.horizontal_wrapped(|ui| {
+        crate::ui_polish::button_group(ui, |ui| {
             for group in [
                 "PDA Entries",
                 "Blueprints",

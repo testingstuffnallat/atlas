@@ -205,7 +205,18 @@ pub(crate) struct Atlas {
     pub(crate) placed: bool,
     pub(crate) spawn: bool,
     pub(crate) all_slots: bool,
-    pub(crate) grid: bool,
+    pub(crate) grids: crate::grids::MapGrids,
+    pub(crate) cave_batch_cells: Vec<crate::grids::CaveBatchCell>,
+    /// Import tile footprints, loaded lazily the first time the
+    /// Import Tile Grid is switched on. Outer None means not tried
+    /// yet; inner None means no usable tile index in this import.
+    pub(crate) import_tiles: Option<Option<Vec<crate::grids::ImportTile>>>,
+    /// Derived optional-grid cells, computed once on first use.
+    /// Outer None means not tried yet; inner None means the import
+    /// does not carry the data that grid needs.
+    pub(crate) height_slice_cells: Option<Option<Vec<crate::grids::DerivedGridCell>>>,
+    pub(crate) world_edge_cells: Option<Option<Vec<crate::grids::DerivedGridCell>>>,
+    pub(crate) spawn_density_cells: Option<Vec<crate::grids::DerivedGridCell>>,
     pub(crate) min_y: f32,
     pub(crate) max_y: f32,
     pub(crate) center: [f32; 2],
@@ -435,6 +446,7 @@ impl Atlas {
         let slots = slots(assets::bytes("slots.bin")).unwrap();
         let batch_list: Vec<CaveBatch> =
             serde_json::from_str(assets::text("cave-batches.json")).unwrap();
+        let cave_batch_cells = crate::grids::cave_batch_cells(&batch_list);
         let batches: BTreeMap<_, _> = batch_list.into_iter().map(|b| (b.batch, b.biome)).collect();
         let cave_intervals = maps::CaveIntervals::load();
         let mut maps = maps::load(ctx, &meta, &batches, &cave_intervals);
@@ -676,7 +688,12 @@ impl Atlas {
             placed: true,
             spawn: true,
             all_slots: false,
-            grid: false,
+            grids: crate::grids::MapGrids::default(),
+            cave_batch_cells,
+            import_tiles: None,
+            height_slice_cells: None,
+            world_edge_cells: None,
+            spawn_density_cells: None,
             min_y: -10000.0,
             max_y: 10000.0,
             center: [0.0, 0.0],
@@ -1089,6 +1106,48 @@ impl Atlas {
     pub(crate) fn select_biome(&mut self, ctx: &egui::Context, region: Option<usize>) {
         self.selected_biome = region;
         self.highlight = self.highlight_texture(ctx, region, 55);
+    }
+
+    /// Imported detail tile footprints for the Import Tile Grid,
+    /// loaded once on first use. None when this import has no
+    /// usable tile index.
+    pub(crate) fn import_tiles(&mut self) -> Option<&[crate::grids::ImportTile]> {
+        if self.import_tiles.is_none() {
+            let path = self.map_data_root.join("mesh3d/index.json");
+            self.import_tiles = Some(
+                std::fs::read(path)
+                    .ok()
+                    .and_then(|bytes| crate::grids::parse_import_tiles(&bytes)),
+            );
+        }
+        self.import_tiles.as_ref().and_then(Option::as_deref)
+    }
+
+    pub(crate) fn height_slice_cells(&mut self) -> Option<&[crate::grids::DerivedGridCell]> {
+        if self.height_slice_cells.is_none() {
+            self.height_slice_cells = Some(crate::grids::height_slice_cells(
+                &self.meta,
+                &self.map_biomes,
+                &self.maps[MapLayer::Surface.index()].heights,
+            ));
+        }
+        self.height_slice_cells.as_ref().and_then(Option::as_deref)
+    }
+
+    pub(crate) fn world_edge_cells(&mut self) -> Option<&[crate::grids::DerivedGridCell]> {
+        if self.world_edge_cells.is_none() {
+            self.world_edge_cells =
+                Some(crate::grids::world_edge_cells(&self.meta, &self.map_biomes));
+        }
+        self.world_edge_cells.as_ref().and_then(Option::as_deref)
+    }
+
+    pub(crate) fn spawn_density_cells(&mut self) -> &[crate::grids::DerivedGridCell] {
+        if self.spawn_density_cells.is_none() {
+            self.spawn_density_cells =
+                Some(crate::grids::spawn_density_cells(&self.meta, &self.slots));
+        }
+        self.spawn_density_cells.as_deref().unwrap_or_default()
     }
 
     /// Biome border segments for the current Smooth Edges setting.

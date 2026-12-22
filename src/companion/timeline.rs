@@ -753,7 +753,7 @@ impl Dashboard {
             );
             return;
         }
-        ui.horizontal_wrapped(|ui| {
+        crate::ui_polish::button_group(ui, |ui| {
             for (key, name) in [
                 ("", "All"),
                 ("Radio", "Radio"),

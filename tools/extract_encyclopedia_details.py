@@ -199,6 +199,25 @@ def acquisition_routes(text, enum):
     return routes
 
 
+def event_acquisition_description(event):
+    """Describe an encyclopedia grant without dropping its actual conditions.
+
+    Event triggers such as "Serialized story condition:" are headings for the
+    condition list, not the condition itself. Keep that context, then append
+    every recovered condition so compound prerequisites and delays remain
+    visible in Encyclopedia acquisition details.
+    """
+    trigger = str(event.get("trigger", "")).strip()
+    conditions = [
+        str(condition).strip()
+        for condition in event.get("conditions", [])
+        if str(condition).strip()
+    ]
+    if trigger and conditions:
+        return trigger + " " + "; ".join(conditions)
+    return trigger or "; ".join(conditions) or event["title"]
+
+
 def read(path, default):
     return (
         json.loads(path.read_text(encoding="utf-8-sig"))
@@ -395,11 +414,7 @@ def build(
                     )
             match = re.fullmatch(r"Add encyclopedia entry (.+)\.", effect)
             if match and match[1] in entries:
-                description = (
-                    event.get("trigger", "")
-                    or "; ".join(event.get("conditions", []))
-                    or event["title"]
-                )
+                description = event_acquisition_description(event)
                 entries[match[1]]["acquisition"].append(
                     {
                         "method": event.get("category", "Story"),

@@ -38,6 +38,8 @@ struct Event {
     source: String,
     #[serde(default)]
     code: String,
+    #[serde(default)]
+    placeholder: bool,
 }
 
 pub struct Events {
@@ -47,6 +49,7 @@ pub struct Events {
     document: Option<Document>,
     error: Option<String>,
     search: String,
+    show_only_unused: bool,
     selected: Option<usize>,
     closed: HashSet<String>,
     player: crate::audio::Player,
@@ -69,6 +72,7 @@ impl Events {
             document: None,
             error: None,
             search: String::new(),
+            show_only_unused: false,
             selected: None,
             closed: HashSet::new(),
             player: Default::default(),
@@ -87,6 +91,9 @@ impl Events {
     }
     pub fn invalidate(&mut self) {
         self.loaded = false;
+    }
+    pub(crate) fn clear_show_only_unused(&mut self) {
+        self.show_only_unused = false;
     }
     pub fn select_entry(&mut self, id: &str) -> bool {
         self.ensure_loaded();
@@ -141,7 +148,10 @@ impl Events {
         }
     }
     /// Returns true when the user requests extraction from their installation.
-    pub fn ui(&mut self, ctx: &egui::Context) -> bool {
+    pub fn ui(&mut self, ctx: &egui::Context, show_only_unused_enabled: bool) -> bool {
+        if !show_only_unused_enabled {
+            self.clear_show_only_unused();
+        }
         self.ensure_loaded();
         let Some(document) = &self.document else {
             let mut import = false;
@@ -155,7 +165,19 @@ impl Events {
         };
         let mut import = false;
         let query = crate::ui_polish::normalised_query(&self.search);
-        let groups = matching_groups(&document.events, &query);
+        if self.show_only_unused
+            && self.selected.is_some_and(|index| {
+                document
+                    .events
+                    .get(index)
+                    .is_none_or(|event| !event_is_unused(event))
+            })
+        {
+            self.selected = None;
+            self.player.stop();
+            self.playing_entry = None;
+        }
+        let groups = matching_groups(&document.events, &query, self.show_only_unused);
         egui::SidePanel::left("events_sidebar")
             .default_width(crate::ui_polish::LIST_SIDEBAR.default)
             .width_range(crate::ui_polish::LIST_SIDEBAR.range())
@@ -186,6 +208,12 @@ impl Events {
                     &mut self.search,
                     "Search events, messages or triggers…",
                 );
+                if show_only_unused_enabled {
+                    ui.checkbox(&mut self.show_only_unused, "Show Only Unused")
+                        .on_hover_text(
+                            "Show placeholder events only, instead of the full event list.",
+                        );
+                }
                 ui.weak(format!(
                     "{} matching events",
                     groups.values().map(Vec::len).sum::<usize>()
@@ -585,24 +613,32 @@ fn duration(seconds: f64) -> String {
     crate::format::duration_seconds(seconds)
 }
 // Filter first, then group matches so a search never leaves empty category headings.
-fn matching_groups(events: &[Event], query: &str) -> BTreeMap<String, Vec<usize>> {
+fn event_is_unused(event: &Event) -> bool {
+    event.placeholder || event.title.trim_end().ends_with("(Placeholder)")
+}
+fn matching_groups(
+    events: &[Event],
+    query: &str,
+    only_unused: bool,
+) -> BTreeMap<String, Vec<usize>> {
     let mut groups = BTreeMap::<String, Vec<usize>>::new();
     for (index, event) in events.iter().enumerate() {
-        let matches = query.is_empty()
-            || [
-                &event.id,
-                &event.title,
-                &event.category,
-                &event.message,
-                &event.trigger,
-            ]
-            .iter()
-            .any(|text| text.to_lowercase().contains(query))
-            || event
-                .conditions
+        let matches = (!only_unused || event_is_unused(event))
+            && (query.is_empty()
+                || [
+                    &event.id,
+                    &event.title,
+                    &event.category,
+                    &event.message,
+                    &event.trigger,
+                ]
                 .iter()
-                .chain(event.effects.iter())
-                .any(|text| text.to_lowercase().contains(query));
+                .any(|text| text.to_lowercase().contains(query))
+                || event
+                    .conditions
+                    .iter()
+                    .chain(event.effects.iter())
+                    .any(|text| text.to_lowercase().contains(query)));
         if matches {
             groups
                 .entry(event.category.clone())
@@ -660,7 +696,7 @@ fn load_document(data_dir: &Path) -> Result<Document, String> {
 mod tests {
     use super::*;
     fn sample() -> Document {
-        serde_json::from_str(r#"{"schema_version":1,"events":[{"id":"signal","title":"Arrival","category":"Radio","message":"A transmission","trigger":"Reach goal-a","conditions":["Have a receiver"],"effects":["Unlock destination"]},{"id":"timer","title":"Countdown","category":"Story","trigger":"Complete signal","delay_seconds":120}]}"#).unwrap()
+        serde_json::from_str(r#"{"schema_version":1,"events":[{"id":"signal","title":"Arrival","category":"Radio","message":"A transmission","trigger":"Reach goal-a","conditions":["Have a receiver"],"effects":["Unlock destination"]},{"id":"timer","title":"Countdown","category":"Story","trigger":"Complete signal","delay_seconds":120},{"id":"placeholder","title":"Test Radio (Placeholder)","category":"Story","placeholder":true}]}"#).unwrap()
     }
     #[test]
     fn event_list_titles_share_a_left_edge_in_full_width_rows() {
@@ -730,7 +766,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    app.ui(ctx);
+                    app.ui(ctx, false);
                 },
             );
             let detail_x = output
@@ -776,7 +812,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    app.ui(ctx);
+                    app.ui(ctx, false);
                 },
             );
             output
@@ -860,7 +896,7 @@ mod tests {
         ));
         let ctx = egui::Context::default();
         let output = ctx.run(Default::default(), |ctx| {
-            app.ui(ctx);
+            app.ui(ctx, false);
         });
         let labels = output
             .shapes
@@ -922,7 +958,7 @@ mod tests {
                 ..Default::default()
             },
             |ctx| {
-                app.ui(ctx);
+                app.ui(ctx, false);
             },
         );
         assert!(output.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text) if text.galley.job.text == "Aurora explosion")));
@@ -934,7 +970,7 @@ mod tests {
         app.selected = Some(0);
         let ctx = egui::Context::default();
         let output = ctx.run(Default::default(), |ctx| {
-            app.ui(ctx);
+            app.ui(ctx, false);
         });
         for shape in output.shapes {
             if let egui::Shape::Text(text) = shape.shape {
@@ -948,14 +984,18 @@ mod tests {
         let doc = sample();
         for query in ["receiver", "destination", "transmission", "goal-a"] {
             assert_eq!(
-                matching_groups(&doc.events, query).get("Radio"),
+                matching_groups(&doc.events, query, false).get("Radio"),
                 Some(&vec![0])
             );
         }
-        assert!(matching_groups(&doc.events, "unavailable").is_empty());
+        assert!(matching_groups(&doc.events, "unavailable", false).is_empty());
         assert_eq!(
-            matching_groups(&doc.events, "story").get("Story"),
-            Some(&vec![1])
+            matching_groups(&doc.events, "story", false).get("Story"),
+            Some(&vec![1, 2])
+        );
+        assert_eq!(
+            matching_groups(&doc.events, "", true).get("Story"),
+            Some(&vec![2])
         );
     }
     #[test]
@@ -978,20 +1018,20 @@ mod tests {
         };
         let mut view = Events::new(std::env::temp_dir().join("atlas-nonexistent-events-test"));
         let _ = ctx.run(input(), |ctx| {
-            assert!(!view.ui(ctx));
+            assert!(!view.ui(ctx, false));
         });
         view.document = Some(sample());
         view.error = None;
         view.selected = Some(0);
         let output = ctx.run(input(), |ctx| {
-            assert!(!view.ui(ctx));
+            assert!(!view.ui(ctx, false));
         });
         assert!(output.shapes.iter().any(|shape| {
             matches!(&shape.shape, egui::epaint::Shape::Text(text) if text.galley.text().contains("A transmission"))
         }), "Selected message must be visible in the event details");
         view.search = "not present".into();
         let _ = ctx.run(input(), |ctx| {
-            assert!(!view.ui(ctx));
+            assert!(!view.ui(ctx, false));
         });
     }
     #[test]

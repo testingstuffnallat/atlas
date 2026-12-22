@@ -279,7 +279,7 @@ pub fn panel(ui: &mut egui::Ui, root: &Path, busy: bool) -> Option<Request> {
             .ctx()
             .data_mut(|data| data.get_temp::<String>(part_id))
             .unwrap_or_else(|| "all".into());
-        ui.horizontal_wrapped(|ui| {
+        crate::ui_polish::button_group(ui, |ui| {
             egui::ComboBox::from_id_salt("map_import_global_part")
                 .selected_text(match part.as_str() {
                     "mesh" => "Mesh",
