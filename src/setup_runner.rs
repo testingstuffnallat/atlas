@@ -563,12 +563,64 @@ fn bootstrap_path(value: &serde_json::Value, field: &str) -> Result<Option<Strin
     }
 }
 
+fn executable_regular_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// The app-private environment bootstrap creates at
+/// `<tools>/python-env`. On Unix its `bin/python` is normally a
+/// symlink to the base system interpreter, so canonicalising the
+/// interpreter would erase the very location that makes it Atlas's
+/// environment (and executing the canonical target directly would
+/// lose the venv's packages). Trust therefore comes from the exact
+/// link location: resolve only the parent directory, require it to
+/// be the canonical venv `bin`/`Scripts` directory, require a real
+/// `pyvenv.cfg`, and require the final target to be a regular
+/// executable. A symlink elsewhere under tools gets no exception.
+fn app_private_venv_python(path: &Path, tools: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Some(file_name) = path.file_name() else {
+        return false;
+    };
+    let Ok(parent) = parent.canonicalize() else {
+        return false;
+    };
+    let located = parent.join(file_name);
+    let venv = tools.join("python-env");
+    if located != venv.join("bin/python") && located != venv.join("Scripts/python.exe") {
+        return false;
+    }
+    let marker = venv.join("pyvenv.cfg");
+    std::fs::symlink_metadata(&marker)
+        .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+        && executable_regular_file(path)
+}
+
 /// Validate bootstrap's ready event before Atlas executes the Python
 /// it names or hands its config to the importer. The config must be a
 /// small, real file under the Atlas tools directory; the interpreter
-/// must be the one the user configured, a bare system name, or live
-/// under the Atlas tools/resource roots. Other tool paths must at
-/// least exist with the expected kind.
+/// must be the one the user configured, a bare system name, live
+/// under the Atlas tools/resource roots, or be the exact app-private
+/// venv interpreter described above. Other tool paths must at least
+/// exist with the expected kind: system dotnet, checkout SchemaProbe
+/// and rasterizers, and data-tools AssetStudio/TerrainProbe are all
+/// legitimate source-build locations.
 pub(super) fn validate_bootstrap_ready(
     ready: &serde_json::Value,
     home: &Path,
@@ -609,6 +661,22 @@ pub(super) fn validate_bootstrap_ready(
     if object.len() > 32 {
         return Err("Tool setup config has too many fields.".into());
     }
+    // Bootstrap emits the ready event from the same values it writes
+    // to the config the importer reads. Require them to agree for
+    // every tool path, so the log cannot name one set of tools while
+    // the importer executes another.
+    for field in [
+        "assetstudio",
+        "schema_probe",
+        "terrain_probe",
+        "rasterizers",
+        "dotnet",
+        "platform",
+    ] {
+        if bootstrap_path(ready, field)? != bootstrap_path(&config_json, field)? {
+            return Err(format!("Tool setup returned inconsistent {field} paths."));
+        }
+    }
     for (field, directory) in [
         ("assetstudio", false),
         ("schema_probe", false),
@@ -625,21 +693,24 @@ pub(super) fn validate_bootstrap_ready(
     if let Some(dotnet) = bootstrap_path(&config_json, "dotnet")?
         && dotnet != "dotnet"
         && dotnet != "dotnet.exe"
-        && !Path::new(&dotnet).is_file()
+        && !executable_regular_file(Path::new(&dotnet))
     {
         return Err("Tool setup returned a missing dotnet path.".into());
     }
-    let python = bootstrap_path(ready, "python")?
-        .or(bootstrap_path(&config_json, "python")?)
-        .unwrap_or_else(|| configured_python.to_owned());
-    if let Some(config_python) = bootstrap_path(&config_json, "python")?
-        && config_python != python
+    let ready_python = bootstrap_path(ready, "python")?;
+    let config_python = bootstrap_path(&config_json, "python")?;
+    if let (Some(ready_python), Some(config_python)) = (&ready_python, &config_python)
+        && ready_python != config_python
     {
         return Err("Tool setup returned inconsistent Python paths.".into());
     }
+    let python = ready_python
+        .clone()
+        .or_else(|| config_python.clone())
+        .unwrap_or_else(|| configured_python.to_owned());
     if !matches!(python.as_str(), "python" | "python3" | "python.exe") {
         let path = Path::new(&python);
-        if !path.is_file() {
+        if !executable_regular_file(path) {
             return Err("Tool setup returned a missing Python interpreter.".into());
         }
         let canonical = path
@@ -648,11 +719,19 @@ pub(super) fn validate_bootstrap_ready(
         let configured = Path::new(configured_python)
             .canonicalize()
             .ok()
-            .filter(|_| Path::new(configured_python).is_file());
+            .filter(|_| executable_regular_file(Path::new(configured_python)));
         let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        // The venv exception needs the ready event and the config
+        // the importer will read to name the same interpreter;
+        // either one alone is not enough to trust a symlink whose
+        // target lives outside Atlas.
+        let venv = ready_python.as_deref() == Some(python.as_str())
+            && config_python.as_deref() == Some(python.as_str())
+            && app_private_venv_python(path, &tools);
         if !canonical.starts_with(&tools)
             && !canonical.starts_with(&root)
             && configured.as_ref() != Some(&canonical)
+            && !venv
         {
             return Err(
                 "Tool setup returned a Python interpreter outside the configured and Atlas locations."

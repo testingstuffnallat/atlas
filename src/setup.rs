@@ -1894,6 +1894,160 @@ mod tests {
         assert!(validate_bootstrap_ready(&ready, &home, &home, "python3").is_err());
         std::fs::remove_dir_all(home).unwrap();
     }
+    #[cfg(unix)]
+    #[test]
+    fn bootstrap_ready_accepts_only_the_app_private_venv_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!(
+            "atlas-bootstrap-venv-validation-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("atlas-data");
+        let tools = home.join("tools");
+        let venv = tools.join("python-env");
+        std::fs::create_dir_all(venv.join("bin")).unwrap();
+        std::fs::write(venv.join("pyvenv.cfg"), "home = /outside\n").unwrap();
+        // The base interpreter lives outside Atlas, exactly as a
+        // macOS venv's bin/python symlink target does.
+        let outside = base.join("system-python");
+        std::fs::write(&outside, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let venv_python = venv.join("bin/python");
+        std::os::unix::fs::symlink(&outside, &venv_python).unwrap();
+        let config = tools.join("tool-config.json");
+        let write_config = |python: &Path| {
+            std::fs::write(&config, serde_json::json!({ "python": python }).to_string()).unwrap();
+        };
+        let ready_for = |python: &Path| {
+            serde_json::json!({
+                "event": "ready",
+                "config_path": config,
+                "python": python,
+            })
+        };
+
+        // Ready and config agree on the exact venv interpreter:
+        // accepted, and returned as the venv path itself so the
+        // venv's packages stay visible.
+        write_config(&venv_python);
+        let (_, python) = validate_bootstrap_ready(
+            &ready_for(&venv_python),
+            &home,
+            &base.join("checkout"),
+            "python3",
+        )
+        .unwrap();
+        assert_eq!(Path::new(&python), venv_python);
+
+        // The same outside interpreter named directly is foreign.
+        write_config(&outside);
+        assert!(
+            validate_bootstrap_ready(
+                &ready_for(&outside),
+                &home,
+                &base.join("checkout"),
+                "python3"
+            )
+            .is_err()
+        );
+
+        // A symlink elsewhere under tools gets no exception.
+        let stray = tools.join("python");
+        std::os::unix::fs::symlink(&outside, &stray).unwrap();
+        write_config(&stray);
+        assert!(
+            validate_bootstrap_ready(&ready_for(&stray), &home, &base.join("checkout"), "python3")
+                .is_err()
+        );
+
+        // Ready/config disagreement cannot borrow the exception.
+        write_config(&outside);
+        assert!(
+            validate_bootstrap_ready(
+                &ready_for(&venv_python),
+                &home,
+                &base.join("checkout"),
+                "python3"
+            )
+            .is_err()
+        );
+        // Nor can a ready-only venv path with no config entry.
+        std::fs::write(&config, "{}").unwrap();
+        assert!(
+            validate_bootstrap_ready(
+                &ready_for(&venv_python),
+                &home,
+                &base.join("checkout"),
+                "python3"
+            )
+            .is_err()
+        );
+
+        // A venv link to a non-executable regular file is missing.
+        let plain = base.join("plain-file");
+        std::fs::write(&plain, "not executable").unwrap();
+        std::fs::remove_file(&venv_python).unwrap();
+        std::os::unix::fs::symlink(&plain, &venv_python).unwrap();
+        write_config(&venv_python);
+        assert!(
+            validate_bootstrap_ready(
+                &ready_for(&venv_python),
+                &home,
+                &base.join("checkout"),
+                "python3"
+            )
+            .is_err()
+        );
+        std::fs::remove_dir_all(base).unwrap();
+    }
+    #[cfg(unix)]
+    #[test]
+    fn bootstrap_ready_accepts_mac_source_layout_and_requires_tool_agreement() {
+        use std::os::unix::fs::PermissionsExt;
+        let base =
+            std::env::temp_dir().join(format!("atlas-bootstrap-mac-layout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("atlas-data");
+        let tools = home.join("tools");
+        let root = base.join("atlas");
+        let assetstudio =
+            tools.join("assetstudio-0.19.0/AssetStudioModCLI_net8_portable/AssetStudioModCLI.dll");
+        let terrain_probe = tools.join("terrain-probe/TerrainProbe.dll");
+        let schema_probe = root.join("importer/SchemaProbe/published/SchemaProbe.dll");
+        let rasterizers = root.join("bin");
+        let dotnet = base.join("system/dotnet/dotnet");
+        for file in [&assetstudio, &terrain_probe, &schema_probe, &dotnet] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "tool").unwrap();
+        }
+        std::fs::set_permissions(&dotnet, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir_all(&rasterizers).unwrap();
+        let values = serde_json::json!({
+            "terrain_probe": terrain_probe,
+            "assetstudio": assetstudio,
+            "dotnet": dotnet,
+            "python": "python3",
+            "rasterizers": rasterizers,
+            "schema_probe": schema_probe,
+            "platform": "osx-arm64",
+        });
+        let config = tools.join("tool-config.json");
+        std::fs::write(&config, values.to_string()).unwrap();
+        let mut ready = values.clone();
+        ready["event"] = "ready".into();
+        ready["config_path"] = serde_json::json!(config);
+        assert!(validate_bootstrap_ready(&ready, &home, &root, "python3").is_ok());
+
+        // The ready event cannot name different tools from the
+        // config handed to the importer.
+        let other_dotnet = base.join("system/other-dotnet");
+        std::fs::write(&other_dotnet, "tool").unwrap();
+        std::fs::set_permissions(&other_dotnet, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ready["dotnet"] = serde_json::json!(other_dotnet);
+        assert!(validate_bootstrap_ready(&ready, &home, &root, "python3").is_err());
+        std::fs::remove_dir_all(base).unwrap();
+    }
     #[test]
     fn separate_application_directory_never_uses_original_atlas_name() {
         assert!(
