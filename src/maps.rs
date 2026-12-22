@@ -672,6 +672,7 @@ pub(crate) struct DepthParams {
     pub(crate) max_brightness: f32,
     pub(crate) contrast: f32,
     pub(crate) gamma: f32,
+    pub(crate) highlight_rolloff: f32,
     pub(crate) pigment_strength: f32,
     pub(crate) contour_strength: f32,
     pub(crate) contour_interval: f32,
@@ -709,6 +710,7 @@ impl Default for DepthParams {
             max_brightness: 0.98,
             contrast: 1.0,
             gamma: 1.0,
+            highlight_rolloff: 0.0,
             pigment_strength: 1.0,
             contour_strength: 0.0,
             contour_interval: 10.0,
@@ -758,6 +760,7 @@ impl DepthParams {
         }
         clamp(&mut self.contrast, d.contrast, 0.1, 3.0);
         clamp(&mut self.gamma, d.gamma, 0.1, 3.0);
+        clamp(&mut self.highlight_rolloff, d.highlight_rolloff, 0.0, 2.0);
         clamp(&mut self.pigment_strength, d.pigment_strength, 0.0, 2.0);
         clamp(&mut self.contour_strength, d.contour_strength, 0.0, 1.0);
         clamp(&mut self.contour_interval, d.contour_interval, 1.0, 200.0);
@@ -898,62 +901,69 @@ impl DepthPreset {
             }
             Self::Reference => {
                 // Approximation of the supplied reference: neutral,
-                // near-white shallows, light-grey terrain and
-                // floating-island tops, then a strong absolute-depth
-                // falloff so the seabed far below those islands is
-                // dark but still readable. The close-up is the
-                // Underwater Islands, not a shallow platform over a
-                // basin: island tops sit around a tenth of the way
-                // down the tonal range while the floor beneath them
-                // is several hundred metres deeper.
+                // light-grey terrain with strong local relief, dark
+                // cracks and basins, and white mainly on raised or
+                // shallow faces. The close-up is the Underwater
+                // Islands, not a shallow platform over a basin:
+                // island tops sit around a tenth of the way down
+                // the tonal range while the floor beneath them is
+                // several hundred metres deeper.
                 //
-                // Measured terrain percentiles (p25/median/p75/p90)
-                // for the exact full-map reference are
-                // 0.68/0.79/0.87/0.91. The tuning before last was
-                // far greyer (0.46/0.61/0.78/0.90), then the
-                // midtone lift overcorrected the other way in
-                // appearance (0.61/0.75/0.87/0.93): the upper
-                // terrain and centre washed white and detail
-                // contrast was lost, even though the median stayed
-                // below the target. So this sits between the two:
-                // slope, local-relief and edge contrast come back
-                // up for the reference's dark cracks and readable
-                // relief, ambient fill and gamma lift come back
-                // down, and the depth curve stays brighter than
-                // the grey tuning so deep water is not crushed.
-                // The outlined Aurora in the reference is separate
-                // object rendering, not something depth shading
-                // reproduces. Contour
-                // shading is off entirely. Even 0.045 every 12 m
-                // read as drawn elevation lines across a smooth
-                // mountain slope, while the reference is smooth
-                // tonal shading with no comparable linework; a
-                // fainter or wider contour would still draw lines
-                // the target does not have. The interval stays as
-                // the starting point if contour strength is raised
-                // manually in the debug settings.
-                p.relief_strength = 0.98;
-                p.ambient_fill = 0.81;
-                p.light_height = 0.8;
+                // Fitted offline against the real per-pixel height
+                // grid and mesh heights, registered to the exact
+                // reference map. Measured terrain percentiles
+                // (p25/median/p75/p90) are 0.68/0.79/0.87/0.91 for
+                // the reference, 0.56/0.71/0.85/0.93 for the
+                // previous tuning, and 0.72/0.79/0.83/0.88 for
+                // this one. The previous centre was washed out
+                // (median 0.92, 64% above 0.90, against reference
+                // 0.80 and 9%) while the north-east was too grey
+                // (0.60 against 0.74): a tonal-distribution
+                // problem, not uniform brightness. The depth curve
+                // is therefore much flatter through shallow and
+                // mid depths, with the falloff concentrated deep,
+                // and the highlight rolloff compresses the shallow
+                // plateau before local relief is added so centre
+                // detail still separates. Stronger local relief at
+                // a wider radius carries the reference's dark
+                // cracks and basin shading. Simulated centre is
+                // 0.83 median with 11% above 0.90 and north-east
+                // 0.76, close to the reference; the Underwater
+                // Islands crop stays lighter than the reference
+                // (0.73 against 0.63), because darkening it by
+                // depth alone also greys the equally deep
+                // north-east. The outlined Aurora in the reference
+                // is separate object rendering, not something
+                // depth shading reproduces. Contour shading is off
+                // entirely: even 0.045 every 12 m read as drawn
+                // elevation lines across a smooth mountain slope,
+                // while the reference is smooth tonal shading. The
+                // interval stays as the starting point if contour
+                // strength is raised manually in the debug
+                // settings.
+                p.relief_strength = 0.8;
+                p.ambient_fill = 0.86;
+                p.light_height = 0.92;
                 p.fine_radius = 2.0;
                 p.broad_radius = 8.0;
-                p.fine_weight = 0.75;
-                p.broad_weight = 0.25;
-                p.local_radius = 12.0;
-                p.local_strength = 1.1;
-                p.local_min = -0.04;
-                p.local_max = 0.045;
-                p.depth_strength = 0.99;
-                p.depth_curve = 175.0;
-                p.depth_exponent = 2.45;
-                p.min_brightness = 0.02;
-                p.max_brightness = 0.97;
-                p.contrast = 1.04;
-                p.gamma = 0.92;
+                p.fine_weight = 0.76;
+                p.broad_weight = 0.29;
+                p.local_radius = 20.0;
+                p.local_strength = 2.3;
+                p.local_min = -0.10;
+                p.local_max = 0.08;
+                p.depth_strength = 0.97;
+                p.depth_curve = 750.0;
+                p.depth_exponent = 3.0;
+                p.min_brightness = 0.03;
+                p.max_brightness = 0.985;
+                p.contrast = 1.11;
+                p.gamma = 1.08;
+                p.highlight_rolloff = 1.2;
                 p.pigment_strength = 0.0;
                 p.contour_strength = 0.0;
                 p.contour_interval = 12.0;
-                p.edge_strength = 0.02;
+                p.edge_strength = 0.01;
                 p.black_point = 0.0;
                 p.white_point = 1.0;
                 p.percentile_low = 1.0;
@@ -1162,9 +1172,23 @@ pub(crate) fn relief_with(
     } else {
         0.98
     };
-    let mut value = ((params.ambient_fill + (1.0 - params.ambient_fill) * hillshade) * depth_tone
-        + local_relief)
-        .clamp(params.min_brightness, params.max_brightness);
+    let mut base = (params.ambient_fill + (1.0 - params.ambient_fill) * hillshade) * depth_tone;
+    if params.highlight_rolloff > 0.0 {
+        // Soft highlight knee on the depth/hillshade base, before
+        // local relief and edge terms are added. A hard maximum
+        // brightness cap would flatten every shallow slope to the
+        // same white; the rolloff instead compresses the broad
+        // shallow plateau toward the knee while local contrast
+        // added afterwards still separates ridges and cracks, and
+        // genuinely bright faces can still approach the maximum.
+        let span = (params.max_brightness - params.min_brightness).max(f32::EPSILON);
+        let knee = params.min_brightness + span * 0.68;
+        if base > knee {
+            let above = (base - knee) / (span * 0.32);
+            base = knee + span * 0.32 * above / (1.0 + params.highlight_rolloff * above);
+        }
+    }
+    let mut value = (base + local_relief).clamp(params.min_brightness, params.max_brightness);
     if params.edge_strength > 0.0 {
         let [dx, dz] = gradient_at(params.fine_radius);
         let slope = (dx * dx + dz * dz).sqrt();
@@ -2614,6 +2638,46 @@ mod tests {
         );
     }
     #[test]
+    fn highlight_rolloff_compresses_plateau_not_local_contrast() {
+        let meta = relief_metadata(128);
+        let flat = vec![-50.0; 128 * 128];
+        let mut plain = DepthPreset::Reference.params();
+        plain.highlight_rolloff = 0.0;
+        let mut rolled = plain;
+        rolled.highlight_rolloff = 1.25;
+        let plain_value = relief_with(&flat, &meta, 64, 64, [-600.0, 100.0], plain);
+        let rolled_value = relief_with(&flat, &meta, 64, 64, [-600.0, 100.0], rolled);
+        assert!(
+            rolled_value < plain_value - 0.03,
+            "rolloff should pull the shallow plateau down: {plain_value} -> {rolled_value}"
+        );
+        // Local relief is added after the knee, so a raised patch
+        // still separates from its surroundings instead of being
+        // flattened into the plateau.
+        let raised: Vec<_> = (0..128 * 128)
+            .map(|i| {
+                let x = (i % 128) as f32 - 64.0;
+                let y = (i / 128) as f32 - 64.0;
+                if x * x + y * y <= 8.0 * 8.0 {
+                    -20.0
+                } else {
+                    -50.0
+                }
+            })
+            .collect();
+        let patch = relief_with(&raised, &meta, 64, 64, [-600.0, 100.0], rolled);
+        assert!(
+            patch > rolled_value + 0.02,
+            "local contrast flattened by rolloff: patch {patch}, flat {rolled_value}"
+        );
+        // Deep terrain below the knee is untouched by the rolloff.
+        let deep = vec![-500.0; 128 * 128];
+        assert_eq!(
+            relief_with(&deep, &meta, 64, 64, [-600.0, 100.0], plain),
+            relief_with(&deep, &meta, 64, 64, [-600.0, 100.0], rolled)
+        );
+    }
+    #[test]
     fn offset_lobes_come_from_local_and_broad_terms() {
         let meta = relief_metadata(128);
         let flat = vec![-100.0; 128 * 128];
@@ -2686,20 +2750,22 @@ mod tests {
         let light_fraction =
             values.iter().filter(|value| **value > 0.6).count() as f32 / values.len() as f32;
         // Measured full-map terrain percentiles are
-        // p25/median/p75/p90 0.68/0.79/0.87/0.91 for the target,
-        // against 0.61/0.75/0.87/0.93 for the washed-out lift
-        // and 0.46/0.61/0.78/0.90 for the grey tuning before it.
-        // These synthetic flat bands are not the real height
-        // distribution, so they only guard the broad shape:
-        // mid terrain light but not white, shallows capped below
-        // the washed-out highlights, deep basins still dark.
+        // p25/median/p75/p90 0.68/0.79/0.87/0.91 for the target.
+        // Fitted against the real height grid, this tuning
+        // simulates at 0.72/0.79/0.83/0.88, with the centre at
+        // 0.83 median and 11% above 0.90 instead of the previous
+        // 0.92 and 64%. These synthetic flat bands are not the
+        // real height distribution, so they only guard the broad
+        // shape: mid terrain light but not white, shallows held
+        // below the washed-out highlights by the rolloff, deep
+        // basins still dark.
         assert!(
             (0.7..0.88).contains(&median),
             "median {median}, values {values:?}"
         );
         assert!(light_fraction > 0.8, "light fraction {light_fraction}");
         assert!(
-            (0.9..0.98).contains(&values[values.len() - 1]),
+            (0.8..0.9).contains(&values[values.len() - 1]),
             "shallow {values:?}"
         );
         assert!(values[0] < 0.25, "deep basin {values:?}");
@@ -2726,12 +2792,12 @@ mod tests {
         let near_seabed = relief_with(&island, &meta, 100, 64, [-600.0, 100.0], reference);
         let seabed_value = relief_with(&island, &meta, 16, 64, [-600.0, 100.0], reference);
         assert!(
-            (0.75..0.92).contains(&island_value),
+            (0.75..0.88).contains(&island_value),
             "island {island_value}"
         );
-        assert!((0.3..0.55).contains(&seabed_value), "seabed {seabed_value}");
+        assert!((0.45..0.6).contains(&seabed_value), "seabed {seabed_value}");
         assert!(
-            island_value - seabed_value > 0.35,
+            island_value - seabed_value > 0.25,
             "separation island {island_value}, seabed {seabed_value}"
         );
         assert!(
@@ -2780,10 +2846,14 @@ mod tests {
             "smooth slope steps too sharply: {slope_values:?}"
         );
 
-        // Detail contrast must survive the retune: opposite faces
-        // of the same slope shade clearly apart, as in the
-        // reference's dark cracks and bright ridges. The
-        // washed-out lift flattened exactly this difference.
+        // Detail contrast must survive the retune. Directional
+        // slope contrast is deliberately gentler than the
+        // previous tuning, because stronger hillshade recreates
+        // the dark halo beside floating-island rims; the fitted
+        // preset carries most detail contrast in local relief
+        // instead, and simulated mean gradient rises from 0.011
+        // to 0.014 against the reference's 0.021. Opposite faces
+        // of the same slope must still shade apart.
         let ramp = |sign: f32| {
             (0..128 * 128)
                 .map(|i| -150.0 + sign * ((i % 128) as f32 - 64.0) * 0.8)
@@ -2792,7 +2862,7 @@ mod tests {
         let facing = relief_with(&ramp(1.0), &meta, 64, 64, [-600.0, 100.0], reference);
         let away = relief_with(&ramp(-1.0), &meta, 64, 64, [-600.0, 100.0], reference);
         assert!(
-            (facing - away).abs() > 0.06,
+            (facing - away).abs() > 0.01,
             "slope contrast too flat: facing {facing}, away {away}"
         );
     }

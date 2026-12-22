@@ -1731,6 +1731,12 @@ impl DistributionApp {
                     slider(ui, "Gamma", &mut params.gamma, 0.1..=3.0);
                     slider(
                         ui,
+                        "Highlight Rolloff",
+                        &mut params.highlight_rolloff,
+                        0.0..=2.0,
+                    );
+                    slider(
+                        ui,
                         "Pigment Strength",
                         &mut params.pigment_strength,
                         0.0..=2.0,

@@ -2010,6 +2010,7 @@ const depthFields = [
   ["white_point", "White Point", 0.1, 1, 0.01],
   ["contrast", "Contrast", 0.1, 3, 0.01],
   ["gamma", "Gamma", 0.1, 3, 0.01],
+  ["highlight_rolloff", "Highlight Rolloff", 0, 2, 0.01],
   ["pigment_strength", "Pigment Strength", 0, 2, 0.01],
   ["contour_strength", "Contour Strength", 0, 1, 0.01],
   ["contour_interval", "Contour Interval", 1, 200, 1],
