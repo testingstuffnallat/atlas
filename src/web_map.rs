@@ -56,12 +56,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// once, so request handlers never index unchecked imported data.
 struct Data {
     /// Map profile root the server snapshot was built from. The
-    /// selected profile's rasters and mesh-depth sidecar are served,
-    /// not necessarily the core legacy map.
+    /// selected profile's rasters are served, not necessarily the
+    /// core legacy map.
     root: std::path::PathBuf,
     profile: bool,
-    mesh_sidecar: Option<Arc<crate::mesh_depth::Sidecar>>,
-    mesh_status: crate::mesh_depth::Status,
     meta: Metadata,
     meta_json: Arc<Vec<u8>>,
     objects_bin: Arc<Vec<u8>>,
@@ -382,8 +380,7 @@ fn overlays_payload(
     // Grids section data, shared with the desktop map through
     // crate::grids. Cave batch cells and import tile footprints
     // come from imported data; batch and chunk strides are the
-    // documented explicit references. LOD has no fixed lattice,
-    // so it is absent here and the page disables that toggle.
+    // documented explicit references.
     let cave_batches: Vec<_> = get("cave-batches.json")
         .and_then(|bytes| serde_json::from_slice::<Vec<CaveBatch>>(&bytes).ok())
         .filter(|batches| valid_cave_batches(batches))
@@ -775,8 +772,8 @@ impl Data {
         let core_meta: Metadata = serde_json::from_str(asset_text("metadata.json")?)
             .map_err(|e| format!("Imported metadata is unreadable: {e}"))?;
         // Serve the selected map profile when one is chosen: its
-        // metadata, biome and depth rasters and mesh-depth sidecar
-        // belong together. Catalogue, objects and slots stay core.
+        // metadata, biome and depth rasters belong together.
+        // Catalogue, objects and slots stay core.
         let profile = assets::loaded_directory().is_none_or(|core| core != root)
             && root.join("metadata.json").is_file();
         let meta: Metadata = if profile {
@@ -1057,12 +1054,9 @@ impl Data {
                 })
         }))
         .map_err(|e| e.to_string())?;
-        let (mesh_sidecar, mesh_status) = crate::mesh_depth::discover(&root, &meta);
         Ok(Self {
             root,
             profile,
-            mesh_sidecar,
-            mesh_status,
             meta,
             meta_json: Arc::new(meta_json),
             objects_bin: Arc::new(objects_bin),
@@ -1097,66 +1091,19 @@ impl Data {
             island || layer != MapLayer::Surface || !self.meta.capabilities().floating_island;
         let params = crate::maps::depth_params();
         let version = crate::maps::depth_version();
-        let mesh_state = crate::maps::mesh_depth_state();
-        // Mesh Depth shades only the surface depth/neutral image
-        // with the floating island rendered; every other case uses
-        // the height grid. The cache key carries the effective
-        // source and sidecar identity, so a regenerated sidecar or
-        // a feature/use change never serves a stale PNG. Only the
-        // shaded PNG is served, never the raw sidecar.
-        let mesh = mesh_state.feature_enabled
-            && mesh_state.use_mesh
-            && layer == MapLayer::Surface
-            && matches!(mode, "depth" | "neutral")
-            && island
-            && self.meta.width == self.meta.height
-            && self.mesh_sidecar.is_some();
-        let source = if mesh {
-            self.mesh_sidecar
-                .as_ref()
-                .map(|sidecar| sidecar.cache_key())
-                .unwrap_or_default()
-        } else {
-            "grid".into()
-        };
+        // Mesh Depth is desktop-only for now. The web map always
+        // shades from the height grid, even when desktop Mesh Depth
+        // is enabled or a sidecar exists for this profile.
         let key = if matches!(mode, "depth" | "neutral") {
             format!(
-                "{}/{mode}/{side}/{island}/{version}/{}/{source}/{}",
+                "{}/{mode}/{side}/{island}/{version}/{}",
                 layer.id(),
-                params.cache_key(),
-                crate::maps::mesh_depth_version()
+                params.cache_key()
             )
         } else {
             format!("{}/{mode}/{side}/{island}", layer.id())
         };
         self.cached_image(&key, || {
-            if mesh {
-                let sidecar = self.mesh_sidecar.as_ref().ok_or("Mesh Depth unavailable")?;
-                let surface_owned = raster_bytes(&self.root, self.profile, "depth-surface.bin")?;
-                let surface: Vec<f32> = surface_owned
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|chunk| f32::from_le_bytes(*chunk))
-                    .collect();
-                let biomes_owned = raster_bytes(&self.root, self.profile, "biomes.bin")?;
-                let regions: Vec<u16> = biomes_owned.iter().map(|biome| *biome as u16).collect();
-                let pixels = crate::mesh_depth::shade_block(
-                    sidecar,
-                    &crate::mesh_depth::ShadeRequest {
-                        meta: &self.meta,
-                        surface_heights: &surface,
-                        regions: &regions,
-                        names: &self.meta.biomes,
-                        params,
-                        neutral: mode == "neutral" || params.neutral,
-                        output_side: side,
-                        rect: [0, 0, side, side],
-                        background_alpha: false,
-                    },
-                )?;
-                return encode_png(side, side, &pixels);
-            }
             let depth_owned = raster_bytes(&self.root, self.profile, file)?;
             let depth: &[u8] = &depth_owned;
             let alternate;
@@ -1521,18 +1468,16 @@ fn border_segments_json(
         .map(|chunk| f32::from_le_bytes(*chunk))
         .collect();
     let regions = layer_regions(meta, batches, layer, names, biomes, &heights);
-    let count = names.len();
     let round = |value: f32| (value * 10.0).round() / 10.0;
-    let segments: Vec<_> =
-        crate::maps::smooth_border_segments(&regions, meta.width, meta.height, count)
-            .iter()
-            .map(|segment| {
-                segment.map(|point| {
-                    let world = crate::maps::contour_world(meta, point);
-                    [round(world[0]), round(world[1])]
-                })
+    let segments: Vec<_> = crate::maps::smooth_border_segments(&regions, meta.width, meta.height)
+        .iter()
+        .map(|segment| {
+            segment.map(|point| {
+                let world = crate::maps::contour_world(meta, point);
+                [round(world[0]), round(world[1])]
             })
-            .collect();
+        })
+        .collect();
     serde_json::to_vec(&segments).map_err(|e| e.to_string())
 }
 
@@ -1564,18 +1509,6 @@ fn bake_png(
         crate::maps::DepthParams::default(),
     )
 }
-fn encode_png(
-    width: usize,
-    height: usize,
-    pixels: &[eframe::egui::Color32],
-) -> Result<Vec<u8>, String> {
-    if pixels.len() != width.checked_mul(height).ok_or("Map dimensions overflow")? {
-        return Err("Map dimensions overflow".into());
-    }
-    let rgba: Vec<u8> = pixels.iter().flat_map(|pixel| pixel.to_array()).collect();
-    encode_png_rgba(width, height, &rgba)
-}
-
 fn encode_png_rgba(width: usize, height: usize, rgba: &[u8]) -> Result<Vec<u8>, String> {
     let mut png = Vec::new();
     let width = u32::try_from(width).map_err(|_| "Map dimensions overflow")?;
@@ -1855,66 +1788,21 @@ fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     found
 }
 
-/// Route one authenticated request path (token prefix stripped).
-#[cfg(test)]
+/// Depth state polled by the page. Depth Map Settings and Mesh
+/// Depth are desktop-only, so this carries only the shared applied
+/// depth version and Prefer IDs; no parameters, presets or Mesh
+/// Depth state are served to the browser.
 fn depth_payload() -> Vec<u8> {
-    depth_payload_for(None)
-}
-
-fn depth_payload_for(data: Option<&Data>) -> Vec<u8> {
-    let state = crate::maps::mesh_depth_state();
-    // Availability describes the profile this server actually
-    // serves; the feature gate and use choice are shared with the
-    // desktop. Depth Map Settings themselves are desktop-only, so
-    // no parameters or presets are served to the browser and no
-    // raw sidecar data is included.
-    let (available, resolution, status) = match data {
-        Some(data) if state.feature_enabled => (
-            data.mesh_status.is_available(),
-            data.mesh_sidecar
-                .as_ref()
-                .map(|sidecar| sidecar.resolution()),
-            if data.mesh_status.is_available() && !state.use_mesh {
-                "Mesh Depth is off, so the height grid is used.".to_owned()
-            } else {
-                data.mesh_status.note()
-            },
-        ),
-        _ => (false, None, "Mesh Depth is not enabled.".to_owned()),
-    };
     serde_json::to_vec(&serde_json::json!({
         "version": crate::maps::depth_version(),
         // Polled with the depth version so toggling Prefer IDs on the
         // desktop relabels an already-open web map without a reload.
         "prefer_ids": crate::identifiers::prefer_ids(),
-        "mesh_depth": {
-            "feature_enabled": state.feature_enabled,
-            "use_mesh": state.use_mesh,
-            "available": available,
-            "resolution": resolution,
-            "status": status,
-            "version": crate::maps::mesh_depth_version(),
-        },
     }))
     .unwrap_or_default()
 }
 
-/// The only web write: the Mesh Depth use toggle in Map Options.
-/// Depth parameters and presets stay desktop-only, so a body
-/// carrying them (or anything else) is refused rather than
-/// applied.
-fn route_mesh_depth_post(body: &[u8], data: &Data) -> Response {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Toggle {
-        mesh_depth_use: bool,
-    }
-    let Ok(toggle) = serde_json::from_slice::<Toggle>(body) else {
-        return Response::bad_request();
-    };
-    crate::maps::set_mesh_depth_use(toggle.mesh_depth_use);
-    Response::ok_owned("application/json", depth_payload_for(Some(data)))
-}
+/// Route one authenticated request path (token prefix stripped).
 fn route(data: &Data, path: &str, query: &str) -> Response {
     match path {
         "" | "/" | "/index.html" => {
@@ -1923,7 +1811,7 @@ fn route(data: &Data, path: &str, query: &str) -> Response {
         "/app.js" => Response::ok_static("text/javascript; charset=utf-8", APP_JS.as_bytes()),
         "/style.css" => Response::ok_static("text/css; charset=utf-8", STYLE_CSS.as_bytes()),
         "/api/meta.json" => Response::ok_shared("application/json", data.meta_json.clone()),
-        "/api/depth.json" => Response::ok_owned("application/json", depth_payload_for(Some(data))),
+        "/api/depth.json" => Response::ok_owned("application/json", depth_payload()),
         "/api/objects.bin" => {
             Response::ok_shared("application/octet-stream", data.objects_bin.clone())
         }
@@ -2158,18 +2046,12 @@ fn read_bounded_line(reader: &mut BufReader<TcpStream>, deadline: Instant, max: 
 
 /// Validate the headers that matter for a loopback, token-in-URL page:
 /// the authority must be this server (DNS-rebinding defence in depth),
-/// cross-site fetches are refused, a GET carries no body framing,
-/// and the only body accepted is the small Mesh Depth toggle POST.
-fn validate_headers(
-    lines: &[Vec<u8>],
-    port: u16,
-    method: &str,
-    inner_path: &str,
-) -> Result<usize, Response> {
+/// cross-site fetches are refused, and a GET carries no body framing.
+/// The web map is read-only; there is no write route.
+fn validate_headers(lines: &[Vec<u8>], port: u16) -> Result<(), Response> {
     let mut host: Option<String> = None;
     let mut fetch_site: Option<String> = None;
     let mut content_length: Option<String> = None;
-    let mut content_type: Option<String> = None;
     for line in lines {
         if line
             .first()
@@ -2216,7 +2098,6 @@ fn validate_headers(
             b"host" => &mut host,
             b"sec-fetch-site" => &mut fetch_site,
             b"content-length" => &mut content_length,
-            b"content-type" => &mut content_type,
             b"transfer-encoding" | b"expect" => return Err(Response::bad_request()),
             _ => continue,
         };
@@ -2244,24 +2125,10 @@ fn validate_headers(
             .map_err(|_| Response::bad_request())?,
         None => 0,
     };
-    if method == "POST" {
-        // Depth Map Settings are desktop-only. The single write
-        // route is the Mesh Depth use toggle, with a tiny JSON
-        // body; anything larger or differently framed is refused
-        // before a byte of it is read.
-        if inner_path != "/api/depth.json"
-            || length == 0
-            || length > 1024
-            || !content_type
-                .as_deref()
-                .is_some_and(|value| value.eq_ignore_ascii_case("application/json"))
-        {
-            return Err(Response::bad_request());
-        }
-    } else if length != 0 {
+    if length != 0 {
         return Err(Response::bad_request());
     }
-    Ok(length)
+    Ok(())
 }
 
 /// Write under an overall deadline: a client reading a byte at a
@@ -2291,7 +2158,7 @@ fn write_response(stream: &mut TcpStream, response: &Response, head_only: bool) 
         header.push_str(&format!("Location: {location}\r\n"));
     }
     if response.allow_get {
-        header.push_str("Allow: GET, POST\r\n");
+        header.push_str("Allow: GET\r\n");
     }
     header.push_str("\r\n");
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -2463,7 +2330,7 @@ fn handle(stream: &mut TcpStream, data: &Data, token: &str, port: u16, shared: &
         return;
     }
     let inner_path = &path[token.len() + 1..];
-    if method != "GET" && !(method == "POST" && inner_path == "/api/depth.json") {
+    if method != "GET" {
         respond_early(
             stream,
             &mut reader,
@@ -2505,22 +2372,9 @@ fn handle(stream: &mut TcpStream, data: &Data, token: &str, port: u16, shared: &
             _ => return,
         }
     }
-    let body_length = match validate_headers(&headers, port, method, inner_path) {
-        Ok(length) => length,
-        Err(response) => {
-            respond_early(stream, &mut reader, &response, false);
-            return;
-        }
-    };
-    let mut body = vec![0u8; body_length];
-    if body_length > 0 {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero()
-            || reader.get_ref().set_read_timeout(Some(remaining)).is_err()
-            || std::io::Read::read_exact(&mut reader, &mut body).is_err()
-        {
-            return;
-        }
+    if let Err(response) = validate_headers(&headers, port) {
+        respond_early(stream, &mut reader, &response, false);
+        return;
     }
     if shared.stop.load(Ordering::Acquire) {
         return;
@@ -2528,11 +2382,7 @@ fn handle(stream: &mut TcpStream, data: &Data, token: &str, port: u16, shared: &
     // Imported data is validated at start, but a handler must still
     // answer rather than die if anything unexpected panics.
     let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if method == "POST" {
-            route_mesh_depth_post(&body, data)
-        } else {
-            route(data, inner_path, query)
-        }
+        route(data, inner_path, query)
     }))
     .unwrap_or_else(|_| Response::internal_error());
     // A stop that landed while routing or baking wins over the
@@ -2707,8 +2557,6 @@ mod tests {
         Data {
             root: std::env::temp_dir(),
             profile: false,
-            mesh_sidecar: None,
-            mesh_status: crate::mesh_depth::Status::Missing,
             meta: synthetic_meta(),
             meta_json: Arc::new(b"{}".to_vec()),
             objects_bin: Arc::new(Vec::new()),
@@ -2837,6 +2685,35 @@ mod tests {
                 &depth
             )
             .is_err()
+        );
+        // Four quadrants meeting at the world origin: every smoothed
+        // branch endpoint at the junction is the same rounded point.
+        let quadrants = [
+            0, 0, 1, 1, //
+            0, 0, 1, 1, //
+            1, 1, 0, 0, //
+            1, 1, 0, 0,
+        ];
+        let segments: Vec<[[f32; 2]; 2]> = serde_json::from_slice(
+            &border_segments_json(
+                &meta,
+                &batches,
+                &meta.biomes,
+                MapLayer::Surface,
+                &quadrants,
+                &depth,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            segments
+                .iter()
+                .flatten()
+                .filter(|point| **point == [0.0, 0.0])
+                .count(),
+            4,
+            "{segments:?}"
         );
         assert!(bake_png(&meta, MapLayer::Surface, "biome", 1024, &[0], &depth, None).is_err());
         // Highlight masks use the desktop gold, flip rows north-first,
@@ -3071,7 +2948,7 @@ mod tests {
                 .keys()
                 .map(String::as_str)
                 .collect::<BTreeSet<_>>(),
-            BTreeSet::from(["version", "prefer_ids", "mesh_depth"]),
+            BTreeSet::from(["version", "prefer_ids"]),
             "web depth payload must not expose desktop settings"
         );
         assert!(payload["version"].is_u64());
@@ -3083,11 +2960,14 @@ mod tests {
         assert!(APP_JS.contains("setInterval(pollDepthVersion, 1500)"));
         assert!(!APP_JS.contains("depth-debug"));
         assert!(!APP_JS.contains("depth-presets"));
-        // The only POST is the Mesh Depth use toggle; depth
-        // parameters must not ride it.
-        assert_eq!(APP_JS.matches("method: \"POST\"").count(), 1);
-        assert!(APP_JS.contains("mesh_depth_use: useMesh"));
+        // The web map is read-only and Mesh Depth is desktop-only:
+        // no POST, toggle, payload handling or depth parameters.
+        assert_eq!(APP_JS.matches("method: \"POST\"").count(), 0);
+        assert!(!APP_JS.contains("meshDepth"));
+        assert!(!APP_JS.contains("mesh_depth"));
         assert!(!APP_JS.contains("params: depth"));
+        assert!(!INDEX_HTML.contains("mesh-depth"));
+        assert!(!INDEX_HTML.contains("Mesh Depth"));
         assert!(!INDEX_HTML.contains("Depth Map Settings"));
         assert!(!INDEX_HTML.contains("depth-debug"));
         assert!(!STYLE_CSS.contains("#depth-debug"));
@@ -3150,7 +3030,7 @@ mod tests {
             "404 Not Found"
         );
         assert_eq!(route(&data, "/save.json", "").status, "404 Not Found");
-        // The raw Mesh Depth sidecar is never served.
+        // Mesh Depth data is never served to the web map.
         assert_eq!(
             route(&data, "/mesh-depth/manifest.json", "").status,
             "404 Not Found"
@@ -3566,7 +3446,8 @@ mod tests {
             &format!("POST /{token}/ HTTP/1.1\r\nHost: {address}\r\n\r\n"),
         );
         assert!(post.contains("405"), "{post}");
-        assert!(post.contains("Allow: GET, POST"), "{post}");
+        assert!(post.contains("Allow: GET"), "{post}");
+        assert!(!post.contains("Allow: GET, POST"), "{post}");
         let unauth_post = raw(
             &server,
             &format!("POST /nope/ HTTP/1.1\r\nHost: {address}\r\n\r\n"),

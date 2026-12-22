@@ -16,9 +16,8 @@ Sites toggle.
 Grids include Grid, Batch Grid, Coordinate Grid, Chunk Grid,
 Import Tile Grid, Cave Batch Grid, Height Slice Grid, Scanner
 Coverage Grid, Spawn Slot Density Grid and World Edge/Void Grid,
-matching desktop; LOD Grid is shown disabled on both because terrain
-LOD has no fixed lattice, and a grid the import cannot draw is
-disabled upfront with its reason on both. Chunk Grid lines and
+matching desktop, and a grid the import cannot draw is disabled
+upfront with its reason on both. Chunk Grid lines and
 labels count from the imported world origin, matching Mini2 tile
 keys. The four derived grids use Atlas-derived 128 m cells counted
 from that origin: dominant 100 m surface height band among non-void
@@ -39,12 +38,11 @@ every depth preset, including neutral Reference and Flat Depth,
 matching desktop; turning Biome Map off returns the preset's
 neutral grey depth shading.
 
-Mesh Depth follows the desktop: when Settings, Unfinished, Enable
-Mesh Depth is on, Map Options shows the Mesh Depth toggle and the
-surface depth image is shaded from the selected profile's sidecar
-(shaded PNGs only, never the raw sidecar). The server snapshot is
-the profile selected when it started. There is no Trim Map Edge
-toggle, so finite void terrain shows.
+Mesh Depth is desktop-only for now: the web map always shades depth
+from the height grid, even when desktop Mesh Depth is enabled or a
+sidecar exists. The server snapshot is the profile selected when it
+started. There is no Trim Map Edge toggle, so finite void terrain
+shows.
 
 Excluded, by request or because the data is not served: themes
 (Atlas Dark palette only), terrain textures and their toggles

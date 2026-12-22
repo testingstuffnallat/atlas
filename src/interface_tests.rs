@@ -73,7 +73,13 @@ fn grid_availability_notes_match_on_desktop_and_web() {
         assert!(desktop.contains(note), "desktop grid note: {note}");
         assert!(web.contains(note), "web grid note: {note}");
     }
+    // There is no LOD Grid option on either map. Terrain LOD is a
+    // separate rendering option and is unaffected.
+    assert!(!desktop.contains("LOD Grid"));
+    assert!(!web.contains("LOD Grid"));
+    assert!(!web.contains("opt-grid-lod"));
     let script = include_str!("../web-map/app.js");
+    assert!(!script.contains("opt-grid-lod"));
     for id in [
         "cave-batch-unavailable",
         "spawn-density-unavailable",
@@ -525,9 +531,10 @@ fn unfinished_features_default_off_and_preferences_roundtrip() {
 
 #[test]
 fn mesh_depth_controls_are_gated_by_enable_mesh_depth() {
-    // Settings carries the Unfinished gate; Map Options shows the
-    // Mesh Depth toggle only inside the enabled branch, and the web
-    // row starts hidden until the payload reports the feature on.
+    // Settings carries the Unfinished gate and desktop Map Options
+    // shows the Mesh Depth toggle only inside the enabled branch.
+    // Mesh Depth is desktop-only for now, so the web map has no row,
+    // payload handling or write route for it.
     let app = include_str!("app.rs");
     assert!(app.contains("\"Enable Mesh Depth\""));
     let interaction = include_str!("map_screen/interaction.rs");
@@ -538,11 +545,11 @@ fn mesh_depth_controls_are_gated_by_enable_mesh_depth() {
     assert!(setup.contains("\"Mesh Depth Map\""));
     assert!(setup.contains("if !self.mesh_depth_feature || !self.mesh_depth_applies()"));
     let web = include_str!("../web-map/index.html");
-    assert!(web.contains("id=\"mesh-depth-row\" hidden"));
-    assert!(web.contains("> Mesh Depth</label>"));
+    assert!(!web.contains("mesh-depth"));
+    assert!(!web.contains("Mesh Depth"));
     let script = include_str!("../web-map/app.js");
-    assert!(script.contains("mesh_depth_use"));
-    assert!(script.contains("row.hidden = !enabled"));
+    assert!(!script.contains("meshDepth"));
+    assert!(!script.contains("mesh_depth"));
 }
 #[test]
 #[cfg_attr(

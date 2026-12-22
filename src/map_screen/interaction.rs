@@ -378,7 +378,6 @@ impl Atlas {
                                             .changed()
                                         {
                                             toggles_changed = true;
-                                            crate::maps::set_mesh_depth_use(self.mesh_depth_use);
                                         }
                                         ui.weak(self.mesh_depth_note());
                                     }
@@ -432,8 +431,6 @@ impl Atlas {
                                         .on_hover_text("Fixed 500 m lines aligned to world zero, labelled with world X and Z coordinates.");
                                     ui.checkbox(&mut self.grids.chunk, "Chunk Grid")
                                         .on_hover_text("128 m Mini2 chunks, counted from the imported world origin like their tile keys. Labels show chunk X and Z indices when zoomed in.");
-                                    ui.add_enabled(false, egui::Checkbox::new(&mut false, "LOD Grid"))
-                                        .on_disabled_hover_text("Terrain LOD loads detail tiles by distance and budget around the camera, so it has no fixed grid to draw. Import Tile Grid shows the tiles themselves.");
                                     // Availability is decided upfront, as on
                                     // the web map: a grid this import cannot
                                     // draw is disabled with its note visible,

@@ -465,14 +465,6 @@ fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Ve
     })
 }
 
-/// Adopt the shared Mesh Depth choice into the desktop checkbox
-/// state. Desktop clicks write shared state immediately; web
-/// clicks write it directly, so refresh must read it back before
-/// publishing desktop availability.
-fn synchronise_mesh_depth_use(desktop_use: &mut bool) {
-    *desktop_use = maps::mesh_depth_state().use_mesh;
-}
-
 impl Atlas {
     pub(crate) fn from_context(ctx: &egui::Context) -> Self {
         // Theme (including base item spacing) is applied by the app;
@@ -959,24 +951,11 @@ impl Atlas {
     /// validation only when the manifest or mesh index changes, so
     /// a regenerated sidecar is picked up without a restart.
     pub(crate) fn refresh_mesh_depth(&mut self) {
-        // The web toggle writes the shared choice directly. Adopt
-        // it before publishing availability, or this per-frame
-        // refresh would immediately overwrite a web change with
-        // the desktop checkbox's stale value. The desktop checkbox
-        // writes shared state when clicked, so it still wins at
-        // the moment it is changed.
-        synchronise_mesh_depth_use(&mut self.mesh_depth_use);
         if !self.mesh_depth_enabled {
             // Nothing shades behind hidden controls.
             self.mesh_texture = None;
             self.mesh_pending = None;
             self.mesh_failed = None;
-            maps::set_mesh_depth_state(maps::MeshDepthState {
-                feature_enabled: false,
-                use_mesh: self.mesh_depth_use,
-                status: "Mesh Depth is not enabled.".into(),
-                resolution: None,
-            });
             return;
         }
         let stamp = |path: std::path::PathBuf| {
@@ -1018,15 +997,6 @@ impl Atlas {
             self.mesh_status = status;
             self.mesh_discovery_stamp = Some(current);
         }
-        maps::set_mesh_depth_state(maps::MeshDepthState {
-            feature_enabled: true,
-            use_mesh: self.mesh_depth_use,
-            status: self.mesh_depth_note(),
-            resolution: self
-                .mesh_sidecar
-                .as_ref()
-                .map(|sidecar| sidecar.resolution()),
-        });
     }
     /// Whether mesh heights shade the depth map right now. Surface
     /// only; the sidecar contains the floating island top, so the
@@ -2222,7 +2192,7 @@ impl eframe::App for Atlas {
 mod search_index_tests {
     use super::{
         MapLayer, Pick, group_haystack, kind_color, parallel_map, pick_after_pin_removal,
-        resolve_biome_layer, synchronise_mesh_depth_use,
+        resolve_biome_layer,
     };
     #[test]
     fn biome_layers_resolve_to_themselves() {
@@ -2287,28 +2257,6 @@ mod search_index_tests {
             assert!(haystack.contains(query), "{query}");
         }
         assert!(!haystack.contains("reaper"));
-    }
-    #[test]
-    fn web_mesh_depth_toggle_survives_desktop_refresh() {
-        let original = crate::maps::mesh_depth_state();
-        // A web toggle writes shared state while the desktop
-        // checkbox still holds the previous value. Refresh adopts
-        // the shared value instead of republishing the stale one.
-        crate::maps::set_mesh_depth_use(false);
-        let mut desktop_use = true;
-        synchronise_mesh_depth_use(&mut desktop_use);
-        assert!(!desktop_use);
-        assert!(!crate::maps::mesh_depth_state().use_mesh);
-
-        // A desktop click writes shared state immediately, and the
-        // next refresh keeps that choice too.
-        desktop_use = true;
-        crate::maps::set_mesh_depth_use(desktop_use);
-        synchronise_mesh_depth_use(&mut desktop_use);
-        assert!(desktop_use);
-        assert!(crate::maps::mesh_depth_state().use_mesh);
-
-        crate::maps::set_mesh_depth_state(original);
     }
     #[test]
     fn parallel_map_preserves_order() {

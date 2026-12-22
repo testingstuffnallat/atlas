@@ -49,10 +49,10 @@ explicit choice and is preserved.
 
 ## Shading
 
-Desktop, web and PNG export shade through the same preset maths.
-The web map serves shaded PNGs from its image cache and never the
-raw sidecar; it serves the map profile selected when the server
-started, so restart the web map after switching profiles. Export
+Desktop and PNG export shade through the same preset maths. The
+web map does not use Mesh Depth for now and always shades from the
+height grid, even when desktop Mesh Depth is enabled or a sidecar
+exists. Export
 freezes the height source, sidecar identity and depth parameters
 when queued, and fails rather than silently using the height grid
 if the sidecar changed or is missing. Mesh Depth export cannot
@@ -74,7 +74,7 @@ prototype sidecars are treated as stale.
 
 Desktop shading runs in the background and the texture side is
 capped by the GPU texture limit; the sidecar resolution still
-applies to web and export sampling.
+applies to export sampling.
 
 ## Limits
 
