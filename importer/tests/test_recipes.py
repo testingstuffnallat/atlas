@@ -22,10 +22,10 @@ class RecipesTests(unittest.TestCase):
             (root / "tech.txt").write_text(
                 "// comment\n" + json.dumps(dict(entries=entries))
             )
-            (root / "enum.cs").write_text("Raw = 1,\nMade = 2,\nCycle = 3,\nOld = 4,\n")
+            (root / "enum.cs").write_text("Raw = 1,\nMade = 2,\nCycle = 3,\nOld = 4,\nCookedFish = 5,\nCuredFish = 6,\nSalt = 7,\n")
             (root / "craft.cs").write_text(category_source)
             (root / "lang.json").write_text(
-                json.dumps(dict(Raw="Raw", Made="Made", Cycle="Cycle", Old="Made"))
+                json.dumps(dict(Raw="Raw", Made="Made", Cycle="Cycle", Old="Made", CookedFish="Cooked Fish", CuredFish="Cured Fish", Salt="Salt"))
             )
             return recipes.extract(
                 root / "tech.txt",
@@ -67,6 +67,35 @@ class RecipesTests(unittest.TestCase):
             next(item for item in result if item["id"] == "old")["name"],
             "Made (Old · legacy)",
         )
+
+    def test_below_zero_shaped_categories_are_not_legacy(self):
+        # Exclusion set declared first, several dictionary entries on
+        # one line, and indexer syntax: none of these may drop the
+        # cooked/cured categories and misread current food as legacy.
+        result = self.extract(
+            [
+                dict(techType=5, ingredients=[dict(techType=1, amount=1)]),
+                dict(
+                    techType=6,
+                    ingredients=[
+                        dict(techType=1, amount=1),
+                        dict(techType=7, amount=1),
+                    ],
+                ),
+                dict(techType=4, ingredients=[dict(techType=1, amount=1)]),
+            ],
+            "private static readonly HashSet<TechType> exclusionList = "
+            "new HashSet<TechType> { TechType.Old };\n"
+            "{ TechType.CookedFish, TechCategory.CookedFood }, "
+            "{ TechType.Made, TechCategory.Resources },\n"
+            "[TechType.CuredFish] = TechCategory.CuredFood,\n",
+        )
+        by = {item["id"]: item for item in result}
+        self.assertEqual(by["cooked_fish"]["category"], "Cooked Food")
+        self.assertFalse(by["cooked_fish"]["legacy"])
+        self.assertEqual(by["cured_fish"]["category"], "Cured Food")
+        self.assertFalse(by["cured_fish"]["legacy"])
+        self.assertTrue(by["old"]["legacy"])
 
     def test_duplicate_entries_and_missing_categories_fail(self):
         with self.assertRaisesRegex(ValueError, "Duplicate"):

@@ -35,6 +35,12 @@ struct EntryDetails {
     acquisition: Vec<Acquisition>,
     #[serde(default)]
     techtypes: Vec<String>,
+    /// Whether a details record was actually imported for this entry.
+    /// Empty acquisition and TechType lists mean different things when
+    /// the details import is missing: then they are unknown, not proof
+    /// that no route exists.
+    #[serde(skip)]
+    present: bool,
 }
 #[derive(Deserialize)]
 struct DetailsDocument {
@@ -176,12 +182,23 @@ impl Encyclopedia {
         self.saved_open = None;
         match load_document(&self.data_dir) {
             Ok(mut doc) => {
+                for entry in &mut doc.entries {
+                    entry.details.present = !entry.details.sections.is_empty()
+                        || !entry.details.acquisition.is_empty()
+                        || !entry.details.techtypes.is_empty();
+                }
                 self.details_status = match load_details(&self.data_dir) {
                     Ok(Some(mut details)) => {
                         let mut ids: HashSet<String> = doc.entries.iter().map(|entry| entry.id.clone()).collect();
                         doc.entries.extend(details.extra_entries.drain(..).filter(|entry| ids.insert(entry.id.clone())));
                         for entry in &mut doc.entries {
-                            if let Some(value) = details.entries.remove(&entry.id) { entry.details = value; }
+                            entry.details.present = !entry.details.sections.is_empty()
+                                || !entry.details.acquisition.is_empty()
+                                || !entry.details.techtypes.is_empty();
+                            if let Some(mut value) = details.entries.remove(&entry.id) {
+                                value.present = true;
+                                entry.details = value;
+                            }
                         }
                         None
                     }
@@ -623,8 +640,9 @@ struct Acquisition {
 // entry merely mentioning corrupted data stays visible.
 //
 // "STATIC" needs corroboration: a legitimate scanner entry can have that
-// exact PDA body, so it only counts when Atlas recovered neither an
-// acquisition route nor a TechType for the entry.
+// exact PDA body, so it only counts when an imported details record for
+// the entry recovered neither an acquisition route nor a TechType. With
+// no details record those lists are unknown, not empty evidence.
 //
 // The reachability graph is deliberately narrow. A PDA entry is only
 // hidden as unobtainable when every recovered route is scanning, every
@@ -635,9 +653,6 @@ struct Acquisition {
 fn entry_is_unused(entry: &Entry, evidence: &crate::reachability::Evidence) -> bool {
     if entry.unused || entry.deprecated || entry.enabled == Some(false) {
         return true;
-    }
-    if let Some(tech) = entry.id.strip_prefix("tech:") {
-        return evidence.tech_is_unused(tech);
     }
     let placeholder = |s: &str| {
         let text = plain_text(s);
@@ -661,8 +676,12 @@ fn entry_is_unused(entry: &Entry, evidence: &crate::reachability::Evidence) -> b
     if placeholder(&entry.title) || placeholder(&entry.body) {
         return true;
     }
+    if let Some(tech) = entry.id.strip_prefix("tech:") {
+        return evidence.tech_is_unused(tech);
+    }
     let body = plain_text(&entry.body);
     if body.trim().trim_matches(['[', ']', '(', ')']).trim() == "STATIC"
+        && entry.details.present
         && entry.details.acquisition.is_empty()
         && entry.details.techtypes.is_empty()
     {
@@ -1709,6 +1728,20 @@ mod tests {
         assert!(entry_is_unused(&valid, &evidence));
         valid.id = "tech:DebugThing".into();
         assert!(entry_is_unused(&valid, &evidence));
+
+        // Placeholder markers apply to tech: reference entries too;
+        // they do not bypass classification by returning early.
+        let mut tech_placeholder = entry("tech:RemovedThing", &["Game Reference"]);
+        tech_placeholder.title = "REMOVED".into();
+        let complete =
+            crate::reachability::Evidence::complete_for_test(&["RemovedThing"], &[], &[], &[]);
+        assert!(entry_is_unused(&tech_placeholder, &complete));
+
+        // A legacy-only tech: entry stays visible when reachability
+        // evidence is incomplete.
+        let mut legacy = entry("tech:LegacyThing", &["Game Reference"]);
+        legacy.title = "Legacy Thing".into();
+        assert!(!entry_is_unused(&legacy, &evidence));
     }
     #[test]
     fn unused_filter_classifies_orphan_resources_without_hiding_authored_entries() {
@@ -1720,6 +1753,7 @@ mod tests {
         );
         let scanner_entry = |id: &str, tech: &str, components: &[&str]| {
             let mut value = entry(id, &["Geological Data"]);
+            value.details.present = true;
             value.details.techtypes = vec![tech.into()];
             value.details.acquisition = vec![Acquisition {
                 method: "Scanning".into(),
@@ -1802,10 +1836,15 @@ mod tests {
         let mut old = entry("SeaEmperorEggHatchingEnzymes", &["Advanced Theories"]);
         old.title = "Hatching Enzymes Old".into();
         old.body = "STATIC".into();
+        // Without an imported details record, empty acquisition and
+        // TechType lists are unknown rather than corroboration.
+        assert!(!entry_is_unused(&old, &evidence));
+        old.details.present = true;
         assert!(entry_is_unused(&old, &evidence));
 
         let mut legitimate = entry("SeaEmperorLeviathan", &["Fauna", "Leviathans"]);
         legitimate.body = "STATIC".into();
+        legitimate.details.present = true;
         legitimate.details.techtypes = vec!["SeaEmperor".into()];
         legitimate.details.acquisition = vec![Acquisition {
             method: "Scanning".into(),

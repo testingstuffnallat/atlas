@@ -26,24 +26,52 @@ def extract(tech_data, enum_path, craft_data, language):
     if len({e["techType"] for e in entries}) != len(entries):
         raise ValueError("Duplicate TechData entry")
     source = Path(craft_data).read_text(encoding="utf-8-sig")
-    category_source = source.split("private static readonly HashSet")[0]
-    category = "Crafted items"
-    categories = {}
-    for line in category_source.splitlines():
-        found = re.search(r"TechCategory\.(\w+)", line)
-        if found:
-            category = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", found[1])
-        found = re.search(r"TechType\.(\w+)", line)
-        if found:
-            categories[found[1]] = category
-    if not categories:
-        raise ValueError("CraftData category metadata missing")
     blacklist_match = re.search(r"HashSet<TechType> (?:blacklist|exclusionList)\b(.*?);", source, re.S)
     blacklist = (
         set(re.findall(r"TechType\.(\w+)", blacklist_match[1]))
         if blacklist_match
         else set()
     )
+    # Category metadata is not guaranteed to be one entry per line, nor
+    # to precede the blacklist declaration, and its shape varies
+    # between games and decompiler versions. A line-based scan drops
+    # every entry after the first on a line (and everything after the
+    # HashSet), misreading current recipes as legacy. Remove the
+    # exclusion set, then read explicit
+    # TechType/TechCategory pairs in either order, falling back to
+    # category-section lists when no pairs are present.
+    category_source = re.sub(
+        r"HashSet<TechType> (?:blacklist|exclusionList)\b.*?;",
+        "",
+        source,
+        flags=re.S,
+    )
+
+    def pretty_category(name):
+        return re.sub(r"(?<=[a-z])(?=[A-Z])", " ", name)
+
+    categories = {}
+    for tech, category in re.findall(
+        r"TechType\.(\w+)\s*(?:,|\]\s*=|=)\s*TechCategory\.(\w+)",
+        category_source,
+    ):
+        categories[tech] = pretty_category(category)
+    for category, tech in re.findall(
+        r"TechCategory\.(\w+)\s*,\s*TechType\.(\w+)",
+        category_source,
+    ):
+        categories.setdefault(tech, pretty_category(category))
+    if not categories:
+        category = "Crafted items"
+        for kind, name in re.findall(
+            r"Tech(Category|Type)\.(\w+)", category_source
+        ):
+            if kind == "Category":
+                category = pretty_category(name)
+            else:
+                categories[name] = category
+    if not categories:
+        raise ValueError("CraftData category metadata missing")
     recipes = {}
     for entry in entries:
         ingredients = [

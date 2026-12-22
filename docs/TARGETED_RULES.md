@@ -138,10 +138,33 @@ code.
   use in `recipes.json`, no field-guide source in `field-guide.json`,
   and no blueprint or fragment route in `planning.json` or
   `tech-info.json`. Legacy crafting use does not count as a current
-  route. If any of those evidence files is missing or malformed, the
-  graph hides nothing. A `STATIC` PDA body likewise counts as a
-  placeholder only when no acquisition route and no TechType were
-  recovered, because legitimate scanner entries can have that body.
+  route, but a legacy recipe flag does not override positive route
+  evidence either: Below Zero cooked and cured fish have field-guide
+  food records and ingredient transformations, so an older import
+  marking their recipes legacy must not label them unused. Recipe
+  categories are read from explicit TechType/TechCategory pairs in
+  decompiled CraftData, not one entry per line, because that shape
+  varies between games and decompiler versions. An event blueprint
+  route with mode 0 only adds the blueprint to the PDA list and does
+  not count as an unlock route; a legacy event route without a mode
+  is unknown and does not count either.
+  Classification by absence, including legacy-only TechTypes and
+  crafting rows, requires complete evidence: all six files present
+  as bounded regular files, nested records matching the shapes their
+  producers write, supported schema versions, nonempty record sets
+  where the producer guarantees them, and cross-references resolving
+  between files (identifier keys against world types, recipe
+  ingredients against recipe IDs, and TechTypes against the planning
+  enum). When a manifest is present it must name the same game as
+  the world metadata and, when it carries a file index, match every
+  evidence file's size and SHA-256; a file changing while the
+  snapshot is read also makes it incomplete. Anything less hides
+  nothing. Placeholder title and body markers still apply to
+  `tech:` reference entries. A `STATIC` PDA body counts as a
+  placeholder only when an imported details record for that entry
+  recovered neither an acquisition route nor a TechType, because
+  legitimate scanner entries can have that body and a missing
+  details import makes those lists unknown rather than empty.
 - Why: a scanner record and prefab can survive after the object stops
   being placed or spawned. Absence from world entities alone is not
   enough, because authored scene objects, creatures, fragments and
