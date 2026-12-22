@@ -155,11 +155,31 @@ def dotnet_names(path):
         parsed[t]=rows; p+=counts[t]*row_size
     types=[]
     typedefs=parsed[2]
+    # NestedClass table (41): nested TypeDef row, enclosing TypeDef row,
+    # both 1-based. A nested type's own namespace column is empty, so
+    # namespace+name alone collapses distinct nested types that share a
+    # leaf name (for example several Entry/EntryData/TriggerType types)
+    # into one ambiguous bare name. Resolve the declaring chain into a
+    # full name using the decompiler's Namespace.Outer+Inner spelling.
+    enclosing={row[0]-1:row[1]-1 for row in parsed[41]
+               if 0<row[0]<=len(typedefs) and 0<row[1]<=len(typedefs)}
+    full_names={}
+    def full_name(index,seen=()):
+        if index in full_names: return full_names[index]
+        row=typedefs[index]
+        parent=enclosing.get(index)
+        if parent is None or parent in seen or parent==index:
+            result=(row[2]+"."+row[1]) if row[2] else row[1]
+        else:
+            result=full_name(parent,seen+(index,))+"+"+row[1]
+        full_names[index]=result
+        return result
     for i,row in enumerate(typedefs):
         nxt=typedefs[i+1] if i+1<len(typedefs) else None
         f0,f1=row[4]-1,(nxt[4]-1 if nxt else counts[4])
         m0,m1=row[5]-1,(nxt[5]-1 if nxt else counts[6])
         types.append({"namespace":row[2],"name":row[1],
+          "full_name":full_name(i),
           "fields":[parsed[4][j][1] for j in range(max(f0,0),min(f1,counts[4]))],
           "methods":[parsed[6][j][3] for j in range(max(m0,0),min(m1,counts[6]))]})
     return {

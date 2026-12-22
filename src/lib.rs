@@ -900,6 +900,35 @@ pub fn kind(e: &Entity) -> Kind {
     {
         return Kind::TimeCapsule;
     }
+    // Structural sites classify from their prefab path even when an older
+    // imported catalog labelled them Landmark or Other. Below Zero keeps
+    // its large wrecks and small bases under different folders from the
+    // original game: ShipWreck1-3 are the explorable wreck sections,
+    // crashed ship chunks are debris, and the Alterra abandoned and
+    // research bases are bases. Wreck props sharing those folders keep
+    // their catalog kind.
+    {
+        let p = e.prefab.to_lowercase();
+        let stem = p.rsplit('/').next().unwrap_or_default();
+        let stem = stem.strip_suffix(".prefab").unwrap_or(stem);
+        if p.contains("/environment/wrecks/explorablewreck_")
+            || (p.contains("/shipwreck/")
+                && stem.starts_with("shipwreck")
+                && stem[9..].chars().all(|c| c.is_ascii_digit())
+                && stem.len() > 9)
+        {
+            return Kind::LargeWreck;
+        }
+        if stem.starts_with("crashed_ship_chunk") || stem == "explodedwreckage" {
+            return Kind::Wreck;
+        }
+        if p.contains("/abandonedbases/")
+            || (p.contains("/researchbase/") && stem.starts_with("base_"))
+            || stem.starts_with("alterra_base_")
+        {
+            return Kind::Base;
+        }
+    }
     if let Some(entry) = catalog().get(&e.id) {
         return entry.kind;
     }
@@ -923,7 +952,9 @@ pub fn kind(e: &Entity) -> Kind {
         || p.contains("submarine/build")
     {
         Kind::Base
-    } else if p.contains("/environment/wrecks/explorablewreck_") {
+    } else if p.contains("/environment/wrecks/explorablewreck_")
+        || p.contains("/shipwreck/shipwreck")
+    {
         Kind::LargeWreck
     } else if p.contains("/fragments/") || t.ends_with("fragment") {
         Kind::Fragment
@@ -1294,6 +1325,43 @@ mod biome_tests {
         let entry = &rows[b][&Kind::Fauna][&m.types[entity].name];
         assert_eq!(entry.slots, 1);
         assert_eq!(entry.placements, 0);
+    }
+    #[test]
+    fn below_zero_wrecks_and_bases_classify_structurally() {
+        let entity = |prefab: &str| Entity {
+            id: String::new(),
+            name: String::new(),
+            tech: String::new(),
+            prefab: prefab.into(),
+        };
+        for (prefab, expected) in [
+            (
+                "WorldEntities/ShipWreck/ShipWreck1.prefab",
+                Kind::LargeWreck,
+            ),
+            (
+                "WorldEntities/ShipWreck/ShipWreck3.prefab",
+                Kind::LargeWreck,
+            ),
+            (
+                "WorldEntities/ShipWreck/crashed_ship_chunk_01.prefab",
+                Kind::Wreck,
+            ),
+            (
+                "WorldEntities/Alterra/AbandonedBases/AlterraBase1/Alterra_Base_1.prefab",
+                Kind::Base,
+            ),
+            (
+                "WorldEntities/Alterra/ResearchBase/Base_ResearchBase_03.prefab",
+                Kind::Base,
+            ),
+        ] {
+            assert_eq!(kind(&entity(prefab)), expected, "{prefab}");
+        }
+        assert_ne!(
+            kind(&entity("WorldEntities/ShipWreck/ShipWreck_bed_wide.prefab")),
+            Kind::LargeWreck
+        );
     }
     #[test]
     #[cfg_attr(

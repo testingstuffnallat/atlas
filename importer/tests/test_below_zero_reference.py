@@ -8,7 +8,7 @@ import unittest
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
-from below_zero_reference import select_current_pda, extract_events, parse
+from below_zero_reference import _concise_event_title, select_current_pda, extract_events, parse
 from extract_field_guide import survival_rules
 
 
@@ -37,7 +37,7 @@ class BelowZeroReferenceTests(unittest.TestCase):
                 "PDADataV2",
                 200,
                 header("PDADataV2")
-                + '\tList`1 log\n\t\tArray Array\n\t\tint size = 3\n\t\t\t[0]\n\t\t\tEntryData data\n\t\t\t\tstring key = "CurrentLog"\n\t\t\t[1]\n\t\t\tEntryData data\n\t\t\t\tstring key = "Test_Radio1"\n\t\t\t[2]\n\t\t\tEntryData data\n\t\t\t\tstring key = "Test_Radio2"\n',
+                + '\tList`1 log\n\t\tArray Array\n\t\tint size = 6\n\t\t\t[0]\n\t\t\tEntryData data\n\t\t\t\tstring key = "CurrentLog"\n\t\t\t[1]\n\t\t\tEntryData data\n\t\t\t\tstring key = "Test_Radio1"\n\t\t\t[2]\n\t\t\tEntryData data\n\t\t\t\tstring key = "Test_Radio2"\n\t\t\t[3]\n\t\t\tEntryData data\n\t\t\t\tstring key = "Call_Test1"\n\t\t\t[4]\n\t\t\tEntryData data\n\t\t\t\tstring key = "Contest_Log"\n\t\t\t[5]\n\t\t\tEntryData data\n\t\t\t\tstring key = "Call_Alan_PrecursorArtifact_found3"\n',
             ),
             (
                 "StoryGoalManager",
@@ -77,7 +77,8 @@ class BelowZeroReferenceTests(unittest.TestCase):
         ET.ElementTree(root).write(folder / "assets.xml")
         (folder / "source-links.json").write_text("{}")
         (folder / "TechType.cs").write_text("public enum TechType {\n None = 0,\n}\n")
-        (folder / "English.json").write_text('{"CurrentLog":"Current message"}')
+        dialogue = "First line of dialogue\nSecond line of dialogue"
+        (folder / "English.json").write_text(json.dumps({"CurrentLog": "Current message", "Call_Alan_PrecursorArtifact_found3": dialogue, "Log_Call_Alan_PrecursorArtifact_found3": dialogue}))
 
     def test_current_data_and_branch_polarity(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -95,7 +96,14 @@ class BelowZeroReferenceTests(unittest.TestCase):
             records = {e["id"]: e for e in result["events"]}
             self.assertEqual(
                 set(records),
-                {"CurrentLog", "TrueGoal", "FalseGoal", "Test_Radio1"},
+                {
+                    "CurrentLog",
+                    "TrueGoal",
+                    "FalseGoal",
+                    "Test_Radio1",
+                    "Contest_Log",
+                    "Call_Alan_PrecursorArtifact_found3",
+                },
             )
             # Referenced empty placeholder: published, labelled, no
             # invented route. Listener-only placeholder stays hidden.
@@ -110,12 +118,24 @@ class BelowZeroReferenceTests(unittest.TestCase):
             )
             self.assertEqual(records["Test_Radio1"]["routes"], [])
             self.assertNotIn("placeholder", records["CurrentLog"])
+            # Unreferenced empty delimited test token stays hidden;
+            # Contest_Log is not a test token.
+            self.assertNotIn("Call_Test1", records)
+            self.assertNotIn("placeholder", records["Contest_Log"])
             self.assertEqual(
                 records["TrueGoal"]["routes"][0]["required"], ["Trigger", "Choice"]
             )
             self.assertEqual(records["FalseGoal"]["routes"][0]["required"], ["Trigger"])
             self.assertEqual(records["FalseGoal"]["routes"][0]["forbidden"], ["Choice"])
             self.assertEqual(result["story_version"], 2)
+            call = records["Call_Alan_PrecursorArtifact_found3"]
+            self.assertEqual(call["title"], "Call Alan Precursor Artifact found3")
+            self.assertIn("Second line of dialogue", call["message"])
+
+    def test_dialogue_localization_is_not_used_as_title(self):
+        dialogue = "A long spoken line that repeats the message exactly"
+        self.assertEqual(_concise_event_title("Call_Example_found2", [dialogue], dialogue), "Call Example found2")
+        self.assertEqual(_concise_event_title("RealLog", ["A concise heading"], dialogue), "A concise heading")
 
     def test_incomplete_unity_array_is_rejected(self):
         node = parse(

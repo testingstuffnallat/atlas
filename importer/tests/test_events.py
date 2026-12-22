@@ -28,6 +28,11 @@ class EventsTests(unittest.TestCase):
                 "ItemGoal",
             )
 
+    def test_dialogue_localization_is_not_used_as_title(self):
+        dialogue = "A long spoken line that repeats the message exactly"
+        self.assertEqual(m._concise_event_title("Call_Example_found2", [dialogue], dialogue), "Call Example found2")
+        self.assertEqual(m._concise_event_title("RealLog", [None, "A concise heading"], dialogue), "A concise heading")
+
     def test_missing_required_array_is_error(self):
         with self.assertRaisesRegex(ValueError, "Missing"):
             m.blocks("MonoScript descriptor", "BiomeGoal")
@@ -132,11 +137,14 @@ class EventsTests(unittest.TestCase):
             )
             pda = root / "pda.txt"
             pda.write_text(
-                "List`1 log\n\t\tint size = 4\n"
+                "List`1 log\n\t\tint size = 7\n"
                 '\t\t\t\tstring key = "Test_Radio1"\n'
                 '\t\t\t\tstring key = "Test_Radio2"\n'
                 '\t\t\t\tstring key = "Deprecated_Log"\n'
-                '\t\t\t\tstring key = "RealLog"\n',
+                '\t\t\t\tstring key = "RealLog"\n'
+                '\t\t\t\tstring key = "Call_Test1"\n'
+                '\t\t\t\tstring key = "Call_Test2"\n'
+                '\t\t\t\tstring key = "Contest_Log"\n',
                 encoding="utf-8",
             )
             # A serialized trigger dump already in the import references
@@ -148,11 +156,13 @@ class EventsTests(unittest.TestCase):
                 "\tStoryGoal onUseGoal\n"
                 '\t\tstring key = "Test_Radio1"\n'
                 "\tStoryGoal disableOnGoal\n"
-                '\t\tstring key = "Test_Radio2"\n',
+                '\t\tstring key = "Test_Radio2"\n'
+                "\tStoryGoal triggerIfTrue\n"
+                '\t\tstring key = "Call_Test2"\n',
                 encoding="utf-8",
             )
             language = root / "english.json"
-            language.write_text('{"RealLog": "A real entry"}', encoding="utf-8")
+            language.write_text(json.dumps({"RealLog": "First line\nSecond line", "Log_RealLog": "First line\nSecond line"}), encoding="utf-8")
             enum = root / "TechType.cs"
             enum.write_text("", encoding="utf-8")
             for name in ["CrashedShipExploder", "LeakingRadiation", "SeaEmperor"]:
@@ -215,6 +225,15 @@ class EventsTests(unittest.TestCase):
             )
             self.assertIn("RealLog", events)
             self.assertNotIn("placeholder", events["RealLog"])
+            # Delimited test token: unreferenced empty Call_Test1 stays
+            # hidden, a triggerIfTrue reference publishes Call_Test2
+            # labelled, and Contest_Log is not a test token.
+            self.assertNotIn("Call_Test1", events)
+            self.assertTrue(events["Call_Test2"]["placeholder"])
+            self.assertIn("Contest_Log", events)
+            self.assertNotIn("placeholder", events["Contest_Log"])
+            self.assertEqual(events["RealLog"]["title"], "Real Log")
+            self.assertIn("Second line", events["RealLog"]["message"])
             # A compound goal preconditioning on itself is delayed
             # self-execution, not a self-loop connection.
             self.assertEqual(events["SelfDownload"]["routes"][0]["required"], [])

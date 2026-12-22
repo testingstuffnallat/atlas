@@ -7,23 +7,56 @@ is used, why it exists, the evidence for it, and how it could be
 removed. If a rule is not in this document, it should not be in the
 code.
 
-## Empty PDA placeholder name prefixes
+## Empty PDA placeholder name tokens
 
 - Where: `tools/extract_events.py`, `tools/below_zero_reference.py`
   (`PLACEHOLDER_KEY`).
-- Rule: an empty PDA catalogue entry whose key starts with `test`,
-  `deprecated`, `unused` or `obsolete` followed by `_` or `-` is held
-  back. It is published, labelled as a placeholder, only when story
+- Rule: an empty PDA catalogue entry whose key contains `test`,
+  `deprecated`, `unused` or `obsolete` as a delimited token (bounded
+  by the start of the key or `_`/`-`, and followed by `_`, `-`, a
+  digit or the end of the key) is held back. `Call_Test1` counts;
+  `Contest_Log` and `Testament_Log` do not. Entries with message text
+  are never held back by this rule. It is published, labelled as a placeholder, only when story
   data in the import references it. Unreferenced ones stay hidden.
 - Why: the catalogue alone cannot tell a reachable empty entry from a
   leftover placeholder, and showing every empty test entry as a real
   event is misleading.
 - Evidence: Subnautica audit, 22 December 2026. `Test_Radio2` to
   `Test_Radio4` are catalogue-only with no assembly literals, while
-  `Test_Radio1` is referenced by a teleporter terminal (below).
+  `Test_Radio1` is referenced by a teleporter terminal (below). The
+  Below Zero audit export checked 23 December 2026 likewise showed
+  `Call_Test1`, `Call_Test1_Dialogue` and `Call_Test1_VoiceMail` as
+  PDA-catalogue-only with no assembly literals; they were absent from
+  the imported Below Zero events checked the same day, so the token
+  rule is a guard for catalogues that do surface them, not a claim
+  they were visible.
 - Remove by: deriving reachability for every catalogue entry from
   serialized references and code, then publishing by evidence alone
   with no name rule.
+
+## Event dialogue used as a title
+
+- Where: `tools/extract_events.py`, `tools/below_zero_reference.py`
+  (`_concise_event_title`), `src/format.rs`
+  (`event_display_title`).
+- Rule: a localized event title candidate is accepted only when it
+  is one short line (at most 96 characters and 14 words) and does
+  not repeat the event message. Otherwise Atlas derives the title
+  from the goal key, for example `Call_Alan_PrecursorArtifact_found3`
+  becomes "Call Alan Precursor Artifact found3". The runtime applies
+  the same rule to older imports, so no reimport is needed for the
+  list, hover or detail heading to become concise. The full dialogue
+  remains in the message and remains searchable.
+- Why: some Below Zero `Log_<goal>` localization values contain the
+  full call transcript rather than a heading. Using that value as
+  the title made giant list rows and duplicated the dialogue in the
+  heading, hover and message.
+- Evidence: Below Zero Events screenshot, 23 December 2026, with
+  `Call_Alan_PrecursorArtifact_found3` showing the whole Alan call
+  as its title beside concise `found2` and `found4` entries.
+- Remove by: importing an authored short title for every event from
+  the game data, if one is ever found, instead of inferring from
+  localization shape.
 
 ## Targeted story prefab scan
 
@@ -67,7 +100,13 @@ code.
   makes orphan goals look reachable.
 - Evidence: `Goal_Disable_Gun` has 83 `disableOnGoal` listeners and
   real triggers on the disable-gun terminal and handler; the audit
-  must reach its verdict through the triggers.
+  must reach its verdict through the triggers. The Below Zero audit
+  export checked 23 December 2026 had complete bundle coverage and
+  showed `triggerIfTrue`/`triggerIfFalse` outcomes, `Ordered*`
+  `data.key` entries, `triggerOn*` and `storyGoalOnOpen` being
+  reported as listener or unclassified even though the Below Zero
+  extractor schedules branching and ordered entries from those
+  fields.
 - Remove by: decompiling every component type with a StoryGoal field
   and classifying by whether its code schedules or observes the goal.
 

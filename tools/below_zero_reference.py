@@ -18,14 +18,61 @@ from fs_utils import ensure_dir
 # unreferenced one stays hidden. References inside prefab bundles are
 # not part of the Events dump, so a placeholder referenced only there
 # stays hidden too.
-PLACEHOLDER_KEY = re.compile(r"(?i)(test|deprecated|unused|obsolete)[_\-]")
+# Delimited token, not only a prefix: Call_Test1 counts, Contest_Log
+# and Testament_Log do not. The empty-message check at the call site
+# is what keeps a real entry with such a name visible.
+PLACEHOLDER_KEY = re.compile(
+    r"(?i)(?:^|[_\-])(test|deprecated|unused|obsolete)(?=$|[_\-]|\d)"
+)
 LISTENER_FIELD_PREFIXES = (
     "disableOn",
     "branchOn",
     "listenFor",
     "prerequisite",
-    "triggerIf",
 )
+
+
+def clean(value):
+    return re.sub(r"<[^>]*>", "", str(value)).strip()
+
+
+def _normalised_event_text(value):
+    return " ".join(str(value).casefold().split()).strip(" .!?")
+
+
+def _event_fallback_title(key):
+    text = key.removeprefix("world:").removeprefix("Log_").replace("_", " ")
+    text = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", text)
+    return " ".join(text.split()) or key
+
+
+def _concise_event_title(key, candidates, message):
+    """Pick a title, rejecting localization values that are dialogue.
+
+    Some Below Zero ``Log_<goal>`` values contain the full call
+    transcript rather than a heading. A candidate is only a title
+    when it is one short line and does not repeat the message;
+    otherwise the goal key itself is the honest concise name. The
+    full text remains in ``message`` and therefore in search.
+    """
+    message_normalised = _normalised_event_text(message)
+    for candidate in candidates:
+        title = clean(candidate or "")
+        normalised = _normalised_event_text(title)
+        if (
+            title
+            and "\n" not in title
+            and len(title) <= 96
+            and len(title.split()) <= 14
+            and normalised != message_normalised
+            and not (
+                len(normalised) >= 24
+                and message_normalised
+                and (normalised in message_normalised or message_normalised in normalised)
+            )
+        ):
+            return title
+    return _event_fallback_title(key)
 
 
 def stage_main(game, destination):
@@ -258,17 +305,14 @@ def extract_events(dump, pda, language, tech_enum, output):
     coverage = {}
     placeholder_keys = set()
 
-    def clean(value):
-        return re.sub(r"<[^>]*>", "", value).strip()
-
     def record(key, kind=3):
         if key not in records:
-            fallback = re.sub(
-                r"(?<=[a-z0-9])(?=[A-Z])",
-                " ",
-                key.removeprefix("Log_").replace("_", " "),
+            message = clean(lang.get(key, lang.get("EncyDesc_" + key, "")))
+            title = _concise_event_title(
+                key,
+                [lang.get("Log_" + key), lang.get("Ency_" + key)],
+                message,
             )
-            title = lang.get("Log_" + key, lang.get("Ency_" + key, fallback))
             category = (
                 "Contacts"
                 if kind == 4 or "call" in key.lower() or "alan" in key.lower()
@@ -276,9 +320,9 @@ def extract_events(dump, pda, language, tech_enum, output):
             )
             records[key] = dict(
                 id=key,
-                title=clean(title),
+                title=title,
                 category=category,
-                message=clean(lang.get(key, lang.get("EncyDesc_" + key, ""))),
+                message=message,
                 trigger="",
                 reason="",
                 conditions=[],
@@ -301,7 +345,7 @@ def extract_events(dump, pda, language, tech_enum, output):
         key = log.get("key", "")
         if not key:
             continue
-        if PLACEHOLDER_KEY.match(key) and not clean(
+        if PLACEHOLDER_KEY.search(key) and not clean(
             lang.get(key, lang.get("EncyDesc_" + key, ""))
         ):
             # Held back for now. If a goal table, unlock table,

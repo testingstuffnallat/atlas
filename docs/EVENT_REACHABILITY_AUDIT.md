@@ -40,7 +40,10 @@ report then marks coverage incomplete and its verdicts are provisional.
 Code coverage is reported separately: if SchemaProbe cannot decompile
 one requested type, the rest are retried individually, the failed types
 are listed, and verdicts without trigger evidence stay provisional
-until a rerun decompiles them.
+until a rerun decompiles them. Types with goal-named fields are
+requested by metadata full name, including the declaring chain for
+nested types (`Namespace.Outer+Inner`), because a nested type's leaf
+name alone can be ambiguous.
 
 Optionally audit goal ids from an existing Atlas import as well, so
 goals missing from the game tables still get a verdict:
@@ -65,12 +68,19 @@ For each goal key, evidence rows of these kinds:
   `storyGoal`, `customGoalText`, `enterCustomGoalText`,
   `customGoalOnEnter`, `customGoal`, and similar), a goal-table entry,
   or a serialized `StoryGoal` object held in a trigger field such as
-  `goal`, `onUseGoal` or `gunDeactivate`
+  `goal`, `onUseGoal`, `gunDeactivate`, `triggerOn*`,
+  `storyGoalOnOpen`, branching `triggerIfTrue`/`triggerIfFalse`, or
+  `data` on an `Ordered*` component
 - `listener`: fields that only react to a goal (`disableOnGoal`,
   `branchOnStoryGoal`, `listenForGoal`, `OnGoalUnlock`, and similar),
   including a serialized `StoryGoal` held in a listener field. The
   parent field decides direction, not the `StoryGoal` type itself.
-- `required`: compound/ordered preconditions naming the goal
+  In a branching entry, `branchOnStoryGoal` is the tested goal, while
+  the selected `triggerIfTrue`/`triggerIfFalse` outcome schedules its
+  StoryGoal.
+- `required`: compound/ordered/branching preconditions naming the
+  goal, including a branching entry's `trigger` and an ordered
+  group's `triggerGoalKeys`
 - `unclassified`: a goal-named field whose direction the field name
   does not establish. Purely numeric placeholder values in goal-named
   string fields are ignored rather than reported as goal keys.
@@ -94,7 +104,7 @@ each verdict separately, states bundle and code coverage, and marks
 verdicts `provisional` when either is incomplete.
 
 An empty PDA placeholder can still have serialized trigger evidence.
-For example, a `test_`/`deprecated_`-prefixed catalogue entry with no
+For example, a catalogue entry with a delimited `test`/`deprecated` name token with no
 message may be referenced by a prefab's `onUseGoal` field. The audit
 reports that evidence as found. Atlas publishes such a placeholder,
 labelled as a placeholder, when story data in the Events import

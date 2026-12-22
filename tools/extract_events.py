@@ -19,14 +19,18 @@ KINDS = {0: "PDA", 1: "Radio", 2: "Encyclopedia", 3: "Story"}
 # references inside targeted story prefab bundles are dumped by the
 # importer into prefab-scan and scanned; references outside that
 # targeted scan stay hidden, stated in the output limitations.
-PLACEHOLDER_KEY = re.compile(r"(?i)(test|deprecated|unused|obsolete)[_\-]")
+# Delimited token, not only a prefix: Call_Test1 counts, Contest_Log
+# and Testament_Log do not. The empty-message check at the call site
+# is what keeps a real entry with such a name visible.
+PLACEHOLDER_KEY = re.compile(
+    r"(?i)(?:^|[_\-])(test|deprecated|unused|obsolete)(?=$|[_\-]|\d)"
+)
 # StoryGoal parent fields that listen for a goal instead of triggering it.
 LISTENER_FIELD_PREFIXES = (
     "disableOn",
     "branchOn",
     "listenFor",
     "prerequisite",
-    "triggerIf",
 )
 
 
@@ -72,6 +76,45 @@ def clean(text):
     return re.sub(r"<[^>]*>", "", text).strip()
 
 
+def _normalised_event_text(value):
+    return " ".join(str(value).casefold().split()).strip(" .!?")
+
+
+def _event_fallback_title(key):
+    text = key.removeprefix("world:").removeprefix("Log_").replace("_", " ")
+    text = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", text)
+    return " ".join(text.split()) or key
+
+
+def _concise_event_title(key, candidates, message):
+    """Pick a title, rejecting localization values that are dialogue.
+
+    Some Below Zero ``Log_<goal>`` values contain the full call
+    transcript rather than a heading. A candidate is only a title
+    when it is one short line and does not repeat the message;
+    otherwise the goal key itself is the honest concise name. The
+    full text remains in ``message`` and therefore in search.
+    """
+    message_normalised = _normalised_event_text(message)
+    for candidate in candidates:
+        title = clean(candidate or "")
+        normalised = _normalised_event_text(title)
+        if (
+            title
+            and "\n" not in title
+            and len(title) <= 96
+            and len(title.split()) <= 14
+            and normalised != message_normalised
+            and not (
+                len(normalised) >= 24
+                and message_normalised
+                and (normalised in message_normalised or message_normalised in normalised)
+            )
+        ):
+            return title
+    return _event_fallback_title(key)
+
+
 # Retain evidence from game code separately from serialized goal fields when describing triggers.
 def runtime_facts(text):
     """Expose actual expressions from local code, without hand-written event narratives.
@@ -106,13 +149,12 @@ def extract(dump, pda, language, tech_enum, code, output):
     def item(n):
         return lang.get(tech.get(n, ""), tech.get(n, f"TechType {n}"))
 
-    def title(key):
-        fallback = re.sub(
-            r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])",
-            " ",
-            key.replace("_", " "),
+    def title(key, message):
+        return _concise_event_title(
+            key,
+            [lang.get("Log_" + key), lang.get("Ency_" + key)],
+            message,
         )
-        return clean(lang.get("Log_" + key, lang.get("Ency_" + key, fallback)))
 
     records = {}
     sources = {}
@@ -128,11 +170,12 @@ def extract(dump, pda, language, tech_enum, code, output):
                 if kind == 1 or key.startswith("Radio")
                 else "Story"
             )
+            message = clean(lang.get(key, lang.get("EncyDesc_" + key, "")))
             records[key] = dict(
                 id=key,
-                title=title(key),
+                title=title(key, message),
                 category=category,
-                message=clean(lang.get(key, lang.get("EncyDesc_" + key, ""))),
+                message=message,
                 trigger="",
                 reason="",
                 conditions=[],
@@ -200,7 +243,7 @@ def extract(dump, pda, language, tech_enum, code, output):
         raise ValueError("Incomplete PDA log array")
     for key in keys:
         key = json.loads(key)
-        if PLACEHOLDER_KEY.match(key) and not clean(
+        if PLACEHOLDER_KEY.search(key) and not clean(
             lang.get(key, lang.get("EncyDesc_" + key, ""))
         ):
             # Held back for now. If a goal table, unlock table,

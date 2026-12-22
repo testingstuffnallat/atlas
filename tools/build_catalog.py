@@ -26,8 +26,14 @@ def category(e):
         return "Eggs"
     if "escapepod" in p or "lifepod" in p:
         return "Lifepod"
-    if "/environment/wrecks/explorablewreck_" in p:
+    if "/environment/wrecks/explorablewreck_" in p or (
+        "/shipwreck/" in p
+        and stem.startswith("shipwreck")
+        and stem[9:].isdigit()
+    ):
         return "LargeWreck"
+    if stem.startswith("crashed_ship_chunk") or stem == "explodedwreckage":
+        return "Wreck"
     if "/fragments/" in p or t.endswith("fragment"):
         return "Fragment"
     if "/creatures/" in p or t in ["floater", "largefloater"]:
@@ -94,6 +100,8 @@ def category(e):
     if (
         "/abandonedbases/" in p
         or "submarine/build" in p
+        or ("/researchbase/" in p and stem.startswith("base_"))
+        or stem.startswith("alterra_base_")
         or any(s in stem for s in ["lostriverbase", "lavacastlebase"])
     ):
         return "Base"

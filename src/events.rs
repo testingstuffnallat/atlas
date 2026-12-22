@@ -2,7 +2,7 @@
 use eframe::egui::{self, RichText};
 use serde::Deserialize;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -42,6 +42,30 @@ struct Event {
     placeholder: bool,
 }
 
+#[derive(Clone)]
+enum ListRow {
+    Header {
+        category: String,
+        count: usize,
+        open: bool,
+    },
+    Event {
+        index: usize,
+        title: String,
+    },
+    Empty,
+    Spacer,
+}
+struct ListCache {
+    query: String,
+    only_unused: bool,
+    closed: HashSet<String>,
+    rows: std::sync::Arc<Vec<ListRow>>,
+    categories: Vec<String>,
+    matching: usize,
+    heights: std::sync::Arc<Vec<f32>>,
+    height_key: Option<(u32, u32, u32, bool, u32, usize)>,
+}
 pub struct Events {
     data_dir: PathBuf,
     pub save: Option<std::sync::Arc<serde_json::Value>>,
@@ -55,6 +79,12 @@ pub struct Events {
     player: crate::audio::Player,
     playing_entry: Option<usize>,
     loaded: bool,
+    prepared_key: Option<(usize, String, String)>,
+    prepared_titles: Vec<String>,
+    prepared_search: Vec<String>,
+    list_cache: Option<ListCache>,
+    badge_save: Option<std::sync::Arc<serde_json::Value>>,
+    badges: std::sync::Arc<Vec<Option<(String, egui::Color32)>>>,
 }
 impl Events {
     #[cfg(test)]
@@ -78,6 +108,12 @@ impl Events {
             player: Default::default(),
             playing_entry: None,
             loaded: false,
+            prepared_key: None,
+            prepared_titles: Vec::new(),
+            prepared_search: Vec::new(),
+            list_cache: None,
+            badge_save: None,
+            badges: std::sync::Arc::new(Vec::new()),
         };
         if load {
             result.reload();
@@ -136,6 +172,12 @@ impl Events {
         self.loaded = true;
         self.stop_audio();
         self.selected = None;
+        self.prepared_key = None;
+        self.prepared_titles.clear();
+        self.prepared_search.clear();
+        self.list_cache = None;
+        self.badge_save = None;
+        self.badges = std::sync::Arc::new(Vec::new());
         match load_document(&self.data_dir) {
             Ok(document) => {
                 self.document = Some(document);
@@ -147,13 +189,184 @@ impl Events {
             }
         }
     }
+
+    fn ensure_prepared(&mut self) {
+        let Some(document) = &self.document else {
+            return;
+        };
+        let key = (
+            document.events.len(),
+            document
+                .events
+                .first()
+                .map(|event| event.id.clone())
+                .unwrap_or_default(),
+            document
+                .events
+                .last()
+                .map(|event| event.id.clone())
+                .unwrap_or_default(),
+        );
+        if self.prepared_key.as_ref() == Some(&key)
+            && self.prepared_titles.len() == document.events.len()
+        {
+            return;
+        }
+        self.prepared_titles = document.events.iter().map(display_title).collect();
+        self.prepared_search = document
+            .events
+            .iter()
+            .map(|event| {
+                let mut text = String::new();
+                for part in [
+                    &event.id,
+                    &event.title,
+                    &event.category,
+                    &event.message,
+                    &event.trigger,
+                ] {
+                    text.push_str(&part.to_lowercase());
+                    text.push('\n');
+                }
+                for part in event.conditions.iter().chain(event.effects.iter()) {
+                    text.push_str(&part.to_lowercase());
+                    text.push('\n');
+                }
+                text
+            })
+            .collect();
+        self.prepared_key = Some(key);
+        self.list_cache = None;
+        self.badge_save = None;
+        self.badges = std::sync::Arc::new(Vec::new());
+    }
+
+    fn ensure_badges(&mut self) {
+        let Some(document) = &self.document else {
+            return;
+        };
+        match &self.save {
+            None => {
+                if self.badge_save.is_some() || !self.badges.is_empty() {
+                    self.badge_save = None;
+                    self.badges = std::sync::Arc::new(Vec::new());
+                    if let Some(cache) = &mut self.list_cache {
+                        cache.height_key = None;
+                    }
+                }
+            }
+            Some(save) => {
+                if self
+                    .badge_save
+                    .as_ref()
+                    .is_some_and(|cached| std::sync::Arc::ptr_eq(cached, save))
+                    && self.badges.len() == document.events.len()
+                {
+                    return;
+                }
+                self.badges = std::sync::Arc::new(
+                    document
+                        .events
+                        .iter()
+                        .map(|event| Some(event_badge(save, &event.id)))
+                        .collect(),
+                );
+                self.badge_save = Some(save.clone());
+                if let Some(cache) = &mut self.list_cache {
+                    cache.height_key = None;
+                }
+            }
+        }
+    }
+
+    fn ensure_list(&mut self, query: &str) {
+        if self.list_cache.as_ref().is_some_and(|cache| {
+            cache.query == query
+                && cache.only_unused == self.show_only_unused
+                && cache.closed == self.closed
+        }) {
+            return;
+        }
+        let Some(document) = &self.document else {
+            return;
+        };
+        let mut groups = BTreeMap::<String, Vec<usize>>::new();
+        for (index, event) in document.events.iter().enumerate() {
+            if self.show_only_unused && !event_is_unused(event) {
+                continue;
+            }
+            if !query.is_empty()
+                && !self
+                    .prepared_search
+                    .get(index)
+                    .is_some_and(|text| text.contains(query))
+            {
+                continue;
+            }
+            groups
+                .entry(event.category.clone())
+                .or_default()
+                .push(index);
+        }
+        let matching = groups.values().map(Vec::len).sum();
+        let categories: Vec<String> = groups.keys().cloned().collect();
+        let mut rows = Vec::new();
+        if groups.is_empty() {
+            rows.push(ListRow::Empty);
+        }
+        for (category, indices) in groups {
+            let open = !query.is_empty() || !self.closed.contains(&category);
+            rows.push(ListRow::Header {
+                category: category.clone(),
+                count: indices.len(),
+                open,
+            });
+            if !open {
+                continue;
+            }
+            // Duplicate occurrence suffixes are resolved once while
+            // building the cached rows, not by rescanning the whole
+            // category for every row on every frame.
+            let mut totals = HashMap::<&str, usize>::new();
+            for &index in &indices {
+                *totals.entry(&self.prepared_titles[index]).or_default() += 1;
+            }
+            let mut seen = HashMap::<&str, usize>::new();
+            for index in indices {
+                let base = &self.prepared_titles[index];
+                let occurrence = {
+                    let entry = seen.entry(base).or_default();
+                    *entry += 1;
+                    *entry
+                };
+                let title = if totals[base.as_str()] > 1 {
+                    format!("{base} ({occurrence})")
+                } else {
+                    base.clone()
+                };
+                rows.push(ListRow::Event { index, title });
+            }
+        }
+        rows.push(ListRow::Spacer);
+        self.list_cache = Some(ListCache {
+            query: query.to_owned(),
+            only_unused: self.show_only_unused,
+            closed: self.closed.clone(),
+            rows: std::sync::Arc::new(rows),
+            categories,
+            matching,
+            heights: std::sync::Arc::new(Vec::new()),
+            height_key: None,
+        });
+    }
+
     /// Returns true when the user requests extraction from their installation.
     pub fn ui(&mut self, ctx: &egui::Context, show_only_unused_enabled: bool) -> bool {
         if !show_only_unused_enabled {
             self.clear_show_only_unused();
         }
         self.ensure_loaded();
-        let Some(document) = &self.document else {
+        if self.document.is_none() {
             let mut import = false;
             egui::CentralPanel::default().show(ctx, |ui| {
                 crate::ui_polish::page_header(ui, crate::game_profile::capabilities().events_title);
@@ -162,14 +375,15 @@ impl Events {
                 import = ui.button("Import events…").clicked();
             });
             return import;
-        };
+        }
+        self.ensure_prepared();
         let mut import = false;
         let query = crate::ui_polish::normalised_query(&self.search);
         if self.show_only_unused
             && self.selected.is_some_and(|index| {
-                document
-                    .events
-                    .get(index)
+                self.document
+                    .as_ref()
+                    .and_then(|document| document.events.get(index))
                     .is_none_or(|event| !event_is_unused(event))
             })
         {
@@ -177,7 +391,15 @@ impl Events {
             self.player.stop();
             self.playing_entry = None;
         }
-        let groups = matching_groups(&document.events, &query, self.show_only_unused);
+        self.ensure_badges();
+        self.ensure_list(&query);
+        let (matching, categories, rows) = self
+            .list_cache
+            .as_ref()
+            .map(|cache| (cache.matching, cache.categories.clone(), cache.rows.clone()))
+            .unwrap_or_default();
+        let badges = self.badges.clone();
+        let document = self.document.as_ref().unwrap();
         egui::SidePanel::left("events_sidebar")
             .default_width(crate::ui_polish::LIST_SIDEBAR.default)
             .width_range(crate::ui_polish::LIST_SIDEBAR.range())
@@ -214,112 +436,110 @@ impl Events {
                             "Show placeholder events only, instead of the full event list.",
                         );
                 }
-                ui.weak(format!(
-                    "{} matching events",
-                    groups.values().map(Vec::len).sum::<usize>()
-                ));
+                ui.weak(format!("{matching} matching events"));
                 ui.horizontal_wrapped(|ui| {
                     if ui.small_button("Expand All").clicked() {
                         self.closed.clear();
+                        self.list_cache = None;
                     }
                     if ui.small_button("Collapse All").clicked() {
-                        self.closed.extend(groups.keys().cloned());
+                        self.closed.extend(categories.iter().cloned());
+                        self.list_cache = None;
                     }
                 });
-                crate::ui_polish::bounded_list_scroll(ui, "events_list_scroll", None, |ui| {
-                    // Bottom padding is added after the categories below.
-                    if groups.is_empty() {
-                        crate::ui_polish::empty_state(ui, "No matching events.");
-                    }
-                    for (category, indices) in &groups {
-                        // L2 plain collapsing inside the single list
-                        // scroll; resizable sections here nested a
-                        // second scrollbar per category.
-                        // Search force-opens every category; the closed set is
-                        // restored untouched when the query clears.
-                        let open = !query.is_empty() || !self.closed.contains(category);
-                        let header = egui::CollapsingHeader::new(format!(
-                            "{} ({})",
-                            category,
-                            indices.len()
-                        ))
-                        .id_salt(format!("event-category-{category}"))
-                        .open(Some(open))
-                        .show(ui, |ui| {
-                            for &index in indices {
-                                let event = &document.events[index];
-                                ui.horizontal_top(|ui| {
-                                    let badge =
-                                        self.save.as_ref().map(|save| event_badge(save, &event.id));
-                                    let color = badge
-                                        .as_ref()
-                                        .map(|(_, color)| *color)
-                                        .unwrap_or(ui.visuals().text_color());
-                                    let badge_text_width = badge.as_ref().map(|(text, _)| {
-                                        ui.painter()
-                                            .layout_no_wrap(
-                                                text.clone(),
-                                                egui::TextStyle::Small.resolve(ui.style()),
+                ensure_heights(&mut self.list_cache, &badges, ui, width);
+                let heights = self
+                    .list_cache
+                    .as_ref()
+                    .map(|cache| cache.heights.clone())
+                    .unwrap_or_default();
+                // Only the visible slice is laid out. Titles, search
+                // text, duplicate suffixes, badges and row heights
+                // are cached above, so scrolling 968 Below Zero
+                // events does not re-lowercase dialogue, rescan save
+                // arrays or measure every row on every frame.
+                crate::ui_polish::bounded_variable_virtual_list_scroll(
+                    ui,
+                    "events_list_scroll",
+                    &heights,
+                    |ui, range| {
+                        for row_index in range {
+                            let height = heights[row_index];
+                            crate::ui_polish::exact_height_row(
+                                ui,
+                                ("event-row", row_index),
+                                height,
+                                |ui| match &rows[row_index] {
+                                    ListRow::Header {
+                                        category,
+                                        count,
+                                        open,
+                                    } => {
+                                        if crate::ui_polish::group_header_row(
+                                            ui, category, *count, *open,
+                                        ) && query.is_empty()
+                                        {
+                                            if *open {
+                                                self.closed.insert(category.clone());
+                                            } else {
+                                                self.closed.remove(category);
+                                            }
+                                            self.list_cache = None;
+                                        }
+                                    }
+                                    ListRow::Event { index, title } => {
+                                        let event = &document.events[*index];
+                                        ui.horizontal_top(|ui| {
+                                            let badge =
+                                                badges.get(*index).and_then(|badge| badge.clone());
+                                            let color = badge
+                                                .as_ref()
+                                                .map(|(_, color)| *color)
+                                                .unwrap_or(ui.visuals().text_color());
+                                            let badge_text_width =
+                                                badge.as_ref().map(|(text, _)| {
+                                                    ui.painter()
+                                                        .layout_no_wrap(
+                                                            text.clone(),
+                                                            egui::TextStyle::Small
+                                                                .resolve(ui.style()),
+                                                            color,
+                                                        )
+                                                        .size()
+                                                        .x
+                                                });
+                                            let width = event_row_width(
+                                                ui.available_width(),
+                                                badge_text_width,
+                                                ui.spacing().item_spacing.x,
+                                            );
+                                            let response = event_row(
+                                                ui,
+                                                width,
+                                                self.selected == Some(*index),
+                                                title,
                                                 color,
-                                            )
-                                            .size()
-                                            .x
-                                    });
-                                    let width = event_row_width(
-                                        ui.available_width(),
-                                        badge_text_width,
-                                        ui.spacing().item_spacing.x,
-                                    );
-                                    let base_title = crate::format::event_title(&event.title);
-                                    let duplicates = indices
-                                        .iter()
-                                        .filter(|&&i| {
-                                            crate::format::event_title(&document.events[i].title)
-                                                == base_title
-                                        })
-                                        .count();
-                                    let occurrence = indices
-                                        .iter()
-                                        .take_while(|&&i| i != index)
-                                        .filter(|&&i| {
-                                            crate::format::event_title(&document.events[i].title)
-                                                == base_title
-                                        })
-                                        .count()
-                                        + 1;
-                                    let title = if duplicates > 1 {
-                                        format!("{base_title} ({occurrence})")
-                                    } else {
-                                        base_title
-                                    };
-                                    let response = event_row(
-                                        ui,
-                                        width,
-                                        self.selected == Some(index),
-                                        &title,
-                                        color,
-                                    );
-                                    if response
-                                        .on_hover_text(format!("{title}\n{}", event.id))
-                                        .clicked()
-                                    {
-                                        self.selected = Some(index);
+                                            );
+                                            if response
+                                                .on_hover_text(format!("{title}\n{}", event.id))
+                                                .clicked()
+                                            {
+                                                self.selected = Some(*index);
+                                            }
+                                            if let Some((badge, color)) = badge {
+                                                crate::ui_polish::badge(ui, &badge, color);
+                                            }
+                                        });
                                     }
-                                    if let Some((badge, color)) = badge {
-                                        crate::ui_polish::badge(ui, &badge, color);
+                                    ListRow::Empty => {
+                                        crate::ui_polish::empty_state(ui, "No matching events.");
                                     }
-                                });
-                            }
-                        });
-                        if header.header_response.clicked() && query.is_empty() {
-                            if open {
-                                self.closed.insert(category.clone());
-                            } else {
-                                self.closed.remove(category);
-                            }
+                                    ListRow::Spacer => {}
+                                },
+                            );
                         }
-                    }
-                });
+                    },
+                );
             });
         if self.playing_entry != self.selected {
             self.player.stop();
@@ -335,7 +555,7 @@ impl Events {
                     };
                     let event = &document.events[index];
                     ui.add_space(crate::ui_polish::PAGE_TOP_INSET);
-                    ui.heading(crate::format::event_title(&event.title));
+                    ui.heading(display_title(event));
                     if let Some(save) = &self.save {
                         let (text, color) = event_badge(save, &event.id);
                         crate::ui_polish::badge(ui, &text, color);
@@ -351,8 +571,9 @@ impl Events {
                             crate::ui_polish::GOLD(),
                         );
                     }
-                    if !event.message.is_empty() {
-                        section(ui, "Message", &event.message);
+                    let message = display_message(event);
+                    if !message.is_empty() {
+                        section(ui, "Message", message);
                     }
                     if !event.audio.is_empty() {
                         crate::ui_polish::card(ui, |ui| {
@@ -475,6 +696,83 @@ impl Events {
         import
     }
 }
+fn ensure_heights(
+    list_cache: &mut Option<ListCache>,
+    badges: &[Option<(String, egui::Color32)>],
+    ui: &egui::Ui,
+    width: f32,
+) {
+    let key = (
+        width.to_bits(),
+        crate::ui_polish::row_height(ui).to_bits(),
+        egui::TextStyle::Button.resolve(ui.style()).size.to_bits(),
+        crate::ui_polish::list_entry_wrap(),
+        crate::ui_polish::list_entry_scale().to_bits(),
+        badges.len(),
+    );
+    let Some(cache) = list_cache else {
+        return;
+    };
+    if cache.height_key == Some(key) && cache.heights.len() == cache.rows.len() {
+        return;
+    }
+    let content_width = (width - crate::ui_polish::SCROLLBAR_INSET).max(24.0);
+    let heights = cache
+        .rows
+        .iter()
+        .map(|row| match row {
+            ListRow::Header {
+                category, count, ..
+            } => crate::ui_polish::list_label_height(
+                ui,
+                RichText::new(format!("{category} ({count})")).strong(),
+                (content_width - 22.0).max(24.0),
+            ),
+            ListRow::Event { index, title } => {
+                let badge_width =
+                    badges
+                        .get(*index)
+                        .and_then(|badge| badge.as_ref())
+                        .map(|(text, color)| {
+                            ui.painter()
+                                .layout_no_wrap(
+                                    text.clone(),
+                                    egui::TextStyle::Small.resolve(ui.style()),
+                                    *color,
+                                )
+                                .size()
+                                .x
+                        });
+                let row_width =
+                    event_row_width(content_width, badge_width, ui.spacing().item_spacing.x);
+                crate::ui_polish::text_list_row_height(ui, title.clone(), row_width, None)
+                    .max(crate::ui_polish::row_height(ui))
+            }
+            ListRow::Empty => crate::ui_polish::row_height(ui) * 2.0,
+            ListRow::Spacer => crate::game_profile::switcher_clearance(),
+        })
+        .collect();
+    cache.heights = std::sync::Arc::new(heights);
+    cache.height_key = Some(key);
+}
+
+fn display_title(event: &Event) -> String {
+    crate::format::event_display_title(&event.id, &event.title, &event.message)
+}
+
+/// Full dialogue for the detail pane, shown once. Older imports can
+/// carry the transcript only in `title`; newer ones carry it in
+/// `message`. Either way the heading stays concise.
+fn display_message(event: &Event) -> &str {
+    if !event.message.trim().is_empty() {
+        &event.message
+    } else if display_title(event) != crate::format::event_title(event.title.trim()) {
+        event.title.trim()
+    } else {
+        ""
+    }
+}
+
 /// Width left for the title button beside an optional status badge.
 /// The badge frame padding and the row item spacing must both be reserved:
 /// under-reserving overflows the row, and an overflowing row inside the
@@ -538,7 +836,7 @@ fn goal_title(id: &str, events: &[Event]) -> String {
     events
         .iter()
         .find(|e| e.id == id)
-        .map(|e| crate::format::event_title(&e.title))
+        .map(display_title)
         .unwrap_or_else(|| crate::companion_data::pretty(id))
 }
 fn friendly_condition(text: &str, events: &[Event]) -> String {
@@ -615,38 +913,6 @@ fn duration(seconds: f64) -> String {
 // Filter first, then group matches so a search never leaves empty category headings.
 fn event_is_unused(event: &Event) -> bool {
     event.placeholder || event.title.trim_end().ends_with("(Placeholder)")
-}
-fn matching_groups(
-    events: &[Event],
-    query: &str,
-    only_unused: bool,
-) -> BTreeMap<String, Vec<usize>> {
-    let mut groups = BTreeMap::<String, Vec<usize>>::new();
-    for (index, event) in events.iter().enumerate() {
-        let matches = (!only_unused || event_is_unused(event))
-            && (query.is_empty()
-                || [
-                    &event.id,
-                    &event.title,
-                    &event.category,
-                    &event.message,
-                    &event.trigger,
-                ]
-                .iter()
-                .any(|text| text.to_lowercase().contains(query))
-                || event
-                    .conditions
-                    .iter()
-                    .chain(event.effects.iter())
-                    .any(|text| text.to_lowercase().contains(query)));
-        if matches {
-            groups
-                .entry(event.category.clone())
-                .or_default()
-                .push(index);
-        }
-    }
-    groups
 }
 fn load_document(data_dir: &Path) -> Result<Document, String> {
     let path = data_dir.join("events.json");
@@ -981,22 +1247,121 @@ mod tests {
     }
     #[test]
     fn search_includes_conditions_effects_and_transcript() {
-        let doc = sample();
+        let mut app = Events::new(PathBuf::from("/no-events"));
+        app.document = Some(sample());
+        app.ensure_prepared();
+        let indices = |app: &Events| {
+            app.list_cache
+                .as_ref()
+                .unwrap()
+                .rows
+                .iter()
+                .filter_map(|row| match row {
+                    ListRow::Event { index, .. } => Some(*index),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
         for query in ["receiver", "destination", "transmission", "goal-a"] {
-            assert_eq!(
-                matching_groups(&doc.events, query, false).get("Radio"),
-                Some(&vec![0])
-            );
+            app.ensure_list(query);
+            assert_eq!(indices(&app), vec![0], "{query}");
         }
-        assert!(matching_groups(&doc.events, "unavailable", false).is_empty());
-        assert_eq!(
-            matching_groups(&doc.events, "story", false).get("Story"),
-            Some(&vec![1, 2])
+        app.ensure_list("unavailable");
+        assert!(indices(&app).is_empty());
+        app.ensure_list("story");
+        assert_eq!(indices(&app), vec![1, 2]);
+        app.show_only_unused = true;
+        app.ensure_list("");
+        assert_eq!(indices(&app), vec![2]);
+    }
+    #[test]
+    fn synthetic_below_zero_list_virtualises_and_caches() {
+        let mut app = Events::new(PathBuf::from("/no-events"));
+        let mut events = String::new();
+        for i in 0..1200 {
+            let category = ["Contacts", "Radio", "Story"][i % 3];
+            events.push_str(&format!(
+                r#"{{"id":"Call_Alan_PrecursorArtifact_found{i}","title":"First dialogue line {i}\nSecond dialogue line {i}","category":"{category}","message":"First dialogue line {i}\nSecond dialogue line {i} uniquephrase{i}"}},"#
+            ));
+        }
+        events.pop();
+        app.document = Some(
+            serde_json::from_str(&format!(r#"{{"schema_version":1,"events":[{events}]}}"#))
+                .unwrap(),
         );
-        assert_eq!(
-            matching_groups(&doc.events, "", true).get("Story"),
-            Some(&vec![2])
+        app.error = None;
+        app.selected = Some(3);
+        app.save = Some(std::sync::Arc::new(serde_json::json!({
+            "completed_goals": ["OnPlayCall_Alan_PrecursorArtifact_found3"]
+        })));
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 850.0),
+            )),
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        let mut output = ctx.run(input(), |ctx| {
+            app.ui(ctx, true);
+        });
+        for _ in 0..20 {
+            output = ctx.run(input(), |ctx| {
+                app.ui(ctx, true);
+            });
+        }
+        eprintln!(
+            "synthetic 1200-event Events UI: 21 frames in {:?}",
+            started.elapsed()
         );
+        let cache = app.list_cache.as_ref().unwrap();
+        assert_eq!(cache.matching, 1200);
+        assert_eq!(cache.rows.len(), 1205);
+        assert_eq!(cache.heights.len(), cache.rows.len());
+        assert!(cache.heights.iter().all(|height| *height < 120.0));
+        let laid_out_titles = output
+            .shapes
+            .iter()
+            .filter(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text)
+                    if text.galley.text().starts_with("Call Alan Precursor Artifact found"))
+            })
+            .count();
+        assert!(
+            laid_out_titles < 80,
+            "virtualised list laid out {laid_out_titles} event titles"
+        );
+        assert_eq!(app.selected, Some(3));
+        let rows_before = cache.rows.clone();
+        let _ = ctx.run(input(), |ctx| {
+            app.ui(ctx, true);
+        });
+        assert!(std::sync::Arc::ptr_eq(
+            &rows_before,
+            &app.list_cache.as_ref().unwrap().rows
+        ));
+        // Full dialogue remains searchable even though rows are concise.
+        app.search = "uniquephrase1199".into();
+        let _ = ctx.run(input(), |ctx| {
+            app.ui(ctx, true);
+        });
+        let _ = ctx.run(input(), |ctx| {
+            app.ui(ctx, true);
+        });
+        assert_eq!(app.list_cache.as_ref().unwrap().matching, 1);
+        // Collapse state is honoured by the cached flattened rows.
+        app.search.clear();
+        app.closed.insert("Contacts".into());
+        let _ = ctx.run(input(), |ctx| {
+            app.ui(ctx, true);
+        });
+        let _ = ctx.run(input(), |ctx| {
+            app.ui(ctx, true);
+        });
+        let cache = app.list_cache.as_ref().unwrap();
+        assert_eq!(cache.matching, 1200);
+        assert_eq!(cache.rows.len(), 805);
     }
     #[test]
     fn missing_data_and_selected_details_render() {

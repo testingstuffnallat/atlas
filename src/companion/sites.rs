@@ -17,6 +17,7 @@ pub(super) struct SiteResult {
     resources: Vec<(String, String, f64, Vec<(String, String, f64)>)>,
     #[allow(clippy::type_complexity)] // channel payload mirrors producer result
     materials: Vec<(String, String, f64)>,
+    unknown_yields: Vec<String>,
 }
 #[derive(serde::Serialize)]
 pub(super) struct Comparison {
@@ -60,7 +61,7 @@ fn compare(
             if matches!(e.kind, Kind::ThermalVent | Kind::Geyser) {
                 nearest_heat = Some(nearest_heat.unwrap_or(f32::INFINITY).min(distance));
             }
-            if e.kind == Kind::LargeWreck {
+            if matches!(e.kind, Kind::LargeWreck | Kind::Base) {
                 nearest_wreck = Some(nearest_wreck.unwrap_or(f32::INFINITY).min(distance));
             }
             if distance > radius * radius {
@@ -71,7 +72,7 @@ fn compare(
                 Kind::Material => groups[0] += 1.,
                 Kind::Outcrop => groups[1] += 1.,
                 Kind::Fauna => groups[2] += 1.,
-                Kind::Wreck | Kind::LargeWreck => groups[3] += 1.,
+                Kind::Wreck | Kind::LargeWreck | Kind::Base => groups[3] += 1.,
                 _ => {}
             }
             if matches!(
@@ -95,7 +96,7 @@ fn compare(
                         Kind::Material => groups[0] += count,
                         Kind::Outcrop => groups[1] += count,
                         Kind::Fauna => groups[2] += count,
-                        Kind::Wreck | Kind::LargeWreck => groups[3] += count,
+                        Kind::Wreck | Kind::LargeWreck | Kind::Base => groups[3] += count,
                         _ => {}
                     }
                     if matches!(
@@ -108,7 +109,7 @@ fn compare(
             }
         }
         // Prefab variants with the same TechType share a player-facing resource row.
-        let mut by_tech = BTreeMap::<String, (String, f64, BTreeMap<String, f64>)>::new();
+        let mut by_tech = BTreeMap::<String, (String, f64, BTreeMap<String, f64>, bool)>::new();
         let mut materials = BTreeMap::<String, f64>::new();
         for (entity, count) in counts {
             let e = &entities[entity];
@@ -120,9 +121,10 @@ fn compare(
             } else {
                 e.tech.clone()
             };
-            let row = by_tech
-                .entry(identity)
-                .or_insert((e.name.clone(), 0., BTreeMap::new()));
+            let row =
+                by_tech
+                    .entry(identity)
+                    .or_insert((e.name.clone(), 0., BTreeMap::new(), false));
             row.1 += count;
             if let Some(yield_rule) = yields.get(&entity) {
                 for (tech, per_object) in &yield_rule.outputs {
@@ -130,13 +132,26 @@ fn compare(
                     *materials.entry(tech.clone()).or_default() += count * per_object;
                 }
             } else if e.kind == Kind::Material && !e.tech.starts_with("Drillable") {
+                row.3 = true;
                 *materials.entry(e.tech.clone()).or_default() += count;
             }
+            if yields.contains_key(&entity) {
+                row.3 = true;
+            }
         }
+        // Resource types with no recovered yield rule are named rather
+        // than silently contributing zero to Expected Materials.
+        let mut unknown_yields = by_tech
+            .values()
+            .filter(|(_, count, drops, known)| *count > 0. && drops.is_empty() && !known)
+            .map(|(name, _, _, _)| name.clone())
+            .collect::<Vec<_>>();
+        unknown_yields.sort();
+        unknown_yields.dedup();
         let label = |tech: &String| names.get(tech).cloned().unwrap_or_else(|| pretty(tech));
         let mut resources = by_tech
             .into_iter()
-            .map(|(t, (n, c, y))| {
+            .map(|(t, (n, c, y, _))| {
                 (
                     t,
                     n,
@@ -169,6 +184,7 @@ fn compare(
             travel,
             expected,
             materials,
+            unknown_yields,
             groups,
             resources,
         });
@@ -233,8 +249,20 @@ impl Dashboard {
             .iter()
             .enumerate()
             .filter_map(|(index, e)| {
-                let info = &atlas.tech_info["by_entity"][&e.id];
-                crate::resource_estimates::for_entity(info, &names, &e.tech, atlas_core::kind(e))
+                // Merge the per-TechType and per-entity tables the same
+                // way the map inspector and MCP reports do. Reading only
+                // by_entity dropped every yield whose rule was recorded
+                // per TechType, leaving Expected Materials empty beside
+                // hundreds of nearby outcrops.
+                let mut fields = atlas.tech_info["by_tech"][&e.tech]
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(own) = atlas.tech_info["by_entity"][&e.id].as_object() {
+                    fields.extend(own.clone());
+                }
+                let info = Value::Object(fields);
+                crate::resource_estimates::for_entity(&info, &names, &e.tech, atlas_core::kind(e))
                     .map(|y| (index, y))
             })
             .collect();
@@ -453,7 +481,7 @@ impl Dashboard {
                             amount(result.nearest_heat.map(|v| v as f64), " m")
                         ));
                         ui.label(format!(
-                            "Nearest large wreck: {}",
+                            "Nearest wreck / base: {}",
                             amount(result.nearest_wreck.map(|v| v as f64), " m")
                         ));
                         if result.travel.is_some() {
@@ -487,15 +515,19 @@ impl Dashboard {
                             floor_count(result.expected)
                         ));
                         ui.weak("Expected objects by type");
-                        radar(
-                            ui,
-                            result.groups,
-                            comparison
-                                .results
-                                .iter()
-                                .flat_map(|s| s.groups)
-                                .fold(1_f64, f64::max),
-                        );
+                        // Each axis scales to the largest compared site on
+                        // that axis. A shared maximum let fauna counts in
+                        // the thousands crush outcrops and wrecks to the
+                        // centre even with square-root scaling; the counts
+                        // beside each label stay absolute.
+                        let mut maxima = [1_f64; 4];
+                        for other in &comparison.results {
+                            for (axis, value) in other.groups.iter().enumerate() {
+                                maxima[axis] = maxima[axis].max(*value);
+                            }
+                        }
+                        radar(ui, result.groups, maxima);
+                        ui.weak("Each axis scaled to the largest compared site");
                         egui::CollapsingHeader::new("Nearby resources, most expected first")
                             .default_open(true)
                             .id_salt(("site-resources", &result.site.name))
@@ -538,6 +570,12 @@ impl Dashboard {
                                 for (_, name, count) in &result.materials {
                                     ui.label(format!("{name} × {}", floor_count(*count)));
                                 }
+                                if !result.unknown_yields.is_empty() {
+                                    ui.weak(format!(
+                                        "No yield data for {}, excluded above. Reimport Map data if this persists.",
+                                        result.unknown_yields.join(", ")
+                                    ));
+                                }
                                 ui.weak("Estimates, rounded down. Actual finds vary.");
                             });
                     });
@@ -546,13 +584,12 @@ impl Dashboard {
         });
     }
 }
-fn radar(ui: &mut egui::Ui, counts: [f64; 4], maximum: f64) {
+fn radar(ui: &mut egui::Ui, counts: [f64; 4], maxima: [f64; 4]) {
     let size = ui.available_width().clamp(70., 190.);
     let (r, _) = ui.allocate_exact_size(egui::vec2(size, size + 35.), egui::Sense::hover());
     let center = r.center() - egui::vec2(0., 12.);
     let radius = size * 0.31;
-    let max = maximum.max(1.) as f32;
-    let names = ["Materials", "Outcrops", "Fauna", "Wrecks"];
+    let names = ["Loose Materials", "Outcrops", "Fauna", "Wrecks / Bases"];
     let mut points = vec![];
     for (i, n) in counts.iter().enumerate() {
         let angle = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::FRAC_PI_2;
@@ -569,7 +606,7 @@ fn radar(ui: &mut egui::Ui, counts: [f64; 4], maximum: f64) {
             crate::ui_polish::diagram_font(ui, 0.56),
             MUTED(),
         );
-        points.push(center + dir * (radius * (*n as f32 / max).sqrt()).max(2.));
+        points.push(center + dir * (radius * (*n / maxima[i].max(1.)).sqrt() as f32).max(2.));
     }
     ui.painter().add(egui::Shape::convex_polygon(
         points,
@@ -884,5 +921,35 @@ mod tests {
         assert_eq!(row.resources[0].2, 2.);
         assert_eq!(row.nearest_heat, Some(500.));
         assert_eq!(row.nearest_wreck, Some(1000.));
+    }
+    #[test]
+    fn bases_count_with_wrecks_and_set_nearest_site() {
+        let entities = vec![Entity {
+            tech: String::new(),
+            name: "Alterra base".into(),
+            kind: Kind::Base,
+        }];
+        let objects = vec![Placement {
+            position: [30., 0., 40.],
+            entity: 0,
+            source: 0,
+        }];
+        let result = compare(
+            vec![Site {
+                name: "A".into(),
+                position: [0.; 3],
+            }],
+            100.,
+            entities,
+            objects,
+            vec![],
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            vec![("Biome".into(), None, None, None, None)],
+        );
+        let row = &result.results[0];
+        assert_eq!(row.groups[3], 1.);
+        assert_eq!(row.nearest_wreck, Some(50.));
     }
 }

@@ -636,7 +636,11 @@ fn event_complete(save: Option<&Value>, event: &Value) -> bool {
     }
 }
 fn event_title(event: &Value) -> String {
-    let name = label(event, "title");
+    let name = crate::format::event_display_title(
+        &label(event, "id"),
+        &label(event, "title"),
+        event["message"].as_str().unwrap_or_default(),
+    );
     if event["category"] == "Radio"
         && name.starts_with("Radio ")
         && let Some(rest) = event["message"]

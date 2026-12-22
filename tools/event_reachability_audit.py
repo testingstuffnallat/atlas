@@ -19,8 +19,13 @@ Evidence collected, per goal key:
     field in any MonoBehaviour dump from any bundle/scene
   - serialized listener: fields that only react to a goal
     (disableOnGoal, branchOnStoryGoal, listenForGoal, prerequisiteGoal,
-    OnGoalUnlock), including StoryGoal objects held in listener fields
-  - required-by: compound/ordered/branching preconditions naming it
+    OnGoalUnlock), including StoryGoal objects held in listener fields.
+    Branching triggerIfTrue/triggerIfFalse StoryGoals are triggers: the
+    branch test is branchOnStoryGoal, and the selected branch schedules
+    its StoryGoal.
+  - required-by: compound/ordered/branching preconditions naming it,
+    including a branching entry's trigger and an ordered group's
+    triggerGoalKeys
   - code literal: the key as a string literal in decompiled story types,
     plus a raw UTF-16 literal count in Assembly-CSharp.dll
 
@@ -65,9 +70,10 @@ LISTENER_FIELDS = {
     "disableOnGoal",
     "branchOnStoryGoal",
     "prerequisiteGoal",
-    "triggerIfTrue",
-    "triggerIfFalse",
 }
+# Branch outcomes schedule their StoryGoal once the branch test
+# (branchOnStoryGoal) has been evaluated; they are not listeners.
+TRIGGER_STORY_GOAL_FIELDS = {"triggerIfTrue", "triggerIfFalse"}
 # Explicit field-name direction rules. Serialized dumps do not carry the
 # code that consumes a field, so direction is inferred from the field
 # name and component semantics; anything not matching a rule stays
@@ -75,10 +81,11 @@ LISTENER_FIELDS = {
 # trigger fields: the component schedules that key when its action
 # happens (breaking, entering, finding), which is what the field is for.
 LISTENER_FIELD = re.compile(
-    r"^(disableOn|branchOn|listenFor|prerequisite|triggerIf)", re.I
+    r"^(disableOn|branchOn|listenFor|prerequisite)", re.I
 )
 TRIGGER_FIELD = re.compile(
     r"(customGoal|GoalOnEnter|enterCustomGoal|onUseGoal|"
+    r"^triggerOn[A-Z]|^storyGoalOnOpen$|"
     r"^(complete|schedule|trigger|story)?Goal(Key|Text)?$)",
     re.I,
 )
@@ -96,6 +103,8 @@ GOAL_KEY_LIKE = re.compile(r"[A-Za-z_]")
 
 def field_direction(field, component=""):
     """trigger, listener or unclassified for a goal-named field."""
+    if field in TRIGGER_STORY_GOAL_FIELDS:
+        return "trigger"
     if component == "OnGoalUnlockData" or field in LISTENER_FIELDS:
         return "listener"
     if LISTENER_FIELD.match(field):
@@ -107,6 +116,15 @@ def field_direction(field, component=""):
 
 def story_goal_direction(parent, component=""):
     """Direction for a serialized StoryGoal held in `parent` field."""
+    if parent in TRIGGER_STORY_GOAL_FIELDS:
+        return "trigger"
+    # Ordered dialogue/data components hold each scheduled entry as a
+    # StoryGoal in the array element field named `data`. The generic
+    # `data` parent elsewhere stays unclassified: only the Ordered*
+    # component shape establishes that these entries are scheduled in
+    # sequence by the ordered tracker.
+    if parent == "data" and component.startswith("Ordered"):
+        return "trigger"
     direction = field_direction(parent, component)
     if direction != "unclassified":
         return direction
@@ -217,7 +235,13 @@ def parse_dump(text, component, source):
             add(value, "trigger", "goals.key")
         elif component in GOAL_TABLE_COMPONENTS and field == "data":
             add(value, "required", "preconditions")
-        elif "goal" in field.lower():
+        elif component in ("BranchingGoalData", "BranchingGoalData2") and field == "trigger":
+            # The goal that starts branch evaluation. branchOnStoryGoal
+            # is the tested goal and remains a listener below.
+            add(value, "required", field)
+        elif component.startswith("Ordered") and field == "triggerGoalKeys":
+            add(value, "required", field)
+        elif "goal" in field.lower() or field in TRIGGER_STORY_GOAL_FIELDS:
             add(value, field_direction(field, component), field)
     return rows
 
@@ -532,7 +556,10 @@ def goal_field_types(assembly):
     types = []
     for entry in info["types"]:
         if any("goal" in field.lower() for field in entry["fields"]):
-            name = (
+            # Prefer the metadata full name: nested types carry an
+            # empty namespace column, and their leaf name alone can be
+            # ambiguous in SchemaProbe.
+            name = entry.get("full_name") or (
                 entry["namespace"] + "." + entry["name"]
                 if entry["namespace"]
                 else entry["name"]

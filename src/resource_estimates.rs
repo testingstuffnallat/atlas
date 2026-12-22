@@ -110,13 +110,31 @@ pub fn for_entity(
     if matches!(kind, atlas_core::Kind::Fauna | atlas_core::Kind::Eggs) {
         return None;
     }
-    from_info(info, names).or_else(|| {
-        (kind == atlas_core::Kind::Material && !tech.is_empty() && !is_deposit(info, tech)).then(
-            || Yield {
-                outputs: BTreeMap::from([(tech.into(), 1.)]),
-            },
-        )
-    })
+    from_info(info, names)
+        .or_else(|| {
+            // Harvestable flora and food (sulfur plants, creepvine) carry
+            // their output in TechData rather than a drop rule. One unit
+            // per expected plant is the estimate; regrowth is renewable
+            // production, not part of this finite total.
+            if matches!(
+                kind,
+                atlas_core::Kind::Flora | atlas_core::Kind::Food | atlas_core::Kind::Material
+            ) && !is_deposit(info, tech)
+                && let Some(output) = info["Harvest output"].as_str()
+                && let Some(output) = resolve_name(output, names)
+            {
+                return Some(Yield {
+                    outputs: BTreeMap::from([(output, 1.)]),
+                });
+            }
+            None
+        })
+        .or_else(|| {
+            (kind == atlas_core::Kind::Material && !tech.is_empty() && !is_deposit(info, tech))
+                .then(|| Yield {
+                    outputs: BTreeMap::from([(tech.into(), 1.)]),
+                })
+        })
 }
 
 #[cfg(test)]
@@ -141,6 +159,18 @@ mod acquisition_tests {
             1.
         );
         assert!(for_entity(&Value::Null, &names, "Peeper", atlas_core::Kind::Fauna).is_none());
+        let names = BTreeMap::from([("Sulfur".into(), "Sulfur".into())]);
+        assert_eq!(
+            for_entity(
+                &serde_json::json!({"Harvest output": "Sulfur"}),
+                &names,
+                "SulfurPlant",
+                atlas_core::Kind::Flora
+            )
+            .unwrap()
+            .outputs["Sulfur"],
+            1.
+        );
         let names = BTreeMap::from([("Gold".into(), "Gold".into())]);
         assert!(
             for_entity(

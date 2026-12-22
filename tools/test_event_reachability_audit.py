@@ -1,4 +1,6 @@
 import json
+import sys
+import types
 import tempfile
 import unittest
 import zipfile
@@ -122,6 +124,67 @@ class ParseDumpTests(unittest.TestCase):
             },
         )
 
+    def test_branching_outcomes_trigger_and_branch_test_listens(self):
+        # Below Zero BranchingGoalData2 shape; the same field names are
+        # used by the Subnautica branching table.
+        rows = audit.parse_dump(
+            dump(
+                '\tstring trigger = "StartGoal"\n'
+                '\tstring branchOnStoryGoal = "ChoiceGoal"\n'
+                "\tStoryGoal triggerIfTrue\n"
+                '\t\tstring key = "TrueGoal"\n'
+                "\tStoryGoal triggerIfFalse\n"
+                '\t\tstring key = "FalseGoal"\n'
+            ),
+            "BranchingGoalData2",
+            "main.bundle",
+        )
+        self.assertEqual(
+            {(r["key"], r["kind"]) for r in rows},
+            {
+                ("StartGoal", "required"),
+                ("ChoiceGoal", "listener"),
+                ("TrueGoal", "trigger"),
+                ("FalseGoal", "trigger"),
+            },
+        )
+
+    def test_ordered_data_and_explicit_on_fields_are_triggers(self):
+        rows = audit.parse_dump(
+            dump(
+                '\tstring triggerGoalKeys = "StartGoal"\n'
+                "\tStoryGoal data\n"
+                '\t\tstring key = "OrderedGoal"\n'
+            ),
+            "OrderedDialogueData",
+            "main.bundle",
+        )
+        rows += audit.parse_dump(
+            dump(
+                "\tStoryGoal triggerOnOpen\n"
+                '\t\tstring key = "OpenGoal"\n'
+                "\tStoryGoal triggerOnItemsReceived\n"
+                '\t\tstring key = "ReceivedGoal"\n'
+                "\tStoryGoal storyGoalOnOpen\n"
+                '\t\tstring key = "KitGoal"\n'
+                "\tStoryGoal data\n"
+                '\t\tstring key = "GenericDataGoal"\n'
+            ),
+            "Terminal",
+            "prefab.bundle",
+        )
+        self.assertEqual(
+            {(r["key"], r["kind"]) for r in rows},
+            {
+                ("StartGoal", "required"),
+                ("OrderedGoal", "trigger"),
+                ("OpenGoal", "trigger"),
+                ("ReceivedGoal", "trigger"),
+                ("KitGoal", "trigger"),
+                ("GenericDataGoal", "unclassified"),
+            },
+        )
+
     def test_on_goal_unlock_is_listener_not_trigger(self):
         rows = audit.parse_dump(
             dump('\tstring goal = "Goal_Disable_Gun"\n'),
@@ -239,6 +302,34 @@ class DecompileTests(unittest.TestCase):
             )
             self.assertEqual(coverage["failed_types"], ["AnalysisTech"])
             self.assertFalse(coverage["complete"])
+
+
+class GoalFieldTypeTests(unittest.TestCase):
+    def test_nested_goal_types_use_full_names(self):
+        fake = types.SimpleNamespace(
+            dotnet_names=lambda path: {
+                "types": [
+                    {"namespace": "", "name": "Entry",
+                     "full_name": "Ns.OuterA+Entry", "fields": ["goal"]},
+                    {"namespace": "", "name": "Entry",
+                     "full_name": "Ns.OuterB+Entry", "fields": ["storyGoal"]},
+                    {"namespace": "Ns", "name": "Plain",
+                     "full_name": "Ns.Plain", "fields": ["unrelated"]},
+                ]
+            }
+        )
+        original = sys.modules.get("atlas_inventory")
+        sys.modules["atlas_inventory"] = fake
+        try:
+            self.assertEqual(
+                audit.goal_field_types("Assembly-CSharp.dll"),
+                ["Ns.OuterA+Entry", "Ns.OuterB+Entry"],
+            )
+        finally:
+            if original is None:
+                del sys.modules["atlas_inventory"]
+            else:
+                sys.modules["atlas_inventory"] = original
 
 
 class MainTests(unittest.TestCase):

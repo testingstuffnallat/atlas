@@ -91,6 +91,24 @@ class CatalogTests(unittest.TestCase):
             entries, _ = build({"types": rows}, {"by_entity": {}})
             self.assertNotEqual(entries["1"]["name"], entries["2"]["name"])
 
+    def test_below_zero_wrecks_and_bases(self):
+        cases = [
+            ("WorldEntities/ShipWreck/ShipWreck1.prefab", "LargeWreck"),
+            ("WorldEntities/ShipWreck/ShipWreck3.prefab", "LargeWreck"),
+            ("WorldEntities/ShipWreck/crashed_ship_chunk_01.prefab", "Wreck"),
+            ("WorldEntities/Alterra/AbandonedBases/AlterraBase1/Alterra_Base_1.prefab", "Base"),
+            ("WorldEntities/Alterra/ResearchBase/Base_ResearchBase_03.prefab", "Base"),
+        ]
+        for prefab, expected in cases:
+            self.assertEqual(
+                category(dict(name="x", tech="", prefab=prefab)), expected, prefab
+            )
+        # Wreck props are not large wrecks.
+        self.assertNotEqual(
+            category(dict(name="x", tech="", prefab="WorldEntities/ShipWreck/ShipWreck_bed_wide.prefab")),
+            "LargeWreck",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

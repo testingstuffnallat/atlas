@@ -215,6 +215,83 @@ pub fn event_title(title: &str) -> String {
     track_label(title)
 }
 
+fn normalised_event_text(value: &str) -> String {
+    value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+        .trim_matches(|c| matches!(c, ' ' | '.' | '!' | '?'))
+        .to_owned()
+}
+
+fn event_fallback_title(id: &str) -> String {
+    let text = id
+        .strip_prefix("world:")
+        .unwrap_or(id)
+        .strip_prefix("Log_")
+        .unwrap_or_else(|| id.strip_prefix("world:").unwrap_or(id))
+        .replace('_', " ");
+    let mut out = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    for (index, ch) in chars.iter().enumerate() {
+        if index > 0 && ch.is_uppercase() {
+            let previous = chars[index - 1];
+            let next_is_lower = chars.get(index + 1).is_some_and(|c| c.is_lowercase());
+            if previous.is_lowercase()
+                || previous.is_ascii_digit()
+                || (previous.is_uppercase() && next_is_lower)
+            {
+                out.push(' ');
+            }
+        }
+        out.push(*ch);
+    }
+    let out = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if out.is_empty() {
+        id.to_owned()
+    } else {
+        event_title(&out)
+    }
+}
+
+/// Concise display title for an imported event.
+///
+/// Some Below Zero `Log_<goal>` localization values contain the
+/// full call transcript rather than a heading, and older imports
+/// therefore stored dialogue in both `title` and `message`. Reject
+/// multi-line, over-long or message-repeating titles and derive a
+/// short name from the goal id instead. The full dialogue remains
+/// in the message and in search; this only changes presentation,
+/// so existing imports are fixed without a reimport.
+pub fn event_display_title(id: &str, title: &str, message: &str) -> String {
+    let (title, placeholder) = match title.trim().strip_suffix(" (Placeholder)") {
+        Some(title) => (title, true),
+        None => (title.trim(), false),
+    };
+    let normalised = normalised_event_text(title);
+    let message_normalised = normalised_event_text(message);
+    let concise = !title.is_empty()
+        && !title.contains('\n')
+        && title.chars().count() <= 96
+        && title.split_whitespace().count() <= 14
+        && normalised != message_normalised
+        && !(normalised.chars().count() >= 24
+            && !message_normalised.is_empty()
+            && (message_normalised.contains(&normalised)
+                || normalised.contains(&message_normalised)));
+    let display = if concise {
+        event_title(title)
+    } else {
+        event_fallback_title(id)
+    };
+    if placeholder {
+        format!("{display} (Placeholder)")
+    } else {
+        display
+    }
+}
+
 /// Title-case a label that arrived entirely lowercase (music track names
 /// such as `lava background music`); leave mixed-case names untouched.
 pub fn track_label(label: &str) -> String {
@@ -373,6 +450,26 @@ mod tests {
         assert_eq!(
             event_title("Lifepod 5 distress call"),
             "Lifepod 5 distress call"
+        );
+        assert_eq!(
+            event_display_title(
+                "Call_Alan_PrecursorArtifact_found3",
+                "First line of dialogue\nSecond line of dialogue",
+                "First line of dialogue\nSecond line of dialogue",
+            ),
+            "Call Alan Precursor Artifact found3"
+        );
+        assert_eq!(
+            event_display_title("RealLog", "A concise heading", "A much longer message"),
+            "A concise heading"
+        );
+        assert_eq!(
+            event_display_title(
+                "Test_Radio1",
+                "A very long dialogue title that repeats the whole message and keeps going with many more words than a heading should ever contain (Placeholder)",
+                "A very long dialogue title that repeats the whole message and keeps going with many more words than a heading should ever contain",
+            ),
+            "Test Radio1 (Placeholder)"
         );
         assert_eq!(
             track_label("lava background music"),

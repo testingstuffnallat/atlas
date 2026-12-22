@@ -116,7 +116,11 @@ impl Dashboard {
                     let id = label(e, "id");
                     rows.push(Row {
                         id: format!("event:{id}"),
-                        title: label(e, "title"),
+                        title: crate::format::event_display_title(
+                            &id,
+                            &label(e, "title"),
+                            e["message"].as_str().unwrap_or_default(),
+                        ),
                         category: category.clone(),
                         obtained: save.map(|_| {
                             let lower = id.to_lowercase();

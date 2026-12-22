@@ -879,7 +879,7 @@ fn compute(world: &World, request: &Value, progress: &AtomicUsize) -> Result<Val
                         if matches!(e.kind, Kind::ThermalVent | Kind::Geyser) {
                             heat = heat.min(d)
                         }
-                        if e.kind == Kind::LargeWreck {
+                        if matches!(e.kind, Kind::LargeWreck | Kind::Base) {
                             wreck = wreck.min(d)
                         }
                     }
@@ -893,6 +893,7 @@ fn compute(world: &World, request: &Value, progress: &AtomicUsize) -> Result<Val
                 report["temperature_at_noon_celsius"] = json!(temperature);
                 report["nearest_heat_metres"] = json!(heat.is_finite().then_some(heat));
                 report["nearest_wreck_metres"] = json!(wreck.is_finite().then_some(wreck));
+                report["nearest_wreck_or_base_metres"] = json!(wreck.is_finite().then_some(wreck));
                 let max = world.solar["max_depth"].as_f64();
                 report["solar_depth_factor"] =
                     json!(max.and_then(|m| crate::base_planner_energy::curve(

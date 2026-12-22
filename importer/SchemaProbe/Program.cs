@@ -50,7 +50,7 @@ if(args.Length==4 && args[0]=="--decompile-types") {
   try {
    var matches=batchTypes.Where(t=>t.FullName.Replace('/','+')==name||t.FullName==name).ToList();
    if(matches.Count==0) matches=batchTypes.Where(t=>t.Name==name).ToList();
-   if(matches.Count!=1) throw new ArgumentException(matches.Count==0?"Game type not found: "+name:"Ambiguous game type: "+name);
+   if(matches.Count!=1) throw new ArgumentException(matches.Count==0?"Game type not found: "+name:"Ambiguous game type: "+name+" (candidates: "+string.Join(", ",matches.Select(t=>t.FullName.Replace('/','+')))+")");
    File.WriteAllText(Path.Combine(args[3],safeName+".cs"),inspect.DecompileTypeAsString(new FullTypeName(matches[0].FullName.Replace('/','+'))));
   } catch(Exception error) {
    failures.Add(new {type=name,error=error.Message});
@@ -71,7 +71,7 @@ if(args.Length==4 && args[0]=="--decompile-type") {
  var singleTypes=SingleTypes(singleAssembly.MainModule.Types).ToList();
  var singleMatches=singleTypes.Where(t=>t.FullName.Replace('/','+')==args[2]||t.FullName==args[2]).ToList();
  if(singleMatches.Count==0) singleMatches=singleTypes.Where(t=>t.Name==args[2]).ToList();
- if(singleMatches.Count!=1) throw new ArgumentException(singleMatches.Count==0?"Game type not found: "+args[2]:"Ambiguous game type: "+args[2]);
+ if(singleMatches.Count!=1) throw new ArgumentException(singleMatches.Count==0?"Game type not found: "+args[2]:"Ambiguous game type: "+args[2]+" (candidates: "+string.Join(", ",singleMatches.Select(t=>t.FullName.Replace('/','+')))+")");
  File.WriteAllText(args[3],inspect.DecompileTypeAsString(new FullTypeName(singleMatches[0].FullName.Replace('/','+'))));return;
 }
 if(args.Length>=4 && (args[0]=="--asset-references" || args[0]=="--model-render-state" || args[0]=="--model-physics-state" || args[0]=="--model-skin-state")) {
