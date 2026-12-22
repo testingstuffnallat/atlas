@@ -380,10 +380,15 @@ def extract(dump, pda, language, tech_enum, code, output):
         ):
             n = field(data, "techType", "SInt32")
             unlock = field(data, "unlockType", "SInt32")
+            # UnlockBlueprintData.UnlockType: Available (0) only
+            # lists the blueprint in the PDA; it grants no fragment
+            # progress. Unlock (1) grants the blueprint itself.
             effect = (
-                "Make blueprint available: "
+                "Unlock blueprint: "
                 if unlock == 1
-                else "Add scanner blueprint progress/unlockable: "
+                else "Add blueprint to PDA list: "
+                if unlock == 0
+                else f"Blueprint unlock type {unlock}: "
             ) + item(n) + "."
             if effect not in r["effects"]:
                 r["effects"].append(effect)

@@ -560,8 +560,20 @@ fn friendly_effect(text: &str, events: &[Event]) -> String {
     {
         return format!("Completes: {}", goal_title(id, events));
     }
-    if let Some(name) = text.strip_prefix("Add scanner blueprint progress/unlockable: ") {
-        return format!("Adds blueprint progress: {name}");
+    // Mode 0 only lists the blueprint in the PDA; it grants no
+    // fragment progress. The legacy phrase said otherwise.
+    for prefix in [
+        "Add blueprint to PDA list: ",
+        "Add scanner blueprint progress/unlockable: ",
+    ] {
+        if let Some(name) = text.strip_prefix(prefix) {
+            return format!("Adds blueprint to PDA list: {name}");
+        }
+    }
+    for prefix in ["Unlock blueprint: ", "Make blueprint available: "] {
+        if let Some(name) = text.strip_prefix(prefix) {
+            return format!("Unlocks blueprint: {name}");
+        }
     }
     text.to_owned()
 }

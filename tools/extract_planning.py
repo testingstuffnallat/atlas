@@ -190,7 +190,7 @@ def extract(evidence, dump, language, output, context=None):
                     if not isinstance(effect, str):
                         continue
                     target = re.fullmatch(
-                        r"(Make blueprint available|Add scanner blueprint progress/unlockable): (.+)\.",
+                        r"(Unlock blueprint|Add blueprint to PDA list|Make blueprint available|Add scanner blueprint progress/unlockable): (.+)\.",
                         effect,
                     )
                     if not target:
@@ -203,7 +203,9 @@ def extract(evidence, dump, language, output, context=None):
                                 kind="event",
                                 id=event["id"],
                                 name=event.get("title"),
-                                mode=1 if target[1].startswith("Make") else 0,
+                                mode=1
+                                if target[1] in ("Unlock blueprint", "Make blueprint available")
+                                else 0,
                             ),
                         )
     scanner = code("MapRoomFunctionality")

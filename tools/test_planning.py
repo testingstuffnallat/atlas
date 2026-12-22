@@ -69,8 +69,8 @@ class PlanningExtractionTests(unittest.TestCase):
                                     {"tech": "Missing", "mode": 1},
                                 ],
                                 "effects": [
-                                    "Make blueprint available: Ore.",
-                                    "Add scanner blueprint progress/unlockable: Test component.",
+                                    "Unlock blueprint: Ore.",
+                                    "Add blueprint to PDA list: Test component.",
                                     "Add scanner blueprint progress/unlockable: Legacy.",
                                     "Add scanner blueprint progress/unlockable: Twin.",
                                 ],

@@ -11,16 +11,17 @@ the 4096 height grid plus the Reference preset?
 cd ~/Desktop/atlas
 cargo build-fast
 ./target/fast/atlas --mesh-depth-prototype \
-  ~/Desktop/atlas-data/<game>/data/map-imports/full-1m \
+  ~/Desktop/atlas-data/data/map-imports/full-1m \
   ~/Desktop/mesh-depth-out \
   --resolution 8192 --memory-mb 1024 --preset reference
 ```
 
-Find the profile root if the layout differs:
-
-```sh
-find ~/Desktop/atlas-data -type d -path '*map-imports/full-*' -maxdepth 6
-```
+The profile root is the folder containing `metadata.json`,
+`depth-surface.bin` and `mesh3d/`; adjust the path if the data
+directory layout differs. Send back `mesh-depth-metrics.json` from
+the output folder with any screenshot: it now records the relief
+range used, sampled height percentiles, and how many pixels were
+filled from the height grid.
 
 Outputs in the chosen output folder, never the repo: mesh-depth PNG,
 height-grid comparison PNG at native grid resolution, optional
@@ -30,13 +31,29 @@ sidecar. Synthetic benchmark: `--mesh-depth-prototype --benchmark`.
 
 ## Semantics and exclusions
 
-Surface only, topmost hit per x/z column. Cave layers, authored
-objects, the Aurora model and the Floating Island model are excluded.
-Whatever the terrain mesh itself contains is included, so island
-geometry already baked into the terrain mesh would appear; the
-reference Aurora outline will not, because that is object rendering.
-Void biome cells are masked to background using the biome grid.
-No-hit columns are background, never invented height.
+Topmost hit per x/z column from the imported detail tiles. Those
+tiles are a vertex-clustered viewing mesh and contain underground
+geometry, so "surface only" is not a property of the mesh: opaque
+topmost selection occludes cave layers wherever surface triangles
+exist, and the first real run ghosted Lost River through surface
+holes (a scanline half-pixel error dropped left-edge pixel centres,
+since fixed, plus clustering holes). As a safety net, a hit far
+outside the imported surface height grid's local band (6 m margin)
+is filled from the grid and counted in metrics as
+`filled_below_pixels` / `filled_above_pixels`; a large filled
+fraction after the scanline fix would mean missing or holed detail
+tiles, not a shading problem. Floating islands survive because the
+grid surface is itself topmost. The Aurora outline will not appear,
+because that is object rendering. Void biome cells are masked to
+background using the biome grid. No-hit columns are background.
+
+Shading uses edge-aware smoothed heights (about 1 m radius, height
+weight falling off over 4 m) so clustered-facet grain does not
+amplify through relief, contour and edge terms, while island rims
+and cliffs stay sharp. The sidecar keeps unsmoothed selected
+heights. Mesh and height-grid comparison shade through the same
+relief range, taken from the height grid, so tone differences
+reflect geometry rather than percentile sampling.
 
 ## Memory budget
 
@@ -60,9 +77,10 @@ each), never normals or the full index buffer.
 
 Quality-preserving choices: topmost-hit rasterisation is exact at
 pixel centres; sidecar heights are i32 millimetres, maximum error
-0.5 mm, labelled in metrics. Nothing is downsampled, smoothed or
-approximated to fit the budget; a smaller budget only changes strip
-size, worker count and re-read behaviour.
+0.5 mm, labelled in metrics. Nothing is downsampled or approximated
+to fit the budget; a smaller budget only changes strip size, worker
+count and re-read behaviour. The edge-aware smoothing above is a
+shading choice at every budget, not a budget tradeoff.
 
 ## Where extra memory helps, plateaus, or hurts
 
@@ -114,8 +132,14 @@ timings must come from Maddy's Mac run and its metrics file.
 
 ## Limits
 
-Exact visual match to the reference is unproven until run against a
-real Full Mesh import and compared crop by crop. Source triangle
-detail caps useful resolution; beyond it, higher resolution only
-smooths triangle edges. Pixel-centre sampling can alias thin
-features at 4096 that supersampling would catch, at linear cost.
+Exact visual match to the reference is unproven until the fixed
+prototype is rerun against the real Full Mesh import and compared
+crop by crop; the first real run (8192, Reference) was dark, grainy
+and ghosted for the reasons above, with mesh mean absolute gradient
+62.7 against the height grid's 2.8. Source triangle detail caps
+useful resolution; beyond it, higher resolution only smooths
+triangle edges. Pixel-centre sampling can alias thin features at
+4096 that supersampling would catch, at linear cost. A cave roof
+within the 6 m surface band can still show through a surface hole;
+separating that needs surface classification at extraction time,
+which the imported tiles do not carry.

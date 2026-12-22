@@ -898,36 +898,39 @@ impl DepthPreset {
             }
             Self::Reference => {
                 // Approximation of the supplied reference: neutral,
-                // mostly light-grey terrain, near-white shallows and
-                // raised platforms, dark but readable basins, crisp
-                // fine detail and gentle contour banding. The first
-                // tuning crushed most terrain to black because the
-                // short logarithmic depth curve saturated by mid
-                // depths and gamma above one darkened it further.
-                // A long curve with a stronger exponent keeps the
-                // majority bright while still separating deep water.
-                p.relief_strength = 1.25;
-                p.ambient_fill = 0.76;
+                // near-white shallows, light-grey terrain and
+                // floating-island tops, then a strong absolute-depth
+                // falloff so the seabed far below those islands is
+                // dark but still readable. The close-up is the
+                // Underwater Islands, not a shallow platform over a
+                // basin: island tops sit around a tenth of the way
+                // down the tonal range while the floor beneath them
+                // is several hundred metres deeper. The previous
+                // retune kept that floor mid-grey. Gentle local
+                // relief and edge terms avoid pale island outlines
+                // and dark halos on the seabed around them.
+                p.relief_strength = 1.15;
+                p.ambient_fill = 0.72;
                 p.light_height = 0.8;
                 p.fine_radius = 2.0;
                 p.broad_radius = 8.0;
                 p.fine_weight = 0.8;
                 p.broad_weight = 0.2;
-                p.local_radius = 9.0;
-                p.local_strength = 2.4;
-                p.local_min = -0.14;
-                p.local_max = 0.1;
-                p.depth_strength = 0.85;
-                p.depth_curve = 450.0;
-                p.depth_exponent = 1.7;
+                p.local_radius = 12.0;
+                p.local_strength = 1.4;
+                p.local_min = -0.07;
+                p.local_max = 0.06;
+                p.depth_strength = 0.97;
+                p.depth_curve = 300.0;
+                p.depth_exponent = 2.0;
                 p.min_brightness = 0.02;
                 p.max_brightness = 1.0;
-                p.contrast = 1.12;
-                p.gamma = 0.72;
+                p.contrast = 1.1;
+                p.gamma = 1.08;
                 p.pigment_strength = 0.0;
-                p.contour_strength = 0.12;
-                p.contour_interval = 12.0;
-                p.edge_strength = 0.07;
+                p.contour_strength = 0.09;
+                p.contour_interval = 10.0;
+                p.edge_strength = 0.035;
                 p.black_point = 0.01;
                 p.white_point = 0.99;
                 p.percentile_low = 1.0;
@@ -2588,19 +2591,20 @@ mod tests {
         let meta = relief_metadata(128);
         let reference = DepthPreset::Reference.params();
         // Representative surface heights, weighted like a full map:
-        // most terrain is shallow to mid-depth, raised platforms sit
-        // above a deep basin, and only a minority is truly deep.
-        // The first Reference tuning passed shallow/deep endpoint
-        // checks while crushing this majority to near black.
+        // most terrain is shallow to mid-depth and only a minority
+        // is truly deep. The first Reference tuning passed
+        // shallow/deep endpoint checks while crushing this majority
+        // to near black; the next kept the deep seabed too light.
         let bands = [
             (50.0, 4),
-            (0.0, 8),
-            (-50.0, 16),
+            (0.0, 10),
+            (-50.0, 18),
             (-100.0, 24),
-            (-200.0, 20),
-            (-250.0, 12),
-            (-350.0, 10),
-            (-500.0, 6),
+            (-150.0, 18),
+            (-200.0, 12),
+            (-300.0, 8),
+            (-400.0, 4),
+            (-500.0, 2),
         ];
         let mut values = Vec::new();
         for (height, weight) in bands {
@@ -2615,30 +2619,53 @@ mod tests {
         assert!(median > 0.65, "median {median}, values {values:?}");
         assert!(light_fraction > 0.6, "light fraction {light_fraction}");
         assert!(values[values.len() - 1] > 0.85, "shallow {values:?}");
-        assert!(values[0] < 0.35, "deep basin {values:?}");
+        assert!(values[0] < 0.2, "deep basin {values:?}");
 
-        // Mushroom-tree geometry: a raised platform over a basin
-        // should read light grey or white, while the basin stays
-        // dark with detail rather than pure black.
-        let platform: Vec<_> = (0..128 * 128)
+        // Underwater Islands geometry: a broad floating island top
+        // at -125 m over seabed at -385 m. The island interior is
+        // far enough from its rim that local relief cannot boost
+        // it; absolute depth tone alone must separate light-grey
+        // island from dark, readable seabed, without a pale rim
+        // or a dark halo just outside the island.
+        let island: Vec<_> = (0..128 * 128)
             .map(|i| {
                 let x = (i % 128) as f32 - 64.0;
                 let y = (i / 128) as f32 - 64.0;
-                if x * x + y * y <= 64.0 {
-                    -250.0
+                if x * x + y * y <= 28.0 * 28.0 {
+                    -125.0
                 } else {
-                    -500.0
+                    -385.0
                 }
             })
             .collect();
-        let platform_value = relief_with(&platform, &meta, 64, 64, [-600.0, 100.0], reference);
-        let basin_value = relief_with(&platform, &meta, 20, 64, [-600.0, 100.0], reference);
-        assert!(platform_value > 0.68, "platform {platform_value}");
-        assert!((0.08..0.4).contains(&basin_value), "basin {basin_value}");
+        let island_value = relief_with(&island, &meta, 64, 64, [-600.0, 100.0], reference);
+        let rim_value = relief_with(&island, &meta, 89, 64, [-600.0, 100.0], reference);
+        let near_seabed = relief_with(&island, &meta, 100, 64, [-600.0, 100.0], reference);
+        let seabed_value = relief_with(&island, &meta, 16, 64, [-600.0, 100.0], reference);
+        assert!(
+            (0.68..0.85).contains(&island_value),
+            "island {island_value}"
+        );
+        assert!(
+            (0.12..0.38).contains(&seabed_value),
+            "seabed {seabed_value}"
+        );
+        assert!(
+            island_value - seabed_value > 0.4,
+            "separation island {island_value}, seabed {seabed_value}"
+        );
+        assert!(
+            rim_value < island_value + 0.08,
+            "rim {rim_value}, island {island_value}"
+        );
+        assert!(
+            near_seabed > seabed_value - 0.1,
+            "near seabed {near_seabed}, seabed {seabed_value}"
+        );
 
         let mut no_contour = reference;
         no_contour.contour_strength = 0.0;
-        let on_band = vec![-108.0; 128 * 128];
+        let on_band = vec![-100.0; 128 * 128];
         assert!(
             relief_with(&on_band, &meta, 64, 64, [-600.0, 100.0], reference)
                 < relief_with(&on_band, &meta, 64, 64, [-600.0, 100.0], no_contour)

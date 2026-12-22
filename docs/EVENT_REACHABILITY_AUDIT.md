@@ -99,10 +99,12 @@ message may be referenced by a prefab's `onUseGoal` field. The audit
 reports that evidence as found. Atlas publishes such a placeholder,
 labelled as a placeholder, when story data in the Events import
 references it, and keeps unreferenced placeholders hidden. The Events
-import does not dump prefab bundles, so a placeholder referenced only
-inside a prefab is reported here but still hidden in Atlas; closing
-that gap would need a prefab scan in the import, which this audit
-exists to avoid making routine.
+import does a targeted story prefab scan: prefab bundles whose stem
+contains `terminal`, `teleporter`, `story` or `goal` are dumped (capped
+at 256 bundles, failing loudly over the cap), so a placeholder
+referenced inside one of those prefabs is published. A placeholder
+referenced only inside a prefab outside that targeted scan is still
+reported here but hidden in Atlas.
 
 ## Privacy check before sending
 

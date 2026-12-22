@@ -378,7 +378,7 @@ def build(
     for event in event_list["events"]:
         for effect in event.get("effects", []):
             blueprint = re.fullmatch(
-                r"(?:Make blueprint available|Add scanner blueprint progress/unlockable): (.+)\.",
+                r"(?:Unlock blueprint|Make blueprint available): (.+)\.",
                 effect,
             )
             if blueprint:

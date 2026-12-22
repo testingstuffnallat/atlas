@@ -158,7 +158,13 @@ fn blueprint_unlocks(event: &Value) -> Vec<(String, Option<i64>)> {
             .flatten()
             .filter_map(Value::as_str)
         {
+            // Legacy phrases: "Make blueprint available" was the
+            // old label for a full unlock (mode 1) and "Add scanner
+            // blueprint progress/unlockable" for PDA listing only
+            // (mode 0, no fragment progress).
             for (prefix, mode) in [
+                ("Unlock blueprint: ", 1),
+                ("Add blueprint to PDA list: ", 0),
                 ("Make blueprint available: ", 1),
                 ("Add scanner blueprint progress/unlockable: ", 0),
             ] {
@@ -174,6 +180,39 @@ fn blueprint_unlocks(event: &Value) -> Vec<(String, Option<i64>)> {
         }
     }
     out
+}
+/// Mode 1 grants the blueprint; mode 0 only lists it in the PDA
+/// and grants no fragment progress.
+/// A PDA-listing entry (mode 0) for a blueprint with no known way
+/// to obtain it is dead table data, for example a removed item
+/// still named by a log. Flag it from the imported routes rather
+/// than naming specific techs: planning routes, defaults, or a
+/// mode 1 event grant anywhere count as an unlock route.
+fn blueprint_listing_is_dead(
+    rules: &crate::planning::Data,
+    unlocks: &[Vec<(String, Option<i64>)>],
+    tech: &str,
+    resolved: Option<&str>,
+) -> bool {
+    let Some(resolved) = resolved else {
+        return false;
+    };
+    if rules.has_blueprint_unlock_route(resolved) {
+        return false;
+    }
+    !unlocks.iter().flatten().any(|(other, mode)| {
+        *mode == Some(1)
+            && (other == tech
+                || other == resolved
+                || rules.resolve_tech(other).as_deref() == Some(resolved))
+    })
+}
+fn blueprint_mode_label(mode: Option<i64>) -> &'static str {
+    match mode {
+        Some(1) => "Unlocks blueprint:",
+        Some(0) => "Adds blueprint to PDA list:",
+        _ => "Blueprint unlock:",
+    }
 }
 /// Playback keys navigate to the radio entry, without changing saved-state checks.
 fn display_id_in(by_id: &std::collections::BTreeMap<String, usize>, id: &str) -> String {
@@ -673,17 +712,27 @@ fn effect_name(data: &Knowledge, rules: &crate::planning::Data, text: &str) -> S
                 .unwrap_or_else(|| pretty(id))
         );
     }
-    if let Some(tech) = text
-        .strip_prefix("Make blueprint available: ")
-        .map(|s| s.trim_end_matches('.'))
-    {
-        return format!("Unlocks {}", rules.name(tech));
+    // Effect text carries the localized label, not the tech id:
+    // resolve it before naming, so a label shared with a deprecated
+    // tech id ("Bioreactor") does not display as "Deprecated".
+    let display = |tech: &str| {
+        rules
+            .resolve_tech(tech)
+            .map(|resolved| rules.name(&resolved).to_owned())
+            .unwrap_or_else(|| tech.to_owned())
+    };
+    for prefix in ["Unlock blueprint: ", "Make blueprint available: "] {
+        if let Some(tech) = text.strip_prefix(prefix).map(|s| s.trim_end_matches('.')) {
+            return format!("Unlocks blueprint: {}", display(tech));
+        }
     }
-    if let Some(tech) = text
-        .strip_prefix("Add scanner blueprint progress/unlockable: ")
-        .map(|s| s.trim_end_matches('.'))
-    {
-        return format!("Adds blueprint progress: {}", rules.name(tech));
+    for prefix in [
+        "Add blueprint to PDA list: ",
+        "Add scanner blueprint progress/unlockable: ",
+    ] {
+        if let Some(tech) = text.strip_prefix(prefix).map(|s| s.trim_end_matches('.')) {
+            return format!("Adds blueprint to PDA list: {}", display(tech));
+        }
     }
     text.replace("TechType", "item")
 }
@@ -1097,16 +1146,24 @@ impl Dashboard {
             // the canonical tech so Open Blueprint lands on a real
             // entry. An ambiguous label gets no button.
             let resolved = rules.resolve_tech(tech);
+            let dead_listing = *mode == Some(0)
+                && blueprint_listing_is_dead(
+                    rules,
+                    &snapshot.index.unlocks,
+                    tech,
+                    resolved.as_deref(),
+                );
             ui.horizontal(|ui| {
                 ui.add_space(indent + 18.);
                 ui.label(format!(
-                    "{} {}",
-                    if *mode == Some(1) {
-                        "Unlocks blueprint:"
+                    "{} {}{}",
+                    blueprint_mode_label(*mode),
+                    resolved.as_deref().map(|t| rules.name(t)).unwrap_or(tech),
+                    if dead_listing {
+                        " (no known unlock route)"
                     } else {
-                        "Blueprint progress:"
-                    },
-                    resolved.as_deref().map(|t| rules.name(t)).unwrap_or(tech)
+                        ""
+                    }
                 ));
                 if let Some(resolved) = resolved
                     && ui.small_button("Open Blueprint").clicked()
@@ -1295,8 +1352,10 @@ mod tests {
             blueprint_unlocks(&data.events[0]),
             vec![("Seamoth".into(), Some(1))]
         );
-        // Legacy effect text keeps its mode: make-available is a
-        // full unlock, scanner progress is progress.
+        // Legacy effect text keeps its mode: the old
+        // make-available phrase is a full unlock, and the old
+        // scanner-progress phrase is PDA listing only, with no
+        // fragment progress.
         let legacy = serde_json::json!({"effects":[
             "Add scanner blueprint progress/unlockable: Mobile vehicle bay.",
             "Make blueprint available: Ion battery."
@@ -1308,6 +1367,52 @@ mod tests {
                 ("Ion battery".into(), Some(1))
             ]
         );
+        let current = serde_json::json!({"effects":[
+            "Add blueprint to PDA list: Mobile vehicle bay.",
+            "Unlock blueprint: Ion battery."
+        ]});
+        assert_eq!(
+            blueprint_unlocks(&current),
+            vec![
+                ("Mobile vehicle bay".into(), Some(0)),
+                ("Ion battery".into(), Some(1))
+            ]
+        );
+        assert_eq!(blueprint_mode_label(Some(0)), "Adds blueprint to PDA list:");
+        assert_eq!(blueprint_mode_label(Some(1)), "Unlocks blueprint:");
+        // A PDA listing for a blueprint with no scan, databox,
+        // default or granting event is dead table data; a listing
+        // for a scannable blueprint, or one another event grants,
+        // is not.
+        let rules: crate::planning::Data = serde_json::from_value(serde_json::json!({
+            "tech_ids": {"RemovedBlade": 1, "Scannable": 2, "Granted": 3},
+            "names": {"RemovedBlade": "Removed blade", "Scannable": "Scannable",
+                      "Granted": "Granted"},
+            "blueprints": {
+                "RemovedBlade": [{"kind": "event", "id": "Log", "mode": 0}],
+                "Scannable": [{"kind": "scan", "tech": "ScannableFragment"}]
+            }
+        }))
+        .unwrap();
+        let unlocks = vec![vec![("Granted".to_owned(), Some(1))]];
+        assert!(blueprint_listing_is_dead(
+            &rules,
+            &unlocks,
+            "Removed blade",
+            Some("RemovedBlade")
+        ));
+        assert!(!blueprint_listing_is_dead(
+            &rules,
+            &unlocks,
+            "Scannable",
+            Some("Scannable")
+        ));
+        assert!(!blueprint_listing_is_dead(
+            &rules,
+            &unlocks,
+            "Granted",
+            Some("Granted")
+        ));
     }
     #[test]
     fn self_preconditions_are_not_shown_as_connections() {

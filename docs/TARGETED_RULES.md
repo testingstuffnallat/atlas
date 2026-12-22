@@ -129,3 +129,28 @@ code.
   absence means the game data changed.
 - Remove by: identifying those prefabs from authored component or
   catalog data instead of GUIDs.
+
+## Blueprint unlock type numbers
+
+- Where: `tools/extract_events.py`, `tools/below_zero_reference.py`,
+  `tools/extract_planning.py`, `tools/extract_base_planner.py`,
+  `tools/extract_encyclopedia_details.py`,
+  `src/companion/timeline.rs`, `src/events.rs`, `src/planning.rs`.
+- Rule: in `OnGoalUnlockData` blueprint entries, `unlockType` 0
+  (Available) only adds the blueprint to the PDA list, with no
+  fragment progress and no unlock. `unlockType` 1 (Unlock) grants
+  the blueprint. Other values are shown as unknown, never as
+  progress.
+- Why: the serialized dump carries the number, not the enum name,
+  so the mapping has to be stated in code.
+- Evidence: mode 1 entries are the known full grants (Aurora
+  repulsion cannon terminal, radiation suit on the Aurora
+  explosion, precursor ion battery and cell, Neptune platform,
+  hatching enzymes). Mode 0 entries are blueprints merely named in
+  PDA logs, such as the Lifepod 17 crew log naming the mobile
+  vehicle bay, bioreactor and propulsion cannon, and the Lifepod
+  19 log naming the unobtainable hardened blade. Checked against
+  imported data 22 December 2026; the decompiled
+  `Story.UnlockBlueprintData` enum itself has not been inspected.
+- Remove by: reading the enum names from decompiled
+  `Story.UnlockBlueprintData` at import and mapping by name.

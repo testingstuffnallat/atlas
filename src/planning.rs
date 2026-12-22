@@ -140,7 +140,7 @@ fn build(values: &[Arc<Value>], revisions: &[u64]) -> Result<Data, String> {
         )?;
         // Old imports carried localized display names as blueprint
         // targets. Those routes are often the only copy of an event
-        // unlock (Lifepod 17's blueprint progress), so remap them to
+        // PDA blueprint listing (Lifepod 17's), so remap them to
         // the canonical tech instead of dropping them; only labels
         // that are ambiguous or unknown are dropped.
         data.remap_legacy_blueprints();
@@ -321,6 +321,11 @@ impl Data {
             sources.insert(BlueprintSource::Default);
         }
         for route in self.blueprints.get(tech).into_iter().flatten() {
+            // An event that only lists the blueprint in the PDA
+            // (mode 0) is not an unlock source.
+            if route.kind == "event" && route.mode == Some(0) {
+                continue;
+            }
             sources.insert(match route.kind.as_str() {
                 "scan" => {
                     if route
@@ -599,6 +604,23 @@ impl Data {
             return Some(tech.clone());
         }
         self.tech_ids.contains_key(name).then(|| name.to_owned())
+    }
+    /// Whether imported planning data has a way to actually obtain
+    /// this blueprint: default, scan, databox, analysis, compound,
+    /// or an event that grants it (mode 1). An event that only
+    /// lists it in the PDA (mode 0) does not count, and legacy
+    /// event routes without a mode are unknown, so they do not
+    /// count here either; callers with event data can check
+    /// structured unlock modes separately.
+    pub fn has_blueprint_unlock_route(&self, tech: &str) -> bool {
+        self.default_set.contains(tech)
+            || self.default_blueprints.iter().any(|t| t == tech)
+            || self
+                .blueprints
+                .get(tech)
+                .into_iter()
+                .flatten()
+                .any(|route| route.kind != "event" || route.mode == Some(1))
     }
     fn remap_legacy_blueprints(&mut self) {
         if self.tech_ids.is_empty() {
@@ -2213,7 +2235,8 @@ fn blueprint_ui(
                             route.name.as_deref().unwrap_or("Unknown"),
                             match route.mode {
                                 Some(1) => ", unlocks blueprint",
-                                Some(_) => ", adds blueprint progress",
+                                Some(0) => ", adds blueprint to PDA list",
+                                Some(_) => ", blueprint unlock",
                                 None => "",
                             }
                         ));
@@ -3148,7 +3171,7 @@ mod tests {
     #[test]
     fn legacy_localized_blueprint_routes_remap_to_canonical_tech() {
         // Old planning.json keyed event routes by localized name;
-        // dropping them hid Lifepod 17's blueprint progress.
+        // dropping them hid Lifepod 17's PDA blueprint listing.
         let mut data: Data = serde_json::from_value(json!({
             "tech_ids": {"Constructor": 1, "BaseBioReactor": 2, "Bioreactor": 3,
                          "FiltrationMachine": 4, "BaseFiltrationMachine": 5},

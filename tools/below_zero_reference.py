@@ -596,10 +596,15 @@ def extract_events(dump, pda, language, tech_enum, output):
                 tech = enum.get(
                     blueprint.get("techType"), str(blueprint.get("techType"))
                 )
+                # Available (0) lists the blueprint in the PDA
+                # without fragment progress; Unlock (1) grants it.
+                unlock_type = blueprint.get("unlockType")
                 prefix = (
-                    "Make blueprint available: "
-                    if blueprint.get("unlockType") == 1
-                    else "Add scanner blueprint progress/unlockable: "
+                    "Unlock blueprint: "
+                    if unlock_type == 1
+                    else "Add blueprint to PDA list: "
+                    if unlock_type == 0
+                    else f"Blueprint unlock type {unlock_type}: "
                 )
                 effect = prefix + lang.get(tech, tech) + "."
                 if effect not in event["effects"]:

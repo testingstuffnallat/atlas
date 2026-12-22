@@ -2,11 +2,14 @@
 //! Full Mesh geometry instead of the capped height grid.
 //!
 //! Design notes (see docs/MESH_DEPTH_PROTOTYPE.md):
-//! - Surface only, topmost hit per x/z column. Cave layers, authored
-//!   objects, Aurora and Floating Island models are excluded; whatever
-//!   the terrain mesh itself contains is included, which is flagged in
-//!   the metrics because the terrain mesh may already carry island
-//!   geometry.
+//! - Topmost hit per x/z column from the imported detail tiles,
+//!   which contain underground geometry too. Opaque topmost
+//!   selection occludes cave layers wherever surface triangles
+//!   exist; hits far outside the imported surface height band
+//!   (surface holes, spikes) are filled from the height grid and
+//!   counted in metrics, because the clustered viewing mesh is not
+//!   watertight. Shading uses edge-aware smoothed heights and the
+//!   height grid's relief range, so mesh and grid tones compare.
 //! - Memory is bounded by an explicit budget. Triangles are binned by
 //!   row strip into cache files once (streaming mesh decode, no full
 //!   mesh in memory), then each strip is rasterised with a halo for
@@ -134,8 +137,15 @@ pub(crate) fn rasterize_triangles(
             if !lo.is_finite() {
                 continue;
             }
-            let start = (((lo - origin[0]) / pixel).ceil() as isize).max(col0);
-            let end = (((hi - origin[0]) / pixel).floor() as isize).min(col1);
+            // Pixel centres sit at origin + (col + 0.5) * pixel, so
+            // the centre range inside [lo, hi] starts half a pixel
+            // earlier than the edge range. Omitting the half pixel
+            // dropped every triangle's left-edge centres: with
+            // ~1 m clustered triangles at 0.5 m pixels, much of the
+            // surface fell through onto cave roofs below, which is
+            // the ghosting in the first real run.
+            let start = (((lo - origin[0]) / pixel - 0.5).ceil() as isize).max(col0);
+            let end = (((hi - origin[0]) / pixel - 0.5).floor() as isize).min(col1);
             for col in start..=end {
                 let x = origin[0] + (col as f32 + 0.5) * pixel;
                 let w0 = ((b[2] - c[2]) * (x - c[0]) + (c[0] - b[0]) * (z - c[2])) / denom;
@@ -364,6 +374,198 @@ fn halo_rows(params: DepthParams, resolution: usize, world_size: f32) -> usize {
     (radius / pixel).ceil() as usize + 2
 }
 
+/// The imported detail tiles are a vertex-clustered viewing mesh,
+/// not a watertight surface: clustering drops small triangles, so a
+/// topmost-hit raster falls through surface holes onto cave roofs
+/// and seabed far below (the ghost underground biomes in the first
+/// real run), and occasional authored/spike geometry sits far above
+/// the surface. The imported surface height grid was rasterised
+/// from the original triangles, so it is the principled envelope:
+/// a mesh hit is kept only inside the local grid height band,
+/// expanded by this margin for clustering/grid misregistration on
+/// steep slopes. Outside the band the grid height fills the pixel,
+/// labelled in metrics. Floating islands survive because the grid
+/// surface is itself topmost and contains the island top; the
+/// seabed beneath it is far below the band and is rejected.
+const SURFACE_BAND_MARGIN_M: f32 = 6.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SurfaceSelection {
+    Keep,
+    FillBelow,
+    FillAbove,
+    KeepNoGrid,
+}
+
+struct SurfaceGrid {
+    width: usize,
+    height: usize,
+    heights: Vec<f32>,
+}
+impl SurfaceGrid {
+    fn load(root: &Path, meta: &Metadata) -> Option<Self> {
+        let bytes = std::fs::read(root.join("depth-surface.bin")).ok()?;
+        if bytes.len() != meta.width * meta.height * 4 {
+            return None;
+        }
+        let heights = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        Some(Self {
+            width: meta.width,
+            height: meta.height,
+            heights,
+        })
+    }
+    /// Expected surface height and the finite 3x3 neighbourhood band
+    /// at a mesh pixel. The band, not the centre alone, is what
+    /// keeps steep slopes and island rims: a pixel near a cliff edge
+    /// legitimately matches either side of the step.
+    fn expected(&self, col: usize, row: usize, resolution: usize) -> Option<(f32, [f32; 2])> {
+        let gx = (col * self.width / resolution).min(self.width - 1);
+        let gy = (row * self.height / resolution).min(self.height - 1);
+        let centre = self.heights[gy * self.width + gx];
+        if !centre.is_finite() {
+            return None;
+        }
+        let mut band = [centre, centre];
+        for dy in -1isize..=1 {
+            for dx in -1isize..=1 {
+                let x = (gx as isize + dx).clamp(0, self.width as isize - 1) as usize;
+                let y = (gy as isize + dy).clamp(0, self.height as isize - 1) as usize;
+                let h = self.heights[y * self.width + x];
+                if h.is_finite() {
+                    band[0] = band[0].min(h);
+                    band[1] = band[1].max(h);
+                }
+            }
+        }
+        Some((centre, band))
+    }
+}
+
+fn select_surface_height(hit: f32, expected: Option<(f32, [f32; 2])>) -> (f32, SurfaceSelection) {
+    let Some((centre, band)) = expected else {
+        return (hit, SurfaceSelection::KeepNoGrid);
+    };
+    if hit < band[0] - SURFACE_BAND_MARGIN_M {
+        (centre, SurfaceSelection::FillBelow)
+    } else if hit > band[1] + SURFACE_BAND_MARGIN_M {
+        (centre, SurfaceSelection::FillAbove)
+    } else {
+        (hit, SurfaceSelection::Keep)
+    }
+}
+
+/// Deterministic uniform sampling for the relief range. The first
+/// real run sampled every 97th pixel until a 65536 cap, which the
+/// cap reached after roughly the southern tenth of the map, so the
+/// range described one edge of the world. Hashing the pixel index
+/// spreads the same budget over the whole raster without aliasing
+/// against tile or strip periodicity.
+fn range_sample(index: usize, stride: usize) -> bool {
+    if stride <= 1 {
+        return true;
+    }
+    let mut z = (index as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (z ^ (z >> 31)).is_multiple_of(stride as u64)
+}
+
+/// Edge-aware smoothing of selected heights before shading. Raw
+/// clustered-mesh heights carry facet noise at the clustering scale;
+/// relief sampling at fixed metre radii, contour phase and edge
+/// slope all amplify it into grain. Averaging neighbours within
+/// about a metre, weighted down sharply when their height differs
+/// by more than a few metres, removes facet grain without blurring
+/// real steps: a floating island rim differs from the seabed by
+/// hundreds of metres and contributes nothing across the edge.
+/// No-hit centres stay no-hit and no-hit neighbours are ignored, so
+/// void edges are not filled by smoothing.
+const SMOOTH_HEIGHT_SIGMA_M: f32 = 4.0;
+
+fn smooth_radius_px(pixel_metres: f32) -> usize {
+    (1.0 / pixel_metres).round().clamp(1.0, 4.0) as usize
+}
+
+fn smooth_heights(
+    heights: &[f32],
+    width: usize,
+    rows: usize,
+    radius: usize,
+    workers: usize,
+) -> Vec<f32> {
+    let mut out = heights.to_vec();
+    if radius == 0 || width == 0 || rows == 0 {
+        return out;
+    }
+    let band_rows = rows.div_ceil(workers.max(1));
+    let mut bands: Vec<&mut [f32]> = out.chunks_mut(band_rows * width).collect();
+    std::thread::scope(|scope| {
+        for (band, chunk) in bands.iter_mut().enumerate() {
+            scope.spawn(move || {
+                let row_start = band * band_rows;
+                for (local_row, out_row) in chunk.chunks_mut(width).enumerate() {
+                    let row = row_start + local_row;
+                    for (col, out) in out_row.iter_mut().enumerate() {
+                        let centre = heights[row * width + col];
+                        if !centre.is_finite() {
+                            continue;
+                        }
+                        let mut sum = 0.0f32;
+                        let mut weight_sum = 0.0f32;
+                        for dy in -(radius as isize)..=(radius as isize) {
+                            let y = row as isize + dy;
+                            if y < 0 || y >= rows as isize {
+                                continue;
+                            }
+                            for dx in -(radius as isize)..=(radius as isize) {
+                                let x = col as isize + dx;
+                                if x < 0 || x >= width as isize {
+                                    continue;
+                                }
+                                let h = heights[y as usize * width + x as usize];
+                                if !h.is_finite() {
+                                    continue;
+                                }
+                                let spatial = 1.0
+                                    / (1.0 + (dx * dx + dy * dy) as f32 / (radius * radius) as f32);
+                                let dh = (h - centre) / SMOOTH_HEIGHT_SIGMA_M;
+                                let weight = spatial / (1.0 + dh * dh);
+                                sum += h * weight;
+                                weight_sum += weight;
+                            }
+                        }
+                        if weight_sum > 0.0 {
+                            *out = sum / weight_sum;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    out
+}
+
+fn height_percentiles(samples: &[f32]) -> serde_json::Value {
+    let mut sorted: Vec<f32> = samples.iter().copied().filter(|h| h.is_finite()).collect();
+    sorted.sort_unstable_by(f32::total_cmp);
+    if sorted.is_empty() {
+        return serde_json::Value::Null;
+    }
+    let at = |percent: f32| sorted[((sorted.len() - 1) as f32 * percent / 100.0).floor() as usize];
+    serde_json::json!({
+        "samples": sorted.len(),
+        "p1": at(1.0), "p5": at(5.0), "p50": at(50.0),
+        "p95": at(95.0), "p99": at(99.0),
+        "min": sorted[0], "max": sorted[sorted.len() - 1]
+    })
+}
+
 fn write_png_rows(
     path: &Path,
     resolution: usize,
@@ -431,9 +633,11 @@ pub(crate) fn run(args: &[String]) -> Result<String, String> {
         return Err("metadata world_size is invalid".into());
     }
     let biomes = std::fs::read(options.root.join("biomes.bin")).ok();
+    let surface_grid = SurfaceGrid::load(&options.root, &meta);
     let params = options.preset.params();
     let resolution = options.resolution;
-    let halo = halo_rows(params, resolution, meta.world_size);
+    let smooth_radius = smooth_radius_px(meta.world_size / resolution as f32);
+    let halo = halo_rows(params, resolution, meta.world_size) + smooth_radius;
     let strip_rows = options.budget.strip_rows(resolution, halo);
     let workers = options.budget.workers();
     let strips = resolution.div_ceil(strip_rows);
@@ -454,7 +658,9 @@ pub(crate) fn run(args: &[String]) -> Result<String, String> {
     let pixel = meta.world_size / resolution as f32;
     let mut triangles = 0usize;
     let mut binned = 0usize;
-    for file in mesh_files(&options.root)? {
+    let mesh_files = mesh_files(&options.root)?;
+    let mesh_tile_files = mesh_files.len();
+    for file in mesh_files {
         stream_mesh_triangles(&file, |tri| {
             triangles += 1;
             let min_z = tri.v.iter().map(|v| v[2]).fold(f32::INFINITY, f32::min);
@@ -501,7 +707,11 @@ pub(crate) fn run(args: &[String]) -> Result<String, String> {
     // all-void strips.
     let raster_started = Instant::now();
     let mut samples: Vec<f32> = Vec::new();
+    let sample_stride = (resolution * resolution / 65536).max(1);
     let mut covered = 0usize;
+    let mut filled_below = 0usize;
+    let mut filled_above = 0usize;
+    let mut kept_no_grid = 0usize;
     let mut sidecar_bytes = 0u64;
     let mut strip_heights: Vec<Vec<f32>> = Vec::new();
     // Strips are kept only when the budget clearly allows; otherwise
@@ -552,15 +762,21 @@ pub(crate) fn run(args: &[String]) -> Result<String, String> {
                 });
             }
         });
-        // Void mask from the biome grid (nearest cell) and coverage.
+        // Void mask and surface selection over the extended strip,
+        // halo included, so relief and smoothing samples across a
+        // strip boundary see the same surface as core pixels.
+        // Coverage, fill counts and range samples count core rows
+        // only, so strips never double-count.
         let core_offset = row_start - ext_start;
-        for row in 0..core_rows {
+        for ext_row in 0..ext_rows {
+            let global_row = ext_start + ext_row;
+            let is_core = (core_offset..core_offset + core_rows).contains(&ext_row);
             for col in 0..resolution {
-                let index = (core_offset + row) * resolution + col;
+                let index = ext_row * resolution + col;
                 if let Some(biomes) = &biomes {
                     if biomes.len() == meta.width * meta.height {
                         let bx = col * meta.width / resolution;
-                        let by = (row_start + row) * meta.height / resolution;
+                        let by = global_row * meta.height / resolution;
                         let biome = biomes[by * meta.width + bx] as usize;
                         if meta
                             .biomes
@@ -572,10 +788,24 @@ pub(crate) fn run(args: &[String]) -> Result<String, String> {
                     }
                 }
                 let h = heights[index];
-                if h.is_finite() {
+                if !h.is_finite() {
+                    continue;
+                }
+                let expected = surface_grid
+                    .as_ref()
+                    .and_then(|grid| grid.expected(col, global_row, resolution));
+                let (selected, selection) = select_surface_height(h, expected);
+                heights[index] = selected;
+                if is_core {
                     covered += 1;
-                    if samples.len() < 65536 && (row * resolution + col) % 97 == 0 {
-                        samples.push(h);
+                    match selection {
+                        SurfaceSelection::FillBelow => filled_below += 1,
+                        SurfaceSelection::FillAbove => filled_above += 1,
+                        SurfaceSelection::KeepNoGrid => kept_no_grid += 1,
+                        SurfaceSelection::Keep => {}
+                    }
+                    if range_sample(global_row * resolution + col, sample_stride) {
+                        samples.push(selected);
                     }
                 }
             }
@@ -611,11 +841,27 @@ pub(crate) fn run(args: &[String]) -> Result<String, String> {
     }
     let raster_seconds = raster_started.elapsed().as_secs_f64();
 
-    // Relief range from sampled finite heights, same percentile rule
-    // as the shared renderer.
+    // Relief range: the preset was tuned against the height grid,
+    // so mesh and grid must shade through the same range or tone
+    // differences say nothing about geometry. Use the grid range
+    // (void-excluded like the desktop renderer) when the grid is
+    // present, and record the mesh's own sampled range alongside.
     let regions = vec![REGION_NONE; samples.len()];
     let names: Vec<String> = Vec::new();
-    let range = maps::terrain_range_with(&samples, &regions, &names, params);
+    let mesh_range = maps::terrain_range_with(&samples, &regions, &names, params);
+    let grid_range = surface_grid.as_ref().map(|grid| {
+        let grid_regions: Vec<u16> = match &biomes {
+            Some(biomes) if biomes.len() == grid.width * grid.height => {
+                biomes.iter().map(|b| *b as u16).collect()
+            }
+            _ => vec![REGION_NONE; grid.heights.len()],
+        };
+        maps::terrain_range_with(&grid.heights, &grid_regions, &meta.biomes, params)
+    });
+    let (range, range_source) = match grid_range {
+        Some(grid_range) => (grid_range, "height-grid"),
+        None => (mesh_range, "mesh-samples"),
+    };
     let mut shade_meta = meta.clone();
     shade_meta.width = resolution;
     shade_meta.height = resolution;
@@ -677,6 +923,15 @@ pub(crate) fn run(args: &[String]) -> Result<String, String> {
                 }
                 ext
             };
+            // Shade from edge-aware smoothed heights; the sidecar
+            // keeps the selected unsmoothed heights.
+            let heights = smooth_heights(
+                &heights,
+                resolution,
+                ext_end - ext_start,
+                smooth_radius,
+                workers,
+            );
             // relief_with indexes a full raster; present the strip as
             // a raster whose height is the extended strip and offset
             // rows accordingly. Sampling distances use world_size /
@@ -763,56 +1018,46 @@ pub(crate) fn run(args: &[String]) -> Result<String, String> {
         crop_path = Some(path);
     }
 
-    // Height-grid comparison at native grid resolution, same preset.
+    // Height-grid comparison at native grid resolution, same preset
+    // and the same relief range the mesh shaded through.
     let mut comparison = serde_json::Value::Null;
     if options.compare_height_grid {
-        let grid_path = options.root.join("depth-surface.bin");
-        if let Ok(bytes) = std::fs::read(&grid_path) {
-            if bytes.len() == meta.width * meta.height * 4 {
-                let heights: Vec<f32> = bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|b| f32::from_le_bytes(*b))
-                    .collect();
-                let grid_regions = vec![REGION_NONE; heights.len()];
-                let grid_range = maps::terrain_range_with(&heights, &grid_regions, &names, params);
-                let mut grid_metric = DetailMetric::default();
-                let grid_png = options.output.join(format!(
-                    "height-grid-{}-{}.png",
-                    meta.width,
-                    options.preset.label().replace(' ', "-").to_lowercase()
-                ));
-                let grid_bytes = write_png_rows(&grid_png, meta.width, |row, out| {
-                    for (col, pixel_out) in out.iter_mut().enumerate() {
-                        let h = heights[row * meta.width + col];
-                        *pixel_out = if h.is_finite() {
-                            let light =
-                                maps::relief_with(&heights, &meta, col, row, grid_range, params);
-                            (255.0 * light).clamp(0.0, 255.0) as u8
-                        } else {
-                            0
-                        };
-                    }
-                    grid_metric.add_row(out);
-                    Ok(())
-                })?;
-                comparison = serde_json::json!({
-                    "height_grid_resolution": meta.width,
-                    "height_grid_png": grid_png.display().to_string(),
-                    "height_grid_png_bytes": grid_bytes,
-                    "height_grid_mean_abs_gradient": grid_metric.mean(),
-                    "mesh_mean_abs_gradient": metric.mean(),
-                    "note": "Gradient metric is resolution-dependent; compare crops visually at matched scale."
-                });
-            }
+        if let Some(grid) = &surface_grid {
+            let heights = &grid.heights;
+            let mut grid_metric = DetailMetric::default();
+            let grid_png = options.output.join(format!(
+                "height-grid-{}-{}.png",
+                meta.width,
+                options.preset.label().replace(' ', "-").to_lowercase()
+            ));
+            let grid_bytes = write_png_rows(&grid_png, meta.width, |row, out| {
+                for (col, pixel_out) in out.iter_mut().enumerate() {
+                    let h = heights[row * meta.width + col];
+                    *pixel_out = if h.is_finite() {
+                        let light = maps::relief_with(heights, &meta, col, row, range, params);
+                        (255.0 * light).clamp(0.0, 255.0) as u8
+                    } else {
+                        0
+                    };
+                }
+                grid_metric.add_row(out);
+                Ok(())
+            })?;
+            comparison = serde_json::json!({
+                "height_grid_resolution": meta.width,
+                "height_grid_png": grid_png.display().to_string(),
+                "height_grid_png_bytes": grid_bytes,
+                "height_grid_mean_abs_gradient": grid_metric.mean(),
+                "mesh_mean_abs_gradient": metric.mean(),
+                "note": "Gradient metric is resolution-dependent; compare crops visually at matched scale."
+            });
         }
     }
 
-    let metrics = serde_json::json!({
-        "prototype": "mesh-depth surface only, topmost hit",
-        "excluded": ["cave layers", "authored objects", "Aurora model", "Floating Island model"],
-        "included_flag": "terrain mesh contents as imported; island geometry already in the terrain mesh would be included",
+    let mut metrics = serde_json::json!({
+        "prototype": "mesh-depth topmost hit, grid-guided surface selection",
+        "excluded": ["hits outside the imported surface band (cave roofs, seabed under islands, spikes)"],
+        "included_flag": "detail-tile terrain mesh as imported, including underground geometry where it falls inside the surface band; island geometry in the terrain mesh is included",
         "resolution": resolution,
         "pixel_metres": pixel,
         "preset": options.preset.label(),
@@ -822,7 +1067,7 @@ pub(crate) fn run(args: &[String]) -> Result<String, String> {
         "halo_rows": halo,
         "strips": strips,
         "kept_strips_in_memory": keep_in_memory,
-        "estimated_peak_bytes": options.budget.estimated_peak_bytes(resolution, strip_rows, halo),
+        "estimated_peak_bytes": options.budget.estimated_peak_bytes(resolution, strip_rows, halo) + (strip_rows + halo * 2) * resolution * 4,
         "triangles": triangles,
         "binned_triangle_records": binned,
         "bin_cache_bytes": bin_bytes,
@@ -842,6 +1087,22 @@ pub(crate) fn run(args: &[String]) -> Result<String, String> {
         },
         "comparison": comparison
     });
+    metrics["surface_grid_used"] = serde_json::json!(surface_grid.is_some());
+    metrics["surface_band_margin_m"] = serde_json::json!(SURFACE_BAND_MARGIN_M);
+    metrics["filled_below_pixels"] = serde_json::json!(filled_below);
+    metrics["filled_above_pixels"] = serde_json::json!(filled_above);
+    metrics["filled_fraction"] =
+        serde_json::json!((filled_below + filled_above) as f64 / covered.max(1) as f64);
+    metrics["kept_without_grid_pixels"] = serde_json::json!(kept_no_grid);
+    metrics["relief_range_used"] = serde_json::json!(range);
+    metrics["relief_range_source"] = serde_json::json!(range_source);
+    metrics["mesh_sampled_range"] = serde_json::json!(mesh_range);
+    metrics["height_grid_range"] = serde_json::json!(grid_range);
+    metrics["mesh_height_percentiles"] = serde_json::json!(height_percentiles(&samples));
+    metrics["smoothing_radius_px"] = serde_json::json!(smooth_radius);
+    metrics["smoothing_radius_m"] = serde_json::json!(smooth_radius as f32 * pixel);
+    metrics["smoothing_height_sigma_m"] = serde_json::json!(SMOOTH_HEIGHT_SIGMA_M);
+    metrics["mesh_tile_files"] = serde_json::json!(mesh_tile_files);
     let metrics_path = options.output.join("mesh-depth-metrics.json");
     std::fs::write(
         &metrics_path,
@@ -963,6 +1224,54 @@ mod tests {
     }
 
     #[test]
+    fn tiled_surface_occludes_lower_sheet_without_pinholes() {
+        // A surface sheet tiled from small triangles offset from the
+        // pixel grid, over a lower sheet (cave roof / seabed). Every
+        // interior pixel centre must hit the surface: a scanline
+        // half-pixel error here is what let underground geometry
+        // ghost through the first real run.
+        let mut triangles = vec![
+            tri([
+                [-16.0, -300.0, -16.0],
+                [16.0, -300.0, -16.0],
+                [16.0, -300.0, 16.0],
+            ]),
+            tri([
+                [-16.0, -300.0, -16.0],
+                [16.0, -300.0, 16.0],
+                [-16.0, -300.0, 16.0],
+            ]),
+        ];
+        let cell = 2.0f32;
+        let offset = 0.3f32;
+        for cz in 0..16 {
+            for cx in 0..16 {
+                let x0 = -16.0 + cx as f32 * cell + offset;
+                let z0 = -16.0 + cz as f32 * cell + offset;
+                let p = |x: f32, z: f32| [x, -20.0, z];
+                triangles.push(tri([p(x0, z0), p(x0 + cell, z0), p(x0, z0 + cell)]));
+                triangles.push(tri([
+                    p(x0 + cell, z0),
+                    p(x0 + cell, z0 + cell),
+                    p(x0, z0 + cell),
+                ]));
+            }
+        }
+        let mut heights = vec![f32::NAN; 32 * 32];
+        rasterize_triangles(&triangles, &mut heights, 32, 0, [-16.0, -16.0], 32.0);
+        // Interior only: the offset sheet does not cover the rim.
+        for row in 2..30 {
+            for col in 2..30 {
+                assert!(
+                    (heights[row * 32 + col] + 20.0).abs() < 0.01,
+                    "pinhole at {col},{row}: {}",
+                    heights[row * 32 + col]
+                );
+            }
+        }
+    }
+
+    #[test]
     fn void_and_bounds_are_no_hit() {
         let outside = tri([
             [100.0, 0.0, 100.0],
@@ -1044,6 +1353,85 @@ mod tests {
         let large = MemoryBudget { megabytes: 4096 };
         assert!(large.strip_rows(16384, 24) >= small.strip_rows(16384, 24));
         assert!(large.workers() >= small.workers());
+    }
+
+    #[test]
+    fn surface_selection_fills_cave_ghost_and_preserves_island() {
+        // Surface at -100 with a cave roof at -180 showing through a
+        // hole: filled from the grid, not kept as a ghost.
+        assert_eq!(
+            select_surface_height(-180.0, Some((-100.0, [-102.0, -98.0]))),
+            (-100.0, SurfaceSelection::FillBelow)
+        );
+        // Floating island top at -125 over -385 seabed: the island
+        // hit is inside its own band and kept; a seabed hit through
+        // an island hole is filled back to the island.
+        assert_eq!(
+            select_surface_height(-126.0, Some((-125.0, [-130.0, -120.0]))),
+            (-126.0, SurfaceSelection::Keep)
+        );
+        assert_eq!(
+            select_surface_height(-385.0, Some((-125.0, [-130.0, -120.0]))),
+            (-125.0, SurfaceSelection::FillBelow)
+        );
+        // Steep rim: neighbourhood band spans the step, so either
+        // side is a legitimate surface hit.
+        assert_eq!(
+            select_surface_height(-380.0, Some((-125.0, [-385.0, -120.0]))),
+            (-380.0, SurfaceSelection::Keep)
+        );
+        // Spike/authored geometry far above the surface is filled.
+        assert_eq!(
+            select_surface_height(40.0, Some((-100.0, [-102.0, -98.0]))),
+            (-100.0, SurfaceSelection::FillAbove)
+        );
+        // No grid surface: keep the mesh hit rather than inventing.
+        assert_eq!(
+            select_surface_height(-180.0, None),
+            (-180.0, SurfaceSelection::KeepNoGrid)
+        );
+    }
+
+    #[test]
+    fn range_sampling_spreads_over_whole_raster() {
+        let resolution = 8192usize;
+        let stride = resolution * resolution / 65536;
+        let mut per_quarter = [0usize; 4];
+        for row in (0..resolution).step_by(7) {
+            for col in (0..resolution).step_by(7) {
+                if range_sample(row * resolution + col, stride) {
+                    per_quarter[row * 4 / resolution] += 1;
+                }
+            }
+        }
+        // Every quarter of the map contributes comparably; the old
+        // capped sequential sample stopped in the first quarter.
+        let min = *per_quarter.iter().min().unwrap();
+        let max = *per_quarter.iter().max().unwrap();
+        assert!(min > 0 && max < min * 2, "quarters {per_quarter:?}");
+    }
+
+    #[test]
+    fn smoothing_reduces_facet_noise_but_preserves_step() {
+        // Noisy plateau at -100 beside a deep plateau at -385,
+        // like an island top beside seabed.
+        let width = 32usize;
+        let mut heights = vec![0.0f32; width * width];
+        for row in 0..width {
+            for col in 0..width {
+                let base = if col < 16 { -100.0 } else { -385.0 };
+                let noise = if (row + col) % 2 == 0 { 2.0 } else { -2.0 };
+                heights[row * width + col] = base + noise;
+            }
+        }
+        heights[0] = f32::NAN;
+        let smoothed = smooth_heights(&heights, width, width, 2, 2);
+        assert!(smoothed[0].is_nan(), "no-hit centre stays no-hit");
+        let centre = smoothed[16 * width + 8];
+        assert!((centre + 100.0).abs() < 0.8, "noise reduced: {centre}");
+        // Rim pixels stay on their own side of the step.
+        assert!(smoothed[16 * width + 15] > -110.0);
+        assert!(smoothed[16 * width + 16] < -375.0);
     }
 
     #[test]
