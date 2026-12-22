@@ -10,19 +10,24 @@ It answers one question: for every goal key defined in the PDA catalogue
 and the global goal tables, is there evidence anything can trigger it?
 
 Evidence collected, per goal key:
-  - definition: PDA catalogue entry, global goal-table entry, or a
-    serialized StoryGoal object in a prefab/scene/handler
+  - pda-definition: a PDA catalogue entry. This alone does not show how
+    the entry is unlocked; scanning, known tech and code commonly do it.
+  - goal-table-definition: a global biome/item/location/compound/
+    branching/ordered goal-table entry, which is also trigger evidence.
   - serialized trigger: a goal-typed string field (goal, triggerGoal,
-    storyGoal, ...) in any MonoBehaviour dump from any bundle/scene
+    storyGoal, customGoalText, ...) or a StoryGoal held in a trigger
+    field in any MonoBehaviour dump from any bundle/scene
   - serialized listener: fields that only react to a goal
-    (disableOnGoal, branchOnStoryGoal, prerequisiteGoal, OnGoalUnlock)
+    (disableOnGoal, branchOnStoryGoal, listenForGoal, prerequisiteGoal,
+    OnGoalUnlock), including StoryGoal objects held in listener fields
   - required-by: compound/ordered/branching preconditions naming it
   - code literal: the key as a string literal in decompiled story types,
     plus a raw UTF-16 literal count in Assembly-CSharp.dll
 
-A goal with no trigger evidence is reported as "no-evidence", never as
-proven deprecated: code can build keys dynamically, and a scan that
-skipped or failed bundles is marked incomplete in the summary.
+A goal with no trigger evidence is never reported as proven deprecated:
+code can build keys dynamically, PDA entries can be unlocked by scanning
+or known tech, and incomplete bundle or code coverage makes verdicts
+provisional. The summary states both kinds of coverage separately.
 
 Output contains goal keys, component/type names, field names and bundle
 file names only. No game files, dialogue text, serialized values beyond
@@ -63,6 +68,53 @@ LISTENER_FIELDS = {
     "triggerIfTrue",
     "triggerIfFalse",
 }
+# Explicit field-name direction rules. Serialized dumps do not carry the
+# code that consumes a field, so direction is inferred from the field
+# name and component semantics; anything not matching a rule stays
+# unclassified rather than being guessed. Custom-goal string fields are
+# trigger fields: the component schedules that key when its action
+# happens (breaking, entering, finding), which is what the field is for.
+LISTENER_FIELD = re.compile(
+    r"^(disableOn|branchOn|listenFor|prerequisite|triggerIf)", re.I
+)
+TRIGGER_FIELD = re.compile(
+    r"(customGoal|GoalOnEnter|enterCustomGoal|onUseGoal|"
+    r"^(complete|schedule|trigger|story)?Goal(Key|Text)?$)",
+    re.I,
+)
+# StoryGoal parents whose names describe the action that schedules them
+# rather than ending in "Goal".
+TRIGGER_STORY_GOAL_PARENTS = {
+    "gunDeactivate",
+    "disableGun",
+    "sunbeamCancel",
+    "sunbeamDestroyEventInRange",
+    "sunbeamDestroyEventOutOfRange",
+}
+GOAL_KEY_LIKE = re.compile(r"[A-Za-z_]")
+
+
+def field_direction(field, component=""):
+    """trigger, listener or unclassified for a goal-named field."""
+    if component == "OnGoalUnlockData" or field in LISTENER_FIELDS:
+        return "listener"
+    if LISTENER_FIELD.match(field):
+        return "listener"
+    if field in TRIGGER_FIELDS or TRIGGER_FIELD.search(field):
+        return "trigger"
+    return "unclassified"
+
+
+def story_goal_direction(parent, component=""):
+    """Direction for a serialized StoryGoal held in `parent` field."""
+    direction = field_direction(parent, component)
+    if direction != "unclassified":
+        return direction
+    if parent in TRIGGER_STORY_GOAL_PARENTS or parent.endswith("Goal"):
+        return "trigger"
+    if re.match(r"auroraWarning\d+$", parent):
+        return "trigger"
+    return "unclassified"
 # Components whose `goals` array defines scheduled goals.
 GOAL_TABLE_COMPONENTS = {
     "BiomeGoalData",
@@ -107,7 +159,14 @@ def parse_dump(text, component, source):
     rows = []
 
     def add(key, kind, field):
-        if key:
+        # A purely numeric/punctuation value in a goal-named string
+        # field is a placeholder (for example enterCustomGoalText =
+        # "1" on a generic hatch), not a goal key. Catalogue and
+        # goal-table definitions are kept regardless: those sources
+        # define the key space.
+        if key and (
+            kind.endswith("definition") or GOAL_KEY_LIKE.search(key)
+        ):
             rows.append(
                 {
                     "key": key,
@@ -118,9 +177,12 @@ def parse_dump(text, component, source):
                 }
             )
 
-    # Serialized StoryGoal objects: the key inside one is a goal some
-    # component holds ready to schedule, so it is both a definition and
-    # trigger evidence. Precondition strings inside it are required-by.
+    # Serialized StoryGoal objects: direction comes from the parent
+    # field holding the object. disableOnGoal.key is a listener, not a
+    # trigger, even though the object type is StoryGoal. A serialized
+    # reference is not itself a definition; definitions come from the
+    # PDA catalogue and the global goal tables. Precondition strings
+    # inside the object are required-by evidence.
     lines = text.splitlines()
     for i, line in enumerate(lines):
         block = STORY_GOAL_BLOCK.match(line)
@@ -136,8 +198,11 @@ def parse_dump(text, component, source):
                 continue
             field, value = match[2], _loads(match[3])
             if field == "key":
-                add(value, "definition", block[1] + ".key")
-                add(value, "trigger", block[1] + ".key")
+                add(
+                    value,
+                    story_goal_direction(block[1], component),
+                    block[1] + ".key",
+                )
             elif field == "data":
                 add(value, "required", block[1] + ".preconditions")
 
@@ -146,20 +211,14 @@ def parse_dump(text, component, source):
         if not value:
             continue
         if component == "PDAData" and field == "key":
-            add(value, "definition", "log.key")
+            add(value, "pda-definition", "log.key")
         elif component in GOAL_TABLE_COMPONENTS and field == "key":
-            add(value, "definition", "goals.key")
+            add(value, "goal-table-definition", "goals.key")
             add(value, "trigger", "goals.key")
         elif component in GOAL_TABLE_COMPONENTS and field == "data":
             add(value, "required", "preconditions")
-        elif component == "OnGoalUnlockData" and field == "goal":
-            add(value, "listener", field)
-        elif field in TRIGGER_FIELDS:
-            add(value, "trigger", field)
-        elif field in LISTENER_FIELDS:
-            add(value, "listener", field)
         elif "goal" in field.lower():
-            add(value, "unclassified", field)
+            add(value, field_direction(field, component), field)
     return rows
 
 
@@ -221,9 +280,34 @@ def verdict(kinds):
         return "code-literal-only"
     if kinds & {"listener", "required", "unclassified"}:
         return "referenced-no-trigger"
-    if "definition" in kinds:
+    if kinds == {"pda-definition"}:
+        # A PDA catalogue entry with no other evidence. Scanning,
+        # known tech and code unlock most of these; this verdict must
+        # not be read as orphaned or deprecated.
+        return "pda-catalogue-only"
+    if kinds & {"pda-definition", "goal-table-definition", "definition"}:
         return "definition-only"
     return "no-evidence"
+
+
+def goal_notes(key, goal_verdict, kinds):
+    notes = []
+    if goal_verdict == "pda-catalogue-only":
+        notes.append(
+            "PDA catalogue entry only; scanning, known tech or code "
+            "may unlock it without serialized trigger evidence."
+        )
+    if key.startswith("OnPlay") and goal_verdict == "referenced-no-trigger":
+        # Explicit key-name rule, flagged as such: OnPlay* goals are
+        # completed by radio/dialogue playback code, so serialized
+        # listener/precondition references without a serialized
+        # trigger are expected rather than evidence of an orphan.
+        notes.append(
+            "OnPlay* playback goal referenced as listener/precondition; "
+            "playback completion is code-driven and is not proven or "
+            "disproven by serialized evidence."
+        )
+    return notes
 
 
 def build_report(rows, literal_counts, extra_keys=()):
@@ -234,9 +318,11 @@ def build_report(rows, literal_counts, extra_keys=()):
     for key in sorted(set(evidence) | set(extra_keys) | set(literal_counts)):
         entries = evidence.get(key, [])
         kinds = {entry["kind"] for entry in entries}
+        goal_verdict = verdict(kinds)
         goals[key] = {
-            "verdict": verdict(kinds),
+            "verdict": goal_verdict,
             "kinds": sorted(kinds),
+            "notes": goal_notes(key, goal_verdict, kinds),
             "assembly_literal_count": literal_counts.get(key, 0),
             "evidence": sorted(
                 entries,
@@ -245,6 +331,41 @@ def build_report(rows, literal_counts, extra_keys=()):
         }
     summary = collections.Counter(goal["verdict"] for goal in goals.values())
     return goals, dict(sorted(summary.items()))
+
+
+def summary_payload(goals, summary, coverage, code_coverage):
+    """Short report: verdict lists separated by what they actually mean."""
+    by_verdict = collections.defaultdict(list)
+    for key in sorted(goals):
+        by_verdict[goals[key]["verdict"]].append(key)
+    code_complete = bool(code_coverage.get("complete"))
+    provisional = not coverage.get("complete") or not code_complete
+    return {
+        "coverage": coverage,
+        "code_coverage": code_coverage,
+        "summary": summary,
+        "provisional": provisional,
+        "provisional_reason": (
+            "Bundle or code coverage is incomplete, so goals without "
+            "trigger evidence may still be triggered by unscanned "
+            "bundles or undecompiled code."
+            if provisional
+            else None
+        ),
+        "pda_catalogue_only": by_verdict.get("pda-catalogue-only", []),
+        "referenced_no_trigger": by_verdict.get("referenced-no-trigger", []),
+        "definition_only": by_verdict.get("definition-only", []),
+        "code_literal_only": by_verdict.get("code-literal-only", []),
+        "no_evidence": by_verdict.get("no-evidence", []),
+        # Kept for compatibility; the separated lists above are the
+        # meaningful reading, since PDA catalogue entries are usually
+        # unlocked by scanning, known tech or code.
+        "no_trigger_evidence": sorted(
+            key
+            for key, goal in goals.items()
+            if goal["verdict"] != "trigger-evidence"
+        ),
+    }
 
 
 # ---------- locating the game and helpers ----------
@@ -420,45 +541,99 @@ def goal_field_types(assembly):
     return types
 
 
+def _safe_type_filename(name):
+    return "".join(c if c.isalnum() or c in "_." else "_" for c in name)
+
+
 def decompile_evidence(assembly, schema_probe, dotnet, work, known_keys):
-    """Code-literal rows from decompiled story/goal types."""
+    """Code-literal rows from decompiled story/goal types.
+
+    One unresolvable type must not discard every other type's evidence:
+    try the batch first, keep whatever it wrote, then retry each missing
+    type individually and record failures separately. Code coverage is
+    complete only when every requested type decompiled.
+    """
     if not schema_probe or not Path(schema_probe).is_file():
-        return [], {"decompiled_types": [], "error": "SchemaProbe not found"}
+        return [], {
+            "requested_types": [],
+            "decompiled_types": [],
+            "failed_types": [],
+            "complete": False,
+            "error": "SchemaProbe not found",
+        }
     wanted = sorted(set(CODE_TYPES) | set(goal_field_types(assembly)))
     out = work / "code"
     out.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, DOTNET_ROLL_FORWARD="Major")
-    proc = subprocess.run(
+    base = [*shlex.split(str(dotnet)), str(schema_probe)]
+
+    def run(command):
+        try:
+            return subprocess.run(
+                command, capture_output=True, text=True, timeout=1800, env=env
+            )
+        except Exception as error:  # timeout, missing dotnet, ...
+            return error
+
+    batch = run(
         [
-            *shlex.split(str(dotnet)),
-            str(schema_probe),
+            *base,
             "--decompile-types",
             str(assembly),
             ",".join(wanted),
             str(out),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=1800,
-        env=env,
+        ]
     )
-    if proc.returncode != 0:
-        return [], {
-            "decompiled_types": [],
-            "error": (proc.stderr or proc.stdout)[-500:].strip(),
-        }
+    batch_error = None
+    if isinstance(batch, Exception):
+        batch_error = str(batch)
+    elif batch.returncode != 0:
+        batch_error = (batch.stderr or batch.stdout)[-500:].strip()
+
+    def written(name):
+        path = out / (_safe_type_filename(name) + ".cs")
+        return path if path.is_file() and path.stat().st_size else None
+
+    failed = {}
+    for name in wanted:
+        if written(name):
+            continue
+        single_out = out / (_safe_type_filename(name) + ".cs")
+        proc = run(
+            [*base, "--decompile-type", str(assembly), name, str(single_out)]
+        )
+        if isinstance(proc, Exception):
+            failed[name] = str(proc)
+        elif proc.returncode != 0 or not written(name):
+            failed[name] = (
+                (proc.stderr or proc.stdout)[-500:].strip()
+                or "SchemaProbe wrote no output"
+            )
+
     rows = []
     done = []
-    for source in sorted(out.glob("*.cs")):
-        type_name = source.stem
-        done.append(type_name)
+    for name in wanted:
+        path = written(name)
+        if not path:
+            continue
+        done.append(name)
         rows += scan_code_text(
-            source.read_text(encoding="utf-8-sig", errors="replace"),
-            type_name,
+            path.read_text(encoding="utf-8-sig", errors="replace"),
+            name,
             known_keys,
         )
-    return rows, {"decompiled_types": done}
-
+    coverage = {
+        "requested_types": wanted,
+        "decompiled_types": done,
+        "failed_types": sorted(failed),
+        "failures": [
+            {"type": name, "error": failed[name]} for name in sorted(failed)
+        ],
+        "complete": not failed and len(done) == len(wanted),
+    }
+    if batch_error and failed:
+        coverage["batch_error"] = batch_error
+    return rows, coverage
 
 def events_json_keys(path):
     """Goal ids from an Atlas events.json, so orphans are still audited."""
@@ -522,8 +697,10 @@ def main(argv=None):
         "game_folder_name": root.name,
         "note": (
             "Goal keys and evidence kinds only. No dialogue, game files or "
-            "decompiled source. 'definition-only' and 'no-evidence' mean no "
-            "trigger was found in the scanned sources, not proven deprecated."
+            "decompiled source. 'pda-catalogue-only', 'definition-only' "
+            "and 'no-evidence' mean no trigger was found in the scanned "
+            "sources, not proven deprecated. PDA entries are commonly "
+            "unlocked by scanning, known tech or code."
         ),
         "coverage": coverage,
         "code_coverage": code_coverage,
@@ -539,25 +716,17 @@ def main(argv=None):
             archive.writestr(
                 "summary.json",
                 json.dumps(
-                    {
-                        "coverage": coverage,
-                        "code_coverage": code_coverage,
-                        "summary": summary,
-                        "no_trigger_evidence": sorted(
-                            key
-                            for key, goal in goals.items()
-                            if goal["verdict"] != "trigger-evidence"
-                        ),
-                    },
+                    summary_payload(goals, summary, coverage, code_coverage),
                     indent=2,
                 ),
             )
     else:
         out.write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
     print(json.dumps(summary, indent=2))
-    if not coverage["complete"]:
+    if not coverage["complete"] or not code_coverage.get("complete"):
         print(
-            "WARNING: coverage incomplete; no-evidence verdicts are not conclusive.",
+            "WARNING: bundle or code coverage incomplete; verdicts "
+            "without trigger evidence are provisional, not conclusive.",
             file=sys.stderr,
         )
     print(f"Wrote {out}")

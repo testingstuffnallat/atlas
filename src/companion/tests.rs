@@ -370,15 +370,17 @@ fn tools_sidebar_is_fixed_width_and_entries_fit() {
                 .shapes
                 .iter()
                 .find_map(|s| match &s.shape {
-                    egui::Shape::Text(t) if t.galley.job.text == title => Some((
-                        t.pos,
-                        t.galley.size(),
-                        t.galley
-                            .rows
-                            .iter()
-                            .flat_map(|row| row.glyphs.iter())
-                            .any(|glyph| glyph.chr == '\u{2026}'),
-                    )),
+                    egui::Shape::Text(t) if t.galley.job.text.replace('\n', " ") == title => {
+                        Some((
+                            t.pos,
+                            t.galley.size(),
+                            t.galley
+                                .rows
+                                .iter()
+                                .flat_map(|row| row.glyphs.iter())
+                                .any(|glyph| glyph.chr == '\u{2026}'),
+                        ))
+                    }
                     _ => None,
                 })
                 .unwrap_or_else(|| panic!("Missing {title} at {size}pt"));
@@ -514,14 +516,25 @@ fn food_and_garden_lists_fill_height_and_scroll_to_last_item() {
                 .iter()
                 .find_map(|s| match &s.shape {
                     egui::Shape::Text(t)
-                        if t.galley.text()
+                        if t.galley.text().replace('\n', " ")
                             == "Very long food item name number 0 that truncates" =>
                     {
                         Some(t.pos + egui::vec2(10., 5.))
                     }
                     _ => None,
                 })
-                .expect("second card name");
+                .unwrap_or_else(|| {
+                    panic!(
+                        "second card name; texts: {:?}",
+                        out.shapes
+                            .iter()
+                            .filter_map(|s| match &s.shape {
+                                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                    )
+                });
             for pressed in [true, false] {
                 frame_sized(
                     &mut d,
@@ -569,6 +582,7 @@ fn food_and_garden_lists_fill_height_and_scroll_to_last_item() {
                     egui::Shape::Text(t)
                         if t.galley
                             .text()
+                            .replace('\n', " ")
                             .starts_with("Very long food item name number 9 ") =>
                     {
                         Some(t.pos)

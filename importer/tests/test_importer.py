@@ -958,3 +958,31 @@ class CatalogConcurrencyTests(unittest.TestCase):
             ):
                 self.assertLess(order["augment_ion_cubes.py"], order[name])
                 self.assertLess(order[name], order["build_catalog.py"])
+
+
+class TargetedStoryPrefabTests(unittest.TestCase):
+    def test_selection_is_targeted_and_bounded(self):
+        with tempfile.TemporaryDirectory() as root:
+            bundles = Path(root)
+            for name in [
+                "precursorterminalwithteleporter.prefab_abc.bundle",
+                "precursor_gun_teleporter_room.prefab_def.bundle",
+                "story_trigger.prefab_ghi.bundle",
+                "goal_object.prefab_jkl.bundle",
+                "reefbak.prefab_mno.bundle",
+                "terminal_texture.bundle",
+            ]:
+                (bundles / name).write_bytes(b"")
+            selected = [
+                path.name
+                for path in module.targeted_story_prefab_bundles(bundles)
+            ]
+            self.assertEqual(
+                selected,
+                [
+                    "goal_object.prefab_jkl.bundle",
+                    "precursor_gun_teleporter_room.prefab_def.bundle",
+                    "precursorterminalwithteleporter.prefab_abc.bundle",
+                    "story_trigger.prefab_ghi.bundle",
+                ],
+            )

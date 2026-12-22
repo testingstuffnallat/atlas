@@ -339,8 +339,8 @@ impl Dashboard {
                                                         |ui| {
                                                             if ui
                                                             .add(
-                                                                egui::Label::new(&food.name)
-                                                                    .wrap_mode(if crate::ui_polish::list_entry_wrap() { egui::TextWrapMode::Wrap } else { egui::TextWrapMode::Truncate })
+                                                                egui::Label::new(crate::ui_polish::wrapped_list_text(ui, food.name.clone(), text_width, egui::TextStyle::Body))
+                                                                    .wrap_mode(if crate::ui_polish::list_entry_wrap() { egui::TextWrapMode::Extend } else { egui::TextWrapMode::Truncate })
                                                                     .halign(egui::Align::Min)
                                                                     .sense(egui::Sense::click()),
                                                             )
@@ -395,8 +395,8 @@ impl Dashboard {
                                                             } else {
                                                                 let detail = garden_detail(food);
                                                                 ui.add(
-                                                                    egui::Label::new(&detail)
-                                                                        .wrap_mode(if crate::ui_polish::list_entry_wrap() { egui::TextWrapMode::Wrap } else { egui::TextWrapMode::Truncate })
+                                                                    egui::Label::new(crate::ui_polish::wrapped_list_text(ui, detail.clone(), text_width, egui::TextStyle::Body))
+                                                                        .wrap_mode(if crate::ui_polish::list_entry_wrap() { egui::TextWrapMode::Extend } else { egui::TextWrapMode::Truncate })
                                                                         .halign(egui::Align::Min),
                                                                 )
                                                                 .on_hover_text(detail);

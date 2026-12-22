@@ -7,6 +7,10 @@ orphan or deprecated-looking events (for example empty PDA catalogue
 entries) can be told apart from goals triggered by prefabs, scenes or
 code outside the global goal tables.
 
+The specific name, field and bundle rules the audit and the event
+extractors rely on are listed in
+[TARGETED_RULES.md](TARGETED_RULES.md).
+
 ## Run
 
 From the repository root:
@@ -32,8 +36,11 @@ python3 tools/event_reachability_audit.py "/path/to/Subnautica" \
 
 It dumps MonoBehaviours from every bundle and scene file, so a full run
 can take a while. `--limit 3` smoke-tests the first three bundles; the
-report then marks coverage incomplete and its verdicts are not
-conclusive.
+report then marks coverage incomplete and its verdicts are provisional.
+Code coverage is reported separately: if SchemaProbe cannot decompile
+one requested type, the rest are retried individually, the failed types
+are listed, and verdicts without trigger evidence stay provisional
+until a rerun decompiles them.
 
 Optionally audit goal ids from an existing Atlas import as well, so
 goals missing from the game tables still get a verdict:
@@ -48,25 +55,54 @@ python3 tools/event_reachability_audit.py "/path/to/Subnautica" \
 
 For each goal key, evidence rows of these kinds:
 
-- `definition`: PDA catalogue entry, global goal-table entry
-  (biome/item/location/compound/branching/ordered), or a serialized
-  `StoryGoal` object
+- `pda-definition`: PDA catalogue entry. On its own this says nothing
+  about how the entry unlocks; scanning, known tech and code unlock
+  most PDA entries without serialized trigger evidence.
+- `goal-table-definition`: global goal-table entry
+  (biome/item/location/compound/branching/ordered). A goal-table entry
+  is also trigger evidence.
 - `trigger`: a serialized goal field (`goal`, `triggerGoal`,
-  `storyGoal`, and similar) in any prefab/scene/handler dump, a
-  goal-table entry, or a serialized `StoryGoal` object
+  `storyGoal`, `customGoalText`, `enterCustomGoalText`,
+  `customGoalOnEnter`, `customGoal`, and similar), a goal-table entry,
+  or a serialized `StoryGoal` object held in a trigger field such as
+  `goal`, `onUseGoal` or `gunDeactivate`
 - `listener`: fields that only react to a goal (`disableOnGoal`,
-  `branchOnStoryGoal`, `OnGoalUnlock`, and similar)
+  `branchOnStoryGoal`, `listenForGoal`, `OnGoalUnlock`, and similar),
+  including a serialized `StoryGoal` held in a listener field. The
+  parent field decides direction, not the `StoryGoal` type itself.
 - `required`: compound/ordered preconditions naming the goal
+- `unclassified`: a goal-named field whose direction the field name
+  does not establish. Purely numeric placeholder values in goal-named
+  string fields are ignored rather than reported as goal keys.
 - `code-literal`: the key as a string literal in decompiled story/goal
   types, with the call names on that line
 - `assembly_literal_count`: raw UTF-16 literal occurrences in
   `Assembly-CSharp.dll`, the weakest evidence
 
+Direction is an explicit field-name rule, because serialized dumps do
+not carry the code that consumes each field. Anything the rule does not
+cover stays `unclassified` instead of being guessed.
+
 Verdicts are `trigger-evidence`, `code-literal-only`,
-`referenced-no-trigger`, `definition-only`, and `no-evidence`. The last
-two mean no trigger was found in the scanned sources. They do not prove
-a goal is deprecated: code can build keys dynamically, and the summary
-states whether bundle coverage was complete.
+`referenced-no-trigger`, `pda-catalogue-only`, `definition-only`, and
+`no-evidence`. None of the no-trigger verdicts proves a goal is
+deprecated: code can build keys dynamically, PDA entries unlock by
+scanning or known tech, and `OnPlay*` playback goals are completed by
+radio/dialogue playback code, so listener/precondition references
+without a serialized trigger are expected for them. The summary lists
+each verdict separately, states bundle and code coverage, and marks
+verdicts `provisional` when either is incomplete.
+
+An empty PDA placeholder can still have serialized trigger evidence.
+For example, a `test_`/`deprecated_`-prefixed catalogue entry with no
+message may be referenced by a prefab's `onUseGoal` field. The audit
+reports that evidence as found. Atlas publishes such a placeholder,
+labelled as a placeholder, when story data in the Events import
+references it, and keeps unreferenced placeholders hidden. The Events
+import does not dump prefab bundles, so a placeholder referenced only
+inside a prefab is reported here but still hidden in Atlas; closing
+that gap would need a prefab scan in the import, which this audit
+exists to avoid making routine.
 
 ## Privacy check before sending
 
@@ -74,5 +110,7 @@ The output zip contains `audit.json` and `summary.json`: goal keys,
 component/type names, field names, bundle file names and verdicts only.
 No dialogue text, game files, serialized values beyond goal keys, or
 decompiled source are included, and paths are relative to the game
-folder. Open `summary.json` first; its `no_trigger_evidence` list is
-the short version.
+folder. Open `summary.json` first. Read `pda_catalogue_only`,
+`referenced_no_trigger`, `definition_only` and `no_evidence`
+separately rather than as one orphan list, and check `provisional`
+before drawing conclusions from any of them.

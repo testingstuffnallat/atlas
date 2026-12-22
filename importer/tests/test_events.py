@@ -102,6 +102,8 @@ class EventsTests(unittest.TestCase):
                         + '\t\t\t\tstring data = "OnPlayRadioPrevious"\n',
                         goal("SelfDownload", 2, 5)
                         + '\t\t\t\tstring data = "SelfDownload"\n',
+                        goal("AfterPlaceholder", 3, 0)
+                        + '\t\t\t\tstring data = "Deprecated_Log"\n',
                     ],
                 ),
                 encoding="utf-8",
@@ -130,9 +132,23 @@ class EventsTests(unittest.TestCase):
             )
             pda = root / "pda.txt"
             pda.write_text(
-                "List`1 log\n\t\tint size = 2\n"
+                "List`1 log\n\t\tint size = 4\n"
                 '\t\t\t\tstring key = "Test_Radio1"\n'
+                '\t\t\t\tstring key = "Test_Radio2"\n'
+                '\t\t\t\tstring key = "Deprecated_Log"\n'
                 '\t\t\t\tstring key = "RealLog"\n',
+                encoding="utf-8",
+            )
+            # A serialized trigger dump already in the import references
+            # one placeholder; a listener field naming the other does
+            # not count as a reference.
+            prefab = dump / "prefab-scan" / "precursorterminalwithteleporter"
+            prefab.mkdir(parents=True)
+            (prefab / "PrecursorTeleporterActivationTerminal @7.txt").write_text(
+                "\tStoryGoal onUseGoal\n"
+                '\t\tstring key = "Test_Radio1"\n'
+                "\tStoryGoal disableOnGoal\n"
+                '\t\tstring key = "Test_Radio2"\n',
                 encoding="utf-8",
             )
             language = root / "english.json"
@@ -177,10 +193,28 @@ class EventsTests(unittest.TestCase):
                 events["NearDestruction"]["routes"][0]["guard"],
                 events["FarDestruction"]["routes"][0]["guard"],
             )
-            # Empty test catalogue placeholders are not events, but
-            # real catalogue entries remain.
-            self.assertNotIn("Test_Radio1", events)
+            # Referenced empty placeholders are published, labelled,
+            # with no invented route. Unreferenced ones, and ones
+            # named only by a listener field, stay hidden. Normal
+            # entries are unaffected.
+            self.assertTrue(events["Test_Radio1"]["placeholder"])
+            self.assertTrue(
+                events["Test_Radio1"]["title"].endswith("(Placeholder)")
+            )
+            self.assertIn("Placeholder", events["Test_Radio1"]["message"])
+            self.assertIn(
+                "PrecursorTeleporterActivationTerminal field onUseGoal",
+                events["Test_Radio1"]["conditions"][0],
+            )
+            self.assertNotIn("routes", events["Test_Radio1"])
+            self.assertNotIn("Test_Radio2", events)
+            self.assertTrue(events["Deprecated_Log"]["placeholder"])
+            self.assertEqual(
+                events["AfterPlaceholder"]["routes"][0]["required"],
+                ["Deprecated_Log"],
+            )
             self.assertIn("RealLog", events)
+            self.assertNotIn("placeholder", events["RealLog"])
             # A compound goal preconditioning on itself is delayed
             # self-execution, not a self-loop connection.
             self.assertEqual(events["SelfDownload"]["routes"][0]["required"], [])

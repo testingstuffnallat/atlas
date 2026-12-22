@@ -452,7 +452,7 @@ pub(super) struct Cache {
     index: Option<std::sync::Arc<EventIndex>>,
     selected: String,
     snapshot: Option<std::sync::Arc<Snapshot>>,
-    rows_key: (String, String),
+    rows_key: Option<(String, String)>,
     rows: std::sync::Arc<Vec<usize>>,
 }
 impl Cache {
@@ -468,7 +468,7 @@ impl Cache {
             self.event_count = data.events.len();
             self.index = Some(std::sync::Arc::new(EventIndex::build(data)));
             self.snapshot = None;
-            self.rows_key = Default::default();
+            self.rows_key = None;
             self.rows = Default::default();
         }
         self.index.clone().unwrap()
@@ -498,8 +498,8 @@ impl Cache {
     fn rows(&mut self, data: &Knowledge, filter: &str, query: &str) -> std::sync::Arc<Vec<usize>> {
         let index = self.index(data);
         let key = (filter.to_owned(), query.to_owned());
-        if self.rows_key != key {
-            self.rows_key = key;
+        if self.rows_key.as_ref() != Some(&key) {
+            self.rows_key = Some(key);
             self.rows = std::sync::Arc::new(
                 data.events
                     .iter()
@@ -1425,6 +1425,9 @@ mod tests {
             ..Default::default()
         };
         let mut cache = Cache::default();
+        // Initial All filter with no search must populate immediately,
+        // not serve the empty default rows.
+        assert_eq!(cache.rows(&data, "", "").len(), 3);
         let first = cache.snapshot(&data, "Target");
         let again = cache.snapshot(&data, "Target");
         assert!(std::sync::Arc::ptr_eq(&first, &again));

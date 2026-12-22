@@ -19,7 +19,8 @@ class ParseDumpTests(unittest.TestCase):
             "main.unity.bundle",
         )
         self.assertEqual(
-            [(r["key"], r["kind"]) for r in rows], [("Test_Radio1", "definition")]
+            [(r["key"], r["kind"]) for r in rows],
+            [("Test_Radio1", "pda-definition")],
         )
 
     def test_goal_table_definition_and_required(self):
@@ -32,6 +33,7 @@ class ParseDumpTests(unittest.TestCase):
             "main.unity.bundle",
         )
         kinds = {(r["key"], r["kind"]) for r in rows}
+        self.assertIn(("RadioSunbeam1", "goal-table-definition"), kinds)
         self.assertIn(("RadioSunbeam1", "trigger"), kinds)
         self.assertIn(("OnPlayRadioSunbeam1", "required"), kinds)
 
@@ -67,6 +69,59 @@ class ParseDumpTests(unittest.TestCase):
             {("A", "trigger"), ("B", "listener"), ("C", "unclassified")},
         )
 
+    def test_story_goal_direction_comes_from_parent_field(self):
+        rows = audit.parse_dump(
+            dump(
+                "\tStoryGoal disableOnGoal\n"
+                '\t\tstring key = "Goal_Disable_Gun"\n'
+                "\tStoryGoal gunDeactivate\n"
+                '\t\tstring key = "Goal_Disable_Gun"\n'
+                "\tStoryGoal onUseGoal\n"
+                '\t\tstring key = "Test_Radio1"\n'
+                "\tStoryGoal data\n"
+                '\t\tstring key = "UnlockGlassDome"\n'
+            ),
+            "PrecursorDisableGunTerminal",
+            "gun.bundle",
+        )
+        by_field = {(r["key"], r["field"]): r["kind"] for r in rows}
+        self.assertEqual(
+            by_field[("Goal_Disable_Gun", "disableOnGoal.key")], "listener"
+        )
+        self.assertEqual(
+            by_field[("Goal_Disable_Gun", "gunDeactivate.key")], "trigger"
+        )
+        self.assertEqual(by_field[("Test_Radio1", "onUseGoal.key")], "trigger")
+        self.assertEqual(
+            by_field[("UnlockGlassDome", "data.key")], "unclassified"
+        )
+        # A serialized reference is not a definition.
+        self.assertNotIn("definition", {r["kind"] for r in rows})
+
+    def test_custom_goal_fields_are_triggers_and_numeric_placeholder_ignored(self):
+        rows = audit.parse_dump(
+            dump(
+                '\tstring customGoalText = "Break_Basalt"\n'
+                '\tstring enterCustomGoalText = "Board_EscapePod_Loot"\n'
+                '\tstring enterCustomGoalText = "1"\n'
+                '\tstring customGoalOnEnter = "Enter_Seamoth"\n'
+                '\tstring customGoal = "Find_BrainCoral"\n'
+                '\tstring listenForGoal = "SomeGoal"\n'
+            ),
+            "BreakableResource",
+            "prefab.bundle",
+        )
+        self.assertEqual(
+            {(r["key"], r["kind"]) for r in rows},
+            {
+                ("Break_Basalt", "trigger"),
+                ("Board_EscapePod_Loot", "trigger"),
+                ("Enter_Seamoth", "trigger"),
+                ("Find_BrainCoral", "trigger"),
+                ("SomeGoal", "listener"),
+            },
+        )
+
     def test_on_goal_unlock_is_listener_not_trigger(self):
         rows = audit.parse_dump(
             dump('\tstring goal = "Goal_Disable_Gun"\n'),
@@ -79,7 +134,7 @@ class ParseDumpTests(unittest.TestCase):
 class ReportTests(unittest.TestCase):
     def test_verdicts_never_claim_deprecated(self):
         rows = [
-            {"key": "A", "kind": "definition", "component": "PDAData",
+            {"key": "A", "kind": "pda-definition", "component": "PDAData",
              "field": "log.key", "source": "s"},
             {"key": "B", "kind": "listener", "component": "X",
              "field": "disableOnGoal", "source": "s"},
@@ -87,12 +142,37 @@ class ReportTests(unittest.TestCase):
              "field": "goal", "source": "s"},
         ]
         goals, summary = audit.build_report(rows, {"A": 2}, extra_keys=["D"])
-        self.assertEqual(goals["A"]["verdict"], "definition-only")
+        self.assertEqual(goals["A"]["verdict"], "pda-catalogue-only")
+        self.assertIn("scanning", goals["A"]["notes"][0])
         self.assertEqual(goals["A"]["assembly_literal_count"], 2)
         self.assertEqual(goals["B"]["verdict"], "referenced-no-trigger")
         self.assertEqual(goals["C"]["verdict"], "trigger-evidence")
         self.assertEqual(goals["D"]["verdict"], "no-evidence")
         self.assertNotIn("deprecated", json.dumps(goals).lower())
+
+    def test_onplay_and_summary_categories_are_separated(self):
+        rows = [
+            {"key": "Peeper", "kind": "pda-definition",
+             "component": "PDAData", "field": "log.key", "source": "s"},
+            {"key": "OnPlayRadioSunbeam1", "kind": "required",
+             "component": "CompoundGoalData", "field": "preconditions",
+             "source": "s"},
+        ]
+        goals, summary = audit.build_report(rows, {})
+        payload = audit.summary_payload(
+            goals,
+            summary,
+            {"complete": True},
+            {"complete": False, "failed_types": ["AnalysisTech"]},
+        )
+        self.assertEqual(payload["pda_catalogue_only"], ["Peeper"])
+        self.assertEqual(
+            payload["referenced_no_trigger"], ["OnPlayRadioSunbeam1"]
+        )
+        self.assertTrue(payload["provisional"])
+        self.assertIn(
+            "playback", goals["OnPlayRadioSunbeam1"]["notes"][0]
+        )
 
     def test_code_literal_scan_records_calls_not_source(self):
         rows = audit.scan_code_text(
@@ -114,6 +194,51 @@ class ReportTests(unittest.TestCase):
                 audit.assembly_literal_counts(dll, {"Goal_Disable_Gun", "Nope"}),
                 {"Goal_Disable_Gun": 1},
             )
+
+
+class DecompileTests(unittest.TestCase):
+    def test_one_bad_type_does_not_lose_all_code_evidence(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            assembly = root / "Assembly-CSharp.dll"
+            assembly.write_bytes(b"MZ")
+            probe = root / "SchemaProbe.dll"
+            probe.write_bytes(b"fake")
+            script = root / "fake_dotnet.py"
+            script.write_text(
+                "import sys\n"
+                "from pathlib import Path\n"
+                "args = sys.argv[2:]\n"
+                "if args[0] == '--decompile-types':\n"
+                "    out = Path(args[3]); out.mkdir(parents=True, exist_ok=True)\n"
+                "    (out / 'Story.StoryGoal.cs').write_text("
+                "'OnGoalComplete(\"GoalA\");')\n"
+                "    print('Could not find type AnalysisTech', file=sys.stderr)\n"
+                "    raise SystemExit(1)\n"
+                "name = args[2]\n"
+                "if name == 'AnalysisTech':\n"
+                "    print('Could not find type AnalysisTech', file=sys.stderr)\n"
+                "    raise SystemExit(1)\n"
+                "Path(args[3]).write_text('OnGoalComplete(\"GoalB\");')\n"
+            )
+            original = audit.CODE_TYPES
+            audit.CODE_TYPES = ["Story.StoryGoal", "AnalysisTech", "OtherType"]
+            try:
+                rows, coverage = audit.decompile_evidence(
+                    assembly,
+                    probe,
+                    f"{__import__('sys').executable} {script}",
+                    root,
+                    {"GoalA", "GoalB"},
+                )
+            finally:
+                audit.CODE_TYPES = original
+            self.assertEqual({r["key"] for r in rows}, {"GoalA", "GoalB"})
+            self.assertEqual(
+                coverage["decompiled_types"], ["OtherType", "Story.StoryGoal"]
+            )
+            self.assertEqual(coverage["failed_types"], ["AnalysisTech"])
+            self.assertFalse(coverage["complete"])
 
 
 class MainTests(unittest.TestCase):
@@ -155,8 +280,11 @@ class MainTests(unittest.TestCase):
                 summary = json.loads(archive.read("summary.json"))
             self.assertTrue(report["coverage"]["complete"])
             self.assertEqual(
-                report["goals"]["Test_Radio1"]["verdict"], "definition-only"
+                report["goals"]["Test_Radio1"]["verdict"],
+                "pda-catalogue-only",
             )
+            self.assertEqual(summary["pda_catalogue_only"], ["Test_Radio1"])
+            self.assertTrue(summary["provisional"])
             self.assertEqual(
                 report["goals"]["RealGoal"]["verdict"], "trigger-evidence"
             )

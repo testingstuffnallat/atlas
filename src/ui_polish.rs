@@ -531,21 +531,378 @@ pub fn small_button_width(ui: &egui::Ui, text: &str) -> f32 {
     measured_button_width(ui, text)
 }
 
+/// Break opportunities inside one whitespace-delimited word, as byte
+/// ranges. CamelCase/PascalCase boundaries come first, acronyms stay
+/// together (`PDAData` -> `PDA`, `Data`), digits stay with the word
+/// before them (`Island1`), and a parenthesised suffix such as a
+/// count `(1/0)` is one segment so it can move whole to the next
+/// line instead of orphaning `)` or `0)`.
+fn word_segments(text: &str, word: std::ops::Range<usize>) -> Vec<std::ops::Range<usize>> {
+    let slice = &text[word.clone()];
+    if let Some(open) = slice.find('(') {
+        if open > 0 && slice.ends_with(')') {
+            let mut segments = word_segments(text, word.start..word.start + open);
+            segments.push(word.start + open..word.end);
+            return segments;
+        }
+        if open == 0 {
+            return vec![word];
+        }
+    }
+    let chars: Vec<(usize, char)> = slice.char_indices().collect();
+    let mut segments = Vec::new();
+    let mut start = word.start;
+    for i in 1..chars.len() {
+        let (offset, current) = chars[i];
+        let previous = chars[i - 1].1;
+        let next = chars.get(i + 1).map(|(_, c)| *c);
+        let boundary = previous == '_'
+            || previous == '-'
+            || (current.is_uppercase()
+                && (previous.is_lowercase()
+                    || previous.is_ascii_digit()
+                    || (previous.is_uppercase() && next.is_some_and(|c| c.is_lowercase()))));
+        if boundary {
+            segments.push(start..word.start + offset);
+            start = word.start + offset;
+        }
+    }
+    segments.push(start..word.end);
+    segments
+}
+
+/// Measured width of `range` in `job`, honouring section fonts.
+fn job_range_width(
+    ui: &egui::Ui,
+    job: &egui::text::LayoutJob,
+    range: std::ops::Range<usize>,
+    style: &egui::TextStyle,
+) -> f32 {
+    if range.is_empty() {
+        return 0.0;
+    }
+    let mut width = 0.0;
+    let mut cursor = range.start;
+    while cursor < range.end {
+        let section = job.sections.iter().find(|s| s.byte_range.contains(&cursor));
+        let (end, font) = match section {
+            Some(section) => (
+                section.byte_range.end.min(range.end),
+                section.format.font_id.clone(),
+            ),
+            None => (range.end, style.resolve(ui.style())),
+        };
+        width += ui
+            .painter()
+            .layout_no_wrap(job.text[cursor..end].to_owned(), font, Color32::WHITE)
+            .size()
+            .x;
+        cursor = end;
+    }
+    width
+}
+
+#[derive(Clone)]
+enum WrapEvent {
+    Text(std::ops::Range<usize>),
+    Space(std::ops::Range<usize>),
+    Newline,
+}
+
+/// Lay out list text with explicit line breaks, in preference order:
+/// whole words at whitespace, then capital-letter boundaries inside
+/// a word too wide for the line, then individual letters only when
+/// a segment still cannot fit. No visible spaces or hyphens are
+/// inserted into names, the panel width is never grown, and the
+/// same job is used for height measurement and rendering so they
+/// cannot disagree. Wrapping off returns the job unchanged for
+/// egui truncation.
+pub(crate) fn wrapped_list_job(
+    ui: &egui::Ui,
+    text: egui::WidgetText,
+    width: f32,
+    style: egui::TextStyle,
+) -> egui::text::LayoutJob {
+    let job = text.into_layout_job(
+        ui.style(),
+        egui::FontSelection::Style(style.clone()),
+        egui::Align::Min,
+    );
+    let mut job = (*job).clone();
+    job.wrap.max_width = width.max(1.0);
+    if !list_entry_wrap() {
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        return job;
+    }
+    job.wrap.max_rows = usize::MAX;
+    job.wrap.break_anywhere = false;
+    let width = width.max(1.0);
+    let space_width = ui
+        .painter()
+        .layout_no_wrap(
+            " ".to_owned(),
+            job.sections
+                .first()
+                .map(|s| s.format.font_id.clone())
+                .unwrap_or_else(|| style.resolve(ui.style())),
+            Color32::WHITE,
+        )
+        .size()
+        .x;
+
+    let mut events: Vec<WrapEvent> = Vec::new();
+    let mut line_width = 0.0f32;
+    let mut line_has_text = false;
+    let eps = 0.5;
+
+    // Paragraphs keep their explicit newlines.
+    let mut paragraph_start = 0usize;
+    let paragraphs: Vec<std::ops::Range<usize>> = job
+        .text
+        .split_inclusive('\n')
+        .map(|part| {
+            let range = paragraph_start..paragraph_start + part.trim_end_matches('\n').len();
+            paragraph_start += part.len();
+            range
+        })
+        .collect();
+    for (paragraph_index, paragraph) in paragraphs.into_iter().enumerate() {
+        if paragraph_index > 0 {
+            events.push(WrapEvent::Newline);
+            line_width = 0.0;
+            line_has_text = false;
+        }
+        // Words with their preceding separator range.
+        let mut words: Vec<(Option<std::ops::Range<usize>>, std::ops::Range<usize>)> = Vec::new();
+        let mut cursor = paragraph.start;
+        while cursor < paragraph.end {
+            let sep_start = cursor;
+            while cursor < paragraph.end
+                && job.text[cursor..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_whitespace())
+            {
+                cursor += job.text[cursor..].chars().next().unwrap().len_utf8();
+            }
+            if cursor >= paragraph.end {
+                break;
+            }
+            let word_start = cursor;
+            while cursor < paragraph.end
+                && !job.text[cursor..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_whitespace())
+            {
+                cursor += job.text[cursor..].chars().next().unwrap().len_utf8();
+            }
+            let separator = (sep_start < word_start).then_some(sep_start..word_start);
+            words.push((separator, word_start..cursor));
+        }
+
+        for (separator, word) in words {
+            let word_width = job_range_width(ui, &job, word.clone(), &style);
+            let separator_width = if line_has_text && separator.is_some() {
+                space_width
+            } else {
+                0.0
+            };
+            if line_width + separator_width + word_width <= width + eps {
+                if separator_width > 0.0 {
+                    events.push(WrapEvent::Space(separator.clone().unwrap()));
+                    line_width += separator_width;
+                }
+                events.push(WrapEvent::Text(word));
+                line_width += word_width;
+                line_has_text = true;
+                continue;
+            }
+            if word_width <= width + eps {
+                // Whole word moves to the next line, count included.
+                if line_has_text {
+                    events.push(WrapEvent::Newline);
+                }
+                events.push(WrapEvent::Text(word));
+                line_width = word_width;
+                line_has_text = true;
+                continue;
+            }
+            // Word cannot fit a line: capital-letter segments, then
+            // letters only for a segment that still cannot fit.
+            for (segment_index, segment) in word_segments(&job.text, word).into_iter().enumerate() {
+                let segment_width = job_range_width(ui, &job, segment.clone(), &style);
+                let segment_separator =
+                    if segment_index == 0 && line_has_text && separator.is_some() {
+                        space_width
+                    } else {
+                        0.0
+                    };
+                if line_width + segment_separator + segment_width <= width + eps {
+                    if segment_separator > 0.0 {
+                        events.push(WrapEvent::Space(separator.clone().unwrap()));
+                        line_width += segment_separator;
+                    }
+                    events.push(WrapEvent::Text(segment));
+                    line_width += segment_width;
+                    line_has_text = true;
+                    continue;
+                }
+                if segment_width <= width + eps {
+                    if line_has_text {
+                        events.push(WrapEvent::Newline);
+                    }
+                    events.push(WrapEvent::Text(segment));
+                    line_width = segment_width;
+                    line_has_text = true;
+                    continue;
+                }
+                // Last resort: individual letters.
+                for (offset, ch) in job.text[segment.clone()].char_indices() {
+                    let range = segment.start + offset..segment.start + offset + ch.len_utf8();
+                    let char_width = job_range_width(ui, &job, range.clone(), &style);
+                    let char_separator = if segment_index == 0
+                        && offset == 0
+                        && line_has_text
+                        && separator.is_some()
+                    {
+                        space_width
+                    } else {
+                        0.0
+                    };
+                    if line_has_text && line_width + char_separator + char_width > width + eps {
+                        events.push(WrapEvent::Newline);
+                        line_width = 0.0;
+                    } else if char_separator > 0.0 {
+                        events.push(WrapEvent::Space(separator.clone().unwrap()));
+                        line_width += char_separator;
+                    }
+                    events.push(WrapEvent::Text(range));
+                    line_width += char_width;
+                    line_has_text = true;
+                }
+            }
+        }
+    }
+
+    // Rebuild text and sections from the events, preserving formats.
+    let mut text = String::new();
+    let mut sections: Vec<egui::text::LayoutSection> = Vec::new();
+    let mut last_section = 0usize;
+    let push_piece =
+        |text: &mut String,
+         sections: &mut Vec<egui::text::LayoutSection>,
+         piece: &str,
+         section_index: usize,
+         job: &egui::text::LayoutJob| {
+            if piece.is_empty() {
+                return;
+            }
+            let start = text.len();
+            text.push_str(piece);
+            if let Some(last) = sections.last_mut() {
+                let last: &mut egui::text::LayoutSection = last;
+                if last.byte_range.end == start
+                    && job.sections.get(section_index).is_some_and(|s| {
+                        s.format == last.format && s.leading_space == last.leading_space
+                    })
+                {
+                    last.byte_range.end = text.len();
+                    return;
+                }
+            }
+            let mut section = job.sections.get(section_index).cloned().unwrap_or_else(|| {
+                egui::text::LayoutSection {
+                    leading_space: 0.0,
+                    byte_range: 0..0,
+                    format: egui::TextFormat::simple(style.resolve(ui.style()), Color32::WHITE),
+                }
+            });
+            if !sections.is_empty() {
+                section.leading_space = 0.0;
+            }
+            section.byte_range = start..text.len();
+            sections.push(section);
+        };
+    for event in events {
+        match event {
+            WrapEvent::Newline => {
+                push_piece(&mut text, &mut sections, "\n", last_section, &job);
+            }
+            WrapEvent::Space(range) => {
+                // One space, however the original separator ran.
+                let section_index = job
+                    .sections
+                    .iter()
+                    .position(|s| s.byte_range.contains(&range.start))
+                    .unwrap_or(last_section);
+                last_section = section_index;
+                push_piece(&mut text, &mut sections, " ", section_index, &job);
+            }
+            WrapEvent::Text(range) => {
+                let mut cursor = range.start;
+                while cursor < range.end {
+                    let section_index = job
+                        .sections
+                        .iter()
+                        .position(|s| s.byte_range.contains(&cursor))
+                        .unwrap_or(last_section);
+                    let end = job
+                        .sections
+                        .get(section_index)
+                        .map(|s| s.byte_range.end.min(range.end))
+                        .unwrap_or(range.end)
+                        .max(cursor + 1)
+                        .min(range.end);
+                    // Keep char boundaries when a section ends mid-char
+                    // in malformed input; real jobs never do.
+                    let mut end = end;
+                    while end < range.end && !job.text.is_char_boundary(end) {
+                        end += 1;
+                    }
+                    last_section = section_index;
+                    let piece = job.text[cursor..end].to_owned();
+                    push_piece(&mut text, &mut sections, &piece, section_index, &job);
+                    cursor = end;
+                }
+            }
+        }
+    }
+    if sections.is_empty() {
+        sections.push(egui::text::LayoutSection {
+            leading_space: 0.0,
+            byte_range: 0..text.len(),
+            format: egui::TextFormat::simple(style.resolve(ui.style()), Color32::WHITE),
+        });
+    }
+    job.text = text;
+    job.sections = sections;
+    job
+}
+
+/// `wrapped_list_job` as widget text for labels and buttons.
+pub(crate) fn wrapped_list_text(
+    ui: &egui::Ui,
+    text: impl Into<egui::WidgetText>,
+    width: f32,
+    style: egui::TextStyle,
+) -> egui::WidgetText {
+    egui::WidgetText::LayoutJob(std::sync::Arc::new(wrapped_list_job(
+        ui,
+        text.into(),
+        width,
+        style,
+    )))
+}
+
 pub(crate) fn wrapped_text_height(
     ui: &egui::Ui,
     text: egui::WidgetText,
     width: f32,
     style: egui::TextStyle,
 ) -> f32 {
-    let job = text.into_layout_job(
-        ui.style(),
-        egui::FontSelection::Style(style),
-        egui::Align::Min,
-    );
-    let mut job = (*job).clone();
-    job.wrap.max_width = width.max(1.0);
-    job.wrap.max_rows = if list_entry_wrap() { usize::MAX } else { 1 };
-    job.wrap.break_anywhere = true;
+    let job = wrapped_list_job(ui, text, width, style);
     ui.painter().layout_job(job).size().y
 }
 
@@ -596,6 +953,12 @@ pub fn selectable_row_sized(
 ) -> egui::Response {
     let text = text.into();
     let height = text_list_row_height(ui, text.clone(), width, right_text);
+    let right = right_text
+        .filter(|text| !text.is_empty())
+        .map(|text| text_width(ui, text) + ui.spacing().item_spacing.x)
+        .unwrap_or(0.0);
+    let inner = (width - ui.spacing().button_padding.x * 2.0 - right).max(1.0);
+    let text = wrapped_list_text(ui, text, inner, egui::TextStyle::Button);
     let button = egui::Button::selectable(selected, text).right_text(right_text.unwrap_or(""));
     ui.add_sized(
         [width, height],
@@ -606,6 +969,109 @@ pub fn selectable_row_sized(
         },
     )
     .on_hover_text(full_text)
+}
+
+/// A selectable list row with its icon slots inside the selection
+/// rect, name left and an optional value right-aligned in its own
+/// colour. The row grows to fit the icon or wrapped name, whichever
+/// is taller. If reserving the value would squeeze a name that fits
+/// the row on its own, the value moves to a second right-aligned
+/// line instead of letter-wrapping the name.
+#[allow(clippy::too_many_arguments)]
+pub fn selectable_icon_row(
+    ui: &mut egui::Ui,
+    selected: bool,
+    text: RichText,
+    full_text: &str,
+    width: f32,
+    icons: &[Option<egui::TextureHandle>],
+    icon_size: f32,
+    right_text: Option<(&str, Color32)>,
+) -> egui::Response {
+    let padding = ui.spacing().button_padding;
+    let gap = ui.spacing().item_spacing.x;
+    let icons_width = if icons.is_empty() {
+        0.0
+    } else {
+        icon_size * icons.len() as f32 + gap * icons.len() as f32
+    };
+    let right_width = right_text
+        .map(|(text, _)| text_width(ui, text))
+        .unwrap_or(0.0);
+    let inner = (width - padding.x * 2.0 - icons_width).max(24.0);
+    let name_width = (inner
+        - if right_width > 0.0 {
+            right_width + gap
+        } else {
+            0.0
+        })
+    .max(24.0);
+    let plain = text.text().to_owned();
+    let name_measured = text_width(ui, &plain);
+    let value_below = right_width > 0.0
+        && list_entry_wrap()
+        && name_measured > name_width
+        && name_measured <= inner;
+    let effective_name_width = if value_below { inner } else { name_width };
+    let name_job = wrapped_list_job(
+        ui,
+        text.into(),
+        effective_name_width,
+        egui::TextStyle::Button,
+    );
+    let name_galley = ui.painter().layout_job(name_job);
+    let line_height = egui::TextStyle::Button.resolve(ui.style()).size * 1.3;
+    let text_height = name_galley.size().y + if value_below { line_height } else { 0.0 };
+    let height = row_height(ui)
+        .max(icon_size + padding.y * 2.0)
+        .max((text_height + padding.y * 2.0 + 2.0) * list_entry_scale());
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width.max(0.0), height), egui::Sense::click());
+    let visuals = ui.style().interact_selectable(&response, selected);
+    let painter = ui.painter_at(rect);
+    painter.rect(
+        rect,
+        visuals.corner_radius,
+        visuals.bg_fill,
+        visuals.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+    let mut x = rect.left() + padding.x;
+    for icon in icons {
+        if let Some(texture) = icon {
+            let cell = egui::Rect::from_min_size(
+                egui::pos2(x, rect.center().y - icon_size / 2.0),
+                egui::vec2(icon_size, icon_size),
+            );
+            let size = texture.size_vec2();
+            let scale = (icon_size - 4.0).max(1.0) / size.x.max(size.y).max(1.0);
+            let image_rect = egui::Rect::from_center_size(cell.center(), size * scale);
+            painter.image(
+                texture.id(),
+                image_rect,
+                egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)),
+                Color32::WHITE,
+            );
+        }
+        x += icon_size + gap;
+    }
+    let text_y = rect.center().y - text_height / 2.0;
+    painter.galley(egui::pos2(x, text_y), name_galley, visuals.text_color());
+    if let Some((value, color)) = right_text {
+        let value_y = if value_below {
+            text_y + text_height - line_height / 2.0
+        } else {
+            rect.center().y
+        };
+        painter.text(
+            egui::pos2(rect.right() - padding.x, value_y),
+            egui::Align2::RIGHT_CENTER,
+            value,
+            egui::TextStyle::Button.resolve(ui.style()),
+            color,
+        );
+    }
+    response.on_hover_text(full_text)
 }
 
 /// A full-width selectable text-only list row.
@@ -1156,15 +1622,7 @@ pub fn list_label(
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(width.max(0.0), height), egui::Sense::click());
     let color = ui.style().visuals.text_color();
-    let job = egui::WidgetText::from(text).into_layout_job(
-        ui.style(),
-        egui::FontSelection::Style(egui::TextStyle::Body),
-        egui::Align::Min,
-    );
-    let mut job = (*job).clone();
-    job.wrap.max_width = rect.width().max(1.0);
-    job.wrap.max_rows = if list_entry_wrap() { usize::MAX } else { 1 };
-    job.wrap.break_anywhere = true;
+    let job = wrapped_list_job(ui, text.into(), rect.width(), egui::TextStyle::Body);
     let galley = ui.painter().layout_job(job);
     let pos = egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0);
     ui.painter().galley(pos, galley, color);
@@ -2773,6 +3231,89 @@ mod tests {
         set_list_entry_options(false, 1.0);
         assert!(!list_entry_wrap());
         assert_eq!(list_entry_scale(), 1.0);
+    }
+
+    #[test]
+    fn list_wrapping_prefers_words_then_capitals_then_letters() {
+        let ctx = egui::Context::default();
+        crate::apply_atlas_theme(&ctx, 18.0);
+        set_list_entry_options(true, 1.0);
+        let mut results: Vec<(String, String)> = Vec::new();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(640., 500.),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    for (text, width) in [
+                        ("AbandonedBaseFloatingIsland1 (1/0)", 290.0),
+                        ("DeepGrandReefAbandonedBase (1/0)", 290.0),
+                        ("PDADataTerminal", 120.0),
+                        ("Precursor Prison Aquarium", 180.0),
+                        ("abcdefghijklmnopqrstuvwxyz", 90.0),
+                    ] {
+                        let job = wrapped_list_job(ui, text.into(), width, egui::TextStyle::Body);
+                        results.push((text.to_owned(), job.text.clone()));
+                    }
+                });
+            },
+        );
+        set_list_entry_options(DEFAULT_LIST_ENTRY_WRAP, 1.0);
+        for (original, wrapped) in &results {
+            // No visible spaces or hyphens inserted into names, and
+            // no orphaned count fragments.
+            assert_eq!(
+                wrapped
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect::<String>(),
+                original
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect::<String>(),
+                "{original:?} -> {wrapped:?}"
+            );
+            for line in wrapped.lines() {
+                assert!(
+                    !matches!(line.trim(), ")" | "0)" | "(1/0" | "(1/"),
+                    "orphaned count in {wrapped:?}"
+                );
+            }
+        }
+        // CamelCase breaks only before capitals, count stays whole.
+        let first = &results[0].1;
+        assert!(first.contains('\n'), "{first:?}");
+        assert!(
+            first.lines().any(|line| line.contains("(1/0)")),
+            "{first:?}"
+        );
+        // Acronym stays together.
+        assert!(
+            results[2]
+                .1
+                .lines()
+                .next()
+                .is_some_and(|line| line.starts_with("PDA")),
+            "{:?}",
+            results[2].1
+        );
+        // Normal words wrap whole.
+        for line in results[3].1.lines() {
+            for word in line.split_whitespace() {
+                assert!(
+                    ["Precursor", "Prison", "Aquarium"].contains(&word),
+                    "{:?}",
+                    results[3].1
+                );
+            }
+        }
+        // Long lowercase token falls back to letters.
+        assert!(results[4].1.contains('\n'), "{:?}", results[4].1);
+        assert_eq!(results[4].1.replace('\n', ""), results[4].0);
     }
 
     #[test]

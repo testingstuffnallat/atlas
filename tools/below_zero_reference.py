@@ -12,6 +12,21 @@ import shutil
 import xml.etree.ElementTree as ET
 from fs_utils import ensure_dir
 
+# Explicit name rule for empty PDA catalogue placeholders, matching the
+# Subnautica extractor: a placeholder referenced by story data the
+# extractor can see is published, labelled as a placeholder; an
+# unreferenced one stays hidden. References inside prefab bundles are
+# not part of the Events dump, so a placeholder referenced only there
+# stays hidden too.
+PLACEHOLDER_KEY = re.compile(r"(?i)(test|deprecated|unused|obsolete)[_\-]")
+LISTENER_FIELD_PREFIXES = (
+    "disableOn",
+    "branchOn",
+    "listenFor",
+    "prerequisite",
+    "triggerIf",
+)
+
 
 def stage_main(game, destination):
     from addressables_catalog import load
@@ -241,6 +256,7 @@ def extract_events(dump, pda, language, tech_enum, output):
     }
     records = {}
     coverage = {}
+    placeholder_keys = set()
 
     def clean(value):
         return re.sub(r"<[^>]*>", "", value).strip()
@@ -271,19 +287,102 @@ def extract_events(dump, pda, language, tech_enum, output):
                 reason_inferred=False,
                 routes=[],
             )
+            if key in placeholder_keys:
+                records[key]["placeholder"] = True
+                records[key]["title"] += " (Placeholder)"
+                records[key]["message"] = (
+                    "Placeholder, empty PDA catalogue entry referenced "
+                    "by story data, with no message text."
+                )
         return records[key]
 
     pda_node = parse(current_pda["text"])
     for log in pda_node.child("log").array():
         key = log.get("key", "")
-        # Skip empty catalogue placeholders (test/deprecated keys
-        # with no message) unless a current goal table references
-        # them later, in which case record() creates them then.
-        if key and not (
-            re.match(r"(?i)(test|deprecated|unused|obsolete)[_\-]", key)
-            and not clean(lang.get(key, lang.get("EncyDesc_" + key, "")))
+        if not key:
+            continue
+        if PLACEHOLDER_KEY.match(key) and not clean(
+            lang.get(key, lang.get("EncyDesc_" + key, ""))
         ):
-            record(key, 0)
+            # Held back for now. If a goal table, unlock table,
+            # precondition or serialized dump reference creates it
+            # later, record() publishes it labelled as a placeholder.
+            placeholder_keys.add(key)
+            continue
+        record(key, 0)
+
+    def serialized_placeholder_references():
+        """Publish placeholders referenced by dumps already in the import.
+
+        Scans the current-story MonoBehaviour dumps for StoryGoal
+        trigger fields and custom-goal string fields naming a
+        held-back placeholder. Listener fields do not count. PDA and
+        goal-table components are excluded because their references
+        are handled with real routes below. Targeted story prefab bundles are dumped into
+        prefab-scan by the importer and scanned here; see
+        docs/TARGETED_RULES.md.
+        """
+        if not placeholder_keys:
+            return
+        scan_rows = list(rows)
+        prefab_scan = dump / "prefab-scan"
+        if prefab_scan.is_dir():
+            for path in sorted(prefab_scan.rglob("*.txt")):
+                scan_rows.append(
+                    {
+                        "name": re.split(r"\s*@|_#", path.stem)[0],
+                        "text": path.read_text(encoding="utf-8-sig"),
+                        "ident": path.parent.name,
+                    }
+                )
+        for row in scan_rows:
+            component = row["name"]
+            if component.startswith("PDAData") or component.endswith(
+                ("GoalData", "GoalData2", "GoalTracker", "OnGoalUnlockData")
+            ):
+                continue
+            references = []
+            lines = row["text"].splitlines()
+            for index, line in enumerate(lines):
+                block = re.match(r"^(\t*)StoryGoal (\w+)\s*$", line)
+                if block and not block[2].startswith(LISTENER_FIELD_PREFIXES):
+                    indent = len(block[1])
+                    for child in lines[index + 1 :]:
+                        child_indent = len(child) - len(child.lstrip("\t"))
+                        if child.strip() and child_indent <= indent:
+                            break
+                        match = re.match(
+                            r'^\t+string key = ("(?:\\.|[^"\\])*")\s*$', child
+                        )
+                        if match:
+                            references.append((json.loads(match[1]), block[2]))
+                            break
+                custom = re.match(
+                    r'^\t+string (\w*[Cc]ustomGoal\w*) = ("(?:\\.|[^"\\])*")\s*$',
+                    line,
+                )
+                if custom:
+                    references.append((json.loads(custom[2]), custom[1]))
+            for key, field_name in references:
+                if key not in placeholder_keys:
+                    continue
+                event = record(key)
+                condition = (
+                    "Referenced by serialized "
+                    + component
+                    + " field "
+                    + field_name
+                    + ", trigger evidence in the imported story dumps."
+                )
+                if condition not in event["conditions"]:
+                    event["conditions"].append(condition)
+                event["trigger"] = (
+                    "Current story data; alternative routes are "
+                    "evaluated separately."
+                )
+                event["source"] = component + " @" + str(row["ident"])
+
+    serialized_placeholder_references()
 
     def keys(node):
         return [

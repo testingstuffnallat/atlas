@@ -52,6 +52,33 @@ REQUIRED_FILES = [
 ]
 
 
+# Targeted story prefab scan for Events: prefab bundles whose stem
+# names a terminal, teleporter, story or goal component are dumped
+# so serialized StoryGoal trigger references inside them (for
+# example a teleporter terminal's onUseGoal) can publish referenced
+# empty placeholders. This is an explicit targeted rule, documented
+# in docs/TARGETED_RULES.md. It is bounded and cached through the
+# asset export cache; exceeding the cap fails loudly rather than
+# silently scanning a subset.
+TARGETED_STORY_PREFAB = re.compile(r"(terminal|teleporter|story|goal)", re.I)
+TARGETED_STORY_PREFAB_CAP = 256
+
+
+def targeted_story_prefab_bundles(bundles):
+    """Prefab bundles selected for the targeted story scan."""
+    selected = sorted(
+        path
+        for path in Path(bundles).glob("*.prefab_*.bundle")
+        if TARGETED_STORY_PREFAB.search(path.name.split(".prefab_")[0])
+    )
+    if len(selected) > TARGETED_STORY_PREFAB_CAP:
+        raise ValueError(
+            f"Targeted story prefab scan matched {len(selected)} bundles, "
+            f"over the cap of {TARGETED_STORY_PREFAB_CAP}; refusing a partial scan"
+        )
+    return selected
+
+
 def terrain_worker_default(cpu_count=None):
     """Default full-terrain mesher workers: CPUs minus two, capped at eight.
 
@@ -3034,6 +3061,25 @@ class Importer:
         )
         # The extractor writes the complete Items atlas index, not only craftable recipes.
 
+    def targeted_story_prefab_scan(self, folder):
+        """Dump targeted story prefab bundles beside the main dump."""
+        selected = targeted_story_prefab_bundles(self.bundles)
+        for bundle in selected:
+            stem = bundle.name.split(".prefab_")[0]
+            self.asset(
+                bundle,
+                folder / "prefab-scan" / stem,
+                "-m",
+                "dump",
+                "-t",
+                "monoBehaviour",
+                "-g",
+                "none",
+                "-f",
+                "assetName_pathID",
+            )
+        return len(selected)
+
     def events(self, audio=True):
         if audio and not getattr(self, "_audio_library_checked", False):
             self.tool("extract_event_audio.py", "--game", self.game, "--check-library")
@@ -3070,6 +3116,7 @@ class Importer:
                 ],
                 label="Resolving authored story references",
             )
+            self.targeted_story_prefab_scan(folder)
             self.select_pda(folder)
             self.tool(
                 "below_zero_reference.py",
@@ -3108,6 +3155,7 @@ class Importer:
             "--export-asset-list",
             "xml",
         )
+        self.targeted_story_prefab_scan(folder)
         self.tool(
             "extract_events.py",
             "--dump",

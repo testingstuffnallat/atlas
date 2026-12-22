@@ -37,7 +37,7 @@ class BelowZeroReferenceTests(unittest.TestCase):
                 "PDADataV2",
                 200,
                 header("PDADataV2")
-                + '\tList`1 log\n\t\tArray Array\n\t\tint size = 1\n\t\t\t[0]\n\t\t\tEntryData data\n\t\t\t\tstring key = "CurrentLog"\n',
+                + '\tList`1 log\n\t\tArray Array\n\t\tint size = 3\n\t\t\t[0]\n\t\t\tEntryData data\n\t\t\t\tstring key = "CurrentLog"\n\t\t\t[1]\n\t\t\tEntryData data\n\t\t\t\tstring key = "Test_Radio1"\n\t\t\t[2]\n\t\t\tEntryData data\n\t\t\t\tstring key = "Test_Radio2"\n',
             ),
             (
                 "StoryGoalManager",
@@ -54,6 +54,13 @@ class BelowZeroReferenceTests(unittest.TestCase):
                 500,
                 header("BranchingGoalData2")
                 + '\tBranchingGoal[] goals\n\t\tArray Array\n\t\tint size = 1\n\t\t\t[0]\n\t\t\tBranchingGoal data\n\t\t\t\tstring trigger = "Trigger"\n\t\t\t\tstring branchOnStoryGoal = "Choice"\n\t\t\t\tStoryGoal triggerIfTrue\n\t\t\t\t\tfloat delay = 2\n\t\t\t\t\tstring key = "TrueGoal"\n\t\t\t\t\tSInt32 goalType = 3\n\t\t\t\tStoryGoal triggerIfFalse\n\t\t\t\t\tfloat delay = 3\n\t\t\t\t\tstring key = "FalseGoal"\n\t\t\t\t\tSInt32 goalType = 3\n',
+            ),
+            (
+                "PrecursorTeleporterActivationTerminal",
+                600,
+                header("")
+                + '\tStoryGoal onUseGoal\n\t\tstring key = "Test_Radio1"\n'
+                + '\tStoryGoal disableOnGoal\n\t\tstring key = "Test_Radio2"\n',
             ),
         ]
         root = ET.Element("Assets")
@@ -86,7 +93,23 @@ class BelowZeroReferenceTests(unittest.TestCase):
                 folder / "out",
             )
             records = {e["id"]: e for e in result["events"]}
-            self.assertEqual(set(records), {"CurrentLog", "TrueGoal", "FalseGoal"})
+            self.assertEqual(
+                set(records),
+                {"CurrentLog", "TrueGoal", "FalseGoal", "Test_Radio1"},
+            )
+            # Referenced empty placeholder: published, labelled, no
+            # invented route. Listener-only placeholder stays hidden.
+            self.assertTrue(records["Test_Radio1"]["placeholder"])
+            self.assertTrue(
+                records["Test_Radio1"]["title"].endswith("(Placeholder)")
+            )
+            self.assertIn("Placeholder", records["Test_Radio1"]["message"])
+            self.assertIn(
+                "PrecursorTeleporterActivationTerminal field onUseGoal",
+                records["Test_Radio1"]["conditions"][0],
+            )
+            self.assertEqual(records["Test_Radio1"]["routes"], [])
+            self.assertNotIn("placeholder", records["CurrentLog"])
             self.assertEqual(
                 records["TrueGoal"]["routes"][0]["required"], ["Trigger", "Choice"]
             )

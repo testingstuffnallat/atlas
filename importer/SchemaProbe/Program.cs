@@ -32,17 +32,47 @@ if(args.Length==4 && args[0]=="--decompile-types") {
  // Batch mode: one process and one decompiler for every requested type.
  // The base planner previously spawned a process (and rebuilt the ILSpy
  // decompiler) per type, rescanning the whole assembly each time.
+ // Resolve each requested name against assembly metadata first: a bare
+ // global-namespace name such as AnalysisTech is not reliably found by
+ // handing the raw string to FullTypeName, while the metadata full name
+ // is. One bad type records a failure and the rest still decompile;
+ // the process exits nonzero afterwards so callers that require every
+ // type (the importer) still fail loudly instead of using partial data.
  var inspect=new CSharpDecompiler(args[1],new DecompilerSettings {ThrowOnAssemblyResolveErrors=false});
  Directory.CreateDirectory(args[3]);
+ var batchResolver=new DefaultAssemblyResolver();batchResolver.AddSearchDirectory(Path.GetDirectoryName(Path.GetFullPath(args[1])));
+ using var batchAssembly=AssemblyDefinition.ReadAssembly(args[1],new ReaderParameters {AssemblyResolver=batchResolver});
+ IEnumerable<TypeDefinition> BatchTypes(IEnumerable<TypeDefinition> roots) {foreach(var t in roots){yield return t;foreach(var child in BatchTypes(t.NestedTypes))yield return child;}}
+ var batchTypes=BatchTypes(batchAssembly.MainModule.Types).ToList();
+ var failures=new List<object>();
  foreach(var name in args[2].Split(',',StringSplitOptions.RemoveEmptyEntries)) {
   var safeName=string.Concat(name.Select(c=>char.IsLetterOrDigit(c)||c=='_'||c=='.'?c:'_'));
-  File.WriteAllText(Path.Combine(args[3],safeName+".cs"),inspect.DecompileTypeAsString(new FullTypeName(name)));
+  try {
+   var matches=batchTypes.Where(t=>t.FullName.Replace('/','+')==name||t.FullName==name).ToList();
+   if(matches.Count==0) matches=batchTypes.Where(t=>t.Name==name).ToList();
+   if(matches.Count!=1) throw new ArgumentException(matches.Count==0?"Game type not found: "+name:"Ambiguous game type: "+name);
+   File.WriteAllText(Path.Combine(args[3],safeName+".cs"),inspect.DecompileTypeAsString(new FullTypeName(matches[0].FullName.Replace('/','+'))));
+  } catch(Exception error) {
+   failures.Add(new {type=name,error=error.Message});
+   Console.Error.WriteLine("Decompile failed for "+name+": "+error.Message);
+  }
+ }
+ if(failures.Count>0) {
+  File.WriteAllText(Path.Combine(args[3],"decompile-failures.json"),JsonSerializer.Serialize(failures));
+  Environment.ExitCode=1;
  }
  return;
 }
 if(args.Length==4 && args[0]=="--decompile-type") {
  var inspect=new CSharpDecompiler(args[1],new DecompilerSettings {ThrowOnAssemblyResolveErrors=false});
- File.WriteAllText(args[3],inspect.DecompileTypeAsString(new FullTypeName(args[2])));return;
+ var singleResolver=new DefaultAssemblyResolver();singleResolver.AddSearchDirectory(Path.GetDirectoryName(Path.GetFullPath(args[1])));
+ using var singleAssembly=AssemblyDefinition.ReadAssembly(args[1],new ReaderParameters {AssemblyResolver=singleResolver});
+ IEnumerable<TypeDefinition> SingleTypes(IEnumerable<TypeDefinition> roots) {foreach(var t in roots){yield return t;foreach(var child in SingleTypes(t.NestedTypes))yield return child;}}
+ var singleTypes=SingleTypes(singleAssembly.MainModule.Types).ToList();
+ var singleMatches=singleTypes.Where(t=>t.FullName.Replace('/','+')==args[2]||t.FullName==args[2]).ToList();
+ if(singleMatches.Count==0) singleMatches=singleTypes.Where(t=>t.Name==args[2]).ToList();
+ if(singleMatches.Count!=1) throw new ArgumentException(singleMatches.Count==0?"Game type not found: "+args[2]:"Ambiguous game type: "+args[2]);
+ File.WriteAllText(args[3],inspect.DecompileTypeAsString(new FullTypeName(singleMatches[0].FullName.Replace('/','+'))));return;
 }
 if(args.Length>=4 && (args[0]=="--asset-references" || args[0]=="--model-render-state" || args[0]=="--model-physics-state" || args[0]=="--model-skin-state")) {
  var tool=Path.GetFullPath(args[1]);var folder=Path.GetDirectoryName(tool)!;

@@ -13,6 +13,22 @@ from fs_utils import ensure_dir
 
 KINDS = {0: "PDA", 1: "Radio", 2: "Encyclopedia", 3: "Story"}
 
+# Explicit name rule for empty PDA catalogue placeholders. A placeholder
+# referenced by story data the extractor can see is published, labelled
+# as a placeholder; an unreferenced one stays hidden. Serialized
+# references inside targeted story prefab bundles are dumped by the
+# importer into prefab-scan and scanned; references outside that
+# targeted scan stay hidden, stated in the output limitations.
+PLACEHOLDER_KEY = re.compile(r"(?i)(test|deprecated|unused|obsolete)[_\-]")
+# StoryGoal parent fields that listen for a goal instead of triggering it.
+LISTENER_FIELD_PREFIXES = (
+    "disableOn",
+    "branchOn",
+    "listenFor",
+    "prerequisite",
+    "triggerIf",
+)
+
 
 def field(text, name, kind="string", default=None):
     pattern = r"^\s*" + re.escape(kind) + " " + re.escape(name) + r" = (.*)$"
@@ -101,6 +117,7 @@ def extract(dump, pda, language, tech_enum, code, output):
     records = {}
     sources = {}
     trigger_counts = {}
+    placeholder_keys = set()
 
     def record(key, kind=3):
         if key not in records:
@@ -123,6 +140,13 @@ def extract(dump, pda, language, tech_enum, code, output):
                 source="",
                 reason_inferred=False,
             )
+            if key in placeholder_keys:
+                records[key]["placeholder"] = True
+                records[key]["title"] += " (Placeholder)"
+                records[key]["message"] = (
+                    "Placeholder, empty PDA catalogue entry referenced "
+                    "by story data, with no message text."
+                )
         if kind == 1:
             records[key]["category"] = "Radio"
         return records[key]
@@ -176,16 +200,82 @@ def extract(dump, pda, language, tech_enum, code, output):
         raise ValueError("Incomplete PDA log array")
     for key in keys:
         key = json.loads(key)
-        # Catalogue placeholders (Test_Radio1-4 in the shipped data)
-        # carry no message and no trigger; do not publish them as
-        # events unless a real goal table references the key later,
-        # in which case record() creates it then. Explicit name rule:
-        # reachability cannot be proven from the catalogue alone.
-        if re.match(r"(?i)(test|deprecated|unused|obsolete)[_\-]", key) and not clean(
+        if PLACEHOLDER_KEY.match(key) and not clean(
             lang.get(key, lang.get("EncyDesc_" + key, ""))
         ):
+            # Held back for now. If a goal table, unlock table,
+            # precondition or serialized dump reference creates it
+            # later, record() publishes it labelled as a placeholder.
+            placeholder_keys.add(key)
             continue
         record(key)
+
+    def serialized_placeholder_references():
+        """Publish placeholders referenced by dumps already in the import.
+
+        Scans the MonoBehaviour dumps handed to this extractor for
+        StoryGoal trigger fields and custom-goal string fields naming
+        a held-back placeholder. Listener fields do not count. The
+        goal tables, unlock table and Sunbeam handler are excluded
+        because their references are handled with real routes below.
+        Targeted story prefab bundles (terminal, teleporter,
+        story and goal stems) are dumped into prefab-scan by the
+        importer and scanned here; see docs/TARGETED_RULES.md.
+        """
+        if not placeholder_keys:
+            return
+        handled = (
+            "PDAData",
+            "BiomeGoalData",
+            "ItemGoalData",
+            "LocationGoalData",
+            "CompoundGoalData",
+            "OnGoalUnlockData",
+            "StoryGoalCustomEventHandler",
+        )
+        for path in sorted(dump.rglob("*.txt")):
+            component = re.split(r"\s*@|_#", path.stem)[0]
+            if component in handled:
+                continue
+            text = path.read_text(encoding="utf-8-sig").replace("\r\n", "\n")
+            references = []
+            lines = text.splitlines()
+            for index, line in enumerate(lines):
+                block = re.match(r"^(\t*)StoryGoal (\w+)\s*$", line)
+                if block and not block[2].startswith(LISTENER_FIELD_PREFIXES):
+                    indent = len(block[1])
+                    for child in lines[index + 1 :]:
+                        child_indent = len(child) - len(child.lstrip("\t"))
+                        if child.strip() and child_indent <= indent:
+                            break
+                        match = re.match(
+                            r'^\t+string key = ("(?:\\.|[^"\\])*")\s*$', child
+                        )
+                        if match:
+                            references.append((json.loads(match[1]), block[2]))
+                            break
+                custom = re.match(
+                    r'^\t+string (\w*[Cc]ustomGoal\w*) = ("(?:\\.|[^"\\])*")\s*$',
+                    line,
+                )
+                if custom:
+                    references.append((json.loads(custom[2]), custom[1]))
+            for key, field_name in references:
+                if key not in placeholder_keys:
+                    continue
+                event = record(key)
+                condition = (
+                    "Referenced by serialized "
+                    + component
+                    + " field "
+                    + field_name
+                    + ", trigger evidence in the imported story dumps."
+                )
+                if condition not in event["conditions"]:
+                    event["conditions"].append(condition)
+                sources.setdefault(key, set()).add(path.name)
+
+    serialized_placeholder_references()
     for name, kind in [
         ("BiomeGoalData", "BiomeGoal"),
         ("ItemGoalData", "ItemGoal"),
@@ -458,6 +548,7 @@ def extract(dump, pda, language, tech_enum, code, output):
             "Reference data only: no save-state tracking or live countdown prediction.",
             "Alternate trigger routes are OR; prerequisites within a compound route are AND. Delays use DayNightCycle game-time seconds unless explicitly identified as Unity Invoke time.",
             "Some PDA entries are triggered by scene/prefab/animation code outside the global tables. Unresolved initiating conditions are labelled explicitly.",
+            "Empty test, deprecated, unused or obsolete PDA catalogue placeholders are published, labelled as placeholders, only when story data in this import references them, including the targeted story prefab scan. A placeholder referenced only outside that scan stays hidden.",
             "Transcripts are the selected game installation’s English text. Subtitle timing tags are removed.",
         ],
         provenance=dict(

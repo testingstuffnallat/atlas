@@ -500,32 +500,6 @@ fn centred_icon_rect_sized(center: egui::Pos2, size: egui::Vec2, max: f32) -> Re
     let scale = max / size.x.max(size.y).max(1.);
     Rect::from_center_size(center, size * scale)
 }
-/// Reserved fuel icon slot. Missing imported icons stay empty and are
-/// flagged on hover rather than replaced with a drawn substitute.
-fn fuel_icon(
-    ui: &mut egui::Ui,
-    name: &str,
-    texture: Option<egui::TextureHandle>,
-    has_path: bool,
-    size: f32,
-) {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-    if let Some(texture) = texture {
-        let image_rect =
-            centred_icon_rect_sized(rect.center(), texture.size_vec2(), (size - 4.).max(1.));
-        ui.painter().image(
-            texture.id(),
-            image_rect,
-            Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)),
-            Color32::WHITE,
-        );
-        response.on_hover_text(name);
-    } else if has_path {
-        response.on_hover_text(format!("Loading icon for {name}"));
-    } else {
-        response.on_hover_text(format!("No imported icon for {name}"));
-    }
-}
 fn source_icon(
     ui: &mut egui::Ui,
     label: &str,
@@ -1430,35 +1404,39 @@ impl Tools {
                                 for tech in techs {
                                     let known = known(tech);
                                     let display = data.blueprint_label(tech);
-                                    ui.horizontal_top(|ui| {
-                                        if options.blueprint_list_icons {
-                                            for (source, label) in data.display_sources(tech) {
-                                                source_icon(
-                                                    ui,
-                                                    &label,
-                                                    source_textures.get(&source).cloned().flatten(),
-                                                    crate::ui_polish::entry_height(ui, 34.),
-                                                );
-                                            }
-                                        }
-                                        let label = RichText::new(&display).color(if known {
-                                            ACCENT()
-                                        } else {
-                                            ui.visuals().text_color()
-                                        });
-                                        if crate::ui_polish::selectable_row_sized(
-                                            ui,
-                                            self.selected == *tech,
-                                            label,
-                                            &display,
-                                            ui.available_width(),
-                                            if known { Some("Available") } else { None },
-                                        )
-                                        .clicked()
-                                        {
-                                            self.selected = tech.clone();
-                                        }
+                                    let icons: Vec<_> = if options.blueprint_list_icons {
+                                        data.display_sources(tech)
+                                            .iter()
+                                            .map(|(source, _)| {
+                                                source_textures.get(source).cloned().flatten()
+                                            })
+                                            .collect()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    let label = RichText::new(&display).color(if known {
+                                        ACCENT()
+                                    } else {
+                                        ui.visuals().text_color()
                                     });
+                                    if crate::ui_polish::selectable_icon_row(
+                                        ui,
+                                        self.selected == *tech,
+                                        label,
+                                        &display,
+                                        ui.available_width(),
+                                        &icons,
+                                        crate::ui_polish::entry_height(ui, 34.),
+                                        if known {
+                                            Some(("Available", ACCENT()))
+                                        } else {
+                                            None
+                                        },
+                                    )
+                                    .clicked()
+                                    {
+                                        self.selected = tech.clone();
+                                    }
                                 }
                             };
                             if self.group == "az" {
@@ -1747,42 +1725,36 @@ impl Tools {
                 egui::vec2(left, ui.available_height()),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
-                    ui.weak("Fuel, power per item");
                     crate::ui_polish::bounded_list_scroll(ui, "fuel-catalog", None, |ui| {
                         if let Some(fuels) = fuels {
                             let mut items: Vec<_> = fuels.iter().collect();
                             items.sort_by(|a, b| b.1.total_cmp(a.1));
                             for (tech, energy) in items {
-                                ui.horizontal_top(|ui| {
-                                    let icon_size = crate::ui_polish::ICON_SM
-                                        * crate::ui_polish::list_entry_scale();
-                                    let icon_path = data.item_icon(tech);
-                                    let texture = icon_path.and_then(|path| {
-                                        self.icons.get(ui.ctx(), root, path, data.icons_revision)
-                                    });
-                                    fuel_icon(
-                                        ui,
-                                        data.name(tech),
-                                        texture,
-                                        icon_path.is_some(),
-                                        icon_size,
-                                    );
-                                    if crate::ui_polish::selectable_row_sized(
-                                        ui,
-                                        self.fuel == *tech,
-                                        data.name(tech),
-                                        data.name(tech),
-                                        (ui.available_width()
-                                            - icon_size
-                                            - ui.spacing().item_spacing.x)
-                                            .max(40.0),
-                                        Some(&format!("{energy:.0} power")),
-                                    )
-                                    .clicked()
-                                    {
-                                        self.fuel = tech.clone();
-                                    }
+                                let icon_size = crate::ui_polish::ICON_SM
+                                    * crate::ui_polish::list_entry_scale();
+                                let icon_path = data.item_icon(tech);
+                                let texture = icon_path.and_then(|path| {
+                                    self.icons.get(ui.ctx(), root, path, data.icons_revision)
                                 });
+                                let hover = if icon_path.is_none() {
+                                    format!("{}\nNo imported icon", data.name(tech))
+                                } else {
+                                    data.name(tech).to_owned()
+                                };
+                                if crate::ui_polish::selectable_icon_row(
+                                    ui,
+                                    self.fuel == *tech,
+                                    RichText::new(data.name(tech)),
+                                    &hover,
+                                    ui.available_width(),
+                                    &[texture],
+                                    icon_size,
+                                    Some((&format!("{energy:.0} power"), GOLD())),
+                                )
+                                .clicked()
+                                {
+                                    self.fuel = tech.clone();
+                                }
                             }
                         }
                     });

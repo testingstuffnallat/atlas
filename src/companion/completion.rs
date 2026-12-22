@@ -304,9 +304,10 @@ impl Dashboard {
                                 } else {
                                     ui.visuals().text_color()
                                 };
+                                let title_width = (ui.available_width() - reserved).max(60.0);
                                 let title = crate::ui_polish::list_label(
                                     ui,
-                                    (ui.available_width() - reserved).max(60.0),
+                                    title_width,
                                     RichText::new(&row.title).color(title_color),
                                     &row.title,
                                 );
@@ -334,7 +335,19 @@ impl Dashboard {
                                         self.status = Some(format!("Cannot save checkmarks: {e}"));
                                     }
                                 }
-                                ui.with_layout(
+                                // Bound the right-aligned controls to
+                                // the row height: an unbounded
+                                // right-to-left layout inside the
+                                // scroll area inherits the full
+                                // content height and stretches the
+                                // badge into a giant panel.
+                                let row_height = crate::ui_polish::list_label_height(
+                                    ui,
+                                    RichText::new(&row.title),
+                                    title_width,
+                                );
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(ui.available_width(), row_height),
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         if (row.position.is_some() || row.tech.is_some())
