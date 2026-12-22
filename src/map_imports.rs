@@ -37,6 +37,12 @@ pub struct Status {
     pub mesh_bytes: u64,
     #[serde(default)]
     pub textures_bytes: u64,
+    #[serde(default)]
+    pub mesh_depth_ready: bool,
+    #[serde(default)]
+    pub mesh_depth_bytes: u64,
+    #[serde(default)]
+    pub mesh_depth_resolution: usize,
 }
 pub fn options() -> Vec<OptionRecord> {
     static OPTIONS: std::sync::OnceLock<Vec<OptionRecord>> = std::sync::OnceLock::new();
@@ -72,6 +78,18 @@ pub fn statuses(root: &Path) -> Vec<Status> {
         status.id = option.id;
         status.label = option.label;
         status.source = option.source;
+        // Older profile records predate Mesh Depth accounting;
+        // the sidecar manifest is the bounded source of truth.
+        if let Some((bytes, resolution)) =
+            crate::mesh_depth::manifest_info(&root.join("map-imports").join(&status.id))
+        {
+            if status.mesh_depth_bytes == 0 {
+                status.bytes += bytes;
+            }
+            status.mesh_depth_ready = true;
+            status.mesh_depth_bytes = bytes;
+            status.mesh_depth_resolution = resolution;
+        }
         statuses.push(status);
     }
     statuses
@@ -248,7 +266,12 @@ fn action_button(
     })
     .inner
 }
-pub fn panel(ui: &mut egui::Ui, root: &Path, busy: bool) -> Option<Request> {
+pub fn panel(
+    ui: &mut egui::Ui,
+    root: &Path,
+    busy: bool,
+    mesh_depth_enabled: bool,
+) -> Option<Request> {
     let mut request = None;
     {
         ui.label(
@@ -324,6 +347,10 @@ pub fn panel(ui: &mut egui::Ui, root: &Path, busy: bool) -> Option<Request> {
             }
         });
         ui.ctx().data_mut(|data| data.insert_temp(part_id, part));
+        if mesh_depth_enabled {
+            ui.strong("Mesh Depth");
+            ui.weak("Generate a surface Mesh Depth sidecar for an existing import without reimporting. Resolution and memory are chosen on the next screen; fresh shading uses Desktop New and saved depth settings are preserved.");
+        }
         ui.weak(format!(
             "Importing all {} maps can take substantial time and disk space. Deleting a mesh also removes its textures.",
             match options().len() {
@@ -501,6 +528,43 @@ pub fn panel(ui: &mut egui::Ui, root: &Path, busy: bool) -> Option<Request> {
                     if let Some(saved) = &saved {
                         ui.add(egui::Label::new(saved).wrap().halign(egui::Align::Min));
                     }
+                    if mesh_depth_enabled && status.mesh_ready {
+                        let label = if status.mesh_depth_ready {
+                            format!(
+                                "Mesh Depth {} × {}, {}",
+                                status.mesh_depth_resolution,
+                                status.mesh_depth_resolution,
+                                size(status.mesh_depth_bytes)
+                            )
+                        } else {
+                            "Mesh Depth not generated".into()
+                        };
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(label).weak())
+                                .wrap()
+                                .halign(egui::Align::Min),
+                        );
+                        let generate = ui.add_enabled(
+                            !busy,
+                            egui::Button::new(if status.mesh_depth_ready {
+                                "Regenerate Mesh Depth"
+                            } else {
+                                "Generate Mesh Depth"
+                            })
+                            .truncate(),
+                        );
+                        if busy {
+                            generate
+                                .on_disabled_hover_text("Wait for the current import to finish.");
+                        } else if generate.clicked() {
+                            request = Some(Request {
+                                background,
+                                id: status.id.clone(),
+                                part: "mesh-depth".into(),
+                                action: "generate".into(),
+                            });
+                        }
+                    }
                     if let Some(estimate) = &estimate {
                         ui.add(
                             egui::Label::new(egui::RichText::new(estimate).weak())
@@ -512,9 +576,10 @@ pub fn panel(ui: &mut egui::Ui, root: &Path, busy: bool) -> Option<Request> {
                 })
                 .response
                 .on_hover_text(format!(
-                    "Mesh and grids: {}, Textures: {}",
+                    "Mesh and grids: {}, Textures: {}, Mesh Depth: {}",
                     size(status.mesh_bytes),
-                    size(status.textures_bytes)
+                    size(status.textures_bytes),
+                    size(status.mesh_depth_bytes)
                 ));
             });
         }

@@ -145,6 +145,15 @@ impl Atlas {
         }
         self.map_biomes = biomes;
         self.trim_texture = None;
+        // Island and mesh-depth state belong to the previous
+        // profile; the incoming surface view contains the island
+        // and its sidecar is rediscovered for the new root.
+        self.alternate_surface = None;
+        self.surface_has_island = true;
+        self.floating_island_bounds = None;
+        self.mesh_sidecar = None;
+        self.mesh_status = crate::mesh_depth::Status::Missing;
+        self.clear_mesh_depth_cache();
         self.map_data_root = root;
         self.maps = maps;
         self.cave_intervals = caves;
@@ -351,16 +360,25 @@ fn profile_source_stamp(root: &Path) -> Option<Vec<FileStamp>> {
             modified: metadata.modified().ok()?,
         });
     }
-    let profile = root.join("profile.json");
-    if let Ok(metadata) = std::fs::symlink_metadata(profile) {
-        if !metadata.is_file() || metadata.file_type().is_symlink() {
-            return None;
+    // Optional files whose change must invalidate a cached
+    // profile: its record, the mesh index and the mesh-depth
+    // sidecar manifest. A regenerated sidecar therefore never
+    // shades from a stale cached profile.
+    for name in [
+        "profile.json",
+        "mesh3d/index.json",
+        "mesh-depth/manifest.json",
+    ] {
+        if let Ok(metadata) = std::fs::symlink_metadata(root.join(name)) {
+            if !metadata.is_file() || metadata.file_type().is_symlink() {
+                return None;
+            }
+            stamps.push(FileStamp {
+                name: name.into(),
+                length: metadata.len(),
+                modified: metadata.modified().ok()?,
+            });
         }
-        stamps.push(FileStamp {
-            name: "profile.json".into(),
-            length: metadata.len(),
-            modified: metadata.modified().ok()?,
-        });
     }
     Some(stamps)
 }

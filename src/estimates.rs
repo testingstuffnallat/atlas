@@ -70,6 +70,21 @@ pub fn map(cell: f64, full: bool, textures: bool) -> (f64, f64) {
     }
 }
 
+/// Mesh Depth sidecar estimate for one map: (bytes, seconds).
+/// Raw heights are 4 bytes per pixel before compression; the
+/// compressed centre assumes roughly a third of raw, which the
+/// range factors widen. Time scales with pixel count from the
+/// measured 8192 prototype run (about 80 s including shading on
+/// an M-series Mac); generation alone should be faster, and a
+/// smaller memory budget can make it slower. These are planning
+/// estimates, not measured guarantees.
+pub fn mesh_depth(resolution: usize) -> (f64, f64) {
+    let pixels = (resolution as f64).powi(2);
+    let bytes = pixels * 4.0 / 3.0;
+    let seconds = 80.0 * pixels / (8192.0_f64).powi(2);
+    (bytes, seconds.max(10.0))
+}
+
 /// One addon section's cold-cache estimate: (bytes, seconds).
 ///
 /// Centres are post-batching/parallelism. Encyclopedia and the model

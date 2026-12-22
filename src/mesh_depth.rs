@@ -1,26 +1,37 @@
-//! Debug-only prototype: render surface depth straight from imported
-//! Full Mesh geometry instead of the capped height grid.
+//! Mesh-depth import sidecar: surface depth rasterised from the
+//! imported detail-tile mesh at import time, then shaded from the
+//! stored heights on desktop, web and export.
 //!
-//! Design notes (see docs/MESH_DEPTH_PROTOTYPE.md):
+//! Design notes (see docs/MESH_DEPTH.md):
 //! - Topmost hit per x/z column from the imported detail tiles,
 //!   which contain underground geometry too. Opaque topmost
 //!   selection occludes cave layers wherever surface triangles
 //!   exist; hits far outside the imported surface height band
 //!   (surface holes, spikes) are filled from the height grid and
-//!   counted in metrics, because the clustered viewing mesh is not
-//!   watertight. Shading uses edge-aware smoothed heights and the
-//!   height grid's relief range, so mesh and grid tones compare.
-//! - Memory is bounded by an explicit budget. Triangles are binned by
-//!   row strip into cache files once (streaming mesh decode, no full
-//!   mesh in memory), then each strip is rasterised with a halo for
-//!   relief sampling and shaded straight into a streaming PNG. No
-//!   full-resolution f32 raster is ever held unless a strip happens to
-//!   cover the whole map under a large budget.
-//! - Heights in the sidecar are quantised to whole millimetres
-//!   (i32, sentinel for no-hit/void). That is a labelled precision
-//!   tradeoff: maximum error 0.5 mm, far below shading sensitivity,
-//!   in exchange for half the storage of f32 and exact integer
-//!   compression behaviour. Shading itself uses f32 strip buffers.
+//!   counted, because the clustered viewing mesh is not watertight.
+//!   No-hit columns inside the world are likewise filled from the
+//!   grid and counted. This is surface only: cave layers need
+//!   ceiling/floor interval semantics, not a topmost raster.
+//! - Finite terrain in void/world-edge biomes is preserved in the
+//!   sidecar and shaded. Trim Map Edge is an opt-in display mask
+//!   applied by desktop/export; it is never baked into the heights.
+//!   The earlier prototype masked void cells to background, which
+//!   is why the sidecar format version and void semantics are part
+//!   of stale detection.
+//! - Memory is bounded by an explicit budget. Triangles are binned
+//!   by row strip into scratch files once (streaming mesh decode,
+//!   no full mesh in memory), then each strip is rasterised and
+//!   written as zlib-compressed i32 millimetre heights. Shading
+//!   re-reads strips with a relief halo and edge-aware smoothing,
+//!   so no full-resolution f32 raster is held.
+//! - Heights are quantised to whole millimetres (i32, sentinel for
+//!   no-hit). Maximum error is 0.5 mm, far below shading
+//!   sensitivity. The sidecar keeps unsmoothed selected heights;
+//!   smoothing is a shading step shared by every preset.
+//! - Fresh/reset depth shading is Desktop New. Generating a
+//!   sidecar never changes saved depth settings: a saved Reference,
+//!   Desktop Classic or custom setting shades the mesh exactly as
+//!   saved, and Reference remains an available preset.
 
 use crate::map3d::{
     geometry::TileEntry,
@@ -28,13 +39,51 @@ use crate::map3d::{
 };
 use crate::maps::{self, DepthParams, DepthPreset};
 use atlas_core::{Metadata, REGION_NONE};
-use std::io::{Read, Write};
+use eframe::egui::Color32;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 use std::time::Instant;
 
+/// Resolutions the prototype CLI accepts. The in-app import option
+/// offers only `PRODUCT_RESOLUTIONS`.
 pub(crate) const RESOLUTIONS: [usize; 4] = [4096, 8192, 12288, 16384];
+pub(crate) const PRODUCT_RESOLUTIONS: [usize; 3] = [4096, 8192, 12288];
+pub(crate) const DEFAULT_RESOLUTION: usize = 8192;
+pub(crate) const DEFAULT_MEMORY_MB: usize = 1024;
+const SIDECAR_VERSION: u32 = 1;
+const VOID_SEMANTICS: &str = "preserve-finite";
 const NO_HIT_MM: i32 = i32::MIN;
 const MAX_STRIPS: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GenerateOptions {
+    pub(crate) resolution: usize,
+    pub(crate) memory_mb: usize,
+}
+impl Default for GenerateOptions {
+    fn default() -> Self {
+        Self {
+            resolution: DEFAULT_RESOLUTION,
+            memory_mb: DEFAULT_MEMORY_MB,
+        }
+    }
+}
+impl GenerateOptions {
+    pub(crate) fn sanitized(self) -> Self {
+        Self {
+            resolution: if PRODUCT_RESOLUTIONS.contains(&self.resolution) {
+                self.resolution
+            } else {
+                DEFAULT_RESOLUTION
+            },
+            memory_mb: self.memory_mb.clamp(128, 4096),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct MemoryBudget {
@@ -45,26 +94,25 @@ impl MemoryBudget {
         self.megabytes.saturating_mul(1024 * 1024)
     }
     /// Workers scale with budget but never exceed cores; each worker
-    /// owns a row band of the current strip, so more workers than the
-    /// strip can feed only adds synchronisation.
+    /// owns a row band of the current strip, so more workers than
+    /// the strip can feed only adds synchronisation.
     pub(crate) fn workers(self) -> usize {
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
         (self.megabytes / 256).clamp(1, 8).min(cores.max(1))
     }
-    /// Rows per strip so strip buffers (f32 heights + shade row +
-    /// bin read buffer) stay inside roughly half the budget, leaving
-    /// room for mesh decode and PNG encoding. Halo rows are added on
-    /// top and accounted separately in the estimate.
+    /// Rows per strip. The cap keeps strip heights, the smoothed
+    /// shading copy and triangle bins from growing with resolution:
+    /// at 12288 a 1024-row strip is 48 MiB of f32 heights. A smaller
+    /// budget shrinks strips further; it never reduces quality,
+    /// only strip size, worker count and re-read behaviour.
     pub(crate) fn strip_rows(self, resolution: usize, halo_rows: usize) -> usize {
-        let bytes_per_row = resolution.saturating_mul(4 + 1 + 8).max(1);
-        let usable = self.bytes() / 2;
-        let rows = usable / bytes_per_row;
-        let rows = rows.saturating_sub(halo_rows * 2).max(16);
-        // Cap strip count so bin files and writers stay bounded; a
-        // small budget therefore raises the floor rather than
-        // exploding file handles. The estimate reports the result.
+        let by_budget = self.bytes() / resolution.max(1).saturating_mul(32);
+        let rows = by_budget
+            .clamp(128, 1024)
+            .saturating_sub(halo_rows.min(256))
+            .max(64);
         rows.max(resolution.div_ceil(MAX_STRIPS)).min(resolution)
     }
     pub(crate) fn estimated_peak_bytes(
@@ -74,10 +122,106 @@ impl MemoryBudget {
         halo_rows: usize,
     ) -> usize {
         let strip = (strip_rows + halo_rows * 2) * resolution * 4;
-        let shade = resolution * 4;
+        let smoothed = strip;
+        let shade_row = resolution * 4;
         let bin_buffer = 8 * 1024 * 1024;
         let mesh_decode = 32 * 1024 * 1024;
-        strip + shade + bin_buffer + mesh_decode
+        strip + smoothed + shade_row + bin_buffer + mesh_decode
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct StripRecord {
+    pub(crate) file: String,
+    pub(crate) rows: usize,
+    pub(crate) bytes: u64,
+}
+
+/// Sidecar manifest, stored as `mesh-depth/manifest.json` inside the
+/// chosen Atlas data directory (inside the map profile folder, or
+/// the data root for the legacy map). It keys the heights to the
+/// mesh and surface-grid signatures, profile cell size, resolution
+/// and format version so stale sidecars are detected instead of
+/// silently shading old geometry.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Manifest {
+    pub(crate) version: u32,
+    pub(crate) resolution: usize,
+    pub(crate) strip_rows: usize,
+    pub(crate) strips: Vec<StripRecord>,
+    pub(crate) memory_mb: usize,
+    pub(crate) world_size: f32,
+    pub(crate) origin: [f32; 3],
+    pub(crate) profile_width: usize,
+    pub(crate) profile_height: usize,
+    pub(crate) cell_metres: f32,
+    pub(crate) mesh_signature: String,
+    pub(crate) surface_signature: String,
+    /// Preset fresh/reset shading uses. Saved depth settings are
+    /// preserved and shade the sidecar as saved; this records the
+    /// default a future import starts from, not a baked shading.
+    pub(crate) initial_preset: String,
+    pub(crate) void_semantics: String,
+    pub(crate) coverage_pixels: usize,
+    pub(crate) void_coverage_pixels: usize,
+    pub(crate) filled_below_pixels: usize,
+    pub(crate) filled_above_pixels: usize,
+    pub(crate) filled_no_hit_pixels: usize,
+    pub(crate) compressed_bytes: u64,
+    pub(crate) triangles: usize,
+    pub(crate) seam_welded_vertices: usize,
+    pub(crate) seam_welded_tiles: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Sidecar {
+    pub(crate) profile_root: PathBuf,
+    pub(crate) dir: PathBuf,
+    pub(crate) manifest: Manifest,
+}
+impl Sidecar {
+    pub(crate) fn resolution(&self) -> usize {
+        self.manifest.resolution
+    }
+    pub(crate) fn cache_key(&self) -> String {
+        format!(
+            "mesh-depth-v{}-{}-{}-{}",
+            self.manifest.version,
+            self.manifest.resolution,
+            self.manifest.mesh_signature,
+            self.manifest.surface_signature
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Status {
+    Missing,
+    Available { resolution: usize, bytes: u64 },
+    Stale(String),
+    Invalid(String),
+}
+impl Status {
+    pub(crate) fn is_available(&self) -> bool {
+        matches!(self, Self::Available { .. })
+    }
+    /// Short user-facing note for Map Options and the web map.
+    /// Every non-available state says the height grid is in use and
+    /// where a sidecar can be generated.
+    pub(crate) fn note(&self) -> String {
+        match self {
+            Self::Available { resolution, bytes } => format!(
+                "Mesh Depth sidecar ready, {resolution} × {resolution}, {}. Surface only.",
+                crate::format::size_bytes(*bytes)
+            ),
+            Self::Missing => "No Mesh Depth sidecar for this map import, so the height grid is used. Generate one in Import Data, Map Imports, Mesh Depth.".into(),
+            Self::Stale(reason) => format!(
+                "Mesh Depth sidecar is stale ({reason}), so the height grid is used. Regenerate it in Import Data, Map Imports, Mesh Depth."
+            ),
+            Self::Invalid(reason) => format!(
+                "Mesh Depth sidecar is unusable ({reason}), so the height grid is used. Regenerate it in Import Data, Map Imports, Mesh Depth."
+            ),
+        }
     }
 }
 
@@ -305,102 +449,251 @@ fn mesh_files(root: &Path) -> Result<Vec<(PathBuf, Option<TileEntry>)>, String> 
     ))
 }
 
-struct Options {
-    root: PathBuf,
-    output: PathBuf,
-    resolution: usize,
-    budget: MemoryBudget,
-    preset: DepthPreset,
-    compare_height_grid: bool,
-    crop: Option<[f32; 3]>,
+/// FNV-1a signature builder. This is a stale-detection key, not a
+/// security hash: it covers the tile index bytes, every tile's key,
+/// file, bounds, vertex/index counts, cell size and file size, plus
+/// sampled surface-grid and biome bytes. Rehashing gigabytes of
+/// tile contents on every profile load would make switching maps
+/// crawl, and a reimport that changes geometry changes the index,
+/// counts, bounds or file sizes it is keyed on.
+struct Signature(u64);
+impl Signature {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+    fn bytes(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 ^= u64::from(*byte);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    fn text(&mut self, text: &str) {
+        self.bytes(text.as_bytes());
+        self.bytes(&[0xff]);
+    }
+    fn u64(&mut self, value: u64) {
+        self.bytes(&value.to_le_bytes());
+    }
+    fn f32(&mut self, value: f32) {
+        self.bytes(&value.to_bits().to_le_bytes());
+    }
+    fn finish(self) -> String {
+        format!("{:016x}", self.0)
+    }
 }
 
-fn parse_args(args: &[String]) -> Result<Options, String> {
-    let mut root = None;
-    let mut output = None;
-    let mut resolution = 8192usize;
-    let mut megabytes = 1024usize;
-    let mut preset = DepthPreset::Reference;
-    let mut compare = true;
-    let mut crop = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--resolution" => {
-                i += 1;
-                resolution = args
-                    .get(i)
-                    .and_then(|v| v.parse().ok())
-                    .ok_or("--resolution needs a number")?;
-                if !RESOLUTIONS.contains(&resolution) {
-                    return Err(format!(
-                        "resolution must be one of {RESOLUTIONS:?}, got {resolution}"
-                    ));
-                }
-            }
-            "--memory-mb" => {
-                i += 1;
-                megabytes = args
-                    .get(i)
-                    .and_then(|v| v.parse().ok())
-                    .ok_or("--memory-mb needs a number")?;
-                if !(128..=4096).contains(&megabytes) {
-                    return Err("memory budget must be 128 to 4096 MB".into());
-                }
-            }
-            "--preset" => {
-                i += 1;
-                let name = args.get(i).ok_or("--preset needs a name")?;
-                let normalized = name.replace('-', " ");
-                preset = DepthPreset::ALL
-                    .into_iter()
-                    .find(|p| p.label().eq_ignore_ascii_case(&normalized))
-                    // Compatibility alias for scripts written before
-                    // the preset was renamed to Desktop Classic.
-                    .or_else(|| {
-                        normalized
-                            .eq_ignore_ascii_case("desktop default")
-                            .then_some(DepthPreset::DesktopClassic)
-                    })
-                    .ok_or_else(|| format!("unknown preset {name}"))?;
-            }
-            "--no-compare" => compare = false,
-            "--crop" => {
-                i += 1;
-                let parts: Vec<f32> = args
-                    .get(i)
-                    .ok_or("--crop needs x,z,size_m")?
-                    .split(',')
-                    .filter_map(|v| v.parse().ok())
-                    .collect();
-                if parts.len() != 3 || parts[2] <= 0.0 {
-                    return Err("--crop needs x,z,size_m".into());
-                }
-                crop = Some([parts[0], parts[1], parts[2]]);
-            }
-            value if root.is_none() => root = Some(PathBuf::from(value)),
-            value if output.is_none() => output = Some(PathBuf::from(value)),
-            value => return Err(format!("unexpected argument {value}")),
-        }
-        i += 1;
+/// Hash a file's size plus evenly sampled chunks, so a 64 MiB
+/// height grid can be keyed without reading it whole on load.
+fn sampled_file_signature(sig: &mut Signature, path: &Path) -> Result<(), String> {
+    let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let size = file.metadata().map_err(|e| e.to_string())?.len();
+    sig.u64(size);
+    const CHUNK: u64 = 16 * 1024;
+    const SAMPLES: u64 = 64;
+    if size <= CHUNK * SAMPLES {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        sig.bytes(&bytes);
+        return Ok(());
     }
-    Ok(Options {
-        root: root.ok_or("usage: --mesh-depth-prototype <map-profile-root> <output-dir> [--resolution 4096|8192|12288|16384] [--memory-mb 128..4096] [--preset reference] [--crop x,z,size_m] [--no-compare]")?,
-        output: output.ok_or("missing output directory")?,
-        resolution,
-        budget: MemoryBudget { megabytes },
-        preset,
-        compare_height_grid: compare,
-        crop,
+    let mut buffer = vec![0u8; CHUNK as usize];
+    for sample in 0..SAMPLES {
+        let offset = sample * (size - CHUNK) / (SAMPLES - 1);
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| e.to_string())?;
+        file.read_exact(&mut buffer).map_err(|e| e.to_string())?;
+        sig.u64(offset);
+        sig.bytes(&buffer);
+    }
+    Ok(())
+}
+
+struct Signatures {
+    mesh: String,
+    surface: String,
+}
+
+fn signatures(root: &Path, meta: &Metadata) -> Result<Signatures, String> {
+    let mut mesh = Signature::new();
+    let index_path = root.join("mesh3d/index.json");
+    if index_path.is_file() {
+        let bytes = std::fs::read(&index_path).map_err(|e| e.to_string())?;
+        if bytes.len() > 64 * 1024 * 1024 {
+            return Err("mesh3d/index.json is too large".into());
+        }
+        mesh.bytes(&bytes);
+        let mut files = mesh_files(root)?;
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (file, entry) in &files {
+            mesh.text(&file.display().to_string());
+            mesh.u64(
+                std::fs::metadata(file)
+                    .map_err(|e| format!("{}: {e}", file.display()))?
+                    .len(),
+            );
+            if let Some(entry) = entry {
+                mesh.text(&entry.key);
+                mesh.text(&entry.file);
+                for bound in entry.bounds {
+                    mesh.f32(bound);
+                }
+                mesh.u64(entry.vertices as u64);
+                mesh.u64(entry.indices as u64);
+                mesh.f32(entry.cell_metres);
+            }
+        }
+    } else {
+        sampled_file_signature(&mut mesh, &root.join("mesh3d/terrain.bin"))?;
+    }
+    let mut surface = Signature::new();
+    surface.u64(meta.width as u64);
+    surface.u64(meta.height as u64);
+    surface.f32(meta.world_size);
+    for origin in meta.origin {
+        surface.f32(origin);
+    }
+    for biome in &meta.biomes {
+        surface.text(biome);
+    }
+    sampled_file_signature(&mut surface, &root.join("depth-surface.bin"))?;
+    sampled_file_signature(&mut surface, &root.join("biomes.bin"))?;
+    Ok(Signatures {
+        mesh: mesh.finish(),
+        surface: surface.finish(),
     })
+}
+
+pub(crate) fn sidecar_dir(root: &Path) -> PathBuf {
+    root.join("mesh-depth")
+}
+
+/// Compressed size and resolution from the manifest alone, for
+/// Import Data size reporting. `None` when no manifest is readable.
+pub(crate) fn manifest_info(root: &Path) -> Option<(u64, usize)> {
+    let bytes = std::fs::read(sidecar_dir(root).join("manifest.json")).ok()?;
+    if bytes.len() > 1024 * 1024 {
+        return None;
+    }
+    let manifest: Manifest = serde_json::from_slice(&bytes).ok()?;
+    Some((manifest.compressed_bytes, manifest.resolution))
+}
+
+/// Discover and validate the sidecar for a map profile. Validation
+/// is deliberately cheap: manifest fields, signatures and strip
+/// file sizes. Strip contents are validated when shaded.
+pub(crate) fn discover(root: &Path, meta: &Metadata) -> (Option<Arc<Sidecar>>, Status) {
+    let dir = sidecar_dir(root);
+    let manifest_path = dir.join("manifest.json");
+    if !manifest_path.is_file() {
+        return (None, Status::Missing);
+    }
+    let invalid = |reason: String| (None, Status::Invalid(reason));
+    let bytes = match std::fs::read(&manifest_path) {
+        Ok(bytes) if bytes.len() <= 1024 * 1024 => bytes,
+        Ok(_) => return invalid("manifest is too large".into()),
+        Err(error) => return invalid(error.to_string()),
+    };
+    let manifest: Manifest = match serde_json::from_slice(&bytes) {
+        Ok(manifest) => manifest,
+        Err(error) => return invalid(format!("manifest is unreadable: {error}")),
+    };
+    if manifest.version != SIDECAR_VERSION {
+        return (
+            None,
+            Status::Stale(format!(
+                "format version {} is not version {SIDECAR_VERSION}",
+                manifest.version
+            )),
+        );
+    }
+    if manifest.void_semantics != VOID_SEMANTICS {
+        return (
+            None,
+            Status::Stale("it was generated with void terrain masked instead of preserved".into()),
+        );
+    }
+    if !PRODUCT_RESOLUTIONS.contains(&manifest.resolution)
+        || manifest.strip_rows < 16
+        || manifest.strip_rows > manifest.resolution
+        || manifest.strips.len() != manifest.resolution.div_ceil(manifest.strip_rows)
+    {
+        return invalid("manifest dimensions are invalid".into());
+    }
+    let cell_metres = meta.world_size / meta.width.max(1) as f32;
+    if manifest.world_size != meta.world_size
+        || manifest.origin != meta.origin
+        || manifest.profile_width != meta.width
+        || manifest.profile_height != meta.height
+        || (manifest.cell_metres - cell_metres).abs() > 0.001
+    {
+        return (
+            None,
+            Status::Stale("the map profile geometry changed".into()),
+        );
+    }
+    let current = match signatures(root, meta) {
+        Ok(current) => current,
+        Err(error) => return (None, Status::Stale(error)),
+    };
+    if current.mesh != manifest.mesh_signature {
+        return (None, Status::Stale("the imported mesh changed".into()));
+    }
+    if current.surface != manifest.surface_signature {
+        return (
+            None,
+            Status::Stale("the imported surface grid changed".into()),
+        );
+    }
+    let mut total = 0u64;
+    for (index, strip) in manifest.strips.iter().enumerate() {
+        let expected_rows = manifest
+            .strip_rows
+            .min(manifest.resolution - index * manifest.strip_rows);
+        if strip.rows != expected_rows
+            || Path::new(&strip.file)
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return invalid("manifest strip table is invalid".into());
+        }
+        match std::fs::metadata(dir.join(&strip.file)) {
+            Ok(metadata) if metadata.len() == strip.bytes => total += strip.bytes,
+            Ok(_) => return invalid(format!("strip {} has the wrong size", strip.file)),
+            Err(error) => return invalid(format!("strip {}: {error}", strip.file)),
+        }
+    }
+    if total != manifest.compressed_bytes {
+        return invalid("manifest size does not match its strips".into());
+    }
+    let status = Status::Available {
+        resolution: manifest.resolution,
+        bytes: manifest.compressed_bytes,
+    };
+    (
+        Some(Arc::new(Sidecar {
+            profile_root: root.to_path_buf(),
+            dir,
+            manifest,
+        })),
+        status,
+    )
 }
 
 fn halo_rows(params: DepthParams, resolution: usize, world_size: f32) -> usize {
     let pixel = world_size / resolution as f32;
+    // Horizon occlusion samples further than local relief in
+    // Desktop New and Reference; omitting it would clamp occlusion
+    // at strip boundaries and seam the shading.
+    let occlusion = if params.occlusion_strength > 0.0 {
+        params.occlusion_radius
+    } else {
+        0.0
+    };
     let radius = params
         .fine_radius
         .max(params.broad_radius)
-        .max(params.local_radius);
+        .max(params.local_radius)
+        .max(occlusion);
     (radius / pixel).ceil() as usize + 2
 }
 
@@ -581,6 +874,814 @@ fn smooth_heights(
     out
 }
 
+#[derive(Default)]
+struct GenerationMetrics {
+    triangles: usize,
+    binned_records: usize,
+    bin_bytes: u64,
+    covered: usize,
+    void_covered: usize,
+    filled_below: usize,
+    filled_above: usize,
+    filled_no_hit: usize,
+    kept_no_grid: usize,
+    seam_welded_vertices: usize,
+    seam_welded_tiles: usize,
+    samples: Vec<f32>,
+    bin_seconds: f64,
+    raster_seconds: f64,
+}
+
+fn load_profile(root: &Path) -> Result<(Metadata, Vec<u8>, SurfaceGrid), String> {
+    let metadata_bytes = std::fs::read(root.join("metadata.json"))
+        .map_err(|e| format!("cannot read {}/metadata.json: {e}", root.display()))?;
+    if metadata_bytes.len() > 64 * 1024 * 1024 {
+        return Err("metadata.json is too large".into());
+    }
+    let meta: Metadata =
+        serde_json::from_slice(&metadata_bytes).map_err(|e| format!("metadata.json: {e}"))?;
+    if meta.width < 2
+        || meta.height < 2
+        || meta
+            .width
+            .checked_mul(meta.height)
+            .is_none_or(|n| n > 16_777_216)
+        || !meta.world_size.is_finite()
+        || meta.world_size <= 0.0
+        || meta.origin.iter().any(|v| !v.is_finite())
+        || meta.biomes.is_empty()
+        || meta.biomes.len() > 256
+    {
+        return Err("map profile metadata is invalid".into());
+    }
+    let biomes = std::fs::read(root.join("biomes.bin"))
+        .map_err(|e| format!("cannot read biomes.bin: {e}"))?;
+    if biomes.len() != meta.width * meta.height
+        || biomes.iter().any(|b| *b as usize >= meta.biomes.len())
+    {
+        return Err("biomes.bin does not match map metadata".into());
+    }
+    let grid = SurfaceGrid::load(root, &meta).ok_or(
+        "depth-surface.bin is missing or does not match map metadata; import the map mesh first",
+    )?;
+    Ok((meta, biomes, grid))
+}
+
+/// Rasterise the sidecar into `dest` (strip files plus manifest),
+/// binning triangles under `scratch`. The caller owns publishing:
+/// product generation builds in a temporary folder inside the data
+/// directory and swaps it into place only on success, so a failed
+/// or cancelled generation never replaces a usable sidecar and
+/// never fails the map import that requested it.
+#[allow(clippy::too_many_arguments)]
+fn generate_into(
+    root: &Path,
+    meta: &Metadata,
+    biomes: &[u8],
+    grid: &SurfaceGrid,
+    dest: &Path,
+    scratch: &Path,
+    resolution: usize,
+    budget: MemoryBudget,
+    progress: &mut dyn FnMut(f32, &str),
+    cancelled: &AtomicBool,
+) -> Result<(Manifest, GenerationMetrics), String> {
+    if !RESOLUTIONS.contains(&resolution) && resolution < 16 {
+        return Err(format!("unsupported mesh-depth resolution {resolution}"));
+    }
+    if !(128..=4096).contains(&budget.megabytes) {
+        return Err("memory budget must be 128 to 4096 MB".into());
+    }
+    let signatures = signatures(root, meta)?;
+    std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(scratch).map_err(|e| e.to_string())?;
+    let strip_rows = budget.strip_rows(resolution, 0);
+    let strips = resolution.div_ceil(strip_rows);
+    let workers = budget.workers();
+    let pixel = meta.world_size / resolution as f32;
+    let mut metrics = GenerationMetrics::default();
+
+    // Phase 1: stream-decode every tile once and bin triangles by
+    // core strip into scratch files. Binning by core strip only
+    // (no halo overlap) keeps scratch volume down; shading loads
+    // neighbouring strips for its relief halo instead.
+    let bin_started = Instant::now();
+    let mut writers: Vec<std::io::BufWriter<std::fs::File>> = Vec::new();
+    for strip in 0..strips {
+        let file = std::fs::File::create(scratch.join(format!("bin-{strip:03}.bin")))
+            .map_err(|e| e.to_string())?;
+        writers.push(std::io::BufWriter::with_capacity(256 * 1024, file));
+    }
+    let mut files = mesh_files(root)?;
+    // Neighbour locality: row-major tile order keeps each tile's
+    // neighbours recent in the boundary cache. Bin record order
+    // does not affect the raster, which keeps the topmost hit.
+    files.sort_by(|(file_a, entry_a), (file_b, entry_b)| {
+        let key = |entry: &Option<TileEntry>| {
+            entry
+                .as_ref()
+                .and_then(|entry| tile_coordinate(&entry.key))
+                .map(|[x, y, z]| (0, z, y, x))
+                .unwrap_or((1, 0, 0, 0))
+        };
+        key(entry_a)
+            .cmp(&key(entry_b))
+            .then_with(|| file_a.cmp(file_b))
+    });
+    let tile_count = files.len().max(1);
+    let seam_cache_bytes = (budget.bytes() / 4).min(256 * 1024 * 1024);
+    for (tile_index, (file, entry)) in files.into_iter().enumerate() {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("Mesh Depth generation cancelled.".into());
+        }
+        progress(
+            0.45 * tile_index as f32 / tile_count as f32,
+            "Mesh Depth: reading terrain mesh",
+        );
+        let mut welder = match &entry {
+            Some(entry) => BoundaryWelder::new(root, entry, seam_cache_bytes)?,
+            None => None,
+        };
+        let (_, welded) = stream_mesh_triangles(&file, welder.as_mut(), |tri| {
+            metrics.triangles += 1;
+            let min_z = tri.v.iter().map(|v| v[2]).fold(f32::INFINITY, f32::min);
+            let max_z = tri.v.iter().map(|v| v[2]).fold(f32::NEG_INFINITY, f32::max);
+            let row0 = (((min_z - meta.origin[2]) / pixel).floor() as isize).max(0) as usize;
+            let row1 = (((max_z - meta.origin[2]) / pixel).floor() as isize)
+                .min(resolution as isize - 1)
+                .max(0) as usize;
+            if row0 >= resolution {
+                return Ok(());
+            }
+            for strip in row0 / strip_rows..=row1 / strip_rows {
+                let mut record = [0u8; 36];
+                for (i, vertex) in tri.v.iter().enumerate() {
+                    for axis in 0..3 {
+                        record[(i * 3 + axis) * 4..(i * 3 + axis) * 4 + 4]
+                            .copy_from_slice(&vertex[axis].to_le_bytes());
+                    }
+                }
+                writers[strip]
+                    .write_all(&record)
+                    .map_err(|e| e.to_string())?;
+                metrics.binned_records += 1;
+            }
+            Ok(())
+        })?;
+        metrics.seam_welded_vertices += welded;
+        if welded > 0 {
+            metrics.seam_welded_tiles += 1;
+        }
+    }
+    for writer in &mut writers {
+        writer.flush().map_err(|e| e.to_string())?;
+    }
+    drop(writers);
+    metrics.bin_bytes = (0..strips)
+        .map(|strip| {
+            std::fs::metadata(scratch.join(format!("bin-{strip:03}.bin")))
+                .map(|m| m.len())
+                .unwrap_or(0)
+        })
+        .sum();
+    metrics.bin_seconds = bin_started.elapsed().as_secs_f64();
+
+    // Phase 2: rasterise strips, apply surface selection, and
+    // write quantised compressed height strips. Finite void
+    // terrain is kept exactly as hit; only non-void pixels use the
+    // height-grid band and no-hit fill.
+    let raster_started = Instant::now();
+    let sample_stride = (resolution * resolution / 65536).max(1);
+    let mut strip_records = Vec::with_capacity(strips);
+    let mut compressed_bytes = 0u64;
+    for strip in 0..strips {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("Mesh Depth generation cancelled.".into());
+        }
+        progress(
+            0.45 + 0.55 * strip as f32 / strips as f32,
+            "Mesh Depth: rasterising surface",
+        );
+        let row_start = strip * strip_rows;
+        let core_rows = strip_rows.min(resolution - row_start);
+        let mut heights = vec![f32::NAN; core_rows * resolution];
+        let triangles: Vec<Triangle> = {
+            let bin = std::fs::read(scratch.join(format!("bin-{strip:03}.bin")))
+                .map_err(|e| e.to_string())?;
+            if !bin.len().is_multiple_of(36) {
+                return Err("mesh-depth triangle bin is corrupt".into());
+            }
+            bin.as_chunks::<36>()
+                .0
+                .iter()
+                .map(|record| Triangle {
+                    v: std::array::from_fn(|i| {
+                        std::array::from_fn(|axis| {
+                            f32::from_le_bytes(
+                                record[(i * 3 + axis) * 4..(i * 3 + axis) * 4 + 4]
+                                    .try_into()
+                                    .unwrap(),
+                            )
+                        })
+                    }),
+                })
+                .collect()
+        };
+        let band_rows = core_rows.div_ceil(workers.max(1));
+        let mut bands: Vec<&mut [f32]> = heights.chunks_mut(band_rows * resolution).collect();
+        std::thread::scope(|scope| {
+            for (band, chunk) in bands.iter_mut().enumerate() {
+                let triangles = &triangles;
+                let origin = [meta.origin[0], meta.origin[2]];
+                let world = meta.world_size;
+                scope.spawn(move || {
+                    rasterize_triangles(
+                        triangles,
+                        chunk,
+                        resolution,
+                        row_start + band * band_rows,
+                        origin,
+                        world,
+                    );
+                });
+            }
+        });
+        drop(triangles);
+        for local_row in 0..core_rows {
+            let global_row = row_start + local_row;
+            let biome_row = global_row * meta.height / resolution;
+            for col in 0..resolution {
+                let index = local_row * resolution + col;
+                let biome = biomes[biome_row * meta.width + col * meta.width / resolution] as usize;
+                let void = meta
+                    .biomes
+                    .get(biome)
+                    .is_some_and(|name| maps::void_biome(name));
+                let hit = heights[index];
+                if hit.is_finite() {
+                    metrics.covered += 1;
+                    if void {
+                        metrics.void_covered += 1;
+                    } else {
+                        let expected = grid.expected(col, global_row, resolution);
+                        let (selected, selection) = select_surface_height(hit, expected);
+                        heights[index] = selected;
+                        match selection {
+                            SurfaceSelection::FillBelow => metrics.filled_below += 1,
+                            SurfaceSelection::FillAbove => metrics.filled_above += 1,
+                            SurfaceSelection::KeepNoGrid => metrics.kept_no_grid += 1,
+                            SurfaceSelection::Keep => {}
+                        }
+                    }
+                } else if !void {
+                    if let Some((centre, _)) = grid.expected(col, global_row, resolution) {
+                        heights[index] = centre;
+                        metrics.covered += 1;
+                        metrics.filled_no_hit += 1;
+                    }
+                }
+                let selected = heights[index];
+                if selected.is_finite()
+                    && range_sample(global_row * resolution + col, sample_stride)
+                {
+                    metrics.samples.push(selected);
+                }
+            }
+        }
+        let file_name = format!("heights-{strip:03}.bin.z");
+        let strip_path = dest.join(&file_name);
+        if heights.iter().all(|h| !h.is_finite()) {
+            std::fs::write(&strip_path, []).map_err(|e| e.to_string())?;
+        } else {
+            let mut encoder = flate2::write::ZlibEncoder::new(
+                std::io::BufWriter::new(
+                    std::fs::File::create(&strip_path).map_err(|e| e.to_string())?,
+                ),
+                flate2::Compression::fast(),
+            );
+            let mut row_bytes = Vec::with_capacity(resolution * 4);
+            for row in heights.chunks(resolution) {
+                row_bytes.clear();
+                for height in row {
+                    row_bytes.extend_from_slice(&quantize_mm(*height).to_le_bytes());
+                }
+                encoder.write_all(&row_bytes).map_err(|e| e.to_string())?;
+            }
+            encoder.finish().map_err(|e| e.to_string())?;
+        }
+        let bytes = std::fs::metadata(&strip_path).map(|m| m.len()).unwrap_or(0);
+        compressed_bytes += bytes;
+        strip_records.push(StripRecord {
+            file: file_name,
+            rows: core_rows,
+            bytes,
+        });
+    }
+    metrics.raster_seconds = raster_started.elapsed().as_secs_f64();
+    if metrics.covered == 0 {
+        return Err("the imported mesh produced no surface heights".into());
+    }
+    let manifest = Manifest {
+        version: SIDECAR_VERSION,
+        resolution,
+        strip_rows,
+        strips: strip_records,
+        memory_mb: budget.megabytes,
+        world_size: meta.world_size,
+        origin: meta.origin,
+        profile_width: meta.width,
+        profile_height: meta.height,
+        cell_metres: meta.world_size / meta.width as f32,
+        mesh_signature: signatures.mesh,
+        surface_signature: signatures.surface,
+        initial_preset: DepthPreset::DesktopNew.label().into(),
+        void_semantics: VOID_SEMANTICS.into(),
+        coverage_pixels: metrics.covered,
+        void_coverage_pixels: metrics.void_covered,
+        filled_below_pixels: metrics.filled_below,
+        filled_above_pixels: metrics.filled_above,
+        filled_no_hit_pixels: metrics.filled_no_hit,
+        compressed_bytes,
+        triangles: metrics.triangles,
+        seam_welded_vertices: metrics.seam_welded_vertices,
+        seam_welded_tiles: metrics.seam_welded_tiles,
+    };
+    std::fs::write(
+        dest.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    progress(1.0, "Mesh Depth: sidecar ready");
+    Ok((manifest, metrics))
+}
+
+/// Generate and publish the sidecar for one map profile inside the
+/// chosen data directory. Failure leaves any previous sidecar in
+/// place; the caller decides whether that fails its operation
+/// (explicit generation) or only warns (map import).
+pub(crate) fn generate(
+    root: &Path,
+    options: GenerateOptions,
+    progress: &mut dyn FnMut(f32, &str),
+    cancelled: &AtomicBool,
+) -> Result<Manifest, String> {
+    let options = options.sanitized();
+    let (meta, biomes, grid) = load_profile(root)?;
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let temporary = root.join(format!(
+        ".mesh-depth.tmp-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&temporary);
+    let result = (|| {
+        let dest = temporary.join("sidecar");
+        let scratch = temporary.join("bin");
+        let (manifest, _) = generate_into(
+            root,
+            &meta,
+            &biomes,
+            &grid,
+            &dest,
+            &scratch,
+            options.resolution,
+            MemoryBudget {
+                megabytes: options.memory_mb,
+            },
+            progress,
+            cancelled,
+        )?;
+        let current = signatures(root, &meta)?;
+        if current.mesh != manifest.mesh_signature || current.surface != manifest.surface_signature
+        {
+            return Err("map import changed during Mesh Depth generation".into());
+        }
+        let target = sidecar_dir(root);
+        let backup = temporary.join("previous");
+        if target.is_dir() {
+            std::fs::rename(&target, &backup).map_err(|e| e.to_string())?;
+        }
+        if let Err(error) = std::fs::rename(&dest, &target) {
+            if backup.is_dir() {
+                let _ = std::fs::rename(&backup, &target);
+            }
+            return Err(error.to_string());
+        }
+        Ok(manifest)
+    })();
+    let _ = std::fs::remove_dir_all(&temporary);
+    result
+}
+
+/// One shading request against a sidecar. `rect` is
+/// `[x, y, width, height]` in north-up output pixels of an
+/// `output_side` square image, so desktop (full sidecar side, or
+/// the GPU texture cap), web (1024/2048/4096) and export blocks all
+/// shade through the same code and preset maths. Relief is always
+/// sampled from the full-resolution sidecar heights, never from a
+/// downsampled raster.
+pub(crate) struct ShadeRequest<'a> {
+    pub(crate) meta: &'a Metadata,
+    pub(crate) surface_heights: &'a [f32],
+    pub(crate) regions: &'a [u16],
+    pub(crate) names: &'a [String],
+    pub(crate) params: DepthParams,
+    pub(crate) neutral: bool,
+    pub(crate) output_side: usize,
+    pub(crate) rect: [usize; 4],
+    /// Transparent no-hit background instead of the map background
+    /// colour. Export uses this to keep GPU terrain where the
+    /// sidecar has no height; desktop and web use opaque.
+    pub(crate) background_alpha: bool,
+}
+
+fn load_rows(sidecar: &Sidecar, row_start: usize, row_end: usize) -> Result<Vec<f32>, String> {
+    let resolution = sidecar.manifest.resolution;
+    let mut heights = vec![f32::NAN; (row_end - row_start) * resolution];
+    for (strip, record) in sidecar.manifest.strips.iter().enumerate() {
+        let strip_start = strip * sidecar.manifest.strip_rows;
+        let strip_end = strip_start + record.rows;
+        let overlap_start = strip_start.max(row_start);
+        let overlap_end = strip_end.min(row_end);
+        if overlap_start >= overlap_end || record.bytes == 0 {
+            continue;
+        }
+        let bytes = std::fs::read(sidecar.dir.join(&record.file))
+            .map_err(|e| format!("Mesh Depth strip {}: {e}", record.file))?;
+        if bytes.len() as u64 != record.bytes {
+            return Err(format!(
+                "Mesh Depth strip {} has the wrong size",
+                record.file
+            ));
+        }
+        let mut raw = Vec::with_capacity(record.rows * resolution * 4);
+        flate2::read::ZlibDecoder::new(&bytes[..])
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("Mesh Depth strip {}: {e}", record.file))?;
+        if raw.len() != record.rows * resolution * 4 {
+            return Err(format!(
+                "Mesh Depth strip {} does not match the manifest",
+                record.file
+            ));
+        }
+        for row in overlap_start..overlap_end {
+            let src = (row - strip_start) * resolution * 4;
+            let dst = (row - row_start) * resolution;
+            for col in 0..resolution {
+                let value =
+                    i32::from_le_bytes(raw[src + col * 4..src + col * 4 + 4].try_into().unwrap());
+                heights[dst + col] = dequantize_mm(value);
+            }
+        }
+    }
+    Ok(heights)
+}
+
+/// Averaged biome pigment channels at profile resolution, using the
+/// same 5 × 5 triangular kernel as the height-grid renderer.
+fn pigment_channels(meta: &Metadata, regions: &[u16], workers: usize) -> Vec<[u8; 3]> {
+    let mut out = vec![[128u8; 3]; meta.width * meta.height];
+    let band_rows = meta.height.div_ceil(workers.max(1));
+    let mut bands: Vec<&mut [[u8; 3]]> = out.chunks_mut(band_rows * meta.width).collect();
+    std::thread::scope(|scope| {
+        for (band, chunk) in bands.iter_mut().enumerate() {
+            scope.spawn(move || {
+                for (local_row, row) in chunk.chunks_mut(meta.width).enumerate() {
+                    let y = band * band_rows + local_row;
+                    for (x, pixel) in row.iter_mut().enumerate() {
+                        let mut rgb = [0.0f32; 3];
+                        let mut total = 0.0f32;
+                        for oy in -2isize..=2 {
+                            for ox in -2isize..=2 {
+                                let xx =
+                                    (x as isize + ox).clamp(0, meta.width as isize - 1) as usize;
+                                let yy =
+                                    (y as isize + oy).clamp(0, meta.height as isize - 1) as usize;
+                                let region = regions[yy * meta.width + xx];
+                                if region == REGION_NONE {
+                                    continue;
+                                }
+                                let weight = ((3 - ox.abs()) * (3 - oy.abs())) as f32;
+                                let colour = crate::map_screen::color(region as usize);
+                                rgb[0] += colour.r() as f32 * weight;
+                                rgb[1] += colour.g() as f32 * weight;
+                                rgb[2] += colour.b() as f32 * weight;
+                                total += weight;
+                            }
+                        }
+                        if total > 0.0 {
+                            *pixel = [
+                                (rgb[0] / total).clamp(0.0, 255.0) as u8,
+                                (rgb[1] / total).clamp(0.0, 255.0) as u8,
+                                (rgb[2] / total).clamp(0.0, 255.0) as u8,
+                            ];
+                        }
+                    }
+                }
+            });
+        }
+    });
+    out
+}
+
+pub(crate) fn shade_block(
+    sidecar: &Sidecar,
+    request: &ShadeRequest<'_>,
+) -> Result<Vec<Color32>, String> {
+    let meta = request.meta;
+    let params = request.params.sanitized();
+    let resolution = sidecar.manifest.resolution;
+    let [rect_x, rect_y, rect_w, rect_h] = request.rect;
+    if request.output_side == 0
+        || rect_w == 0
+        || rect_h == 0
+        || rect_x + rect_w > request.output_side
+        || rect_y + rect_h > request.output_side
+        || request.surface_heights.len() != meta.width * meta.height
+        || request.regions.len() != meta.width * meta.height
+        || sidecar.manifest.world_size != meta.world_size
+        || sidecar.manifest.origin != meta.origin
+        || sidecar.manifest.profile_width != meta.width
+        || sidecar.manifest.profile_height != meta.height
+    {
+        return Err("Mesh Depth shading request does not match the sidecar".into());
+    }
+    // Relief range from the height grid, as in the prototype, so
+    // mesh and grid tones compare and presets keep the range they
+    // were tuned against. Void exclusion in the parameters controls
+    // the range only; finite void terrain still shades.
+    let range = maps::terrain_range_with(
+        request.surface_heights,
+        request.regions,
+        request.names,
+        params,
+    );
+    let budget = MemoryBudget {
+        megabytes: sidecar.manifest.memory_mb.clamp(128, 4096),
+    };
+    let workers = budget.workers();
+    let pigment = (!request.neutral && rect_w * rect_h > 1_000_000)
+        .then(|| pigment_channels(meta, request.regions, workers));
+    let pixel = meta.world_size / resolution as f32;
+    let shader = maps::ReliefShader::new_with_pixel(pixel, range, params);
+    let smooth_radius = smooth_radius_px(pixel);
+    let halo = halo_rows(params, resolution, meta.world_size) + smooth_radius;
+    let background = if request.background_alpha {
+        Color32::TRANSPARENT
+    } else {
+        Color32::from_rgb(6, 21, 33)
+    };
+    let mut output = vec![background; rect_w * rect_h];
+    // Partition output rows so each loaded sidecar strip stays near
+    // the generation strip height, whatever the output side is.
+    let core_rows_target = budget.strip_rows(resolution, 0).max(64);
+    let output_rows_per_strip =
+        ((core_rows_target * request.output_side) / resolution).clamp(1, rect_h);
+    let mut output_y = 0usize;
+    while output_y < rect_h {
+        let rows_here = output_rows_per_strip.min(rect_h - output_y);
+        let sidecar_row = |top: usize| -> usize {
+            let south = request.output_side - 1 - top;
+            ((south as f64 + 0.5) * resolution as f64 / request.output_side as f64) as usize
+        };
+        let first_top = rect_y + output_y;
+        let last_top = rect_y + output_y + rows_here - 1;
+        let core_start = sidecar_row(last_top).min(resolution - 1);
+        let core_end = (sidecar_row(first_top) + 1).min(resolution);
+        let ext_start = core_start.saturating_sub(halo);
+        let ext_end = (core_end + halo).min(resolution);
+        let heights = load_rows(sidecar, ext_start, ext_end)?;
+        let heights = smooth_heights(
+            &heights,
+            resolution,
+            ext_end - ext_start,
+            smooth_radius,
+            workers,
+        );
+        let band_rows = rows_here.div_ceil(workers.max(1));
+        let mut bands: Vec<&mut [Color32]> = output
+            [output_y * rect_w..(output_y + rows_here) * rect_w]
+            .chunks_mut(band_rows * rect_w)
+            .collect();
+        std::thread::scope(|scope| {
+            for (band, chunk) in bands.iter_mut().enumerate() {
+                let heights = &heights;
+                let pigment = &pigment;
+                scope.spawn(move || {
+                    for (local_row, row) in chunk.chunks_mut(rect_w).enumerate() {
+                        let top = rect_y + output_y + band * band_rows + local_row;
+                        let south = request.output_side - 1 - top;
+                        let centre_row = (((south as f64 + 0.5) * resolution as f64
+                            / request.output_side as f64)
+                            as usize)
+                            .min(resolution - 1);
+                        let profile_y = south * meta.height / request.output_side;
+                        for (local_x, pixel_out) in row.iter_mut().enumerate() {
+                            let out_x = rect_x + local_x;
+                            let centre_col = (((out_x as f64 + 0.5) * resolution as f64
+                                / request.output_side as f64)
+                                as usize)
+                                .min(resolution - 1);
+                            if centre_row < ext_start || centre_row >= ext_end {
+                                continue;
+                            }
+                            let h = heights[(centre_row - ext_start) * resolution + centre_col];
+                            if !h.is_finite() {
+                                continue;
+                            }
+                            let sample = |dx: f32, dy: f32| {
+                                let x =
+                                    (centre_col as f32 + dx).clamp(0.0, resolution as f32 - 1.0);
+                                let y = (centre_row as f32 + dy)
+                                    .clamp(ext_start as f32, ext_end as f32 - 1.0);
+                                let x0 = x.floor() as usize;
+                                let y0 = y.floor() as usize;
+                                let x1 = (x0 + 1).min(resolution - 1);
+                                let y1 = (y0 + 1).min(ext_end - 1);
+                                let tx = x - x0 as f32;
+                                let ty = y - y0 as f32;
+                                let at = |col: usize, row: usize| {
+                                    let value = heights[(row - ext_start) * resolution + col];
+                                    if value.is_finite() { value } else { h }
+                                };
+                                let top = at(x0, y0) * (1.0 - tx) + at(x1, y0) * tx;
+                                let bottom = at(x0, y1) * (1.0 - tx) + at(x1, y1) * tx;
+                                top * (1.0 - ty) + bottom * ty
+                            };
+                            let light = shader.value_with_sampler(h, sample);
+                            if request.neutral {
+                                *pixel_out = maps::depth_colour(light, [128.0; 3], params, true);
+                                continue;
+                            }
+                            let profile_x = out_x * meta.width / request.output_side;
+                            let channels = if let Some(pigment) = pigment {
+                                let c = pigment[profile_y * meta.width + profile_x];
+                                [c[0] as f32, c[1] as f32, c[2] as f32]
+                            } else {
+                                let mut rgb = [0.0f32; 3];
+                                let mut total = 0.0f32;
+                                for oy in -2isize..=2 {
+                                    for ox in -2isize..=2 {
+                                        let xx = (profile_x as isize + ox)
+                                            .clamp(0, meta.width as isize - 1)
+                                            as usize;
+                                        let yy = (profile_y as isize + oy)
+                                            .clamp(0, meta.height as isize - 1)
+                                            as usize;
+                                        let region = request.regions[yy * meta.width + xx];
+                                        if region == REGION_NONE {
+                                            continue;
+                                        }
+                                        let weight = ((3 - ox.abs()) * (3 - oy.abs())) as f32;
+                                        let colour = crate::map_screen::color(region as usize);
+                                        rgb[0] += colour.r() as f32 * weight;
+                                        rgb[1] += colour.g() as f32 * weight;
+                                        rgb[2] += colour.b() as f32 * weight;
+                                        total += weight;
+                                    }
+                                }
+                                if total > 0.0 {
+                                    [rgb[0] / total, rgb[1] / total, rgb[2] / total]
+                                } else {
+                                    [128.0; 3]
+                                }
+                            };
+                            *pixel_out = maps::depth_colour(light, channels, params, false);
+                        }
+                    }
+                });
+            }
+        });
+        output_y += rows_here;
+    }
+    Ok(output)
+}
+
+/// Full-image shading reading the surface grid and biomes from the
+/// profile folder. Desktop background shading uses this so the UI
+/// thread never clones the profile rasters into the worker.
+pub(crate) fn shade_full_from_root(
+    sidecar: &Sidecar,
+    meta: &Metadata,
+    params: DepthParams,
+    neutral: bool,
+    output_side: usize,
+) -> Result<Vec<Color32>, String> {
+    let root = &sidecar.profile_root;
+    let grid = SurfaceGrid::load(root, meta)
+        .ok_or("depth-surface.bin is missing or does not match map metadata")?;
+    let biomes = std::fs::read(root.join("biomes.bin"))
+        .map_err(|e| format!("cannot read biomes.bin: {e}"))?;
+    if biomes.len() != meta.width * meta.height {
+        return Err("biomes.bin does not match map metadata".into());
+    }
+    let regions: Vec<u16> = biomes.iter().map(|b| *b as u16).collect();
+    shade_block(
+        sidecar,
+        &ShadeRequest {
+            meta,
+            surface_heights: &grid.heights,
+            regions: &regions,
+            names: &meta.biomes,
+            params,
+            neutral,
+            output_side,
+            rect: [0, 0, output_side, output_side],
+            background_alpha: false,
+        },
+    )
+}
+
+struct Options {
+    root: PathBuf,
+    output: PathBuf,
+    resolution: usize,
+    budget: MemoryBudget,
+    preset: DepthPreset,
+    compare_height_grid: bool,
+    crop: Option<[f32; 3]>,
+}
+
+fn parse_args(args: &[String]) -> Result<Options, String> {
+    let mut root = None;
+    let mut output = None;
+    let mut resolution = 8192usize;
+    let mut megabytes = 1024usize;
+    let mut preset = DepthPreset::DesktopNew;
+    let mut compare = true;
+    let mut crop = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--resolution" => {
+                i += 1;
+                resolution = args
+                    .get(i)
+                    .and_then(|v| v.parse().ok())
+                    .ok_or("--resolution needs a number")?;
+                if !RESOLUTIONS.contains(&resolution) {
+                    return Err(format!(
+                        "resolution must be one of {RESOLUTIONS:?}, got {resolution}"
+                    ));
+                }
+            }
+            "--memory-mb" => {
+                i += 1;
+                megabytes = args
+                    .get(i)
+                    .and_then(|v| v.parse().ok())
+                    .ok_or("--memory-mb needs a number")?;
+                if !(128..=4096).contains(&megabytes) {
+                    return Err("memory budget must be 128 to 4096 MB".into());
+                }
+            }
+            "--preset" => {
+                i += 1;
+                let name = args.get(i).ok_or("--preset needs a name")?;
+                let normalized = name.replace('-', " ");
+                preset = DepthPreset::ALL
+                    .into_iter()
+                    .find(|p| p.label().eq_ignore_ascii_case(&normalized))
+                    // Compatibility alias for scripts written before
+                    // the preset was renamed to Desktop Classic.
+                    .or_else(|| {
+                        normalized
+                            .eq_ignore_ascii_case("desktop default")
+                            .then_some(DepthPreset::DesktopClassic)
+                    })
+                    .ok_or_else(|| format!("unknown preset {name}"))?;
+            }
+            "--no-compare" => compare = false,
+            "--crop" => {
+                i += 1;
+                let parts: Vec<f32> = args
+                    .get(i)
+                    .ok_or("--crop needs x,z,size_m")?
+                    .split(',')
+                    .filter_map(|v| v.parse().ok())
+                    .collect();
+                if parts.len() != 3 || parts[2] <= 0.0 {
+                    return Err("--crop needs x,z,size_m".into());
+                }
+                crop = Some([parts[0], parts[1], parts[2]]);
+            }
+            value if root.is_none() => root = Some(PathBuf::from(value)),
+            value if output.is_none() => output = Some(PathBuf::from(value)),
+            value => return Err(format!("unexpected argument {value}")),
+        }
+        i += 1;
+    }
+    Ok(Options {
+        root: root.ok_or("usage: --mesh-depth-prototype <map-profile-root> <output-dir> [--resolution 4096|8192|12288|16384] [--memory-mb 128..4096] [--preset desktop-new] [--crop x,z,size_m] [--no-compare]")?,
+        output: output.ok_or("missing output directory")?,
+        resolution,
+        budget: MemoryBudget { megabytes },
+        preset,
+        compare_height_grid: compare,
+        crop,
+    })
+}
+
 fn height_percentiles(samples: &[f32]) -> serde_json::Value {
     let mut sorted: Vec<f32> = samples.iter().copied().filter(|h| h.is_finite()).collect();
     sorted.sort_unstable_by(f32::total_cmp);
@@ -647,413 +1748,86 @@ impl DetailMetric {
     }
 }
 
+/// Debug prototype CLI. It runs the same generation and shading
+/// code as the in-app sidecar, writing the sidecar, triangle bins,
+/// shaded PNG, height-grid comparison and metrics into the chosen
+/// output folder. The default preset is Desktop New; Reference is
+/// available with `--preset reference`.
 pub(crate) fn run(args: &[String]) -> Result<String, String> {
     let options = parse_args(args)?;
     let started = Instant::now();
-    let metadata_bytes =
-        std::fs::read(options.root.join("metadata.json")).map_err(|e| {
-            format!(
-                "cannot read {}/metadata.json: {e} (pass a map profile root, e.g. .../map-imports/full-1m)",
-                options.root.display()
-            )
-        })?;
-    let meta: Metadata =
-        serde_json::from_slice(&metadata_bytes).map_err(|e| format!("metadata.json: {e}"))?;
-    if meta.world_size <= 0.0 || !meta.world_size.is_finite() {
-        return Err("metadata world_size is invalid".into());
-    }
-    let biomes = std::fs::read(options.root.join("biomes.bin")).ok();
-    let surface_grid = SurfaceGrid::load(&options.root, &meta);
+    let (meta, biomes, grid) = load_profile(&options.root)?;
     let params = options.preset.params();
     let resolution = options.resolution;
-    let smooth_radius = smooth_radius_px(meta.world_size / resolution as f32);
-    let halo = halo_rows(params, resolution, meta.world_size) + smooth_radius;
-    let strip_rows = options.budget.strip_rows(resolution, halo);
-    let workers = options.budget.workers();
-    let strips = resolution.div_ceil(strip_rows);
     std::fs::create_dir_all(&options.output).map_err(|e| e.to_string())?;
     let cache = options.output.join("mesh-depth-cache");
     std::fs::create_dir_all(&cache).map_err(|e| e.to_string())?;
-
-    // Phase 1: stream-decode every tile once and bin triangles by
-    // strip (including halo overlap) into cache files. This is the
-    // import-like pass; repeated decode per strip is avoided.
-    let bin_started = Instant::now();
-    let mut writers: Vec<std::io::BufWriter<std::fs::File>> = Vec::new();
-    for strip in 0..strips {
-        let file = std::fs::File::create(cache.join(format!("bin-{strip:03}.bin")))
-            .map_err(|e| e.to_string())?;
-        writers.push(std::io::BufWriter::with_capacity(256 * 1024, file));
-    }
-    let pixel = meta.world_size / resolution as f32;
-    let mut triangles = 0usize;
-    let mut binned = 0usize;
-    let mut mesh_files = mesh_files(&options.root)?;
-    // Neighbour locality: row-major tile order keeps each tile's
-    // neighbours recent in the boundary cache. Bin record order
-    // does not affect the raster, which keeps the topmost hit.
-    mesh_files.sort_by(|(file_a, entry_a), (file_b, entry_b)| {
-        let key = |entry: &Option<TileEntry>| {
-            entry
-                .as_ref()
-                .and_then(|entry| tile_coordinate(&entry.key))
-                .map(|[x, y, z]| (0, z, y, x))
-                .unwrap_or((1, 0, 0, 0))
-        };
-        key(entry_a)
-            .cmp(&key(entry_b))
-            .then_with(|| file_a.cmp(file_b))
-    });
-    let mesh_tile_files = mesh_files.len();
-    let seam_cache_bytes = (options.budget.bytes() / 4).min(256 * 1024 * 1024);
-    let mut seam_welded_vertices = 0usize;
-    let mut seam_welded_tiles = 0usize;
-    for (file, entry) in mesh_files {
-        let mut welder = match &entry {
-            Some(entry) => BoundaryWelder::new(&options.root, entry, seam_cache_bytes)?,
-            None => None,
-        };
-        let (_, welded) = stream_mesh_triangles(&file, welder.as_mut(), |tri| {
-            triangles += 1;
-            let min_z = tri.v.iter().map(|v| v[2]).fold(f32::INFINITY, f32::min);
-            let max_z = tri.v.iter().map(|v| v[2]).fold(f32::NEG_INFINITY, f32::max);
-            let row0 = (((min_z - meta.origin[2]) / pixel).floor() as isize)
-                .saturating_sub(halo as isize)
-                .max(0) as usize;
-            let row1 = (((max_z - meta.origin[2]) / pixel).floor() as isize)
-                .saturating_add(halo as isize)
-                .min(resolution as isize - 1)
-                .max(0) as usize;
-            for strip in row0 / strip_rows..=row1 / strip_rows {
-                let mut record = [0u8; 36];
-                for (i, vertex) in tri.v.iter().enumerate() {
-                    for axis in 0..3 {
-                        record[(i * 3 + axis) * 4..(i * 3 + axis) * 4 + 4]
-                            .copy_from_slice(&vertex[axis].to_le_bytes());
-                    }
-                }
-                writers[strip]
-                    .write_all(&record)
-                    .map_err(|e| e.to_string())?;
-                binned += 1;
-            }
-            Ok(())
-        })?;
-        seam_welded_vertices += welded;
-        if welded > 0 {
-            seam_welded_tiles += 1;
-        }
-    }
-    for writer in &mut writers {
-        writer.flush().map_err(|e| e.to_string())?;
-    }
-    drop(writers);
-    let bin_seconds = bin_started.elapsed().as_secs_f64();
-    let bin_bytes: u64 = (0..strips)
-        .map(|s| {
-            std::fs::metadata(cache.join(format!("bin-{s:03}.bin")))
-                .map(|m| m.len())
-                .unwrap_or(0)
-        })
-        .sum();
-
-    // Phase 2: rasterise strips (parallel row bands inside a strip),
-    // mask void, sample heights for the relief range, and write the
-    // quantised sidecar strip by strip, zlib-compressed, sparse for
-    // all-void strips.
-    let raster_started = Instant::now();
-    let mut samples: Vec<f32> = Vec::new();
-    let sample_stride = (resolution * resolution / 65536).max(1);
-    let mut covered = 0usize;
-    let mut filled_below = 0usize;
-    let mut filled_above = 0usize;
-    let mut kept_no_grid = 0usize;
-    let mut sidecar_bytes = 0u64;
-    let mut strip_heights: Vec<Vec<f32>> = Vec::new();
-    // Strips are kept only when the budget clearly allows; otherwise
-    // shading re-reads the sidecar strip by strip in phase 3.
-    let keep_in_memory = options.budget.bytes() >= resolution * resolution * 4 * 3;
-    for strip in 0..strips {
-        let row_start = strip * strip_rows;
-        let core_rows = strip_rows.min(resolution - row_start);
-        let ext_start = row_start.saturating_sub(halo);
-        let ext_end = (row_start + core_rows + halo).min(resolution);
-        let ext_rows = ext_end - ext_start;
-        let mut heights = vec![f32::NAN; ext_rows * resolution];
-        let bin =
-            std::fs::read(cache.join(format!("bin-{strip:03}.bin"))).map_err(|e| e.to_string())?;
-        let tris: Vec<Triangle> = bin
-            .as_chunks::<36>()
-            .0
-            .iter()
-            .map(|record| Triangle {
-                v: std::array::from_fn(|i| {
-                    std::array::from_fn(|axis| {
-                        f32::from_le_bytes(
-                            record[(i * 3 + axis) * 4..(i * 3 + axis) * 4 + 4]
-                                .try_into()
-                                .unwrap(),
-                        )
-                    })
-                }),
-            })
-            .collect();
-        // Parallel row bands, bounded by the budget's worker count.
-        let band_rows = ext_rows.div_ceil(workers.max(1));
-        let mut bands: Vec<&mut [f32]> = heights.chunks_mut(band_rows * resolution).collect();
-        std::thread::scope(|scope| {
-            for (band, chunk) in bands.iter_mut().enumerate() {
-                let tris = &tris;
-                let origin = [meta.origin[0], meta.origin[2]];
-                let world = meta.world_size;
-                scope.spawn(move || {
-                    rasterize_triangles(
-                        tris,
-                        chunk,
-                        resolution,
-                        ext_start + band * band_rows,
-                        origin,
-                        world,
-                    );
-                });
-            }
-        });
-        // Void mask and surface selection over the extended strip,
-        // halo included, so relief and smoothing samples across a
-        // strip boundary see the same surface as core pixels.
-        // Coverage, fill counts and range samples count core rows
-        // only, so strips never double-count.
-        let core_offset = row_start - ext_start;
-        for ext_row in 0..ext_rows {
-            let global_row = ext_start + ext_row;
-            let is_core = (core_offset..core_offset + core_rows).contains(&ext_row);
-            for col in 0..resolution {
-                let index = ext_row * resolution + col;
-                if let Some(biomes) = &biomes {
-                    if biomes.len() == meta.width * meta.height {
-                        let bx = col * meta.width / resolution;
-                        let by = global_row * meta.height / resolution;
-                        let biome = biomes[by * meta.width + bx] as usize;
-                        if meta
-                            .biomes
-                            .get(biome)
-                            .is_some_and(|name| maps::void_biome(name))
-                        {
-                            heights[index] = f32::NAN;
-                        }
-                    }
-                }
-                let h = heights[index];
-                if !h.is_finite() {
-                    continue;
-                }
-                let expected = surface_grid
-                    .as_ref()
-                    .and_then(|grid| grid.expected(col, global_row, resolution));
-                let (selected, selection) = select_surface_height(h, expected);
-                heights[index] = selected;
-                if is_core {
-                    covered += 1;
-                    match selection {
-                        SurfaceSelection::FillBelow => filled_below += 1,
-                        SurfaceSelection::FillAbove => filled_above += 1,
-                        SurfaceSelection::KeepNoGrid => kept_no_grid += 1,
-                        SurfaceSelection::Keep => {}
-                    }
-                    if range_sample(global_row * resolution + col, sample_stride) {
-                        samples.push(selected);
-                    }
-                }
-            }
-        }
-        // Sidecar strip: quantised core rows only.
-        let core = &heights[core_offset * resolution..(core_offset + core_rows) * resolution];
-        let sidecar_path = cache.join(format!("heights-{strip:03}.bin.z"));
-        if core.iter().all(|h| !h.is_finite()) {
-            std::fs::write(&sidecar_path, []).map_err(|e| e.to_string())?;
-        } else {
-            let mut encoder = flate2::write::ZlibEncoder::new(
-                std::io::BufWriter::new(
-                    std::fs::File::create(&sidecar_path).map_err(|e| e.to_string())?,
-                ),
-                flate2::Compression::fast(),
-            );
-            let mut row_bytes = Vec::with_capacity(resolution * 4);
-            for row in core.chunks(resolution) {
-                row_bytes.clear();
-                for h in row {
-                    row_bytes.extend_from_slice(&quantize_mm(*h).to_le_bytes());
-                }
-                encoder.write_all(&row_bytes).map_err(|e| e.to_string())?;
-            }
-            encoder.finish().map_err(|e| e.to_string())?;
-        }
-        sidecar_bytes += std::fs::metadata(&sidecar_path)
-            .map(|m| m.len())
-            .unwrap_or(0);
-        if keep_in_memory {
-            strip_heights.push(heights);
-        }
-    }
-    let raster_seconds = raster_started.elapsed().as_secs_f64();
-
-    // Relief range: the preset was tuned against the height grid,
-    // so mesh and grid must shade through the same range or tone
-    // differences say nothing about geometry. Use the grid range
-    // (void-excluded like the desktop renderer) when the grid is
-    // present, and record the mesh's own sampled range alongside.
-    let regions = vec![REGION_NONE; samples.len()];
-    let names: Vec<String> = Vec::new();
-    let mesh_range = maps::terrain_range_with(&samples, &regions, &names, params);
-    let grid_range = surface_grid.as_ref().map(|grid| {
-        let grid_regions: Vec<u16> = match &biomes {
-            Some(biomes) if biomes.len() == grid.width * grid.height => {
-                biomes.iter().map(|b| *b as u16).collect()
-            }
-            _ => vec![REGION_NONE; grid.heights.len()],
-        };
-        maps::terrain_range_with(&grid.heights, &grid_regions, &meta.biomes, params)
-    });
-    let (range, range_source) = match grid_range {
-        Some(grid_range) => (grid_range, "height-grid"),
-        None => (mesh_range, "mesh-samples"),
+    let cancelled = AtomicBool::new(false);
+    let (manifest, metrics) = generate_into(
+        &options.root,
+        &meta,
+        &biomes,
+        &grid,
+        &cache,
+        &cache.join("bin"),
+        resolution,
+        options.budget,
+        &mut |_, _| {},
+        &cancelled,
+    )?;
+    let sidecar = Sidecar {
+        profile_root: options.root.clone(),
+        dir: cache.clone(),
+        manifest: manifest.clone(),
     };
-    let mut shade_meta = meta.clone();
-    shade_meta.width = resolution;
-    shade_meta.height = resolution;
-
-    // Phase 3: shade strips into a streaming PNG. Heights come from
-    // memory when kept, otherwise the sidecar is re-read and halo
-    // rows are re-rasterised from bins, which is the memory/time
-    // tradeoff the budget controls.
+    let regions: Vec<u16> = biomes.iter().map(|b| *b as u16).collect();
+    let range = maps::terrain_range_with(&grid.heights, &regions, &meta.biomes, params);
     let shade_started = Instant::now();
+    let pixels = shade_block(
+        &sidecar,
+        &ShadeRequest {
+            meta: &meta,
+            surface_heights: &grid.heights,
+            regions: &regions,
+            names: &meta.biomes,
+            params,
+            neutral: true,
+            output_side: resolution,
+            rect: [0, 0, resolution, resolution],
+            background_alpha: true,
+        },
+    )?;
     let mut metric = DetailMetric::default();
+    for row in pixels.chunks(resolution) {
+        let grey: Vec<u8> = row.iter().map(|pixel| pixel.r()).collect();
+        metric.add_row(&grey);
+    }
     let png_path = options.output.join(format!(
         "mesh-depth-{resolution}-{}.png",
         options.preset.label().replace(' ', "-").to_lowercase()
     ));
-    // Build shaded rows strip by strip into a temporary row file so
-    // PNG writing stays streaming and ordered north-first.
-    let rows_path = cache.join("shaded-rows.bin");
-    {
-        let mut rows_file =
-            std::io::BufWriter::new(std::fs::File::create(&rows_path).map_err(|e| e.to_string())?);
-        for strip in 0..strips {
-            let row_start = strip * strip_rows;
-            let core_rows = strip_rows.min(resolution - row_start);
-            let ext_start = row_start.saturating_sub(halo);
-            let ext_end = (row_start + core_rows + halo).min(resolution);
-            let heights: Vec<f32> = if keep_in_memory {
-                strip_heights[strip].clone()
-            } else {
-                // Rebuild extended strip from sidecar core plus
-                // neighbouring sidecar strips for halo rows.
-                let mut ext = vec![f32::NAN; (ext_end - ext_start) * resolution];
-                for source in 0..strips {
-                    let s_start = source * strip_rows;
-                    let s_rows = strip_rows.min(resolution - s_start);
-                    let overlap_start = s_start.max(ext_start);
-                    let overlap_end = (s_start + s_rows).min(ext_end);
-                    if overlap_start >= overlap_end {
-                        continue;
-                    }
-                    let path = cache.join(format!("heights-{source:03}.bin.z"));
-                    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-                    if bytes.is_empty() {
-                        continue;
-                    }
-                    let mut raw = Vec::new();
-                    flate2::read::ZlibDecoder::new(&bytes[..])
-                        .read_to_end(&mut raw)
-                        .map_err(|e| e.to_string())?;
-                    for row in overlap_start..overlap_end {
-                        let src = (row - s_start) * resolution * 4;
-                        let dst = (row - ext_start) * resolution;
-                        for col in 0..resolution {
-                            let value = i32::from_le_bytes(
-                                raw[src + col * 4..src + col * 4 + 4].try_into().unwrap(),
-                            );
-                            ext[dst + col] = dequantize_mm(value);
-                        }
-                    }
-                }
-                ext
-            };
-            // Shade from edge-aware smoothed heights; the sidecar
-            // keeps the selected unsmoothed heights.
-            let heights = smooth_heights(
-                &heights,
-                resolution,
-                ext_end - ext_start,
-                smooth_radius,
-                workers,
-            );
-            // relief_with indexes a full raster; present the strip as
-            // a raster whose height is the extended strip and offset
-            // rows accordingly. Sampling distances use world_size /
-            // width, which is resolution-correct.
-            let mut strip_meta = shade_meta.clone();
-            strip_meta.height = ext_end - ext_start;
-            let core_offset = row_start - ext_start;
-            // Shade row bands in parallel, bounded by the same
-            // worker count as rasterisation, then write in order.
-            let band_rows = core_rows.div_ceil(workers.max(1));
-            let mut bands: Vec<Vec<u8>> = (0..core_rows.div_ceil(band_rows))
-                .map(|band| vec![0u8; band_rows.min(core_rows - band * band_rows) * resolution])
-                .collect();
-            std::thread::scope(|scope| {
-                for (band, chunk) in bands.iter_mut().enumerate() {
-                    let heights = &heights;
-                    let strip_meta = &strip_meta;
-                    scope.spawn(move || {
-                        for (local_row, shaded) in chunk.chunks_mut(resolution).enumerate() {
-                            let row = band * band_rows + local_row;
-                            for (col, out) in shaded.iter_mut().enumerate() {
-                                let h = heights[(core_offset + row) * resolution + col];
-                                *out = if h.is_finite() {
-                                    let light = maps::relief_with(
-                                        heights,
-                                        strip_meta,
-                                        col,
-                                        core_offset + row,
-                                        range,
-                                        params,
-                                    );
-                                    (255.0 * light).clamp(0.0, 255.0) as u8
-                                } else {
-                                    0
-                                };
-                            }
-                        }
-                    });
-                }
-            });
-            for chunk in &bands {
-                for shaded in chunk.chunks(resolution) {
-                    metric.add_row(shaded);
-                    rows_file.write_all(shaded).map_err(|e| e.to_string())?;
-                }
-            }
-        }
-        rows_file.flush().map_err(|e| e.to_string())?;
-    }
-    let rows_bytes = std::fs::read(&rows_path).map_err(|e| e.to_string())?;
     let png_bytes = write_png_rows(&png_path, resolution, |row, out| {
-        out.copy_from_slice(&rows_bytes[row * resolution..(row + 1) * resolution]);
+        // write_png_rows asks for southern rows; shade_block
+        // returns north-up rows.
+        let north = resolution - 1 - row;
+        for (col, value) in out.iter_mut().enumerate() {
+            *value = pixels[north * resolution + col].r();
+        }
         Ok(())
     })?;
     let shade_seconds = shade_started.elapsed().as_secs_f64();
-
-    // Optional crop PNG from the shaded rows (world x/z centre).
+    let pixel = meta.world_size / resolution as f32;
     let mut crop_path = None;
     if let Some([cx, cz, size]) = options.crop {
         let side = ((size / pixel) as usize).clamp(16, resolution);
         let centre_col =
             (((cx - meta.origin[0]) / pixel) as isize).clamp(0, resolution as isize - 1) as usize;
-        let centre_row =
+        let centre_row_south =
             (((cz - meta.origin[2]) / pixel) as isize).clamp(0, resolution as isize - 1) as usize;
         let col0 = centre_col.saturating_sub(side / 2).min(resolution - side);
-        let row0 = centre_row.saturating_sub(side / 2).min(resolution - side);
+        let row0_south = centre_row_south
+            .saturating_sub(side / 2)
+            .min(resolution - side);
         let path = options.output.join(format!("mesh-depth-crop-{side}.png"));
         let file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
         let mut encoder =
@@ -1065,110 +1839,111 @@ pub(crate) fn run(args: &[String]) -> Result<String, String> {
             .and_then(|w| w.into_stream_writer())
             .map_err(|e| e.to_string())?;
         for out_row in 0..side {
-            let row = row0 + (side - 1 - out_row);
-            writer
-                .write_all(&rows_bytes[row * resolution + col0..row * resolution + col0 + side])
-                .map_err(|e| e.to_string())?;
+            let south = row0_south + (side - 1 - out_row);
+            let north = resolution - 1 - south;
+            let row: Vec<u8> = pixels[north * resolution + col0..north * resolution + col0 + side]
+                .iter()
+                .map(|pixel| pixel.r())
+                .collect();
+            writer.write_all(&row).map_err(|e| e.to_string())?;
         }
         writer.finish().map_err(|e| e.to_string())?;
         crop_path = Some(path);
     }
-
-    // Height-grid comparison at native grid resolution, same preset
-    // and the same relief range the mesh shaded through.
     let mut comparison = serde_json::Value::Null;
     if options.compare_height_grid {
-        if let Some(grid) = &surface_grid {
-            let heights = &grid.heights;
-            let mut grid_metric = DetailMetric::default();
-            let grid_png = options.output.join(format!(
-                "height-grid-{}-{}.png",
-                meta.width,
-                options.preset.label().replace(' ', "-").to_lowercase()
-            ));
-            let grid_bytes = write_png_rows(&grid_png, meta.width, |row, out| {
-                for (col, pixel_out) in out.iter_mut().enumerate() {
-                    let h = heights[row * meta.width + col];
-                    *pixel_out = if h.is_finite() {
-                        let light = maps::relief_with(heights, &meta, col, row, range, params);
-                        (255.0 * light).clamp(0.0, 255.0) as u8
-                    } else {
-                        0
-                    };
-                }
-                grid_metric.add_row(out);
-                Ok(())
-            })?;
-            comparison = serde_json::json!({
-                "height_grid_resolution": meta.width,
-                "height_grid_png": grid_png.display().to_string(),
-                "height_grid_png_bytes": grid_bytes,
-                "height_grid_mean_abs_gradient": grid_metric.mean(),
-                "mesh_mean_abs_gradient": metric.mean(),
-                "note": "Gradient metric is resolution-dependent; compare crops visually at matched scale."
-            });
-        }
+        let mut grid_metric = DetailMetric::default();
+        let grid_png = options.output.join(format!(
+            "height-grid-{}-{}.png",
+            meta.width,
+            options.preset.label().replace(' ', "-").to_lowercase()
+        ));
+        let grid_bytes = write_png_rows(&grid_png, meta.width, |row, out| {
+            for (col, pixel_out) in out.iter_mut().enumerate() {
+                let h = grid.heights[row * meta.width + col];
+                *pixel_out = if h.is_finite() {
+                    let light = maps::relief_with(&grid.heights, &meta, col, row, range, params);
+                    (255.0 * light).clamp(0.0, 255.0) as u8
+                } else {
+                    0
+                };
+            }
+            grid_metric.add_row(out);
+            Ok(())
+        })?;
+        comparison = serde_json::json!({
+            "height_grid_resolution": meta.width,
+            "height_grid_png": grid_png.display().to_string(),
+            "height_grid_png_bytes": grid_bytes,
+            "height_grid_mean_abs_gradient": grid_metric.mean(),
+            "mesh_mean_abs_gradient": metric.mean(),
+            "note": "Gradient metric is resolution-dependent; compare crops visually at matched scale."
+        });
     }
-
-    let mut metrics = serde_json::json!({
-        "prototype": "mesh-depth topmost hit, grid-guided surface selection",
-        "excluded": ["hits outside the imported surface band (cave roofs, seabed under islands, spikes)"],
-        "included_flag": "detail-tile terrain mesh as imported, including underground geometry where it falls inside the surface band; island geometry in the terrain mesh is included",
+    let smooth_radius = smooth_radius_px(pixel);
+    let mut metrics_json = serde_json::json!({
+        "prototype": "mesh-depth topmost hit, grid-guided surface selection, finite void terrain preserved",
+        "excluded": ["hits outside the imported surface band in non-void biomes (cave roofs, seabed under islands, spikes)"],
+        "included_flag": "detail-tile terrain mesh as imported, including underground geometry where it falls inside the surface band and finite void terrain; island geometry in the terrain mesh is included",
         "resolution": resolution,
         "pixel_metres": pixel,
         "preset": options.preset.label(),
+        "initial_preset": manifest.initial_preset,
+        "void_semantics": manifest.void_semantics,
         "memory_budget_mb": options.budget.megabytes,
-        "workers": workers,
-        "strip_rows": strip_rows,
-        "halo_rows": halo,
-        "strips": strips,
-        "kept_strips_in_memory": keep_in_memory,
-        "estimated_peak_bytes": options.budget.estimated_peak_bytes(resolution, strip_rows, halo) + (strip_rows + halo * 2) * resolution * 4,
-        "triangles": triangles,
-        "binned_triangle_records": binned,
-        "bin_cache_bytes": bin_bytes,
-        "coverage_pixels": covered,
-        "coverage_fraction": covered as f64 / (resolution * resolution) as f64,
+        "workers": options.budget.workers(),
+        "strip_rows": manifest.strip_rows,
+        "strips": manifest.strips.len(),
+        "estimated_peak_bytes": options.budget.estimated_peak_bytes(resolution, manifest.strip_rows, halo_rows(params, resolution, meta.world_size) + smooth_radius),
+        "triangles": metrics.triangles,
+        "binned_triangle_records": metrics.binned_records,
+        "bin_cache_bytes": metrics.bin_bytes,
+        "coverage_pixels": metrics.covered,
+        "coverage_fraction": metrics.covered as f64 / (resolution * resolution) as f64,
+        "void_coverage_pixels": metrics.void_covered,
         "sidecar_raw_bytes": resolution * resolution * 4,
-        "sidecar_compressed_bytes": sidecar_bytes,
+        "sidecar_compressed_bytes": manifest.compressed_bytes,
         "sidecar_quantization": "i32 millimetres, max error 0.5 mm, sentinel no-hit",
+        "mesh_signature": manifest.mesh_signature,
+        "surface_signature": manifest.surface_signature,
         "png": png_path.display().to_string(),
         "png_bytes": png_bytes,
         "crop_png": crop_path.map(|p| p.display().to_string()),
         "seconds": {
-            "bin_decode_and_write": bin_seconds,
-            "rasterize_and_sidecar": raster_seconds,
+            "bin_decode_and_write": metrics.bin_seconds,
+            "rasterize_and_sidecar": metrics.raster_seconds,
             "shade_and_png": shade_seconds,
             "total": started.elapsed().as_secs_f64()
         },
         "comparison": comparison
     });
-    metrics["surface_grid_used"] = serde_json::json!(surface_grid.is_some());
-    metrics["surface_band_margin_m"] = serde_json::json!(SURFACE_BAND_MARGIN_M);
-    metrics["filled_below_pixels"] = serde_json::json!(filled_below);
-    metrics["filled_above_pixels"] = serde_json::json!(filled_above);
-    metrics["filled_fraction"] =
-        serde_json::json!((filled_below + filled_above) as f64 / covered.max(1) as f64);
-    metrics["kept_without_grid_pixels"] = serde_json::json!(kept_no_grid);
-    metrics["relief_range_used"] = serde_json::json!(range);
-    metrics["relief_range_source"] = serde_json::json!(range_source);
-    metrics["mesh_sampled_range"] = serde_json::json!(mesh_range);
-    metrics["height_grid_range"] = serde_json::json!(grid_range);
-    metrics["mesh_height_percentiles"] = serde_json::json!(height_percentiles(&samples));
-    metrics["smoothing_radius_px"] = serde_json::json!(smooth_radius);
-    metrics["smoothing_radius_m"] = serde_json::json!(smooth_radius as f32 * pixel);
-    metrics["smoothing_height_sigma_m"] = serde_json::json!(SMOOTH_HEIGHT_SIGMA_M);
-    metrics["mesh_tile_files"] = serde_json::json!(mesh_tile_files);
-    metrics["seam_welded_vertices"] = serde_json::json!(seam_welded_vertices);
-    metrics["seam_welded_tiles"] = serde_json::json!(seam_welded_tiles);
+    metrics_json["surface_grid_used"] = serde_json::json!(true);
+    metrics_json["surface_band_margin_m"] = serde_json::json!(SURFACE_BAND_MARGIN_M);
+    metrics_json["filled_below_pixels"] = serde_json::json!(metrics.filled_below);
+    metrics_json["filled_above_pixels"] = serde_json::json!(metrics.filled_above);
+    metrics_json["filled_no_hit_pixels"] = serde_json::json!(metrics.filled_no_hit);
+    metrics_json["filled_fraction"] = serde_json::json!(
+        (metrics.filled_below + metrics.filled_above + metrics.filled_no_hit) as f64
+            / metrics.covered.max(1) as f64
+    );
+    metrics_json["kept_without_grid_pixels"] = serde_json::json!(metrics.kept_no_grid);
+    metrics_json["relief_range_used"] = serde_json::json!(range);
+    metrics_json["relief_range_source"] = serde_json::json!("height-grid");
+    metrics_json["mesh_height_percentiles"] =
+        serde_json::json!(height_percentiles(&metrics.samples));
+    metrics_json["smoothing_radius_px"] = serde_json::json!(smooth_radius);
+    metrics_json["smoothing_radius_m"] = serde_json::json!(smooth_radius as f32 * pixel);
+    metrics_json["smoothing_height_sigma_m"] = serde_json::json!(SMOOTH_HEIGHT_SIGMA_M);
+    metrics_json["seam_welded_vertices"] = serde_json::json!(metrics.seam_welded_vertices);
+    metrics_json["seam_welded_tiles"] = serde_json::json!(metrics.seam_welded_tiles);
     if let Some((loads, hits)) = BoundaryWelder::cache_stats(&options.root) {
-        metrics["seam_boundary_loads"] = serde_json::json!(loads);
-        metrics["seam_boundary_hits"] = serde_json::json!(hits);
+        metrics_json["seam_boundary_loads"] = serde_json::json!(loads);
+        metrics_json["seam_boundary_hits"] = serde_json::json!(hits);
     }
     let metrics_path = options.output.join("mesh-depth-metrics.json");
     std::fs::write(
         &metrics_path,
-        serde_json::to_string_pretty(&metrics).unwrap(),
+        serde_json::to_string_pretty(&metrics_json).unwrap(),
     )
     .map_err(|e| e.to_string())?;
     Ok(format!(
@@ -1205,7 +1980,7 @@ pub(crate) fn benchmark() -> Result<String, String> {
         }
         for megabytes in [128usize, 512, 2048] {
             let budget = MemoryBudget { megabytes };
-            let halo = halo_rows(DepthPreset::Reference.params(), resolution, 4096.0);
+            let halo = halo_rows(DepthPreset::DesktopNew.params(), resolution, 4096.0);
             let strip_rows = budget.strip_rows(resolution, halo);
             let workers = budget.workers();
             let started = Instant::now();
@@ -1417,7 +2192,7 @@ mod tests {
         for megabytes in [128usize, 512, 1024, 4096] {
             let budget = MemoryBudget { megabytes };
             for resolution in RESOLUTIONS {
-                let halo = halo_rows(DepthPreset::Reference.params(), resolution, 4096.0);
+                let halo = halo_rows(DepthPreset::DesktopNew.params(), resolution, 4096.0);
                 let rows = budget.strip_rows(resolution, halo);
                 assert!(rows >= 16 && rows <= resolution);
                 assert!(resolution.div_ceil(rows) <= MAX_STRIPS);
@@ -1525,5 +2300,161 @@ mod tests {
         let shallow = maps::relief_with(&heights, &meta, 60, 32, [-300.0, -48.0], params);
         let deep = maps::relief_with(&heights, &meta, 4, 32, [-300.0, -48.0], params);
         assert!(shallow > deep);
+    }
+
+    fn synthetic_profile(name: &str) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("atlas-mesh-depth-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("mesh3d")).unwrap();
+        std::fs::write(
+            root.join("metadata.json"),
+            r#"{"width":64,"height":64,"world_size":64.0,"origin":[-32,0,-32],"biomes":["safe","void"],"types":[],"sources":[],"slot_biomes":{},"candidates":{}}"#,
+        )
+        .unwrap();
+        let biomes: Vec<u8> = (0..64 * 64)
+            .map(|i| if i % 64 >= 32 { 1 } else { 0 })
+            .collect();
+        std::fs::write(root.join("biomes.bin"), biomes).unwrap();
+        let grid: Vec<u8> = vec![-100.0f32; 64 * 64]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        std::fs::write(root.join("depth-surface.bin"), grid).unwrap();
+        // One sloped plane over the whole world at about -10 m,
+        // far above the -100 m grid: non-void pixels must fill
+        // from the grid band, void pixels must keep the mesh.
+        let vertices: [[f32; 3]; 4] = [
+            [-32.0, -20.0, -32.0],
+            [32.0, 0.0, -32.0],
+            [32.0, 0.0, 32.0],
+            [-32.0, -20.0, 32.0],
+        ];
+        let mut mesh = Vec::new();
+        mesh.extend_from_slice(b"ATLAS3D1");
+        mesh.extend_from_slice(&4u32.to_le_bytes());
+        mesh.extend_from_slice(&6u32.to_le_bytes());
+        mesh.extend_from_slice(&[0u8; 24]);
+        for vertex in vertices {
+            for value in vertex {
+                mesh.extend_from_slice(&value.to_le_bytes());
+            }
+            for value in [0.0f32, 1.0, 0.0] {
+                mesh.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        for index in [0u32, 1, 2, 0, 2, 3] {
+            mesh.extend_from_slice(&index.to_le_bytes());
+        }
+        std::fs::write(root.join("mesh3d/tile.bin"), mesh).unwrap();
+        std::fs::write(
+            root.join("mesh3d/index.json"),
+            r#"{"version":1,"tiles":[{"key":"test","file":"tile.bin","bounds":[-32,-20,-32,32,0,32],"vertices":4,"indices":6,"cell_metres":1.0}]}"#,
+        )
+        .unwrap();
+        root
+    }
+
+    #[test]
+    fn sidecar_preserves_void_detects_stale_and_shades_presets() {
+        let root = synthetic_profile("sidecar");
+        let (meta, _, _) = load_profile(&root).unwrap();
+        let (sidecar, status) = discover(&root, &meta);
+        assert!(sidecar.is_none());
+        assert_eq!(status, Status::Missing);
+        assert!(status.note().contains("height grid is used"));
+
+        let cancelled = AtomicBool::new(false);
+        let mut progress = Vec::new();
+        let manifest = generate(
+            &root,
+            GenerateOptions {
+                resolution: 4096,
+                memory_mb: 128,
+            },
+            &mut |fraction, _| progress.push(fraction),
+            &cancelled,
+        )
+        .unwrap();
+        assert_eq!(manifest.initial_preset, "Desktop New");
+        assert_eq!(manifest.void_semantics, "preserve-finite");
+        assert!(manifest.void_coverage_pixels > 0);
+        assert!(manifest.filled_above_pixels > 0);
+        assert_eq!(progress.last(), Some(&1.0));
+
+        let (sidecar, status) = discover(&root, &meta);
+        assert!(status.is_available(), "{}", status.note());
+        let sidecar = sidecar.unwrap();
+        let regions: Vec<u16> = (0..64 * 64)
+            .map(|i| if i % 64 >= 32 { 1 } else { 0 })
+            .collect();
+        let heights = vec![-100.0f32; 64 * 64];
+        let shade = |params| {
+            shade_block(
+                &sidecar,
+                &ShadeRequest {
+                    meta: &meta,
+                    surface_heights: &heights,
+                    regions: &regions,
+                    names: &meta.biomes,
+                    params,
+                    neutral: true,
+                    output_side: 64,
+                    rect: [0, 0, 64, 64],
+                    background_alpha: true,
+                },
+            )
+            .unwrap()
+        };
+        let desktop_new = shade(DepthPreset::DesktopNew.params());
+        let reference = shade(DepthPreset::Reference.params());
+        // Finite void terrain shades instead of becoming
+        // background; Trim Map Edge, not the sidecar, hides it.
+        let void_pixel = desktop_new[32 * 64 + 56];
+        assert_ne!(void_pixel, Color32::TRANSPARENT);
+        assert_ne!(desktop_new, reference);
+
+        // A changed tile index makes the sidecar stale and the
+        // caller falls back to the height grid.
+        std::fs::write(
+            root.join("mesh3d/index.json"),
+            r#"{"version":1,"tiles":[{"key":"test","file":"tile.bin","bounds":[-32,-21,-32,32,0,32],"vertices":4,"indices":6,"cell_metres":1.0}]}"#,
+        )
+        .unwrap();
+        let (sidecar, status) = discover(&root, &meta);
+        assert!(sidecar.is_none());
+        assert!(matches!(status, Status::Stale(_)), "{}", status.note());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn generation_failure_publishes_no_sidecar() {
+        let root = synthetic_profile("failure");
+        std::fs::remove_dir_all(root.join("mesh3d")).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let result = generate(
+            &root,
+            GenerateOptions::default(),
+            &mut |_, _| {},
+            &cancelled,
+        );
+        assert!(result.is_err());
+        assert!(!sidecar_dir(&root).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prototype_defaults_to_desktop_new() {
+        let options = parse_args(&["root".into(), "out".into()]).unwrap();
+        assert_eq!(options.preset, DepthPreset::DesktopNew);
+        assert_eq!(options.resolution, 8192);
+        let reference = parse_args(&[
+            "root".into(),
+            "out".into(),
+            "--preset".into(),
+            "reference".into(),
+        ])
+        .unwrap();
+        assert_eq!(reference.preset, DepthPreset::Reference);
     }
 }

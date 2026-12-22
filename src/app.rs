@@ -163,6 +163,7 @@ pub(crate) struct Unfinished {
     pub(crate) object_renders: bool,
     pub(crate) alien_arches: bool,
     pub(crate) blueprint_fragments: bool,
+    pub(crate) mesh_depth: bool,
     pub(crate) mcp: bool,
 }
 /// Coordinates independent screens and app-wide import/preferences state.
@@ -658,7 +659,8 @@ impl DistributionApp {
         );
     }
     // Refresh independent tabs after import; an already loaded map may require a restart.
-    pub(crate) fn open_setup(&mut self, next: setup::Setup) {
+    pub(crate) fn open_setup(&mut self, mut next: setup::Setup) {
+        next.mesh_depth_feature = self.unfinished.mesh_depth;
         let previous = std::mem::replace(&mut self.setup, next);
         if previous.has_activity() {
             self.background_imports.push(previous);
@@ -1329,6 +1331,21 @@ impl DistributionApp {
                             "Blueprint Fragments",
                         );
                         if ui
+                            .checkbox(&mut self.unfinished.mesh_depth, "Enable Mesh Depth")
+                            .on_hover_text("Show Mesh Depth in Map Options and Import Data. Surface depth is shaded from an imported mesh sidecar instead of the height grid.")
+                            .changed()
+                            && !self.unfinished.mesh_depth
+                        {
+                            // Turning the feature off tears down mesh
+                            // shading immediately; the height grid
+                            // takes over and no controls stay hidden
+                            // while mesh heights are in use.
+                            if let Some(atlas) = &mut self.atlas {
+                                atlas.mesh_depth_enabled = false;
+                                atlas.refresh_mesh_depth();
+                            }
+                        }
+                        if ui
                             .checkbox(&mut self.unfinished.mcp, "AI Control (MCP)")
                             .changed()
                             && !self.unfinished.mcp
@@ -1487,7 +1504,12 @@ impl DistributionApp {
                             }
                             if self.web_map.is_none() {
                                 if ui.button("Start Web Map").clicked() {
-                                    match crate::web_map::Server::start() {
+                                    match crate::web_map::Server::start(
+                                        self.atlas
+                                            .as_ref()
+                                            .map(|atlas| atlas.map_data_root.clone())
+                                            .unwrap_or_else(storage::data_dir),
+                                    ) {
                                         Ok(server) => {
                                             self.debug_status =
                                                 format!("Web map running at {}", server.url());
@@ -1995,6 +2017,10 @@ impl eframe::App for DistributionApp {
         self.poll_imports(ctx);
         self.poll_map_load(ctx);
         self.import_queue_ui(ctx);
+        self.setup.mesh_depth_feature = self.unfinished.mesh_depth;
+        for job in &mut self.background_imports {
+            job.mesh_depth_feature = self.unfinished.mesh_depth;
+        }
         self.data_manager.imports_busy = self.setup.is_running()
             || self.background_imports.iter().any(setup::Setup::is_running)
             || self.map_load_job.is_some();
@@ -2058,6 +2084,8 @@ impl eframe::App for DistributionApp {
             atlas.object_renders_enabled =
                 self.unfinished.object_renders && game_profile::capabilities().object_renders;
             atlas.alien_arches_enabled = self.unfinished.alien_arches;
+            atlas.mesh_depth_enabled = self.unfinished.mesh_depth;
+            atlas.refresh_mesh_depth();
             // Object-render toggles keep their values while the feature
             // is off; consumption sites gate on object_renders_enabled
             // instead of this frame loop clearing independent toggles.
@@ -2108,14 +2136,17 @@ impl eframe::App for DistributionApp {
                 self.saves.ui(ctx);
             }
             AppScreen::GameData => {
-                if let Some(action) =
-                    self.data_manager
-                        .ui(ctx, &storage::data_dir(), self.map_restart)
-                {
+                if let Some(action) = self.data_manager.ui(
+                    ctx,
+                    &storage::data_dir(),
+                    self.map_restart,
+                    self.unfinished.mesh_depth,
+                ) {
                     match action {
                         data_manager::Action::Profile(request) => {
                             let background = request.background;
                             let mut setup = setup::Setup::profile_import(request);
+                            setup.mesh_depth_feature = self.unfinished.mesh_depth;
                             if background && setup.start_saved(ctx) {
                                 self.background_imports.push(setup);
                                 ctx.request_repaint();

@@ -1,9 +1,11 @@
-# Mesh-depth prototype (debug only)
+# Mesh-depth prototype CLI
 
-Prototype branch work, not a shipped feature. It answers one question:
+The in-app feature is documented in `docs/MESH_DEPTH.md`. This CLI
+remains for offline comparison and metrics. It answers one question:
 does rendering surface depth straight from imported Full Mesh geometry
 at 4096/8192/12288/16384 mirror the reference depth map better than
-the 4096 height grid plus the Reference preset?
+the height grid plus a depth preset? The default preset is
+Desktop New; `--preset reference` remains available.
 
 ## Run it
 
@@ -13,7 +15,7 @@ cargo build-fast
 ./target/fast/atlas --mesh-depth-prototype \
   ~/Desktop/atlas-data/data/map-imports/full-1m \
   ~/Desktop/mesh-depth-out \
-  --resolution 8192 --memory-mb 1024 --preset reference
+  --resolution 8192 --memory-mb 1024 --preset desktop-new
 ```
 
 The profile root is the folder containing `metadata.json`,
@@ -49,8 +51,12 @@ is filled from the grid and counted in metrics as
 fraction after the scanline fix would mean missing or holed detail
 tiles, not a shading problem. Floating islands survive because the
 grid surface is itself topmost. The Aurora outline will not appear,
-because that is object rendering. Void biome cells are masked to
-background using the biome grid. No-hit columns are background.
+because that is object rendering. Finite void biome terrain is
+preserved and shaded; Trim Map Edge is an opt-in display mask and
+is not baked in. Earlier prototype
+runs masked void cells to background, so their sidecars are stale
+by format semantics. No-hit columns inside the world are filled
+from the height grid and counted.
 
 Detail-tile boundary vertices are welded before rasterisation,
 using the same deterministic neighbour logic as the 3D viewer:
@@ -74,8 +80,8 @@ reflect geometry rather than percentile sampling.
 
 ## Memory budget
 
-`--memory-mb` accepts 128 to 4096 and is the prototype form of the
-proposed Debug slider (128 MB to 4 GB, plus Auto). It controls:
+`--memory-mb` accepts 128 to 4096, matching the in-app Mesh Depth
+Memory slider (128 MB to 4 GB). There is no Auto setting. It controls:
 
 - Strip height: taller strips mean fewer bin files, less halo
   re-rasterisation and better cache locality.
@@ -120,7 +126,7 @@ Benchmark numbers from `--benchmark` are synthetic (procedural ridge
 mesh, no import IO) and only compare strip/worker behaviour. Real
 timings must come from Maddy's Mac run and its metrics file.
 
-## Import-option design assessment
+## Import sidecar design
 
 - Sidecar format: per-strip zlib of i32 millimetre heights with a
   no-hit sentinel; all-void strips are empty files (sparse void).

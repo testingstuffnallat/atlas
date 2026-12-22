@@ -245,7 +245,10 @@ def _parallel(items, work, progress=None, workers=None):
     return results
 
 
-def clone_unchanged(source, destination, progress=None, exclude=("map-imports",), stats=None):
+PRESERVED_TOP = ("map-imports", "mesh-depth")
+
+
+def clone_unchanged(source, destination, progress=None, exclude=PRESERVED_TOP, stats=None):
     """Link immutable datasets into staging; replacements must unlink before writing.
 
     The manifest is copied because the staging manifest is edited in
@@ -317,8 +320,8 @@ def retained_hashes(cloned, previous, owned, removed=()):
     for relative, size in sorted(cloned.items()):
         if (
             relative == "manifest.json"
-            or relative == "map-imports"
-            or relative.startswith("map-imports/")
+            or relative in PRESERVED_TOP
+            or relative.startswith(tuple(name + "/" for name in PRESERVED_TOP))
             or _owned_match(relative, owned)
             or _owned_match(relative, removed)
         ):
@@ -356,7 +359,7 @@ def staged_hashes(ready, source, previous, progress=None, known=None, retained=N
         seen = {}
         for name in owned:
             name = str(name).strip("/")
-            if not name or name == "manifest.json" or name.startswith("map-imports"):
+            if not name or name == "manifest.json" or name in PRESERVED_TOP or name.startswith(tuple(n + "/" for n in PRESERVED_TOP)):
                 continue
             target = ready / name
             if target.is_dir():
@@ -369,7 +372,7 @@ def staged_hashes(ready, source, previous, progress=None, known=None, retained=N
                 raise ValueError("Import did not generate " + name)
         paths = sorted(seen.items())
     else:
-        _, paths = _walk_files(ready, exclude_top={"map-imports"})
+        _, paths = _walk_files(ready, exclude_top=set(PRESERVED_TOP))
         paths = [(name, size) for name, size in paths if name != "manifest.json"]
     result = dict(retained or {})
     total = sum(size for _, size in paths)
@@ -898,16 +901,24 @@ def activate_tree(ready, output, logger=None, defer=True, backup_root=None):
             background=defer,
             trash_root=backup_dir / ".atlas-trash" if backup_root is not None else None,
         )
-    profiles = output / "map-imports"
+    # Saved map profiles and the legacy mesh-depth sidecar are
+    # derived data outside section ownership: rename them into the
+    # ready tree instead of cloning or hashing them. A sidecar made
+    # stale by a terrain/mesh replacement is detected by its
+    # signatures at load, never silently shaded.
     moved_profiles = False
-    if profiles.is_dir() and not is_link_dir(profiles):
-        if (ready / "map-imports").exists():
-            raise ValueError(
-                "Ready dataset already contains map-imports; refusing to "
-                "discard the saved map profiles"
-            )
-        profiles.replace(ready / "map-imports")
-        moved_profiles = True
+    moved_preserved = []
+    for name in PRESERVED_TOP:
+        preserved = output / name
+        if preserved.is_dir() and not is_link_dir(preserved):
+            if (ready / name).exists():
+                raise ValueError(
+                    f"Ready dataset already contains {name}; refusing to "
+                    "discard the saved derived data"
+                )
+            preserved.replace(ready / name)
+            moved_preserved.append(name)
+            moved_profiles = moved_profiles or name == "map-imports"
     backup = backup_dir / (output.name + ".previous-" + uuid.uuid4().hex[:8])
     had_output = output.exists()
     if had_output:
@@ -917,8 +928,9 @@ def activate_tree(ready, output, logger=None, defer=True, backup_root=None):
     except BaseException:
         if had_output and backup.exists():
             backup.replace(output)
-        if moved_profiles and (ready / "map-imports").exists() and output.exists():
-            (ready / "map-imports").replace(output / "map-imports")
+        for name in moved_preserved:
+            if (ready / name).exists() and output.exists():
+                (ready / name).replace(output / name)
         raise
     deferred = None
     if had_output:

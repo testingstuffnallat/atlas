@@ -379,7 +379,13 @@ impl Manager {
         });
         action
     }
-    pub fn ui(&mut self, ctx: &egui::Context, root: &Path, restart: bool) -> Option<Action> {
+    pub fn ui(
+        &mut self,
+        ctx: &egui::Context,
+        root: &Path,
+        restart: bool,
+        mesh_depth_enabled: bool,
+    ) -> Option<Action> {
         self.refresh_status(ctx, root);
         let mut action = None;
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -470,9 +476,12 @@ impl Manager {
                             true,
                             sections_open,
                             |ui| {
-                                if let Some(request) =
-                                    crate::map_imports::panel(ui, root, self.is_busy())
-                                {
+                                if let Some(request) = crate::map_imports::panel(
+                                    ui,
+                                    root,
+                                    self.is_busy(),
+                                    mesh_depth_enabled,
+                                ) {
                                     action = Some(Action::Profile(request));
                                 }
                             },
@@ -553,7 +562,7 @@ mod tests {
         std::fs::remove_file(root.join("recipes.json")).unwrap();
         for _ in 0..5 {
             let _ = ctx.run(Default::default(), |ctx| {
-                manager.ui(ctx, &root, false);
+                manager.ui(ctx, &root, false, false);
             });
         }
         assert_eq!(manager.cached_status(&root, "recipes"), (1, 2));
@@ -595,7 +604,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    manager.ui(ctx, &root, false);
+                    manager.ui(ctx, &root, false, false);
                 },
             )
         };
@@ -626,7 +635,7 @@ mod tests {
                 ..Default::default()
             },
             |ctx| {
-                assert!(manager.ui(ctx, &root, false).is_none());
+                assert!(manager.ui(ctx, &root, false, false).is_none());
             },
         );
         // Only the primary (Map) group is open by default; the other
@@ -645,10 +654,10 @@ mod tests {
         );
         manager.confirm = Some(("recipes".into(), "Recipes".into()));
         let _ = ctx.run(Default::default(), |ctx| {
-            manager.ui(ctx, &root, false);
+            manager.ui(ctx, &root, false, false);
         });
         let output = ctx.run(Default::default(), |ctx| {
-            manager.ui(ctx, &root, false);
+            manager.ui(ctx, &root, false, false);
         });
         assert!(
             output
@@ -684,7 +693,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    manager.ui(ctx, &root, false);
+                    manager.ui(ctx, &root, false, false);
                 },
             ));
         }

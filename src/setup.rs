@@ -341,6 +341,14 @@ pub struct Setup {
     setup_maps: std::collections::BTreeSet<String>,
     setup_textures: std::collections::BTreeSet<String>,
     setup_sections: std::collections::BTreeSet<String>,
+    /// Settings → Unfinished → Enable Mesh Depth, synced by the app.
+    /// Import Mesh Depth controls are hidden while it is off, the
+    /// same gate as the Map Options toggle.
+    pub(crate) mesh_depth_feature: bool,
+    mesh_depth: bool,
+    mesh_depth_resolution: usize,
+    mesh_depth_memory_mb: usize,
+    warning: Option<String>,
     download: bool,
     running: bool,
     queued: bool,
@@ -373,6 +381,9 @@ pub struct Setup {
 fn saved_selection() -> (
     std::collections::BTreeSet<String>,
     std::collections::BTreeSet<String>,
+    bool,
+    usize,
+    usize,
 ) {
     let valid: std::collections::BTreeSet<String> = crate::map_imports::options()
         .into_iter()
@@ -409,7 +420,18 @@ fn saved_selection() -> (
         {
             textures = maps.clone();
         }
-        return (maps, textures);
+        let mesh_depth = saved["mesh_depth"].as_bool().unwrap_or(false);
+        let resolution = saved["mesh_depth_resolution"]
+            .as_u64()
+            .map(|value| value as usize)
+            .filter(|value| crate::mesh_depth::PRODUCT_RESOLUTIONS.contains(value))
+            .unwrap_or(crate::mesh_depth::DEFAULT_RESOLUTION);
+        let memory = saved["mesh_depth_memory_mb"]
+            .as_u64()
+            .map(|value| value as usize)
+            .unwrap_or(crate::mesh_depth::DEFAULT_MEMORY_MB)
+            .clamp(128, 4096);
+        return (maps, textures, mesh_depth, resolution, memory);
     }
     let capabilities = crate::game_profile::capabilities();
     let default = capabilities.default_map_profile.to_owned();
@@ -420,11 +442,15 @@ fn saved_selection() -> (
         } else {
             Default::default()
         },
+        false,
+        crate::mesh_depth::DEFAULT_RESOLUTION,
+        crate::mesh_depth::DEFAULT_MEMORY_MB,
     )
 }
 impl Setup {
     pub fn new(error: Option<String>) -> Self {
         let (sender, receiver) = mpsc::channel();
+        let selection = saved_selection();
         Self {
             game: std::fs::read(crate::game_profile::state_dir().join("import-path.json"))
                 .ok()
@@ -462,8 +488,13 @@ impl Setup {
             dotnet: String::new(),
             terrain_resolution: 2048,
             terrain_full: !crate::game_profile::capabilities().scanner_terrain,
-            setup_maps: saved_selection().0,
-            setup_textures: saved_selection().1,
+            setup_maps: selection.0,
+            setup_textures: selection.1,
+            mesh_depth_feature: false,
+            mesh_depth: selection.2,
+            mesh_depth_resolution: selection.3,
+            mesh_depth_memory_mb: selection.4,
+            warning: None,
             setup_sections: [
                 "encyclopedia".into(),
                 "crafting".into(),
@@ -546,11 +577,105 @@ impl Setup {
         crate::persistence::save(
             &crate::game_profile::state_dir().join("setup-selection.json"),
             &serde_json::json!({
-                "version": 2,
+                "version": 3,
                 "maps": self.setup_maps,
                 "textures": self.setup_textures,
+                "mesh_depth": self.mesh_depth,
+                "mesh_depth_resolution": self.mesh_depth_resolution,
+                "mesh_depth_memory_mb": self.mesh_depth_memory_mb,
             }),
         );
+    }
+
+    fn mesh_depth_explicit(&self) -> bool {
+        matches!(&self.mode, ImportMode::Profile(request)
+            if request.part == "mesh-depth" && request.action == "generate")
+    }
+    fn mesh_depth_applies(&self) -> bool {
+        match &self.mode {
+            ImportMode::Full => true,
+            ImportMode::Profile(request) => {
+                request.action != "delete"
+                    && matches!(request.part.as_str(), "mesh" | "all" | "mesh-depth")
+            }
+            ImportMode::Section(key) => {
+                matches!(key.as_str(), "terrain" | "mesh3d" | "map" | "all")
+            }
+            _ => false,
+        }
+    }
+    fn mesh_depth_snapshot(&self) -> Option<crate::mesh_depth::GenerateOptions> {
+        (self.mesh_depth_feature
+            && self.mesh_depth_applies()
+            && (self.mesh_depth || self.mesh_depth_explicit()))
+        .then(|| {
+            crate::mesh_depth::GenerateOptions {
+                resolution: self.mesh_depth_resolution,
+                memory_mb: self.mesh_depth_memory_mb,
+            }
+            .sanitized()
+        })
+    }
+    /// Mesh Depth Map opt-in, resolution and memory budget. Shown
+    /// only while Enable Mesh Depth is on, in Full setup, map
+    /// profile imports, map section imports and explicit
+    /// generation for an existing import.
+    fn mesh_depth_controls(&mut self, ui: &mut egui::Ui) {
+        if !self.mesh_depth_feature || !self.mesh_depth_applies() {
+            return;
+        }
+        ui.separator();
+        ui.strong("Mesh Depth");
+        let explicit = self.mesh_depth_explicit();
+        if !explicit
+            && ui
+                .checkbox(&mut self.mesh_depth, "Mesh Depth Map")
+                .on_hover_text("After the map import, generate a surface depth sidecar from the imported mesh. Failure warns and leaves the map import complete.")
+                .changed()
+        {
+            self.save_selection();
+        }
+        if self.mesh_depth || explicit {
+            let mut changed = false;
+            crate::ui_polish::labelled_combo_box(
+                ui,
+                "Mesh Depth Resolution",
+                format!(
+                    "{} × {}",
+                    self.mesh_depth_resolution, self.mesh_depth_resolution
+                ),
+                |ui| {
+                    for resolution in crate::mesh_depth::PRODUCT_RESOLUTIONS {
+                        changed |= ui
+                            .selectable_value(
+                                &mut self.mesh_depth_resolution,
+                                resolution,
+                                format!("{resolution} × {resolution}"),
+                            )
+                            .changed();
+                    }
+                },
+            );
+            changed |= crate::ui_polish::slider(
+                ui,
+                egui::Slider::new(&mut self.mesh_depth_memory_mb, 128..=4096)
+                    .step_by(128.0)
+                    .text("Mesh Depth Memory")
+                    .suffix(" MB"),
+                "Mesh Depth Memory",
+                "4096 MB",
+            )
+            .changed();
+            if changed {
+                self.save_selection();
+            }
+            let (bytes, seconds) = crate::estimates::mesh_depth(self.mesh_depth_resolution);
+            ui.weak(format!(
+                "Surface only, stored in the chosen Atlas data folder. {} A smaller memory budget uses smaller strips and fewer workers, never lower quality. Temporary triangle bins also use disk during generation and are deleted afterwards.",
+                crate::estimates::range(bytes, seconds)
+            ));
+            ui.weak("Fresh shading uses Desktop New. Saved depth settings, including Reference, are preserved and shade the mesh as saved. Finite void terrain is kept; Trim Map Edge remains the opt-in mask.");
+        }
     }
     pub fn start_saved(&mut self, ctx: &egui::Context) -> bool {
         self.start(ctx);
@@ -566,7 +691,8 @@ impl Setup {
         }
         let deletion =
             matches!(&self.mode, ImportMode::Profile(request) if request.action == "delete");
-        let game = if deletion {
+        let explicit_mesh_depth = self.mesh_depth_explicit();
+        let game = if deletion || explicit_mesh_depth {
             Ok(PathBuf::new())
         } else {
             normalize_game(Path::new(&self.game))
@@ -574,21 +700,14 @@ impl Setup {
         match game {
             Err(error) => self.error = Some(error),
             Ok(game) => {
-                if !deletion {
+                if !deletion && !explicit_mesh_depth {
                     crate::persistence::save(
                         &crate::game_profile::state_dir().join("import-path.json"),
                         &self.game,
                     );
-                    if matches!(self.mode, ImportMode::Full) {
-                        crate::persistence::save(
-                            &crate::game_profile::state_dir().join("setup-selection.json"),
-                            &serde_json::json!({
-                                "version": 2,
-                                "maps": self.setup_maps,
-                                "textures": self.setup_textures,
-                            }),
-                        );
-                    }
+                }
+                if matches!(self.mode, ImportMode::Full) || explicit_mesh_depth {
+                    self.save_selection();
                 }
                 self.running = true;
                 self.queued = true;
@@ -600,6 +719,7 @@ impl Setup {
                     NEXT.fetch_add(1, Ordering::Relaxed)
                 ));
                 self.error = None;
+                self.warning = None;
                 self.logs.clear();
                 self.log_file_current = false;
                 self.log_lines_total = 0;
@@ -624,6 +744,7 @@ impl Setup {
                         .join("import-work")
                         .join(crate::game_profile::active().id()),
                     mode: self.mode.clone(),
+                    mesh_depth: self.mesh_depth_snapshot(),
                     cancel_file: self.cancel_file.clone(),
                     log_file: self.log_file.clone(),
                 };
@@ -700,6 +821,7 @@ impl Setup {
                     self.progress = value.clamp(0., 1.);
                 }
                 Message::Log(line) => self.push(line),
+                Message::Warning(message) => self.warning = Some(message),
                 Message::Folder(path) => {
                     self.picking = false;
                     if let Some(path) = path {
@@ -720,6 +842,16 @@ impl Setup {
         }
     }
     fn estimate(&self) -> (f64, f64) {
+        if self.mesh_depth_explicit() {
+            let count = match &self.mode {
+                ImportMode::Profile(request) if request.id == "all" => {
+                    crate::map_imports::options().len()
+                }
+                _ => 1,
+            };
+            let (bytes, seconds) = crate::estimates::mesh_depth(self.mesh_depth_resolution);
+            return (bytes * count as f64, seconds * count as f64);
+        }
         let options = crate::map_imports::options();
         let mut result = (0., 0.);
         let mut add = |estimate: (f64, f64)| {
@@ -766,6 +898,18 @@ impl Setup {
             ImportMode::Crafting => add(crate::estimates::section("crafting")),
             ImportMode::Events => add(crate::estimates::section("event-entries")),
         }
+        if self.mesh_depth_snapshot().is_some() {
+            let count = match &self.mode {
+                ImportMode::Full => self.setup_maps.len(),
+                ImportMode::Profile(request) if request.id == "all" => {
+                    crate::map_imports::options().len()
+                }
+                _ => 1,
+            };
+            let (bytes, seconds) = crate::estimates::mesh_depth(self.mesh_depth_resolution);
+            result.0 += bytes * count as f64;
+            result.1 += seconds * count as f64;
+        }
         result
     }
     pub fn has_activity(&self) -> bool {
@@ -779,7 +923,11 @@ impl Setup {
                     .find(|o| o.id == request.id)
                     .map(|o| o.label)
                     .unwrap_or_else(|| "All map imports".into());
-                format!("{name}, {}, {}", request.part, request.action)
+                if request.part == "mesh-depth" {
+                    format!("{name}, Mesh Depth, Generate")
+                } else {
+                    format!("{name}, {}, {}", request.part, request.action)
+                }
             }
             ImportMode::Section(key) => crate::data_manager::parts()
                 .into_iter()
@@ -1012,6 +1160,9 @@ impl Setup {
         } else if self.ready {
             ui.label("Import complete.");
         }
+        if let Some(warning) = &self.warning {
+            ui.colored_label(egui::Color32::LIGHT_YELLOW, warning);
+        }
         ui.separator();
         self.overall_progress_ui(ui);
         ui.add_space(4.);
@@ -1125,8 +1276,13 @@ impl Setup {
                 ui.label(self.mode.description());
                 ui.label("Atlas builds its maps from your installed game. No game data is included in the download.");
                 ui.separator();
-                ui.label(format!("{} installation", crate::game_profile::active().label()));
+                if !self.mesh_depth_explicit() {
+                    ui.label(format!("{} installation", crate::game_profile::active().label()));
+                } else {
+                    ui.label("Generate a Mesh Depth sidecar from the already imported mesh. No game folder or reimport is needed.");
+                }
                 ui.add_enabled_ui(!self.running, |ui| {
+                    if !self.mesh_depth_explicit() {
                     ui.horizontal(|ui| {
                         let reserved = crate::ui_polish::button_width(ui, "Choose game folder…")
                             + ui.spacing().item_spacing.x;
@@ -1141,6 +1297,7 @@ impl Setup {
                             thread::spawn(move || {let _=tx.send(Message::Folder(crate::dialogs::pick(crate::dialogs::Kind::GameFolder).ok().flatten()));ctx.request_repaint();});
                         }
                     });
+                    }
                     if matches!(self.mode, ImportMode::Full) {
                         ui.separator(); ui.strong("Maps");
                         ui.weak("Select one or more map types. Choosing Textures also selects its mesh.");
@@ -1173,6 +1330,7 @@ impl Setup {
                                 ui.weak(crate::estimates::range(bytes, time));
                             }
                         }
+                        self.mesh_depth_controls(ui);
                         ui.separator(); ui.strong("Other Data");
                         for (key, label) in [("encyclopedia", "Encyclopedia entries, images and details"),
                             ("crafting", "Crafting recipes and icons"), ("base-planner", "Base Planning catalogue, rules and models"), ("planning", "Blueprint, scanner, temperature and fuel rules"), ("fragment-models", "Fragment models and textures"), ("field-guide", "Farming, food and resource renewal"), ("aurora-models", "Aurora models and textures"), ("base-models", "Alien and Degasi base models"), ("object-models", "Wreck, lifepod and static prop models"), ("event-entries", "Events and radio message entries"), ("audio", "Event/radio audio and music")] {
@@ -1215,6 +1373,10 @@ impl Setup {
                             ui.weak("Build an optimised 3D viewing mesh.");
                         }
                     }
+                    if !matches!(self.mode, ImportMode::Full) {
+                        self.mesh_depth_controls(ui);
+                    }
+                    if !self.mesh_depth_explicit() {
                     ui.checkbox(&mut self.download, concat!(
                         "Download missing extraction tools and prepare a private Python environment (first time: about ",
                         // AssetStudio + .NET runtime + Python, exact sizes in
@@ -1244,8 +1406,10 @@ impl Setup {
                         crate::ui_polish::labelled_path_field(ui, ".NET executable", label_width, &mut self.dotnet);
                         ui.label(egui::RichText::new("ILSpy's desktop app and MCP server are not required. The importer uses an assembly-reading helper locally.").small().weak());
                     });
+                    }
                     let action = match &self.mode {
                         ImportMode::Profile(request) if request.action == "delete" => "Delete selected map data",
+                        ImportMode::Profile(request) if request.part == "mesh-depth" => "Generate Mesh Depth",
                         ImportMode::Profile(_) => "Start selected map import",
                         _ => "Import Data",
                     };
@@ -1258,12 +1422,14 @@ impl Setup {
                                 "mesh" => "3D mesh",
                                 "textures" => "Textures",
                                 "all" => "Mesh and textures",
+                                "mesh-depth" => "Mesh Depth",
                                 other => other,
                             },
                             match request.action.as_str() {
                                 "import" => "Import",
                                 "reimport" => "Reimport",
                                 "delete" => "Delete",
+                                "generate" => "Generate",
                                 other => other,
                             }
                         ));
@@ -1334,6 +1500,75 @@ mod tests {
             assert!(!setup.terrain_full);
             assert_eq!(setup.terrain_resolution, 2048);
         }
+    }
+
+    #[test]
+    fn mesh_depth_import_controls_are_gated_and_default_to_8192() {
+        let render = |setup: &mut Setup| {
+            let ctx = egui::Context::default();
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1450.0, 2400.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| setup.ui(ctx),
+            );
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut setup = Setup::new(None);
+        setup.mesh_depth = false;
+        setup.mesh_depth_resolution = crate::mesh_depth::DEFAULT_RESOLUTION;
+        setup.mesh_depth_memory_mb = crate::mesh_depth::DEFAULT_MEMORY_MB;
+        // Feature off: no import controls and no generation snapshot,
+        // even if the opt-in was saved earlier.
+        setup.mesh_depth_feature = false;
+        setup.mesh_depth = true;
+        assert!(
+            !render(&mut setup)
+                .iter()
+                .any(|label| label == "Mesh Depth Map")
+        );
+        assert!(setup.mesh_depth_snapshot().is_none());
+        // Feature on: opt-in visible, defaults 8192 and 1024 MB.
+        setup.mesh_depth_feature = true;
+        setup.mesh_depth = false;
+        assert!(
+            render(&mut setup)
+                .iter()
+                .any(|label| label == "Mesh Depth Map")
+        );
+        assert!(setup.mesh_depth_snapshot().is_none());
+        setup.mesh_depth = true;
+        let snapshot = setup.mesh_depth_snapshot().unwrap();
+        assert_eq!(snapshot.resolution, 8192);
+        assert_eq!(snapshot.memory_mb, 1024);
+        // Explicit generation for an existing import needs no game
+        // folder and estimates only the sidecar.
+        let mut explicit = Setup::profile_import(crate::map_imports::Request {
+            background: false,
+            id: "full-1m".into(),
+            part: "mesh-depth".into(),
+            action: "generate".into(),
+        });
+        explicit.mesh_depth_feature = true;
+        explicit.mesh_depth = false;
+        explicit.mesh_depth_resolution = 4096;
+        assert!(explicit.mesh_depth_snapshot().is_some());
+        assert!(explicit.label().contains("Mesh Depth, Generate"));
+        let labels = render(&mut explicit);
+        assert!(labels.iter().any(|label| label == "Generate Mesh Depth"));
+        assert!(!labels.iter().any(|label| label == "Choose game folder…"));
+        assert_eq!(explicit.estimate(), crate::estimates::mesh_depth(4096));
     }
     #[test]
     fn map_import_delete_waits_for_explicit_confirmation() {
@@ -1674,6 +1909,7 @@ pub fn local_python() -> String {
 /// Friendly label for an extraction script in the step list.
 fn step_label(name: &str) -> String {
     let label = match name {
+        "mesh-depth" => "Mesh Depth",
         "finalise" => "Finalising and publishing data",
         "extract_world.py" => "World objects",
         "extract_cave_batches.py" => "Caves",

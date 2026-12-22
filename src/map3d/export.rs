@@ -40,6 +40,12 @@ pub(super) struct Options {
     /// percentile and void controls cannot affect a mesh export
     /// equally and are retained here for the frozen record.
     depth_params: maps::DepthParams,
+    /// Mesh Depth height source, frozen with its sidecar identity
+    /// when queued. The worker revalidates the signature and fails
+    /// rather than silently shading a different source.
+    mesh_depth: bool,
+    mesh_depth_key: String,
+    mesh_depth_resolution: usize,
     exploded: bool,
     fast_png: bool,
     /// Render in smaller sections so completed parts appear in the
@@ -262,6 +268,9 @@ impl Default for Options {
             smooth_edges: true,
             depth: true,
             depth_params: maps::DepthParams::default(),
+            mesh_depth: false,
+            mesh_depth_key: String::new(),
+            mesh_depth_resolution: 0,
             exploded: true,
             fast_png: true,
             small_sections: false,
@@ -289,7 +298,17 @@ impl Options {
     /// Copy with every object-render option cleared, for freezing a
     /// configuration while object renders are disabled. The dialog's
     /// own options keep their values for when the feature returns.
-    fn gated(mut self, object_renders_enabled: bool, capabilities: crate::Capabilities) -> Self {
+    fn gated(
+        mut self,
+        object_renders_enabled: bool,
+        capabilities: crate::Capabilities,
+        mesh_depth_enabled: bool,
+    ) -> Self {
+        if !mesh_depth_enabled {
+            self.mesh_depth = false;
+            self.mesh_depth_key.clear();
+            self.mesh_depth_resolution = 0;
+        }
         // Game-specific features never freeze into a configuration for
         // a game that does not have them, even if dialog state carried
         // over from the other game.
@@ -789,6 +808,8 @@ pub fn run_export_worker(path: Option<PathBuf>) -> eframe::Result {
             atlas.only_current_layer = config.options.only_current_layer;
             atlas.render_floating_island = config.options.floating_island;
             atlas.trim_map_edge = config.options.trim_map_edge;
+            atlas.mesh_depth_enabled = config.options.mesh_depth;
+            atlas.mesh_depth_use = config.options.mesh_depth;
             atlas.set_smooth_edges(&cc.egui_ctx, config.options.smooth_edges);
             atlas.update_floating_island_bounds();
             atlas.update_floating_island_depth(&cc.egui_ctx);
@@ -1401,6 +1422,37 @@ impl Drop for WriterThread {
     }
 }
 
+/// Replace GPU terrain colour with Mesh Depth shading where both
+/// have terrain. `pixels` is GL row order (bottom row first);
+/// `shaded` is north-up. GPU alpha, background, Trim Map Edge
+/// discard and no-hit terrain are preserved; Aurora, bases, grid
+/// and borders decorate afterwards as object rendering.
+fn apply_mesh_depth(
+    pixels: &mut [u8],
+    width: usize,
+    height: usize,
+    shaded: &[eframe::egui::Color32],
+) {
+    if pixels.len() != width * height * 4 || shaded.len() != width * height {
+        return;
+    }
+    for top in 0..height {
+        for x in 0..width {
+            let colour = shaded[top * width + x];
+            if colour.a() == 0 {
+                continue;
+            }
+            let index = ((height - 1 - top) * width + x) * 4;
+            if pixels[index + 3] == 0 {
+                continue;
+            }
+            pixels[index] = colour.r();
+            pixels[index + 1] = colour.g();
+            pixels[index + 2] = colour.b();
+        }
+    }
+}
+
 pub(super) struct Job {
     destination: PathBuf,
     temporary: PathBuf,
@@ -1423,6 +1475,7 @@ pub(super) struct Job {
     matrix: [f32; 16],
     options: Options,
     projection: Option<crate::aurora::Projection>,
+    mesh_sidecar: Option<std::sync::Arc<crate::mesh_depth::Sidecar>>,
     bases: Vec<(crate::structures::Record, Option<crate::aurora::Projection>)>,
 }
 impl Drop for Job {
@@ -1472,7 +1525,22 @@ impl Viewer {
                 && atlas.render_floating_island,
             trim_map_edge: atlas.trim_map_edge,
             smooth_edges: atlas.smooth_edges,
-            texture: atlas.terrain_colours,
+            texture: atlas.terrain_colours && !atlas.mesh_depth_effective(),
+            mesh_depth: atlas.mesh_depth_effective(),
+            mesh_depth_key: if atlas.map_data_root == self.root {
+                atlas
+                    .mesh_sidecar
+                    .as_ref()
+                    .map(|sidecar| sidecar.cache_key())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            },
+            mesh_depth_resolution: atlas
+                .mesh_sidecar
+                .as_ref()
+                .map(|sidecar| sidecar.resolution())
+                .unwrap_or(0),
             sampling_scale: self.export_options.sampling_scale,
             small_sections: self.small_export_sections,
             full_preview: self.export_view_debug == crate::debug::ExportPreviewDebug::Full,
@@ -1560,7 +1628,20 @@ impl Viewer {
                     ui.horizontal_wrapped(|ui| {
                         ui.checkbox(&mut self.export_options.biome, "Biome Map");
                         ui.checkbox(&mut self.export_options.depth, "Depth Map");
-                        ui.checkbox(&mut self.export_options.texture, "Terrain Textures");
+                        if atlas.mesh_depth_enabled {
+                            if ui.checkbox(&mut self.export_options.mesh_depth, "Mesh Depth")
+                                .on_hover_text("Shade surface depth from the Mesh Depth sidecar with the frozen depth settings. Surface only; Terrain Textures cannot combine with it.")
+                                .changed()
+                                && self.export_options.mesh_depth
+                            {
+                                self.export_options.texture = false;
+                            }
+                        }
+                        if ui.checkbox(&mut self.export_options.texture, "Terrain Textures").changed()
+                            && self.export_options.texture
+                        {
+                            self.export_options.mesh_depth = false;
+                        }
                         ui.checkbox(&mut self.export_options.smooth_edges, "Smooth Edges")
                             .on_hover_text("Smooth crater, world and biome edges instead of raster stair-steps. Also smooths the Trim Map Edge cut.");
                         ui.checkbox(&mut self.export_options.trim_map_edge, "Trim Map Edge")
@@ -1573,6 +1654,21 @@ impl Viewer {
                             "Only Display Objects in Current Layer",
                         );
                     });
+                    if atlas.mesh_depth_enabled && self.export_options.mesh_depth {
+                        let selected = statuses
+                            .iter()
+                            .find(|s| s.id == self.export_options.profile);
+                        ui.weak(match selected {
+                            Some(status) if status.mesh_depth_ready => format!(
+                                "Mesh Depth sidecar {} × {} for the selected map. Source and depth settings freeze when queued.",
+                                status.mesh_depth_resolution, status.mesh_depth_resolution
+                            ),
+                            _ => "No Mesh Depth sidecar for the selected map. Generate one in Import Data, Map Imports, Mesh Depth; export will not silently use the height grid.".into(),
+                        });
+                        if atlas.layer != MapLayer::Surface || !self.export_options.depth {
+                            ui.weak("Mesh Depth is surface Depth Map shading only.");
+                        }
+                    }
                     ui.horizontal_wrapped(|ui| {
                         ui.checkbox(&mut self.export_options.grid, "Gridlines (100 m)")
                             .on_hover_text("Fixed 100 m lines in the exported image, whatever spacing the map Grid is showing.");
@@ -1804,7 +1900,55 @@ impl Viewer {
             {
                 path = parent.join(name);
             }
-            state = if path.exists() {
+            // Freeze the Mesh Depth source at queue time. A missing
+            // or stale sidecar is a clear message, never a silent
+            // height-grid export.
+            let mesh_depth_error = if self.export_options.mesh_depth {
+                if !atlas.mesh_depth_enabled {
+                    Some("Enable Mesh Depth in Settings, Unfinished first.".to_owned())
+                } else if atlas.layer != MapLayer::Surface || !self.export_options.depth {
+                    Some("Mesh Depth export needs the Surface layer with Depth Map on.".into())
+                } else if atlas.meta.capabilities().floating_island
+                    && !self.export_options.floating_island
+                {
+                    Some("Mesh Depth contains the floating island, so Render Floating Island must be on.".into())
+                } else if self.export_options.texture {
+                    Some("Mesh Depth cannot combine with Terrain Textures.".into())
+                } else {
+                    match std::fs::read(export_root.join("metadata.json"))
+                        .ok()
+                        .filter(|bytes| bytes.len() <= 64 * 1024 * 1024)
+                        .and_then(|bytes| {
+                            serde_json::from_slice::<Metadata>(&bytes).ok()
+                        }) {
+                        Some(meta) => {
+                            let (sidecar, status) =
+                                crate::mesh_depth::discover(&export_root, &meta);
+                            match sidecar {
+                                Some(sidecar) => {
+                                    self.export_options.mesh_depth_key =
+                                        sidecar.cache_key();
+                                    self.export_options.mesh_depth_resolution =
+                                        sidecar.resolution();
+                                    None
+                                }
+                                None => Some(status.note()),
+                            }
+                        }
+                        None => Some(
+                            "The selected map metadata is unreadable, so Mesh Depth cannot be validated."
+                                .into(),
+                        ),
+                    }
+                }
+            } else {
+                self.export_options.mesh_depth_key.clear();
+                self.export_options.mesh_depth_resolution = 0;
+                None
+            };
+            state = if let Some(error) = mesh_depth_error {
+                ExportState::Message(error)
+            } else if path.exists() {
                 ExportState::Message(
                     "That file already exists. Choose a different filename.".into(),
                 )
@@ -1835,10 +1979,11 @@ impl Viewer {
                     height: atlas.cave_height,
                     biome: self.export_options.biome,
                     depth: self.export_options.depth,
-                    options: self
-                        .export_options
-                        .clone()
-                        .gated(atlas.object_renders_enabled, atlas.meta.capabilities()),
+                    options: self.export_options.clone().gated(
+                        atlas.object_renders_enabled,
+                        atlas.meta.capabilities(),
+                        atlas.mesh_depth_enabled,
+                    ),
                 });
                 ctx.request_repaint();
                 return false;
@@ -2071,6 +2216,33 @@ impl Job {
                 }
             }
         }
+        let mesh_sidecar = if options.mesh_depth {
+            if atlas.layer != MapLayer::Surface || !options.depth || options.texture {
+                return Err(
+                    "Mesh Depth export needs the Surface layer, Depth Map on and Terrain Textures off."
+                        .into(),
+                );
+            }
+            if atlas.meta.capabilities().floating_island && !options.floating_island {
+                return Err(
+                    "Mesh Depth contains the floating island, so Render Floating Island must be on."
+                        .into(),
+                );
+            }
+            let (sidecar, status) = crate::mesh_depth::discover(root, &atlas.meta);
+            let sidecar = sidecar.ok_or_else(|| status.note())?;
+            if sidecar.cache_key() != options.mesh_depth_key
+                || sidecar.resolution() != options.mesh_depth_resolution
+            {
+                return Err(
+                    "Mesh Depth sidecar changed after this export was queued; queue it again."
+                        .into(),
+                );
+            }
+            Some(sidecar)
+        } else {
+            None
+        };
         let materials = if options.texture && !index.tiles.is_empty() {
             terrain_colours::TileMaterials::open(root)?
         } else {
@@ -2128,6 +2300,7 @@ impl Job {
             matrix: [0.; 16],
             options,
             projection,
+            mesh_sidecar,
             bases,
         })
     }
@@ -2572,6 +2745,24 @@ impl Job {
         for tile in gpu.export_retired.drain(..) {
             tile.destroy(gl);
         }
+        if let Some(sidecar) = &self.mesh_sidecar {
+            let surface = &atlas.maps[MapLayer::Surface.index()];
+            let shaded = crate::mesh_depth::shade_block(
+                sidecar,
+                &crate::mesh_depth::ShadeRequest {
+                    meta: &atlas.meta,
+                    surface_heights: &surface.heights,
+                    regions: &surface.regions,
+                    names: &atlas.meta.biomes,
+                    params: self.options.depth_params,
+                    neutral: !self.options.biome || self.options.depth_params.neutral,
+                    output_side: self.size,
+                    rect: [self.x, self.y, self.width, self.height],
+                    background_alpha: true,
+                },
+            )?;
+            apply_mesh_depth(&mut pixels, self.width, self.height, &shaded);
+        }
         self.decorate(&mut pixels, atlas);
         paint_preview(
             &mut self.preview_pixels,
@@ -2731,6 +2922,46 @@ mod tests {
             Options::default().depth_params,
             maps::DepthPreset::DesktopNew.params()
         );
+        assert!(!defaults.mesh_depth && defaults.mesh_depth_key.is_empty());
+        // Frozen Mesh Depth source and params survive the queue
+        // configuration round trip unchanged.
+        let frozen = Options {
+            mesh_depth: true,
+            mesh_depth_key: "mesh-depth-v1-8192-abc-def".into(),
+            mesh_depth_resolution: 8192,
+            depth_params: maps::DepthPreset::Reference.params(),
+            ..Default::default()
+        };
+        let restored: Options =
+            serde_json::from_slice(&serde_json::to_vec(&frozen).unwrap()).unwrap();
+        assert!(restored.mesh_depth);
+        assert_eq!(restored.mesh_depth_key, "mesh-depth-v1-8192-abc-def");
+        assert_eq!(restored.mesh_depth_resolution, 8192);
+        assert_eq!(restored.depth_params.preset(), maps::DepthPreset::Reference);
+        // Feature off gates Mesh Depth out of a frozen configuration.
+        let gated = frozen.gated(true, crate::Game::Subnautica.capabilities(), false);
+        assert!(!gated.mesh_depth && gated.mesh_depth_key.is_empty());
+    }
+    #[test]
+    fn mesh_depth_composite_preserves_alpha_and_background() {
+        // 2x2 GL pixels, bottom row first.
+        let mut pixels = vec![
+            10, 10, 10, 255, // bottom-left terrain
+            20, 20, 20, 0, // bottom-right background
+            30, 30, 30, 255, // top-left terrain
+            40, 40, 40, 255, // top-right, sidecar no-hit
+        ];
+        let shaded = vec![
+            eframe::egui::Color32::from_rgb(1, 2, 3), // north-west
+            eframe::egui::Color32::TRANSPARENT,       // north-east no-hit
+            eframe::egui::Color32::from_rgb(4, 5, 6), // south-west
+            eframe::egui::Color32::from_rgb(7, 8, 9), // south-east
+        ];
+        apply_mesh_depth(&mut pixels, 2, 2, &shaded);
+        assert_eq!(&pixels[0..4], &[4, 5, 6, 255]);
+        assert_eq!(&pixels[4..8], &[20, 20, 20, 0]);
+        assert_eq!(&pixels[8..12], &[1, 2, 3, 255]);
+        assert_eq!(&pixels[12..16], &[40, 40, 40, 255]);
     }
     #[test]
     fn object_render_options_gate_without_losing_dialog_state() {
@@ -2745,7 +2976,7 @@ mod tests {
         assert!(options.object_renders());
         let gated = options
             .clone()
-            .gated(false, crate::Game::Subnautica.capabilities());
+            .gated(false, crate::Game::Subnautica.capabilities(), true);
         assert!(!gated.object_renders());
         // Non-render options survive gating, and the dialog's own
         // options are untouched for when the feature is re-enabled.
@@ -2753,7 +2984,7 @@ mod tests {
         assert!(
             options
                 .clone()
-                .gated(true, crate::Game::Subnautica.capabilities())
+                .gated(true, crate::Game::Subnautica.capabilities(), true)
                 .object_renders()
         );
         assert!(!Options::default().object_renders());
@@ -3010,9 +3241,9 @@ mod tests {
         };
         let bz = options
             .clone()
-            .gated(true, crate::Game::BelowZero.capabilities());
+            .gated(true, crate::Game::BelowZero.capabilities(), true);
         assert!(!bz.floating_island && !bz.aurora && !bz.model && !bz.exploded);
-        let sn = options.gated(true, crate::Game::Subnautica.capabilities());
+        let sn = options.gated(true, crate::Game::Subnautica.capabilities(), true);
         assert!(sn.floating_island && sn.aurora && sn.model && sn.exploded);
     }
 }

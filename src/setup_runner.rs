@@ -21,6 +21,9 @@ pub(super) enum Message {
     ProgressUnknown,
     Scripts(serde_json::Value),
     Folder(Option<String>),
+    /// Map import published but a derived step (Mesh Depth) failed
+    /// or was cancelled. The import still counts as complete.
+    Warning(String),
     Finished(Result<(), String>),
 }
 #[derive(Clone, Default)]
@@ -91,6 +94,11 @@ pub(super) struct ImportOptions {
     pub(super) data: PathBuf,
     pub(super) scratch: PathBuf,
     pub(super) mode: ImportMode,
+    /// Mesh Depth generation snapshot: `Some` only when the
+    /// Unfinished feature is enabled and the import opted in (or
+    /// explicitly asked to generate). Changing settings mid-queue
+    /// cannot affect a queued job.
+    pub(super) mesh_depth: Option<crate::mesh_depth::GenerateOptions>,
     pub(super) cancel_file: PathBuf,
     pub(super) log_file: PathBuf,
 }
@@ -667,6 +675,17 @@ fn run_import_inner(
     if cancel.exists() {
         return Err("Import cancelled.".into());
     }
+    // Explicit Mesh Depth generation uses the already imported
+    // mesh: no game folder, bootstrap or Python importer.
+    if let ImportMode::Profile(request) = &options.mode
+        && request.part == "mesh-depth"
+        && request.action == "generate"
+    {
+        let generate = options
+            .mesh_depth
+            .ok_or("Enable Mesh Depth in Settings, Unfinished first.")?;
+        return generate_mesh_depth(&options, generate, true, tx, cancelled, started, log);
+    }
     let bootstrap = options.root.join("distribution/bootstrap_tools.py");
     let importer = options.root.join("importer/import_game.py");
     let script_ok = |path: &Path| {
@@ -753,7 +772,7 @@ fn run_import_inner(
         .arg("--terrain-resolution")
         .arg(options.terrain_resolution.to_string())
         .arg("--game")
-        .arg(options.game)
+        .arg(&options.game)
         .arg("--output")
         .arg(options.data.clone())
         .arg("--scratch")
@@ -804,8 +823,213 @@ fn run_import_inner(
     if !options.data.join("manifest.json").is_file() {
         return Err("The importer finished without publishing a complete data manifest.".into());
     }
+    // The map import has published. Mesh Depth generation runs in
+    // the same queue job so completion reloads see the sidecar,
+    // and its failure warns instead of failing the import.
+    if let Some(generate) = options.mesh_depth {
+        generate_mesh_depth(&options, generate, false, tx, cancelled, started, log)?;
+    }
     Ok(())
 }
+
+fn mesh_depth_targets(options: &ImportOptions) -> Vec<(String, PathBuf)> {
+    let profile = |id: &str| {
+        (
+            id.to_owned(),
+            crate::map_imports::root_for(&options.data, id),
+        )
+    };
+    match &options.mode {
+        ImportMode::Full => crate::map_imports::options()
+            .into_iter()
+            .filter(|option| options.setup_maps.contains(&option.id))
+            .map(|option| profile(&option.id))
+            .collect(),
+        ImportMode::Profile(request) => {
+            if request.action == "delete"
+                || !matches!(request.part.as_str(), "mesh" | "all" | "mesh-depth")
+            {
+                return Vec::new();
+            }
+            if request.id == "all" {
+                crate::map_imports::options()
+                    .into_iter()
+                    .map(|option| profile(&option.id))
+                    .collect()
+            } else {
+                vec![profile(&request.id)]
+            }
+        }
+        ImportMode::Section(key)
+            if matches!(key.as_str(), "terrain" | "mesh3d" | "map" | "all") =>
+        {
+            vec![("legacy".into(), options.data.clone())]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// A current sidecar at the requested resolution needs no work.
+/// Explicit generation always regenerates.
+fn mesh_depth_current(root: &Path, resolution: usize) -> bool {
+    let Ok(bytes) = std::fs::read(root.join("metadata.json")) else {
+        return false;
+    };
+    if bytes.len() > 64 * 1024 * 1024 {
+        return false;
+    }
+    let Ok(meta) = serde_json::from_slice::<atlas_core::Metadata>(&bytes) else {
+        return false;
+    };
+    let (sidecar, status) = crate::mesh_depth::discover(root, &meta);
+    status.is_available() && sidecar.is_some_and(|sidecar| sidecar.resolution() == resolution)
+}
+
+/// Keep `profile.json` size accounting honest after generation:
+/// the sidecar is classified separately from mesh and textures.
+fn update_profile_record(root: &Path, manifest: &crate::mesh_depth::Manifest) {
+    let path = root.join("profile.json");
+    let Ok(bytes) = std::fs::read(&path) else {
+        return;
+    };
+    let Ok(mut doc) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return;
+    };
+    let previous = doc["mesh_depth_bytes"].as_u64().unwrap_or(0);
+    let total = doc["bytes"].as_u64().unwrap_or(0);
+    doc["bytes"] = (total.saturating_sub(previous) + manifest.compressed_bytes).into();
+    doc["mesh_depth_ready"] = true.into();
+    doc["mesh_depth_bytes"] = manifest.compressed_bytes.into();
+    doc["mesh_depth_resolution"] = manifest.resolution.into();
+    let _ = crate::persistence::write_json(&path, &doc);
+}
+
+/// Generate sidecars for every target. With `explicit`, failure is
+/// the operation's failure. After a map import, failure only warns:
+/// the map data is already published and must not be reported as a
+/// failed import.
+#[allow(clippy::too_many_arguments)]
+fn generate_mesh_depth(
+    options: &ImportOptions,
+    generate: crate::mesh_depth::GenerateOptions,
+    explicit: bool,
+    tx: &mpsc::Sender<Message>,
+    cancelled: &Arc<AtomicBool>,
+    started: std::time::Instant,
+    log: &mut LogFile,
+) -> Result<(), String> {
+    let targets = mesh_depth_targets(options);
+    if targets.is_empty() {
+        return if explicit {
+            Err("No map import selected for Mesh Depth generation.".into())
+        } else {
+            Ok(())
+        };
+    }
+    let total = targets.len() as f32;
+    let mut failures = Vec::new();
+    for (index, (id, root)) in targets.iter().enumerate() {
+        if !explicit && mesh_depth_current(root, generate.resolution) {
+            send_log(
+                tx,
+                log,
+                format!(
+                    "{} Mesh Depth: {id} sidecar already current at {}.",
+                    format_elapsed(started.elapsed()),
+                    generate.resolution
+                ),
+            );
+            continue;
+        }
+        send_log(
+            tx,
+            log,
+            format!(
+                "{} Mesh Depth: generating {id} sidecar at {} × {}, memory budget {} MB. Fresh shading uses Desktop New; saved depth settings are preserved.",
+                format_elapsed(started.elapsed()),
+                generate.resolution,
+                generate.resolution,
+                generate.memory_mb
+            ),
+        );
+        let _ = tx.send(Message::Scripts(serde_json::json!({
+            "script_progress": 0.95,
+            "steps": [{"name": "mesh-depth", "state": "active", "fraction": index as f32 / total}],
+        })));
+        let mut last_logged = -1.0f32;
+        let result = crate::mesh_depth::generate(
+            root,
+            generate,
+            &mut |fraction, label| {
+                let overall = (index as f32 + fraction.clamp(0.0, 1.0)) / total;
+                let _ = tx.send(Message::Progress(overall));
+                if fraction - last_logged >= 0.25 || fraction >= 1.0 {
+                    last_logged = fraction;
+                    send_log(
+                        tx,
+                        log,
+                        format!(
+                            "{} {label} ({id}, {}%)",
+                            format_elapsed(started.elapsed()),
+                            (fraction.clamp(0.0, 1.0) * 100.0) as usize
+                        ),
+                    );
+                }
+            },
+            cancelled,
+        );
+        match result {
+            Ok(manifest) => {
+                update_profile_record(root, &manifest);
+                send_log(
+                    tx,
+                    log,
+                    format!(
+                        "{} Mesh Depth: {id} sidecar ready, {} × {}, {}.",
+                        format_elapsed(started.elapsed()),
+                        manifest.resolution,
+                        manifest.resolution,
+                        crate::format::size_bytes(manifest.compressed_bytes)
+                    ),
+                );
+            }
+            Err(error) => {
+                let cancelled_now =
+                    cancelled.load(Ordering::Acquire) || error.to_lowercase().contains("cancel");
+                let message = if cancelled_now {
+                    format!(
+                        "Mesh Depth generation cancelled for {id}; the height grid will be used until a sidecar is generated in Import Data, Map Imports, Mesh Depth."
+                    )
+                } else {
+                    format!(
+                        "Mesh Depth generation failed for {id}: {error}. The map import itself is complete and the height grid will be used; regenerate in Import Data, Map Imports, Mesh Depth."
+                    )
+                };
+                send_log(
+                    tx,
+                    log,
+                    format!("{} {message}", format_elapsed(started.elapsed())),
+                );
+                failures.push(message);
+                if cancelled_now {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = tx.send(Message::Scripts(serde_json::json!({
+        "script_progress": 1.0,
+        "steps": [{"name": "mesh-depth", "state": "done", "fraction": 1.0}],
+    })));
+    if explicit && !failures.is_empty() {
+        return Err(failures.join(" "));
+    }
+    for failure in failures {
+        let _ = tx.send(Message::Warning(failure));
+    }
+    Ok(())
+}
+
 pub(super) fn profile_arguments(command: &mut Command, request: &crate::map_imports::Request) {
     command
         .arg("--map-profile")

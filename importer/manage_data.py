@@ -43,6 +43,10 @@ def delete(root, key):
                 + "\n",
                 encoding="utf-8",
             )
+        if key in ("all", "map", "mesh3d", "terrain"):
+            # The legacy mesh-depth sidecar belongs to the mesh and
+            # surface grid being deleted.
+            shutil.rmtree(ready / "mesh-depth", ignore_errors=True)
         for name in owned:
             target = ready / name
             if target.is_dir():
@@ -77,7 +81,9 @@ def delete(root, key):
                 "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
             }
             for p in ready.rglob("*")
-            if p.is_file() and p.name != "manifest.json"
+            if p.is_file()
+            and p.name != "manifest.json"
+            and p.relative_to(ready).parts[0] not in sections.PRESERVED_TOP
         }
         if key == "all":
             if (ready / "manifest.json").exists():

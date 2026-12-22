@@ -494,21 +494,55 @@ fn unfinished_features_default_off_and_preferences_roundtrip() {
     let flags: Unfinished = serde_json::from_str("{}").unwrap();
     assert!(!flags.map_3d);
     assert!(
-        !flags.object_renders && !flags.alien_arches && !flags.blueprint_fragments && !flags.mcp
+        !flags.object_renders
+            && !flags.alien_arches
+            && !flags.blueprint_fragments
+            && !flags.mesh_depth
+            && !flags.mcp
     );
+    // Preferences saved before Enable Mesh Depth existed leave it off.
+    let legacy: Unfinished = serde_json::from_str(r#"{"map_3d":true}"#).unwrap();
+    assert!(legacy.map_3d && !legacy.mesh_depth);
     let flags = Unfinished {
         map_3d: true,
         object_renders: true,
         alien_arches: true,
         blueprint_fragments: true,
+        mesh_depth: true,
         mcp: true,
     };
     let saved = serde_json::to_vec(&flags).unwrap();
     let loaded: Unfinished = serde_json::from_slice(&saved).unwrap();
     assert!(loaded.map_3d);
     assert!(
-        loaded.object_renders && loaded.alien_arches && loaded.blueprint_fragments && loaded.mcp
+        loaded.object_renders
+            && loaded.alien_arches
+            && loaded.blueprint_fragments
+            && loaded.mesh_depth
+            && loaded.mcp
     );
+}
+
+#[test]
+fn mesh_depth_controls_are_gated_by_enable_mesh_depth() {
+    // Settings carries the Unfinished gate; Map Options shows the
+    // Mesh Depth toggle only inside the enabled branch, and the web
+    // row starts hidden until the payload reports the feature on.
+    let app = include_str!("app.rs");
+    assert!(app.contains("\"Enable Mesh Depth\""));
+    let interaction = include_str!("map_screen/interaction.rs");
+    let gate = interaction.find("if self.mesh_depth_enabled {").unwrap();
+    let toggle = interaction.find("\"Mesh Depth\"").unwrap();
+    assert!(gate < toggle, "Mesh Depth toggle must sit inside the gate");
+    let setup = include_str!("setup.rs");
+    assert!(setup.contains("\"Mesh Depth Map\""));
+    assert!(setup.contains("if !self.mesh_depth_feature || !self.mesh_depth_applies()"));
+    let web = include_str!("../web-map/index.html");
+    assert!(web.contains("id=\"mesh-depth-row\" hidden"));
+    assert!(web.contains("> Mesh Depth</label>"));
+    let script = include_str!("../web-map/app.js");
+    assert!(script.contains("mesh_depth_use"));
+    assert!(script.contains("row.hidden = !enabled"));
 }
 #[test]
 #[cfg_attr(

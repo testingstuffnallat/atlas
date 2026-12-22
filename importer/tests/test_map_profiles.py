@@ -49,6 +49,29 @@ class Profiles(unittest.TestCase):
         self.assertTrue(b.exists())
         self.assertEqual((self.root / "objects.bin").read_bytes(), b"core")
 
+    def test_mesh_depth_classified_and_preserved_without_mesh_rebuild(self):
+        folder = self.make("full-1m")
+        sidecar = folder / "mesh-depth"
+        sidecar.mkdir()
+        (sidecar / "manifest.json").write_text(json.dumps({"resolution": 8192}))
+        (sidecar / "heights-000.bin.z").write_bytes(b"sidecar-bytes")
+        doc = profiles.describe(folder, profiles.BY_ID["full-1m"])
+        self.assertTrue(doc["mesh_depth_ready"])
+        self.assertEqual(doc["mesh_depth_resolution"], 8192)
+        self.assertGreater(doc["mesh_depth_bytes"], 0)
+        self.assertEqual(
+            doc["bytes"],
+            doc["mesh_bytes"] + doc["textures_bytes"] + doc["mesh_depth_bytes"],
+        )
+        # Deleting textures preserves the sidecar; deleting the
+        # mesh removes the whole profile including it.
+        profiles.delete(self.root, "full-1m", "textures")
+        self.assertTrue((folder / "mesh-depth/manifest.json").exists())
+        doc = json.loads((folder / "profile.json").read_text())
+        self.assertTrue(doc["mesh_depth_ready"])
+        profiles.delete(self.root, "full-1m", "mesh")
+        self.assertFalse(folder.exists())
+
     def test_delete_all(self):
         self.make("mini2-4m")
         self.make("full-half")

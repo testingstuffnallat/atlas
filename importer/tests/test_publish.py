@@ -136,6 +136,23 @@ class ActivationTests(unittest.TestCase):
             self.assertFalse((output / "old.json").exists())
             self.assertEqual(list(root.glob("data.previous-*")), [])
 
+    def test_mesh_depth_sidecar_preserved_and_not_cloned_or_hashed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            output = root / "data"
+            (output / "mesh-depth").mkdir(parents=True)
+            (output / "mesh-depth/manifest.json").write_text("{}")
+            (output / "old.json").write_bytes(b"old")
+            ready = root / "ready"
+            cloned = sections.clone_unchanged(output, ready)
+            self.assertFalse((ready / "mesh-depth").exists())
+            self.assertNotIn("mesh-depth/manifest.json", cloned)
+            (ready / "new.json").write_bytes(b"new")
+            sections.activate_tree(ready, output, defer=False)
+            self.assertTrue((output / "mesh-depth/manifest.json").exists())
+            hashes = sections.staged_hashes(output, output, {})
+            self.assertNotIn("mesh-depth/manifest.json", hashes)
+
     def test_failed_swap_restores_dataset_and_profiles(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

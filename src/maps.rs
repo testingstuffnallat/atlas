@@ -1155,6 +1155,56 @@ pub(crate) fn set_depth_params(params: DepthParams) -> bool {
     true
 }
 
+/// Mesh-depth state shared by desktop, web and export. The feature
+/// gate comes from Settings → Unfinished; `use_mesh` is the Map
+/// Options choice and defaults on, so a valid sidecar is used as
+/// soon as the feature is enabled. Availability is reported by the
+/// desktop profile loader and by the web server's own snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MeshDepthState {
+    pub(crate) feature_enabled: bool,
+    pub(crate) use_mesh: bool,
+    pub(crate) status: String,
+    pub(crate) resolution: Option<usize>,
+}
+impl Default for MeshDepthState {
+    fn default() -> Self {
+        Self {
+            feature_enabled: false,
+            use_mesh: true,
+            status: "Mesh Depth is not enabled.".into(),
+            resolution: None,
+        }
+    }
+}
+static MESH_DEPTH_STATE: std::sync::RwLock<Option<MeshDepthState>> = std::sync::RwLock::new(None);
+static MESH_DEPTH_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) fn mesh_depth_state() -> MeshDepthState {
+    MESH_DEPTH_STATE
+        .read()
+        .map(|value| value.clone().unwrap_or_default())
+        .unwrap_or_default()
+}
+pub(crate) fn mesh_depth_version() -> u64 {
+    MESH_DEPTH_VERSION.load(std::sync::atomic::Ordering::Acquire)
+}
+pub(crate) fn set_mesh_depth_state(state: MeshDepthState) -> bool {
+    let Ok(mut current) = MESH_DEPTH_STATE.write() else {
+        return false;
+    };
+    if current.as_ref() == Some(&state) {
+        return false;
+    }
+    *current = Some(state);
+    MESH_DEPTH_VERSION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    true
+}
+pub(crate) fn set_mesh_depth_use(use_mesh: bool) -> bool {
+    let mut state = mesh_depth_state();
+    state.use_mesh = use_mesh;
+    set_mesh_depth_state(state)
+}
+
 // Percentiles keep isolated mesh spikes and abyss edges from flattening the useful depth range.
 fn relief_range(heights: &[f32], params: DepthParams) -> [f32; 2] {
     let stride = (heights.len() / 65536).max(1);
@@ -1254,8 +1304,14 @@ pub(crate) struct ReliefShader {
 }
 impl ReliefShader {
     pub(crate) fn new(meta: &Metadata, range: [f32; 2], params: DepthParams) -> Self {
+        Self::new_with_pixel(meta.world_size / meta.width as f32, range, params)
+    }
+    /// Prepared shading at an explicit raster resolution. Mesh
+    /// Depth shades the sidecar at its own pixel size through the
+    /// same prepared constants and discontinuity guards as the
+    /// height grid, rather than a second per-pixel formula.
+    pub(crate) fn new_with_pixel(pixel: f32, range: [f32; 2], params: DepthParams) -> Self {
         let params = params.sanitized();
-        let pixel = meta.world_size / meta.width as f32;
         let azimuth = params.light_azimuth.to_radians();
         let horizontal = (1.0 - params.light_height * params.light_height)
             .max(0.0)
@@ -1283,14 +1339,32 @@ impl ReliefShader {
         (175.0 + self.params.pigment_strength * (original - 175.0)) * light
     }
     pub(crate) fn value(&self, heights: &[f32], meta: &Metadata, x: usize, y: usize) -> f32 {
-        let params = self.params;
         let h = heights[y * meta.width + x];
-        let sample = |dx: isize, dy: isize| {
+        let sample_cell = |dx: isize, dy: isize| {
             let xx = (x as isize + dx).clamp(0, meta.width as isize - 1) as usize;
             let yy = (y as isize + dy).clamp(0, meta.height as isize - 1) as usize;
             let v = heights[yy * meta.width + xx];
             if v.is_finite() { v } else { h }
         };
+        let sample = |dx: f32, dy: f32| {
+            let x0 = dx.floor() as isize;
+            let y0 = dy.floor() as isize;
+            let tx = dx - x0 as f32;
+            let ty = dy - y0 as f32;
+            let top = sample_cell(x0, y0) * (1. - tx) + sample_cell(x0 + 1, y0) * tx;
+            let bottom = sample_cell(x0, y0 + 1) * (1. - tx) + sample_cell(x0 + 1, y0 + 1) * tx;
+            top * (1. - ty) + bottom * ty
+        };
+        self.value_with_sampler(h, sample)
+    }
+    /// Shade one height through a sampler taking pixel offsets
+    /// from the shaded pixel. The sampler must return the centre
+    /// height for no-hit neighbours, so holes do not invent
+    /// cliffs. Sampling distances stay in metres through the
+    /// prepared pixel size, which is what makes every preset mean
+    /// the same thing at grid, sidecar, web and export resolutions.
+    pub(crate) fn value_with_sampler(&self, h: f32, sample: impl Fn(f32, f32) -> f32) -> f32 {
+        let params = self.params;
         let gradient_at = |step: isize| {
             // Central differences on smooth terrain, exactly as
             // before. At a sharp discontinuity (a cliff face, a
@@ -1320,8 +1394,8 @@ impl ReliefShader {
                 }
             };
             let gradient = [
-                axis(sample(step, 0), sample(-step, 0)),
-                axis(sample(0, step), sample(0, -step)),
+                axis(sample(step as f32, 0.0), sample(-step as f32, 0.0)),
+                axis(sample(0.0, step as f32), sample(0.0, -step as f32)),
             ];
             // Cap the slope used for shading. Across a genuine
             // discontinuity (a floating island rim hundreds of
@@ -1366,23 +1440,8 @@ impl ReliefShader {
         } else {
             params.light_height
         };
-        let smooth_sample = |dx: f32, dy: f32| {
-            let x0 = dx.floor() as isize;
-            let y0 = dy.floor() as isize;
-            let tx = dx - x0 as f32;
-            let ty = dy - y0 as f32;
-            let top = sample(x0, y0) * (1. - tx) + sample(x0 + 1, y0) * tx;
-            let bottom = sample(x0, y0 + 1) * (1. - tx) + sample(x0 + 1, y0 + 1) * tx;
-            top * (1. - ty) + bottom * ty
-        };
         let local_relief = if params.local_relief {
-            local_height_relief(
-                h,
-                self.local_radius_px,
-                self.local_limit,
-                params,
-                smooth_sample,
-            )
+            local_height_relief(h, self.local_radius_px, self.local_limit, params, &sample)
         } else {
             0.0
         };
@@ -1419,7 +1478,7 @@ impl ReliefShader {
             }
         }
         let occlusion = if params.occlusion_strength > 0.0 {
-            horizon_occlusion(h, self.pixel, self.occlusion_distances, smooth_sample)
+            horizon_occlusion(h, self.pixel, self.occlusion_distances, &sample)
         } else {
             0.0
         };
@@ -1491,6 +1550,26 @@ pub(crate) fn biome_tinted_params(params: DepthParams, biome_map: bool) -> Depth
         params.pigment_strength = params.pigment_strength.max(1.0);
     }
     params
+}
+
+/// One shaded depth pixel from a relief value and averaged biome
+/// pigment channels. Neutral rendering ignores pigment; every other
+/// preset, including a neutral preset shown with Biome Map on in a
+/// caller that asks for pigment, goes through the same formula.
+pub(crate) fn depth_colour(
+    light: f32,
+    pigment: [f32; 3],
+    params: DepthParams,
+    neutral: bool,
+) -> Color32 {
+    if neutral {
+        return Color32::from_gray((255.0 * light).clamp(0.0, 255.0) as u8);
+    }
+    Color32::from_rgb(
+        pigment_channel(pigment[0], light, params).clamp(0.0, 255.0) as u8,
+        pigment_channel(pigment[1], light, params).clamp(0.0, 255.0) as u8,
+        pigment_channel(pigment[2], light, params).clamp(0.0, 255.0) as u8,
+    )
 }
 
 /// Gentle local contrast, separate from directional slope lighting. This is

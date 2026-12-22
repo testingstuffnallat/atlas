@@ -357,9 +357,9 @@ code.
 - Evidence: Subnautica uses `void` and Below Zero uses `waterVoid`
   in imported metadata; the suffix form also covers `tundraVoid`
   and future variants without hiding names such as `voidShallows`.
-  The mesh-depth prototype is the documented exception: it has no
-  Trim Map Edge toggle and masks void cells to background for its
-  reference comparison.
+  Earlier mesh-depth prototype sidecars masked void cells to
+  background; current sidecars preserve finite void terrain and
+  treat those earlier sidecars as stale.
 - Remove by: recording an explicit outside-world flag per biome in
   imported metadata during extraction, then reading that flag
   instead of matching biome names.
@@ -471,3 +471,30 @@ code.
 - Remove by: signing or hash-pinning the complete resource tree and
   verifying it before execution, which would make layout trust less
   load-bearing.
+
+## Mesh Depth surface band and void preservation
+
+- Where: `src/mesh_depth.rs` (`SURFACE_BAND_MARGIN_M`,
+  `select_surface_height`, sidecar `void_semantics`).
+- Rule: a mesh hit is kept only inside the imported surface height
+  grid's local 3 × 3 band expanded by 6 m in non-void biomes;
+  outside the band, and for no-hit columns with a finite grid
+  height, the grid height fills the pixel and is counted. Finite
+  terrain in void or world-edge biomes is preserved exactly as hit
+  and shaded; Trim Map Edge is an opt-in display mask applied by
+  desktop and export, never baked into the sidecar.
+- Why: the imported detail tiles are a vertex-clustered viewing
+  mesh containing underground geometry, with no surface/cave
+  classification. Topmost selection alone ghosts cave roofs and
+  seabed through surface holes, while masking void terrain in the
+  heights would bake a display choice into stored data and trim
+  the map edge even with Trim Map Edge off.
+- Evidence: the first real prototype run ghosted underground biomes
+  through surface holes; with grid-guided selection, seam welding
+  and discontinuity-aware shading, filled pixels fell to 1,946
+  (about 0.0044% of covered pixels) in the rerun checked
+  22 December 2026. The map-edge check on 23 December 2026 found
+  unconditional void masking trimming terrain with the toggle off.
+- Remove by: classifying surface triangles at extraction time, so
+  the sidecar can be built from surface geometry directly with no
+  height-band safety net.

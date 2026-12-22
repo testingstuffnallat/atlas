@@ -149,6 +149,23 @@ pub(crate) struct Atlas {
     pub(crate) floating_island_bounds: Option<[f32; 4]>,
     pub(crate) alternate_surface: Option<maps::MapView>,
     pub(crate) surface_has_island: bool,
+    /// Settings → Unfinished → Enable Mesh Depth. The Map Options
+    /// Mesh Depth toggle is only shown while this is on.
+    pub(crate) mesh_depth_enabled: bool,
+    /// Map Options choice; defaults on so a valid sidecar is used
+    /// as soon as the feature is enabled.
+    pub(crate) mesh_depth_use: bool,
+    pub(crate) mesh_sidecar: Option<std::sync::Arc<crate::mesh_depth::Sidecar>>,
+    pub(crate) mesh_status: crate::mesh_depth::Status,
+    mesh_discovery_stamp: Option<String>,
+    mesh_texture: Option<(String, bool, egui::TextureHandle)>,
+    mesh_pending: Option<(
+        String,
+        bool,
+        usize,
+        std::sync::mpsc::Receiver<Result<Vec<Color32>, String>>,
+    )>,
+    mesh_failed: Option<(String, String)>,
     pub(crate) only_current_layer: bool,
     pub(crate) biome_highlights: bool,
     pub(crate) biome_borders: bool,
@@ -638,6 +655,14 @@ impl Atlas {
             floating_island_bounds: None,
             alternate_surface: None,
             surface_has_island: true,
+            mesh_depth_enabled: false,
+            mesh_depth_use: true,
+            mesh_sidecar: None,
+            mesh_status: crate::mesh_depth::Status::Missing,
+            mesh_discovery_stamp: None,
+            mesh_texture: None,
+            mesh_pending: None,
+            mesh_failed: None,
             only_current_layer: false,
             biome_highlights: true,
             biome_borders: false,
@@ -907,6 +932,215 @@ impl Atlas {
     /// floating island, where the toggle is not even shown.
     pub(crate) fn floating_island_enabled(&self) -> bool {
         self.render_floating_island || !self.meta.capabilities().floating_island
+    }
+    pub(crate) fn clear_mesh_depth_cache(&mut self) {
+        self.mesh_discovery_stamp = None;
+        self.mesh_texture = None;
+        self.mesh_pending = None;
+        self.mesh_failed = None;
+    }
+    /// Discover or refresh the mesh-depth sidecar for the current
+    /// map profile. Cheap stamp check every frame; signature
+    /// validation only when the manifest or mesh index changes, so
+    /// a regenerated sidecar is picked up without a restart.
+    pub(crate) fn refresh_mesh_depth(&mut self) {
+        if !self.mesh_depth_enabled {
+            // Nothing shades behind hidden controls.
+            self.mesh_texture = None;
+            self.mesh_pending = None;
+            self.mesh_failed = None;
+            maps::set_mesh_depth_state(maps::MeshDepthState {
+                feature_enabled: false,
+                use_mesh: self.mesh_depth_use,
+                status: "Mesh Depth is not enabled.".into(),
+                resolution: None,
+            });
+            return;
+        }
+        let stamp = |path: std::path::PathBuf| {
+            std::fs::metadata(path)
+                .map(|meta| {
+                    format!(
+                        "{}:{:?}",
+                        meta.len(),
+                        meta.modified()
+                            .ok()
+                            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|duration| duration.as_nanos())
+                            .unwrap_or_default()
+                    )
+                })
+                .unwrap_or_else(|_| "missing".into())
+        };
+        let current = format!(
+            "{}|{}|{}|{}x{}",
+            self.map_data_root.display(),
+            stamp(self.map_data_root.join("mesh-depth/manifest.json")),
+            stamp(self.map_data_root.join("mesh3d/index.json")),
+            self.meta.width,
+            self.meta.height
+        );
+        if self.mesh_discovery_stamp.as_deref() != Some(current.as_str()) {
+            let previous_key = self
+                .mesh_sidecar
+                .as_ref()
+                .map(|sidecar| sidecar.cache_key());
+            let (sidecar, status) = crate::mesh_depth::discover(&self.map_data_root, &self.meta);
+            let next_key = sidecar.as_ref().map(|sidecar| sidecar.cache_key());
+            if previous_key != next_key {
+                self.mesh_texture = None;
+                self.mesh_pending = None;
+                self.mesh_failed = None;
+            }
+            self.mesh_sidecar = sidecar;
+            self.mesh_status = status;
+            self.mesh_discovery_stamp = Some(current);
+        }
+        maps::set_mesh_depth_state(maps::MeshDepthState {
+            feature_enabled: true,
+            use_mesh: self.mesh_depth_use,
+            status: self.mesh_depth_note(),
+            resolution: self
+                .mesh_sidecar
+                .as_ref()
+                .map(|sidecar| sidecar.resolution()),
+        });
+    }
+    /// Whether mesh heights shade the depth map right now. Surface
+    /// only; the sidecar contains the floating island top, so the
+    /// island-off alternate surface stays on the height grid, and
+    /// Terrain Textures keeps its own rendering.
+    pub(crate) fn mesh_depth_effective(&self) -> bool {
+        self.mesh_depth_enabled
+            && self.mesh_depth_use
+            && self.mesh_sidecar.is_some()
+            && self.layer == MapLayer::Surface
+            && self.depth_view
+            && self.floating_island_enabled()
+            && !self.terrain_colours
+    }
+    pub(crate) fn mesh_depth_note(&self) -> String {
+        if !self.mesh_depth_enabled {
+            return "Mesh Depth is not enabled.".into();
+        }
+        if !self.mesh_status.is_available() {
+            return self.mesh_status.note();
+        }
+        if self.layer != MapLayer::Surface {
+            return "Mesh Depth is surface only, so this layer uses the height grid.".into();
+        }
+        if !self.floating_island_enabled() {
+            return "Mesh Depth contains the floating island, so Render Floating Island off uses the height grid.".into();
+        }
+        if self.terrain_colours {
+            return "Terrain Textures is showing instead of Mesh Depth.".into();
+        }
+        if !self.depth_view {
+            return "Mesh Depth shades the Depth Map when it is on.".into();
+        }
+        if !self.mesh_depth_use {
+            return "Mesh Depth is off, so the height grid is used.".into();
+        }
+        if self.mesh_pending.is_some() {
+            return "Mesh Depth updating…".into();
+        }
+        if let Some((_, error)) = &self.mesh_failed {
+            return format!("Mesh Depth could not shade ({error}), so the height grid is used.");
+        }
+        self.mesh_status.note()
+    }
+    /// Mesh depth texture for the current shading, shaded in the
+    /// background. Returns the previous mesh texture while a new
+    /// one shades (same neutral/pigment variant only), otherwise
+    /// `None` so the caller falls back to the height grid.
+    pub(crate) fn mesh_depth_texture(
+        &mut self,
+        ctx: &egui::Context,
+        neutral: bool,
+    ) -> Option<egui::TextureId> {
+        self.refresh_mesh_depth();
+        if let Some((key, pending_neutral, side, receiver)) = self.mesh_pending.take() {
+            match receiver.try_recv() {
+                Ok(Ok(pixels)) if pixels.len() == side * side => {
+                    self.mesh_texture = Some((
+                        key,
+                        pending_neutral,
+                        ctx.load_texture(
+                            "Mesh Depth",
+                            egui::ColorImage::new([side, side], pixels),
+                            egui::TextureOptions::LINEAR,
+                        ),
+                    ));
+                    self.mesh_failed = None;
+                }
+                Ok(Ok(_)) => {
+                    self.mesh_failed = Some((key, "shaded image size mismatch".into()));
+                }
+                Ok(Err(error)) => {
+                    self.mesh_failed = Some((key, error));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.mesh_pending = Some((key, pending_neutral, side, receiver));
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.mesh_failed = Some((key, "background shading stopped".into()));
+                }
+            }
+        }
+        if !self.mesh_depth_effective() {
+            return None;
+        }
+        let sidecar = self.mesh_sidecar.clone()?;
+        let params = maps::depth_params();
+        let neutral = neutral || params.neutral;
+        // Desktop texture memory is the cap: 8192 RGBA is about
+        // 256 MiB before the GPU copy, 12288 about 576 MiB. The
+        // sidecar resolution still applies to web and export
+        // sampling; here the output side is capped by the GPU.
+        let side = sidecar
+            .resolution()
+            .min(ctx.input(|input| input.max_texture_side).max(1));
+        let key = format!(
+            "{}|{}|{neutral}|{side}",
+            sidecar.cache_key(),
+            params.cache_key()
+        );
+        if let Some((texture_key, texture_neutral, texture)) = &self.mesh_texture
+            && *texture_key == key
+            && *texture_neutral == neutral
+        {
+            return Some(texture.id());
+        }
+        let pending_same = self
+            .mesh_pending
+            .as_ref()
+            .is_some_and(|(pending_key, _, _, _)| *pending_key == key);
+        let failed_same = self
+            .mesh_failed
+            .as_ref()
+            .is_some_and(|(failed_key, _)| *failed_key == key);
+        if !pending_same && !failed_same {
+            let meta = self.meta.clone();
+            let worker_sidecar = sidecar.clone();
+            let receiver = crate::worker::spawn(ctx.clone(), move || {
+                crate::mesh_depth::shade_full_from_root(
+                    &worker_sidecar,
+                    &meta,
+                    params,
+                    neutral,
+                    side,
+                )
+            });
+            self.mesh_pending = Some((key.clone(), neutral, side, receiver));
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        // Keep showing the previous mesh shading while the new one
+        // is prepared, but never the wrong neutral/pigment variant.
+        self.mesh_texture
+            .as_ref()
+            .filter(|(_, texture_neutral, _)| *texture_neutral == neutral)
+            .map(|(_, _, texture)| texture.id())
     }
     /// Locate the southwest landmass from imported terrain, rather than clipping
     /// the Mountain Island or the seafloor beneath the Floating Island.

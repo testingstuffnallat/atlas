@@ -39,6 +39,13 @@ every depth preset, including neutral Reference and Flat Depth,
 matching desktop; turning Biome Map off returns the preset's
 neutral grey depth shading.
 
+Mesh Depth follows the desktop: when Settings, Unfinished, Enable
+Mesh Depth is on, Map Options shows the Mesh Depth toggle and the
+surface depth image is shaded from the selected profile's sidecar
+(shaded PNGs only, never the raw sidecar). The server snapshot is
+the profile selected when it started. There is no Trim Map Edge
+toggle, so finite void terrain shows.
+
 Excluded, by request or because the data is not served: themes
 (Atlas Dark palette only), terrain textures and their toggles
 (Terrain LOD, Trim Map Edge, Smooth Edges; without Trim Map Edge the

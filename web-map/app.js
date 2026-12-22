@@ -128,6 +128,8 @@ const state = {
 function setStatus(text) { $("status").textContent = text; }
 let layerGeneration = 0;
 let depthVersion = null;
+let meshDepthVersion = null;
+let meshDepth = null;
 let layerDepthVersion = null;
 let readoutGeneration = 0;
 let biomeGeneration = 0;
@@ -412,7 +414,7 @@ async function loadLayerImage() {
   const generation = ++layerGeneration;
   const layer = state.layer;
   const mode = layerImageMode();
-  const version = depthVersion ?? 0;
+  const version = `${depthVersion ?? 0}-${meshDepthVersion ?? 0}`;
   setStatus("Loading layer…");
   try {
     const island = $("opt-floating-island").checked ? 1 : 0;
@@ -2609,13 +2611,52 @@ init();
 // shared applied-state version so desktop Refresh changes rebake
 // the layer here without exposing settings controls or payloads.
 let depthSyncing = false;
+function renderMeshDepth() {
+  const row = $("mesh-depth-row");
+  const note = $("mesh-depth-note");
+  const enabled = Boolean(meshDepth?.feature_enabled);
+  row.hidden = !enabled;
+  note.hidden = !enabled;
+  if (!enabled) return;
+  $("opt-mesh-depth").checked = Boolean(meshDepth.use_mesh);
+  note.textContent = meshDepth.status || "";
+}
+function applyMeshDepth(payload) {
+  meshDepth = payload.mesh_depth || null;
+  meshDepthVersion = meshDepth?.version ?? 0;
+  renderMeshDepth();
+}
+async function setMeshDepthUse(useMesh) {
+  if (depthSyncing) return;
+  depthSyncing = true;
+  try {
+    const response = await fetch("api/depth.json", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mesh_depth_use: useMesh }),
+    });
+    if (!response.ok) throw new Error(`Mesh Depth: ${response.status}`);
+    const payload = await response.json();
+    depthVersion = payload.version;
+    applyPreferIds(payload);
+    applyMeshDepth(payload);
+    await loadLayerImage();
+  } catch (error) {
+    setStatus(error.message);
+    renderMeshDepth();
+  } finally {
+    depthSyncing = false;
+  }
+}
+$("opt-mesh-depth").addEventListener("change", (event) => setMeshDepthUse(event.target.checked));
 async function loadDepthVersion() {
   try {
     const payload = await fetchJson("api/depth.json");
     applyPreferIds(payload);
     depthVersion = payload.version;
+    applyMeshDepth(payload);
     // The layer may have loaded before the version was known.
-    if (state.image && layerDepthVersion !== depthVersion) {
+    if (state.image && layerDepthVersion !== `${depthVersion}-${meshDepthVersion}`) {
       await loadLayerImage();
     }
   } catch (error) {
@@ -2628,8 +2669,13 @@ async function pollDepthVersion() {
   try {
     const payload = await fetchJson("api/depth.json");
     applyPreferIds(payload);
-    if (payload.version === depthVersion) return;
+    if (payload.version === depthVersion
+      && (payload.mesh_depth?.version ?? 0) === meshDepthVersion) {
+      applyMeshDepth(payload);
+      return;
+    }
     depthVersion = payload.version;
+    applyMeshDepth(payload);
     await loadLayerImage();
   } catch {
     // A transient poll failure must not disturb the map; the next

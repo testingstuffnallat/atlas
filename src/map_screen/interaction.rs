@@ -371,6 +371,17 @@ impl Atlas {
                                 ui.collapsing("Options", |ui| {
                                     let mut toggles_changed = ui.checkbox(&mut self.biome_map, "Biome Map").changed();
                                     toggles_changed |= ui.checkbox(&mut self.depth_view, "Depth Map").changed();
+                                    if self.mesh_depth_enabled {
+                                        self.refresh_mesh_depth();
+                                        if ui.checkbox(&mut self.mesh_depth_use, "Mesh Depth")
+                                            .on_hover_text("Shade the surface Depth Map from the imported mesh sidecar instead of the height grid. Surface only.")
+                                            .changed()
+                                        {
+                                            toggles_changed = true;
+                                            crate::maps::set_mesh_depth_use(self.mesh_depth_use);
+                                        }
+                                        ui.weak(self.mesh_depth_note());
+                                    }
                                     let available = self.map_data_root.join("terrain-colours/index.json").is_file();
                                     let terrain = ui.add_enabled(available, egui::Checkbox::new(&mut self.terrain_colours, "Terrain Textures"));
                                     toggles_changed |= terrain.changed();
@@ -1010,7 +1021,14 @@ impl Atlas {
                 let maxx = minx + self.meta.world_size;
                 let maxz = minz + self.meta.world_size;
                 self.update_floating_island_depth(ctx);
-                let image = if self.depth_view {
+                let mesh_image = if self.depth_view && !self.terrain_colours {
+                    self.mesh_depth_texture(ctx, !self.biome_map)
+                } else {
+                    None
+                };
+                let image = if let Some(mesh_image) = mesh_image {
+                    Some(mesh_image)
+                } else if self.depth_view {
                     Some(if self.biome_map {
                         self.maps[self.layer.index()].depth_texture(ctx, &self.meta)
                     } else {

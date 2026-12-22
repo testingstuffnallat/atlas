@@ -53,6 +53,9 @@ def status(root):
             bytes=0,
             mesh_bytes=0,
             textures_bytes=0,
+            mesh_depth_ready=False,
+            mesh_depth_bytes=0,
+            mesh_depth_resolution=0,
         )
         try:
             saved = json.loads(
@@ -91,16 +94,28 @@ def activate(stage, target):
 
 
 def describe(folder, option, fingerprint=None):
-    mesh_bytes = texture_bytes = total = 0
+    mesh_bytes = texture_bytes = mesh_depth_bytes = total = 0
     for p in folder.rglob("*"):
         if not p.is_file() or p.name == "profile.json":
             continue
         size = p.stat().st_size
         total += size
-        if "terrain-colours" in p.relative_to(folder).parts:
+        parts = p.relative_to(folder).parts
+        if "terrain-colours" in parts:
             texture_bytes += size
+        elif "mesh-depth" in parts:
+            mesh_depth_bytes += size
         else:
             mesh_bytes += size
+    mesh_depth_resolution = 0
+    try:
+        manifest = json.loads(
+            (folder / "mesh-depth/manifest.json").read_text(encoding="utf-8-sig")
+        )
+        if isinstance(manifest.get("resolution"), int):
+            mesh_depth_resolution = manifest["resolution"]
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
     doc = dict(
         option,
         version=1,
@@ -109,6 +124,9 @@ def describe(folder, option, fingerprint=None):
         bytes=total,
         mesh_bytes=mesh_bytes,
         textures_bytes=texture_bytes,
+        mesh_depth_ready=mesh_depth_resolution > 0,
+        mesh_depth_bytes=mesh_depth_bytes,
+        mesh_depth_resolution=mesh_depth_resolution,
         updated_at=time.time(),
         source_fingerprint=fingerprint,
     )
@@ -224,6 +242,9 @@ def execute(importer, identity, part="all", action="import"):
                     sections.copy_file(core / name, data / name)
                 shutil.rmtree(data / "mesh3d", ignore_errors=True)
                 shutil.rmtree(data / "terrain-colours", ignore_errors=True)
+                # A rebuilt mesh invalidates the sidecar; the
+                # runner regenerates it when Mesh Depth is opted in.
+                shutil.rmtree(data / "mesh-depth", ignore_errors=True)
                 importer.args.terrain_source = option["source"]
                 importer.args.terrain_resolution = option["raster_resolution"]
                 importer.args.mesh_detail = option["cell_metres"]
@@ -253,7 +274,7 @@ def execute(importer, identity, part="all", action="import"):
                 )
             importer.finalising("Preparing saved map files", 0.45)
             sections.ensure_dir(stage)
-            for name in (*MAP_FILES, "mesh3d", "terrain-colours"):
+            for name in (*MAP_FILES, "mesh3d", "terrain-colours", "mesh-depth"):
                 source = data / name
                 if source.is_dir():
                     shutil.copytree(source, stage / name, copy_function=os.link)
