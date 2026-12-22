@@ -2,11 +2,11 @@
 #[path = "setup_runner.rs"]
 mod runner;
 use eframe::egui;
-#[cfg(test)]
-use runner::profile_arguments;
 #[cfg(all(test, unix))]
 use runner::run_command;
 use runner::{ImportMode, ImportOptions, Message, QueuedImport, import_queue};
+#[cfg(test)]
+use runner::{profile_arguments, read_lines_lossy, validate_bootstrap_ready};
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
@@ -116,23 +116,93 @@ fn open_folder(folder: &Path) {
     let program = "xdg-open";
     let _ = crate::process::command(program).arg(folder).spawn();
 }
-fn has_importer_resources(path: &Path) -> bool {
-    path.join("distribution/bootstrap_tools.py").is_file()
-        && path.join("importer/import_game.py").is_file()
+/// Files that must all be present before Atlas executes importer code
+/// from a resource root. Two marker scripts were too easy for an
+/// unrelated directory to imitate; this is the core set every packaged
+/// bundle and source checkout carries.
+const REQUIRED_RESOURCES: &[&str] = &[
+    "distribution/bootstrap_tools.py",
+    "distribution/tool-catalog.json",
+    "distribution/build-tools.json",
+    "distribution/data-sections.json",
+    "importer/import_game.py",
+    "importer/manage_data.py",
+    "importer/data_sections.py",
+    "importer/map_profiles.py",
+    "tools/build_catalog.py",
+    "tools/extract_world.py",
+    "tools/extract_events.py",
+    "tools/extract_recipes.py",
+];
+
+fn path_has_symlink_component(root: &Path, relative: &Path) -> bool {
+    let mut current = root.to_path_buf();
+    if std::fs::symlink_metadata(&current)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(true)
+    {
+        return true;
+    }
+    for component in relative.components() {
+        current.push(component.as_os_str());
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if !metadata.file_type().is_symlink() => {}
+            _ => return true,
+        }
+    }
+    false
 }
 
-fn resource_candidates(start: &Path) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    // A packaged executable sits beside its resources. A source-built
-    // executable sits under `<checkout>/target/<profile>/`, so walking
-    // ancestors also finds the checkout after it has been renamed or
-    // moved since compilation. The compile-time manifest directory is
-    // deliberately only a last resort: it goes stale when a fresh clone
-    // is built under a temporary name and then moved into place.
-    for ancestor in start.ancestors().take(8) {
-        candidates.push(ancestor.join("../Resources/atlas-distribution"));
-        candidates.push(ancestor.join("resources/atlas-distribution"));
-        candidates.push(ancestor.to_path_buf());
+/// Validate and canonicalise a candidate resource root. The root and
+/// every required script/data path must be real files under that root,
+/// never symlinks escaping it: Atlas executes these scripts, so a
+/// planted link must not redirect execution elsewhere.
+fn validated_resources(path: &Path) -> Option<PathBuf> {
+    if std::fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_symlink() || !metadata.is_dir())
+        .unwrap_or(true)
+    {
+        return None;
+    }
+    let root = path.canonicalize().ok()?;
+    for relative in REQUIRED_RESOURCES {
+        let relative = Path::new(relative);
+        if path_has_symlink_component(path, relative) {
+            return None;
+        }
+        let file = path.join(relative);
+        if !file.is_file() || !file.canonicalize().ok()?.starts_with(&root) {
+            return None;
+        }
+    }
+    Some(root)
+}
+
+fn has_importer_resources(path: &Path) -> bool {
+    validated_resources(path).is_some()
+}
+
+/// Known layouts only, relative to the executable directory:
+/// macOS `Contents/MacOS` beside `Contents/Resources`, other packages
+/// beside `resources/`, and a source build under
+/// `<checkout>/target/[<triple>/]<profile>/`. Arbitrary ancestors are
+/// not searched, so launching Atlas from inside some other tree can
+/// never make that tree its importer.
+fn executable_resource_candidates(executable_dir: &Path) -> Vec<PathBuf> {
+    let mut candidates = vec![
+        executable_dir.join("../Resources/atlas-distribution"),
+        executable_dir.join("resources/atlas-distribution"),
+    ];
+    let mut ancestor = executable_dir.parent();
+    for _ in 0..2 {
+        let Some(parent) = ancestor else { break };
+        if parent.file_name().is_some_and(|name| name == "target")
+            && let Some(checkout) = parent.parent()
+        {
+            candidates.push(checkout.to_path_buf());
+            break;
+        }
+        ancestor = parent.parent();
     }
     candidates
 }
@@ -142,27 +212,41 @@ fn resources_from(
     executable: Option<PathBuf>,
     current_dir: Option<PathBuf>,
     manifest_dir: PathBuf,
+    allow_dev_fallbacks: bool,
 ) -> PathBuf {
+    // An explicitly configured root is an operator choice, but it
+    // still has to be a complete, non-symlinked resource tree.
     if let Some(path) = &explicit
-        && has_importer_resources(path)
+        && let Some(root) = validated_resources(path)
     {
-        return path.clone();
+        return root;
     }
-    for start in [executable, current_dir].into_iter().flatten() {
-        let start = start.canonicalize().unwrap_or(start);
-        let start = if start.is_file() {
-            start.parent().map(Path::to_path_buf).unwrap_or(start)
-        } else {
-            start
-        };
-        for candidate in resource_candidates(&start) {
-            if has_importer_resources(&candidate) {
-                return candidate;
+    if let Some(executable) = executable
+        && let Ok(executable) = executable.canonicalize()
+        && let Some(directory) = executable.parent()
+    {
+        for candidate in executable_resource_candidates(directory) {
+            if let Some(root) = validated_resources(&candidate) {
+                return root;
             }
         }
     }
-    if has_importer_resources(&manifest_dir) {
-        return manifest_dir;
+    // Current-directory and compile-time manifest fallbacks execute
+    // code from wherever the process was launched or wherever the
+    // checkout used to be. They are development conveniences only and
+    // require an explicit opt-in; packaged and source-target layouts
+    // above cover normal use without them.
+    if allow_dev_fallbacks {
+        if let Some(current_dir) = current_dir {
+            for candidate in current_dir.ancestors().take(4) {
+                if let Some(root) = validated_resources(candidate) {
+                    return root;
+                }
+            }
+        }
+        if let Some(root) = validated_resources(&manifest_dir) {
+            return root;
+        }
     }
     // Preserve the explicit or compile-time path for the error message
     // when nothing usable exists anywhere.
@@ -175,16 +259,25 @@ pub fn resources() -> PathBuf {
         std::env::current_exe().ok(),
         std::env::current_dir().ok(),
         PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        std::env::var_os("ATLAS_DEV_RESOURCES").is_some_and(|value| value == "1"),
     )
 }
 fn python_default(root: &Path) -> String {
-    for path in [
-        root.join("runtime/python/bin/python3"),
-        root.join("runtime/python/python.exe"),
-        root.join("runtime/python/python/bin/python3"),
-    ] {
-        if path.is_file() {
-            return path.to_string_lossy().into();
+    // A bundled interpreter may be a symlink, but only within the
+    // validated resource root; a link escaping it is not trusted.
+    if let Some(root) = validated_resources(root) {
+        for path in [
+            root.join("runtime/python/bin/python3"),
+            root.join("runtime/python/python.exe"),
+            root.join("runtime/python/python/bin/python3"),
+        ] {
+            if path.is_file()
+                && path
+                    .canonicalize()
+                    .is_ok_and(|canonical| canonical.starts_with(&root))
+            {
+                return path.to_string_lossy().into();
+            }
         }
     }
     if cfg!(target_os = "windows") {
@@ -1422,14 +1515,18 @@ mod tests {
     fn wrong_directory_has_actionable_error() {
         assert!(normalize_game(&std::env::temp_dir().join("atlas-no-game-here")).is_err());
     }
+    fn write_required_resources(root: &Path) {
+        for relative in REQUIRED_RESOURCES {
+            let path = root.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, []).unwrap();
+        }
+    }
     fn resource_fixture(name: &str) -> PathBuf {
         let root =
             std::env::temp_dir().join(format!("atlas-resources-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("distribution")).unwrap();
-        std::fs::create_dir_all(root.join("importer")).unwrap();
-        std::fs::write(root.join("distribution/bootstrap_tools.py"), []).unwrap();
-        std::fs::write(root.join("importer/import_game.py"), []).unwrap();
+        write_required_resources(&root);
         root
     }
     #[test]
@@ -1443,7 +1540,7 @@ mod tests {
         std::fs::write(&exe, []).unwrap();
         let stale_manifest = checkout.with_file_name("atlas-new-temporary");
         assert_eq!(
-            resources_from(None, Some(exe), None, stale_manifest),
+            resources_from(None, Some(exe), None, stale_manifest, false),
             checkout.canonicalize().unwrap()
         );
         std::fs::remove_dir_all(checkout).unwrap();
@@ -1454,15 +1551,18 @@ mod tests {
             std::env::temp_dir().join(format!("atlas-resources-package-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&package);
         let resources = package.join("resources/atlas-distribution");
-        std::fs::create_dir_all(resources.join("distribution")).unwrap();
-        std::fs::create_dir_all(resources.join("importer")).unwrap();
-        std::fs::write(resources.join("distribution/bootstrap_tools.py"), []).unwrap();
-        std::fs::write(resources.join("importer/import_game.py"), []).unwrap();
+        write_required_resources(&resources);
         let exe = package.join("Atlas");
         std::fs::write(&exe, []).unwrap();
         assert_eq!(
-            resources_from(None, Some(exe), None, package.join("missing-manifest")),
-            resources
+            resources_from(
+                None,
+                Some(exe),
+                None,
+                package.join("missing-manifest"),
+                false
+            ),
+            resources.canonicalize().unwrap()
         );
         std::fs::remove_dir_all(package).unwrap();
     }
@@ -1477,11 +1577,79 @@ mod tests {
                 Some(checkout.join("gone")),
                 Some(exe),
                 None,
-                checkout.join("also-gone")
+                checkout.join("also-gone"),
+                false
             ),
             checkout.canonicalize().unwrap()
         );
         std::fs::remove_dir_all(checkout).unwrap();
+    }
+    #[test]
+    fn current_directory_resources_need_the_dev_gate() {
+        let checkout = resource_fixture("cwd-gate");
+        let manifest = checkout.join("missing-manifest");
+        assert_eq!(
+            resources_from(None, None, Some(checkout.clone()), manifest.clone(), false),
+            manifest
+        );
+        assert_eq!(
+            resources_from(None, None, Some(checkout.clone()), manifest, true),
+            checkout.canonicalize().unwrap()
+        );
+        std::fs::remove_dir_all(checkout).unwrap();
+    }
+    #[test]
+    fn incomplete_resource_root_is_rejected() {
+        let root = resource_fixture("incomplete");
+        std::fs::remove_file(root.join("tools/extract_events.py")).unwrap();
+        assert!(!has_importer_resources(&root));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_resource_script_is_rejected() {
+        let root = resource_fixture("symlinked-script");
+        let script = root.join("importer/import_game.py");
+        std::fs::remove_file(&script).unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", &script).unwrap();
+        assert!(!has_importer_resources(&root));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn helper_lines_are_bounded_and_truncation_is_visible() {
+        let mut input = vec![b'x'; runner::MAX_HELPER_LINE_BYTES + 100];
+        input.extend_from_slice(b"\nnext\n");
+        let lines: Vec<_> = read_lines_lossy(std::io::Cursor::new(input))
+            .into_iter()
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].ends_with("[Atlas: line truncated]"));
+        assert!(lines[0].len() < runner::MAX_HELPER_LINE_BYTES + 64);
+        assert_eq!(lines[1], "next");
+    }
+    #[test]
+    fn bootstrap_ready_rejects_config_outside_tools_and_foreign_python() {
+        let home =
+            std::env::temp_dir().join(format!("atlas-bootstrap-validation-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("tools")).unwrap();
+        let outside = home.join("tool-config.json");
+        std::fs::write(&outside, "{}").unwrap();
+        let ready = serde_json::json!({
+            "event": "ready",
+            "config_path": outside,
+            "python": "python3"
+        });
+        assert!(validate_bootstrap_ready(&ready, &home, &home, "python3").is_err());
+        let config = home.join("tools/tool-config.json");
+        std::fs::write(&config, r#"{"python":"/bin/sh"}"#).unwrap();
+        let ready = serde_json::json!({
+            "event": "ready",
+            "config_path": config,
+            "python": "/bin/sh"
+        });
+        assert!(validate_bootstrap_ready(&ready, &home, &home, "python3").is_err());
+        std::fs::remove_dir_all(home).unwrap();
     }
     #[test]
     fn separate_application_directory_never_uses_original_atlas_name() {

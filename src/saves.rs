@@ -38,31 +38,24 @@ impl Saves {
             );
 
             (|| -> Result<Value, String> {
-                use std::io::Write;
-                let mut child = crate::process::command(crate::setup::local_python())
-                    .args([
-                        "-",
-                        "--save",
-                        &folder,
-                        "--data",
-                        &data_root.to_string_lossy(),
-                    ])
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped())
-                    .spawn()
-                    .map_err(|e| format!("Cannot start the save reader: {e}"))?;
-                if let Err(e) = child
-                    .stdin
-                    .take()
-                    .ok_or("Save reader input unavailable")?
-                    .write_all(script.as_bytes())
-                {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("Cannot send save reader: {e}"));
-                }
-                let output = child.wait_with_output().map_err(|e| e.to_string())?;
+                let mut command = crate::process::command(crate::setup::local_python());
+                command.args([
+                    "-",
+                    "--save",
+                    &folder,
+                    "--data",
+                    &data_root.to_string_lossy(),
+                ]);
+                // Bounded retention and a hard timeout: a crafted save
+                // must not make the reader buffer output forever.
+                let output = crate::process::output_capped_with_input(
+                    &mut command,
+                    Some(script.into_bytes()),
+                    std::time::Duration::from_secs(120),
+                    64 * 1024 * 1024,
+                    1024 * 1024,
+                )
+                .map_err(|e| format!("Cannot run the save reader: {e}"))?;
                 if output.status.success() {
                     serde_json::from_slice(&output.stdout)
                         .map_err(|e| format!("Invalid snapshot: {e}"))

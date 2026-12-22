@@ -124,8 +124,20 @@ pub(super) fn import_log_path(home: &Path) -> PathBuf {
 /// flushed as it arrives, so the file (including the timing summary)
 /// survives failure, cancellation and the app closing. A write failure
 /// only loses the file copy; the in-app log keeps working.
+/// Robustness caps for helper output. Legitimate import logs are far
+/// below these; a malfunctioning or hostile helper must not be able to
+/// grow memory, the UI queue or the log file without bound. Excess
+/// output is drained and dropped so the child never blocks on a pipe.
+pub(super) const MAX_HELPER_LINE_BYTES: usize = 64 * 1024;
+const MAX_HELPER_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_LOG_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_RETAINED_EVENTS: usize = 200;
+const MAX_RETAINED_ERRORS: usize = 200;
+
 pub(super) struct LogFile {
     file: Option<std::fs::File>,
+    written: u64,
+    capped: bool,
 }
 impl LogFile {
     pub(super) fn open(path: &Path) -> (Self, Option<String>) {
@@ -134,9 +146,20 @@ impl LogFile {
             .map_or(Ok(()), std::fs::create_dir_all)
             .and_then(|()| std::fs::File::create(path));
         match opened {
-            Ok(file) => (Self { file: Some(file) }, None),
+            Ok(file) => (
+                Self {
+                    file: Some(file),
+                    written: 0,
+                    capped: false,
+                },
+                None,
+            ),
             Err(error) => (
-                Self { file: None },
+                Self {
+                    file: None,
+                    written: 0,
+                    capped: false,
+                },
                 Some(format!(
                     "Could not write the import log file {}: {error}",
                     path.display()
@@ -146,12 +169,32 @@ impl LogFile {
     }
     #[cfg(all(test, unix))]
     pub(super) fn disabled() -> Self {
-        Self { file: None }
+        Self {
+            file: None,
+            written: 0,
+            capped: false,
+        }
     }
     fn write_line(&mut self, line: &str) {
+        if self.capped {
+            return;
+        }
         if let Some(file) = &mut self.file {
+            let bytes = line.len() as u64 + 1;
+            if self.written.saturating_add(bytes) > MAX_LOG_FILE_BYTES {
+                self.capped = true;
+                let _ = writeln!(
+                    file,
+                    "[Atlas: import log file capped at {} MiB; further lines are shown in the app only]",
+                    MAX_LOG_FILE_BYTES / (1024 * 1024)
+                );
+                let _ = file.flush();
+                return;
+            }
             // Best effort: a full disk must not fail the import itself.
-            let _ = writeln!(file, "{line}");
+            if writeln!(file, "{line}").is_ok() {
+                self.written += bytes;
+            }
             let _ = file.flush();
         }
     }
@@ -212,27 +255,52 @@ pub(super) fn send_script_progress(event: &serde_json::Value, tx: &mpsc::Sender<
 }
 
 pub(super) fn read_lines_lossy<R: Read + Send + 'static>(reader: R) -> mpsc::Receiver<String> {
-    let (tx, rx) = mpsc::channel();
+    // Bounded queue: a flooding helper back-pressures on its pipe
+    // instead of growing Atlas memory through the channel.
+    let (tx, rx) = mpsc::sync_channel(1024);
     thread::spawn(move || {
         let mut reader = BufReader::new(reader);
+        let mut line: Vec<u8> = Vec::new();
+        let mut truncated = false;
         loop {
-            let mut bytes = Vec::new();
-            match reader.read_until(b'\n', &mut bytes) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    while matches!(bytes.last(), Some(b'\n' | b'\r')) {
-                        bytes.pop();
-                    }
-                    // Invalid UTF-8 must not stop pipe draining: a child
-                    // blocked on a full pipe would hang the import queue.
-                    if tx
-                        .send(String::from_utf8_lossy(&bytes).into_owned())
-                        .is_err()
-                    {
-                        break;
-                    }
+            let chunk = match reader.fill_buf() {
+                Ok([]) | Err(_) => break,
+                Ok(chunk) => chunk,
+            };
+            let newline = chunk.iter().position(|byte| *byte == b'\n');
+            let take = newline.map_or(chunk.len(), |index| index + 1);
+            let content = &chunk[..newline.unwrap_or(take)];
+            if line.len() < MAX_HELPER_LINE_BYTES {
+                let keep = content.len().min(MAX_HELPER_LINE_BYTES - line.len());
+                line.extend_from_slice(&content[..keep]);
+                truncated |= keep < content.len();
+            } else if !content.is_empty() {
+                truncated = true;
+            }
+            reader.consume(take);
+            if newline.is_some() {
+                while matches!(line.last(), Some(b'\r')) {
+                    line.pop();
+                }
+                let mut text = String::from_utf8_lossy(&line).into_owned();
+                if truncated {
+                    text.push_str(" [Atlas: line truncated]");
+                }
+                line.clear();
+                truncated = false;
+                // Invalid UTF-8 must not stop pipe draining: a child
+                // blocked on a full pipe would hang the import queue.
+                if tx.send(text).is_err() {
+                    break;
                 }
             }
+        }
+        if !line.is_empty() || truncated {
+            let mut text = String::from_utf8_lossy(&line).into_owned();
+            if truncated {
+                text.push_str(" [Atlas: line truncated]");
+            }
+            let _ = tx.send(text);
         }
     });
     rx
@@ -253,7 +321,7 @@ pub(super) fn format_elapsed(elapsed: std::time::Duration) -> String {
 fn forward_line(
     line: String,
     tx: &mpsc::Sender<Message>,
-    events: &mut Vec<serde_json::Value>,
+    events: &mut VecDeque<serde_json::Value>,
     started: std::time::Instant,
     log: &mut LogFile,
 ) {
@@ -283,10 +351,12 @@ fn forward_line(
             let _ = tx.send(Message::ProgressUnknown);
         }
         // Bound retention: keep the ready event and recent events.
-        if events.len() >= 200 && event.get("event").and_then(|v| v.as_str()) != Some("ready") {
-            events.remove(0);
+        if events.len() >= MAX_RETAINED_EVENTS
+            && event.get("event").and_then(|v| v.as_str()) != Some("ready")
+        {
+            events.pop_front();
         }
-        events.push(event);
+        events.push_back(event);
     } else {
         send_log(
             tx,
@@ -308,6 +378,7 @@ pub(super) fn run_command(
     command
         .env("PYTHONUTF8", "1")
         .env("PYTHONIOENCODING", "utf-8");
+    crate::process::isolate(command);
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -320,23 +391,42 @@ pub(super) fn run_command(
     let errors_rx = read_lines_lossy(stderr);
     let stdout = child.stdout.take().ok_or("Missing stdout pipe")?;
     let lines_rx = read_lines_lossy(stdout);
-    let mut events = vec![];
+    let mut events: VecDeque<serde_json::Value> = VecDeque::new();
     let mut errors: VecDeque<String> = VecDeque::new();
+    let mut output_bytes = 0usize;
+    let mut output_capped = false;
     let mut stdout_open = true;
     let mut stderr_open = true;
     let mut cancel_since: Option<std::time::Instant> = None;
+    let mut terminate_sent = false;
     let status = loop {
         let mut progressed = false;
         while let Ok(line) = lines_rx.try_recv() {
             progressed = true;
-            forward_line(line, tx, &mut events, started, log);
+            output_bytes = output_bytes.saturating_add(line.len());
+            if output_bytes <= MAX_HELPER_OUTPUT_BYTES {
+                forward_line(line, tx, &mut events, started, log);
+            } else if !output_capped {
+                output_capped = true;
+                send_log(
+                    tx,
+                    log,
+                    format!(
+                        "{} [Atlas: helper output capped; further output is drained and dropped]",
+                        format_elapsed(started.elapsed())
+                    ),
+                );
+            }
         }
         while let Ok(line) = errors_rx.try_recv() {
             progressed = true;
-            if errors.len() >= 200 {
-                errors.pop_front();
+            output_bytes = output_bytes.saturating_add(line.len());
+            if output_bytes <= MAX_HELPER_OUTPUT_BYTES {
+                if errors.len() >= MAX_RETAINED_ERRORS {
+                    errors.pop_front();
+                }
+                errors.push_back(line);
             }
-            errors.push_back(line);
         }
         match child.try_wait().map_err(|e| e.to_string())? {
             Some(status) => {
@@ -345,16 +435,24 @@ pub(super) fn run_command(
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
                 while std::time::Instant::now() < deadline && (stdout_open || stderr_open) {
                     match lines_rx.recv_timeout(std::time::Duration::from_millis(50)) {
-                        Ok(line) => forward_line(line, tx, &mut events, started, log),
+                        Ok(line) => {
+                            output_bytes = output_bytes.saturating_add(line.len());
+                            if output_bytes <= MAX_HELPER_OUTPUT_BYTES {
+                                forward_line(line, tx, &mut events, started, log);
+                            }
+                        }
                         Err(mpsc::RecvTimeoutError::Disconnected) => stdout_open = false,
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                     }
                     match errors_rx.try_recv() {
                         Ok(line) => {
-                            if errors.len() >= 200 {
-                                errors.pop_front();
+                            output_bytes = output_bytes.saturating_add(line.len());
+                            if output_bytes <= MAX_HELPER_OUTPUT_BYTES {
+                                if errors.len() >= MAX_RETAINED_ERRORS {
+                                    errors.pop_front();
+                                }
+                                errors.push_back(line);
                             }
-                            errors.push_back(line);
                         }
                         Err(mpsc::TryRecvError::Disconnected) => stderr_open = false,
                         Err(mpsc::TryRecvError::Empty) => {}
@@ -366,9 +464,16 @@ pub(super) fn run_command(
                 if cancelled.load(Ordering::Acquire) {
                     let since = *cancel_since.get_or_insert_with(std::time::Instant::now);
                     // The cancel file gives tools a grace period to stop
-                    // cleanly; after that, kill so the queue cannot hang.
-                    if since.elapsed() > std::time::Duration::from_secs(15) {
-                        let _ = child.kill();
+                    // cleanly; after that, terminate the whole process
+                    // tree, then force it, so the queue cannot hang and
+                    // grandchildren cannot keep writing staging files.
+                    if since.elapsed() > std::time::Duration::from_secs(20) {
+                        crate::process::terminate_tree(&mut child, true);
+                    } else if since.elapsed() > std::time::Duration::from_secs(15)
+                        && !terminate_sent
+                    {
+                        terminate_sent = true;
+                        crate::process::terminate_tree(&mut child, false);
                     }
                 }
                 if !progressed {
@@ -396,7 +501,7 @@ pub(super) fn run_command(
                 .unwrap_or("See the import log for details.")
         ));
     }
-    Ok(events)
+    Ok(events.into_iter().collect())
 }
 pub(super) fn run_import(
     options: ImportOptions,
@@ -435,6 +540,121 @@ pub(super) fn run_import(
     result
 }
 
+const MAX_BOOTSTRAP_CONFIG_BYTES: u64 = 1024 * 1024;
+const MAX_BOOTSTRAP_PATH_CHARS: usize = 4096;
+
+fn bootstrap_path(value: &serde_json::Value, field: &str) -> Result<Option<String>, String> {
+    match value.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(path))
+            if path.chars().count() <= MAX_BOOTSTRAP_PATH_CHARS && !path.contains('\0') =>
+        {
+            Ok(Some(path.clone()))
+        }
+        Some(_) => Err(format!("Tool setup returned an invalid {field} path.")),
+    }
+}
+
+/// Validate bootstrap's ready event before Atlas executes the Python
+/// it names or hands its config to the importer. The config must be a
+/// small, real file under the Atlas tools directory; the interpreter
+/// must be the one the user configured, a bare system name, or live
+/// under the Atlas tools/resource roots. Other tool paths must at
+/// least exist with the expected kind.
+pub(super) fn validate_bootstrap_ready(
+    ready: &serde_json::Value,
+    home: &Path,
+    root: &Path,
+    configured_python: &str,
+) -> Result<(PathBuf, String), String> {
+    let config =
+        bootstrap_path(ready, "config_path")?.ok_or("Tool setup did not return config_path")?;
+    let config_path = PathBuf::from(&config);
+    let metadata = std::fs::symlink_metadata(&config_path)
+        .map_err(|error| format!("Tool setup config is unavailable: {error}"))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err("Tool setup config is not a regular file.".into());
+    }
+    if metadata.len() > MAX_BOOTSTRAP_CONFIG_BYTES {
+        return Err("Tool setup config is unexpectedly large.".into());
+    }
+    let tools = home
+        .join("tools")
+        .canonicalize()
+        .map_err(|error| format!("Atlas tools directory is unavailable: {error}"))?;
+    let config_path = config_path
+        .canonicalize()
+        .map_err(|error| format!("Tool setup config is unavailable: {error}"))?;
+    if !config_path.starts_with(&tools) {
+        return Err("Tool setup config is outside the Atlas tools directory.".into());
+    }
+    let bytes = std::fs::read(&config_path)
+        .map_err(|error| format!("Tool setup config could not be read: {error}"))?;
+    if bytes.len() as u64 > MAX_BOOTSTRAP_CONFIG_BYTES {
+        return Err("Tool setup config is unexpectedly large.".into());
+    }
+    let config_json: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("Tool setup config is invalid: {error}"))?;
+    let object = config_json
+        .as_object()
+        .ok_or("Tool setup config is not an object.")?;
+    if object.len() > 32 {
+        return Err("Tool setup config has too many fields.".into());
+    }
+    for (field, directory) in [
+        ("assetstudio", false),
+        ("schema_probe", false),
+        ("terrain_probe", false),
+        ("rasterizers", true),
+    ] {
+        if let Some(path) = bootstrap_path(&config_json, field)? {
+            let path = Path::new(&path);
+            if (directory && !path.is_dir()) || (!directory && !path.is_file()) {
+                return Err(format!("Tool setup returned a missing {field} path."));
+            }
+        }
+    }
+    if let Some(dotnet) = bootstrap_path(&config_json, "dotnet")?
+        && dotnet != "dotnet"
+        && dotnet != "dotnet.exe"
+        && !Path::new(&dotnet).is_file()
+    {
+        return Err("Tool setup returned a missing dotnet path.".into());
+    }
+    let python = bootstrap_path(ready, "python")?
+        .or(bootstrap_path(&config_json, "python")?)
+        .unwrap_or_else(|| configured_python.to_owned());
+    if let Some(config_python) = bootstrap_path(&config_json, "python")?
+        && config_python != python
+    {
+        return Err("Tool setup returned inconsistent Python paths.".into());
+    }
+    if !matches!(python.as_str(), "python" | "python3" | "python.exe") {
+        let path = Path::new(&python);
+        if !path.is_file() {
+            return Err("Tool setup returned a missing Python interpreter.".into());
+        }
+        let canonical = path
+            .canonicalize()
+            .map_err(|error| format!("Tool setup Python is unavailable: {error}"))?;
+        let configured = Path::new(configured_python)
+            .canonicalize()
+            .ok()
+            .filter(|_| Path::new(configured_python).is_file());
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        if !canonical.starts_with(&tools)
+            && !canonical.starts_with(&root)
+            && configured.as_ref() != Some(&canonical)
+        {
+            return Err(
+                "Tool setup returned a Python interpreter outside the configured and Atlas locations."
+                    .into(),
+            );
+        }
+    }
+    Ok((config_path, python))
+}
+
 fn run_import_inner(
     options: ImportOptions,
     tx: &mpsc::Sender<Message>,
@@ -449,7 +669,11 @@ fn run_import_inner(
     }
     let bootstrap = options.root.join("distribution/bootstrap_tools.py");
     let importer = options.root.join("importer/import_game.py");
-    if !bootstrap.is_file() || !importer.is_file() {
+    let script_ok = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+    };
+    if !script_ok(&bootstrap) || !script_ok(&importer) {
         let missing = [&bootstrap, &importer]
             .into_iter()
             .filter(|path| !path.is_file())
@@ -513,15 +737,9 @@ fn run_import_inner(
         .rev()
         .find(|e| e.get("event").and_then(|v| v.as_str()) == Some("ready"))
         .ok_or("Tool setup did not return a ready configuration.")?;
-    let config = ready
-        .get("config_path")
-        .and_then(|v| v.as_str())
-        .ok_or("Tool setup did not return config_path")?;
-    let python = ready
-        .get("python")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&options.python);
-    let mut command = crate::process::command(python);
+    let (config, python) =
+        validate_bootstrap_ready(ready, &options.home, &options.root, &options.python)?;
+    let mut command = crate::process::command(&python);
     root_env(&mut command, &options.home);
     command
         .arg("-u")

@@ -986,3 +986,23 @@ class TargetedStoryPrefabTests(unittest.TestCase):
                     "story_trigger.prefab_ghi.bundle",
                 ],
             )
+
+
+class ValidatorCapTests(unittest.TestCase):
+    def test_capped_read_checks_stat_size_before_reading(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "huge.json"
+            with path.open("wb") as stream:
+                stream.truncate(1025)
+            with self.assertRaisesRegex(ValueError, "Oversized test JSON"):
+                module._read_capped(path, 1024, "test JSON")
+
+    def test_capped_json_and_hash_stream_within_limit(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "small.json"
+            path.write_text('{"ok": true}', encoding="utf-8")
+            self.assertEqual(module._read_json_capped(path, 1024), {"ok": True})
+            self.assertEqual(
+                module._sha256_capped(path, 1024),
+                hashlib.sha256(path.read_bytes()).hexdigest(),
+            )

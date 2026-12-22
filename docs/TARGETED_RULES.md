@@ -414,3 +414,32 @@ code.
   attachment record and importing per-face ladder transforms with
   the planner catalogue, then dropping the stacked-placement
   inference and the hard-coded offsets.
+
+## Importer resource trust boundary and robustness caps
+
+- Where: `src/setup.rs` (`REQUIRED_RESOURCES`, `validated_resources`),
+  `src/setup_runner.rs`, `src/process.rs`, and the validator and
+  save/planner limits named in those files.
+- Rule: Atlas executes importer scripts only from an explicitly
+  configured root, a known packaged layout beside the executable, or
+  a source checkout identified by the executable sitting under its
+  `target/` directory. Current-directory and compile-time manifest
+  fallbacks require `ATLAS_DEV_RESOURCES=1`. A root must contain the
+  full required core file set, and the root and required paths must
+  not be symlinks. A bundled Python symlink is accepted only when it
+  resolves inside that validated root.
+- Why: importer scripts and the bundled interpreter are code. The
+  directory Atlas happens to be launched from, or a stale checkout
+  path, must not silently become that code.
+- Evidence: packaged layouts are `Contents/Resources/atlas-distribution`
+  on macOS and `resources/atlas-distribution` elsewhere, from
+  `distribution/package_release.py`; source builds run from
+  `<checkout>/target/<profile>/`.
+- Caps: subprocess line, retained-event, log-file and validator
+  file-size limits, plus planner/save entry limits, are Atlas-chosen
+  robustness bounds rather than game facts. They are named beside the
+  code that enforces them and should be raised only with evidence a
+  legitimate import or save exceeds them.
+- Remove by: signing or hash-pinning the complete resource tree and
+  verifying it before execution, which would make layout trust less
+  load-bearing.

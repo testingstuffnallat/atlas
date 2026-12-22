@@ -215,6 +215,60 @@ def normalize_game(selected: Path):
 # clone of the same tree. Keying by device/inode/size/mtime means a
 # hardlinked clone reuses the first pass, while a copied or mutated tile
 # (new inode or mtime) is always re-read and re-checked.
+# Validator robustness caps. These are Atlas-chosen bounds, stated in
+# docs/TARGETED_RULES.md: every validator file is stat-checked before
+# it is read, reads stop one byte past the cap, and hashes stream.
+# Legitimate imported files are far below the JSON caps; terrain and
+# planner geometry caps match the vertex/index limits already enforced.
+MAX_VALIDATOR_JSON_BYTES = 512 * 1024 * 1024
+MAX_VALIDATOR_INDEX_BYTES = 64 * 1024 * 1024
+MAX_VALIDATOR_BINARY_BYTES = 512 * 1024 * 1024
+MAX_TERRAIN_BYTES = 400_000_040
+MAX_VALIDATOR_TILES = 16384
+MAX_VALIDATOR_MODELS = 16384
+
+
+def _read_capped(path, limit, label):
+    """Read a validator file only after a stat size check.
+
+    Symlinks are rejected: staged import trees contain real files, and
+    a link must not redirect validation (or later activation) outside
+    the tree being checked.
+    """
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"Missing {label}: {path.name}")
+    if path.stat().st_size > limit:
+        raise ValueError(f"Oversized {label}: {path.name}")
+    with path.open("rb") as stream:
+        raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError(f"Oversized {label}: {path.name}")
+    return raw
+
+
+def _read_json_capped(path, limit=MAX_VALIDATOR_JSON_BYTES, label="JSON"):
+    return json.loads(_read_capped(path, limit, label).decode("utf-8-sig"))
+
+
+def _sha256_capped(path, limit=MAX_VALIDATOR_BINARY_BYTES, label="file"):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"Missing {label}: {path.name}")
+    if path.stat().st_size > limit:
+        raise ValueError(f"Oversized {label}: {path.name}")
+    digest = hashlib.sha256()
+    total = 0
+    with path.open("rb") as stream:
+        while True:
+            chunk = stream.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise ValueError(f"Oversized {label}: {path.name}")
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 _tile_facts_cache = {}
 _tile_facts_lock = threading.Lock()
 
@@ -247,11 +301,14 @@ def _tile_facts(source, compression, need_digest=False):
         facts = _tile_facts_cache.get(key)
     if facts is not None and (facts[4] is not None or not need_digest):
         return facts
-    raw = source.read_bytes()
+    raw = _read_capped(source, MAX_TERRAIN_BYTES, "terrain tile")
     if compression == "zlib":
         import zlib
 
-        raw = zlib.decompress(raw)
+        decompressor = zlib.decompressobj()
+        raw = decompressor.decompress(raw, MAX_TERRAIN_BYTES + 1)
+        if len(raw) > MAX_TERRAIN_BYTES or decompressor.unconsumed_tail:
+            raise ValueError("Oversized decompressed terrain tile")
     header_ok = len(raw) >= 40 and raw[:8] == b"ATLAS3D1"
     vertices, indices = (
         struct.unpack_from("<II", raw, 8) if header_ok else (None, None)
@@ -295,9 +352,7 @@ def _parallel_tile_facts(jobs, workers):
 
 def validate_view_mesh(folder, workers=None):
     path = folder / "terrain.bin"
-    if not path.is_file() or path.stat().st_size > 400_000_040:
-        raise ValueError("Missing or oversized 3D terrain")
-    data = path.read_bytes()
+    data = _read_capped(path, MAX_TERRAIN_BYTES, "3D terrain")
     if len(data) < 40 or data[:8] != b"ATLAS3D1":
         raise ValueError("Invalid 3D terrain header")
     vertices, indices = struct.unpack_from("<II", data, 8)
@@ -325,7 +380,7 @@ def validate_view_mesh(folder, workers=None):
         or max(refs) >= vertices
     ):
         raise ValueError("Invalid 3D terrain geometry")
-    index = json.loads((folder / "index.json").read_text(encoding="utf-8-sig"))
+    index = _read_json_capped(folder / "index.json", MAX_VALIDATOR_INDEX_BYTES, "terrain index")
     if (
         index.get("version") != 1
         or index.get("vertices") != vertices
@@ -333,6 +388,8 @@ def validate_view_mesh(folder, workers=None):
     ):
         raise ValueError("3D terrain index does not match its geometry")
     tiles = index.get("tiles", [])
+    if not isinstance(tiles, list) or len(tiles) > MAX_VALIDATOR_TILES:
+        raise ValueError("Invalid terrain tile count")
     seen = set()
     jobs = []
     structural = {}
@@ -373,7 +430,7 @@ def validate_view_mesh(folder, workers=None):
 def validate_terrain_colours(data, workers=None):
     """Colour bindings belong to one exact mesh, while textures remain independently owned."""
     folder = data / "terrain-colours"
-    doc = json.loads((folder / "index.json").read_text(encoding="utf-8-sig"))
+    doc = _read_json_capped(folder / "index.json", MAX_VALIDATOR_INDEX_BYTES, "terrain colour index")
     mesh = data / "mesh3d/terrain.bin"
     with mesh.open("rb") as stream:
         header = stream.read(16)
@@ -386,11 +443,15 @@ def validate_terrain_colours(data, workers=None):
         or doc.get("index_count") != indices
     ):
         raise ValueError("Terrain colours do not match the viewing mesh")
-    if doc.get("source_mesh_sha256") != hashlib.sha256(mesh.read_bytes()).hexdigest():
+    if doc.get("source_mesh_sha256") != _sha256_capped(
+        mesh, MAX_TERRAIN_BYTES, "terrain colour mesh"
+    ):
         raise ValueError(
             "Terrain colour bindings belong to another mesh; import terrain colours again"
         )
-    types = (folder / "vertex-types.bin").read_bytes()
+    if not 0 < vertices <= 10000000 or not 0 < indices <= 36000000:
+        raise ValueError("Invalid terrain colour mesh counts")
+    types = _read_capped(folder / "vertex-types.bin", vertices, "terrain material bindings")
     if len(types) != vertices:
         raise ValueError("Truncated terrain material bindings")
     materials = doc.get("materials", [])
@@ -450,13 +511,19 @@ def validate_terrain_colours(data, workers=None):
                 raise ValueError("Missing terrain texture: " + name)
     tile_index = data / "mesh3d/index.json"
     tiles = (
-        json.loads(tile_index.read_text(encoding="utf-8-sig")).get("tiles", [])
+        _read_json_capped(tile_index, MAX_VALIDATOR_INDEX_BYTES, "terrain index").get(
+            "tiles", []
+        )
         if tile_index.is_file()
         else []
     )
+    if not isinstance(tiles, list) or len(tiles) > MAX_VALIDATOR_TILES:
+        raise ValueError("Invalid terrain tile count")
     if tiles:
-        sampling = json.loads(
-            (folder / "material-sampling-index.json").read_text(encoding="utf-8-sig")
+        sampling = _read_json_capped(
+            folder / "material-sampling-index.json",
+            MAX_VALIDATOR_INDEX_BYTES,
+            "material sampling index",
         )
         bindings = {item["key"]: item for item in sampling.get("tiles", [])}
         jobs = []
@@ -475,7 +542,13 @@ def validate_terrain_colours(data, workers=None):
                     "vertex_count"
                 ] != tile["vertices"]:
                     raise ValueError("Truncated terrain tile material bindings")
-                if not set((folder / relative).read_bytes()) <= material_types:
+                if not set(
+                    _read_capped(
+                        folder / relative,
+                        tile["vertices"],
+                        "terrain tile material bindings",
+                    )
+                ) <= material_types:
                     raise ValueError(
                         "Terrain tile vertex references a missing material"
                     )
@@ -513,7 +586,7 @@ def validate_extraction_report(data):
     path = data / "extraction-report.json"
     if not path.is_file():
         return
-    report = json.loads(path.read_text(encoding="utf-8-sig"))
+    report = _read_json_capped(path, MAX_VALIDATOR_INDEX_BYTES, "extraction report")
     errors = report.get("errors") or []
     if errors:
         shown = "; ".join(f"{src}: {error}" for src, error in errors[:5])
@@ -548,7 +621,7 @@ def validate_data(data: Path):
     validate_extraction_report(data)
     if (data / "mesh3d").exists():
         validate_view_mesh(data / "mesh3d")
-    meta = json.loads((data / "metadata.json").read_text(encoding="utf-8-sig"))
+    meta = _read_json_capped(data / "metadata.json", MAX_VALIDATOR_INDEX_BYTES, "metadata")
     n = meta["width"] * meta["height"]
     if meta["width"] not in (1024, 2048, 4096) or meta["height"] != meta["width"]:
         raise ValueError("Unsupported terrain dimensions")
@@ -579,7 +652,8 @@ def validate_data(data: Path):
     types = len(meta["types"])
     sources = len(meta["sources"])
     for x, y, z, entity, source in struct.iter_unpack(
-        "<fffII", (data / "objects.bin").read_bytes()
+        "<fffII",
+        _read_capped(data / "objects.bin", MAX_VALIDATOR_BINARY_BYTES, "objects"),
     ):
         if (
             entity >= types
@@ -588,7 +662,8 @@ def validate_data(data: Path):
         ):
             raise ValueError("Invalid object reference/position")
     for x, y, z, biome, mask, density, source in struct.iter_unpack(
-        "<fffIIfI", (data / "slots.bin").read_bytes()
+        "<fffIIfI",
+        _read_capped(data / "slots.bin", MAX_VALIDATOR_BINARY_BYTES, "slots"),
     ):
         if (
             source >= sources
@@ -596,22 +671,32 @@ def validate_data(data: Path):
             or not all(math.isfinite(v) for v in [x, y, z, density])
         ):
             raise ValueError("Invalid slot reference/position")
-    if any(v >= len(meta["biomes"]) for v in (data / "biomes.bin").read_bytes()):
+    if any(
+        v >= len(meta["biomes"])
+        for v in _read_capped(data / "biomes.bin", n, "biome grid")
+    ):
         raise ValueError("Invalid biome reference")
     for name in [
         name
         for name in ["lifepod-start-mask.bin", "mvb-placement-mask.bin"]
         if name in required
     ]:
-        mask = (data / name).read_bytes()
+        mask = _read_capped(data / name, 512 * 512, "placement mask")
         if len(mask) != 512 * 512 or any(v not in (0, 1) for v in mask):
             raise ValueError("Invalid placement mask: " + name)
     offsets = list(
         struct.unpack(
-            "<" + str(n + 1) + "I", (data / "cave-interval-offsets.bin").read_bytes()
+            "<" + str(n + 1) + "I",
+            _read_capped(
+                data / "cave-interval-offsets.bin",
+                (n + 1) * 4,
+                "cave interval offsets",
+            ),
         )
     )
-    pairs = (data / "cave-intervals.bin").read_bytes()
+    pairs = _read_capped(
+        data / "cave-intervals.bin", MAX_VALIDATOR_BINARY_BYTES, "cave intervals"
+    )
     if (
         len(pairs) % 8
         or offsets[0] != 0
@@ -629,17 +714,20 @@ def validate_data(data: Path):
     ).stat().st_size != n:
         raise ValueError("Invalid small cave groups")
     for name in ["small-cave-groups.bin", "small-cave-surface-groups.bin"]:
-        if any(v > 15 for v in (data / name).read_bytes()):
+        if any(
+            v > 15
+            for v in _read_capped(data / name, MAX_VALIDATOR_BINARY_BYTES, "small cave groups")
+        ):
             raise ValueError("Unknown small cave group")
     for name in required:
         if name.endswith(".json"):
-            json.loads((data / name).read_text(encoding="utf-8-sig"))
+            _read_json_capped(data / name, MAX_VALIDATOR_JSON_BYTES, name)
     for table in [
         "catalog.json",
         "object-capabilities.json",
         "entity-identifiers.json",
     ]:
-        if set(json.loads((data / table).read_text(encoding="utf-8-sig"))) != {
+        if set(_read_json_capped(data / table, MAX_VALIDATOR_JSON_BYTES, table)) != {
             e["id"] for e in meta["types"]
         }:
             raise ValueError("Incomplete entity table: " + table)
@@ -677,7 +765,7 @@ def validate_reference_data(data):
     path = data / "encyclopedia-details.json"
     if not path.is_file():
         return
-    doc = json.loads(path.read_text(encoding="utf-8-sig"))
+    doc = _read_json_capped(path, MAX_VALIDATOR_JSON_BYTES, "encyclopedia details")
     if doc.get("schema_version") != 1 or not isinstance(doc.get("entries"), dict):
         raise ValueError("Invalid encyclopedia details format")
 
@@ -695,13 +783,15 @@ def validate_fragment_models(data):
     index_path = folder / "index.json"
     if not index_path.is_file():
         return
-    doc = json.loads(index_path.read_text(encoding="utf-8-sig"))
+    doc = _read_json_capped(index_path, MAX_VALIDATOR_INDEX_BYTES, "fragment model index")
     if (
         not isinstance(doc, dict)
         or doc.get("schema_version") != 1
         or not isinstance(doc.get("models"), list)
         or not doc["models"]
+        or len(doc["models"]) > MAX_VALIDATOR_MODELS
         or not isinstance(doc.get("omitted"), list)
+        or len(doc["omitted"]) > MAX_VALIDATOR_MODELS
     ):
         raise ValueError("Invalid fragment model index")
     seen = set()
@@ -719,7 +809,8 @@ def validate_fragment_models(data):
         mesh = folder / mesh_name
         if not mesh.is_file() or mesh.is_symlink():
             raise ValueError("Missing fragment mesh " + mesh_name)
-        raw = mesh.read_bytes()[:40]
+        with mesh.open("rb") as stream:
+            raw = stream.read(40)
         if len(raw) < 40 or raw[:8] != b"ATLAS3D1":
             raise ValueError("Invalid fragment mesh " + mesh_name)
         vertices, indices = struct.unpack_from("<II", raw, 8)
@@ -735,10 +826,12 @@ def validate_fragment_models(data):
         sidecar_path = folder / "textures" / (Path(mesh_name).stem + ".json")
         if not sidecar_path.is_file() or sidecar_path.is_symlink():
             raise ValueError("Missing fragment texture sidecar " + mesh_name)
-        sidecar = json.loads(sidecar_path.read_text(encoding="utf-8-sig"))
-        if not isinstance(sidecar, dict) or sidecar.get("mesh_sha256") != hashlib.sha256(
-            mesh.read_bytes()
-        ).hexdigest():
+        sidecar = _read_json_capped(
+            sidecar_path, MAX_VALIDATOR_INDEX_BYTES, "fragment texture sidecar"
+        )
+        if not isinstance(sidecar, dict) or sidecar.get(
+            "mesh_sha256"
+        ) != _sha256_capped(mesh, MAX_VALIDATOR_BINARY_BYTES, "fragment mesh"):
             raise ValueError("Fragment textures do not match geometry " + mesh_name)
         uv_name = sidecar.get("uv_file")
         if not isinstance(uv_name, str) or Path(uv_name).name != uv_name:
@@ -755,8 +848,8 @@ def validate_fragment_models(data):
                 continue
             path = data / name
             actual = (
-                hashlib.sha256(path.read_bytes()).hexdigest()
-                if path.is_file()
+                _sha256_capped(path, MAX_VALIDATOR_JSON_BYTES, name)
+                if path.is_file() and not path.is_symlink()
                 else None
             )
             if actual != expected:
@@ -770,8 +863,13 @@ def validate_fragment_models(data):
 
 def validate_base_planner(data):
     """Validate every independently owned planner model/media reference before swap."""
-    doc = json.loads((data / "base-planner.json").read_text(encoding="utf-8-sig"))
-    if doc.get("schema_version") != 1 or not doc.get("pieces"):
+    doc = _read_json_capped(data / "base-planner.json", MAX_VALIDATOR_JSON_BYTES, "base planner catalog")
+    if (
+        doc.get("schema_version") != 1
+        or not isinstance(doc.get("pieces"), list)
+        or not doc.get("pieces")
+        or len(doc["pieces"]) > MAX_VALIDATOR_MODELS
+    ):
         raise ValueError("Invalid base-planner catalog")
     # Same contract as tools/base_planner_rules.validate_rules: empty
     # rules would silently zero every placement/power total.
@@ -834,10 +932,12 @@ def validate_base_planner(data):
             or path.stat().st_size > 300_000_000
         ):
             raise ValueError("Invalid base-planner texture descriptor")
-        visual = json.loads(path.read_text(encoding="utf-8-sig"))
+        visual = _read_json_capped(path, 300_000_000, "base-planner texture descriptor")
         if not isinstance(visual, dict):
             raise ValueError("Invalid base-planner texture descriptor")
-        if visual.get("mesh_sha256") != hashlib.sha256(model.read_bytes()).hexdigest():
+        if visual.get("mesh_sha256") != _sha256_capped(
+            model, MAX_VALIDATOR_BINARY_BYTES, "base-planner model"
+        ):
             raise ValueError("Planner textures do not match geometry")
         uv = visual.get("uv", [])
         if (
@@ -967,7 +1067,7 @@ def validate_base_planner(data):
             ):
                 raise ValueError("Missing base-planner asset: " + name)
             if kind == "mesh":
-                raw = target.read_bytes()
+                raw = _read_capped(target, MAX_VALIDATOR_BINARY_BYTES, "base-planner model")
                 if len(raw) < 40 or raw[:8] != b"ATLAS3D1":
                     raise ValueError("Invalid base-planner model")
                 nv, ni, *bounds = struct.unpack_from("<II6f", raw, 8)
@@ -994,7 +1094,8 @@ def validate_base_planner(data):
                 appearance(target, ni)
             elif (
                 target.suffix.lower() != ".png"
-                or target.read_bytes()[:8] != b"\x89PNG\r\n\x1a\n"
+                or target.stat().st_size > 128_000_000
+                or target.open("rb").read(8) != b"\x89PNG\r\n\x1a\n"
             ):
                 raise ValueError("Invalid base-planner icon")
 

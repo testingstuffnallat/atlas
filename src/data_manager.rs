@@ -242,21 +242,26 @@ impl Manager {
         self.worker = Some(rx);
         self.message = Some("Deleting imported data…".into());
         thread::spawn(move || {
-            let result = crate::process::command(crate::setup::local_python())
+            let mut command = crate::process::command(crate::setup::local_python());
+            command
                 .arg(crate::setup::resources().join("importer/manage_data.py"))
                 .arg("--data")
                 .arg(root)
                 .arg("--delete")
-                .arg(&key)
-                .output()
-                .map_err(|e| e.to_string())
-                .and_then(|o| {
-                    if o.status.success() {
-                        Ok(())
-                    } else {
-                        Err(String::from_utf8_lossy(&o.stderr).trim().to_owned())
-                    }
-                });
+                .arg(&key);
+            let result = crate::process::output_capped(
+                &mut command,
+                std::time::Duration::from_secs(300),
+                1024 * 1024,
+                1024 * 1024,
+            )
+            .and_then(|o| {
+                if o.status.success() {
+                    Ok(())
+                } else {
+                    Err(String::from_utf8_lossy(&o.stderr).trim().to_owned())
+                }
+            });
             let _ = tx.send((key, result));
         });
     }

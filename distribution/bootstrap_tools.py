@@ -27,7 +27,55 @@ import urllib.request
 import zipfile
 
 BASE = Path(__file__).resolve().parent
-CATALOG = json.loads((BASE / "tool-catalog.json").read_text(encoding="utf-8-sig"))
+
+# Stat-before-read caps for bootstrap's own small authored/state files
+# and tool logs. Downloads and archives have their own checksum and
+# extraction limits below.
+MAX_BOOTSTRAP_JSON_BYTES = 4 * 1024 * 1024
+MAX_BOOTSTRAP_SOURCE_BYTES = 64 * 1024 * 1024
+MAX_TOOL_LOG_RETURN_BYTES = 16 * 1024 * 1024
+
+
+def read_json_capped(path, limit=MAX_BOOTSTRAP_JSON_BYTES):
+    path = Path(path)
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > limit:
+        raise ValueError(f"Missing or oversized JSON file: {path.name}")
+    with path.open("rb") as stream:
+        raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError(f"Oversized JSON file: {path.name}")
+    return json.loads(raw.decode("utf-8-sig"))
+
+
+def sha256_capped(path, limit=MAX_BOOTSTRAP_SOURCE_BYTES):
+    path = Path(path)
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > limit:
+        raise ValueError(f"Missing or oversized source file: {path.name}")
+    digest = hashlib.sha256()
+    total = 0
+    with path.open("rb") as stream:
+        while True:
+            chunk = stream.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise ValueError(f"Oversized source file: {path.name}")
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def read_log_tail(path, limit=MAX_TOOL_LOG_RETURN_BYTES):
+    path = Path(path)
+    size = path.stat().st_size
+    with path.open("rb") as stream:
+        if size > limit:
+            stream.seek(size - limit)
+        raw = stream.read(limit + 1)
+    return raw.decode("utf-8-sig", errors="replace")
+
+
+CATALOG = read_json_capped(BASE / "tool-catalog.json")
 ALLOWED_HOSTS = {"github.com", "builds.dotnet.microsoft.com", "api.github.com"}
 
 # Single definitions for the authored helper file sets and rasterizers.
@@ -112,7 +160,17 @@ def helper_source_digest(source_files):
     for path in source_files:
         digest.update(Path(path).name.encode())
         digest.update(b"\0")
-        digest.update(Path(path).read_bytes())
+        # Streamed and capped; digest value is unchanged.
+        with Path(path).open("rb") as stream:
+            total = 0
+            while True:
+                chunk = stream.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_BOOTSTRAP_SOURCE_BYTES:
+                    raise ValueError(f"Oversized source file: {Path(path).name}")
+                digest.update(chunk)
         digest.update(b"\0")
     return digest.hexdigest()
 
@@ -156,9 +214,7 @@ def helper_stale(helper_files, source_files, stamp_dir=None):
     stamp = stamp_dir / HELPER_STAMP_NAME
     if stamp.is_file():
         try:
-            recorded = json.loads(stamp.read_text(encoding="utf-8-sig"))[
-                "source_sha256"
-            ]
+            recorded = read_json_capped(stamp)["source_sha256"]
         except (ValueError, KeyError, TypeError):
             return True
         return recorded != helper_source_digest(source_files)
@@ -571,9 +627,9 @@ def run(command, reporter, log, env=None):
                     process.wait()
             raise
     if process.returncode:
-        tail = log.read_text(errors="replace", encoding="utf-8-sig")[-4000:]
+        tail = read_log_tail(log, 65536)[-4000:]
         raise SetupError("Tool step failed; log: " + str(log) + "\n" + tail)
-    return log.read_text(errors="replace", encoding="utf-8-sig")
+    return read_log_tail(log)
 
 
 def python_ready(python):
@@ -928,7 +984,7 @@ def _pinned_terrain_source_current(resource_root):
     if not manifest_path.is_file():
         return None
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+        manifest = read_json_capped(manifest_path)
         expected = manifest["source_sha256"]
     except (ValueError, KeyError, TypeError):
         return None
@@ -936,7 +992,7 @@ def _pinned_terrain_source_current(resource_root):
         path = Path(resource_root) / relative
         if not path.is_file():
             return None
-        if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+        if sha256_capped(path) != digest:
             return False
     return True
 
@@ -1011,9 +1067,7 @@ def ensure_terrain_probe(resource_root, cache, download_tools, reporter, explici
             "TerrainProbe helper (Subnautica and Below Zero variants), or "
             "publish importer/TerrainProbe into importer/TerrainProbe/published/."
         )
-    manifest = json.loads(
-        (BASE / "build-tools.json").read_text(encoding="utf-8-sig")
-    )
+    manifest = read_json_capped(BASE / "build-tools.json")
     entry = dict(
         url=(
             "https://github.com/"

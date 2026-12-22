@@ -12,6 +12,12 @@ use std::{
 
 const BENCHMARK: &str = include_str!("../assets/base-plan-benchmark.json");
 const MAX_SAVE_BYTES: u64 = 64 * 1024 * 1024;
+/// Component cap shared with companion plan sharing. Planner geometry,
+/// energy and grouping work grows faster than linearly in places, so a
+/// crafted plan must not be able to make every frame quadratic.
+pub(super) const MAX_PLAN_COMPONENTS: usize = 50_000;
+const MAX_PLAN_GATHERED: usize = 10_000;
+const MAX_TECH_NAME_BYTES: usize = 256;
 
 fn legacy_game() -> String {
     "subnautica".into()
@@ -153,14 +159,45 @@ impl Library {
         Err("Too many saved plans with that name.".into())
     }
     fn read_plan(path: &Path) -> Result<(String, Plan), String> {
-        let metadata = std::fs::metadata(path).map_err(|e| e.to_string())?;
+        let metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
         if metadata.len() > MAX_SAVE_BYTES {
             return Err("This plan exceeds the 64 MB limit.".into());
         }
-        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        if metadata.file_type().is_symlink() {
+            return Err("Saved plans must be regular files, not symbolic links.".into());
+        }
+        let bytes = {
+            use std::io::Read;
+            let mut stream = std::fs::File::open(path).map_err(|e| e.to_string())?;
+            let mut bytes = Vec::new();
+            stream
+                .by_ref()
+                .take(MAX_SAVE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| e.to_string())?;
+            if bytes.len() as u64 > MAX_SAVE_BYTES {
+                return Err("This plan exceeds the 64 MB limit.".into());
+            }
+            bytes
+        };
         let value: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|e| format!("Cannot read plan: {e}"))?;
         crate::game_profile::validate_manifest(&value, crate::game_profile::active())?;
+        // Reject crafted component counts before deserialising clones.
+        let plan_value = value.get("plan").unwrap_or(&value);
+        let count = |key: &str| {
+            plan_value
+                .get(key)
+                .and_then(|items| items.as_array())
+                .map_or(0, Vec::len)
+        };
+        if count("placements") > MAX_PLAN_COMPONENTS
+            || count("attachments") + count("disabled_partitions") > MAX_PLAN_COMPONENTS
+            || count("placements") + count("attachments") + count("disabled_partitions")
+                > MAX_PLAN_COMPONENTS
+        {
+            return Err("This plan contains too many components.".into());
+        }
         let name = path
             .file_stem()
             .unwrap_or_default()
@@ -322,7 +359,18 @@ pub(super) fn validate(plan: &Plan) -> Result<(), String> {
     {
         return Err("Invalid base depth or sunlight value.".into());
     }
-    if plan.base_names.len() > 50000 || plan.base_names.values().any(|n| n.len() > 256) {
+    if plan.placements.len() > MAX_PLAN_COMPONENTS
+        || plan.attachments.len() + plan.disabled_partitions.len() > MAX_PLAN_COMPONENTS
+        || plan.placements.len() + plan.attachments.len() + plan.disabled_partitions.len()
+            > MAX_PLAN_COMPONENTS
+    {
+        return Err("This plan contains too many components.".into());
+    }
+    if plan.base_names.len() > MAX_PLAN_COMPONENTS
+        || plan.base_names.values().any(|n| n.len() > 256)
+        || plan.gathered.len() > MAX_PLAN_GATHERED
+        || plan.gathered.iter().any(|n| n.len() > MAX_TECH_NAME_BYTES)
+    {
         return Err("Invalid base names.".into());
     }
     let mut ids = BTreeSet::new();
@@ -333,6 +381,7 @@ pub(super) fn validate(plan: &Plan) -> Result<(), String> {
             || piece.base_id > u64::MAX / 2
             || !ids.insert(piece.id)
             || piece.tech.is_empty()
+            || piece.tech.len() > MAX_TECH_NAME_BYTES
             || piece.yaw > 3
             || piece.charging_capacity.is_some_and(|capacity| {
                 !capacity.is_finite() || capacity <= 0.0 || capacity > 100_000.0
@@ -352,6 +401,7 @@ pub(super) fn validate(plan: &Plan) -> Result<(), String> {
             || !ids.insert(item.id)
             || !parents.contains(&item.parent_id)
             || item.tech.is_empty()
+            || item.tech.len() > MAX_TECH_NAME_BYTES
         {
             return Err("Invalid interior component or missing parent room.".into());
         }
@@ -602,6 +652,16 @@ impl Planner {
                 if let Some(&new) = remap.get(&id) {
                     self.plan.base_names.insert(new, name);
                 }
+            }
+            if self.plan.placements.len()
+                + self.plan.attachments.len()
+                + self.plan.disabled_partitions.len()
+                + incoming.placements.len()
+                + incoming.attachments.len()
+                + incoming.disabled_partitions.len()
+                > MAX_PLAN_COMPONENTS
+            {
+                return Err("Merging this plan would exceed the component limit.".into());
             }
             self.plan.placements.extend(incoming.placements);
             self.plan.attachments.extend(incoming.attachments);
@@ -923,6 +983,14 @@ mod tests {
             let path = write_temp(name, contents);
             assert_eq!(Library::read_plan(&path).err().unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn validate_rejects_crafted_component_counts() {
+        let placements = (1..=MAX_PLAN_COMPONENTS as u64 + 1)
+            .map(|id| placement(id, 10))
+            .collect();
+        assert!(validate(&plan_with(placements)).is_err());
     }
 
     #[test]
