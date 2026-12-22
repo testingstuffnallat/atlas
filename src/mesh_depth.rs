@@ -22,7 +22,10 @@
 //!   in exchange for half the storage of f32 and exact integer
 //!   compression behaviour. Shading itself uses f32 strip buffers.
 
-use crate::map3d::{geometry::TileEntry, seams::BoundaryWelder};
+use crate::map3d::{
+    geometry::TileEntry,
+    seams::{BoundaryWelder, tile_coordinate},
+};
 use crate::maps::{self, DepthParams, DepthPreset};
 use atlas_core::{Metadata, REGION_NONE};
 use std::io::{Read, Write};
@@ -218,14 +221,25 @@ fn stream_mesh_triangles(
         return Err(format!("{}: unsupported mesh size", path.display()));
     }
     let mut vertices = vec![[0f32; 3]; nv];
-    let mut record = [0u8; 24];
-    for vertex in &mut vertices {
+    let mut chunk = vec![0u8; 24 * 8192];
+    let mut done = 0usize;
+    while done < nv {
+        let want = (nv - done).min(8192);
         reader
-            .read_exact(&mut record)
+            .read_exact(&mut chunk[..want * 24])
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        for axis in 0..3 {
-            vertex[axis] = f32::from_le_bytes(record[axis * 4..axis * 4 + 4].try_into().unwrap());
+        for (record, vertex) in chunk[..want * 24]
+            .as_chunks::<24>()
+            .0
+            .iter()
+            .zip(&mut vertices[done..done + want])
+        {
+            for axis in 0..3 {
+                vertex[axis] =
+                    f32::from_le_bytes(record[axis * 4..axis * 4 + 4].try_into().unwrap());
+            }
         }
+        done += want;
     }
     let mut welded = 0usize;
     if let Some(welder) = welder {
@@ -666,13 +680,29 @@ pub(crate) fn run(args: &[String]) -> Result<String, String> {
     let pixel = meta.world_size / resolution as f32;
     let mut triangles = 0usize;
     let mut binned = 0usize;
-    let mesh_files = mesh_files(&options.root)?;
+    let mut mesh_files = mesh_files(&options.root)?;
+    // Neighbour locality: row-major tile order keeps each tile's
+    // neighbours recent in the boundary cache. Bin record order
+    // does not affect the raster, which keeps the topmost hit.
+    mesh_files.sort_by(|(file_a, entry_a), (file_b, entry_b)| {
+        let key = |entry: &Option<TileEntry>| {
+            entry
+                .as_ref()
+                .and_then(|entry| tile_coordinate(&entry.key))
+                .map(|[x, y, z]| (0, z, y, x))
+                .unwrap_or((1, 0, 0, 0))
+        };
+        key(entry_a)
+            .cmp(&key(entry_b))
+            .then_with(|| file_a.cmp(file_b))
+    });
     let mesh_tile_files = mesh_files.len();
+    let seam_cache_bytes = (options.budget.bytes() / 4).min(256 * 1024 * 1024);
     let mut seam_welded_vertices = 0usize;
     let mut seam_welded_tiles = 0usize;
     for (file, entry) in mesh_files {
         let mut welder = match &entry {
-            Some(entry) => BoundaryWelder::new(&options.root, entry)?,
+            Some(entry) => BoundaryWelder::new(&options.root, entry, seam_cache_bytes)?,
             None => None,
         };
         let (_, welded) = stream_mesh_triangles(&file, welder.as_mut(), |tri| {
@@ -1123,6 +1153,10 @@ pub(crate) fn run(args: &[String]) -> Result<String, String> {
     metrics["mesh_tile_files"] = serde_json::json!(mesh_tile_files);
     metrics["seam_welded_vertices"] = serde_json::json!(seam_welded_vertices);
     metrics["seam_welded_tiles"] = serde_json::json!(seam_welded_tiles);
+    if let Some((loads, hits)) = BoundaryWelder::cache_stats(&options.root) {
+        metrics["seam_boundary_loads"] = serde_json::json!(loads);
+        metrics["seam_boundary_hits"] = serde_json::json!(hits);
+    }
     let metrics_path = options.output.join("mesh-depth-metrics.json");
     std::fs::write(
         &metrics_path,

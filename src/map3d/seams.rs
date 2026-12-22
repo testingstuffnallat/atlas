@@ -8,7 +8,10 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     io::{BufReader, Read},
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::SystemTime,
 };
 
@@ -37,11 +40,43 @@ fn cell(v: [f32; 3], detail: f32) -> Cell {
     std::array::from_fn(|i| (v[i] / detail).floor() as i32)
 }
 
-#[derive(Default)]
 struct Cache<V> {
     entries: HashMap<String, Arc<Boundary<V>>>,
     order: VecDeque<String>,
     bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+impl<V> Default for Cache<V> {
+    fn default() -> Self {
+        Self::with_limits(64, CACHE_BYTES)
+    }
+}
+impl<V> Cache<V> {
+    fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+    fn set_limits(&mut self, max_entries: usize, max_bytes: usize) {
+        self.max_entries = max_entries;
+        self.max_bytes = max_bytes;
+        self.evict();
+    }
+    fn evict(&mut self) {
+        while self.bytes > self.max_bytes || self.entries.len() > self.max_entries {
+            let Some(key) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(old) = self.entries.remove(&key) {
+                self.bytes -= bytes(&old);
+            }
+        }
+    }
 }
 fn bytes<V>(map: &Boundary<V>) -> usize {
     map.capacity() * 64
@@ -61,14 +96,7 @@ impl<V> Cache<V> {
         self.bytes += bytes(&boundary);
         self.order.retain(|v| v != key);
         self.order.push_back(key.into());
-        while self.bytes > CACHE_BYTES || self.entries.len() > 64 {
-            let Some(key) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(old) = self.entries.remove(&key) {
-                self.bytes -= bytes(&old);
-            }
-        }
+        self.evict();
         boundary
     }
 }
@@ -81,6 +109,8 @@ struct Source {
     // Position-only boundaries for mesh-depth rasterisation, kept
     // separate so a zero normal can never poison viewer welding.
     position_cache: Mutex<Cache<[f32; 3]>>,
+    position_loads: AtomicUsize,
+    position_hits: AtomicUsize,
 }
 impl Source {
     fn on_boundary(&self, coordinate: Cell, v: [f32; 3], detail: f32) -> bool {
@@ -170,8 +200,10 @@ impl Source {
     }
     fn load_positions(&self, entry: &TileEntry) -> Result<Arc<Boundary<[f32; 3]>>, String> {
         if let Some(found) = self.position_cache.lock().unwrap().get(&entry.key) {
+            self.position_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(found);
         }
+        self.position_loads.fetch_add(1, Ordering::Relaxed);
         let positions = read_positions(&self.neighbour_path(entry)?, entry.vertices)?;
         let boundary = self.boundary_positions(entry, &positions);
         Ok(self
@@ -320,6 +352,8 @@ fn source(root: &Path) -> Result<Option<Arc<Source>>, String> {
         entries,
         cache: Mutex::new(Cache::default()),
         position_cache: Mutex::new(Cache::default()),
+        position_loads: AtomicUsize::new(0),
+        position_hits: AtomicUsize::new(0),
     });
     let mut slots = slots.lock().unwrap();
     slots.retain(|s| s.root != root);
@@ -405,16 +439,54 @@ pub(crate) struct BoundaryWelder {
     canonical: HashMap<Cell, [f32; 3]>,
 }
 
+/// Tile coordinate from a batch or chunk key, for ordering tiles
+/// so neighbours are processed close together.
+pub(crate) fn tile_coordinate(key: &str) -> Option<[i32; 3]> {
+    coordinate(key).map(|(cell, _)| cell)
+}
+
 impl BoundaryWelder {
-    pub(crate) fn new(root: &Path, entry: &TileEntry) -> Result<Option<Self>, String> {
+    /// `cache_bytes` bounds the shared position-boundary cache.
+    /// The viewer cache stays at 64 tiles, but mesh-depth walks
+    /// every tile: with only 64 resident boundaries the neighbour
+    /// working set (several hundred tiles) thrashes and each
+    /// neighbour's vertex stream is decoded many times over,
+    /// which cost about 45 extra seconds on the real 2,325-tile
+    /// import. A synthetic 2,392-tile grid with the same
+    /// neighbour pattern loads boundaries 17,420 times at 64
+    /// entries against 2,392 at 512.
+    pub(crate) fn new(
+        root: &Path,
+        entry: &TileEntry,
+        cache_bytes: usize,
+    ) -> Result<Option<Self>, String> {
         if coordinate(&entry.key).is_none() {
             return Ok(None);
         }
-        Ok(source(root)?.map(|source| Self {
-            source,
-            entry: entry.clone(),
-            canonical: HashMap::new(),
+        Ok(source(root)?.map(|source| {
+            let max_entries = (cache_bytes / (256 * 1024)).clamp(64, 1024);
+            source
+                .position_cache
+                .lock()
+                .unwrap()
+                .set_limits(max_entries, cache_bytes);
+            Self {
+                source,
+                entry: entry.clone(),
+                canonical: HashMap::new(),
+            }
         }))
+    }
+
+    /// Boundary cache loads and hits for this import, so a rerun
+    /// can prove neighbours are no longer decoded repeatedly.
+    pub(crate) fn cache_stats(root: &Path) -> Option<(usize, usize)> {
+        source(root).ok().flatten().map(|source| {
+            (
+                source.position_loads.load(Ordering::Relaxed),
+                source.position_hits.load(Ordering::Relaxed),
+            )
+        })
     }
 
     /// Compute canonical positions from this tile's boundary
@@ -526,6 +598,8 @@ mod tests {
             entries: BTreeMap::from([([0, 0, 0], a.clone()), ([1, 0, 0], b.clone())]),
             cache: Mutex::new(Cache::default()),
             position_cache: Mutex::new(Cache::default()),
+            position_loads: AtomicUsize::new(0),
+            position_hits: AtomicUsize::new(0),
         };
         source
             .cache
@@ -570,6 +644,8 @@ mod tests {
             entries: BTreeMap::from([([0, 0, 0], a.clone()), ([1, 0, 0], b.clone())]),
             cache: Mutex::new(Cache::default()),
             position_cache: Mutex::new(Cache::default()),
+            position_loads: AtomicUsize::new(0),
+            position_hits: AtomicUsize::new(0),
         });
         let mut pa = vec![va, interior];
         let mut pb = vec![vb, interior];
@@ -600,6 +676,28 @@ mod tests {
         assert_eq!(pa[0], pb[0], "shared cell welds to one position");
         assert_eq!(pa[1], interior);
         assert_eq!(pb[1], interior);
+    }
+
+    #[test]
+    fn position_cache_retains_neighbour_working_set() {
+        // Mesh-depth walks every tile; a 64-entry cache thrashes
+        // because each tile's neighbours span several hundred
+        // tiles, decoding neighbour vertex streams repeatedly.
+        let mut cache: Cache<[f32; 3]> = Cache::with_limits(1024, 256 * 1024 * 1024);
+        for i in 0..512 {
+            cache.put(
+                &format!("batch-{i}-0-0"),
+                HashMap::from([([i, 0, 0], [i as f32, 0., 0.])]),
+            );
+        }
+        assert!(
+            cache.get("batch-0-0-0").is_some(),
+            "oldest neighbour retained"
+        );
+        assert_eq!(cache.entries.len(), 512);
+        // A smaller memory budget still bounds the cache.
+        cache.set_limits(64, CACHE_BYTES);
+        assert!(cache.entries.len() <= 64);
     }
 
     /// Exercise the actual independently simplified sections without changing imports.

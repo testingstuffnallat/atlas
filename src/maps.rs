@@ -907,45 +907,53 @@ impl DepthPreset {
                 // down the tonal range while the floor beneath them
                 // is several hundred metres deeper.
                 //
-                // Measured against the real rerun (relief range
-                // -697.5..-3.6 m, height percentiles p5 -465.6,
-                // p50 -251.0, p95 -33.4 m), the previous tuning was
-                // far greyer than the target at the median and
-                // lower quartile (image brightness 0.61/0.46 against
-                // 0.79/0.68) while highlights already matched
-                // (0.95 against 0.94). A gamma lift alone would
-                // wash out the deep seabed before reaching that
-                // median, so the lift comes mainly from ambient
-                // fill and gentler relief on slope-shaded outer
-                // terrain, plus a depth curve that stays bright
-                // through mid-depths and falls harder into
-                // genuinely deep water. Local relief, contour and
-                // edge terms are gentler still: the close-up showed
-                // a black halo on the seabed around the islands
-                // and stronger contour banding than the reference,
-                // whose seabed is dark but smooth.
-                p.relief_strength = 0.9;
-                p.ambient_fill = 0.85;
+                // Measured terrain percentiles (p25/median/p75/p90)
+                // for the exact full-map reference are
+                // 0.68/0.79/0.87/0.91. The tuning before last was
+                // far greyer (0.46/0.61/0.78/0.90), then the
+                // midtone lift overcorrected the other way in
+                // appearance (0.61/0.75/0.87/0.93): the upper
+                // terrain and centre washed white and detail
+                // contrast was lost, even though the median stayed
+                // below the target. So this sits between the two:
+                // slope, local-relief and edge contrast come back
+                // up for the reference's dark cracks and readable
+                // relief, ambient fill and gamma lift come back
+                // down, and the depth curve stays brighter than
+                // the grey tuning so deep water is not crushed.
+                // The outlined Aurora in the reference is separate
+                // object rendering, not something depth shading
+                // reproduces. Contour
+                // shading is off entirely. Even 0.045 every 12 m
+                // read as drawn elevation lines across a smooth
+                // mountain slope, while the reference is smooth
+                // tonal shading with no comparable linework; a
+                // fainter or wider contour would still draw lines
+                // the target does not have. The interval stays as
+                // the starting point if contour strength is raised
+                // manually in the debug settings.
+                p.relief_strength = 0.98;
+                p.ambient_fill = 0.81;
                 p.light_height = 0.8;
                 p.fine_radius = 2.0;
                 p.broad_radius = 8.0;
-                p.fine_weight = 0.7;
-                p.broad_weight = 0.3;
+                p.fine_weight = 0.75;
+                p.broad_weight = 0.25;
                 p.local_radius = 12.0;
-                p.local_strength = 1.0;
-                p.local_min = -0.035;
-                p.local_max = 0.04;
+                p.local_strength = 1.1;
+                p.local_min = -0.04;
+                p.local_max = 0.045;
                 p.depth_strength = 0.99;
-                p.depth_curve = 140.0;
-                p.depth_exponent = 2.7;
+                p.depth_curve = 175.0;
+                p.depth_exponent = 2.45;
                 p.min_brightness = 0.02;
-                p.max_brightness = 1.0;
-                p.contrast = 1.02;
-                p.gamma = 0.85;
+                p.max_brightness = 0.97;
+                p.contrast = 1.04;
+                p.gamma = 0.92;
                 p.pigment_strength = 0.0;
-                p.contour_strength = 0.045;
+                p.contour_strength = 0.0;
                 p.contour_interval = 12.0;
-                p.edge_strength = 0.015;
+                p.edge_strength = 0.02;
                 p.black_point = 0.0;
                 p.white_point = 1.0;
                 p.percentile_low = 1.0;
@@ -2589,7 +2597,10 @@ mod tests {
         assert_eq!(custom.preset(), DepthPreset::Custom);
         let reference = DepthPreset::Reference.params();
         assert!(reference.neutral);
-        assert!(reference.contour_strength > 0.0);
+        // The reference is smooth tonal shading. Any contour
+        // strength reads as drawn elevation lines on smooth
+        // slopes, so the preset keeps contour shading off.
+        assert_eq!(reference.contour_strength, 0.0);
         assert!(reference.edge_strength > 0.0);
         assert!(reference.depth_strength > DepthParams::default().depth_strength);
         let round_trip: DepthParams =
@@ -2645,7 +2656,7 @@ mod tests {
         assert!(no_broad.local_relief);
     }
     #[test]
-    fn reference_preset_expands_depth_range_and_bands() {
+    fn reference_preset_expands_depth_range_smoothly() {
         let meta = relief_metadata(128);
         let reference = DepthPreset::Reference.params();
         // Representative surface heights, weighted like a full map:
@@ -2674,12 +2685,23 @@ mod tests {
         let median = values[values.len() / 2];
         let light_fraction =
             values.iter().filter(|value| **value > 0.6).count() as f32 / values.len() as f32;
-        // The measured target image median is about 0.79 with
-        // highlights near 0.94; the previous tuning measured 0.61
-        // median on the real rerun while highlights already matched.
-        assert!(median > 0.75, "median {median}, values {values:?}");
+        // Measured full-map terrain percentiles are
+        // p25/median/p75/p90 0.68/0.79/0.87/0.91 for the target,
+        // against 0.61/0.75/0.87/0.93 for the washed-out lift
+        // and 0.46/0.61/0.78/0.90 for the grey tuning before it.
+        // These synthetic flat bands are not the real height
+        // distribution, so they only guard the broad shape:
+        // mid terrain light but not white, shallows capped below
+        // the washed-out highlights, deep basins still dark.
+        assert!(
+            (0.7..0.88).contains(&median),
+            "median {median}, values {values:?}"
+        );
         assert!(light_fraction > 0.8, "light fraction {light_fraction}");
-        assert!(values[values.len() - 1] > 0.9, "shallow {values:?}");
+        assert!(
+            (0.9..0.98).contains(&values[values.len() - 1]),
+            "shallow {values:?}"
+        );
         assert!(values[0] < 0.25, "deep basin {values:?}");
 
         // Underwater Islands geometry: a broad floating island top
@@ -2703,8 +2725,11 @@ mod tests {
         let rim_value = relief_with(&island, &meta, 89, 64, [-600.0, 100.0], reference);
         let near_seabed = relief_with(&island, &meta, 100, 64, [-600.0, 100.0], reference);
         let seabed_value = relief_with(&island, &meta, 16, 64, [-600.0, 100.0], reference);
-        assert!((0.75..0.9).contains(&island_value), "island {island_value}");
-        assert!((0.3..0.5).contains(&seabed_value), "seabed {seabed_value}");
+        assert!(
+            (0.75..0.92).contains(&island_value),
+            "island {island_value}"
+        );
+        assert!((0.3..0.55).contains(&seabed_value), "seabed {seabed_value}");
         assert!(
             island_value - seabed_value > 0.35,
             "separation island {island_value}, seabed {seabed_value}"
@@ -2728,12 +2753,47 @@ mod tests {
             );
         }
 
-        let mut no_contour = reference;
-        no_contour.contour_strength = 0.0;
-        let on_band = vec![-96.0; 128 * 128];
+        // A smooth slope crossing several former 12 m contour
+        // intervals must shade as a smooth tonal ramp. With
+        // contour shading on, heights on each interval dipped
+        // below their neighbours and read as drawn lines across
+        // the mountain in the real-import close-up.
+        let slope_values: Vec<_> = (-120..=-72)
+            .step_by(4)
+            .map(|height| {
+                relief_with(
+                    &vec![height as f32; 128 * 128],
+                    &meta,
+                    64,
+                    64,
+                    [-600.0, 100.0],
+                    reference,
+                )
+            })
+            .collect();
         assert!(
-            relief_with(&on_band, &meta, 64, 64, [-600.0, 100.0], reference)
-                < relief_with(&on_band, &meta, 64, 64, [-600.0, 100.0], no_contour)
+            slope_values.windows(2).all(|pair| pair[1] >= pair[0]),
+            "smooth slope has contour dips: {slope_values:?}"
+        );
+        assert!(
+            slope_values.windows(2).all(|pair| pair[1] - pair[0] < 0.02),
+            "smooth slope steps too sharply: {slope_values:?}"
+        );
+
+        // Detail contrast must survive the retune: opposite faces
+        // of the same slope shade clearly apart, as in the
+        // reference's dark cracks and bright ridges. The
+        // washed-out lift flattened exactly this difference.
+        let ramp = |sign: f32| {
+            (0..128 * 128)
+                .map(|i| -150.0 + sign * ((i % 128) as f32 - 64.0) * 0.8)
+                .collect::<Vec<_>>()
+        };
+        let facing = relief_with(&ramp(1.0), &meta, 64, 64, [-600.0, 100.0], reference);
+        let away = relief_with(&ramp(-1.0), &meta, 64, 64, [-600.0, 100.0], reference);
+        assert!(
+            (facing - away).abs() > 0.06,
+            "slope contrast too flat: facing {facing}, away {away}"
         );
     }
     #[test]

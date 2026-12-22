@@ -151,11 +151,29 @@ and ghosted for the reasons above, with mesh mean absolute gradient
 62.7 against the height grid's 2.8. The second run fixed ghosting
 and grain (gradient 1.6 against the grid's 2.6, filled fraction
 0.36%) but kept faint batch-boundary lines and a black halo around
-the Underwater Islands; boundary welding and discontinuity-aware
-shading address those, unproven until the next rerun. If lines
-remain after welding, the cracks go beyond shared-cell centroid
-differences (missing boundary triangles or clustering divergence)
-and would need an import-side change. Source triangle detail caps
+the Underwater Islands. The third run, with boundary welding and
+discontinuity-aware shading, removed the tile lines and halo:
+1,846,023 vertices welded across 2,322 of 2,325 tiles, filled
+fraction down to 0.0044%, mesh gradient 0.59 against the grid's
+1.15. It also took 79.8 s against 34.7 s before, almost all of it
+in bin decode: the 64-entry boundary cache thrashed against a
+neighbour working set of several hundred tiles, decoding neighbour
+vertex streams repeatedly. The position cache is now sized from
+the memory budget (up to 1,024 entries) and tiles are processed
+in coordinate order for locality; metrics report boundary loads
+and hits so the next rerun can prove the repeated decode is gone.
+The island close-up after
+that rerun matched closely, but a smooth mountain slope still
+showed defined contour lines in Atlas where the reference is
+smooth tonal shading, so the Reference preset now keeps contour
+shading off entirely rather than merely fainter. The same rerun
+also showed the midtone lift had overcorrected: the whole map
+read far too white with detail contrast lost, so Reference was
+retuned back between the grey and washed-out tunings using the
+measured full-map percentiles. Both changes are unproven until
+the next rerun. The outlined Aurora in the reference is separate
+object rendering and is not reproduced by depth shading. Source
+triangle detail caps
 useful resolution; beyond it, higher resolution only smooths
 triangle edges. Pixel-centre sampling can alias thin features at
 4096 that supersampling would catch, at linear cost. A cave roof
