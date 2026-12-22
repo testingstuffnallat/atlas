@@ -46,6 +46,7 @@ pub struct MapView {
     pub borders_smooth: Vec<[[f32; 2]; 2]>,
     pub depth: egui::TextureHandle,
     neutral: Option<egui::TextureHandle>,
+    depth_params: DepthParams,
 }
 impl MapView {
     pub(crate) fn estimated_bytes(&self) -> usize {
@@ -105,26 +106,20 @@ impl MapView {
     }
     // Allocate uncoloured terrain only when requested, avoiding another texture per layer at startup.
     pub fn neutral_depth(&mut self, ctx: &egui::Context, meta: &Metadata) -> egui::TextureId {
+        let params = depth_params();
+        if self.depth_params != params {
+            self.rerender_depth(ctx, meta, params);
+        }
         self.neutral
             .get_or_insert_with(|| {
-                let mut pixels = Vec::with_capacity(self.heights.len());
-                let range = terrain_range(&self.heights, &self.regions, &self.names);
-                for y in (0..meta.height).rev() {
-                    for x in 0..meta.width {
-                        let h = self.heights[y * meta.width + x];
-                        if !h.is_finite()
-                            || self.regions[y * meta.width + x] != REGION_NONE
-                                && void_biome(
-                                    &self.names[self.regions[y * meta.width + x] as usize],
-                                )
-                        {
-                            pixels.push(Color32::from_rgb(6, 21, 33));
-                            continue;
-                        }
-                        let shade = (255.0 * relief(&self.heights, meta, x, y, range)) as u8;
-                        pixels.push(Color32::from_gray(shade));
-                    }
-                }
+                let pixels = depth_pixels(
+                    meta,
+                    &self.heights,
+                    &self.regions,
+                    &self.names,
+                    params,
+                    true,
+                );
                 ctx.load_texture(
                     "Neutral terrain",
                     egui::ColorImage::new([meta.width, meta.height], pixels),
@@ -132,6 +127,34 @@ impl MapView {
                 )
             })
             .id()
+    }
+    /// Rebuild depth and neutral textures from stored rasters. This is
+    /// the live debug-settings path, so it never reimports or touches
+    /// biome borders.
+    pub(crate) fn rerender_depth(
+        &mut self,
+        ctx: &egui::Context,
+        meta: &Metadata,
+        params: DepthParams,
+    ) {
+        let params = params.sanitized();
+        self.depth = ctx.load_texture(
+            "Depth debug",
+            egui::ColorImage::new(
+                [meta.width, meta.height],
+                depth_pixels(
+                    meta,
+                    &self.heights,
+                    &self.regions,
+                    &self.names,
+                    params,
+                    params.neutral,
+                ),
+            ),
+            egui::TextureOptions::LINEAR,
+        );
+        self.neutral = None;
+        self.depth_params = params;
     }
 }
 fn profile_pixels(meta: &Metadata) -> Result<usize, String> {
@@ -601,8 +624,309 @@ fn simplify_chain(points: &[[f32; 2]], tolerance: f32) -> Vec<[f32; 2]> {
         .collect()
 }
 
+/// Detailed depth-map shading controls shared by desktop, web and
+/// export. Defaults reproduce the original desktop formula exactly.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct DepthParams {
+    pub(crate) relief_strength: f32,
+    pub(crate) ambient_fill: f32,
+    pub(crate) light_azimuth: f32,
+    pub(crate) light_height: f32,
+    pub(crate) fine_radius: f32,
+    pub(crate) broad_radius: f32,
+    pub(crate) fine_weight: f32,
+    pub(crate) broad_weight: f32,
+    pub(crate) local_radius: f32,
+    pub(crate) local_strength: f32,
+    pub(crate) local_min: f32,
+    pub(crate) local_max: f32,
+    pub(crate) depth_strength: f32,
+    pub(crate) depth_curve: f32,
+    pub(crate) min_brightness: f32,
+    pub(crate) max_brightness: f32,
+    pub(crate) contrast: f32,
+    pub(crate) gamma: f32,
+    pub(crate) pigment_strength: f32,
+    pub(crate) contour_strength: f32,
+    pub(crate) contour_interval: f32,
+    pub(crate) edge_strength: f32,
+    pub(crate) black_point: f32,
+    pub(crate) white_point: f32,
+    pub(crate) depth_exponent: f32,
+    pub(crate) percentile_low: f32,
+    pub(crate) percentile_high: f32,
+    pub(crate) void_exclusion: bool,
+    pub(crate) hillshade: bool,
+    pub(crate) local_relief: bool,
+    pub(crate) depth_tone: bool,
+    pub(crate) invert_depth: bool,
+    pub(crate) neutral: bool,
+}
+impl Default for DepthParams {
+    fn default() -> Self {
+        Self {
+            relief_strength: 0.95,
+            ambient_fill: 0.63,
+            light_azimuth: -135.0,
+            light_height: 0.707,
+            fine_radius: 3.0,
+            broad_radius: 12.0,
+            fine_weight: 0.65,
+            broad_weight: 0.35,
+            local_radius: 12.0,
+            local_strength: 1.0,
+            local_min: -0.045,
+            local_max: 0.04,
+            depth_strength: 0.42,
+            depth_curve: 60.0,
+            min_brightness: 0.25,
+            max_brightness: 0.98,
+            contrast: 1.0,
+            gamma: 1.0,
+            pigment_strength: 1.0,
+            contour_strength: 0.0,
+            contour_interval: 10.0,
+            edge_strength: 0.0,
+            black_point: 0.0,
+            white_point: 1.0,
+            depth_exponent: 1.0,
+            percentile_low: 2.0,
+            percentile_high: 98.0,
+            void_exclusion: true,
+            hillshade: true,
+            local_relief: true,
+            depth_tone: true,
+            invert_depth: false,
+            neutral: false,
+        }
+    }
+}
+impl DepthParams {
+    pub(crate) fn sanitized(mut self) -> Self {
+        let d = Self::default();
+        let clamp = |v: &mut f32, fallback: f32, lo: f32, hi: f32| {
+            *v = if v.is_finite() {
+                v.clamp(lo, hi)
+            } else {
+                fallback
+            };
+        };
+        clamp(&mut self.relief_strength, d.relief_strength, 0.0, 3.0);
+        clamp(&mut self.ambient_fill, d.ambient_fill, 0.0, 1.0);
+        clamp(&mut self.light_azimuth, d.light_azimuth, -180.0, 180.0);
+        clamp(&mut self.light_height, d.light_height, 0.05, 0.99);
+        clamp(&mut self.fine_radius, d.fine_radius, 0.5, 64.0);
+        clamp(&mut self.broad_radius, d.broad_radius, 0.5, 128.0);
+        clamp(&mut self.fine_weight, d.fine_weight, 0.0, 1.0);
+        clamp(&mut self.broad_weight, d.broad_weight, 0.0, 1.0);
+        clamp(&mut self.local_radius, d.local_radius, 0.5, 128.0);
+        clamp(&mut self.local_strength, d.local_strength, 0.0, 4.0);
+        clamp(&mut self.local_min, d.local_min, -0.5, 0.0);
+        clamp(&mut self.local_max, d.local_max, 0.0, 0.5);
+        clamp(&mut self.depth_strength, d.depth_strength, 0.0, 1.0);
+        clamp(&mut self.depth_curve, d.depth_curve, 1.0, 1000.0);
+        clamp(&mut self.min_brightness, d.min_brightness, 0.0, 1.0);
+        clamp(&mut self.max_brightness, d.max_brightness, 0.0, 1.0);
+        if self.max_brightness < self.min_brightness {
+            std::mem::swap(&mut self.min_brightness, &mut self.max_brightness);
+        }
+        clamp(&mut self.contrast, d.contrast, 0.1, 3.0);
+        clamp(&mut self.gamma, d.gamma, 0.1, 3.0);
+        clamp(&mut self.pigment_strength, d.pigment_strength, 0.0, 2.0);
+        clamp(&mut self.contour_strength, d.contour_strength, 0.0, 1.0);
+        clamp(&mut self.contour_interval, d.contour_interval, 1.0, 200.0);
+        clamp(&mut self.edge_strength, d.edge_strength, 0.0, 1.0);
+        clamp(&mut self.black_point, d.black_point, 0.0, 0.9);
+        clamp(&mut self.white_point, d.white_point, 0.1, 1.0);
+        if self.white_point <= self.black_point {
+            self.white_point = (self.black_point + 0.05).min(1.0);
+            self.black_point = (self.white_point - 0.05).max(0.0);
+        }
+        clamp(&mut self.depth_exponent, d.depth_exponent, 0.2, 4.0);
+        clamp(&mut self.percentile_low, d.percentile_low, 0.0, 49.0);
+        clamp(&mut self.percentile_high, d.percentile_high, 51.0, 100.0);
+        self
+    }
+    pub(crate) fn preset(self) -> DepthPreset {
+        [
+            DepthPreset::DesktopDefault,
+            DepthPreset::Soft,
+            DepthPreset::Detailed,
+            DepthPreset::HighContrast,
+            DepthPreset::FlatDepth,
+            DepthPreset::NoShadows,
+            DepthPreset::Reference,
+        ]
+        .into_iter()
+        .find(|preset| preset.params() == self.sanitized())
+        .unwrap_or(DepthPreset::Custom)
+    }
+    /// Stable cache key material for web image invalidation.
+    pub(crate) fn cache_key(self) -> String {
+        serde_json::to_string(&self.sanitized()).unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DepthPreset {
+    DesktopDefault,
+    Soft,
+    Detailed,
+    HighContrast,
+    FlatDepth,
+    NoShadows,
+    Reference,
+    Custom,
+}
+impl DepthPreset {
+    pub(crate) const ALL: [Self; 7] = [
+        Self::DesktopDefault,
+        Self::Soft,
+        Self::Detailed,
+        Self::HighContrast,
+        Self::FlatDepth,
+        Self::NoShadows,
+        Self::Reference,
+    ];
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::DesktopDefault => "Desktop Default",
+            Self::Soft => "Soft",
+            Self::Detailed => "Detailed",
+            Self::HighContrast => "High Contrast",
+            Self::FlatDepth => "Flat Depth",
+            Self::NoShadows => "No Shadows",
+            Self::Reference => "Reference",
+            Self::Custom => "Custom",
+        }
+    }
+    pub(crate) fn params(self) -> DepthParams {
+        let mut p = DepthParams::default();
+        match self {
+            Self::DesktopDefault | Self::Custom => {}
+            Self::Soft => {
+                p.relief_strength = 0.45;
+                p.ambient_fill = 0.78;
+                p.fine_radius = 5.0;
+                p.broad_radius = 18.0;
+                p.fine_weight = 0.5;
+                p.broad_weight = 0.5;
+                p.local_radius = 18.0;
+                p.local_strength = 0.4;
+                p.depth_strength = 0.3;
+                p.contrast = 0.9;
+                p.gamma = 1.05;
+                p.pigment_strength = 0.8;
+            }
+            Self::Detailed => {
+                p.relief_strength = 1.35;
+                p.ambient_fill = 0.5;
+                p.fine_radius = 2.0;
+                p.broad_radius = 8.0;
+                p.fine_weight = 0.8;
+                p.broad_weight = 0.2;
+                p.local_radius = 8.0;
+                p.local_strength = 1.5;
+                p.depth_strength = 0.5;
+                p.contrast = 1.12;
+                p.gamma = 0.95;
+                p.pigment_strength = 1.1;
+            }
+            Self::HighContrast => {
+                p.relief_strength = 1.2;
+                p.ambient_fill = 0.45;
+                p.local_strength = 1.2;
+                p.depth_strength = 0.65;
+                p.min_brightness = 0.12;
+                p.max_brightness = 1.0;
+                p.contrast = 1.35;
+                p.gamma = 0.9;
+                p.pigment_strength = 1.2;
+            }
+            Self::FlatDepth => {
+                p.relief_strength = 0.0;
+                p.ambient_fill = 1.0;
+                p.hillshade = false;
+                p.local_relief = false;
+                p.depth_tone = false;
+            }
+            Self::Reference => {
+                // Approximation of the supplied reference: neutral,
+                // near-white shallows, near-black basins, crisp fine
+                // detail, contour banding and dark feature edges.
+                p.relief_strength = 1.6;
+                p.ambient_fill = 0.25;
+                p.light_height = 0.85;
+                p.fine_radius = 1.5;
+                p.broad_radius = 6.0;
+                p.fine_weight = 0.85;
+                p.broad_weight = 0.15;
+                p.local_radius = 6.0;
+                p.local_strength = 2.5;
+                p.local_min = -0.18;
+                p.local_max = 0.12;
+                p.depth_strength = 0.9;
+                p.depth_curve = 25.0;
+                p.depth_exponent = 1.35;
+                p.min_brightness = 0.0;
+                p.max_brightness = 1.0;
+                p.contrast = 1.45;
+                p.gamma = 1.25;
+                p.pigment_strength = 0.0;
+                p.contour_strength = 0.35;
+                p.contour_interval = 10.0;
+                p.edge_strength = 0.25;
+                p.black_point = 0.08;
+                p.white_point = 0.92;
+                p.percentile_low = 0.5;
+                p.percentile_high = 99.5;
+                p.neutral = true;
+            }
+            Self::NoShadows => {
+                // The offset lobes come mainly from local relief at
+                // 12 m, with broad hillshade adding a directional
+                // component at the same distance. Remove both while
+                // retaining gentle fine slope shading.
+                p.relief_strength = 0.55;
+                p.ambient_fill = 0.82;
+                p.fine_weight = 1.0;
+                p.broad_weight = 0.0;
+                p.local_relief = false;
+                p.local_strength = 0.0;
+            }
+        }
+        p
+    }
+}
+
+static DEPTH_PARAMS: std::sync::RwLock<Option<DepthParams>> = std::sync::RwLock::new(None);
+static DEPTH_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) fn depth_params() -> DepthParams {
+    DEPTH_PARAMS
+        .read()
+        .map(|v| v.unwrap_or_default())
+        .unwrap_or_default()
+}
+pub(crate) fn depth_version() -> u64 {
+    DEPTH_VERSION.load(std::sync::atomic::Ordering::Acquire)
+}
+/// Shared desktop and web state. Returns true when the value changed.
+pub(crate) fn set_depth_params(params: DepthParams) -> bool {
+    let params = params.sanitized();
+    let Ok(mut current) = DEPTH_PARAMS.write() else {
+        return false;
+    };
+    if *current == Some(params) {
+        return false;
+    }
+    *current = Some(params);
+    DEPTH_VERSION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    true
+}
+
 // Percentiles keep isolated mesh spikes and abyss edges from flattening the useful depth range.
-fn relief_range(heights: &[f32]) -> [f32; 2] {
+fn relief_range(heights: &[f32], params: DepthParams) -> [f32; 2] {
     let stride = (heights.len() / 65536).max(1);
     let mut samples: Vec<_> = heights
         .iter()
@@ -614,28 +938,64 @@ fn relief_range(heights: &[f32]) -> [f32; 2] {
     if samples.is_empty() {
         return [0.0, 1.0];
     }
-    [
-        samples[samples.len() / 50],
-        samples[(samples.len() * 49 / 50).min(samples.len() - 1)],
-    ]
+    let at = |percent: f32| {
+        let index = ((samples.len() - 1) as f32 * percent / 100.0).floor() as usize;
+        samples[index.min(samples.len() - 1)]
+    };
+    // Preserve the original integer percentile indices at defaults.
+    if params.percentile_low == 2.0 && params.percentile_high == 98.0 {
+        [
+            samples[samples.len() / 50],
+            samples[(samples.len() * 49 / 50).min(samples.len() - 1)],
+        ]
+    } else {
+        [at(params.percentile_low), at(params.percentile_high)]
+    }
 }
 
-// Exclude the outer void from the depth scale; its abyss would wash out the crater's relief.
-fn terrain_range(heights: &[f32], regions: &[u16], names: &[String]) -> [f32; 2] {
+// Exclude the outer void from the depth scale by default; its abyss
+// would wash out the crater's relief.
+pub(crate) fn terrain_range(heights: &[f32], regions: &[u16], names: &[String]) -> [f32; 2] {
+    terrain_range_with(heights, regions, names, depth_params())
+}
+pub(crate) fn terrain_range_with(
+    heights: &[f32],
+    regions: &[u16],
+    names: &[String],
+    params: DepthParams,
+) -> [f32; 2] {
+    let params = params.sanitized();
     let stride = (heights.len() / 65536).max(1);
     let samples: Vec<_> = heights
         .iter()
         .enumerate()
         .step_by(stride)
-        .filter(|(i, _)| regions[*i] == REGION_NONE || !void_biome(&names[regions[*i] as usize]))
+        .filter(|(i, _)| {
+            !params.void_exclusion
+                || regions[*i] == REGION_NONE
+                || names
+                    .get(regions[*i] as usize)
+                    .is_none_or(|name| !void_biome(name))
+        })
         .map(|(_, h)| *h)
         .collect();
-    relief_range(&samples)
+    relief_range(&samples, params)
 }
 
 // Balance fine hillshade and local relief independently from the overall depth ramp.
 // Sampling distances are in metres so detail is consistent across import resolutions.
-fn relief(heights: &[f32], meta: &Metadata, x: usize, y: usize, range: [f32; 2]) -> f32 {
+pub(crate) fn relief(heights: &[f32], meta: &Metadata, x: usize, y: usize, range: [f32; 2]) -> f32 {
+    relief_with(heights, meta, x, y, range, depth_params())
+}
+pub(crate) fn relief_with(
+    heights: &[f32],
+    meta: &Metadata,
+    x: usize,
+    y: usize,
+    range: [f32; 2],
+    params: DepthParams,
+) -> f32 {
+    let params = params.sanitized();
     let h = heights[y * meta.width + x];
     let sample = |dx: isize, dy: isize| {
         let xx = (x as isize + dx).clamp(0, meta.width as isize - 1) as usize;
@@ -644,19 +1004,38 @@ fn relief(heights: &[f32], meta: &Metadata, x: usize, y: usize, range: [f32; 2])
         if v.is_finite() { v } else { h }
     };
     let pixel = meta.world_size / meta.width as f32;
-    let light_at = |metres: f32| {
+    let azimuth = params.light_azimuth.to_radians();
+    let horizontal = (1.0 - params.light_height * params.light_height)
+        .max(0.0)
+        .sqrt();
+    let light_x = horizontal * azimuth.cos();
+    let light_z = -horizontal * azimuth.sin();
+    let gradient_at = |metres: f32| {
         let step = (metres / pixel).round().max(1.0) as isize;
-        let dx = (sample(step, 0) - sample(-step, 0)) / (2.0 * step as f32 * pixel);
-        let dz = (sample(0, step) - sample(0, -step)) / (2.0 * step as f32 * pixel);
-        // Upper-left light with ambient fill to preserve slopes facing away from the light.
-        let exaggeration = 0.95;
-        (-dx * exaggeration * 0.50 + 0.707 + dz * exaggeration * 0.50)
+        [
+            (sample(step, 0) - sample(-step, 0)) / (2.0 * step as f32 * pixel),
+            (sample(0, step) - sample(0, -step)) / (2.0 * step as f32 * pixel),
+        ]
+    };
+    let light_at = |metres: f32| {
+        let [dx, dz] = gradient_at(metres);
+        let exaggeration = params.relief_strength;
+        (dx * exaggeration * light_x + params.light_height + dz * exaggeration * light_z)
             / (1.0 + exaggeration * exaggeration * (dx * dx + dz * dz)).sqrt()
     };
-    let hillshade = (0.65 * light_at(3.0) + 0.35 * light_at(12.0)).clamp(-0.5, 1.0);
-    // A short circular neighbourhood avoids the four displaced silhouettes
-    // produced by the old 32 m cross. Interpolate samples so the contrast does
-    // not jump as the sampling radius crosses pixel boundaries.
+    let hillshade = if params.hillshade {
+        let total = params.fine_weight + params.broad_weight;
+        if total <= 0.0 {
+            params.light_height
+        } else {
+            ((params.fine_weight * light_at(params.fine_radius)
+                + params.broad_weight * light_at(params.broad_radius))
+                / total)
+                .clamp(-0.5, 1.0)
+        }
+    } else {
+        params.light_height
+    };
     let smooth_sample = |dx: f32, dy: f32| {
         let x0 = dx.floor() as isize;
         let y0 = dy.floor() as isize;
@@ -666,18 +1045,78 @@ fn relief(heights: &[f32], meta: &Metadata, x: usize, y: usize, range: [f32; 2])
         let bottom = sample(x0, y0 + 1) * (1. - tx) + sample(x0 + 1, y0 + 1) * tx;
         top * (1. - ty) + bottom * ty
     };
-    let local_relief = local_height_relief(h, pixel, smooth_sample);
+    let local_relief = if params.local_relief {
+        local_height_relief(h, pixel, params, smooth_sample)
+    } else {
+        0.0
+    };
     let depth = (range[1] - h).max(0.0);
     let span = (range[1] - range[0]).max(1.0);
-    // A logarithmic depth ramp gives the first tens of metres useful tonal separation.
-    let depth_fraction = ((depth / 60.0).ln_1p() / (span / 60.0).ln_1p()).clamp(0.0, 1.0);
-    let depth_tone = 0.98 - 0.42 * depth_fraction;
-    ((0.63 + 0.37 * hillshade) * depth_tone + local_relief).clamp(0.25, 0.98)
+    let mut depth_fraction = ((depth / params.depth_curve).ln_1p()
+        / (span / params.depth_curve).ln_1p())
+    .clamp(0.0, 1.0);
+    if params.depth_exponent != 1.0 {
+        depth_fraction = depth_fraction.powf(params.depth_exponent);
+    }
+    if params.invert_depth {
+        depth_fraction = 1.0 - depth_fraction;
+    }
+    let depth_tone = if params.depth_tone {
+        0.98 - params.depth_strength * depth_fraction
+    } else {
+        0.98
+    };
+    let mut value = ((params.ambient_fill + (1.0 - params.ambient_fill) * hillshade) * depth_tone
+        + local_relief)
+        .clamp(params.min_brightness, params.max_brightness);
+    if params.edge_strength > 0.0 {
+        let [dx, dz] = gradient_at(params.fine_radius);
+        let slope = (dx * dx + dz * dz).sqrt();
+        value -= params.edge_strength * (slope / (1.0 + slope));
+    }
+    if params.contour_strength > 0.0 {
+        let phase = (h / params.contour_interval).rem_euclid(1.0);
+        let distance = phase.min(1.0 - phase) * params.contour_interval;
+        let width = (params.contour_interval * 0.08).max(0.25);
+        value *= 1.0 - params.contour_strength * (-(distance / width).powi(2)).exp();
+    }
+    value = value.clamp(params.min_brightness, params.max_brightness);
+    if params.black_point > 0.0 || params.white_point < 1.0 {
+        let normalized = ((value - params.min_brightness)
+            / (params.max_brightness - params.min_brightness).max(f32::EPSILON))
+        .clamp(0.0, 1.0);
+        let remapped = ((normalized - params.black_point)
+            / (params.white_point - params.black_point).max(f32::EPSILON))
+        .clamp(0.0, 1.0);
+        value = params.min_brightness + (params.max_brightness - params.min_brightness) * remapped;
+    }
+    if params.contrast != 1.0 || params.gamma != 1.0 {
+        let midpoint = (params.min_brightness + params.max_brightness) / 2.0;
+        value = midpoint + (value - midpoint) * params.contrast;
+        let normalized = ((value - params.min_brightness)
+            / (params.max_brightness - params.min_brightness).max(f32::EPSILON))
+        .clamp(0.0, 1.0);
+        value = params.min_brightness
+            + (params.max_brightness - params.min_brightness) * normalized.powf(params.gamma);
+    }
+    value.clamp(params.min_brightness, params.max_brightness)
+}
+
+/// Biome pigment at a given strength. Strength 1 is the original
+/// desktop formula, 0 is neutral grey at the same relief value.
+pub(crate) fn pigment_channel(channel: f32, light: f32, params: DepthParams) -> f32 {
+    let original = 95.0 + 160.0 * channel / 255.0;
+    (175.0 + params.sanitized().pigment_strength * (original - 175.0)) * light
 }
 
 /// Gentle local contrast, separate from directional slope lighting. This is
 /// not a cast shadow: limit its reach and strength around tall formations.
-fn local_height_relief(h: f32, pixel: f32, sample: impl Fn(f32, f32) -> f32) -> f32 {
+fn local_height_relief(
+    h: f32,
+    pixel: f32,
+    params: DepthParams,
+    sample: impl Fn(f32, f32) -> f32,
+) -> f32 {
     const DIAGONAL: f32 = std::f32::consts::FRAC_1_SQRT_2;
     const DIRECTIONS: [(f32, f32); 8] = [
         (1., 0.),
@@ -689,13 +1128,13 @@ fn local_height_relief(h: f32, pixel: f32, sample: impl Fn(f32, f32) -> f32) -> 
         (0., -1.),
         (DIAGONAL, -DIAGONAL),
     ];
-    let radius = 12. / pixel;
+    let radius = params.local_radius / pixel;
     let surroundings = DIRECTIONS
         .iter()
         .map(|&(x, y)| sample(x * radius, y * radius))
         .sum::<f32>()
         / 8.;
-    ((h - surroundings) / 240.).clamp(-0.045, 0.04)
+    ((h - surroundings) / 240. * params.local_strength).clamp(params.local_min, params.local_max)
 }
 
 /// Contours use raster coordinates; their world extent stays fixed at every import detail.
@@ -821,6 +1260,7 @@ impl PreparedView {
             self.names.first().map(String::as_str).unwrap_or_default()
         );
         MapView {
+            depth_params: depth_params(),
             neutral: None,
             borders_smooth: self.borders_smooth,
             borders: self.borders,
@@ -852,28 +1292,31 @@ fn render(
 ) -> MapView {
     prepare_view(meta, layer, names, regions, heights).upload(ctx, meta)
 }
-fn prepare_view(
+fn depth_pixels(
     meta: &Metadata,
-    layer: MapLayer,
-    names: Vec<String>,
-    regions: Vec<u16>,
-    heights: Vec<f32>,
-) -> PreparedView {
-    let mut bio = vec![];
-    let mut depth = vec![];
-    let range = terrain_range(&heights, &regions, &names);
+    heights: &[f32],
+    regions: &[u16],
+    names: &[String],
+    params: DepthParams,
+    neutral: bool,
+) -> Vec<Color32> {
+    let params = params.sanitized();
+    let range = terrain_range_with(heights, regions, names, params);
+    let mut depth = Vec::with_capacity(heights.len());
     for y in (0..meta.height).rev() {
         for x in 0..meta.width {
             let i = y * meta.width + x;
             let h = heights[i];
             let r = regions[i];
-            bio.push(if r == REGION_NONE {
-                Color32::TRANSPARENT
-            } else {
-                super::color(r as usize)
-            });
-            if !h.is_finite() || r != REGION_NONE && void_biome(&names[r as usize]) {
+            if !h.is_finite()
+                || r != REGION_NONE && names.get(r as usize).is_some_and(|name| void_biome(name))
+            {
                 depth.push(Color32::from_rgb(6, 21, 33));
+                continue;
+            }
+            let light = relief_with(heights, meta, x, y, range, params);
+            if neutral {
+                depth.push(Color32::from_gray((255.0 * light).clamp(0.0, 255.0) as u8));
                 continue;
             }
             // Biome pigment is part of the terrain color, modulated by real height.
@@ -895,14 +1338,38 @@ fn prepare_view(
                     total += weight;
                 }
             }
-            let light = relief(&heights, meta, x, y, range);
-            // Stronger biome pigment separates neighbouring regions while sharing the same terrain relief.
             for v in &mut rgb {
-                *v = (95.0 + 160.0 * *v / total.max(1.0) / 255.0) * light;
+                *v = pigment_channel(*v / total.max(1.0), light, params);
             }
-            depth.push(Color32::from_rgb(rgb[0] as u8, rgb[1] as u8, rgb[2] as u8));
+            depth.push(Color32::from_rgb(
+                rgb[0].clamp(0.0, 255.0) as u8,
+                rgb[1].clamp(0.0, 255.0) as u8,
+                rgb[2].clamp(0.0, 255.0) as u8,
+            ));
         }
     }
+    depth
+}
+fn prepare_view(
+    meta: &Metadata,
+    layer: MapLayer,
+    names: Vec<String>,
+    regions: Vec<u16>,
+    heights: Vec<f32>,
+) -> PreparedView {
+    let mut bio = Vec::with_capacity(heights.len());
+    for y in (0..meta.height).rev() {
+        for x in 0..meta.width {
+            let r = regions[y * meta.width + x];
+            bio.push(if r == REGION_NONE {
+                Color32::TRANSPARENT
+            } else {
+                super::color(r as usize)
+            });
+        }
+    }
+    let params = depth_params();
+    let depth = depth_pixels(meta, &heights, &regions, &names, params, params.neutral);
     let borders = contours(&regions, meta.width, meta.height, names.len());
     let borders_smooth = smooth_segments(&borders);
     PreparedView {
@@ -1910,8 +2377,14 @@ mod tests {
             );
         }
         // Neighbourhood contrast is bounded, even beside an extreme cliff.
-        assert_eq!(local_height_relief(-100., 1., |_, _| 1000.), -0.045);
-        assert!(local_height_relief(0., 1., |x, y| x * 2. + y * 3.).abs() < 0.00001);
+        assert_eq!(
+            local_height_relief(-100., 1., DepthParams::default(), |_, _| 1000.),
+            -0.045
+        );
+        assert!(
+            local_height_relief(0., 1., DepthParams::default(), |x, y| x * 2. + y * 3.).abs()
+                < 0.00001
+        );
     }
     // Optional visual fixture: render imported heights directly without building every map texture.
     #[test]
@@ -1953,6 +2426,83 @@ mod tests {
             }
         }
         std::fs::write(output, image).unwrap();
+    }
+    #[test]
+    fn depth_presets_defaults_and_custom_detection() {
+        assert_eq!(DepthParams::default().preset(), DepthPreset::DesktopDefault);
+        for preset in DepthPreset::ALL {
+            assert_eq!(preset.params().preset(), preset, "{}", preset.label());
+        }
+        let mut custom = DepthPreset::NoShadows.params();
+        custom.ambient_fill += 0.01;
+        assert_eq!(custom.preset(), DepthPreset::Custom);
+        let reference = DepthPreset::Reference.params();
+        assert!(reference.neutral);
+        assert!(reference.contour_strength > 0.0);
+        assert!(reference.edge_strength > 0.0);
+        assert!(reference.depth_strength > DepthParams::default().depth_strength);
+        let round_trip: DepthParams =
+            serde_json::from_str(&serde_json::to_string(&reference).unwrap()).unwrap();
+        assert_eq!(round_trip, reference);
+        let partial: DepthParams = serde_json::from_str(r#"{"ambient_fill":0.5}"#).unwrap();
+        assert_eq!(partial.ambient_fill, 0.5);
+        assert_eq!(
+            partial.relief_strength,
+            DepthParams::default().relief_strength
+        );
+    }
+    #[test]
+    fn offset_lobes_come_from_local_and_broad_terms() {
+        let meta = relief_metadata(128);
+        let flat = vec![-100.0; 128 * 128];
+        let raised: Vec<_> = (0..128 * 128)
+            .map(|i| {
+                let x = (i % 128) as f32 - 64.0;
+                let y = (i / 128) as f32 - 64.0;
+                if x * x + y * y <= 64.0 { 0.0 } else { -100.0 }
+            })
+            .collect();
+        // Points just outside the raised circle, at the 12 m local
+        // and broad sampling distance, on four sides.
+        let points = [(84, 64), (44, 64), (64, 84), (64, 44)];
+        let lobe = |params: DepthParams| {
+            points
+                .iter()
+                .map(|&(x, y)| {
+                    (relief_with(&raised, &meta, x, y, [-200.0, 0.0], params)
+                        - relief_with(&flat, &meta, x, y, [-200.0, 0.0], params))
+                    .abs()
+                })
+                .sum::<f32>()
+        };
+        let default = lobe(DepthParams::default());
+        let mut no_local = DepthParams::default();
+        no_local.local_relief = false;
+        let mut no_broad = DepthParams::default();
+        no_broad.fine_weight = 1.0;
+        no_broad.broad_weight = 0.0;
+        assert!(default > lobe(no_local), "local relief contributes lobes");
+        assert!(lobe(no_local) > lobe(DepthPreset::NoShadows.params()));
+        assert!(lobe(DepthPreset::NoShadows.params()) < default * 0.35);
+        assert!(no_broad.local_relief);
+    }
+    #[test]
+    fn reference_preset_expands_depth_range_and_bands() {
+        let meta = relief_metadata(128);
+        let shallow = vec![-13.0; 128 * 128];
+        let deep = vec![-500.0; 128 * 128];
+        let reference = DepthPreset::Reference.params();
+        let shallow_value = relief_with(&shallow, &meta, 64, 64, [-600.0, 0.0], reference);
+        let deep_value = relief_with(&deep, &meta, 64, 64, [-600.0, 0.0], reference);
+        assert!(shallow_value > 0.85, "{shallow_value}");
+        assert!(deep_value < 0.12, "{deep_value}");
+        let mut no_contour = reference;
+        no_contour.contour_strength = 0.0;
+        let on_band = vec![-100.0; 128 * 128];
+        assert!(
+            relief_with(&on_band, &meta, 64, 64, [-600.0, 0.0], reference)
+                < relief_with(&on_band, &meta, 64, 64, [-600.0, 0.0], no_contour)
+        );
     }
     #[test]
     fn borders_align_with_terrain_at_every_import_resolution() {

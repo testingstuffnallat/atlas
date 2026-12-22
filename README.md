@@ -122,6 +122,22 @@ cargo build --release --locked   # binary in target/release/
 cargo test --locked
 ```
 
+For faster local testing builds, use the `fast` profile instead. It skips link-time optimisation, compiles with more parallel codegen units and incremental compilation, and keeps the binary unstripped, so the final compilation stage is much quicker. The trade-off is a larger binary that runs somewhat slower than a release build, so it is for testing only: GitHub tests and releases keep using the standard release compilation above.
+
+```sh
+cargo build-fast        # alias for: cargo build --profile fast --locked
+./target/fast/atlas     # macOS and Linux
+```
+
+On Windows:
+
+```powershell
+cargo build-fast
+.\target\fast\atlas.exe
+```
+
+`cargo run-fast` builds and runs in one step. The first fast build still compiles every dependency under the new profile, so it may not be quicker than a release build; later rebuilds after small changes are where it saves time.
+
 <details>
 <summary>Per-platform notes</summary>
 

@@ -186,6 +186,8 @@ pub(crate) struct DistributionApp {
     /// Running local web map server, started from Settings → Debug.
     /// Dropping it (Stop, or closing Atlas) stops the server.
     pub(crate) web_map: Option<crate::web_map::Server>,
+    pub(crate) depth_window_open: bool,
+    pub(crate) depth_rerender_at: Option<std::time::Instant>,
     pub(crate) resource_monitor: debug_resources::ResourceMonitor,
     pub(crate) screen: AppScreen,
     pub(crate) setup: setup::Setup,
@@ -580,6 +582,8 @@ impl DistributionApp {
             debug: debug::Options::load(&setup::app_dir()),
             debug_status: String::new(),
             web_map: None,
+            depth_window_open: false,
+            depth_rerender_at: None,
             resource_monitor: debug_resources::ResourceMonitor::new(setup::app_dir()),
             screen: initial_screen,
             setup: setup::Setup::new(error.clone()),
@@ -1388,6 +1392,9 @@ impl DistributionApp {
                         if !self.debug_status.is_empty() {
                             ui.weak(&self.debug_status);
                         }
+                        if ui.button("Depth Map Settings").clicked() {
+                            self.depth_window_open = true;
+                        }
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Export Progress View")
                                 .on_hover_text("Minimal shows the current section over the live preview. Full also renders the preview at higher resolution with the section grid and coordinates; the resolution is decided when an export is queued.");
@@ -1573,6 +1580,173 @@ impl DistributionApp {
             self.go_to_screen(screens[next]);
         }
     }
+    fn apply_depth_params(&mut self, params: maps::DepthParams) {
+        let params = params.sanitized();
+        if self.debug.depth != params {
+            self.debug.depth = params;
+            self.debug.save(&setup::app_dir());
+        }
+        if maps::set_depth_params(params) {
+            // Debounce slider drags: rebuilding every layer texture
+            // on each intermediate value would stall the map.
+            self.depth_rerender_at =
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(150));
+        }
+    }
+    fn sync_depth_params(&mut self, ctx: &egui::Context) {
+        // Web edits write the same shared state.
+        let shared = maps::depth_params();
+        if shared != self.debug.depth {
+            self.debug.depth = shared;
+            self.debug.save(&setup::app_dir());
+            self.depth_rerender_at =
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(150));
+        }
+        if let Some(at) = self.depth_rerender_at {
+            if std::time::Instant::now() >= at {
+                self.depth_rerender_at = None;
+                if let Some(atlas) = &mut self.atlas {
+                    let meta = atlas.meta.clone();
+                    for view in &mut atlas.maps {
+                        view.rerender_depth(ctx, &meta, shared);
+                    }
+                    if let Some(view) = &mut atlas.alternate_surface {
+                        view.rerender_depth(ctx, &meta, shared);
+                    }
+                }
+            } else {
+                ctx.request_repaint_after(at - std::time::Instant::now());
+            }
+        }
+    }
+    fn depth_debug_window(&mut self, ctx: &egui::Context) {
+        if !self.depth_window_open {
+            return;
+        }
+        let mut open = true;
+        let mut params = self.debug.depth;
+        let mut changed = false;
+        egui::Window::new("Depth Map Settings")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(360.0)
+            .default_height(640.0)
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for preset in maps::DepthPreset::ALL {
+                        if ui
+                            .selectable_label(params.preset() == preset, preset.label())
+                            .clicked()
+                        {
+                            params = preset.params();
+                            changed = true;
+                        }
+                    }
+                    if ui.button("Reset").clicked() {
+                        params = maps::DepthParams::default();
+                        changed = true;
+                    }
+                });
+                ui.label(format!("Preset, {}", params.preset().label()));
+                ui.separator();
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        changed |= ui.checkbox(&mut params.hillshade, "Hillshade").changed();
+                        changed |= ui
+                            .checkbox(&mut params.local_relief, "Local Relief")
+                            .changed();
+                        changed |= ui.checkbox(&mut params.depth_tone, "Depth Tone").changed();
+                        changed |= ui
+                            .checkbox(&mut params.invert_depth, "Invert Depth")
+                            .changed();
+                        changed |= ui.checkbox(&mut params.neutral, "Neutral").changed();
+                        changed |= ui
+                            .checkbox(&mut params.void_exclusion, "Void Exclusion")
+                            .changed();
+                    });
+                    ui.separator();
+                    let mut slider =
+                        |ui: &mut egui::Ui,
+                         label: &str,
+                         value: &mut f32,
+                         range: std::ops::RangeInclusive<f32>| {
+                            ui.label(label);
+                            changed |= ui.add(egui::Slider::new(value, range)).changed();
+                        };
+                    slider(
+                        ui,
+                        "Relief Strength",
+                        &mut params.relief_strength,
+                        0.0..=3.0,
+                    );
+                    slider(ui, "Ambient Fill", &mut params.ambient_fill, 0.0..=1.0);
+                    slider(
+                        ui,
+                        "Light Direction",
+                        &mut params.light_azimuth,
+                        -180.0..=180.0,
+                    );
+                    slider(ui, "Light Height", &mut params.light_height, 0.05..=0.99);
+                    slider(ui, "Fine Radius", &mut params.fine_radius, 0.5..=64.0);
+                    slider(ui, "Fine Weight", &mut params.fine_weight, 0.0..=1.0);
+                    slider(ui, "Broad Radius", &mut params.broad_radius, 0.5..=128.0);
+                    slider(ui, "Broad Weight", &mut params.broad_weight, 0.0..=1.0);
+                    slider(ui, "Local Radius", &mut params.local_radius, 0.5..=128.0);
+                    slider(ui, "Local Strength", &mut params.local_strength, 0.0..=4.0);
+                    slider(ui, "Local Minimum", &mut params.local_min, -0.5..=0.0);
+                    slider(ui, "Local Maximum", &mut params.local_max, 0.0..=0.5);
+                    slider(ui, "Depth Strength", &mut params.depth_strength, 0.0..=1.0);
+                    slider(ui, "Depth Curve", &mut params.depth_curve, 1.0..=1000.0);
+                    slider(ui, "Depth Exponent", &mut params.depth_exponent, 0.2..=4.0);
+                    slider(
+                        ui,
+                        "Minimum Brightness",
+                        &mut params.min_brightness,
+                        0.0..=1.0,
+                    );
+                    slider(
+                        ui,
+                        "Maximum Brightness",
+                        &mut params.max_brightness,
+                        0.0..=1.0,
+                    );
+                    slider(ui, "Black Point", &mut params.black_point, 0.0..=0.9);
+                    slider(ui, "White Point", &mut params.white_point, 0.1..=1.0);
+                    slider(ui, "Contrast", &mut params.contrast, 0.1..=3.0);
+                    slider(ui, "Gamma", &mut params.gamma, 0.1..=3.0);
+                    slider(
+                        ui,
+                        "Pigment Strength",
+                        &mut params.pigment_strength,
+                        0.0..=2.0,
+                    );
+                    slider(
+                        ui,
+                        "Contour Strength",
+                        &mut params.contour_strength,
+                        0.0..=1.0,
+                    );
+                    slider(
+                        ui,
+                        "Contour Interval",
+                        &mut params.contour_interval,
+                        1.0..=200.0,
+                    );
+                    slider(ui, "Edge Strength", &mut params.edge_strength, 0.0..=1.0);
+                    slider(ui, "Percentile Low", &mut params.percentile_low, 0.0..=49.0);
+                    slider(
+                        ui,
+                        "Percentile High",
+                        &mut params.percentile_high,
+                        51.0..=100.0,
+                    );
+                });
+            });
+        self.depth_window_open = open;
+        if changed {
+            self.apply_depth_params(params);
+        }
+    }
     pub(crate) fn tabs(&mut self, ctx: &egui::Context, gl: Option<&eframe::glow::Context>) {
         // egui chooses directional focus before widgets are drawn. The planner
         // owns arrow keys, so cancel that navigation before even drawing tabs.
@@ -1713,6 +1887,8 @@ impl eframe::App for DistributionApp {
                 self.resource_monitor.set_enabled(false, ctx);
             }
         }
+        self.sync_depth_params(ctx);
+        self.depth_debug_window(ctx);
         self.poll_imports(ctx);
         self.poll_map_load(ctx);
         self.import_queue_ui(ctx);

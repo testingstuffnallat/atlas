@@ -825,7 +825,9 @@ def build(args):
             "build.rs",
             ".gitignore",
             ".gitattributes",
+            ".cargo/config.toml",
         ]:
+            (source / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / name, source / name)
         # Screenshots are excluded from the source ZIP too, so it gets the
         # same adjusted README as the application package.

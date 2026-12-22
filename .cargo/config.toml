@@ -1,0 +1,3 @@
+[alias]
+build-fast = "build --profile fast --locked"
+run-fast = "run --profile fast --locked"

@@ -6,6 +6,7 @@ pub(crate) struct RenderOptions<'a> {
     pub(crate) opening: f32,
     pub(crate) biome: bool,
     pub(crate) relief: bool,
+    pub(crate) depth_params: crate::maps::DepthParams,
     pub(crate) terrain: bool,
     pub(crate) terrain_colours: bool,
     pub(crate) trim_map_edge: bool,
@@ -299,7 +300,7 @@ impl Gpu {
                 ),
                 (
                     glow::FRAGMENT_SHADER,
-                    "uniform sampler2D u_trim_mask; uniform float u_trim_edge; uniform sampler2D u_floor_clip; uniform float u_floor_view; uniform vec2 u_floor_origin; uniform float u_floor_span; in float v_material_weight; uniform sampler2D u_cap_texture; uniform vec2 u_has_terrain_tex; uniform vec2 u_side_scale; uniform vec2 u_cap_scale; uniform vec2 u_side_offset; uniform vec2 u_cap_offset; uniform vec4 u_side_color; uniform vec4 u_cap_color; uniform vec2 u_cap_edge; uniform vec3 u_cap_params; in vec2 v_uv; uniform sampler2D u_texture; uniform float u_textured; uniform float u_alpha_mode;uniform float u_alpha_cutoff;uniform float u_premultiply; uniform vec4 u_tint; in vec3 v_pos; in vec3 v_normal; in vec3 v_color; uniform float u_cut; uniform vec3 u_eye; uniform vec3 u_target; uniform float u_opening; uniform float u_biome; uniform float u_relief; uniform vec2 u_range; out vec4 out_color; vec4 terrain_sample(vec3 n){vec3 an=abs(n);float am=max(max(an.x,an.y),an.z);vec3 w=am>0.0001?pow(an/am,vec3(2.0*u_cap_params.z)):vec3(0.333333);w/=dot(w,vec3(1.0));vec4 sx=u_has_terrain_tex.x>0.5?texture(u_texture,v_pos.yz*u_side_scale+u_side_offset):vec4(1.0);vec4 sz=u_has_terrain_tex.x>0.5?texture(u_texture,v_pos.yx*u_side_scale+u_side_offset):vec4(1.0);vec4 sy=u_has_terrain_tex.x>0.5?texture(u_texture,v_pos.xz*u_side_scale+u_side_offset):vec4(1.0);vec4 side=(sx*w.x+sy*w.y+sz*w.z)*u_side_color;vec4 cap=(u_has_terrain_tex.y>0.5?texture(u_cap_texture,v_pos.xz*u_cap_scale+u_cap_offset):vec4(1.0));float cap_alpha=cap.a;cap*=u_cap_color;float cw=u_cap_params.x< -1.5?0.0:(u_cap_params.x<0.0?smoothstep(u_cap_edge.x-u_cap_edge.y,u_cap_edge.x+u_cap_edge.y,n.y):1.0-clamp((clamp(1.0-(n.y+u_cap_params.y)*u_cap_params.x-cap_alpha,-1.0,1.0)+u_cap_edge.y)/(2.0*u_cap_edge.y),0.0,1.0));side.a=1.0;cap.a=1.0;return mix(side,cap,cw);} void main(){if(u_trim_edge>0.5){vec2 tuv=(v_pos.xz-u_floor_origin)/u_floor_span;if(any(lessThan(tuv,vec2(0.0)))||any(greaterThanEqual(tuv,vec2(1.0)))||texture(u_trim_mask,tuv).r<0.5)discard;}if(u_floor_view>0.5){vec2 uv=(v_pos.xz-u_floor_origin)/u_floor_span;if(any(lessThan(uv,vec2(0.0)))||any(greaterThanEqual(uv,vec2(1.0))))discard;float limit=texture(u_floor_clip,uv).r;if(limit< -9999.0||v_pos.y>limit)discard;}if(v_pos.y>u_cut || v_pos.y<u_range.x || v_pos.y>u_range.y)discard; vec3 axis=normalize(u_eye-u_target); vec3 rel=v_pos-u_target; float along=dot(rel,axis); if(u_opening>0.0 && along>8.0 && along<length(u_eye-u_target) && length(rel-axis*along)<u_opening)discard; vec3 n=v_normal/max(length(v_normal),0.0001);if(!gl_FrontFacing)n=-n;float light=0.48+0.52*max(dot(n,normalize(vec3(-0.5,1.0,0.4))),0.0);vec3 base=mix(vec3(0.68,0.78,0.80),v_color,u_biome);vec4 albedo=u_textured>2.5?vec4(0.0,0.0,0.0,1.0):(u_textured>1.5?terrain_sample(v_normal/max(length(v_normal),0.0001)):(u_textured>0.5?texture(u_texture,v_uv)*u_tint:(u_textured> -0.5?vec4(base,1.0):u_tint)));if(u_textured<1.5){if(u_alpha_mode<0.5)albedo.a=1.0;else if(u_alpha_mode<1.5){if(albedo.a<u_alpha_cutoff)discard;albedo.a=1.0;}else{if(albedo.a<0.001)discard;if(u_premultiply>0.5)albedo.rgb*=albedo.a;}}if(u_textured>1.5&&u_textured<2.5){albedo.rgb=mix(albedo.rgb,albedo.rgb*0.55+v_color*0.45,u_biome*0.25);}out_color=vec4(albedo.rgb*mix(1.0,light,u_relief*(u_textured>1.5&&u_textured<2.5?0.55:1.0))*(u_textured>1.5&&u_textured<2.5?v_material_weight:1.0),u_textured>2.5?0.0:(u_textured>1.5?v_material_weight:albedo.a));}",
+                    "uniform sampler2D u_trim_mask; uniform float u_trim_edge; uniform sampler2D u_floor_clip; uniform float u_floor_view; uniform vec2 u_floor_origin; uniform float u_floor_span; in float v_material_weight; uniform sampler2D u_cap_texture; uniform vec2 u_has_terrain_tex; uniform vec2 u_side_scale; uniform vec2 u_cap_scale; uniform vec2 u_side_offset; uniform vec2 u_cap_offset; uniform vec4 u_side_color; uniform vec4 u_cap_color; uniform vec2 u_cap_edge; uniform vec3 u_cap_params; in vec2 v_uv; uniform sampler2D u_texture; uniform float u_textured; uniform float u_alpha_mode;uniform float u_alpha_cutoff;uniform float u_premultiply; uniform vec4 u_tint; in vec3 v_pos; in vec3 v_normal; in vec3 v_color; uniform float u_cut; uniform vec3 u_eye; uniform vec3 u_target; uniform float u_opening; uniform float u_biome; uniform float u_relief; uniform vec2 u_range; uniform vec4 u_depth_a; uniform vec3 u_depth_light; uniform vec4 u_depth_b; uniform vec2 u_depth_c; out vec4 out_color; vec4 terrain_sample(vec3 n){vec3 an=abs(n);float am=max(max(an.x,an.y),an.z);vec3 w=am>0.0001?pow(an/am,vec3(2.0*u_cap_params.z)):vec3(0.333333);w/=dot(w,vec3(1.0));vec4 sx=u_has_terrain_tex.x>0.5?texture(u_texture,v_pos.yz*u_side_scale+u_side_offset):vec4(1.0);vec4 sz=u_has_terrain_tex.x>0.5?texture(u_texture,v_pos.yx*u_side_scale+u_side_offset):vec4(1.0);vec4 sy=u_has_terrain_tex.x>0.5?texture(u_texture,v_pos.xz*u_side_scale+u_side_offset):vec4(1.0);vec4 side=(sx*w.x+sy*w.y+sz*w.z)*u_side_color;vec4 cap=(u_has_terrain_tex.y>0.5?texture(u_cap_texture,v_pos.xz*u_cap_scale+u_cap_offset):vec4(1.0));float cap_alpha=cap.a;cap*=u_cap_color;float cw=u_cap_params.x< -1.5?0.0:(u_cap_params.x<0.0?smoothstep(u_cap_edge.x-u_cap_edge.y,u_cap_edge.x+u_cap_edge.y,n.y):1.0-clamp((clamp(1.0-(n.y+u_cap_params.y)*u_cap_params.x-cap_alpha,-1.0,1.0)+u_cap_edge.y)/(2.0*u_cap_edge.y),0.0,1.0));side.a=1.0;cap.a=1.0;return mix(side,cap,cw);} void main(){if(u_trim_edge>0.5){vec2 tuv=(v_pos.xz-u_floor_origin)/u_floor_span;if(any(lessThan(tuv,vec2(0.0)))||any(greaterThanEqual(tuv,vec2(1.0)))||texture(u_trim_mask,tuv).r<0.5)discard;}if(u_floor_view>0.5){vec2 uv=(v_pos.xz-u_floor_origin)/u_floor_span;if(any(lessThan(uv,vec2(0.0)))||any(greaterThanEqual(uv,vec2(1.0))))discard;float limit=texture(u_floor_clip,uv).r;if(limit< -9999.0||v_pos.y>limit)discard;}if(v_pos.y>u_cut || v_pos.y<u_range.x || v_pos.y>u_range.y)discard; vec3 axis=normalize(u_eye-u_target); vec3 rel=v_pos-u_target; float along=dot(rel,axis); if(u_opening>0.0 && along>8.0 && along<length(u_eye-u_target) && length(rel-axis*along)<u_opening)discard; vec3 n=v_normal/max(length(v_normal),0.0001);if(!gl_FrontFacing)n=-n;float light=u_depth_a.x+(1.0-u_depth_a.x)*max(dot(n,normalize(u_depth_light)),0.0);vec3 base=mix(vec3(0.68,0.78,0.80),v_color,u_biome);vec4 albedo=u_textured>2.5?vec4(0.0,0.0,0.0,1.0):(u_textured>1.5?terrain_sample(v_normal/max(length(v_normal),0.0001)):(u_textured>0.5?texture(u_texture,v_uv)*u_tint:(u_textured> -0.5?vec4(base,1.0):u_tint)));if(u_textured<1.5){if(u_alpha_mode<0.5)albedo.a=1.0;else if(u_alpha_mode<1.5){if(albedo.a<u_alpha_cutoff)discard;albedo.a=1.0;}else{if(albedo.a<0.001)discard;if(u_premultiply>0.5)albedo.rgb*=albedo.a;}}if(u_textured>1.5&&u_textured<2.5){albedo.rgb=mix(albedo.rgb,albedo.rgb*0.55+v_color*0.45,u_biome*0.25);}vec3 shaded=albedo.rgb*mix(1.0,light,u_relief*u_depth_a.y*(u_textured>1.5&&u_textured<2.5?0.55:1.0)); shaded=mix(shaded,vec3(dot(shaded,vec3(0.333333))),u_depth_a.z); shaded=clamp((shaded-u_depth_b.x)/max(1.0-u_depth_b.x-u_depth_b.y,0.001),0.0,1.0); shaded=clamp(vec3(0.5)+(shaded-vec3(0.5))*u_depth_b.z,0.0,1.0); shaded=pow(shaded,vec3(u_depth_b.w)); shaded=clamp((shaded-vec3(u_depth_c.x))/max(u_depth_c.y-u_depth_c.x,0.001),0.0,1.0); out_color=vec4(shaded*(u_textured>1.5&&u_textured<2.5?v_material_weight:1.0),u_textured>2.5?0.0:(u_textured>1.5?v_material_weight:albedo.a));}",
                 ),
             ];
             let program = gl.create_program()?;
@@ -882,6 +883,46 @@ impl Gpu {
             gl.uniform_1_f32(
                 gl.get_uniform_location(self.program, "u_relief").as_ref(),
                 if options.relief { 1.0 } else { 0.0 },
+            );
+            let depth = options.depth_params.sanitized();
+            let azimuth = depth.light_azimuth.to_radians();
+            let horizontal = (1.0 - depth.light_height * depth.light_height)
+                .max(0.0)
+                .sqrt();
+            gl.uniform_4_f32_slice(
+                gl.get_uniform_location(self.program, "u_depth_a").as_ref(),
+                &[
+                    (0.48 + depth.ambient_fill - 0.63).clamp(0.0, 1.0),
+                    if depth.hillshade {
+                        depth.relief_strength / 0.95
+                    } else {
+                        0.0
+                    },
+                    if depth.neutral { 1.0 } else { 0.0 },
+                    0.0,
+                ],
+            );
+            gl.uniform_3_f32_slice(
+                gl.get_uniform_location(self.program, "u_depth_light")
+                    .as_ref(),
+                &[
+                    -0.5 + horizontal * azimuth.cos() + 0.5,
+                    1.0 + depth.light_height - 0.707,
+                    0.4 - horizontal * azimuth.sin() - 0.5,
+                ],
+            );
+            gl.uniform_4_f32_slice(
+                gl.get_uniform_location(self.program, "u_depth_b").as_ref(),
+                &[
+                    depth.min_brightness - 0.25,
+                    0.98 - depth.max_brightness,
+                    depth.contrast,
+                    depth.gamma,
+                ],
+            );
+            gl.uniform_2_f32_slice(
+                gl.get_uniform_location(self.program, "u_depth_c").as_ref(),
+                &[depth.black_point, depth.white_point],
             );
             gl.uniform_2_f32_slice(
                 gl.get_uniform_location(self.program, "u_range").as_ref(),

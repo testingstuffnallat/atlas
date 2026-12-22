@@ -32,6 +32,12 @@ pub(super) struct Options {
     trim_map_edge: bool,
     smooth_edges: bool,
     depth: bool,
+    /// Depth shading frozen when the export is queued or started.
+    /// The 3D shader applies relief, ambient, light, neutral and
+    /// tone controls; raster-only sample, local, contour, edge,
+    /// pigment, percentile and void controls cannot affect a mesh
+    /// export equally and are retained here for the frozen record.
+    depth_params: maps::DepthParams,
     exploded: bool,
     fast_png: bool,
     /// Render in smaller sections so completed parts appear in the
@@ -253,6 +259,7 @@ impl Default for Options {
             trim_map_edge: false,
             smooth_edges: true,
             depth: true,
+            depth_params: maps::DepthParams::default(),
             exploded: true,
             fast_png: true,
             small_sections: false,
@@ -743,6 +750,7 @@ pub fn run_export_worker(path: Option<PathBuf>) -> eframe::Result {
         },
         Box::new(move |cc| {
             assets::load_directory(&config.core).map_err(std::io::Error::other)?;
+            maps::set_depth_params(config.options.depth_params);
             let mut atlas = Atlas::from_context(&cc.egui_ctx);
             if config.root != config.core {
                 atlas
@@ -1441,6 +1449,7 @@ impl Viewer {
             grid: atlas.grid,
             biome: atlas.biome_map,
             depth: atlas.depth_view,
+            depth_params: maps::depth_params(),
             borders: atlas.biome_borders,
             exploded: atlas.aurora_exploded,
             fast_png: true,
@@ -1770,6 +1779,7 @@ impl Viewer {
             return false;
         }
         if let Some(mut path) = start {
+            self.export_options.depth_params = maps::depth_params();
             let core = assets::loaded_directory().unwrap_or(&self.root);
             let export_root = crate::map_imports::root_for(core, &self.export_options.profile);
             if path
@@ -2132,6 +2142,7 @@ impl Job {
                 opening: 0.,
                 biome: atlas.biome_map,
                 relief: atlas.depth_view,
+                depth_params: self.options.depth_params,
                 terrain: true,
                 terrain_colours: self.options.texture,
                 trim_map_edge: self.options.trim_map_edge,

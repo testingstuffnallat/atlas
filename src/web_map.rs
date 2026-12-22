@@ -843,7 +843,18 @@ impl Data {
         let file = layer.storage_file().ok_or("Layer has no raster")?;
         let island =
             island || layer != MapLayer::Surface || !self.meta.capabilities().floating_island;
-        self.cached_image(&format!("{}/{mode}/{side}/{island}", layer.id()), || {
+        let params = crate::maps::depth_params();
+        let version = crate::maps::depth_version();
+        let key = if matches!(mode, "depth" | "neutral") {
+            format!(
+                "{}/{mode}/{side}/{island}/{version}/{}",
+                layer.id(),
+                params.cache_key()
+            )
+        } else {
+            format!("{}/{mode}/{side}/{island}", layer.id())
+        };
+        self.cached_image(&key, || {
             let depth = asset_bytes(file)?;
             let alternate;
             let heights = if island {
@@ -864,7 +875,7 @@ impl Data {
                 .ok_or("Imported surface raster does not match metadata")?;
                 Some(alternate.as_slice())
             };
-            bake_png(
+            bake_png_with(
                 &self.meta,
                 layer,
                 mode,
@@ -872,6 +883,7 @@ impl Data {
                 asset_bytes("biomes.bin")?,
                 depth,
                 heights,
+                params,
             )
         })
     }
@@ -1098,6 +1110,29 @@ fn bake_png(
     depth: &[u8],
     heights: Option<&[f32]>,
 ) -> Result<Vec<u8>, String> {
+    bake_png_with(
+        meta,
+        layer,
+        mode,
+        side,
+        biomes,
+        depth,
+        heights,
+        crate::maps::DepthParams::default(),
+    )
+}
+#[allow(clippy::too_many_arguments)]
+fn bake_png_with(
+    meta: &Metadata,
+    layer: MapLayer,
+    mode: &str,
+    side: usize,
+    biomes: &[u8],
+    depth: &[u8],
+    heights: Option<&[f32]>,
+    params: crate::maps::DepthParams,
+) -> Result<Vec<u8>, String> {
+    let params = params.sanitized();
     if meta.width == 0
         || meta.height == 0
         || !meta.world_size.is_finite()
@@ -1144,22 +1179,35 @@ fn bake_png(
     let step = image_step(meta.width, meta.height, side);
     let out_w = meta.width.div_ceil(step);
     let out_h = meta.height.div_ceil(step);
-    // Depth range from finite samples, excluding spikes by percentile
-    // like the desktop relief shading.
-    let mut samples: Vec<f32> = (0..pixels)
-        .step_by((pixels / 65536).max(1))
-        .map(height_at)
-        .filter(|h| h.is_finite())
-        .collect();
-    samples.sort_unstable_by(f32::total_cmp);
-    let (low, high) = if samples.is_empty() {
-        (0.0, 1.0)
-    } else {
-        (
-            samples[samples.len() / 50],
-            samples[(samples.len() * 49 / 50).min(samples.len() - 1)],
-        )
+    // Depth and neutral modes share the desktop relief calculation
+    // exactly, including its void-excluding depth range. Decode the
+    // height raster once when the caller did not supply heights.
+    let decoded_heights;
+    let relief_heights: &[f32] = match heights {
+        Some(heights) => heights,
+        None => {
+            decoded_heights = depth
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| f32::from_le_bytes(*chunk))
+                .collect::<Vec<_>>();
+            &decoded_heights
+        }
     };
+    let relief_regions: Vec<u16> = biomes
+        .iter()
+        .map(|biome| {
+            let biome = *biome as usize;
+            if biome < meta.biomes.len() {
+                biome as u16
+            } else {
+                REGION_NONE
+            }
+        })
+        .collect();
+    let relief_range =
+        crate::maps::terrain_range_with(relief_heights, &relief_regions, &meta.biomes, params);
     let rgba_len = out_w
         .checked_mul(out_h)
         .and_then(|pixels| pixels.checked_mul(4))
@@ -1192,28 +1240,21 @@ fn bake_png(
                     rgba[out..out + 4].copy_from_slice(&[6, 21, 33, 255]);
                     continue;
                 }
-                // Hillshade from the east/west gradient plus a
-                // logarithmic depth tone, as on the desktop map.
-                let east = height_at(y * meta.width + (x + step).min(meta.width - 1));
-                let west = height_at(y * meta.width + x.saturating_sub(step));
-                let gradient = if east.is_finite() && west.is_finite() {
-                    let gradient =
-                        (east - west) / (2.0 * step as f32 * meta.world_size / meta.width as f32);
-                    if gradient.is_finite() { gradient } else { 0.0 }
-                } else {
-                    0.0
-                };
-                let shade = (0.72 - gradient * 0.35).clamp(0.3, 1.05);
-                let depth_below = (high - h).max(0.0);
-                let span = (high - low).max(1.0);
-                let fraction =
-                    ((depth_below / 60.0).ln_1p() / (span / 60.0).ln_1p()).clamp(0.0, 1.0);
-                let fraction = if fraction.is_finite() { fraction } else { 0.0 };
-                let light = shade * (0.98 - 0.42 * fraction);
+                if meta
+                    .biomes
+                    .get(biomes[index] as usize)
+                    .is_some_and(|name| crate::maps::void_biome(name))
+                {
+                    rgba[out..out + 4].copy_from_slice(&[6, 21, 33, 255]);
+                    continue;
+                }
+                let light =
+                    crate::maps::relief_with(relief_heights, meta, x, y, relief_range, params);
                 let pigment = |channel: u8| {
-                    ((95.0 + 160.0 * channel as f32 / 255.0) * light).clamp(0.0, 255.0) as u8
+                    crate::maps::pigment_channel(channel as f32, light, params).clamp(0.0, 255.0)
+                        as u8
                 };
-                if mode == "neutral" {
+                if mode == "neutral" || params.neutral {
                     let shade = (255.0 * light).clamp(0.0, 255.0) as u8;
                     r = shade;
                     g = shade;
@@ -1337,6 +1378,32 @@ fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
 }
 
 /// Route one authenticated request path (token prefix stripped).
+fn depth_payload() -> Vec<u8> {
+    let params = crate::maps::depth_params();
+    let presets: Vec<serde_json::Value> = crate::maps::DepthPreset::ALL
+        .into_iter()
+        .map(|preset| {
+            serde_json::json!({
+                "name": preset.label(),
+                "params": preset.params(),
+            })
+        })
+        .collect();
+    serde_json::to_vec(&serde_json::json!({
+        "params": params,
+        "preset": params.preset().label(),
+        "presets": presets,
+        "version": crate::maps::depth_version(),
+    }))
+    .unwrap_or_default()
+}
+fn route_depth_post(body: &[u8]) -> Response {
+    let Ok(params) = serde_json::from_slice::<crate::maps::DepthParams>(body) else {
+        return Response::bad_request();
+    };
+    crate::maps::set_depth_params(params);
+    Response::ok_owned("application/json", depth_payload())
+}
 fn route(data: &Data, path: &str, query: &str) -> Response {
     match path {
         "" | "/" | "/index.html" => {
@@ -1345,6 +1412,7 @@ fn route(data: &Data, path: &str, query: &str) -> Response {
         "/app.js" => Response::ok_static("text/javascript; charset=utf-8", APP_JS.as_bytes()),
         "/style.css" => Response::ok_static("text/css; charset=utf-8", STYLE_CSS.as_bytes()),
         "/api/meta.json" => Response::ok_shared("application/json", data.meta_json.clone()),
+        "/api/depth.json" => Response::ok_owned("application/json", depth_payload()),
         "/api/objects.bin" => {
             Response::ok_shared("application/octet-stream", data.objects_bin.clone())
         }
@@ -1539,7 +1607,7 @@ fn read_bounded_line(reader: &mut BufReader<TcpStream>, deadline: Instant, max: 
 /// Validate the headers that matter for a loopback, token-in-URL page:
 /// the authority must be this server (DNS-rebinding defence in depth),
 /// cross-site fetches are refused, and a GET carries no body framing.
-fn validate_headers(lines: &[Vec<u8>], port: u16) -> Result<(), Response> {
+fn validate_headers(lines: &[Vec<u8>], port: u16, method: &str) -> Result<usize, Response> {
     let mut host: Option<String> = None;
     let mut fetch_site: Option<String> = None;
     let mut content_length: Option<String> = None;
@@ -1610,12 +1678,19 @@ fn validate_headers(lines: &[Vec<u8>], port: u16) -> Result<(), Response> {
     {
         return Err(Response::forbidden());
     }
-    if let Some(length) = content_length
-        && length.parse::<u64>() != Ok(0)
-    {
+    let length = match content_length {
+        Some(length) => length
+            .parse::<usize>()
+            .map_err(|_| Response::bad_request())?,
+        None => 0,
+    };
+    if method == "GET" && length != 0 {
         return Err(Response::bad_request());
     }
-    Ok(())
+    if method == "POST" && length > 8192 {
+        return Err(Response::bad_request());
+    }
+    Ok(length)
 }
 
 /// Write under an overall deadline: a client reading a byte at a
@@ -1645,7 +1720,7 @@ fn write_response(stream: &mut TcpStream, response: &Response, head_only: bool) 
         header.push_str(&format!("Location: {location}\r\n"));
     }
     if response.allow_get {
-        header.push_str("Allow: GET\r\n");
+        header.push_str("Allow: GET, POST\r\n");
     }
     header.push_str("\r\n");
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1816,7 +1891,8 @@ fn handle(stream: &mut TcpStream, data: &Data, token: &str, port: u16, shared: &
         );
         return;
     }
-    if method != "GET" {
+    let inner_path = &path[token.len() + 1..];
+    if method != "GET" && !(method == "POST" && inner_path == "/api/depth.json") {
         respond_early(
             stream,
             &mut reader,
@@ -1858,9 +1934,20 @@ fn handle(stream: &mut TcpStream, data: &Data, token: &str, port: u16, shared: &
             _ => return,
         }
     }
-    if let Err(response) = validate_headers(&headers, port) {
-        respond_early(stream, &mut reader, &response, false);
-        return;
+    let content_length = match validate_headers(&headers, port, method) {
+        Ok(length) => length,
+        Err(response) => {
+            respond_early(stream, &mut reader, &response, false);
+            return;
+        }
+    };
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let _ = reader.get_ref().set_read_timeout(Some(remaining));
+        if reader.read_exact(&mut body).is_err() {
+            return;
+        }
     }
     if shared.stop.load(Ordering::Acquire) {
         return;
@@ -1868,7 +1955,11 @@ fn handle(stream: &mut TcpStream, data: &Data, token: &str, port: u16, shared: &
     // Imported data is validated at start, but a handler must still
     // answer rather than die if anything unexpected panics.
     let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        route(data, &path[token.len() + 1..], query)
+        if method == "POST" {
+            route_depth_post(&body)
+        } else {
+            route(data, inner_path, query)
+        }
     }))
     .unwrap_or_else(|_| Response::internal_error());
     // A stop that landed while routing or baking wins over the
@@ -2155,6 +2246,106 @@ mod tests {
         assert!(bake_png(&meta, MapLayer::Surface, "biome", 1024, &[0], &depth, None).is_err());
     }
 
+    #[test]
+    fn web_relief_matches_desktop_at_sampled_pixels_and_resolutions() {
+        let size = 1024usize;
+        let meta: Metadata = serde_json::from_value(serde_json::json!({
+            "game_id": "subnautica",
+            "width": size, "height": size, "world_size": 4096.0,
+            "origin": [-2048, -500, -2048],
+            "biomes": ["safe", "void"],
+            "types": [], "sources": [], "slot_biomes": {}, "candidates": {}
+        }))
+        .unwrap();
+        let heights: Vec<f32> = (0..size * size)
+            .map(|i| {
+                let x = (i % size) as f32;
+                let y = (i / size) as f32;
+                let pit = if (x - 512.0).powi(2) + (y - 512.0).powi(2) < 50.0_f32.powi(2) {
+                    -120.0
+                } else {
+                    0.0
+                };
+                -300.0 + x * 0.05 + y * 0.02 + pit
+            })
+            .collect();
+        let biomes = vec![0u8; size * size];
+        let depth: Vec<u8> = heights.iter().flat_map(|h| h.to_le_bytes()).collect();
+        let regions = vec![0u16; size * size];
+        let range = crate::maps::terrain_range(&heights, &regions, &meta.biomes);
+        for side in IMAGE_SIDES {
+            let png = bake_png(
+                &meta,
+                MapLayer::Surface,
+                "neutral",
+                side,
+                &biomes,
+                &depth,
+                None,
+            )
+            .unwrap();
+            let decoder = png::Decoder::new(std::io::Cursor::new(&png));
+            let mut reader = decoder.read_info().unwrap();
+            let mut buffer = vec![0; reader.output_buffer_size().unwrap()];
+            let info = reader.next_frame(&mut buffer).unwrap();
+            let step = image_step(size, size, side);
+            for (out_x, out_y) in [(10, 10), (512, 512), (700, 300)] {
+                if out_x >= info.width as usize || out_y >= info.height as usize {
+                    continue;
+                }
+                let x = (out_x * step).min(size - 1);
+                let y = size - 1 - (out_y * step).min(size - 1);
+                let expected = (255.0 * crate::maps::relief(&heights, &meta, x, y, range)) as u8;
+                let pixel = &buffer[(out_y * info.width as usize + out_x) * 4..][..4];
+                assert_eq!(pixel, &[expected, expected, expected, 255], "side {side}");
+            }
+        }
+    }
+
+    #[test]
+    fn depth_params_change_bake_and_cache_key() {
+        let meta = synthetic_meta();
+        let biomes = vec![0u8; 16];
+        let depth: Vec<u8> = [-100.0f32; 16]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let default = crate::maps::DepthParams::default();
+        let reference = crate::maps::DepthPreset::Reference.params();
+        assert_ne!(default.cache_key(), reference.cache_key());
+        let a = bake_png_with(
+            &meta,
+            MapLayer::Surface,
+            "neutral",
+            1024,
+            &biomes,
+            &depth,
+            None,
+            default,
+        )
+        .unwrap();
+        let b = bake_png_with(
+            &meta,
+            MapLayer::Surface,
+            "neutral",
+            1024,
+            &biomes,
+            &depth,
+            None,
+            reference,
+        )
+        .unwrap();
+        assert_ne!(a, b);
+        let payload: serde_json::Value = serde_json::from_slice(&depth_payload()).unwrap();
+        let names: Vec<_> = payload["presets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|preset| preset["name"].as_str())
+            .collect();
+        assert!(names.contains(&"Reference"));
+        assert!(names.contains(&"No Shadows"));
+    }
     #[test]
     fn layer_resolution_scales_bake_step() {
         assert_eq!(image_step(4096, 4096, 1024), 4);
@@ -2534,7 +2725,7 @@ mod tests {
             &format!("POST /{token}/ HTTP/1.1\r\nHost: {address}\r\n\r\n"),
         );
         assert!(post.contains("405"), "{post}");
-        assert!(post.contains("Allow: GET"), "{post}");
+        assert!(post.contains("Allow: GET, POST"), "{post}");
         let unauth_post = raw(
             &server,
             &format!("POST /nope/ HTTP/1.1\r\nHost: {address}\r\n\r\n"),

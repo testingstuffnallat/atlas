@@ -99,6 +99,8 @@ pub(crate) struct Options {
     /// writing to the same file. `None` is the app-folder default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) runtime_log_path: Option<PathBuf>,
+    /// Detailed depth-map shading, shared with the web map.
+    pub(crate) depth: crate::maps::DepthParams,
 }
 
 pub(crate) fn options_path(app_dir: &Path) -> PathBuf {
@@ -144,6 +146,7 @@ mod tests {
         assert!(!options.small_export_sections);
         assert!(!options.encyclopedia_curve_previews);
         assert!(!options.runtime_log);
+        assert_eq!(options.depth, crate::maps::DepthParams::default());
         assert_eq!(
             options.log_path(Path::new("/atlas")),
             Path::new("/atlas/atlas-runtime.log")

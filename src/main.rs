@@ -94,6 +94,7 @@ fn main() -> eframe::Result {
         }
         debug_options.save(&app_dir);
     }
+    crate::maps::set_depth_params(debug_options.depth);
     runtime_log::init(debug_options.runtime_log, debug_options.log_path(&app_dir));
     if std::env::args().any(|a| a == "--mcp") {
         if let Err(error) = mcp::stdio() {

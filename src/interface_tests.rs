@@ -342,6 +342,8 @@ fn top_tabs_switch_screens_and_preserve_map_state() {
         debug: Default::default(),
         debug_status: String::new(),
         web_map: None,
+        depth_window_open: false,
+        depth_rerender_at: None,
         resource_monitor: debug_resources::ResourceMonitor::new(std::env::temp_dir()),
         screen: AppScreen::Map,
         setup: setup::Setup::new(None),

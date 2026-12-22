@@ -1862,3 +1862,141 @@ $("scanner-target").addEventListener("change", (event) => {
 });
 window.addEventListener("resize", scheduleDraw);
 init();
+
+// Depth debug settings share server state with the desktop app.
+const depthFields = [
+  ["relief_strength", "Relief Strength", 0, 3, 0.01],
+  ["ambient_fill", "Ambient Fill", 0, 1, 0.01],
+  ["light_azimuth", "Light Direction", -180, 180, 1],
+  ["light_height", "Light Height", 0.05, 0.99, 0.01],
+  ["fine_radius", "Fine Radius", 0.5, 64, 0.5],
+  ["fine_weight", "Fine Weight", 0, 1, 0.01],
+  ["broad_radius", "Broad Radius", 0.5, 128, 0.5],
+  ["broad_weight", "Broad Weight", 0, 1, 0.01],
+  ["local_radius", "Local Radius", 0.5, 128, 0.5],
+  ["local_strength", "Local Strength", 0, 4, 0.05],
+  ["local_min", "Local Minimum", -0.5, 0, 0.005],
+  ["local_max", "Local Maximum", 0, 0.5, 0.005],
+  ["depth_strength", "Depth Strength", 0, 1, 0.01],
+  ["depth_curve", "Depth Curve", 1, 1000, 1],
+  ["depth_exponent", "Depth Exponent", 0.2, 4, 0.05],
+  ["min_brightness", "Minimum Brightness", 0, 1, 0.01],
+  ["max_brightness", "Maximum Brightness", 0, 1, 0.01],
+  ["black_point", "Black Point", 0, 0.9, 0.01],
+  ["white_point", "White Point", 0.1, 1, 0.01],
+  ["contrast", "Contrast", 0.1, 3, 0.01],
+  ["gamma", "Gamma", 0.1, 3, 0.01],
+  ["pigment_strength", "Pigment Strength", 0, 2, 0.01],
+  ["contour_strength", "Contour Strength", 0, 1, 0.01],
+  ["contour_interval", "Contour Interval", 1, 200, 1],
+  ["edge_strength", "Edge Strength", 0, 1, 0.01],
+  ["percentile_low", "Percentile Low", 0, 49, 0.5],
+  ["percentile_high", "Percentile High", 51, 100, 0.5],
+];
+const depthChecks = [
+  ["hillshade", "Hillshade"], ["local_relief", "Local Relief"],
+  ["depth_tone", "Depth Tone"], ["invert_depth", "Invert Depth"],
+  ["neutral", "Neutral"], ["void_exclusion", "Void Exclusion"],
+];
+let depthParams = null;
+let depthPresets = [];
+let depthTimer = null;
+function renderDepthControls() {
+  const presets = $("depth-presets");
+  presets.replaceChildren();
+  for (const { name, params } of depthPresets) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = name;
+    button.className = JSON.stringify(params) === JSON.stringify(depthParams) ? "selected" : "";
+    button.addEventListener("click", () => {
+      depthParams = structuredClone(params);
+      renderDepthControls();
+      queueDepthUpdate();
+    });
+    presets.append(button);
+  }
+  const reset = document.createElement("button");
+  reset.type = "button";
+  reset.textContent = "Reset";
+  reset.addEventListener("click", () => {
+    depthParams = structuredClone(depthPresets[0].params);
+    renderDepthControls();
+    queueDepthUpdate();
+  });
+  presets.append(reset);
+  const active = depthPresets
+    .find(({ params }) => JSON.stringify(params) === JSON.stringify(depthParams));
+  $("depth-preset-name").textContent = `Preset, ${active ? active.name : "Custom"}`;
+  const controls = $("depth-controls");
+  controls.replaceChildren();
+  const checks = document.createElement("div");
+  checks.className = "depth-checks";
+  for (const [key, label] of depthChecks) {
+    const row = document.createElement("label");
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.checked = Boolean(depthParams[key]);
+    input.addEventListener("change", () => {
+      depthParams[key] = input.checked;
+      renderDepthControls();
+      queueDepthUpdate();
+    });
+    row.append(input, ` ${label}`);
+    checks.append(row);
+  }
+  controls.append(checks);
+  for (const [key, label, min, max, step] of depthFields) {
+    const row = document.createElement("label");
+    const value = document.createElement("span");
+    value.textContent = ` ${depthParams[key]}`;
+    const input = document.createElement("input");
+    input.type = "range";
+    input.min = min; input.max = max; input.step = step;
+    input.value = depthParams[key];
+    input.setAttribute("aria-label", label);
+    input.addEventListener("input", () => {
+      depthParams[key] = Number(input.value);
+      value.textContent = ` ${input.value}`;
+      queueDepthUpdate();
+    });
+    input.addEventListener("change", renderDepthControls);
+    row.append(label, value, input);
+    controls.append(row);
+  }
+}
+function queueDepthUpdate() {
+  clearTimeout(depthTimer);
+  depthTimer = setTimeout(async () => {
+    try {
+      const response = await fetch("api/depth.json", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(depthParams),
+      });
+      if (!response.ok) throw new Error(`Depth settings: ${response.status}`);
+      const payload = await response.json();
+      depthParams = payload.params;
+      renderDepthControls();
+      await loadLayerImage();
+    } catch (error) {
+      setStatus(error.message);
+    }
+  }, 150);
+}
+async function loadDepthControls() {
+  try {
+    const payload = await fetchJson("api/depth.json");
+    depthParams = payload.params;
+    depthPresets = payload.presets;
+    renderDepthControls();
+  } catch (error) {
+    setStatus(error.message);
+  }
+}
+$("depth-debug-toggle").addEventListener("click", () => {
+  const body = $("depth-debug-body");
+  body.hidden = !body.hidden;
+  $("depth-debug-toggle").setAttribute("aria-expanded", String(!body.hidden));
+});
+loadDepthControls();
