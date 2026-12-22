@@ -861,30 +861,65 @@ impl DepthPreset {
         match self {
             Self::DesktopDefault | Self::Custom => {}
             Self::DesktopNew => {
-                // Desktop Default plus only the Reference
-                // preset's lack of shadow halos. The hard halo
-                // guards are already global in relief_with: the
-                // shaded-slope cap and discontinuity-aware local
-                // relief apply to every preset, Default included.
-                // What Reference adds on top is gentler
-                // directional shading: high ambient fill dilutes
-                // hillshade, a higher light makes it less
-                // directional, and relief strength is lower, so
-                // the band beside a cliff or floating-island rim
-                // cannot saturate. On synthetic island geometry
-                // the seabed ring beside the rim deviates from
-                // far seabed by 0.25 under Default, 0.14 under
-                // Reference and 0.07 here. Everything else stays
-                // Default: depth curve and strength, pigment,
-                // brightness range, local relief and sampling
-                // radii. Reference's local-relief values were
-                // measured to worsen halos, and its radii only
-                // narrow the band, so neither is copied. The
-                // unavoidable cost is flatter slope contrast and
-                // flat terrain about 0.06 to 0.08 brighter.
-                p.relief_strength = 0.8;
-                p.ambient_fill = 0.86;
-                p.light_height = 0.92;
+                // Desktop Default's pigment and gentle directional
+                // shading, retuned so relative depth carries more
+                // of the image than absolute depth. The first
+                // version only copied Reference's halo-free
+                // hillshade values and read pale: the centre
+                // shallows sat near white as one plateau, mountain
+                // peaks were no brighter than the centre, and the
+                // Underwater Islands seabed was barely darker than
+                // the islands. Absolute depth is therefore weaker
+                // and slower (strength 0.36 over a 100 m curve),
+                // highlight rolloff compresses the shallow plateau
+                // before local terms are added, and broad
+                // asymmetric local relief plus horizon occlusion
+                // separate peaks, bases, caves and enclosed
+                // seabed. Local radius stays at 48 m so the
+                // discontinuity guard still excludes samples across
+                // a floating-island rim; the darkening under the
+                // islands comes from occlusion, not a saturated
+                // hillshade band. On synthetic island geometry the
+                // seabed ring beside the rim deviates from far
+                // seabed by 0.25 under Default, 0.41 under
+                // Reference and 0.17 here, most of that being the
+                // intended occlusion gradient.
+                //
+                // Simulated on the real 1 m height grid (1024
+                // centre-sampled, void excluded, relief value
+                // before pigment), percentiles p10/median/p90 move
+                // from the first version to this one as follows:
+                // global 0.57/0.66/0.85 to 0.48/0.68/0.84, safe
+                // shallows 0.83/0.91/0.97 to 0.75/0.83/0.90,
+                // mountains 0.56/0.63/0.75 to 0.47/0.63/0.82 and
+                // underwater islands 0.55/0.66/0.81 to
+                // 0.30/0.64/0.94. Mountain bases and the island
+                // seabed darken, peaks and island tops whiten, and
+                // the centre plateau stops clipping, while flat
+                // terrain still darkens with depth well below
+                // Reference's plateau. Pigment stays on and the
+                // preset stays non-neutral, unlike Reference.
+                p.relief_strength = 0.85;
+                p.ambient_fill = 0.84;
+                p.light_height = 0.90;
+                p.broad_radius = 16.0;
+                p.fine_weight = 0.5;
+                p.broad_weight = 0.5;
+                p.local_radius = 48.0;
+                p.local_strength = 1.1;
+                p.local_min = -0.22;
+                p.local_max = 0.17;
+                p.occlusion_radius = 80.0;
+                p.occlusion_strength = 0.14;
+                p.occlusion_power = 1.5;
+                p.depth_strength = 0.36;
+                p.depth_curve = 100.0;
+                p.depth_exponent = 1.05;
+                p.min_brightness = 0.12;
+                p.contrast = 1.08;
+                p.gamma = 1.08;
+                p.highlight_rolloff = 1.0;
+                p.black_point = 0.07;
             }
             Self::Soft => {
                 p.relief_strength = 0.45;
@@ -2727,14 +2762,30 @@ mod tests {
         assert_eq!(custom.preset(), DepthPreset::Custom);
         let reference = DepthPreset::Reference.params();
         assert!(reference.neutral);
-        // Desktop New is Desktop Default with only the three
-        // halo-relevant values from the earlier Reference preset
-        // changed. Pin them literally so later Reference retunes
-        // do not silently change Desktop New.
+        // Pin Desktop New literally so later Reference or
+        // Desktop Default retunes do not silently change it.
         let mut expected = DepthParams::default();
-        expected.relief_strength = 0.8;
-        expected.ambient_fill = 0.86;
-        expected.light_height = 0.92;
+        expected.relief_strength = 0.85;
+        expected.ambient_fill = 0.84;
+        expected.light_height = 0.90;
+        expected.broad_radius = 16.0;
+        expected.fine_weight = 0.5;
+        expected.broad_weight = 0.5;
+        expected.local_radius = 48.0;
+        expected.local_strength = 1.1;
+        expected.local_min = -0.22;
+        expected.local_max = 0.17;
+        expected.occlusion_radius = 80.0;
+        expected.occlusion_strength = 0.14;
+        expected.occlusion_power = 1.5;
+        expected.depth_strength = 0.36;
+        expected.depth_curve = 100.0;
+        expected.depth_exponent = 1.05;
+        expected.min_brightness = 0.12;
+        expected.contrast = 1.08;
+        expected.gamma = 1.08;
+        expected.highlight_rolloff = 1.0;
+        expected.black_point = 0.07;
         assert_eq!(DepthPreset::DesktopNew.params(), expected);
         assert_eq!(DepthPreset::DesktopNew.label(), "Desktop New");
         assert_eq!(DepthPreset::ALL[1], DepthPreset::DesktopNew);
@@ -2886,10 +2937,15 @@ mod tests {
         assert!(no_broad.local_relief);
     }
     #[test]
-    fn desktop_new_removes_island_halo_without_reference_tone() {
+    fn desktop_new_keeps_island_halo_bounded_without_reference_tone() {
         // Floating island over deep seabed, as in the Reference
         // test. The halo is the seabed ring beside the rim
-        // shading far from far seabed at the same height.
+        // shading far from far seabed at the same height. The
+        // retune deliberately darkens enclosed seabed through
+        // horizon occlusion, so the ring deviation is larger
+        // than the first version's, but it must stay well below
+        // both Default's saturated hillshade band and
+        // Reference's broader dark apron.
         let meta = relief_metadata(128);
         let island: Vec<_> = (0..128 * 128)
             .map(|i| {
@@ -2919,12 +2975,22 @@ mod tests {
         let desktop_new = ring_deviation(DepthPreset::DesktopNew.params());
         let reference = ring_deviation(DepthPreset::Reference.params());
         assert!(
-            desktop_new < default * 0.5 && desktop_new <= reference,
+            desktop_new < default * 0.75 && desktop_new < reference * 0.5,
             "halo deviation default {default}, desktop new {desktop_new}, reference {reference}"
         );
-        // Depth tone stays Default's: flat terrain still darkens
-        // with depth on the Default curve, far from Reference's
-        // near-flat shallow plateau.
+        // Relative depth separates the island top from the
+        // seabed around it even though both are far below the
+        // centre shallows in absolute terms.
+        let new = DepthPreset::DesktopNew.params();
+        let island_top = relief_with(&island, &meta, 64, 64, [-600.0, 100.0], new);
+        let far_seabed = relief_with(&island, &meta, 16, 64, [-600.0, 100.0], new);
+        assert!(
+            island_top > far_seabed + 0.08,
+            "island top {island_top} should separate from seabed {far_seabed}"
+        );
+        // Flat terrain still darkens with depth, far from
+        // Reference's near-flat shallow plateau, and the shallow
+        // plateau itself no longer sits near white.
         let flat_at = |params: DepthParams, height: f32| {
             relief_with(
                 &vec![height; 128 * 128],
@@ -2935,8 +3001,12 @@ mod tests {
                 params,
             )
         };
-        let new = DepthPreset::DesktopNew.params();
         assert!(flat_at(new, 0.0) > flat_at(new, -250.0) + 0.1);
+        assert!(
+            flat_at(new, -30.0) < 0.85,
+            "shallow plateau still near white: {}",
+            flat_at(new, -30.0)
+        );
         assert!(
             flat_at(new, -250.0) < flat_at(DepthPreset::Reference.params(), -250.0) - 0.05,
             "desktop new imported reference tone"

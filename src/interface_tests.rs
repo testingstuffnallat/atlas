@@ -34,18 +34,19 @@ fn authored_sites_follow_objects_selection() {
 }
 #[test]
 fn saved_slot_locations_checkbox_sits_above_loaded_slots_in_save_data() {
-    // Placement guard: the checkbox moved out of Unfilled Possible
-    // Slots into Save Data, immediately above Loaded Slots. The
-    // rendered order is exercised by the game-data interface tests;
-    // this keeps the single control in the right section without
-    // needing imported data.
+    // Placement guard: the checkbox sits in Save Data, immediately
+    // above Loaded Slots, and the old Unfilled Possible Slots
+    // category is gone. The rendered order is exercised by the
+    // game-data interface tests; this keeps the single control in
+    // the right section without needing imported data.
     let source = include_str!("map_screen/interaction.rs");
     assert_eq!(source.matches("Show saved slot locations").count(), 1);
-    let unfilled = source.find("Unfilled Possible Slots").unwrap();
+    assert!(!source.contains("Unfilled Possible Slots"));
+    let matching = source.find("matching object types").unwrap();
     let save_data = source.find("\"Save Data\"").unwrap();
     let checkbox = source.find("Show saved slot locations").unwrap();
     let loaded = source.find("\"Loaded Slots\"").unwrap();
-    assert!(unfilled < save_data, "Save Data follows Objects");
+    assert!(matching < save_data, "Save Data follows Objects");
     assert!(save_data < checkbox, "checkbox is inside Save Data");
     assert!(checkbox < loaded, "checkbox is above Loaded Slots");
     // Nothing but the checkbox row sits between it and Loaded Slots.

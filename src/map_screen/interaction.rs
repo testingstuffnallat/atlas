@@ -603,11 +603,6 @@ impl Atlas {
                                 }
                                 self.object_categories_expand = None;
                                 ui.weak(format!("{matching_types} matching object types"));
-                                if self.meta.capabilities().save_files {
-                                ui.collapsing("Unfilled Possible Slots", |ui| {
-                                    if let Some(save) = &self.save { ui.label(format!("{} cached possible slots", crate::format::grouped(save["slots"].as_array().map_or(0, Vec::len)))); }
-                                });
-                                }
                             },
                         );
                         // No Save Data section at all where save files
