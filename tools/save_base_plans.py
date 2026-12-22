@@ -467,6 +467,10 @@ def extract_base_plans(objects, labels):
             attachments = []
             seen = set()
             physical = set()
+            # A large-room alien containment spans two neighbouring centre
+            # cells, and the save marks both cells. Collect its centre
+            # slots first so one tank is not imported per marked cell.
+            containment_slots = {}
             for i in range(n):
                 normalized = owner(i)
                 if normalized not in by_index:
@@ -515,6 +519,9 @@ def extract_base_plans(objects, labels):
                             "A component uses a position the base planner cannot yet represent."
                         )
                         continue
+                    if face == 13 and tech == "BaseLargeRoom":
+                        containment_slots.setdefault(placement["id"], set()).add(slot)
+                        continue
                     key = (placement["id"], component, slot)
                     if key in seen:
                         continue
@@ -539,6 +546,30 @@ def extract_base_plans(objects, labels):
                         )
                     )
                     next_id += 1
+            for parent_id in sorted(containment_slots):
+                slots = sorted(containment_slots[parent_id])
+                covered_until = -1
+                for slot in slots:
+                    if slot < covered_until:
+                        continue
+                    if slot + 1 not in slots:
+                        unsupported += 1
+                        warnings.append(
+                            "A large-room alien containment did not span two "
+                            "saved centre cells, so check its imported position."
+                        )
+                    attachments.append(
+                        dict(
+                            id=next_id,
+                            parent_id=parent_id,
+                            tech="BaseWaterPark",
+                            wall_slot=slot,
+                            charging=True,
+                            temperature=25.0,
+                        )
+                    )
+                    next_id += 1
+                    covered_until = slot + 2
             # Free constructables are retained only when the current planner can
             # represent their exact mounting. Omit rather than stack them at a
             # fabricated default position; show the omission count in the preview.

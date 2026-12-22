@@ -401,6 +401,39 @@ class InstalledIndexCacheTests(unittest.TestCase):
         self.assertIs(extract_encyclopedia_prefabs.index, original)
 
 
+class LadderMeshPartsTests(unittest.TestCase):
+    def test_built_ladder_halves_replace_the_ghost_model(self):
+        # Base.Build*Geometry spawns a Top piece in the lower cell and
+        # a Bottom piece in the upper cell. Combining only one half, or
+        # falling back to the Habitat Builder ghost, loses the built
+        # ladder's material and alignment.
+        paths = {
+            key: Path(key + ".bin")
+            for key in (
+                "RoomLadderTop",
+                "RoomLadderBottom",
+                "LargeRoomLadderTop",
+                "LargeRoomLadderBottom",
+                "CorridorIShapeLadderTop",
+                "CorridorIShapeLadderBottom",
+            )
+        }
+        variants = planner.ladder_mesh_parts(paths, [5.0, 3.5, 5.0])
+        self.assertEqual(set(variants), {"Room", "LargeRoom", "Corridor"})
+        for owner, parts in variants.items():
+            self.assertEqual([part[1] for part in parts], [[0, 0, 0], [0, 3.5, 0]])
+            self.assertEqual([part[2] for part in parts], [0, 0])
+        self.assertEqual(
+            [part[0].name for part in variants["Room"]],
+            ["RoomLadderTop.bin", "RoomLadderBottom.bin"],
+        )
+        # A missing half must not produce a one-sided variant that
+        # looks complete; the caller keeps the fallback mesh instead.
+        del paths["LargeRoomLadderBottom"]
+        variants = planner.ladder_mesh_parts(paths, [5.0, 3.5, 5.0])
+        self.assertNotIn("LargeRoom", variants)
+
+
 if __name__ == "__main__":
     unittest.main()
 

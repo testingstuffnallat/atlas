@@ -5,7 +5,12 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from extract_base_planner import planner_surface, underwater_models, cell_face_records
+from extract_base_planner import (
+    planner_surface,
+    underwater_models,
+    cell_face_records,
+    append_wall_geometry,
+)
 
 
 class PlannerGeometryTests(unittest.TestCase):
@@ -20,6 +25,26 @@ class PlannerGeometryTests(unittest.TestCase):
         self.assertEqual(faces[0]["position"], [0, 0, 5])
         self.assertEqual(faces[1]["normal"], [1, 0, 0])
         self.assertEqual(cell_face_records(source, "Missing", [5, 3.5, 5]), [])
+
+    def test_control_room_module_geometry_does_not_shift_wall_slots(self):
+        # Below Zero Control Room geometry is body, west/east covers,
+        # then module geometry. The trailing module must not make the
+        # east cover slot 0 or the module itself slot 1.
+        geometry = [("ControlRoom", [5, 0, 5], 0)]
+        wall_start = append_wall_geometry(
+            geometry,
+            [
+                ("ControlRoomCoverSide", [0, 0, 5], 180),
+                ("ControlRoomCoverSide", [10, 0, 5], 0),
+            ],
+        )
+        geometry.append(("ControlRoomModuleGeometry", [5, 0, 5], 0))
+        self.assertEqual(wall_start, 1)
+        self.assertEqual(
+            [geometry[wall_start + slot][1] for slot in range(2)],
+            [[0, 0, 5], [10, 0, 5]],
+        )
+        self.assertEqual(geometry[-1][0], "ControlRoomModuleGeometry")
 
     def test_flood_and_water_mask_volumes_are_not_base_surfaces(self):
         for name, shader in [

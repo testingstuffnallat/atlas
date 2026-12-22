@@ -110,6 +110,47 @@ pub struct Candidate {
 /// imported values win. Numeric hull values still come from the imported
 /// Base.FaceHullStrength table.
 pub fn normalize_piece(piece: &mut Piece) {
+    // Older Below Zero catalogues labelled Control Room mesh parts by
+    // assuming wall covers were the final geometry entries. Its module
+    // geometry actually follows the covers, so the first cover became
+    // fixed geometry, the second cover took slot 0, and the module took
+    // slot 1. That rendered the connection collar on the unconnected
+    // side and could drop the module at the connected side. Repair the
+    // slot labels in memory; the baked collar mesh is at the wrong wall,
+    // so drop it and retain the closed cover until Base Planning data is
+    // reimported with correctly labelled parts.
+    if piece.cell_type == "ControlRoom" || piece.key() == "BaseControlRoom" {
+        let wall_count = if piece.walls.is_empty() {
+            piece.wall_slots
+        } else {
+            piece.walls.len()
+        };
+        if let Some(parts) = piece
+            .extra
+            .get_mut("mesh_parts")
+            .and_then(serde_json::Value::as_array_mut)
+            && wall_count > 0
+            && parts.len() == wall_count + 1
+            && parts[0]["role"].as_str() == Some("other")
+            && parts[1..]
+                .iter()
+                .all(|part| part["role"].as_str() == Some("wall"))
+        {
+            for (slot, part) in parts.iter_mut().enumerate() {
+                if let Some(part) = part.as_object_mut() {
+                    part.remove("connection_mesh");
+                    if slot < wall_count {
+                        part.insert("role".into(), serde_json::json!("wall"));
+                        part.insert("wall_slot".into(), serde_json::json!(slot));
+                    } else {
+                        part.insert("role".into(), serde_json::json!("other"));
+                        part.insert("wall_slot".into(), serde_json::Value::Null);
+                    }
+                }
+            }
+        }
+    }
+
     // These authored corridor shapes have removable top/bottom inserts. Earlier
     // imports exposed only horizontal sockets, making vertical tubes impossible.
     if matches!(
@@ -1720,13 +1761,20 @@ pub fn attachment_transform(
         }
         "ladder" => {
             let cell = *ladder_cells(owner).get(slot.unwrap_or(0))?;
-            Some((
-                world(
-                    std::array::from_fn(|i| cell[i] as f32 * CELL_SIZE[i]),
-                    parent,
-                ),
-                parent.yaw as f32 * 90.0,
-            ))
+            // Base.BuildRoomGeometry/BuildLargeRoomGeometry spawn the
+            // ladder halves at the face's RoomFace localOffset and
+            // rotation, not at the cell centre: perimeter ladder cells
+            // pull the ladder toward the room centre and turn it to
+            // face inward. Corridor ladder pieces spawn with identity
+            // rotation whatever the corridor's yaw.
+            let (offset, rotation) = ladder_face_transform(owner, cell);
+            let local = std::array::from_fn(|i| cell[i] as f32 * CELL_SIZE[i] + offset[i]);
+            let yaw = if owner.cell_type == "Corridor" {
+                0.0
+            } else {
+                parent.yaw as f32 * 90.0 + rotation
+            };
+            Some((world(local, parent), yaw))
         }
         "center" => {
             let index = slot.unwrap_or(0);
@@ -1889,6 +1937,62 @@ fn ladder_cells(owner: &Piece) -> Vec<[i32; 3]> {
         "Corridor" => vec![[0, 0, 0]],
         _ => Vec::new(),
     }
+}
+/// RoomFace localOffset/rotation for a ladder cell, from
+/// Base.roomFaces / largeRoomFaces / largeRoomRotatedFaces. Perimeter
+/// cells offset the ladder toward the room centre; central cells sit
+/// on the cell centre facing the room's local +Z.
+fn ladder_face_transform(owner: &Piece, cell: [i32; 3]) -> ([f32; 3], f32) {
+    let (width, depth, inset) = match owner.cell_type.as_str() {
+        "Room" => (3, 3, 1.577),
+        "LargeRoom" => (6, 3, 1.6),
+        "LargeRoomRotated" => (3, 6, 1.6),
+        _ => return ([0.; 3], 0.),
+    };
+    if cell[0] == 0 {
+        ([inset, 0., 0.], 90.)
+    } else if cell[0] == width - 1 {
+        ([-inset, 0., 0.], 270.)
+    } else if cell[2] == 0 {
+        ([0., 0., inset], 0.)
+    } else if cell[2] == depth - 1 {
+        ([0., 0., -inset], 180.)
+    } else {
+        ([0.; 3], 0.)
+    }
+}
+
+/// Render anchor for a ladder attachment. The imported ladder mesh
+/// combines the game's Top half (lower cell) and Bottom half (upper
+/// cell), anchored at the lower cell. Imported saved bases attach the
+/// ladder to the lower room, but a planner-made ladder may be attached
+/// to the upper room instead; when nothing is stacked above the ladder
+/// cell and a placement occupies the cell below, shift the combined
+/// mesh down one layer so both halves land in their own rooms.
+pub fn ladder_render_transform(
+    pieces: &(impl PieceLookup + ?Sized),
+    placed: &[Placement],
+    parent: &Placement,
+    component: &Piece,
+    slot: Option<usize>,
+) -> Option<([f32; 3], f32)> {
+    let (mut position, yaw) = attachment_transform(pieces, parent, component, slot)?;
+    let owner = find_piece(pieces, &parent.tech)?;
+    let cell = *ladder_cells(owner).get(slot.unwrap_or(0))?;
+    let root = grid(parent.position);
+    let rc = local_cell(cell, parent.yaw);
+    let source: [i32; 3] = std::array::from_fn(|i| root[i] + rc[i]);
+    let occupied = |layer: i32| {
+        placed.iter().filter(|p| p.id != parent.id).any(|p| {
+            find_piece(pieces, &p.tech).is_some_and(|pc| {
+                occupied_cells(pc, p).contains(&[source[0], source[1] + layer, source[2]])
+            })
+        })
+    };
+    if !occupied(1) && occupied(-1) {
+        position[1] -= CELL_SIZE[1];
+    }
+    Some((position, yaw))
 }
 pub fn component_cells(owner: &Piece, component: &Piece, slot: usize) -> Vec<[i32; 3]> {
     match component.occupancy.as_str() {
@@ -2095,6 +2199,52 @@ mod tests {
             wall_slot: Some(slot),
             ..Default::default()
         }
+    }
+    #[test]
+    fn ladder_anchor_uses_authored_face_offset_and_rotation() {
+        let pieces = vec![room(), corridor(), component("BaseLadder", "ladder")];
+        let ladder = &pieces[2];
+        let parent = at(1, "BaseRoom", [0.; 3]);
+        // Ladder slots are the room cross in x-major order:
+        // (0,1), (1,0), (1,1), (1,2), (2,1). Perimeter cells pull
+        // the ladder 1.577 m toward the centre and face it inward;
+        // the centre cell sits on its cell centre.
+        let expected = [
+            ([1.577, 0., 5.], 90.),
+            ([5., 0., 1.577], 0.),
+            ([5., 0., 5.], 0.),
+            ([5., 0., 8.423], 180.),
+            ([8.423, 0., 5.], 270.),
+        ];
+        for (slot, (position, yaw)) in expected.into_iter().enumerate() {
+            let (actual, actual_yaw) =
+                attachment_transform(&pieces, &parent, ladder, Some(slot)).unwrap();
+            for i in 0..3 {
+                assert!(
+                    (actual[i] - position[i]).abs() < 0.001,
+                    "slot {slot} axis {i}: {actual:?} != {position:?}"
+                );
+            }
+            assert_eq!(actual_yaw, yaw, "slot {slot}");
+        }
+        // Corridor ladder pieces spawn with identity rotation in the
+        // game, whatever the corridor's own yaw.
+        let mut corridor_parent = at(2, "BaseCorridor", [0.; 3]);
+        corridor_parent.yaw = 1;
+        let (_, yaw) = attachment_transform(&pieces, &corridor_parent, ladder, Some(0)).unwrap();
+        assert_eq!(yaw, 0.);
+        // The combined Top+Bottom mesh anchors at the lower room. An
+        // attachment on the upper room shifts down one layer; one on
+        // the lower room (as imported saved bases produce) does not.
+        let lower = at(1, "BaseRoom", [0.; 3]);
+        let upper = at(2, "BaseRoom", [0., CELL_SIZE[1], 0.]);
+        let placed = vec![lower.clone(), upper.clone()];
+        let (position, _) =
+            ladder_render_transform(&pieces, &placed, &lower, ladder, Some(2)).unwrap();
+        assert_eq!(position[1], 0.);
+        let (position, _) =
+            ladder_render_transform(&pieces, &placed, &upper, ladder, Some(2)).unwrap();
+        assert_eq!(position[1], 0.);
     }
     #[test]
     fn socket_buckets_handle_extreme_finite_authored_offsets() {

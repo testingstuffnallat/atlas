@@ -267,6 +267,7 @@ code.
   its own values and removing the render-time floor, if preset
   authors ever need tint below the original desktop strength while
   Biome Map is on.
+
 ## Void biome names and Trim Map Edge
 
 - Where: `src/maps.rs` (`void_biome`, `trim_inside`), used by the
@@ -295,3 +296,82 @@ code.
 - Remove by: recording an explicit outside-world flag per biome in
   imported metadata during extraction, then reading that flag
   instead of matching biome names.
+
+## Corridor connection caps
+
+- Where: `src/base_planner.rs` (`build_instances`), with corridor
+  `mesh_parts` produced by `tools/extract_base_planner.py`.
+- Rule: a corridor wall part is the authored closed `CorridorCap` for
+  that connection face. When another placement connects to the face,
+  the cap is omitted; corridors have no separate collar mesh. Room-like
+  wall parts without collar geometry in an old catalogue are still kept,
+  so an outdated export does not lose a complete wall panel.
+- Why: planner catalogues imported before this label existed do not
+  mark corridor caps differently from room wall panels, so the runtime
+  also uses the imported `Corridor` cell type to tell them apart.
+  Keeping a connected cap leaves its tube protruding into the
+  neighbouring piece, which is especially visible in imported saved
+  bases with many corridor joins.
+- Evidence: the extractor builds every corridor wall part from
+  `CorridorCap` and now labels it `connection_cap`, while room,
+  large-room, moonpool and map-room wall parts get a separate
+  `connection_mesh` collar.
+- Remove by: requiring a reimported planner catalogue with the
+  `connection_cap` label, then keying only off that label.
+
+## Control Room wall-part layout
+
+- Where: `tools/extract_base_planner.py`
+  (`append_wall_geometry`), `src/base_planner_rules.rs`
+  (`normalize_piece`).
+- Rule: planner wall geometry is tracked where it is appended, not
+  assumed to be the final geometry entries. The Below Zero Control
+  Room appends module geometry after its two cover sides. Older
+  catalogues with the resulting shifted labels (first cover fixed,
+  second cover slot 0, module slot 1) are repaired in memory, but
+  their baked connection collar is dropped because it belongs to the
+  wrong wall; the closed cover is retained until Base Planning data
+  is reimported.
+- Why: deriving the wall range from the end of the geometry list put
+  the Control Room connection collar on the unconnected side and
+  could omit its module geometry at the connected side.
+- Evidence: the extractor assembles Control Room geometry as body,
+  cover sides, then `ControlRoomModuleGeometry`; its face records
+  provide the two wall slots in cover order.
+- Remove by: requiring a reimported planner catalogue, then deleting
+  the old-catalogue repair in `normalize_piece`.
+
+## Built ladder halves and face anchors
+
+- Where: `tools/extract_base_planner.py` (`ladder_mesh_parts`),
+  `src/base_planner_rules.rs` (`ladder_face_transform`,
+  `ladder_render_transform`), `src/base_planner.rs`
+  (`attachment_mesh`, `build_instances`).
+- Rule: a ladder's visible geometry is two authored generator pieces,
+  a Top half in the lower cell and a Bottom half in the upper cell,
+  per parent type (room, large room, corridor). The extractor
+  combines both halves into one mesh variant anchored at the lower
+  cell. Perimeter ladder cells offset the ladder toward the room
+  centre (1.577 m in a multipurpose room, 1.6 m in a large room) and
+  rotate it to face inward, matching the game's RoomFace records;
+  corridor ladder pieces keep identity rotation. When an attachment's
+  parent is the upper room (nothing stacked above the ladder cell, a
+  placement below it), the combined mesh shifts down one layer.
+- Why: the Habitat Builder ghost prefab is a single untextured model
+  with a white default material, so ladders imported from it render
+  white and centred on the cell instead of aligned with the floor
+  opening. The attachment record does not say which room of the pair
+  owns the ladder, so the render anchor infers it from the stacked
+  placements; imported saved bases attach to the lower room.
+- Evidence: `Base.BuildRoomGeometry` / `BuildLargeRoomGeometry` /
+  `BuildCorridorGeometry` spawn `RoomLadderTop`/`RoomLadderBottom`,
+  `LargeRoomLadderTop`/`LargeRoomLadderBottom` and the corridor
+  ladder pieces at the face records' localOffset and rotation, and
+  `LoadPieces` resolves those pieces to the built ladder prefabs.
+  Catalogues imported before this change carry only the ghost mesh,
+  so the material fix needs a Base Planning data reimport; the
+  anchor correction applies to the ghost mesh too.
+- Remove by: recording the ladder's owning direction in the
+  attachment record and importing per-face ladder transforms with
+  the planner catalogue, then dropping the stacked-placement
+  inference and the hard-coded offsets.

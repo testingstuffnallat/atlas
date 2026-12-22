@@ -118,6 +118,33 @@ class SavedBasePlansTests(unittest.TestCase):
             [p["yaw"] for p in placements], [0, 1, 0, 1, 2, 3, 0, 1, 2, 3, 0]
         )
 
+    def test_large_room_containment_spans_two_saved_centre_cells(self):
+        # The save marks both centre cells of each tank, on both the
+        # floor and ceiling faces. Two tanks fill all four centre cells;
+        # importing one attachment per marked cell would stack four
+        # overlapping tanks offset by one cell each.
+        obj = fixture((6, 1, 3), 17)
+        for x in range(1, 5):
+            for direction in (4, 5):
+                set_face(obj, (6, 1, 3), (x, 0, 1), direction, 13)
+        result = extract_base_plans([obj], {})[0]
+        tanks = [
+            a for a in result["plan"]["attachments"] if a["tech"] == "BaseWaterPark"
+        ]
+        self.assertEqual([a["wall_slot"] for a in tanks], [0, 2])
+        self.assertEqual(result["unsupported_count"], 0)
+
+        # A single tank may also start in the second centre cell.
+        obj = fixture((6, 1, 3), 17)
+        for x in (2, 3):
+            set_face(obj, (6, 1, 3), (x, 0, 1), 4, 13)
+        result = extract_base_plans([obj], {})[0]
+        tanks = [
+            a for a in result["plan"]["attachments"] if a["tech"] == "BaseWaterPark"
+        ]
+        self.assertEqual([a["wall_slot"] for a in tanks], [1])
+        self.assertEqual(result["unsupported_count"], 0)
+
     def test_rotated_large_room_matches_game_centered_negative_rotation(self):
         obj = fixture((3, 1, 6), 18)
         set_face(obj, (3, 1, 6), (0, 0, 1), 3, 2)

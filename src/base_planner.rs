@@ -1543,6 +1543,11 @@ impl Planner {
         variants
             .get(&key)
             .or_else(|| variants.get(&parent.cell_type))
+            .or_else(|| {
+                (parent.cell_type == "LargeRoomRotated")
+                    .then(|| variants.get("LargeRoom"))
+                    .flatten()
+            })
             .and_then(serde_json::Value::as_str)
             .filter(|s| !s.is_empty())
             .unwrap_or(&piece.mesh)
@@ -1765,8 +1770,15 @@ impl Planner {
                                     part["connection_mesh"].as_str().filter(|s| !s.is_empty())
                                 {
                                     meshes.push(mesh);
-                                } else if let Some(mesh) = part["mesh"].as_str() {
-                                    // Keep the wall if an old export has no collar.
+                                } else if piece.cell_type != "Corridor"
+                                    && part["connection_cap"].as_bool() != Some(true)
+                                    && let Some(mesh) = part["mesh"].as_str()
+                                {
+                                    // Keep a room wall if an old export has
+                                    // no collar. Corridor wall parts are the
+                                    // authored closed caps instead: keeping
+                                    // one at a connected face leaves a tube
+                                    // protruding into the neighbouring piece.
                                     meshes.push(mesh);
                                 }
                             }
@@ -1893,9 +1905,18 @@ impl Planner {
             if matches!(piece.occupancy.as_str(), "partition" | "partition_door") {
                 continue;
             }
-            if let Some((position, yaw)) =
+            let transform = if piece.occupancy == "ladder" {
+                rules::ladder_render_transform(
+                    &self.data.pieces,
+                    &self.plan.placements,
+                    parent,
+                    piece,
+                    a.wall_slot,
+                )
+            } else {
                 rules::attachment_transform(&self.data.pieces, parent, piece, a.wall_slot)
-            {
+            };
+            if let Some((position, yaw)) = transform {
                 result.push(Instance {
                     id: a.id,
                     mesh: Self::attachment_mesh(
@@ -2297,12 +2318,22 @@ impl Planner {
                             slot,
                         );
                         if self.show_ghost {
-                            let (position, yaw) = rules::attachment_transform(
-                                &self.data.pieces,
-                                &parent,
-                                &piece,
-                                slot,
-                            )
+                            let (position, yaw) = if piece.occupancy == "ladder" {
+                                rules::ladder_render_transform(
+                                    &self.data.pieces,
+                                    &self.plan.placements,
+                                    &parent,
+                                    &piece,
+                                    slot,
+                                )
+                            } else {
+                                rules::attachment_transform(
+                                    &self.data.pieces,
+                                    &parent,
+                                    &piece,
+                                    slot,
+                                )
+                            }
                             .unwrap_or((parent.position, parent.yaw as f32 * 90.));
                             let mut ghost_mesh =
                                 Self::attachment_mesh(&piece, Some(&owner), slot).to_owned();
@@ -3349,6 +3380,143 @@ mod tests {
         app.data.pieces = pieces.into();
         let scene = app.build_instances();
         assert!(scene.iter().any(|i| i.mesh == "wall"));
+
+        // Corridor wall parts are closed end caps, not room panels. A
+        // connected corridor face must drop its cap even though corridors
+        // have no separate collar mesh; an unconnected face keeps it.
+        let mut corridor = Piece {
+            tech: "Corridor".into(),
+            cell_type: "Corridor".into(),
+            grid_cells: vec![[0, 0, 0]],
+            walls: vec![rules::Connector {
+                cell: Some([0, 0, 0]),
+                position: [-2.5, 0., 0.],
+                normal: [-1, 0, 0],
+                kind: "connection".into(),
+                ..Default::default()
+            }],
+            connectors: vec![rules::Connector {
+                cell: Some([0, 0, 0]),
+                position: [-2.5, 0., 0.],
+                normal: [-1, 0, 0],
+                kind: "connection".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        corridor
+            .extra
+            .insert("body_mesh".into(), serde_json::json!("corridor-body"));
+        corridor.extra.insert(
+            "mesh_parts".into(),
+            serde_json::json!([{"mesh":"corridor-cap","role":"wall","wall_slot":0}]),
+        );
+        let mut pieces = app.data.pieces.to_vec();
+        pieces[1] = corridor;
+        app.data.pieces = pieces.into();
+        let scene = app.build_instances();
+        assert!(scene.iter().any(|i| i.mesh == "corridor-body"));
+        assert!(!scene.iter().any(|i| i.mesh == "corridor-cap"));
+        app.plan.placements.retain(|p| p.id == 2);
+        let scene = app.build_instances();
+        assert!(scene.iter().any(|i| i.mesh == "corridor-cap"));
+    }
+    #[test]
+    fn below_zero_control_room_old_catalogue_connects_on_the_correct_side() {
+        let root = std::env::temp_dir().join("atlas-planner-control-room-fixture");
+        let mut app = Planner::new(root.clone(), root);
+        let room = Piece {
+            tech: "BaseRoom".into(),
+            cell_type: "Room".into(),
+            grid_cells: (0..3)
+                .flat_map(|x| (0..3).map(move |z| [x, 0, z]))
+                .collect(),
+            connectors: vec![rules::Connector {
+                cell: Some([2, 0, 1]),
+                position: [12.5, 0., 5.],
+                normal: [1, 0, 0],
+                kind: "connection".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut control = Piece {
+            tech: "BaseControlRoom".into(),
+            cell_type: "ControlRoom".into(),
+            grid_cells: (0..3)
+                .flat_map(|x| (0..3).map(move |z| [x, 0, z]))
+                .collect(),
+            walls: vec![
+                rules::Connector {
+                    cell: Some([0, 0, 1]),
+                    position: [0., 0., 5.],
+                    normal: [-1, 0, 0],
+                    kind: "connection".into(),
+                    rotation: 180.,
+                },
+                rules::Connector {
+                    cell: Some([2, 0, 1]),
+                    position: [10., 0., 5.],
+                    normal: [1, 0, 0],
+                    kind: "connection".into(),
+                    rotation: 0.,
+                },
+            ],
+            connectors: vec![
+                rules::Connector {
+                    cell: Some([0, 0, 1]),
+                    position: [-2.5, 0., 5.],
+                    normal: [-1, 0, 0],
+                    kind: "connection".into(),
+                    rotation: 180.,
+                },
+                rules::Connector {
+                    cell: Some([2, 0, 1]),
+                    position: [12.5, 0., 5.],
+                    normal: [1, 0, 0],
+                    kind: "connection".into(),
+                    rotation: 0.,
+                },
+            ],
+            ..Default::default()
+        };
+        control
+            .extra
+            .insert("body_mesh".into(), serde_json::json!("control-body"));
+        // Pre-fix catalogue layout: west cover fixed, east cover slot 0
+        // with a collar baked at the east wall, module geometry slot 1.
+        control.extra.insert(
+            "mesh_parts".into(),
+            serde_json::json!([
+                {"mesh":"west-cover","role":"other","wall_slot":null},
+                {"mesh":"east-cover","connection_mesh":"east-collar","role":"wall","wall_slot":0},
+                {"mesh":"module","role":"wall","wall_slot":1}
+            ]),
+        );
+        app.data.pieces = vec![room, control].into();
+        *app.plan.placements = vec![
+            Placement {
+                id: 1,
+                tech: "BaseRoom".into(),
+                ..Default::default()
+            },
+            Placement {
+                id: 2,
+                tech: "BaseControlRoom".into(),
+                position: [15., 0., 0.],
+                ..Default::default()
+            },
+        ];
+
+        assert_eq!(
+            rules::blocked_walls(&app.data.pieces, &app.plan.placements, 2),
+            std::collections::BTreeSet::from([0])
+        );
+        let scene = app.build_instances();
+        for mesh in ["control-body", "west-cover", "east-cover", "module"] {
+            assert!(scene.iter().any(|i| i.mesh == mesh), "missing {mesh}");
+        }
+        assert!(!scene.iter().any(|i| i.mesh == "east-collar"));
     }
     #[test]
     fn imported_planner_catalog_and_operating_rules_when_fixture_is_supplied() {

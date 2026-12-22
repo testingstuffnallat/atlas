@@ -649,6 +649,48 @@ def horizontal_faces(base, name, size):
     return rows
 
 
+def ladder_mesh_parts(model_paths, size):
+    """Built ladder geometry by parent cell type.
+
+    A ladder is not one generator piece: Base.Build*Geometry spawns a
+    Top piece for the lower cell's Above face and a Bottom piece for
+    the upper cell's Below face. The Habitat Builder ghost prefab is a
+    single untextured model, which is why ladders imported from it
+    render white. Each variant therefore combines both authored
+    halves, anchored at the lower cell with the upper half one layer
+    up; the planner shifts the combined mesh down a layer when the
+    attachment's parent is the upper room instead.
+    """
+    variants = {}
+    for owner, top, bottom in (
+        ("Room", "RoomLadderTop", "RoomLadderBottom"),
+        ("LargeRoom", "LargeRoomLadderTop", "LargeRoomLadderBottom"),
+        # Every corridor shape's ladder faces resolve to the same two
+        # prefabs (BaseCorridorLadderTop/Bottom) in LoadPieces.
+        ("Corridor", "CorridorIShapeLadderTop", "CorridorIShapeLadderBottom"),
+    ):
+        if top in model_paths and bottom in model_paths:
+            variants[owner] = [
+                (model_paths[top], [0, 0, 0], 0),
+                (model_paths[bottom], [0, size[1], 0], 0),
+            ]
+    return variants
+
+
+def append_wall_geometry(geometry, parts):
+    """Append replaceable wall geometry and return its first index.
+
+    Wall parts are not always the final geometry entries: the Below Zero
+    Control Room appends its module geometry after both cover sides.
+    Deriving the wall range from the end therefore labels one cover as
+    fixed geometry and the module as a wall, which puts the connection
+    collar on the wrong side in the planner.
+    """
+    start = len(geometry)
+    geometry.extend(parts)
+    return start
+
+
 def construction_root(folder, tech, numeric, hierarchy):
     """Derived Constructable components take precedence over duplicate child names.
 
@@ -1289,6 +1331,14 @@ def _extract(args):
         "LargeRoomWaterParkWalls",
         "LargeRoomWaterParkCeilingTop",
         "LargeRoomWaterParkFloorBottom",
+        # Built ladder halves; without these the ladder falls back to
+        # its untextured Habitat Builder ghost model.
+        "RoomLadderTop",
+        "RoomLadderBottom",
+        "LargeRoomLadderTop",
+        "LargeRoomLadderBottom",
+        "CorridorIShapeLadderTop",
+        "CorridorIShapeLadderBottom",
     }
     corridor_defs = corridor_definitions(base)
     templates |= {
@@ -1916,33 +1966,57 @@ def _extract(args):
             support = model_paths.get(definition["adjustable_support"])
             if support:
                 corridor_panels.append((support, center, 0, "Support"))
+        wall_start = None
         if cell == "Corridor":
             # Closed connection caps are per-face replaceable parts.
-            geometry.extend(
+            wall_start = append_wall_geometry(
+                geometry,
                 (
-                    model_paths.get("CorridorCap"),
-                    [0, 0, 0],
-                    {(0, 0, 1): 0, (1, 0, 0): 90, (0, 0, -1): 180, (-1, 0, 0): 270}[
-                        tuple(w["normal"])
-                    ],
-                )
-                for w in walls
+                    (
+                        model_paths.get("CorridorCap"),
+                        [0, 0, 0],
+                        {
+                            (0, 0, 1): 0,
+                            (1, 0, 0): 90,
+                            (0, 0, -1): 180,
+                            (-1, 0, 0): 270,
+                        }[tuple(w["normal"])],
+                    )
+                    for w in walls
+                ),
             )
         if cell == "MoonpoolExpansionE":
-            geometry.extend(
-                (model_paths.get("MoonpoolExpansionCap"), w["position"], w["rotation"])
-                for w in walls
+            wall_start = append_wall_geometry(
+                geometry,
+                (
+                    (
+                        model_paths.get("MoonpoolExpansionCap"),
+                        w["position"],
+                        w["rotation"],
+                    )
+                    for w in walls
+                ),
             )
         if cell == "ControlRoom":
-            geometry.extend(
-                (model_paths.get("ControlRoomCoverSide"), w["position"], w["rotation"])
-                for w in walls
+            wall_start = append_wall_geometry(
+                geometry,
+                (
+                    (
+                        model_paths.get("ControlRoomCoverSide"),
+                        w["position"],
+                        w["rotation"],
+                    )
+                    for w in walls
+                ),
             )
             geometry.append((model_paths.get("ControlRoomModuleGeometry"), center, 0))
         if cell == "MapRoom":
-            geometry.extend(
-                (model_paths.get("MapRoomCoverSide"), w["position"], w["rotation"])
-                for w in walls
+            wall_start = append_wall_geometry(
+                geometry,
+                (
+                    (model_paths.get("MapRoomCoverSide"), w["position"], w["rotation"])
+                    for w in walls
+                ),
             )
         if cell == "Room":
             geometry.extend(
@@ -1954,28 +2028,34 @@ def _extract(args):
                     "RoomInteriorBottom",
                 ]
             )
-            geometry.extend(
+            wall_start = append_wall_geometry(
+                geometry,
                 (
-                    model_paths.get(
-                        "RoomCoverSideVariant" if i % 2 else "RoomCoverSide"
-                    ),
-                    w["position"],
-                    w["rotation"],
-                )
-                for i, w in enumerate(walls)
+                    (
+                        model_paths.get(
+                            "RoomCoverSideVariant" if i % 2 else "RoomCoverSide"
+                        ),
+                        w["position"],
+                        w["rotation"],
+                    )
+                    for i, w in enumerate(walls)
+                ),
             )
         elif cell == "Moonpool":
-            geometry.extend(
+            wall_start = append_wall_geometry(
+                geometry,
                 (
-                    model_paths.get(
-                        "MoonpoolCoverSideShort"
-                        if w["normal"][0]
-                        else "MoonpoolCoverSide"
-                    ),
-                    w["position"],
-                    w["rotation"],
-                )
-                for w in walls
+                    (
+                        model_paths.get(
+                            "MoonpoolCoverSideShort"
+                            if w["normal"][0]
+                            else "MoonpoolCoverSide"
+                        ),
+                        w["position"],
+                        w["rotation"],
+                    )
+                    for w in walls
+                ),
             )
         elif cell == "LargeRoom":
             geometry.extend(
@@ -1987,19 +2067,23 @@ def _extract(args):
                     "LargeRoomInteriorBottom",
                 ]
             )
-            geometry.extend(
+            wall_start = append_wall_geometry(
+                geometry,
                 (
-                    model_paths.get(
-                        "LargeRoomCoverSideShort"
-                        if w["normal"][0]
-                        else "LargeRoomCoverSide"
-                    ),
-                    w["position"],
-                    w["rotation"],
-                )
-                for w in walls
+                    (
+                        model_paths.get(
+                            "LargeRoomCoverSideShort"
+                            if w["normal"][0]
+                            else "LargeRoomCoverSide"
+                        ),
+                        w["position"],
+                        w["rotation"],
+                    )
+                    for w in walls
+                ),
             )
-        wall_start = len(geometry) - len(walls)
+        if wall_start is None:
+            wall_start = len(geometry) - len(walls)
         cover_metadata = {}
         for file, position, yaw, direction in corridor_panels:
             cover_metadata[len(geometry)] = dict(
@@ -2031,6 +2115,13 @@ def _extract(args):
                         cell=face["cell"],
                     )
                     geometry.append((file, face["position"], face["rotation"]))
+        if tech == "BaseLadder":
+            # Default mesh is the built room ladder (both halves), not
+            # the white ghost prefab. Parent-specific variants below
+            # carry the large-room and corridor halves.
+            room_ladder = ladder_mesh_parts(model_paths, size).get("Room")
+            if room_ladder:
+                geometry = room_ladder
         if tech == "BaseWaterPark":
             geometry = [
                 (model_paths[k], [0, 0, 0], 0)
@@ -2120,6 +2211,11 @@ def _extract(args):
                         wall_slot=part_index - wall_start if role == "wall" else None,
                     )
                     part.update(cover_metadata.get(part_index, {}))
+                    if cell == "Corridor" and role == "wall":
+                        # Label the authored CorridorCap explicitly so the
+                        # planner can drop it at a connected face without
+                        # mistaking it for a room wall panel.
+                        part["connection_cap"] = True
                     if cell == "Corridor" and part["role"] in (
                         "ceiling_cover",
                         "floor_cover",
@@ -2227,6 +2323,11 @@ def _extract(args):
                 variant_path = "base-planner-models/" + tech + "-" + owner + ".bin"
                 if combine(parts, output / variant_path):
                     mesh_variants[owner] = variant_path
+        if tech == "BaseLadder":
+            for owner, parts in ladder_mesh_parts(model_paths, size).items():
+                variant_path = "base-planner-models/" + tech + "-" + owner + ".bin"
+                if combine(parts, output / variant_path):
+                    mesh_variants[owner] = variant_path
         partition_meshes = {}
         if tech in ("BasePartition", "BasePartitionDoor"):
             for key in sorted(k for k in model_paths if k.startswith("Partition")):
@@ -2268,6 +2369,8 @@ def _extract(args):
             allowed = ["Room"] if face_name == "GlassDome" else ["LargeRoom"]
         elif occupancy in ("partition", "partition_door"):
             allowed = ["LargeRoom"]
+        elif occupancy == "ladder":
+            allowed = ["Room", "LargeRoom", "Corridor"]
         if face_name == "FiltrationMachine":
             allowed = ["Room", "LargeRoom"]
         piece = dict(
