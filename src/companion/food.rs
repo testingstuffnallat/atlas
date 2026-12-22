@@ -721,7 +721,7 @@ impl Dashboard {
                     .foods
                     .iter()
                     .find(|f| f.tech == *output)
-                    .map(|f| food_label(f))
+                    .map(food_label)
                     .unwrap_or_else(|| "Choose harvested food".into());
                 crate::ui_polish::combo_box(ui, ("harvest-food", &tech), selected_food, |ui| {
                     for f in data.guide.foods.iter().filter(|f| {

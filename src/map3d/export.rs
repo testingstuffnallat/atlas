@@ -1628,14 +1628,13 @@ impl Viewer {
                     ui.horizontal_wrapped(|ui| {
                         ui.checkbox(&mut self.export_options.biome, "Biome Map");
                         ui.checkbox(&mut self.export_options.depth, "Depth Map");
-                        if atlas.mesh_depth_enabled {
-                            if ui.checkbox(&mut self.export_options.mesh_depth, "Mesh Depth")
+                        if atlas.mesh_depth_enabled
+                            && ui.checkbox(&mut self.export_options.mesh_depth, "Mesh Depth")
                                 .on_hover_text("Shade surface depth from the Mesh Depth sidecar with the frozen depth settings. Surface only; Terrain Textures cannot combine with it.")
                                 .changed()
-                                && self.export_options.mesh_depth
-                            {
-                                self.export_options.texture = false;
-                            }
+                            && self.export_options.mesh_depth
+                        {
+                            self.export_options.texture = false;
                         }
                         if ui.checkbox(&mut self.export_options.texture, "Terrain Textures").changed()
                             && self.export_options.texture

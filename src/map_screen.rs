@@ -85,6 +85,19 @@ impl CustomPin {
         Color32::from_rgb(self.color[0], self.color[1], self.color[2])
     }
 }
+/// Background Mesh Depth shading request: cache key, neutral
+/// variant, output side and the shaded-pixel receiver.
+type MeshDepthPending = (
+    String,
+    bool,
+    usize,
+    std::sync::mpsc::Receiver<Result<Vec<Color32>, String>>,
+);
+
+/// Scanner Coverage cells keyed by the exact placed-scanner discs
+/// they were computed from.
+type ScannerCoverageCache = Option<(Vec<([f32; 2], f32)>, Vec<crate::grids::DerivedGridCell>)>;
+
 // Map state owns precomputed visibility/name indexes; avoid rescanning save records during each frame.
 pub(crate) struct Atlas {
     pub(crate) planning: planning::MapTools,
@@ -159,12 +172,7 @@ pub(crate) struct Atlas {
     pub(crate) mesh_status: crate::mesh_depth::Status,
     mesh_discovery_stamp: Option<String>,
     mesh_texture: Option<(String, bool, egui::TextureHandle)>,
-    mesh_pending: Option<(
-        String,
-        bool,
-        usize,
-        std::sync::mpsc::Receiver<Result<Vec<Color32>, String>>,
-    )>,
+    mesh_pending: Option<MeshDepthPending>,
     mesh_failed: Option<(String, String)>,
     pub(crate) only_current_layer: bool,
     pub(crate) biome_highlights: bool,
@@ -239,8 +247,7 @@ pub(crate) struct Atlas {
     /// Scanner Coverage cells keyed by the exact placed-scanner
     /// discs they were computed from, so exact union-area geometry
     /// is not recomputed every frame or 3D scene build.
-    pub(crate) scanner_coverage_cache:
-        Option<(Vec<([f32; 2], f32)>, Vec<crate::grids::DerivedGridCell>)>,
+    pub(crate) scanner_coverage_cache: ScannerCoverageCache,
     pub(crate) min_y: f32,
     pub(crate) max_y: f32,
     pub(crate) center: [f32; 2],
@@ -456,6 +463,14 @@ fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Ve
             .flat_map(|h| h.join().expect("classification worker"))
             .collect()
     })
+}
+
+/// Adopt the shared Mesh Depth choice into the desktop checkbox
+/// state. Desktop clicks write shared state immediately; web
+/// clicks write it directly, so refresh must read it back before
+/// publishing desktop availability.
+fn synchronise_mesh_depth_use(desktop_use: &mut bool) {
+    *desktop_use = maps::mesh_depth_state().use_mesh;
 }
 
 impl Atlas {
@@ -944,6 +959,13 @@ impl Atlas {
     /// validation only when the manifest or mesh index changes, so
     /// a regenerated sidecar is picked up without a restart.
     pub(crate) fn refresh_mesh_depth(&mut self) {
+        // The web toggle writes the shared choice directly. Adopt
+        // it before publishing availability, or this per-frame
+        // refresh would immediately overwrite a web change with
+        // the desktop checkbox's stale value. The desktop checkbox
+        // writes shared state when clicked, so it still wins at
+        // the moment it is changed.
+        synchronise_mesh_depth_use(&mut self.mesh_depth_use);
         if !self.mesh_depth_enabled {
             // Nothing shades behind hidden controls.
             self.mesh_texture = None;
@@ -2200,7 +2222,7 @@ impl eframe::App for Atlas {
 mod search_index_tests {
     use super::{
         MapLayer, Pick, group_haystack, kind_color, parallel_map, pick_after_pin_removal,
-        resolve_biome_layer,
+        resolve_biome_layer, synchronise_mesh_depth_use,
     };
     #[test]
     fn biome_layers_resolve_to_themselves() {
@@ -2265,6 +2287,28 @@ mod search_index_tests {
             assert!(haystack.contains(query), "{query}");
         }
         assert!(!haystack.contains("reaper"));
+    }
+    #[test]
+    fn web_mesh_depth_toggle_survives_desktop_refresh() {
+        let original = crate::maps::mesh_depth_state();
+        // A web toggle writes shared state while the desktop
+        // checkbox still holds the previous value. Refresh adopts
+        // the shared value instead of republishing the stale one.
+        crate::maps::set_mesh_depth_use(false);
+        let mut desktop_use = true;
+        synchronise_mesh_depth_use(&mut desktop_use);
+        assert!(!desktop_use);
+        assert!(!crate::maps::mesh_depth_state().use_mesh);
+
+        // A desktop click writes shared state immediately, and the
+        // next refresh keeps that choice too.
+        desktop_use = true;
+        crate::maps::set_mesh_depth_use(desktop_use);
+        synchronise_mesh_depth_use(&mut desktop_use);
+        assert!(desktop_use);
+        assert!(crate::maps::mesh_depth_state().use_mesh);
+
+        crate::maps::set_mesh_depth_state(original);
     }
     #[test]
     fn parallel_map_preserves_order() {

@@ -90,13 +90,11 @@ fn read_capped<R: Read + Send + 'static>(
             match reader.read(&mut chunk) {
                 Ok(0) => break Ok(bytes),
                 Ok(count) => {
-                    if bytes.len() + count > limit {
-                        // Keep draining so the child cannot block on a
-                        // full pipe, but retain nothing past the cap.
-                        bytes.truncate(limit);
-                    } else {
-                        bytes.extend_from_slice(&chunk[..count]);
-                    }
+                    // Keep draining so the child cannot block on a
+                    // full pipe, but retain only the bytes that fit
+                    // under the cap, including part of this chunk.
+                    let retained = count.min(limit.saturating_sub(bytes.len()));
+                    bytes.extend_from_slice(&chunk[..retained]);
                 }
                 Err(error) => break Err(error),
             }

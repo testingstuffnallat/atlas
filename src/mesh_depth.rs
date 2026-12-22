@@ -1013,17 +1013,19 @@ fn generate_into(
             if row0 >= resolution {
                 return Ok(());
             }
-            for strip in row0 / strip_rows..=row1 / strip_rows {
-                let mut record = [0u8; 36];
-                for (i, vertex) in tri.v.iter().enumerate() {
-                    for axis in 0..3 {
-                        record[(i * 3 + axis) * 4..(i * 3 + axis) * 4 + 4]
-                            .copy_from_slice(&vertex[axis].to_le_bytes());
-                    }
+            let mut record = [0u8; 36];
+            for (i, vertex) in tri.v.iter().enumerate() {
+                for axis in 0..3 {
+                    record[(i * 3 + axis) * 4..(i * 3 + axis) * 4 + 4]
+                        .copy_from_slice(&vertex[axis].to_le_bytes());
                 }
-                writers[strip]
-                    .write_all(&record)
-                    .map_err(|e| e.to_string())?;
+            }
+            for writer in writers
+                .iter_mut()
+                .take(row1 / strip_rows + 1)
+                .skip(row0 / strip_rows)
+            {
+                writer.write_all(&record).map_err(|e| e.to_string())?;
                 metrics.binned_records += 1;
             }
             Ok(())
@@ -1133,12 +1135,12 @@ fn generate_into(
                             SurfaceSelection::Keep => {}
                         }
                     }
-                } else if !void {
-                    if let Some((centre, _)) = grid.expected(col, global_row, resolution) {
-                        heights[index] = centre;
-                        metrics.covered += 1;
-                        metrics.filled_no_hit += 1;
-                    }
+                } else if !void
+                    && let Some((centre, _)) = grid.expected(col, global_row, resolution)
+                {
+                    heights[index] = centre;
+                    metrics.covered += 1;
+                    metrics.filled_no_hit += 1;
                 }
                 let selected = heights[index];
                 if selected.is_finite()

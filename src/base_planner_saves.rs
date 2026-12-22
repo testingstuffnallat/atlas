@@ -170,8 +170,7 @@ impl Library {
             use std::io::Read;
             let mut stream = std::fs::File::open(path).map_err(|e| e.to_string())?;
             let mut bytes = Vec::new();
-            stream
-                .by_ref()
+            std::io::Read::by_ref(&mut stream)
                 .take(MAX_SAVE_BYTES + 1)
                 .read_to_end(&mut bytes)
                 .map_err(|e| e.to_string())?;

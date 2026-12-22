@@ -2009,31 +2009,31 @@ impl Atlas {
                 }
             }
         }
-        if grids.import_tile {
-            if let Some(tiles) = self.import_tiles().map(<[_]>::to_vec) {
-                let colour = Color32::from_rgba_unmultiplied(120, 230, 160, 150);
-                for tile in &tiles {
-                    let a = screen(tile.bounds[0], tile.bounds[3]);
-                    let b = screen(tile.bounds[2], tile.bounds[1]);
-                    let tile_rect = egui::Rect::from_two_pos(a, b);
-                    if !rect.intersects(tile_rect) {
-                        continue;
-                    }
-                    painter.rect_stroke(
-                        tile_rect,
-                        0.0,
-                        Stroke::new(1.0_f32, colour),
-                        egui::StrokeKind::Inside,
+        if grids.import_tile
+            && let Some(tiles) = self.import_tiles().map(<[_]>::to_vec)
+        {
+            let colour = Color32::from_rgba_unmultiplied(120, 230, 160, 150);
+            for tile in &tiles {
+                let a = screen(tile.bounds[0], tile.bounds[3]);
+                let b = screen(tile.bounds[2], tile.bounds[1]);
+                let tile_rect = egui::Rect::from_two_pos(a, b);
+                if !rect.intersects(tile_rect) {
+                    continue;
+                }
+                painter.rect_stroke(
+                    tile_rect,
+                    0.0,
+                    Stroke::new(1.0_f32, colour),
+                    egui::StrokeKind::Inside,
+                );
+                if tile_rect.width() >= 72.0 && tile_rect.height() >= 18.0 {
+                    painter.text(
+                        tile_rect.min + Vec2::new(3.0, 3.0),
+                        egui::Align2::LEFT_TOP,
+                        &tile.key,
+                        font.clone(),
+                        colour,
                     );
-                    if tile_rect.width() >= 72.0 && tile_rect.height() >= 18.0 {
-                        painter.text(
-                            tile_rect.min + Vec2::new(3.0, 3.0),
-                            egui::Align2::LEFT_TOP,
-                            &tile.key,
-                            font.clone(),
-                            colour,
-                        );
-                    }
                 }
             }
         }

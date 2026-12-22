@@ -1375,14 +1375,18 @@ impl ReliefShader {
             // halo band. There, use the gentler one-sided slope,
             // which is the slope of the surface this pixel is
             // actually on; the face itself still shades steep
-            // because both one-sided slopes agree there.
+            // because both one-sided slopes agree there. Opposite
+            // signs mean this pixel is near a peak or valley, not
+            // beside a discontinuity, so keep the central
+            // difference: choosing either side would invent a
+            // directional slope across a narrow feature top.
             let axis = |forward: f32, backward: f32| {
                 let forward = (forward - h) / (step as f32 * self.pixel);
                 let backward = (h - backward) / (step as f32 * self.pixel);
                 let gentle = forward.abs().min(backward.abs());
                 let steep = forward.abs().max(backward.abs());
                 let sharp =
-                    steep > 0.5 && (forward * backward < 0.0 || steep > 4.0 * gentle.max(0.05));
+                    steep > 0.5 && forward * backward >= 0.0 && steep > 4.0 * gentle.max(0.05);
                 if sharp {
                     if forward.abs() <= backward.abs() {
                         forward
@@ -1629,13 +1633,12 @@ fn local_height_relief(
     // terrain is unaffected in kind: there the median ring
     // height is high too, so channels, caves and enclosed
     // seabed still darken. The cap is one-sided, so bright
-    // feature tops keep their full local contrast. Simulated
-    // on the real Subnautica height grid this moves the mean
-    // relief value by about 0.002 and leaves percentiles
-    // unchanged, while a synthetic 64 m wide, 80 m tall
-    // steep-sided feature's ring deviation falls by roughly
-    // half together with the edge-aware gradient above.
-    let surroundings = mean.min(median + params.local_radius * 0.21);
+    // feature tops keep their full local contrast. At 0.08 of
+    // the radius, the synthetic narrow-spire test below keeps
+    // mean floor deviation under 0.02 while its enclosed
+    // channel still darkens; a looser cap left a visible mean
+    // halo from local relief alone.
+    let surroundings = mean.min(median + params.local_radius * 0.08);
     ((h - surroundings) / 240. * params.local_strength).clamp(params.local_min, params.local_max)
 }
 
@@ -3078,13 +3081,18 @@ mod tests {
         // neighbourhood, so local relief reports no contrast
         // rather than clamping to a dark halo.
         assert_eq!(
-            local_height_relief(-100., 1., DepthPreset::DesktopClassic.params(), |_, _| {
-                1000.
-            }),
+            local_height_relief(
+                -100.,
+                1.,
+                48.,
+                DepthPreset::DesktopClassic.params(),
+                |_, _| { 1000. }
+            ),
             0.0
         );
         assert!(
-            local_height_relief(0., 1., DepthPreset::DesktopClassic.params(), |x, y| x * 2.
+            local_height_relief(0., 1., 48., DepthPreset::DesktopClassic.params(), |x, y| x
+                * 2.
                 + y * 3.)
             .abs()
                 < 0.00001
@@ -3227,8 +3235,10 @@ mod tests {
         }
         // Stronger custom pigment is kept; weaker is floored so
         // the explicit Biome Map toggle is clearly visible.
-        let mut custom = DepthParams::default();
-        custom.pigment_strength = 1.6;
+        let mut custom = DepthParams {
+            pigment_strength: 1.6,
+            ..DepthParams::default()
+        };
         assert_eq!(biome_tinted_params(custom, true).pigment_strength, 1.6);
         custom.pigment_strength = 0.2;
         assert_eq!(biome_tinted_params(custom, true).pigment_strength, 1.0);
@@ -3319,10 +3329,12 @@ mod tests {
                 }
             })
             .collect();
-        let mut params = DepthParams::default();
-        params.local_relief = false;
-        params.occlusion_radius = 128.0;
-        params.occlusion_strength = 0.6;
+        let mut params = DepthParams {
+            local_relief: false,
+            occlusion_radius: 128.0,
+            occlusion_strength: 0.6,
+            ..DepthParams::default()
+        };
         let open_value = relief_with(&open, &meta, 128, 128, [-700.0, 0.0], params);
         let enclosed_value = relief_with(&enclosed, &meta, 128, 128, [-700.0, 0.0], params);
         assert!(
@@ -3346,7 +3358,7 @@ mod tests {
         assert_eq!(sanitized.occlusion_power, 0.25);
     }
     #[test]
-    fn offset_lobes_come_from_local_and_broad_terms() {
+    fn cliff_offset_points_do_not_halo_the_floor() {
         let meta = relief_metadata(128);
         let flat = vec![-100.0; 128 * 128];
         let raised: Vec<_> = (0..128 * 128)
@@ -3375,16 +3387,25 @@ mod tests {
         let mut no_broad = DepthPreset::DesktopClassic.params();
         no_broad.fine_weight = 1.0;
         no_broad.broad_weight = 0.0;
-        // The raised circle is a 100 m cliff, so discontinuity-aware
-        // local relief no longer contributes lobes across it; the
-        // remaining lobe is broad hillshade, which No Shadows removes.
+        // The raised circle is a 100 m cliff. Discontinuity-aware
+        // local relief excludes samples across it and the
+        // edge-aware gradient uses the flat floor slope, so the
+        // offset points shade like flat floor in every variant.
+        // No Shadows is no longer needed to remove a lobe here.
         assert!(
-            default <= lobe(no_local) + 0.001,
-            "local relief adds no cliff halo: default {default}, no local {}",
+            default < 0.001,
+            "Desktop Classic cliff lobe should be gone: {default}"
+        );
+        assert!(
+            lobe(no_local) < 0.001,
+            "broad hillshade cliff lobe should be gone: {}",
             lobe(no_local)
         );
-        assert!(lobe(no_local) > lobe(DepthPreset::NoShadows.params()));
-        assert!(lobe(DepthPreset::NoShadows.params()) < default * 0.35);
+        assert!(
+            lobe(DepthPreset::NoShadows.params()) < 0.001,
+            "No Shadows cliff lobe should be gone: {}",
+            lobe(DepthPreset::NoShadows.params())
+        );
         assert!(no_broad.local_relief);
     }
     #[test]
@@ -3392,11 +3413,10 @@ mod tests {
         // Floating island over deep seabed, as in the Reference
         // test. The halo is the seabed ring beside the rim
         // shading far from far seabed at the same height. The
-        // retune deliberately darkens enclosed seabed through
-        // horizon occlusion, so the ring deviation is larger
-        // than the first version's, but it must stay well below
-        // both Default's saturated hillshade band and
-        // Reference's broader dark apron.
+        // discontinuity guards remove Desktop Classic's old
+        // saturated hillshade band entirely; Desktop New and
+        // Reference retain only bounded enclosed-seabed
+        // darkening from local relief and horizon occlusion.
         let meta = relief_metadata(128);
         let island: Vec<_> = (0..128 * 128)
             .map(|i| {
@@ -3426,7 +3446,7 @@ mod tests {
         let desktop_new = ring_deviation(DepthPreset::DesktopNew.params());
         let reference = ring_deviation(DepthPreset::Reference.params());
         assert!(
-            desktop_new < default * 0.75 && desktop_new < reference * 0.5,
+            default < 0.001 && desktop_new < 0.065 && reference < 0.07 && desktop_new <= reference,
             "halo deviation default {default}, desktop new {desktop_new}, reference {reference}"
         );
         // Relative depth separates the island top from the
@@ -3618,15 +3638,17 @@ mod tests {
         // One island alone does not enclose the far seabed, so
         // it stays light like open deep terrain in the
         // reference; the dark Underwater Islands floor is
-        // enclosed on several sides. Near the island, broad
-        // local relief and occlusion must still darken it.
+        // enclosed on several sides. Near one island, local
+        // relief and occlusion darken modestly, while the
+        // median cap and edge-aware gradient stop that becoming
+        // the broad black apron the halo fix removed.
         assert!(seabed_value > 0.7, "open seabed {seabed_value}");
         assert!(
             island_value > seabed_value,
             "separation island {island_value}, seabed {seabed_value}"
         );
         assert!(
-            near_seabed < seabed_value - 0.1,
+            near_seabed < seabed_value - 0.025,
             "near seabed {near_seabed}, far {seabed_value}"
         );
         assert!(
@@ -3634,7 +3656,7 @@ mod tests {
             "rim {rim_value}, island {island_value}"
         );
         assert!(
-            near_seabed > seabed_value - 0.4,
+            near_seabed > seabed_value - 0.1,
             "near seabed {near_seabed}, seabed {seabed_value}"
         );
         // No black shadow halo hugging the rim on any side: seabed

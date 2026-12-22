@@ -1330,7 +1330,26 @@ mod tests {
         );
         let cache = app.list_cache.as_ref().unwrap();
         assert_eq!(cache.matching, 1200);
-        assert_eq!(cache.rows.len(), 1205);
+        // 1,200 event rows, three category headers and the final
+        // spacer. There is no empty-state row when events match.
+        assert_eq!(cache.rows.len(), 1204);
+        assert_eq!(
+            cache
+                .rows
+                .iter()
+                .filter(|row| matches!(row, ListRow::Event { .. }))
+                .count(),
+            1200
+        );
+        assert_eq!(
+            cache
+                .rows
+                .iter()
+                .filter(|row| matches!(row, ListRow::Header { .. }))
+                .count(),
+            3
+        );
+        assert!(matches!(cache.rows.last(), Some(ListRow::Spacer)));
         assert_eq!(cache.heights.len(), cache.rows.len());
         assert!(cache.heights.iter().all(|height| *height < 120.0));
         let laid_out_titles = output
@@ -1374,7 +1393,9 @@ mod tests {
         });
         let cache = app.list_cache.as_ref().unwrap();
         assert_eq!(cache.matching, 1200);
-        assert_eq!(cache.rows.len(), 805);
+        // Collapsing Contacts hides its 400 event rows, leaving
+        // 800 events, three headers and the spacer.
+        assert_eq!(cache.rows.len(), 804);
     }
     #[test]
     fn missing_data_and_selected_details_render() {

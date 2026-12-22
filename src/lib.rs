@@ -952,9 +952,7 @@ pub fn kind(e: &Entity) -> Kind {
         || p.contains("submarine/build")
     {
         Kind::Base
-    } else if p.contains("/environment/wrecks/explorablewreck_")
-        || p.contains("/shipwreck/shipwreck")
-    {
+    } else if p.contains("/environment/wrecks/explorablewreck_") {
         Kind::LargeWreck
     } else if p.contains("/fragments/") || t.ends_with("fragment") {
         Kind::Fragment

@@ -34,6 +34,10 @@ pub(crate) const OPTIONAL_GRID_SIZE: f32 = 128.0;
 /// Vertical band size for the Height Slice Grid.
 pub(crate) const HEIGHT_SLICE_BAND: f32 = 100.0;
 
+/// Identical scanner discs grouped by exact position/range bits,
+/// with the number of scanners sharing each disc.
+type ScannerDiscGroups = BTreeMap<(u64, u64, u64), (([f64; 2], f64), usize)>;
+
 /// Which map grids are shown. All default off and none are
 /// persisted, so each launch starts with a clean map.
 #[derive(Clone, Copy, Default)]
@@ -448,7 +452,7 @@ pub(crate) fn scanner_coverage_cells(
     // Dedupe identical discs globally, retaining multiplicity for
     // the reaching-scanner count. A stack of scanners at one base
     // then costs one disc of geometry, not one per scanner.
-    let mut unique: BTreeMap<(u64, u64, u64), (([f64; 2], f64), usize)> = BTreeMap::new();
+    let mut unique: ScannerDiscGroups = BTreeMap::new();
     for (position, range) in circles {
         if !position.iter().all(|value| value.is_finite()) || !range.is_finite() || *range <= 0.0 {
             continue;

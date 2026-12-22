@@ -154,21 +154,21 @@ impl Dashboard {
                     } else {
                         None
                     };
+                    let title = label(site, "name");
+                    let prefab = label(site, "prefab");
+                    let internal = if id.is_empty() {
+                        prefab
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or_default()
+                            .trim_end_matches(".prefab")
+                    } else {
+                        &id
+                    };
                     rows.push(Row {
                         id: format!("site:{id}"),
-                        title: label(site, "name"),
-                        display: crate::identifiers::id_label(
-                            &label(site, "name"),
-                            if id.is_empty() {
-                                label(site, "prefab")
-                                    .rsplit('/')
-                                    .next()
-                                    .unwrap_or_default()
-                                    .trim_end_matches(".prefab")
-                            } else {
-                                &id
-                            },
-                        ),
+                        display: crate::identifiers::id_label(&title, internal),
+                        title,
                         category: group.clone(),
                         obtained,
                         position: point(site, "position_xyz"),

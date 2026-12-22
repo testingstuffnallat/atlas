@@ -127,15 +127,17 @@ impl Evidence {
         planning: Option<&Value>,
         tech_info: Option<&Value>,
     ) -> Self {
-        let mut evidence = Self::default();
-        evidence.complete = validate_evidence(
-            metadata,
-            identifiers,
-            recipes,
-            field_guide,
-            planning,
-            tech_info,
-        );
+        let mut evidence = Self {
+            complete: validate_evidence(
+                metadata,
+                identifiers,
+                recipes,
+                field_guide,
+                planning,
+                tech_info,
+            ),
+            ..Self::default()
+        };
 
         if let Some(metadata) = metadata {
             let types = metadata["types"].as_array().into_iter().flatten();
@@ -516,7 +518,7 @@ fn string_array(value: Option<&Value>, allow_empty: bool) -> bool {
 }
 
 fn optional_string_array(value: Option<&Value>) -> bool {
-    matches!(value, None)
+    value.is_none()
         || value
             .and_then(Value::as_array)
             .is_some_and(|items| items.iter().all(|item| item.as_str().is_some()))
@@ -873,10 +875,10 @@ fn validate_recipes(value: &Value, tech_ids: &BTreeSet<String>) -> bool {
                 return false;
             };
             if item.is_empty()
-                || !ingredient
+                || ingredient
                     .get("quantity")
                     .and_then(Value::as_u64)
-                    .is_some_and(|quantity| quantity > 0)
+                    .is_none_or(|quantity| quantity == 0)
             {
                 return false;
             }

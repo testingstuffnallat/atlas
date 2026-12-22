@@ -1856,6 +1856,7 @@ fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
 }
 
 /// Route one authenticated request path (token prefix stripped).
+#[cfg(test)]
 fn depth_payload() -> Vec<u8> {
     depth_payload_for(None)
 }
@@ -3025,6 +3026,8 @@ mod tests {
             let tinted = decode(
                 &bake_png_with(
                     &meta,
+                    &batches,
+                    &meta.biomes,
                     MapLayer::Surface,
                     "depth",
                     1024,
@@ -3038,6 +3041,8 @@ mod tests {
             let grey = decode(
                 &bake_png_with(
                     &meta,
+                    &batches,
+                    &meta.biomes,
                     MapLayer::Surface,
                     "neutral",
                     1024,
@@ -3060,8 +3065,13 @@ mod tests {
         }
         let payload: serde_json::Value = serde_json::from_slice(&depth_payload()).unwrap();
         assert_eq!(
-            payload.as_object().unwrap().keys().collect::<Vec<_>>(),
-            vec!["version", "prefer_ids", "mesh_depth"],
+            payload
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from(["version", "prefer_ids", "mesh_depth"]),
             "web depth payload must not expose desktop settings"
         );
         assert!(payload["version"].is_u64());
@@ -3468,11 +3478,13 @@ mod tests {
         let mut batches = BTreeMap::new();
         batches.insert([3, 2, 3], "JellyshroomCaves".to_owned());
         let names = layer_region_names(&meta, &batches);
-        let cave_names = &names[MapLayer::MidCaves.index()];
+        // Jellyshroom belongs to the shallow-cave layer, not the
+        // Lost River layer below it.
+        let cave_names = &names[MapLayer::ShallowCaves.index()];
         let cave = layer_regions(
             &meta,
             &batches,
-            MapLayer::MidCaves,
+            MapLayer::ShallowCaves,
             cave_names,
             &biomes,
             &[-100.0; 16],
@@ -3480,7 +3492,7 @@ mod tests {
         assert_eq!(cave_names[cave[0] as usize], "JellyshroomCaves");
         assert_eq!(
             cave_names[cave[1] as usize],
-            meta.layer_name(MapLayer::MidCaves)
+            meta.layer_name(MapLayer::ShallowCaves)
         );
     }
 

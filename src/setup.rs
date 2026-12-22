@@ -178,6 +178,7 @@ fn validated_resources(path: &Path) -> Option<PathBuf> {
     Some(root)
 }
 
+#[cfg(test)]
 fn has_importer_resources(path: &Path) -> bool {
     validated_resources(path).is_some()
 }
