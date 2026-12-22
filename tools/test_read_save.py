@@ -81,6 +81,14 @@ def field(n, v):
     return var(n * 8) + var(v)
 
 
+def float_field(n, v):
+    return var(n * 8 + 5) + struct.pack("<f", v)
+
+
+def double_field(n, v):
+    return var(n * 8 + 1) + struct.pack("<d", v)
+
+
 def record(v):
     return var(len(v)) + v
 
@@ -91,7 +99,12 @@ def component(name, value):
 
 def fixture(folder):
     player = field(1, 5) + field(8, field(1, "Scanner") + field(2, b""))
-    obj = record(field(6, "player")) + record(field(1, 1)) + component("Player", player)
+    obj = (
+        record(field(6, "player"))
+        + record(field(1, 2))
+        + component("Player", player)
+        + component("UnityEngine.Transform", field(1, b""))
+    )
     scene = field(1, 2) + field(3, obj)
     dataset = field(1, 1) + field(2, field(1, "Player") + field(2, scene))
     (folder / "gameinfo.json").write_text(
@@ -170,6 +183,67 @@ class ReaderTests(unittest.TestCase):
             self.assertFalse(any(o["id"] == "item" for o in value["map_objects"]))
             self.assertEqual(value["coverage"]["skipped_records"], 0)
 
+    def test_nonfinite_component_timer_does_not_skip_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            fixture(folder)
+            payload = record(field(1, 1)) + saved_object(
+                "juvenile",
+                "juvenile-class",
+                extra={
+                    "SeaEmperorJuvenile": float_field(2, math.inf)
+                    + double_field(3, math.nan)
+                },
+            )
+            write_cells(folder, payload)
+            value = reader.read_save(folder)
+            self.assertEqual(value["coverage"]["skipped_records"], 0)
+            self.assertFalse(value["coverage"]["partial"])
+            self.assertTrue(
+                any(o["id"] == "juvenile" for o in value["map_objects"])
+            )
+            json.dumps(value, allow_nan=False)
+
+    def test_nonfinite_transform_is_unresolved_not_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            fixture(folder)
+            descriptor = field(6, "juvenile") + field(7, "juvenile-class")
+            transform = field(
+                1,
+                float_field(1, math.inf)
+                + float_field(2, 0.0)
+                + float_field(3, 0.0),
+            )
+            payload = (
+                record(field(1, 1))
+                + record(descriptor)
+                + record(field(1, 1))
+                + component("UnityEngine.Transform", transform)
+            )
+            write_cells(folder, payload)
+            value = reader.read_save(folder)
+            self.assertEqual(value["coverage"]["skipped_records"], 0)
+            self.assertEqual(value["coverage"]["unresolved_positions"], 1)
+            self.assertTrue(value["coverage"]["partial"])
+            self.assertFalse(
+                any(o["id"] == "juvenile" for o in value["map_objects"])
+            )
+
+    def test_truncated_component_float_still_skips_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            fixture(folder)
+            payload = record(field(1, 1)) + saved_object(
+                "juvenile",
+                "juvenile-class",
+                extra={"SeaEmperorJuvenile": var(2 * 8 + 5) + b"\x00\x00"},
+            )
+            write_cells(folder, payload)
+            value = reader.read_save(folder)
+            self.assertEqual(value["coverage"]["skipped_records"], 1)
+            self.assertTrue(value["coverage"]["partial"])
+
     def test_bounded_inner_decompression(self):
         data = b"CMP\x00" + zlib.compress(b"x" * 1000)
         with (
@@ -189,6 +263,44 @@ class ReaderTests(unittest.TestCase):
             self.assertEqual(value["coverage"]["skipped_records"], 1)
             self.assertTrue(value["coverage"]["partial"])
             self.assertTrue(value["coverage"]["warnings"])
+
+    def test_missing_cells_cache_batch_columns_report_interior_gaps_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            fixture(folder)
+            cells = folder / "CellsCache"
+            cells.mkdir()
+            for name in (
+                "baked-batch-cells-0-grp0.zip",
+                "baked-batch-cells-1-grp0.zip",
+                "baked-batch-cells-3-grp0.zip",
+                "baked-batch-cells-3-grp1.zip",
+                "baked-batch-cells-6-grp0.zip",
+                "unrelated.zip",
+            ):
+                with zipfile.ZipFile(cells / name, "w"):
+                    pass
+            value = reader.read_save(folder)
+            self.assertEqual(
+                value["coverage"]["cells_cache_missing_batch_columns"], [2, 4, 5]
+            )
+            self.assertFalse(value["coverage"]["partial"])
+
+    def test_cells_cache_edge_columns_are_not_claimed_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            fixture(folder)
+            cells = folder / "CellsCache"
+            cells.mkdir()
+            for column in (3, 4):
+                with zipfile.ZipFile(
+                    cells / f"baked-batch-cells-{column}-grp0.zip", "w"
+                ):
+                    pass
+            value = reader.read_save(folder)
+            self.assertEqual(
+                value["coverage"]["cells_cache_missing_batch_columns"], []
+            )
 
     def test_invalid_zip_is_an_actionable_reader_error(self):
         with tempfile.TemporaryDirectory() as tmp:

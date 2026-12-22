@@ -346,6 +346,27 @@ pub fn event_status(save: &Value, id: &str) -> &'static str {
         "Not recorded in this save"
     }
 }
+fn cells_cache_coverage_note(coverage: &Value) -> Option<String> {
+    let columns: Vec<String> = coverage["cells_cache_missing_batch_columns"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_u64)
+        .map(|column| column.to_string())
+        .collect();
+    if columns.is_empty() {
+        return None;
+    }
+    let noun = if columns.len() == 1 {
+        "batch column"
+    } else {
+        "batch columns"
+    };
+    Some(format!(
+        "CellsCache is missing {noun} {}; loaded-object map will have blank bands.",
+        columns.join(", ")
+    ))
+}
+
 /// Coverage is part of the snapshot, rather than an assumption based on reader success.
 pub fn coverage_ui(ui: &mut egui::Ui, save: &Value) {
     let Some(coverage) = save.get("coverage") else {
@@ -367,6 +388,9 @@ pub fn coverage_ui(ui: &mut egui::Ui, save: &Value) {
         );
     } else {
         ui.weak("All saved records read.");
+    }
+    if let Some(note) = cells_cache_coverage_note(coverage) {
+        ui.colored_label(crate::ui_polish::GOLD(), note);
     }
     if let Some(warnings) = coverage["warnings"].as_array().filter(|w| !w.is_empty()) {
         ui.collapsing("Read Details", |ui| {
@@ -414,6 +438,37 @@ pub fn condition_checks(save: &Value, condition: &str) -> Vec<(String, Option<bo
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cells_cache_note_names_missing_batch_columns() {
+        assert_eq!(
+            super::cells_cache_coverage_note(&serde_json::json!({
+                "cells_cache_missing_batch_columns": [5, 11, 12, 13]
+            })),
+            Some(
+                "CellsCache is missing batch columns 5, 11, 12, 13; loaded-object map will have blank bands."
+                    .into()
+            )
+        );
+        assert_eq!(
+            super::cells_cache_coverage_note(&serde_json::json!({
+                "cells_cache_missing_batch_columns": [5]
+            })),
+            Some(
+                "CellsCache is missing batch column 5; loaded-object map will have blank bands."
+                    .into()
+            )
+        );
+        assert_eq!(
+            super::cells_cache_coverage_note(&serde_json::json!({
+                "cells_cache_missing_batch_columns": []
+            })),
+            None
+        );
+        assert_eq!(
+            super::cells_cache_coverage_note(&serde_json::json!({})),
+            None
+        );
+    }
     #[test]
     fn conditions_use_goal_evidence_and_preserve_unknowns() {
         let save = serde_json::json!({"completed_goals":["GoalA","OnPlayRadioA"]});

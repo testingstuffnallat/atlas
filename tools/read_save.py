@@ -37,11 +37,13 @@ def message(data, pos):
     return data[pos:end], end
 
 
-def fields(data):
+def fields(data, allow_nonfinite=False):
     """Decode one protobuf message into field-number -> repeated values.
 
     Length-delimited values remain bytes. Callers decode them only when the known
-    schema says they contain a nested message or UTF-8 string.
+    schema says they contain a nested message or UTF-8 string. Component
+    payloads may legitimately contain non-finite timers, so callers decoding
+    those payloads opt in explicitly; structural messages stay strict.
     """
     result = {}
     pos = 0
@@ -60,7 +62,7 @@ def fields(data):
             if pos + width > len(data):
                 raise ValueError("Truncated numeric field")
             value = struct.unpack_from("<d" if width == 8 else "<f", data, pos)[0]
-            if not math.isfinite(value):
+            if not allow_nonfinite and not math.isfinite(value):
                 raise ValueError("Non-finite save value")
             pos += width
         else:
@@ -88,13 +90,24 @@ def numbers(values):
             while pos < len(value):
                 number, pos = varint(value, pos)
                 result.append(number)
-        else:
+        elif not isinstance(value, float) or math.isfinite(value):
             result.append(value)
     return sorted(set(result))
 
 
+def finite_value(value, default=None):
+    """Return an extracted number only when it can safely enter the snapshot."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and math.isfinite(value):
+        return value
+    return default
+
+
 def vector(data, size=3, default=None):
-    values = fields(data) if data else {}
+    # Transform vectors are validated by transform_point, which leaves a
+    # non-finite position unresolved instead of discarding the whole record.
+    values = fields(data, allow_nonfinite=True) if data else {}
     fallback = default or [0.0] * size
     return [one(values, i + 1, fallback[i]) for i in range(size)]
 
@@ -164,7 +177,7 @@ def _tree_record(data, pos=0, single=False):
             raw, pos = message(data, pos)
             name = text(fields(raw), 1)
             raw, pos = message(data, pos)
-            components[name] = fields(raw)
+            components[name] = fields(raw, allow_nonfinite=True)
         transform = components.get("UnityEngine.Transform", {})
         local = None
         if 1 in transform:
@@ -217,6 +230,30 @@ def unpack_cell(data):
     if not decoder.eof or decoder.unused_data:
         raise ValueError("Invalid compressed cell stream")
     return result
+
+
+def missing_cells_cache_batch_columns(folder):
+    """Return absent X batch columns between the archives present in CellsCache.
+
+    Only interior gaps are reported. Columns outside the span of archives in
+    the save may be legitimate world-edge/void columns that the game never
+    serialized, so claiming them missing would create false warnings in both
+    games. A gap between present columns is different: neighbouring columns
+    were serialized, but this column has no archive for Atlas to plot.
+    """
+    present = set()
+    pattern = re.compile(r"^baked-batch-cells-(\d+)-grp\d+\.zip$")
+    for archive in (folder / "CellsCache").glob("*.zip"):
+        match = pattern.match(archive.name)
+        if match:
+            present.add(int(match.group(1)))
+    if len(present) < 2:
+        return []
+    return [
+        column
+        for column in range(min(present), max(present) + 1)
+        if column not in present
+    ]
 
 
 def cached_objects(folder, coverage):
@@ -526,7 +563,9 @@ def read_save(folder, data_dir=None):
         raise ValueError("Unsupported player save version")
 
     def dictionary(key):
-        return sorted(text(fields(pair), 1) for pair in saved.get(key, []))
+        return sorted(
+            text(fields(pair, allow_nonfinite=True), 1) for pair in saved.get(key, [])
+        )
 
     labels = metadata_labels(data_dir)
     coverage = {
@@ -534,6 +573,9 @@ def read_save(folder, data_dir=None):
         "skipped_records": 0,
         "unresolved_positions": 0,
         "warnings": [],
+        "cells_cache_missing_batch_columns": missing_cells_cache_batch_columns(
+            folder
+        ),
     }
     cached = cached_objects(folder, coverage)
     # Scene/global records win if the same entity appears in an inactive cache.
@@ -597,7 +639,9 @@ def read_save(folder, data_dir=None):
     ]:
         for key, label in condition_fields.items():
             if key in components.get(component, {}):
-                result["condition"][label] = one(components[component], key)
+                value = finite_value(one(components[component], key))
+                if value is not None:
+                    result["condition"][label] = value
     for uid, obj in object_index.items():
         comp = obj["components"]
         for name, payload in comp.items():
@@ -608,16 +652,20 @@ def read_save(folder, data_dir=None):
                 result["pending_radio"] = [v.decode() for v in payload.get(4, [])]
             elif name.endswith("StoryGoalScheduler"):
                 for value in payload.get(2, []):
-                    goal = fields(value)
+                    goal = fields(value, allow_nonfinite=True)
                     result["scheduled"].append(
                         {
                             "goal": text(goal, 3),
-                            "time": one(goal, 2),
+                            "time": finite_value(one(goal, 2)),
                             "type": one(goal, 4, 0),
                         }
                     )
             elif name == "DayNightCycle":
-                result["world_time"] = one(payload, 3, one(payload, 2))
+                world_time = finite_value(
+                    one(payload, 3), finite_value(one(payload, 2))
+                )
+                if world_time is not None:
+                    result["world_time"] = world_time
         position = world_position(obj, object_index)
         if position is None:
             if obj["class_id"] or kinds[uid]:
@@ -630,12 +678,12 @@ def read_save(folder, data_dir=None):
             leak = comp["LeakingRadiation"]
             result["radiation"] = {
                 "position": position,
-                "current_radius": one(leak, 2, 0),
+                "current_radius": finite_value(one(leak, 2, 0), 0),
                 "fixed": bool(one(leak, 3, 0)),
             }
         if "EntitySlotsPlaceholder" in comp:
             for index, raw_slot in enumerate(comp["EntitySlotsPlaceholder"].get(2, [])):
-                slot = fields(raw_slot)
+                slot = fields(raw_slot, allow_nonfinite=True)
                 slot_pos = transform_point(obj, vector(one(slot, 5, b"")), object_index)
                 if slot_pos is not None:
                     result["slots"].append(
@@ -644,7 +692,7 @@ def read_save(folder, data_dir=None):
                             "position": slot_pos,
                             "slot_type": one(slot, 2, 0),
                             "biome": one(slot, 3, 0),
-                            "density": one(slot, 4, 1),
+                            "density": finite_value(one(slot, 4, 1), 0),
                         }
                     )
         if "EntitySlot" in comp:
@@ -655,7 +703,7 @@ def read_save(folder, data_dir=None):
                     "position": position,
                     "slot_type": one(slot, 2, 0),
                     "biome": one(slot, 4, 0),
-                    "density": one(slot, 7, 1),
+                    "density": finite_value(one(slot, 7, 1), 0),
                 }
             )
         if uid in stored or "PlayerTimeCapsule" in comp:
@@ -706,11 +754,15 @@ def read_save(folder, data_dir=None):
                 marker["inventory_status"] = (
                     "partial" if marker["inventory"] else "unknown"
                 )
-    scanner = fields(one(saved, 9, b""))
+    scanner = fields(one(saved, 9, b""), allow_nonfinite=True)
     result["scanned_tech"] = numbers(scanner.get(4, []))
     result["partial_scans"] = [
-        {"tech": one(f, 1), "progress": one(f, 2, 0), "unlocked": one(f, 3, 0)}
-        for f in map(fields, scanner.get(3, []))
+        {
+            "tech": finite_value(one(f, 1)),
+            "progress": finite_value(one(f, 2, 0)),
+            "unlocked": finite_value(one(f, 3, 0)),
+        }
+        for f in (fields(value, allow_nonfinite=True) for value in scanner.get(3, []))
     ]
     after = [(p.stat().st_size, p.stat().st_mtime_ns) for p in paths]
     current_paths = [
