@@ -341,13 +341,36 @@ class TerrainProbeTests(unittest.TestCase):
                     root, Path(t) / "cache", True, b.Reporter()
                 )
             self.assertEqual(
-                terrain, root / "importer/TerrainProbe/published/TerrainProbe.dll"
+                terrain, Path(t) / "cache/terrain-probe/TerrainProbe.dll"
             )
             self.assertTrue(
                 (terrain.parent / "below-zero/TerrainProbe.dll").is_file()
             )
             self.assertIn("atlas-build-tools-v3", seen["url"])
             self.assertEqual(len(seen["sha256"]), 64)
+
+    def test_missing_explicit_packaged_path_falls_through_to_download(self):
+        # Regression: the app always passes <root>/terrain-probe/TerrainProbe.dll
+        # explicitly. In a source checkout that file does not exist, and
+        # ensure_terrain_probe used to return None instead of downloading,
+        # so the import ran for minutes then failed on terrain colours.
+        with tempfile.TemporaryDirectory() as t:
+            root = self.source_root(t)
+            archive = self.archive(t)
+            with mock.patch.object(b, "download", return_value=archive):
+                terrain = b.ensure_terrain_probe(
+                    root,
+                    Path(t) / "cache",
+                    True,
+                    b.Reporter(),
+                    explicit=root / "terrain-probe/TerrainProbe.dll",
+                )
+            self.assertEqual(
+                terrain, Path(t) / "cache/terrain-probe/TerrainProbe.dll"
+            )
+            self.assertTrue(
+                (terrain.parent / "below-zero/TerrainProbe.dll").is_file()
+            )
 
     def test_source_build_without_downloads_errors_clearly(self):
         with tempfile.TemporaryDirectory() as t:

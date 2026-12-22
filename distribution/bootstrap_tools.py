@@ -947,34 +947,48 @@ def ensure_terrain_probe(resource_root, cache, download_tools, reporter, explici
     Packaged releases ship terrain-probe/ (with below-zero/ beside it).
     Source checkouts have importer/TerrainProbe/ but no published helper, so
     download the pinned, checksum-verified build-tools archive (the same one
-    CI packages) into importer/TerrainProbe/published/.
+    CI packages) into the tools cache, inside the chosen data directory.
+    The app always passes the packaged path explicitly; in a source checkout
+    that path does not exist, which must fall through to the download rather
+    than reporting no helper.
     """
     resource_root = Path(resource_root)
-    if explicit:
-        terrain = Path(explicit).expanduser().resolve()
-        return terrain if terrain.is_file() else None
+    cache = Path(cache)
     packaged = resource_root / "terrain-probe/TerrainProbe.dll"
     source_dir = resource_root / "importer/TerrainProbe"
     published = source_dir / "published/TerrainProbe.dll"
-    if packaged.is_file() and (
-        packaged.parent / "below-zero/TerrainProbe.dll"
-    ).is_file():
-        return packaged
-    published_complete = published.is_file() and (
-        published.parent / "below-zero/TerrainProbe.dll"
-    ).is_file()
+    cached = cache / "terrain-probe/TerrainProbe.dll"
+    candidates = []
+    if explicit:
+        candidates.append(Path(explicit).expanduser().resolve())
+    candidates.extend([packaged, cached, published])
     sources = helper_source_files(source_dir)
-    stale = published_complete and helper_stale(
-        [published.parent / name for name in TERRAIN_PROBE_FILES],
-        sources,
-        stamp_dir=published.parent,
-    )
-    if published_complete and not stale:
-        return published
+    stale = False
+    seen = set()
+    for terrain in candidates:
+        if terrain in seen:
+            continue
+        seen.add(terrain)
+        complete = terrain.is_file() and (
+            terrain.parent / "below-zero/TerrainProbe.dll"
+        ).is_file()
+        if not complete:
+            continue
+        if sources and helper_stale(
+            [terrain.parent / name for name in TERRAIN_PROBE_FILES],
+            sources,
+            stamp_dir=terrain.parent,
+        ):
+            stale = True
+            continue
+        return terrain
     if not (source_dir / "TerrainProbe.csproj").is_file():
         # Older packaged release without the helper: Mini2 imports still
         # work and the full-terrain importer reports the missing helper.
-        return packaged if packaged.is_file() else None
+        for terrain in candidates:
+            if terrain.is_file():
+                return terrain
+        return None
     pinned_current = _pinned_terrain_source_current(resource_root)
     if pinned_current is False:
         raise SetupError(
@@ -986,8 +1000,8 @@ def ensure_terrain_probe(resource_root, cache, download_tools, reporter, explici
     if not download_tools:
         raise SetupError(
             (
-                "TerrainProbe.dll in importer/TerrainProbe/published/ is "
-                "older than its source. Enable verified tool downloads so "
+                "TerrainProbe.dll is older than its source. Enable verified "
+                "tool downloads so "
                 "Atlas can fetch the pinned helper, or run "
                 "distribution/republish_terrain_probe.py."
             )
@@ -1020,7 +1034,7 @@ def ensure_terrain_probe(resource_root, cache, download_tools, reporter, explici
         raise SetupError(
             "Downloading the TerrainProbe helper failed: " + str(error)
         ) from error
-    staging = published.parent.with_name("published.installing")
+    staging = cached.parent.with_name("terrain-probe.installing")
     shutil.rmtree(staging, ignore_errors=True)
     try:
         with zipfile.ZipFile(archive) as bundle:
@@ -1035,24 +1049,24 @@ def ensure_terrain_probe(resource_root, cache, download_tools, reporter, explici
                 raise SetupError(
                     "TerrainProbe helper archive is missing " + relative
                 )
-        published.parent.mkdir(parents=True, exist_ok=True)
+        cached.parent.mkdir(parents=True, exist_ok=True)
         for relative in TERRAIN_PROBE_FILES:
-            target = published.parent / relative
+            target = cached.parent / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             (staging / relative).replace(target)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
-    if not published.is_file() or not (
-        published.parent / "below-zero/TerrainProbe.dll"
+    if not cached.is_file() or not (
+        cached.parent / "below-zero/TerrainProbe.dll"
     ).is_file():
         raise SetupError("Installing the TerrainProbe helper failed.")
-    write_helper_stamp(published.parent, sources)
+    write_helper_stamp(cached.parent, sources)
     reporter.emit(
         "tools",
         "Finished installing TerrainProbe helper in "
         + format_duration(time.monotonic() - terrain_started),
     )
-    return published
+    return cached
 
 
 SETUP_LOCK_STALE_SECONDS = 180
