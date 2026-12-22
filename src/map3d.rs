@@ -16,7 +16,7 @@ mod clipping;
 mod export;
 use clipping::*;
 pub(crate) mod planner;
-mod seams;
+pub(crate) mod seams;
 pub use export::run_export_worker;
 
 /// Keep large GL uploads out of interactive navigation frames. The bounded
@@ -41,7 +41,7 @@ fn camera_input_active(ctx: &egui::Context) -> bool {
 }
 mod camera;
 use camera::*;
-mod geometry;
+pub(crate) mod geometry;
 use geometry::*;
 mod materials;
 use materials::*;

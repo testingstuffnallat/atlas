@@ -905,34 +905,49 @@ impl DepthPreset {
                 // Underwater Islands, not a shallow platform over a
                 // basin: island tops sit around a tenth of the way
                 // down the tonal range while the floor beneath them
-                // is several hundred metres deeper. The previous
-                // retune kept that floor mid-grey. Gentle local
-                // relief and edge terms avoid pale island outlines
-                // and dark halos on the seabed around them.
-                p.relief_strength = 1.15;
-                p.ambient_fill = 0.72;
+                // is several hundred metres deeper.
+                //
+                // Measured against the real rerun (relief range
+                // -697.5..-3.6 m, height percentiles p5 -465.6,
+                // p50 -251.0, p95 -33.4 m), the previous tuning was
+                // far greyer than the target at the median and
+                // lower quartile (image brightness 0.61/0.46 against
+                // 0.79/0.68) while highlights already matched
+                // (0.95 against 0.94). A gamma lift alone would
+                // wash out the deep seabed before reaching that
+                // median, so the lift comes mainly from ambient
+                // fill and gentler relief on slope-shaded outer
+                // terrain, plus a depth curve that stays bright
+                // through mid-depths and falls harder into
+                // genuinely deep water. Local relief, contour and
+                // edge terms are gentler still: the close-up showed
+                // a black halo on the seabed around the islands
+                // and stronger contour banding than the reference,
+                // whose seabed is dark but smooth.
+                p.relief_strength = 0.9;
+                p.ambient_fill = 0.85;
                 p.light_height = 0.8;
                 p.fine_radius = 2.0;
                 p.broad_radius = 8.0;
-                p.fine_weight = 0.8;
-                p.broad_weight = 0.2;
+                p.fine_weight = 0.7;
+                p.broad_weight = 0.3;
                 p.local_radius = 12.0;
-                p.local_strength = 1.4;
-                p.local_min = -0.07;
-                p.local_max = 0.06;
-                p.depth_strength = 0.97;
-                p.depth_curve = 300.0;
-                p.depth_exponent = 2.0;
+                p.local_strength = 1.0;
+                p.local_min = -0.035;
+                p.local_max = 0.04;
+                p.depth_strength = 0.99;
+                p.depth_curve = 140.0;
+                p.depth_exponent = 2.7;
                 p.min_brightness = 0.02;
                 p.max_brightness = 1.0;
-                p.contrast = 1.1;
-                p.gamma = 1.08;
+                p.contrast = 1.02;
+                p.gamma = 0.85;
                 p.pigment_strength = 0.0;
-                p.contour_strength = 0.09;
-                p.contour_interval = 10.0;
-                p.edge_strength = 0.035;
-                p.black_point = 0.01;
-                p.white_point = 0.99;
+                p.contour_strength = 0.045;
+                p.contour_interval = 12.0;
+                p.edge_strength = 0.015;
+                p.black_point = 0.0;
+                p.white_point = 1.0;
                 p.percentile_low = 1.0;
                 p.percentile_high = 99.0;
                 p.neutral = true;
@@ -1068,10 +1083,27 @@ pub(crate) fn relief_with(
     let light_z = -horizontal * azimuth.sin();
     let gradient_at = |metres: f32| {
         let step = (metres / pixel).round().max(1.0) as isize;
-        [
+        let gradient = [
             (sample(step, 0) - sample(-step, 0)) / (2.0 * step as f32 * pixel),
             (sample(0, step) - sample(0, -step)) / (2.0 * step as f32 * pixel),
-        ]
+        ];
+        // Cap the slope used for shading. Across a genuine
+        // discontinuity (a floating island rim hundreds of metres
+        // above the seabed) the sampled gradient is enormous and
+        // hillshade saturates into a black or white band one
+        // sampling radius wide on either side: the shadow halo
+        // around the Underwater Islands in the mesh-depth rerun.
+        // Slopes steeper than about 68 degrees are cliffs, and
+        // shading them as that cliff keeps the edge readable
+        // without the band.
+        const MAX_SHADED_SLOPE: f32 = 2.5;
+        let magnitude = (gradient[0] * gradient[0] + gradient[1] * gradient[1]).sqrt();
+        if magnitude > MAX_SHADED_SLOPE {
+            let scale = MAX_SHADED_SLOPE / magnitude;
+            [gradient[0] * scale, gradient[1] * scale]
+        } else {
+            gradient
+        }
     };
     let light_at = |metres: f32| {
         let [dx, dz] = gradient_at(metres);
@@ -1185,11 +1217,28 @@ fn local_height_relief(
         (DIAGONAL, -DIAGONAL),
     ];
     let radius = params.local_radius / pixel;
-    let surroundings = DIRECTIONS
-        .iter()
-        .map(|&(x, y)| sample(x * radius, y * radius))
-        .sum::<f32>()
-        / 8.;
+    // Discontinuity-aware surroundings: a sample across a cliff or
+    // floating-island rim is not this surface's neighbourhood.
+    // Averaging it in darkened seabed within one local radius of
+    // the Underwater Islands to the clamp floor (and paled the
+    // island rim), a shadow halo the reference does not have.
+    // Samples further than a steep-but-continuous slope over the
+    // local radius are excluded; if every direction crosses a
+    // discontinuity there is no local contrast to report.
+    let limit = (params.local_radius * 4.0).max(24.0);
+    let mut surroundings = 0.0f32;
+    let mut included = 0usize;
+    for &(x, y) in &DIRECTIONS {
+        let sampled = sample(x * radius, y * radius);
+        if (sampled - h).abs() <= limit {
+            surroundings += sampled;
+            included += 1;
+        }
+    }
+    if included == 0 {
+        return 0.0;
+    }
+    let surroundings = surroundings / included as f32;
     ((h - surroundings) / 240. * params.local_strength).clamp(params.local_min, params.local_max)
 }
 
@@ -2476,10 +2525,12 @@ mod tests {
                     < 0.001
             );
         }
-        // Neighbourhood contrast is bounded, even beside an extreme cliff.
+        // Across an extreme cliff there is no same-surface
+        // neighbourhood, so local relief reports no contrast
+        // rather than clamping to a dark halo.
         assert_eq!(
             local_height_relief(-100., 1., DepthParams::default(), |_, _| 1000.),
-            -0.045
+            0.0
         );
         assert!(
             local_height_relief(0., 1., DepthParams::default(), |x, y| x * 2. + y * 3.).abs()
@@ -2581,7 +2632,14 @@ mod tests {
         let mut no_broad = DepthParams::default();
         no_broad.fine_weight = 1.0;
         no_broad.broad_weight = 0.0;
-        assert!(default > lobe(no_local), "local relief contributes lobes");
+        // The raised circle is a 100 m cliff, so discontinuity-aware
+        // local relief no longer contributes lobes across it; the
+        // remaining lobe is broad hillshade, which No Shadows removes.
+        assert!(
+            default <= lobe(no_local) + 0.001,
+            "local relief adds no cliff halo: default {default}, no local {}",
+            lobe(no_local)
+        );
         assert!(lobe(no_local) > lobe(DepthPreset::NoShadows.params()));
         assert!(lobe(DepthPreset::NoShadows.params()) < default * 0.35);
         assert!(no_broad.local_relief);
@@ -2616,10 +2674,13 @@ mod tests {
         let median = values[values.len() / 2];
         let light_fraction =
             values.iter().filter(|value| **value > 0.6).count() as f32 / values.len() as f32;
-        assert!(median > 0.65, "median {median}, values {values:?}");
-        assert!(light_fraction > 0.6, "light fraction {light_fraction}");
-        assert!(values[values.len() - 1] > 0.85, "shallow {values:?}");
-        assert!(values[0] < 0.2, "deep basin {values:?}");
+        // The measured target image median is about 0.79 with
+        // highlights near 0.94; the previous tuning measured 0.61
+        // median on the real rerun while highlights already matched.
+        assert!(median > 0.75, "median {median}, values {values:?}");
+        assert!(light_fraction > 0.8, "light fraction {light_fraction}");
+        assert!(values[values.len() - 1] > 0.9, "shallow {values:?}");
+        assert!(values[0] < 0.25, "deep basin {values:?}");
 
         // Underwater Islands geometry: a broad floating island top
         // at -125 m over seabed at -385 m. The island interior is
@@ -2642,30 +2703,34 @@ mod tests {
         let rim_value = relief_with(&island, &meta, 89, 64, [-600.0, 100.0], reference);
         let near_seabed = relief_with(&island, &meta, 100, 64, [-600.0, 100.0], reference);
         let seabed_value = relief_with(&island, &meta, 16, 64, [-600.0, 100.0], reference);
+        assert!((0.75..0.9).contains(&island_value), "island {island_value}");
+        assert!((0.3..0.5).contains(&seabed_value), "seabed {seabed_value}");
         assert!(
-            (0.68..0.85).contains(&island_value),
-            "island {island_value}"
-        );
-        assert!(
-            (0.12..0.38).contains(&seabed_value),
-            "seabed {seabed_value}"
-        );
-        assert!(
-            island_value - seabed_value > 0.4,
+            island_value - seabed_value > 0.35,
             "separation island {island_value}, seabed {seabed_value}"
         );
         assert!(
-            rim_value < island_value + 0.08,
+            rim_value < island_value + 0.05,
             "rim {rim_value}, island {island_value}"
         );
         assert!(
-            near_seabed > seabed_value - 0.1,
+            near_seabed > seabed_value - 0.06,
             "near seabed {near_seabed}, seabed {seabed_value}"
         );
+        // No black shadow halo hugging the rim on any side: seabed
+        // one metre outside the island shades like far seabed at
+        // the same height, within directional hillshade variation.
+        for (x, y) in [(93, 64), (35, 64), (64, 93), (64, 35)] {
+            let halo = relief_with(&island, &meta, x, y, [-600.0, 100.0], reference);
+            assert!(
+                halo > seabed_value - 0.08,
+                "halo at {x},{y}: {halo}, seabed {seabed_value}"
+            );
+        }
 
         let mut no_contour = reference;
         no_contour.contour_strength = 0.0;
-        let on_band = vec![-100.0; 128 * 128];
+        let on_band = vec![-96.0; 128 * 128];
         assert!(
             relief_with(&on_band, &meta, 64, 64, [-600.0, 100.0], reference)
                 < relief_with(&on_band, &meta, 64, 64, [-600.0, 100.0], no_contour)

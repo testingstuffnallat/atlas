@@ -22,6 +22,7 @@
 //!   in exchange for half the storage of f32 and exact integer
 //!   compression behaviour. Shading itself uses f32 strip buffers.
 
+use crate::map3d::{geometry::TileEntry, seams::BoundaryWelder};
 use crate::maps::{self, DepthParams, DepthPreset};
 use atlas_core::{Metadata, REGION_NONE};
 use std::io::{Read, Write};
@@ -188,10 +189,16 @@ pub(crate) fn dequantize_mm(value: i32) -> f32 {
 /// Stream one ATLAS3D1 mesh file, emitting triangles without holding
 /// normals or the index buffer. Vertices are held per tile only
 /// (12 bytes each, tile cap 2M in the importer index validation).
+/// Detail-tile boundary vertices are welded to the viewer's
+/// canonical centroids first: raw independently clustered tiles
+/// crack along source-batch boundaries, the faint regular grid
+/// lines in the second real run. Returns triangles emitted and
+/// boundary vertices welded.
 fn stream_mesh_triangles(
     path: &Path,
+    welder: Option<&mut BoundaryWelder>,
     mut emit: impl FnMut(Triangle) -> Result<(), String>,
-) -> Result<usize, String> {
+) -> Result<(usize, usize), String> {
     let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut reader: Box<dyn Read> = if path.extension().is_some_and(|e| e == "z") {
         Box::new(flate2::read::ZlibDecoder::new(file))
@@ -220,6 +227,11 @@ fn stream_mesh_triangles(
             vertex[axis] = f32::from_le_bytes(record[axis * 4..axis * 4 + 4].try_into().unwrap());
         }
     }
+    let mut welded = 0usize;
+    if let Some(welder) = welder {
+        welder.prepare(&vertices)?;
+        welded = welder.weld(&mut vertices);
+    }
     let mut triangles = 0usize;
     let mut chunk = vec![0u8; 12 * 8192];
     let mut remaining = ni * 4;
@@ -245,28 +257,24 @@ fn stream_mesh_triangles(
         }
         remaining -= want;
     }
-    Ok(triangles)
+    Ok((triangles, welded))
 }
 
-fn mesh_files(root: &Path) -> Result<Vec<PathBuf>, String> {
+fn mesh_files(root: &Path) -> Result<Vec<(PathBuf, Option<TileEntry>)>, String> {
     let index_path = root.join("mesh3d/index.json");
     if index_path.is_file() {
         let bytes = std::fs::read(&index_path).map_err(|e| e.to_string())?;
-        let value: serde_json::Value =
+        let index: crate::map3d::geometry::TileIndex =
             serde_json::from_slice(&bytes).map_err(|e| format!("mesh3d/index.json: {e}"))?;
-        let tiles = value["tiles"]
-            .as_array()
-            .ok_or("mesh3d/index.json has no tiles array")?;
         let mut files = Vec::new();
-        for tile in tiles {
-            let file = tile["file"].as_str().ok_or("tile entry has no file")?;
-            if !Path::new(file)
+        for tile in index.tiles {
+            if !Path::new(&tile.file)
                 .components()
                 .all(|c| matches!(c, std::path::Component::Normal(_)))
             {
-                return Err(format!("unsafe tile path {file}"));
+                return Err(format!("unsafe tile path {}", tile.file));
             }
-            files.push(root.join("mesh3d").join(file));
+            files.push((root.join("mesh3d").join(&tile.file), Some(tile)));
         }
         if files.is_empty() {
             return Err("mesh3d/index.json lists no tiles".into());
@@ -275,7 +283,7 @@ fn mesh_files(root: &Path) -> Result<Vec<PathBuf>, String> {
     }
     let terrain = root.join("mesh3d/terrain.bin");
     if terrain.is_file() {
-        return Ok(vec![terrain]);
+        return Ok(vec![(terrain, None)]);
     }
     Err(format!(
         "no mesh3d/index.json or mesh3d/terrain.bin under {}",
@@ -660,8 +668,14 @@ pub(crate) fn run(args: &[String]) -> Result<String, String> {
     let mut binned = 0usize;
     let mesh_files = mesh_files(&options.root)?;
     let mesh_tile_files = mesh_files.len();
-    for file in mesh_files {
-        stream_mesh_triangles(&file, |tri| {
+    let mut seam_welded_vertices = 0usize;
+    let mut seam_welded_tiles = 0usize;
+    for (file, entry) in mesh_files {
+        let mut welder = match &entry {
+            Some(entry) => BoundaryWelder::new(&options.root, entry)?,
+            None => None,
+        };
+        let (_, welded) = stream_mesh_triangles(&file, welder.as_mut(), |tri| {
             triangles += 1;
             let min_z = tri.v.iter().map(|v| v[2]).fold(f32::INFINITY, f32::min);
             let max_z = tri.v.iter().map(|v| v[2]).fold(f32::NEG_INFINITY, f32::max);
@@ -687,6 +701,10 @@ pub(crate) fn run(args: &[String]) -> Result<String, String> {
             }
             Ok(())
         })?;
+        seam_welded_vertices += welded;
+        if welded > 0 {
+            seam_welded_tiles += 1;
+        }
     }
     for writer in &mut writers {
         writer.flush().map_err(|e| e.to_string())?;
@@ -1103,6 +1121,8 @@ pub(crate) fn run(args: &[String]) -> Result<String, String> {
     metrics["smoothing_radius_m"] = serde_json::json!(smooth_radius as f32 * pixel);
     metrics["smoothing_height_sigma_m"] = serde_json::json!(SMOOTH_HEIGHT_SIGMA_M);
     metrics["mesh_tile_files"] = serde_json::json!(mesh_tile_files);
+    metrics["seam_welded_vertices"] = serde_json::json!(seam_welded_vertices);
+    metrics["seam_welded_tiles"] = serde_json::json!(seam_welded_tiles);
     let metrics_path = options.output.join("mesh-depth-metrics.json");
     std::fs::write(
         &metrics_path,

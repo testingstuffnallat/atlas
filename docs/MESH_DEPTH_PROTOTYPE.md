@@ -47,6 +47,18 @@ grid surface is itself topmost. The Aurora outline will not appear,
 because that is object rendering. Void biome cells are masked to
 background using the biome grid. No-hit columns are background.
 
+Detail-tile boundary vertices are welded before rasterisation,
+using the same deterministic neighbour logic as the 3D viewer:
+chunks are simplified independently, so a shared clustering cell
+can have different centroids on opposite sides of a source-batch
+boundary, and rasterising the raw tiles cracked the surface along
+those cuts (the faint regular 160 m grid lines in the second real
+run, which the height-grid comparison did not show). Metrics
+record `seam_welded_vertices` and `seam_welded_tiles` so a rerun
+proves welding engaged. Neighbour reads are position-only and stop
+after the vertex records, so welding does not repeat viewer face
+dedupe or signature work.
+
 Shading uses edge-aware smoothed heights (about 1 m radius, height
 weight falling off over 4 m) so clustered-facet grain does not
 amplify through relief, contour and edge terms, while island rims
@@ -136,7 +148,14 @@ Exact visual match to the reference is unproven until the fixed
 prototype is rerun against the real Full Mesh import and compared
 crop by crop; the first real run (8192, Reference) was dark, grainy
 and ghosted for the reasons above, with mesh mean absolute gradient
-62.7 against the height grid's 2.8. Source triangle detail caps
+62.7 against the height grid's 2.8. The second run fixed ghosting
+and grain (gradient 1.6 against the grid's 2.6, filled fraction
+0.36%) but kept faint batch-boundary lines and a black halo around
+the Underwater Islands; boundary welding and discontinuity-aware
+shading address those, unproven until the next rerun. If lines
+remain after welding, the cracks go beyond shared-cell centroid
+differences (missing boundary triangles or clustering divergence)
+and would need an import-side change. Source triangle detail caps
 useful resolution; beyond it, higher resolution only smooths
 triangle edges. Pixel-centre sampling can alias thin features at
 4096 that supersampling would catch, at linear cost. A cave roof
