@@ -290,6 +290,85 @@ class LinkTests(unittest.TestCase):
             self.assertFalse(trash.exists())
             self.assertFalse(result.exists())
 
+    def test_cleanup_and_sweep_do_not_race_active_deferred_deletion(self):
+        # Activation puts the previous dataset trash inside scratch,
+        # then cleanup prunes scratch immediately. The trash tree
+        # must keep exactly one deleter: renaming it again, or
+        # renaming scratch around it, races the background thread
+        # and fails on Windows when entries are open or deleting.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            scratch = root / "import-work/subnautica"
+            build = scratch / "build"
+            build.mkdir(parents=True)
+            backup = scratch / "data.previous-1234abcd"
+            backup.mkdir()
+            (backup / "old.json").write_bytes(b"old")
+            unrelated = scratch / "unrelated.bin"
+            unrelated.write_bytes(b"junk")
+            targets = []
+
+            class DelayedThread:
+                def __init__(self, target, name=None, daemon=None):
+                    self.target = target
+
+                def start(self):
+                    targets.append(self.target)
+
+            fake_threading = mock.Mock(
+                Thread=DelayedThread, Lock=sections.threading.Lock
+            )
+            with mock.patch.object(sections, "threading", fake_threading):
+                trash = sections.defer_remove(
+                    backup, trash_root=scratch / ".atlas-trash"
+                )
+                self.assertEqual(trash.parent, scratch / ".atlas-trash")
+                self.assertTrue(trash.exists())
+                # Sweep and cleanup both leave the active trash and
+                # its scratch ancestor in place.
+                self.assertEqual(sections.sweep_deferred(scratch), [])
+                sections.cleanup_import_work(scratch, build)
+                self.assertTrue(scratch.exists())
+                self.assertTrue(trash.exists())
+                self.assertFalse(unrelated.exists())
+            for target in targets:
+                target()
+            self.assertFalse(trash.exists())
+
+    def test_backup_root_deferred_trash_uses_retained_trash_root(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "custom"
+            output = root / "data"
+            output.mkdir(parents=True)
+            (output / "old.json").write_bytes(b"old")
+            scratch = root / "import-work/subnautica"
+            ready = scratch / "data.ready-x"
+            ready.mkdir(parents=True)
+            (ready / "new.json").write_bytes(b"new")
+            targets = []
+
+            class DelayedThread:
+                def __init__(self, target, name=None, daemon=None):
+                    self.target = target
+
+                def start(self):
+                    targets.append(self.target)
+
+            fake_threading = mock.Mock(
+                Thread=DelayedThread, Lock=sections.threading.Lock
+            )
+            with mock.patch.object(sections, "threading", fake_threading):
+                result = sections.activate_tree(
+                    ready, output, backup_root=scratch
+                )
+            deferred = Path(result["deferred"])
+            self.assertEqual(deferred.parent, scratch / ".atlas-trash")
+            self.assertTrue(deferred.exists())
+            for target in targets:
+                target()
+            self.assertFalse(deferred.exists())
+            self.assertEqual((output / "new.json").read_bytes(), b"new")
+
     def test_remove_tree_unlinks_linked_dir_without_touching_target(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
