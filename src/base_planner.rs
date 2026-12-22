@@ -784,18 +784,15 @@ impl Planner {
                     + crate::ui_polish::small_button_width(ui, "Save")
                     + crate::ui_polish::small_button_width(ui, "Remove")
                     + ui.spacing().item_spacing.x * 3.0;
-                if ui
-                    .add_sized(
-                        [
-                            (ui.available_width() - reserved).max(45.),
-                            crate::ui_polish::row_height(ui),
-                        ],
-                        egui::Button::selectable(selected, &name)
-                            .right_text("")
-                            .truncate(),
-                    )
-                    .on_hover_text(&name)
-                    .clicked()
+                if crate::ui_polish::selectable_row_sized(
+                    ui,
+                    selected,
+                    &name,
+                    &name,
+                    (ui.available_width() - reserved).max(45.),
+                    None,
+                )
+                .clicked()
                 {
                     self.selected_piece = None;
                     self.inspect = true;
@@ -871,21 +868,18 @@ impl Planner {
                         false,
                     )
                     .show_header(ui, |ui| {
-                        if ui
-                            .add_sized(
-                                [
-                                    (ui.available_width()
-                                        - crate::ui_polish::small_button_width(ui, "Remove")
-                                        - ui.spacing().item_spacing.x)
-                                        .max(40.),
-                                    crate::ui_polish::row_height(ui),
-                                ],
-                                egui::Button::selectable(self.selected_ids.contains(&id), &name)
-                                    .right_text("")
-                                    .truncate(),
-                            )
-                            .on_hover_text(&name)
-                            .clicked()
+                        if crate::ui_polish::selectable_row_sized(
+                            ui,
+                            self.selected_ids.contains(&id),
+                            &name,
+                            &name,
+                            (ui.available_width()
+                                - crate::ui_polish::small_button_width(ui, "Remove")
+                                - ui.spacing().item_spacing.x)
+                                .max(40.),
+                            None,
+                        )
+                        .clicked()
                         {
                             self.selected_piece = None;
                             self.inspect = true;
@@ -904,27 +898,19 @@ impl Planner {
                             let name = rules::find_piece(&self.data.pieces, &tech)
                                 .map(|p| crate::format::piece_name(&p.name))
                                 .unwrap_or(tech);
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add_sized(
-                                        [
-                                            (ui.available_width()
-                                                - crate::ui_polish::small_button_width(
-                                                    ui, "Remove",
-                                                )
-                                                - ui.spacing().item_spacing.x)
-                                                .max(40.),
-                                            crate::ui_polish::row_height(ui),
-                                        ],
-                                        egui::Button::selectable(
-                                            self.selected_ids.contains(&child),
-                                            &name,
-                                        )
-                                        .right_text("")
-                                        .truncate(),
-                                    )
-                                    .on_hover_text(&name)
-                                    .clicked()
+                            ui.horizontal_top(|ui| {
+                                if crate::ui_polish::selectable_row_sized(
+                                    ui,
+                                    self.selected_ids.contains(&child),
+                                    &name,
+                                    &name,
+                                    (ui.available_width()
+                                        - crate::ui_polish::small_button_width(ui, "Remove")
+                                        - ui.spacing().item_spacing.x)
+                                        .max(40.),
+                                    None,
+                                )
+                                .clicked()
                                 {
                                     self.selected_piece = None;
                                     self.inspect = true;
@@ -1232,7 +1218,7 @@ impl Planner {
             .filter(|a| a.parent_id == parent.id)
         {
             ui.push_id(attachment.id, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_top(|ui| {
                     let name = rules::find_piece(&self.data.pieces, &attachment.tech)
                         .map(|p| p.name.as_str())
                         .unwrap_or(&attachment.tech);
@@ -1240,7 +1226,7 @@ impl Planner {
                         - crate::ui_polish::small_button_width(ui, "Remove")
                         - ui.spacing().item_spacing.x)
                         .max(40.);
-                    crate::ui_polish::truncated_label(ui, width, egui::RichText::new(name), name);
+                    crate::ui_polish::list_label(ui, width, egui::RichText::new(name), name);
                     if remove_button(ui) {
                         remove = Some(attachment.id);
                     }

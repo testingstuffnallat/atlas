@@ -490,18 +490,15 @@ impl Planner {
                                 ));
                             }
                             let name = path.file_stem().unwrap_or_default().to_string_lossy();
-                            if ui
-                                .add_sized(
-                                    [
-                                        ui.available_width(),
-                                        crate::ui_polish::row_height(ui).max(28.),
-                                    ],
-                                    egui::Button::selectable(false, name.clone())
-                                        .right_text("")
-                                        .truncate(),
-                                )
-                                .on_hover_text(name.as_ref())
-                                .clicked()
+                            if crate::ui_polish::selectable_row_sized(
+                                ui,
+                                false,
+                                name.clone(),
+                                name.as_ref(),
+                                ui.available_width(),
+                                None,
+                            )
+                            .clicked()
                                 && let Err(error) = self.library.open(&path)
                             {
                                 self.library.status = Some(error);

@@ -175,6 +175,19 @@ impl Dashboard {
         // ratchets it wider after a resize. The list takes the full
         // remaining height instead of the old 50/50 columns, whose
         // height left the list cut off above the window bottom.
+        let garden_detail = |food: &crate::companion_data::Food| {
+            format!(
+                "{}, {}",
+                if food.land == Some(true) {
+                    "Land"
+                } else if food.water_crop == Some(true) {
+                    "Underwater"
+                } else {
+                    "Habitat unknown"
+                },
+                duration(food.growth_seconds)
+            )
+        };
         let gap = ui.spacing().item_spacing;
         let count_width = crate::ui_polish::text_width(ui, "× 100000")
             + ui.spacing().button_padding.x * 2.0
@@ -199,16 +212,69 @@ impl Dashboard {
             gap.y,
             ui.spacing().interact_size.y,
         ) * crate::ui_polish::list_entry_scale();
+        let text_width = (list_width
+            - crate::ui_polish::SCROLLBAR_INSET
+            - CARD_MARGIN * 2.0
+            - crate::ui_polish::ICON_MD
+            - count_width
+            - gap.x * 2.0)
+            .max(40.0);
+        let row_heights: Vec<f32> = flat
+            .iter()
+            .map(|row| match row {
+                Row::Header(group, count, _) => {
+                    let title_width = (list_width
+                        - crate::ui_polish::SCROLLBAR_INSET
+                        - 14.0
+                        - crate::ui_polish::text_width(ui, &format!("({count})"))
+                        - gap.x * 2.0)
+                        .max(40.0);
+                    row_height.max(
+                        crate::ui_polish::wrapped_text_height(
+                            ui,
+                            egui::RichText::new(*group).strong().into(),
+                            title_width,
+                            egui::TextStyle::Body,
+                        ) * crate::ui_polish::list_entry_scale(),
+                    )
+                }
+                Row::Item(_, food) => {
+                    if !crate::ui_polish::list_entry_wrap() {
+                        return row_height;
+                    }
+                    let name_height = crate::ui_polish::wrapped_text_height(
+                        ui,
+                        food.name.clone().into(),
+                        text_width,
+                        egui::TextStyle::Body,
+                    );
+                    let second_height = if self.food_mode == 0 {
+                        (ui.text_style_height(&egui::TextStyle::Small) + 6.0)
+                            .max(ui.text_style_height(&egui::TextStyle::Body))
+                    } else {
+                        crate::ui_polish::wrapped_text_height(
+                            ui,
+                            garden_detail(food).into(),
+                            text_width,
+                            egui::TextStyle::Body,
+                        )
+                    };
+                    row_height.max(
+                        (name_height + gap.y + second_height + CARD_MARGIN * 2.0)
+                            * crate::ui_polish::list_entry_scale(),
+                    )
+                }
+            })
+            .collect();
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(
                 egui::vec2(list_width, height),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
-                    crate::ui_polish::bounded_virtual_list_scroll(
+                    crate::ui_polish::bounded_variable_virtual_list_scroll(
                         ui,
                         "food-catalog",
-                        row_height,
-                        flat.len(),
+                        &row_heights,
                         |ui, range| {
                             for i in range {
                                 let (group, food) = match flat[i] {
@@ -216,7 +282,7 @@ impl Dashboard {
                                         let clicked = crate::ui_polish::exact_height_row(
                                             ui,
                                             ("food-group", self.food_mode, group),
-                                            row_height,
+                                            row_heights[i],
                                             |ui| {
                                                 crate::ui_polish::group_header_row(
                                                     ui, group, count, open,
@@ -241,7 +307,7 @@ impl Dashboard {
                                 crate::ui_polish::exact_height_row(
                                     ui,
                                     (group, &food.tech),
-                                    row_height,
+                                    row_heights[i],
                                     |ui| {
                                         crate::ui_polish::selectable_frame(
                                             ui,
@@ -253,7 +319,7 @@ impl Dashboard {
                                                 // exactly; text-style heights
                                                 // overestimate the rendered
                                                 // label/badge heights slightly.
-                                                ui.set_min_height(row_height - CARD_MARGIN * 2.0);
+                                                ui.set_min_height(row_heights[i] - CARD_MARGIN * 2.0);
                                                 let inner_width = ui.available_width();
                                                 let text_width = (inner_width
                                                     - crate::ui_polish::ICON_MD
@@ -267,14 +333,14 @@ impl Dashboard {
                                                     ui.allocate_ui_with_layout(
                                                         egui::vec2(
                                                             text_width,
-                                                            row_height - CARD_MARGIN * 2.0,
+                                                            row_heights[i] - CARD_MARGIN * 2.0,
                                                         ),
                                                         egui::Layout::top_down(egui::Align::Min),
                                                         |ui| {
                                                             if ui
                                                             .add(
                                                                 egui::Label::new(&food.name)
-                                                                    .truncate()
+                                                                    .wrap_mode(if crate::ui_polish::list_entry_wrap() { egui::TextWrapMode::Wrap } else { egui::TextWrapMode::Truncate })
                                                                     .halign(egui::Align::Min)
                                                                     .sense(egui::Sense::click()),
                                                             )
@@ -327,22 +393,10 @@ impl Dashboard {
                                                                     );
                                                                 });
                                                             } else {
-                                                                let detail = format!(
-                                                                    "{}, {}",
-                                                                    if food.land == Some(true) {
-                                                                        "Land"
-                                                                    } else if food.water_crop
-                                                                        == Some(true)
-                                                                    {
-                                                                        "Underwater"
-                                                                    } else {
-                                                                        "Habitat unknown"
-                                                                    },
-                                                                    duration(food.growth_seconds)
-                                                                );
+                                                                let detail = garden_detail(food);
                                                                 ui.add(
                                                                     egui::Label::new(&detail)
-                                                                        .truncate()
+                                                                        .wrap_mode(if crate::ui_polish::list_entry_wrap() { egui::TextWrapMode::Wrap } else { egui::TextWrapMode::Truncate })
                                                                         .halign(egui::Align::Min),
                                                                 )
                                                                 .on_hover_text(detail);

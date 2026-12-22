@@ -52,7 +52,7 @@ impl View {
             Self::SaveBases => "Saved Bases",
             Self::Sharing => "Base sharing",
             Self::Blueprints => "Blueprints",
-            Self::Fuel => "Reactor Fuel",
+            Self::Fuel => "Power Generation",
         }
     }
 }
@@ -435,14 +435,14 @@ impl Dashboard {
                 let show_cards = |ui: &mut egui::Ui| {
                     for r in items {
                         card(ui, |ui| {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_top(|ui| {
                                 self.item_icon(ui, data, root, &r.tech, &r.category);
                                 let reserved =
                                     crate::ui_polish::text_width(ui, &pretty(&r.category))
                                         + crate::ui_polish::BADGE_HORIZONTAL_PADDING
                                         + crate::ui_polish::small_button_width(ui, "Find on Map")
                                         + ui.spacing().item_spacing.x * 2.0;
-                                crate::ui_polish::truncated_label(
+                                crate::ui_polish::list_label(
                                     ui,
                                     (ui.available_width() - reserved).max(60.0),
                                     egui::RichText::new(&r.name).strong(),

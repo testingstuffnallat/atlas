@@ -347,10 +347,8 @@ fn tools_sidebar_is_fixed_width_and_entries_fit() {
         assert_eq!(panel_width(&ctx), crate::ui_polish::NAV_SIDEBAR_WIDTH);
         drag(&mut d, &ctx, edge, Pos2::new(140., 200.));
         assert_eq!(panel_width(&ctx), crate::ui_polish::NAV_SIDEBAR_WIDTH);
-        // Every group and entry is present on one line inside the
-        // panel. Nothing truncates at the default size (no ellipsis
-        // glyph); at the largest size rows truncate to one line
-        // instead of wrapping as they used to.
+        // Every group and entry is present inside the panel. Long
+        // entries wrap by default instead of truncating.
         let out = draw(&mut d, &ctx, vec![]);
         let mut bottom = 0.0_f32;
         for title in [
@@ -361,7 +359,7 @@ fn tools_sidebar_is_fixed_width_and_entries_fit() {
             "Garden",
             "Base Locations",
             "Blueprints",
-            "Reactor Fuel",
+            "Power Generation",
             "Completion",
             "Progression",
             "Renewables",
@@ -385,8 +383,8 @@ fn tools_sidebar_is_fixed_width_and_entries_fit() {
                 })
                 .unwrap_or_else(|| panic!("Missing {title} at {size}pt"));
             assert!(
-                galley_size.y <= size * 1.3,
-                "{title} wrapped at {size}pt: {galley_size:?}"
+                galley_size.y <= size * 2.6,
+                "{title} wrapped too far at {size}pt: {galley_size:?}"
             );
             assert!(
                 pos.x + galley_size.x <= crate::ui_polish::NAV_SIDEBAR_WIDTH,
@@ -401,7 +399,7 @@ fn tools_sidebar_is_fixed_width_and_entries_fit() {
         if size == 18.0 {
             // Slimmer than the old 32pt-scaled rows in resizable
             // sections, which ended near y=572 at this size.
-            assert!(bottom < 440., "nav still clunky: ends at {bottom}");
+            assert!(bottom < 470., "nav still clunky: ends at {bottom}");
             // The selected entry (Food by default) keeps its fill.
             let food = position(&out, "Food");
             assert!(
@@ -421,7 +419,7 @@ fn tools_sidebar_is_fixed_width_and_entries_fit() {
 fn food_and_garden_lists_fill_height_and_scroll_to_last_item() {
     let root = fixture();
     // Sixty long-named items in both modes, so the list must scroll
-    // and names must truncate instead of widening the pane.
+    // and names must wrap instead of widening the pane.
     let foods: Vec<Value> = (0..60)
         .map(|i| {
             serde_json::json!({
@@ -477,7 +475,7 @@ fn food_and_garden_lists_fill_height_and_scroll_to_last_item() {
                             && r.rect.width() > 200.0
                             && r.rect.width() < size.x * 0.75
                             && r.rect.left() < 400.0
-                            && r.rect.height() < 140.0 =>
+                            && r.rect.height() < 240.0 =>
                     {
                         Some(r.rect)
                     }
@@ -492,16 +490,14 @@ fn food_and_garden_lists_fill_height_and_scroll_to_last_item() {
                 .map(|pair| pair[1].top() - pair[0].top())
                 .fold(f32::INFINITY, f32::min);
             for pair in cards.windows(2) {
-                // A group header row between cards doubles the stride.
+                // Wrapped names make card heights variable. The next
+                // card starts after this card plus spacing, with an
+                // extra group-header row allowed between groups.
                 let gap = pair[1].top() - pair[0].top();
+                let direct = pair[0].height() + crate::ui_polish::ITEM_SPACING.y;
                 assert!(
-                    (gap - stride).abs() < 1.0 || (gap - stride * 2.0).abs() < 1.0,
+                    gap + 1.0 >= direct && gap <= direct + stride + 1.0,
                     "uneven card stride at {size:?} {text_size}pt: {cards:?}"
-                );
-                assert!(
-                    (pair[0].height() - (stride - crate::ui_polish::ITEM_SPACING.y)).abs() < 1.0,
-                    "card height {} vs stride {stride} cards {cards:?} size {size:?} {text_size}pt",
-                    pair[0].height()
                 );
             }
             let last_bottom = cards.last().unwrap().bottom();

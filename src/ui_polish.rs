@@ -184,7 +184,9 @@ pub fn palette(theme: ThemeName, dark: bool) -> Palette {
 // them the Atlas Dark default after launch/import reloads.
 static CURRENT: std::sync::RwLock<Option<(ThemeName, bool, Palette)>> =
     std::sync::RwLock::new(None);
-static LIST_ENTRY: std::sync::RwLock<(bool, f32)> = std::sync::RwLock::new((false, 1.0));
+pub(crate) const DEFAULT_LIST_ENTRY_WRAP: bool = true;
+static LIST_ENTRY: std::sync::RwLock<(bool, f32)> =
+    std::sync::RwLock::new((DEFAULT_LIST_ENTRY_WRAP, 1.0));
 // Tests run in parallel in one process, so a test flipping the
 // process-global palette/list-entry options races every other test
 // reading them (a dark-theme test flipping the palette
@@ -529,17 +531,74 @@ pub fn small_button_width(ui: &egui::Ui, text: &str) -> f32 {
     measured_button_width(ui, text)
 }
 
-/// A full-width selectable row that truncates to one line and recovers
-/// the full text on hover (item 30).
-pub fn selectable_row(
+pub(crate) fn wrapped_text_height(
+    ui: &egui::Ui,
+    text: egui::WidgetText,
+    width: f32,
+    style: egui::TextStyle,
+) -> f32 {
+    let job = text.into_layout_job(
+        ui.style(),
+        egui::FontSelection::Style(style),
+        egui::Align::Min,
+    );
+    let mut job = (*job).clone();
+    job.wrap.max_width = width.max(1.0);
+    job.wrap.max_rows = if list_entry_wrap() { usize::MAX } else { 1 };
+    job.wrap.break_anywhere = true;
+    ui.painter().layout_job(job).size().y
+}
+
+/// The one height for a text-only list row at `width`: the shared
+/// one-line row height, growing only when wrapping is enabled and
+/// the text genuinely needs more lines. `right_text` reserves its
+/// measured width, so a trailing status cannot steal wrapping room.
+pub fn text_list_row_height(
+    ui: &egui::Ui,
+    text: impl Into<egui::WidgetText>,
+    width: f32,
+    right_text: Option<&str>,
+) -> f32 {
+    if !list_entry_wrap() {
+        return row_height(ui);
+    }
+    let right = right_text
+        .filter(|text| !text.is_empty())
+        .map(|text| text_width(ui, text) + ui.spacing().item_spacing.x)
+        .unwrap_or(0.0);
+    let inner = (width - ui.spacing().button_padding.x * 2.0 - right).max(1.0);
+    let text_height = wrapped_text_height(ui, text.into(), inner, egui::TextStyle::Button);
+    row_height(ui)
+        .max((text_height + ui.spacing().button_padding.y * 2.0 + 2.0) * list_entry_scale())
+}
+
+/// Height for a plain text label inside a list row, using the same
+/// one-line baseline and wrapping rule as selectable text rows.
+pub fn list_label_height(ui: &egui::Ui, text: RichText, width: f32) -> f32 {
+    if !list_entry_wrap() {
+        return row_height(ui);
+    }
+    let text_height = wrapped_text_height(ui, text.into(), width, egui::TextStyle::Body);
+    row_height(ui).max((text_height + 2.0) * list_entry_scale())
+}
+
+/// A selectable text-only list row at an explicit width. Short rows
+/// all share `row_height`; long names wrap and grow the row when
+/// Wrap List Entry Text is enabled, otherwise they truncate with
+/// the full text on hover.
+pub fn selectable_row_sized(
     ui: &mut egui::Ui,
     selected: bool,
     text: impl Into<egui::WidgetText>,
     full_text: &str,
+    width: f32,
+    right_text: Option<&str>,
 ) -> egui::Response {
-    let button = egui::Button::selectable(selected, text).right_text("");
+    let text = text.into();
+    let height = text_list_row_height(ui, text.clone(), width, right_text);
+    let button = egui::Button::selectable(selected, text).right_text(right_text.unwrap_or(""));
     ui.add_sized(
-        [ui.available_width(), row_height(ui)],
+        [width, height],
         if list_entry_wrap() {
             button.wrap()
         } else {
@@ -547,6 +606,16 @@ pub fn selectable_row(
         },
     )
     .on_hover_text(full_text)
+}
+
+/// A full-width selectable text-only list row.
+pub fn selectable_row(
+    ui: &mut egui::Ui,
+    selected: bool,
+    text: impl Into<egui::WidgetText>,
+    full_text: &str,
+) -> egui::Response {
+    selectable_row_sized(ui, selected, text, full_text, ui.available_width(), None)
 }
 
 /// A path text field that flexes with the panel: it takes the width
@@ -1044,7 +1113,7 @@ pub fn paint_truncated(ui: &egui::Ui, rect: egui::Rect, text: RichText, right: b
     );
     let mut job = (*job).clone();
     job.wrap.max_width = rect.width().max(0.);
-    job.wrap.max_rows = if list_entry_wrap() { 0 } else { 1 };
+    job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
     let galley = ui.painter().layout_job(job);
     let x = if right {
@@ -1071,6 +1140,34 @@ pub fn truncated_label(
         egui::Sense::hover(),
     );
     paint_truncated(ui, rect, text, false);
+    response.on_hover_text(full_text)
+}
+
+/// A left-aligned label inside a list row. Unlike `truncated_label`
+/// (status bars and table cells, which must stay one line), this
+/// grows to fit wrapped text when wrapping is enabled.
+pub fn list_label(
+    ui: &mut egui::Ui,
+    width: f32,
+    text: RichText,
+    full_text: &str,
+) -> egui::Response {
+    let height = list_label_height(ui, text.clone(), width);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width.max(0.0), height), egui::Sense::click());
+    let color = ui.style().visuals.text_color();
+    let job = egui::WidgetText::from(text).into_layout_job(
+        ui.style(),
+        egui::FontSelection::Style(egui::TextStyle::Body),
+        egui::Align::Min,
+    );
+    let mut job = (*job).clone();
+    job.wrap.max_width = rect.width().max(1.0);
+    job.wrap.max_rows = if list_entry_wrap() { usize::MAX } else { 1 };
+    job.wrap.break_anywhere = true;
+    let galley = ui.painter().layout_job(job);
+    let pos = egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(pos, galley, color);
     response.on_hover_text(full_text)
 }
 
@@ -1347,25 +1444,48 @@ pub fn bounded_list_scroll<R>(
     .inner
 }
 
-/// Virtualised variant of `bounded_list_scroll` for long card lists:
-/// only the visible rows are laid out, the viewport fills the height
-/// actually available, and the content width is pinned clear of the
-/// scrollbar so a row can never widen the pane frame by frame.
-///
-/// `row_height` is the exact height each row renders at, excluding
-/// the gap between rows: egui adds `item_spacing.y` itself, so rows
-/// must not add their own space after themselves. Declaring a taller
-/// row than the card that renders inflates the scroll extent and
-/// leaves a blank band below the last items, so callers derive the
-/// height from the card contents and allocate exactly that height.
-pub fn bounded_virtual_list_scroll<R>(
+fn variable_visible_range(
+    row_heights: &[f32],
+    spacing_y: f32,
+    viewport_top: f32,
+    viewport_bottom: f32,
+) -> std::ops::Range<usize> {
+    let mut y = 0.0;
+    let mut start = row_heights.len();
+    let mut end = row_heights.len();
+    for (index, height) in row_heights.iter().enumerate() {
+        let bottom = y + height;
+        if start == row_heights.len() && bottom > viewport_top {
+            start = index;
+        }
+        if y >= viewport_bottom {
+            end = index;
+            break;
+        }
+        y = bottom + spacing_y;
+    }
+    if start == row_heights.len() {
+        start = end;
+    }
+    start..end.max(start)
+}
+
+/// Virtualised list with a measured height per row, for wrapped
+/// names in long card lists. Only visible rows are laid out; the
+/// spacers preserve the exact scroll extent from `row_heights`.
+pub fn bounded_variable_virtual_list_scroll<R>(
     ui: &mut egui::Ui,
     id: impl std::hash::Hash,
-    row_height: f32,
-    total_rows: usize,
+    row_heights: &[f32],
     content: impl FnOnce(&mut egui::Ui, std::ops::Range<usize>) -> R,
 ) -> R {
     let viewport_width = ui.available_width();
+    let spacing_y = ui.spacing().item_spacing.y;
+    let total_height = if row_heights.is_empty() {
+        0.0
+    } else {
+        row_heights.iter().sum::<f32>() + spacing_y * (row_heights.len() - 1) as f32
+    };
     let mut area = egui::ScrollArea::both()
         .id_salt(id)
         .auto_shrink([false, false])
@@ -1373,12 +1493,32 @@ pub fn bounded_virtual_list_scroll<R>(
     if ui.available_height().is_finite() {
         area = area.max_height(ui.available_height());
     }
-    area.show_rows(ui, row_height, total_rows, |ui, range| {
+    area.show_viewport(ui, |ui, viewport| {
         let width = (viewport_width - SCROLLBAR_INSET).max(24.);
         ui.set_width(width);
         ui.set_max_width(width);
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-        content(ui, range)
+        let range = variable_visible_range(row_heights, spacing_y, viewport.min.y, viewport.max.y);
+        let before = if range.start == 0 {
+            0.0
+        } else {
+            row_heights[..range.start].iter().sum::<f32>() + spacing_y * range.start as f32
+        };
+        if before > 0.0 {
+            // The layout adds item spacing before the first shown row.
+            ui.add_space((before - spacing_y).max(0.0));
+        }
+        let result = content(ui, range.clone());
+        let shown = if range.is_empty() {
+            0.0
+        } else {
+            row_heights[range.clone()].iter().sum::<f32>() + spacing_y * (range.len() - 1) as f32
+        };
+        let after = (total_height - before - shown).max(0.0);
+        if after > 0.0 {
+            ui.add_space((after - spacing_y).max(0.0));
+        }
+        result
     })
     .inner
 }
@@ -2203,11 +2343,10 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        bounded_virtual_list_scroll(
+                        bounded_variable_virtual_list_scroll(
                             ui,
                             "test-virtual-list",
-                            40.0,
-                            100,
+                            &[40.0; 100],
                             |ui, range| {
                                 spacing_y = ui.spacing().item_spacing.y;
                                 for i in range {
@@ -2634,6 +2773,64 @@ mod tests {
         set_list_entry_options(false, 1.0);
         assert!(!list_entry_wrap());
         assert_eq!(list_entry_scale(), 1.0);
+    }
+
+    #[test]
+    fn text_list_rows_share_height_and_wrap_taller() {
+        const { assert!(DEFAULT_LIST_ENTRY_WRAP) }
+        let ctx = egui::Context::default();
+        crate::apply_atlas_theme(&ctx, 18.0);
+        let mut heights = Vec::new();
+        for wrap in [true, false] {
+            set_list_entry_options(wrap, 1.0);
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(320., 500.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let baseline = row_height(ui);
+                        let short =
+                            selectable_row_sized(ui, false, "Cyclops", "Cyclops", 180.0, None)
+                                .rect
+                                .height();
+                        let long = selectable_row_sized(
+                            ui,
+                            false,
+                            "Precursor Prison Aquarium Telepathic Contact",
+                            "Precursor Prison Aquarium Telepathic Contact",
+                            180.0,
+                            None,
+                        )
+                        .rect
+                        .height();
+                        let label = list_label(
+                            ui,
+                            180.0,
+                            RichText::new("Precursor Prison Aquarium Telepathic Contact"),
+                            "Precursor Prison Aquarium Telepathic Contact",
+                        )
+                        .rect
+                        .height();
+                        heights.push((baseline, short, long, label));
+                    });
+                },
+            );
+        }
+        set_list_entry_options(DEFAULT_LIST_ENTRY_WRAP, 1.0);
+        assert_eq!(heights[0].0, heights[0].1);
+        assert!(heights[0].2 > heights[0].0, "{heights:?}");
+        assert!(heights[0].3 > heights[0].0, "{heights:?}");
+        assert_eq!(heights[1].0, heights[1].2);
+        assert_eq!(heights[1].0, heights[1].3);
+        assert_eq!(
+            variable_visible_range(&[10.0, 30.0, 10.0], 5.0, 12.0, 52.0),
+            1..3
+        );
     }
 
     #[test]

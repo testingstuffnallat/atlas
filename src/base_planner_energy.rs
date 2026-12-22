@@ -128,6 +128,91 @@ pub(crate) fn curve(keys: &Value, t: f32) -> Option<f32> {
     }
     None
 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GeneratorEstimate {
+    pub rate_per_second: f32,
+    pub factor: f32,
+    pub capacity: Option<f32>,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SolarEstimate {
+    pub estimate: GeneratorEstimate,
+    pub depth_factor: f32,
+    pub daylight_factor: f32,
+    pub max_depth: f32,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ThermalEstimate {
+    pub estimate: GeneratorEstimate,
+    pub min_temperature: f32,
+    pub max_temperature: f32,
+}
+fn solar_rate(
+    rate: f32,
+    max_depth: f32,
+    keys: &Value,
+    depth: f32,
+    daylight: f32,
+) -> Option<(f32, f32, f32)> {
+    if !rate.is_finite() || !max_depth.is_finite() || max_depth <= 0.0 || !depth.is_finite() {
+        return None;
+    }
+    let depth_factor = curve(keys, ((max_depth - depth) / max_depth).clamp(0.0, 1.0))?;
+    let daylight_factor = daylight.clamp(0.0, 1.0);
+    Some((
+        rate * depth_factor * daylight_factor,
+        depth_factor,
+        daylight_factor,
+    ))
+}
+fn thermal_rate(rate: f32, min: f32, max: f32, temperature: f32) -> Option<(f32, f32)> {
+    if !rate.is_finite() || !min.is_finite() || !max.is_finite() || max <= min {
+        return None;
+    }
+    let factor = ((temperature - min) / (max - min)).clamp(0.0, 1.0);
+    Some((rate * factor, factor))
+}
+/// Solar estimate from imported Base Planning rules. Depth is metres
+/// below sea level, so negative values are above water and clamp to the
+/// surface end of the imported depth curve. Daylight is the effective
+/// local-light and biome factor, from 0 to 1.
+pub fn solar_estimate(rules: &Value, depth: f32, daylight: f32) -> Option<SolarEstimate> {
+    let solar = &rules["energy"]["solar"];
+    let rate = number(solar, "rate")?;
+    let max_depth = number(solar, "max_depth")?;
+    let (rate_per_second, depth_factor, daylight_factor) =
+        solar_rate(rate, max_depth, &solar["curve"], depth, daylight)?;
+    Some(SolarEstimate {
+        estimate: GeneratorEstimate {
+            rate_per_second,
+            factor: depth_factor * daylight_factor,
+            capacity: number(solar, "capacity"),
+        },
+        depth_factor,
+        daylight_factor,
+        max_depth,
+    })
+}
+/// Thermal estimate from imported Base Planning rules, using the chosen
+/// operating temperature at the plant.
+pub fn thermal_estimate(rules: &Value, temperature: f32) -> Option<ThermalEstimate> {
+    let thermal = &rules["energy"]["thermal"];
+    let rate = number(thermal, "rate")?;
+    let min_temperature = number(thermal, "min_temperature")?;
+    let max_temperature = number(thermal, "max_temperature")?;
+    let (rate_per_second, factor) =
+        thermal_rate(rate, min_temperature, max_temperature, temperature)?;
+    Some(ThermalEstimate {
+        estimate: GeneratorEstimate {
+            rate_per_second,
+            factor,
+            capacity: number(thermal, "capacity"),
+        },
+        min_temperature,
+        max_temperature,
+    })
+}
 fn kind(piece: &Piece) -> &str {
     if let Some(kind) = piece.power.get("kind").and_then(Value::as_str) {
         return kind;
@@ -193,18 +278,14 @@ fn power_piece(
         "solar" => read("rate")
             .zip(read("max_depth"))
             .and_then(|(rate, max_depth)| {
-                if max_depth <= 0.0 {
-                    return None;
-                }
                 let keys = piece.power.get("curve").unwrap_or(&global["curve"]);
-                curve(keys, ((max_depth - depth) / max_depth).clamp(0.0, 1.0))
-                    .map(|light| rate * light * daylight.clamp(0.0, 1.0))
+                solar_rate(rate, max_depth, keys, depth, daylight).map(|(amount, _, _)| amount)
             }),
         "thermal" => read("rate")
             .zip(read("min_temperature"))
             .zip(read("max_temperature"))
             .and_then(|((rate, min), max)| {
-                (max > min).then_some(rate * ((temperature - min) / (max - min)).clamp(0.0, 1.0))
+                thermal_rate(rate, min, max, temperature).map(|(amount, _)| amount)
             }),
         "bioreactor" | "nuclear" => {
             summary.assumptions.push(
@@ -615,6 +696,61 @@ mod tests {
         );
         close(result.production, 3.0);
         close(result.capacity, 12.0);
+    }
+    #[test]
+    fn generator_estimates_clamp_at_imported_boundaries() {
+        let r = rules();
+        close(
+            solar_estimate(&r, -10.0, 1.0)
+                .unwrap()
+                .estimate
+                .rate_per_second,
+            2.0,
+        );
+        close(
+            solar_estimate(&r, 0.0, 1.0)
+                .unwrap()
+                .estimate
+                .rate_per_second,
+            2.0,
+        );
+        close(
+            solar_estimate(&r, 50.0, 0.5)
+                .unwrap()
+                .estimate
+                .rate_per_second,
+            0.5,
+        );
+        close(
+            solar_estimate(&r, 100.0, 1.0)
+                .unwrap()
+                .estimate
+                .rate_per_second,
+            0.0,
+        );
+        close(
+            solar_estimate(&r, 150.0, 1.0)
+                .unwrap()
+                .estimate
+                .rate_per_second,
+            0.0,
+        );
+        assert!(solar_estimate(&json!({}), 0.0, 1.0).is_none());
+        close(
+            thermal_estimate(&r, -5.0).unwrap().estimate.rate_per_second,
+            0.0,
+        );
+        close(thermal_estimate(&r, 0.0).unwrap().estimate.factor, 0.0);
+        close(
+            thermal_estimate(&r, 5.0).unwrap().estimate.rate_per_second,
+            1.0,
+        );
+        close(thermal_estimate(&r, 10.0).unwrap().estimate.factor, 1.0);
+        close(
+            thermal_estimate(&r, 50.0).unwrap().estimate.rate_per_second,
+            2.0,
+        );
+        assert!(thermal_estimate(&json!({}), 50.0).is_none());
     }
     #[test]
     fn chargers_always_draw_and_use_slot_capacities() {

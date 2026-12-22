@@ -95,6 +95,13 @@ pub struct Data {
     /// icon import's reserved `__ui__/` keys.
     #[serde(skip)]
     pub source_icons: BTreeMap<BlueprintSource, String>,
+    /// Extracted item icon paths by TechType, from crafting-icons.json.
+    #[serde(skip)]
+    pub item_icons: BTreeMap<String, String>,
+    /// Imported Base Planning rules, including solar and thermal
+    /// generator rules. This is the same source Base Planning uses.
+    #[serde(skip)]
+    pub generator_rules: Value,
     #[serde(skip)]
     pub icons_revision: u64,
 }
@@ -156,6 +163,15 @@ fn build(values: &[Arc<Value>], revisions: &[u64]) -> Result<Data, String> {
             }
         }
         if let Some(icons) = values.get(2).and_then(|v| v.as_object()) {
+            for (tech, path) in icons {
+                if !tech.starts_with("__ui__/")
+                    && let Some(path) = path
+                        .as_str()
+                        .filter(|path| crate::crafting_model::valid_icon_path(path))
+                {
+                    data.item_icons.insert(tech.clone(), path.into());
+                }
+            }
             for source in [
                 BlueprintSource::Default,
                 BlueprintSource::FragmentScan,
@@ -174,6 +190,9 @@ fn build(values: &[Arc<Value>], revisions: &[u64]) -> Result<Data, String> {
                     data.source_icons.insert(source, path.into());
                 }
             }
+        }
+        if let Some(base_planner) = values.get(3) {
+            data.generator_rules = base_planner["rules"].clone();
         }
         data.icons_revision = revisions.get(2).copied().unwrap_or(0);
         data.build_indexes();
@@ -475,8 +494,37 @@ impl Data {
 /// fixed cell matching the row height. No extracted sprite means no
 /// icon; drawn substitute symbols are not used.
 fn centred_icon_rect(center: egui::Pos2, size: egui::Vec2) -> Rect {
-    let scale = 18. / size.x.max(size.y).max(1.);
+    centred_icon_rect_sized(center, size, 18.)
+}
+fn centred_icon_rect_sized(center: egui::Pos2, size: egui::Vec2, max: f32) -> Rect {
+    let scale = max / size.x.max(size.y).max(1.);
     Rect::from_center_size(center, size * scale)
+}
+/// Reserved fuel icon slot. Missing imported icons stay empty and are
+/// flagged on hover rather than replaced with a drawn substitute.
+fn fuel_icon(
+    ui: &mut egui::Ui,
+    name: &str,
+    texture: Option<egui::TextureHandle>,
+    has_path: bool,
+    size: f32,
+) {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    if let Some(texture) = texture {
+        let image_rect =
+            centred_icon_rect_sized(rect.center(), texture.size_vec2(), (size - 4.).max(1.));
+        ui.painter().image(
+            texture.id(),
+            image_rect,
+            Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)),
+            Color32::WHITE,
+        );
+        response.on_hover_text(name);
+    } else if has_path {
+        response.on_hover_text(format!("Loading icon for {name}"));
+    } else {
+        response.on_hover_text(format!("No imported icon for {name}"));
+    }
 }
 fn source_icon(
     ui: &mut egui::Ui,
@@ -507,7 +555,12 @@ pub(crate) fn load_state(root: &Path, ctx: &egui::Context) -> crate::reference_c
         .or_default()
         .get(
             root,
-            &["planning.json", "recipes.json", "crafting-icons.json"],
+            &[
+                "planning.json",
+                "recipes.json",
+                "crafting-icons.json",
+                "base-planner.json",
+            ],
             ctx,
             build,
             validate,
@@ -532,6 +585,24 @@ pub(crate) fn load_for_test(root: &Path) -> Arc<Data> {
 impl Data {
     pub fn name<'a>(&'a self, tech: &'a str) -> &'a str {
         self.names.get(tech).map(String::as_str).unwrap_or(tech)
+    }
+    /// Imported icon for this exact TechType. A unique
+    /// case-insensitive key is accepted because some imports lower-case
+    /// keys, but a related item's icon is never borrowed.
+    pub fn item_icon(&self, tech: &str) -> Option<&str> {
+        if let Some(path) = self.item_icons.get(tech) {
+            return Some(path);
+        }
+        let mut found = None;
+        for (key, path) in &self.item_icons {
+            if key.eq_ignore_ascii_case(tech) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(path.as_str());
+            }
+        }
+        found
     }
     /// Resolve a tech id or a legacy localized display name to the
     /// canonical tech. A label shared by several techs is ambiguous
@@ -720,6 +791,31 @@ fn fuel_required(load: f64, hours: f64, energy: f64) -> Option<f64> {
     Some((load * hours * 3600. / energy).ceil())
 }
 
+fn resize_thermal_temperatures(temperatures: &mut Vec<f32>, count: usize) {
+    temperatures.resize(count.clamp(1, 100), 75.);
+    for temperature in temperatures {
+        *temperature = temperature.clamp(0., 100.);
+    }
+}
+fn thermal_totals(
+    estimates: &[crate::base_planner_energy::ThermalEstimate],
+    full_rate: f32,
+) -> (f32, f32) {
+    let total: f32 = estimates
+        .iter()
+        .map(|estimate| estimate.estimate.rate_per_second)
+        .sum();
+    let maximum = full_rate * estimates.len() as f32;
+    (
+        total,
+        if maximum > 0. {
+            (total / maximum).clamp(0., 1.)
+        } else {
+            0.
+        },
+    )
+}
+
 #[derive(Default)]
 pub struct Tools {
     search: String,
@@ -743,6 +839,10 @@ pub struct Tools {
     load: f64,
     hours: f64,
     reactors: u32,
+    thermal_temperatures: Vec<f32>,
+    solar_depth: f32,
+    solar_time: f32,
+    solar_count: u32,
 }
 pub enum Action {
     Import,
@@ -1149,7 +1249,7 @@ impl Tools {
                 ui,
                 match page {
                     ToolPage::Blueprints => "Blueprints",
-                    ToolPage::Fuel => "Reactor Fuel",
+                    ToolPage::Fuel => "Power Generation",
                 },
             );
             if let Some(error) = &reference.error {
@@ -1179,7 +1279,7 @@ impl Tools {
                         &mut action,
                     )
                 }
-                ToolPage::Fuel => self.fuel(ui, &data, base_load),
+                ToolPage::Fuel => self.fuel(ui, &data, root, base_load),
             }
         });
         action
@@ -1330,7 +1430,7 @@ impl Tools {
                                 for tech in techs {
                                     let known = known(tech);
                                     let display = data.blueprint_label(tech);
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_top(|ui| {
                                         if options.blueprint_list_icons {
                                             for (source, label) in data.display_sources(tech) {
                                                 source_icon(
@@ -1346,21 +1446,15 @@ impl Tools {
                                         } else {
                                             ui.visuals().text_color()
                                         });
-                                        if ui
-                                            .add_sized(
-                                                [
-                                                    ui.available_width(),
-                                                    crate::ui_polish::entry_height(ui, 34.),
-                                                ],
-                                                egui::Button::selectable(
-                                                    self.selected == *tech,
-                                                    label,
-                                                )
-                                                .right_text(if known { "Available" } else { "" })
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(&display)
-                                            .clicked()
+                                        if crate::ui_polish::selectable_row_sized(
+                                            ui,
+                                            self.selected == *tech,
+                                            label,
+                                            &display,
+                                            ui.available_width(),
+                                            if known { Some("Available") } else { None },
+                                        )
+                                        .clicked()
                                         {
                                             self.selected = tech.clone();
                                         }
@@ -1608,15 +1702,24 @@ impl Tools {
             None => "Drag to rotate".into(),
         });
     }
-    fn fuel(&mut self, ui: &mut egui::Ui, data: &Data, base_load: f32) {
+    fn fuel(&mut self, ui: &mut egui::Ui, data: &Data, root: &Path, base_load: f32) {
         if self.fuel_kind.is_empty() {
             self.fuel_kind = "bioreactor".into();
             self.hours = 1.;
             self.reactors = 1;
             self.load = 1.;
+            self.thermal_temperatures = vec![75.];
+            self.solar_depth = 0.;
+            self.solar_time = 12.;
+            self.solar_count = 1;
         }
-        ui.horizontal(|ui| {
-            for (kind, label) in [("bioreactor", "Bioreactor"), ("nuclear", "Nuclear reactor")] {
+        ui.horizontal_wrapped(|ui| {
+            for (kind, label) in [
+                ("bioreactor", "Bioreactor"),
+                ("nuclear", "Nuclear Reactor"),
+                ("thermal", "Thermal Plant"),
+                ("solar", "Solar Panel"),
+            ] {
                 if ui
                     .selectable_value(&mut self.fuel_kind, kind.into(), label)
                     .changed()
@@ -1626,6 +1729,17 @@ impl Tools {
             }
         });
         ui.add_space(10.);
+        match self.fuel_kind.as_str() {
+            "thermal" => {
+                self.thermal(ui, data);
+                return;
+            }
+            "solar" => {
+                self.solar(ui, data);
+                return;
+            }
+            _ => {}
+        }
         let fuels = data.fuels.get(&self.fuel_kind);
         let left = crate::ui_polish::list_split_width(ui);
         ui.horizontal_top(|ui| {
@@ -1639,24 +1753,36 @@ impl Tools {
                             let mut items: Vec<_> = fuels.iter().collect();
                             items.sort_by(|a, b| b.1.total_cmp(a.1));
                             for (tech, energy) in items {
-                                if ui
-                                    .add_sized(
-                                        [
-                                            ui.available_width(),
-                                            crate::ui_polish::entry_height(ui, 38.),
-                                        ],
-                                        egui::Button::selectable(
-                                            self.fuel == *tech,
-                                            data.name(tech),
-                                        )
-                                        .right_text(format!("{energy:.0} power"))
-                                        .truncate(),
+                                ui.horizontal_top(|ui| {
+                                    let icon_size = crate::ui_polish::ICON_SM
+                                        * crate::ui_polish::list_entry_scale();
+                                    let icon_path = data.item_icon(tech);
+                                    let texture = icon_path.and_then(|path| {
+                                        self.icons.get(ui.ctx(), root, path, data.icons_revision)
+                                    });
+                                    fuel_icon(
+                                        ui,
+                                        data.name(tech),
+                                        texture,
+                                        icon_path.is_some(),
+                                        icon_size,
+                                    );
+                                    if crate::ui_polish::selectable_row_sized(
+                                        ui,
+                                        self.fuel == *tech,
+                                        data.name(tech),
+                                        data.name(tech),
+                                        (ui.available_width()
+                                            - icon_size
+                                            - ui.spacing().item_spacing.x)
+                                            .max(40.0),
+                                        Some(&format!("{energy:.0} power")),
                                     )
-                                    .on_hover_text(data.name(tech))
                                     .clicked()
-                                {
-                                    self.fuel = tech.clone();
-                                }
+                                    {
+                                        self.fuel = tech.clone();
+                                    }
+                                });
                             }
                         }
                     });
@@ -1778,6 +1904,260 @@ impl Tools {
                 ui.weak("Continuous demand; fuel use pauses when storage is full.");
             });
         });
+    }
+
+    fn thermal(&mut self, ui: &mut egui::Ui, data: &Data) {
+        let initial_count = self.thermal_temperatures.len().max(1);
+        resize_thermal_temperatures(&mut self.thermal_temperatures, initial_count);
+        let Some(reference) =
+            crate::base_planner_energy::thermal_estimate(&data.generator_rules, 75.)
+        else {
+            crate::ui_polish::empty_state(
+                ui,
+                "Thermal Plant rules are unavailable. Import Base Planning data to read the rate, temperature range and capacity from your installed game.",
+            );
+            return;
+        };
+        let mut count = self.thermal_temperatures.len();
+        crate::ui_polish::slider(
+            ui,
+            egui::Slider::new(&mut count, 1..=100).text("Plants"),
+            "Plants",
+            "100",
+        );
+        resize_thermal_temperatures(&mut self.thermal_temperatures, count);
+        ui.weak(format!(
+            "Each plant has its own temperature, from 0 °C to 100 °C. Imported generation is no power at or below {:.0} °C and full power at or above {:.0} °C{}.",
+            reference.min_temperature,
+            reference.max_temperature,
+            if reference.max_temperature > 100. {
+                ", so these sliders cannot reach full power"
+            } else {
+                ""
+            }
+        ));
+        ui.add_space(6.);
+        let mut estimates = Vec::with_capacity(self.thermal_temperatures.len());
+        let scroll_height = (ui.available_height() * 0.45).clamp(120., 420.);
+        egui::ScrollArea::vertical()
+            .id_salt("thermal-plant-temperatures")
+            .max_height(scroll_height)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for (index, temperature) in self.thermal_temperatures.iter_mut().enumerate() {
+                    ui.push_id(index, |ui| {
+                        ui.horizontal(|ui| {
+                            let output_width = 190.;
+                            let slider_width = (ui.available_width() - output_width).max(220.);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(slider_width, ui.spacing().interact_size.y),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    crate::ui_polish::slider(
+                                        ui,
+                                        egui::Slider::new(temperature, 0.0..=100.0)
+                                            .step_by(1.)
+                                            .text(format!("Plant {}", index + 1))
+                                            .suffix(" °C"),
+                                        &format!("Plant {}", index + 1),
+                                        "100 °C",
+                                    );
+                                },
+                            );
+                            let estimate = crate::base_planner_energy::thermal_estimate(
+                                &data.generator_rules,
+                                *temperature,
+                            )
+                            .expect("thermal rules checked above");
+                            ui.label(format!(
+                                "{}, {:.0}% efficiency",
+                                crate::format::power_rate(estimate.estimate.rate_per_second),
+                                estimate.estimate.factor * 100.
+                            ));
+                            estimates.push(estimate);
+                        });
+                    });
+                }
+            });
+        let full_rate = crate::base_planner_energy::thermal_estimate(
+            &data.generator_rules,
+            reference.max_temperature,
+        )
+        .map(|estimate| estimate.estimate.rate_per_second)
+        .unwrap_or(0.);
+        let (total, average_efficiency) = thermal_totals(&estimates, full_rate);
+        ui.add_space(10.);
+        ui.horizontal_wrapped(|ui| {
+            crate::ui_polish::metric_card(
+                ui,
+                "Total Power",
+                &crate::format::power_rate(total),
+                GREEN(),
+            );
+            crate::ui_polish::metric_card(
+                ui,
+                "Average Efficiency",
+                &format!("{:.0}%", average_efficiency * 100.),
+                GOLD(),
+            );
+        });
+        ui.add_space(10.);
+        crate::ui_polish::stat_grid(ui, "thermal-statistics", |ui| {
+            for (name, value) in [
+                ("Power per Minute", format!("{:.1} power/min", total * 60.)),
+                (
+                    "Storage per Plant",
+                    reference
+                        .estimate
+                        .capacity
+                        .map(crate::format::power)
+                        .unwrap_or_else(|| "Unknown".into()),
+                ),
+                (
+                    "Total Storage",
+                    reference
+                        .estimate
+                        .capacity
+                        .map(|capacity| crate::format::power(capacity * estimates.len() as f32))
+                        .unwrap_or_else(|| "Unknown".into()),
+                ),
+                (
+                    "Fill from Empty",
+                    match (reference.estimate.capacity, total > 0.) {
+                        (Some(capacity), true) => crate::format::duration_seconds(
+                            capacity * estimates.len() as f32 / total,
+                        ),
+                        (Some(_), false) => "No generation".into(),
+                        _ => "Unknown".into(),
+                    },
+                ),
+            ] {
+                ui.weak(name);
+                ui.label(value);
+                ui.end_row();
+            }
+        });
+        ui.weak("Temperatures are the chosen operating temperature at each plant. Local heat sources can change them in game.");
+    }
+    fn solar(&mut self, ui: &mut egui::Ui, data: &Data) {
+        let (Some(rise), Some(set)) = (
+            data.day["sunrise"].as_f64().map(|v| v as f32),
+            data.day["sunset"].as_f64().map(|v| v as f32),
+        ) else {
+            crate::ui_polish::empty_state(
+                ui,
+                "Solar Panel timing is unavailable. Import Tools data to read sunrise and sunset from your installed game.",
+            );
+            return;
+        };
+        let daylight = daylight_factor(self.solar_time / 24., rise, set);
+        let Some(estimate) = crate::base_planner_energy::solar_estimate(
+            &data.generator_rules,
+            self.solar_depth,
+            daylight,
+        ) else {
+            crate::ui_polish::empty_state(
+                ui,
+                "Solar Panel rules are unavailable. Import Base Planning data to read the rate, depth curve, maximum depth and capacity from your installed game.",
+            );
+            return;
+        };
+        crate::ui_polish::slider(
+            ui,
+            egui::Slider::new(&mut self.solar_depth, -10.0..=estimate.max_depth)
+                .step_by(1.)
+                .text("Depth")
+                .suffix(" m"),
+            "Depth",
+            &format!("{:.0} m", estimate.max_depth),
+        );
+        crate::ui_polish::slider(
+            ui,
+            egui::Slider::new(&mut self.solar_time, 0.0..=24.)
+                .step_by(0.25)
+                .text("Time of Day")
+                .suffix(" h"),
+            "Time of Day",
+            "24 h",
+        );
+        crate::ui_polish::slider(
+            ui,
+            egui::Slider::new(&mut self.solar_count, 1..=100).text("Panels"),
+            "Panels",
+            "100",
+        );
+        ui.weak("Negative depth is above water. Depth factor uses the imported curve and reaches its surface value above water.");
+        let per_panel = estimate.estimate.rate_per_second;
+        let total = per_panel * self.solar_count as f32;
+        let hour = self.solar_time.floor() as u32 % 24;
+        let minute = ((self.solar_time.fract() * 60.).round() as u32) % 60;
+        ui.add_space(10.);
+        ui.horizontal_wrapped(|ui| {
+            crate::ui_polish::metric_card(
+                ui,
+                "Power per Panel",
+                &crate::format::power_rate(per_panel),
+                ACCENT(),
+            );
+            crate::ui_polish::metric_card(
+                ui,
+                "Total Power",
+                &crate::format::power_rate(total),
+                GREEN(),
+            );
+            crate::ui_polish::metric_card(
+                ui,
+                "Combined Factor",
+                &format!("{:.0}%", estimate.estimate.factor * 100.),
+                GOLD(),
+            );
+        });
+        ui.add_space(10.);
+        crate::ui_polish::stat_grid(ui, "solar-statistics", |ui| {
+            for (name, value) in [
+                ("Time", format!("{hour:02}:{minute:02}")),
+                (
+                    "Depth Factor",
+                    format!("{:.1}%", estimate.depth_factor * 100.),
+                ),
+                (
+                    "Daylight Factor",
+                    format!("{:.1}%", estimate.daylight_factor * 100.),
+                ),
+                ("Power per Minute", format!("{:.1} power/min", total * 60.)),
+                (
+                    "Storage per Panel",
+                    estimate
+                        .estimate
+                        .capacity
+                        .map(crate::format::power)
+                        .unwrap_or_else(|| "Unknown".into()),
+                ),
+                (
+                    "Total Storage",
+                    estimate
+                        .estimate
+                        .capacity
+                        .map(|capacity| crate::format::power(capacity * self.solar_count as f32))
+                        .unwrap_or_else(|| "Unknown".into()),
+                ),
+                (
+                    "Fill from Empty",
+                    match (estimate.estimate.capacity, per_panel > 0.) {
+                        (Some(capacity), true) => {
+                            crate::format::duration_seconds(capacity / per_panel)
+                        }
+                        (Some(_), false) => "No generation".into(),
+                        _ => "Unknown".into(),
+                    },
+                ),
+            ] {
+                ui.weak(name);
+                ui.label(value);
+                ui.end_row();
+            }
+        });
+        ui.weak("Estimate only, using a smooth sunrise-to-sunset daylight profile. Biome sunlight, caves, clouds and local light can lower the daylight factor in game.");
     }
 }
 fn blueprint_ui(
@@ -2394,6 +2774,17 @@ pub struct Forecast {
     pub used: f32,
     pub first_empty: Option<f32>,
 }
+/// Smooth sunrise-to-sunset daylight estimate. This is an effective
+/// daylight factor, not exact local light, biome sunlight or weather.
+pub(crate) fn daylight_factor(phase: f32, rise: f32, set: f32) -> f32 {
+    if phase > rise && phase < set && set > rise {
+        (std::f32::consts::PI * (phase - rise) / (set - rise))
+            .sin()
+            .clamp(0., 1.)
+    } else {
+        0.
+    }
+}
 /// Integrate energy in game seconds, clamping storage at each step. Solar uses
 /// an explicit smooth daylight assumption, not an invented exact weather model.
 #[allow(clippy::too_many_arguments)] // simulation inputs are independent scalars
@@ -2421,13 +2812,7 @@ pub fn forecast(
     };
     for step in 0..steps {
         let phase = (start + (step as f32 + 0.5) / 240.).rem_euclid(1.);
-        let daylight = if phase > rise && phase < set && set > rise {
-            (std::f32::consts::PI * (phase - rise) / (set - rise))
-                .sin()
-                .max(0.)
-        } else {
-            0.
-        };
+        let daylight = daylight_factor(phase, rise, set);
         let production = (base + solar * daylight).max(0.);
         let next = stored + (production - demand) * dt;
         out.generated += production * dt;
@@ -2508,12 +2893,15 @@ mod tests {
             &[
                 Arc::new(json!({"schema_version": 1})),
                 Arc::new(Value::Null),
-                Arc::new(json!({"__ui__/default": icon, "__ui__/hand": "../bad.png"})),
+                Arc::new(json!({"__ui__/default": icon.clone(), "__ui__/hand": "../bad.png", "ReactorRod": icon, "reactorrod": format!("crafting-icons/{}.png", "b".repeat(64)), "Other": "../bad.png"})),
             ],
             &[0, 0, 7],
         )
         .unwrap();
         assert_eq!(data.source_icons.len(), 1);
+        assert_eq!(data.item_icon("ReactorRod"), Some(icon.as_str()));
+        assert_eq!(data.item_icon("REACTORROD"), None);
+        assert_eq!(data.item_icon("Missing"), None);
         assert_eq!(data.icons_revision, 7);
     }
     #[test]
@@ -2958,6 +3346,36 @@ mod tests {
         assert!(independent.unmet > 79.);
     }
     #[test]
+    fn thermal_plants_sum_individual_temperatures() {
+        let rules = serde_json::json!({"energy":{"thermal":{"rate":2,"capacity":200,"min_temperature":20,"max_temperature":100}}});
+        let estimates: Vec<_> = [0., 60., 100.]
+            .into_iter()
+            .map(|temperature| {
+                crate::base_planner_energy::thermal_estimate(&rules, temperature).unwrap()
+            })
+            .collect();
+        assert_eq!(estimates[0].estimate.rate_per_second, 0.);
+        assert_eq!(estimates[1].estimate.rate_per_second, 1.);
+        assert_eq!(estimates[2].estimate.rate_per_second, 2.);
+        assert_eq!(thermal_totals(&estimates, 2.), (3., 0.5));
+    }
+    #[test]
+    fn thermal_plant_count_resize_preserves_temperatures() {
+        let mut temperatures = vec![0., 60., 100.];
+        resize_thermal_temperatures(&mut temperatures, 5);
+        assert_eq!(temperatures, vec![0., 60., 100., 75., 75.]);
+        resize_thermal_temperatures(&mut temperatures, 2);
+        assert_eq!(temperatures, vec![0., 60.]);
+        resize_thermal_temperatures(&mut temperatures, 100);
+        assert_eq!(temperatures.len(), 100);
+        assert_eq!(&temperatures[..2], &[0., 60.]);
+        assert!(
+            temperatures[2..]
+                .iter()
+                .all(|temperature| *temperature == 75.)
+        );
+    }
+    #[test]
     fn planner_panels_render_without_game_data() {
         let ctx = egui::Context::default();
         let mut tools = Tools::default();
@@ -2986,6 +3404,12 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let rules = serde_json::json!({"schema_version":1,"tech_ids":{"Part":7},"blueprints":{"Part":[{"kind":"scan","tech":"Fragment","count":2,"seconds":3}]},"fuels":{"bioreactor":{"Fuel":100}},"reactor_rates":{"bioreactor":2},"day":{"seconds":100,"sunrise":0.25,"sunset":0.75}});
         std::fs::write(root.join("planning.json"), rules.to_string()).unwrap();
+        std::fs::write(
+            root.join("base-planner.json"),
+            serde_json::json!({"rules":{"energy":{"solar":{"rate":2,"capacity":80,"max_depth":200,"curve":[{"time":0,"value":0,"inSlope":1,"outSlope":1,"weightedMode":0},{"time":1,"value":1,"inSlope":1,"outSlope":1,"weightedMode":0}]},"thermal":{"rate":2,"capacity":200,"min_temperature":20,"max_temperature":100}}}})
+                .to_string(),
+        )
+        .unwrap();
         let ctx = egui::Context::default();
         load_for_test(&root);
         let mut tools = Tools {
@@ -3011,9 +3435,33 @@ mod tests {
         tools.hours = 1.;
         tools.load = 1.;
         tools.reactors = 1;
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
             tools.ui(ctx, &root, None, 1., ToolPage::Fuel, ToolOptions::default());
         });
+        let text: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        for label in [
+            "Power Generation",
+            "Bioreactor",
+            "Nuclear Reactor",
+            "Thermal Plant",
+            "Solar Panel",
+        ] {
+            assert!(text.iter().any(|text| text == label), "missing {label}");
+        }
+        tools.thermal_temperatures = (0..100).map(|index| index as f32).collect();
+        for kind in ["thermal", "solar"] {
+            tools.fuel_kind = kind.into();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                tools.ui(ctx, &root, None, 1., ToolPage::Fuel, ToolOptions::default());
+            });
+        }
         let data = load_for_test(&root);
         let mut power = PowerSimulation::default();
         let summary = crate::base_planner_energy::Summary {
@@ -3032,6 +3480,14 @@ mod tests {
             });
         });
         std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn daylight_factor_is_zero_at_night_and_peaks_at_midday() {
+        assert_eq!(daylight_factor(0.0, 0.25, 0.75), 0.0);
+        assert_eq!(daylight_factor(0.25, 0.25, 0.75), 0.0);
+        assert!((daylight_factor(0.5, 0.25, 0.75) - 1.0).abs() < 0.0001);
+        assert_eq!(daylight_factor(0.75, 0.25, 0.75), 0.0);
+        assert_eq!(daylight_factor(0.9, 0.25, 0.75), 0.0);
     }
     #[test]
     fn fuel_rounds_up_and_rejects_unknown_capacity() {

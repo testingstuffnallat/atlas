@@ -444,7 +444,9 @@ impl DistributionApp {
             .and_then(|v| v.as_bool())
             .or_else(|| preferences["theme_dark"].as_bool())
             .unwrap_or(true);
-        let wrap_list_entries = preferences["wrap_list_entries"].as_bool().unwrap_or(false);
+        let wrap_list_entries = preferences["wrap_list_entries"]
+            .as_bool()
+            .unwrap_or(crate::ui_polish::DEFAULT_LIST_ENTRY_WRAP);
         let list_entry_scale = preferences["list_entry_scale"]
             .as_f64()
             .filter(|v| v.is_finite())
@@ -1201,19 +1203,7 @@ impl DistributionApp {
                                 self.save_preferences();
                             }
                         });
-                        crate::ui_polish::slider(
-                            ui,
-                            egui::Slider::new(&mut self.marker_scale, 0.5..=3.0)
-                                .text("Map Marker Size")
-                                .suffix("×"),
-                            "Map Marker Size",
-                            "3.00×",
-                        );
                         if ui.checkbox(&mut self.wrap_list_entries, "Wrap List Entry Text").on_hover_text("Wrap long list entries onto more lines instead of truncating them. Taller entries help; see List Entry Size.").changed() {
-                            crate::ui_polish::set_list_entry_options(self.wrap_list_entries, self.list_entry_scale);
-                            self.save_preferences();
-                        }
-                        if crate::ui_polish::slider(ui, egui::Slider::new(&mut self.list_entry_scale, 0.75..=1.75).text("List Entry Size").suffix("×"), "List Entry Size", "1.75×").changed() {
                             crate::ui_polish::set_list_entry_options(self.wrap_list_entries, self.list_entry_scale);
                             self.save_preferences();
                         }
@@ -1225,6 +1215,18 @@ impl DistributionApp {
                             && let Some(atlas) = &mut self.atlas
                         {
                             atlas.planning.disable_temperature();
+                        }
+                        crate::ui_polish::slider(
+                            ui,
+                            egui::Slider::new(&mut self.marker_scale, 0.5..=3.0)
+                                .text("Map Marker Size")
+                                .suffix("×"),
+                            "Map Marker Size",
+                            "3.00×",
+                        );
+                        if crate::ui_polish::slider(ui, egui::Slider::new(&mut self.list_entry_scale, 0.75..=1.75).text("List Entry Size").suffix("×"), "List Entry Size", "1.75×").changed() {
+                            crate::ui_polish::set_list_entry_options(self.wrap_list_entries, self.list_entry_scale);
+                            self.save_preferences();
                         }
                         if crate::ui_polish::slider(
                             ui,

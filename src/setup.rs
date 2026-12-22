@@ -1017,8 +1017,8 @@ impl Setup {
                             ui.label(egui::RichText::new(heading).strong().size(ui.text_style_height(&egui::TextStyle::Body) + 3.));
                             ui.weak(description);
                             for option in crate::map_imports::options().into_iter().filter(|o| o.source == source) {
-                                ui.horizontal(|ui| {
-                                    crate::ui_polish::truncated_label(ui, 180f32.min(ui.available_width() * 0.4), egui::RichText::new(&option.label), &option.label);
+                                ui.horizontal_top(|ui| {
+                                    crate::ui_polish::list_label(ui, 180f32.min(ui.available_width() * 0.4), egui::RichText::new(&option.label), &option.label);
                                     let mut mesh = self.setup_maps.contains(&option.id);
                                     if ui.checkbox(&mut mesh, "Mesh").changed() {
                                         if mesh { self.setup_maps.insert(option.id.clone()); }

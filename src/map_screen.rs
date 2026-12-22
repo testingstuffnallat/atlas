@@ -365,28 +365,27 @@ pub(crate) fn right_check(
     inspected: bool,
     hint: &str,
 ) -> (bool, bool) {
-    ui.horizontal(|ui| {
+    ui.horizontal_top(|ui| {
         let height = crate::ui_polish::row_height(ui);
-        // Checkbox sits just after the measured label instead of in a
-        // far-right column detached from short category names.
-        let width = crate::ui_polish::text_width(ui, label)
-            .min((ui.available_width() - height - ui.spacing().item_spacing.x).max(0.0));
-        let (label_rect, label_response) =
-            ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::click());
-        ui.painter().with_clip_rect(label_rect).text(
-            label_rect.left_center(),
-            egui::Align2::LEFT_CENTER,
-            label,
-            egui::TextStyle::Body.resolve(ui.style()),
-            if inspected {
+        // Checkbox sits just after a short label instead of in a
+        // far-right column. Long labels take the remaining width and
+        // wrap when enabled, rather than truncating distinguishing text.
+        let available = (ui.available_width() - height - ui.spacing().item_spacing.x).max(0.0);
+        let width = if crate::ui_polish::list_entry_wrap() {
+            available
+        } else {
+            crate::ui_polish::text_width(ui, label).min(available)
+        };
+        let label_response = crate::ui_polish::list_label(
+            ui,
+            width,
+            egui::RichText::new(label).color(if inspected {
                 crate::ui_polish::GOLD()
             } else {
                 color
-            },
+            }),
+            &format!("{label}\n{hint}"),
         );
-        label_response
-            .clone()
-            .on_hover_text(format!("{label}\n{hint}"));
         let checkbox = ui.checkbox(checked, "").on_hover_text(hint);
         #[cfg(test)]
         if ui.clip_rect().y_range().contains(checkbox.rect.center().y) {

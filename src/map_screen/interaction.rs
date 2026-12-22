@@ -127,7 +127,7 @@ impl Atlas {
                                 };
                                 let response = frame.show(ui, |ui| {
                                     ui.push_id(index, |ui| {
-                                        ui.horizontal(|ui| {
+                                        ui.horizontal_top(|ui| {
                                             let (dot, _) = ui.allocate_exact_size(
                                                 egui::vec2(10.0, 10.0),
                                                 egui::Sense::hover(),
@@ -141,14 +141,16 @@ impl Atlas {
                                             // marker (same Object Data as a
                                             // map click); no separate Select
                                             // button.
-                                            if ui
-                                                .add(
-                                                    egui::Label::new(&pin.name)
-                                                        .truncate()
-                                                        .sense(egui::Sense::click()),
-                                                )
-                                                .on_hover_text("Select")
-                                                .clicked()
+                                            if crate::ui_polish::list_label(
+                                                ui,
+                                                (ui.available_width()
+                                                    - 22.0 * 2.0
+                                                    - ui.spacing().item_spacing.x * 2.0)
+                                                    .max(40.0),
+                                                egui::RichText::new(&pin.name),
+                                                &pin.name,
+                                            )
+                                            .clicked()
                                             {
                                                 self.pick = Some(Pick::Pin(index));
                                                 self.revealed_pin = Some(index);

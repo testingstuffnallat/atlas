@@ -220,7 +220,7 @@ impl Events {
                         .show(ui, |ui| {
                             for &index in indices {
                                 let event = &document.events[index];
-                                ui.horizontal(|ui| {
+                                ui.horizontal_top(|ui| {
                                     let badge =
                                         self.save.as_ref().map(|save| event_badge(save, &event.id));
                                     let color = badge
@@ -467,13 +467,13 @@ fn event_row(
     title: &str,
     color: egui::Color32,
 ) -> egui::Response {
-    ui.add_sized(
-        [width, crate::ui_polish::row_height(ui)],
-        egui::Button::selectable(
-            selected,
-            (RichText::new(title).color(color), egui::Atom::grow()),
-        )
-        .truncate(),
+    crate::ui_polish::selectable_row_sized(
+        ui,
+        selected,
+        RichText::new(title).color(color),
+        title,
+        width,
+        None,
     )
 }
 // Summarize saved evidence; queued radio messages must remain distinct from completed events.

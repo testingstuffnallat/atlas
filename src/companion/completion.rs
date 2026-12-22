@@ -255,7 +255,7 @@ impl Dashboard {
                     .open(Some(open))
                     .show(ui, |ui| {
                         for row in rows {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_top(|ui| {
                                 let row_key = format!("{prefix}|{}", row.id);
                                 let recorded = row.obtained == Some(true);
                                 let mut checked = row.manual || recorded;
@@ -283,7 +283,7 @@ impl Dashboard {
                                 }
                                 // Title click toggles the manual mark too.
                                 // Measured reserve (badge + Map) so the
-                                // title truncates instead of wrapping.
+                                // title wraps instead of truncating when enabled.
                                 let badge_text = if recorded {
                                     "Recorded"
                                 } else if row.manual {
@@ -304,10 +304,11 @@ impl Dashboard {
                                 } else {
                                     ui.visuals().text_color()
                                 };
-                                let title = crate::ui_polish::left_label(
+                                let title = crate::ui_polish::list_label(
                                     ui,
                                     (ui.available_width() - reserved).max(60.0),
                                     RichText::new(&row.title).color(title_color),
+                                    &row.title,
                                 );
                                 if recorded {
                                     title.on_hover_text(format!(
