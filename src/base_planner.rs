@@ -2078,9 +2078,8 @@ impl Planner {
                     if Self::catalog_piece_visible(piece)
                         && (query.is_empty()
                             || format!(
-                                "{} {} {} {} {}",
+                                "{} {} {} {}",
                                 piece.name,
-                                crate::format::piece_name(&piece.name),
                                 piece.tech,
                                 piece.id,
                                 crate::identifiers::tech_id(piece.key())

@@ -448,6 +448,13 @@ pub(crate) fn smooth_border_segments(regions: &[u16], w: usize, h: usize) -> Vec
 /// Joining segments into one chain through a junction and then
 /// simplifying that chain moved the junction and separated the
 /// branches, which is the offset/spur artefact this replaces.
+/// Branches are therefore always traversed from an anchor first;
+/// only segments left over after every anchored branch has been
+/// claimed can belong to a pure degree-two cycle. Starting a
+/// branch at an arbitrary mid-branch segment and treating it as a
+/// cycle instead connected the far junction straight back to that
+/// arbitrary point, drawing random lines radiating from junctions
+/// across biome interiors.
 /// This is what Smooth Edges draws for biome borders and the
 /// crater/world outline instead of the raw per-cell segments.
 pub(crate) fn smooth_segments(segments: &[[[f32; 2]; 2]]) -> Vec<[[f32; 2]; 2]> {
@@ -475,33 +482,24 @@ pub(crate) fn smooth_segments(segments: &[[[f32; 2]; 2]]) -> Vec<[[f32; 2]; 2]> 
     let anchor = |vertex: [i64; 2]| adjacency.get(&vertex).is_none_or(|ends| ends.len() != 2);
     let mut used = vec![false; segments.len()];
     let mut result = Vec::with_capacity(segments.len());
-    for start in 0..segments.len() {
-        if used[start] || key(segments[start][0]) == key(segments[start][1]) {
-            continue;
-        }
-        // Start an anchored branch at its anchor when it has one.
-        // Otherwise the segment belongs to a pure degree-two cycle.
-        let start_end = if anchor(key(segments[start][0])) {
-            Some(0)
-        } else if anchor(key(segments[start][1])) {
-            Some(1)
-        } else {
-            None
-        };
-        let closed = start_end.is_none();
-        let mut end = start_end.unwrap_or(0);
-        let start_vertex = key(segments[start][end]);
+    // Traverse one branch from `start`/`start_end`, claiming its
+    // segments. An open branch ends at the first anchor reached
+    // (which may be its own starting anchor, for an attached
+    // loop); a closed traversal ends when it returns to its start
+    // vertex without meeting an anchor.
+    let traverse = |used: &mut [bool], start: usize, start_end: usize, closed: bool| {
+        let start_vertex = key(segments[start][start_end]);
         let mut points = vec![vertices[&start_vertex]];
         let mut index = start;
+        let mut end = start_end;
         loop {
             used[index] = true;
-            let other = segments[index][1 - end];
-            let other_vertex = key(other);
+            let other_vertex = key(segments[index][1 - end]);
             if closed && other_vertex == start_vertex {
                 break;
             }
             points.push(vertices[&other_vertex]);
-            if anchor(other_vertex) {
+            if !closed && anchor(other_vertex) {
                 break;
             }
             // Degree-two vertex: continue along the one segment
@@ -515,7 +513,10 @@ pub(crate) fn smooth_segments(segments: &[[[f32; 2]; 2]]) -> Vec<[[f32; 2]; 2]> 
             index = next;
             end = next_end;
         }
-        let smoothed = smooth_chain(&points, closed);
+        points
+    };
+    let emit = |result: &mut Vec<[[f32; 2]; 2]>, points: &[[f32; 2]], closed: bool| {
+        let smoothed = smooth_chain(points, closed);
         let count = if closed {
             smoothed.len()
         } else {
@@ -524,42 +525,75 @@ pub(crate) fn smooth_segments(segments: &[[[f32; 2]; 2]]) -> Vec<[[f32; 2]; 2]> 
         for i in 0..count {
             result.push([smoothed[i], smoothed[(i + 1) % smoothed.len()]]);
         }
+    };
+    // Phase one: every anchored branch, started at its anchor.
+    // Anchors are visited in sorted order so the output order is
+    // deterministic rather than hash iteration order.
+    let mut anchors: Vec<[i64; 2]> = adjacency
+        .keys()
+        .copied()
+        .filter(|vertex| anchor(*vertex))
+        .collect();
+    anchors.sort_unstable();
+    for vertex in anchors {
+        for (index, end) in adjacency[&vertex].clone() {
+            if used[index] {
+                continue;
+            }
+            let points = traverse(&mut used, index, end, false);
+            emit(&mut result, &points, false);
+        }
+    }
+    // Phase two: anything still unclaimed has no anchor anywhere
+    // in its component, so it is a pure degree-two cycle.
+    for start in 0..segments.len() {
+        if used[start] || key(segments[start][0]) == key(segments[start][1]) {
+            continue;
+        }
+        let points = traverse(&mut used, start, 0, true);
+        emit(&mut result, &points, true);
     }
     result
 }
 
+/// Smooth one branch, staying close to the raw raster boundary.
+///
+/// All distances are in raster cells, so the deviation bound
+/// scales with the import's cell size. Three bounds keep the
+/// result honest:
+///
+/// - Simplification uses point-to-segment distance (not distance
+///   to the infinite line, which let points beyond a chord's ends
+///   pass as "close") with a tolerance just over the 0.71-cell
+///   deviation of a diagonal staircase, and no simplified chord
+///   may exceed twelve cells, so a long winding branch keeps
+///   vertices along its length instead of collapsing to a few
+///   long chords.
+/// - The simplified chain is densified to segments of at most two
+///   cells before Chaikin corner cutting, and each cut is capped
+///   at 0.6 cells from its corner. Uncapped Chaikin cuts a quarter
+///   of each adjoining segment, so on a long simplified segment
+///   it rounded corners tens of cells away from the boundary.
+/// - A final light simplification removes the near-collinear
+///   points densifying created, with a 0.08-cell tolerance and a
+///   six-cell maximum chord, so no drawn segment is a long chord
+///   and the total deviation from the raw boundary stays under
+///   about a cell.
+///
+/// Open endpoints are exact throughout, so branches keep meeting
+/// at their shared junction point.
 fn smooth_chain(points: &[[f32; 2]], closed: bool) -> Vec<[f32; 2]> {
-    if points.len() < 4 {
+    if points.len() < 3 {
         return points.to_vec();
     }
-    // A diagonal raster staircase deviates about 0.71 cells from
-    // its diagonal, so the tolerance must exceed that to collapse
-    // the steps, while staying under a cell to keep genuine
-    // corners and narrow peninsulas.
-    const TOLERANCE: f32 = 0.8;
-    let simplified = if closed {
-        // Split the loop at the point farthest from the first, so
-        // both arcs simplify with exact shared endpoints.
-        let farthest = (1..points.len())
-            .max_by(|&a, &b| {
-                distance_sq(points[a], points[0]).total_cmp(&distance_sq(points[b], points[0]))
-            })
-            .unwrap_or(0);
-        let mut first: Vec<_> = points[..=farthest].to_vec();
-        let mut second: Vec<_> = points[farthest..].to_vec();
-        second.push(points[0]);
-        first = simplify_chain(&first, TOLERANCE);
-        second = simplify_chain(&second, TOLERANCE);
-        first.pop();
-        second.pop();
-        first.extend(second);
-        first
-    } else {
-        simplify_chain(points, TOLERANCE)
-    };
-    // Chaikin corner cutting, twice: rounds the remaining corners
-    // without moving open endpoints.
-    let mut current = simplified;
+    const TOLERANCE: f32 = 0.75;
+    const MAX_CHORD: f32 = 12.0;
+    let simplified = simplify_maybe_closed(points, closed, TOLERANCE, MAX_CHORD);
+    let densified = densify_chain(&simplified, closed, 2.0);
+    // Chaikin corner cutting, twice, with the cut distance capped
+    // so rounding stays local to each corner.
+    const MAX_CUT: f32 = 0.6;
+    let mut current = densified;
     for _ in 0..2 {
         if current.len() < 3 {
             break;
@@ -576,24 +610,106 @@ fn smooth_chain(points: &[[f32; 2]], closed: bool) -> Vec<[f32; 2]> {
         for i in 0..count {
             let a = current[i];
             let b = current[(i + 1) % current.len()];
-            next.push([a[0] * 0.75 + b[0] * 0.25, a[1] * 0.75 + b[1] * 0.25]);
-            next.push([a[0] * 0.25 + b[0] * 0.75, a[1] * 0.25 + b[1] * 0.75]);
+            let length = distance_sq(a, b).sqrt();
+            if length == 0.0 {
+                continue;
+            }
+            let t = (0.25 * length).min(MAX_CUT) / length;
+            next.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+            next.push([b[0] - (b[0] - a[0]) * t, b[1] - (b[1] - a[1]) * t]);
         }
         if !closed {
             next.push(*current.last().unwrap());
         }
         current = next;
     }
-    current
+    simplify_maybe_closed(&current, closed, 0.08, 6.0)
+}
+
+/// Simplify a chain, splitting a closed loop at the point
+/// farthest from the first so both arcs simplify with exact
+/// shared endpoints.
+fn simplify_maybe_closed(
+    points: &[[f32; 2]],
+    closed: bool,
+    tolerance: f32,
+    max_chord: f32,
+) -> Vec<[f32; 2]> {
+    if !closed || points.len() < 4 {
+        return simplify_chain(points, tolerance, max_chord);
+    }
+    let farthest = (1..points.len())
+        .max_by(|&a, &b| {
+            distance_sq(points[a], points[0]).total_cmp(&distance_sq(points[b], points[0]))
+        })
+        .unwrap_or(0);
+    if farthest == 0 {
+        return points.to_vec();
+    }
+    let mut first: Vec<_> = points[..=farthest].to_vec();
+    let mut second: Vec<_> = points[farthest..].to_vec();
+    second.push(points[0]);
+    first = simplify_chain(&first, tolerance, max_chord);
+    second = simplify_chain(&second, tolerance, max_chord);
+    first.pop();
+    second.pop();
+    first.extend(second);
+    first
+}
+
+/// Insert points so no segment exceeds `max_length` cells.
+fn densify_chain(points: &[[f32; 2]], closed: bool, max_length: f32) -> Vec<[f32; 2]> {
+    if points.len() < 2 {
+        return points.to_vec();
+    }
+    let mut result = Vec::with_capacity(points.len());
+    let count = if closed {
+        points.len()
+    } else {
+        points.len() - 1
+    };
+    for i in 0..count {
+        let a = points[i];
+        let b = points[(i + 1) % points.len()];
+        result.push(a);
+        let length = distance_sq(a, b).sqrt();
+        let steps = (length / max_length).floor() as usize;
+        for step in 1..=steps {
+            let t = step as f32 / (steps + 1) as f32;
+            result.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+        }
+    }
+    if !closed {
+        result.push(*points.last().unwrap());
+    }
+    result
 }
 
 fn distance_sq(a: [f32; 2], b: [f32; 2]) -> f32 {
     (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)
 }
 
+/// Distance from a point to a segment, clamped to the segment's
+/// ends rather than measured to its infinite line.
+fn point_segment_distance(point: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    let vx = b[0] - a[0];
+    let vy = b[1] - a[1];
+    let length_sq = vx * vx + vy * vy;
+    let t = if length_sq == 0.0 {
+        0.0
+    } else {
+        (((point[0] - a[0]) * vx + (point[1] - a[1]) * vy) / length_sq).clamp(0.0, 1.0)
+    };
+    distance_sq(point, [a[0] + vx * t, a[1] + vy * t]).sqrt()
+}
+
 /// Ramer-Douglas-Peucker simplification, iterative so long crater
-/// chains cannot overflow the stack.
-fn simplify_chain(points: &[[f32; 2]], tolerance: f32) -> Vec<[f32; 2]> {
+/// chains cannot overflow the stack. A span is also split at its
+/// midpoint when its chord exceeds `max_chord`, even if every
+/// point is within tolerance, so long branches keep vertices
+/// along their length and no chord can shortcut a winding path
+/// that happens to stay near the chord line.
+fn simplify_chain(points: &[[f32; 2]], tolerance: f32, max_chord: f32) -> Vec<[f32; 2]> {
     if points.len() < 3 {
         return points.to_vec();
     }
@@ -607,23 +723,24 @@ fn simplify_chain(points: &[[f32; 2]], tolerance: f32) -> Vec<[f32; 2]> {
         }
         let a = points[first];
         let b = points[last];
-        let length = distance_sq(a, b).sqrt();
-        let mut farthest = None;
-        let mut farthest_distance = tolerance;
+        let mut farthest = first + 1;
+        let mut farthest_distance = 0.0;
         for (index, point) in points.iter().enumerate().take(last).skip(first + 1) {
-            let distance = if length == 0.0 {
-                distance_sq(*point, a).sqrt()
-            } else {
-                ((b[1] - a[1]) * point[0] - (b[0] - a[0]) * point[1] + b[0] * a[1] - b[1] * a[0])
-                    .abs()
-                    / length
-            };
+            let distance = point_segment_distance(*point, a, b);
             if distance > farthest_distance {
                 farthest_distance = distance;
-                farthest = Some(index);
+                farthest = index;
             }
         }
-        if let Some(index) = farthest {
+        let chord = distance_sq(a, b).sqrt();
+        let split = if farthest_distance > tolerance {
+            Some(farthest)
+        } else if chord > max_chord {
+            Some((first + last) / 2)
+        } else {
+            None
+        };
+        if let Some(index) = split {
             keep[index] = true;
             stack.push((first, index));
             stack.push((index, last));
@@ -2712,6 +2829,228 @@ mod tests {
             [[0.0, 0.0], [-4.0, 0.0]],
         ];
         assert_eq!(endpoints_at(&smooth_segments(&attached), [0.0, 0.0]), 3);
+    }
+    #[test]
+    fn smoothed_branches_only_connect_their_true_junctions() {
+        // A network of long winding branches between five
+        // junctions, fed in scrambled order so the first segment
+        // is mid-branch. Starting traversal there and treating
+        // the branch as a cycle used to draw a straight line from
+        // the far junction back to that arbitrary mid-branch
+        // point: random lines radiating from junctions.
+        let expand = |waypoints: &[[f32; 2]]| {
+            let mut points = vec![waypoints[0]];
+            for target in &waypoints[1..] {
+                let mut point = *points.last().unwrap();
+                let mut step = 0;
+                while point != *target {
+                    if point[0] != target[0] && (point[1] == target[1] || step % 2 == 0) {
+                        point[0] += (target[0] - point[0]).signum();
+                    } else {
+                        point[1] += (target[1] - point[1]).signum();
+                    }
+                    points.push(point);
+                    step += 1;
+                }
+            }
+            points
+        };
+        let a = [0.0, 0.0];
+        let b = [60.0, 0.0];
+        let c = [60.0, 44.0];
+        let d = [0.0, 44.0];
+        let e = [30.0, 22.0];
+        let branches: [&[[f32; 2]]; 12] = [
+            &[a, [18.0, 6.0], [36.0, -4.0], b],
+            &[b, [66.0, 14.0], [54.0, 30.0], c],
+            &[c, [42.0, 50.0], [18.0, 38.0], d],
+            &[d, [-6.0, 30.0], [6.0, 14.0], a],
+            &[a, [12.0, 16.0], e],
+            &[b, [48.0, 10.0], e],
+            &[c, [44.0, 34.0], e],
+            &[d, [14.0, 32.0], e],
+            &[a, [-8.0, 0.0]],
+            &[b, [68.0, 0.0]],
+            &[c, [68.0, 44.0]],
+            &[d, [-8.0, 44.0]],
+        ];
+        let mut segments = Vec::new();
+        for branch in branches {
+            let points = expand(branch);
+            segments.extend(points.windows(2).map(|pair| [pair[0], pair[1]]));
+        }
+        // Deterministic scramble: reverse, rotate, interleave.
+        segments.reverse();
+        segments.rotate_left(37);
+        let (first, second) = segments.split_at(segments.len() / 2);
+        let mut scrambled = Vec::with_capacity(segments.len());
+        for i in 0..second.len() {
+            scrambled.push(second[i]);
+            if i < first.len() {
+                scrambled.push(first[i]);
+            }
+        }
+        let smoothed = smooth_segments(&scrambled);
+        // Every junction keeps exactly its raw degree of branch
+        // endpoints, at the junction itself.
+        for (junction, degree) in [(a, 4), (b, 4), (c, 4), (d, 4), (e, 4)] {
+            let count = smoothed
+                .iter()
+                .flatten()
+                .filter(|endpoint| **endpoint == junction)
+                .count();
+            assert_eq!(count, degree, "junction {junction:?}");
+        }
+        // No smoothed segment is a chord across the network, and
+        // every segment stays near some raw boundary segment.
+        let segment_distance = |point: [f32; 2], segment: [[f32; 2]; 2]| {
+            let [p, q] = segment;
+            let vx = q[0] - p[0];
+            let vy = q[1] - p[1];
+            let length_sq = vx * vx + vy * vy;
+            let t = if length_sq == 0.0 {
+                0.0
+            } else {
+                (((point[0] - p[0]) * vx + (point[1] - p[1]) * vy) / length_sq).clamp(0.0, 1.0)
+            };
+            distance_sq(point, [p[0] + vx * t, p[1] + vy * t]).sqrt()
+        };
+        for segment in &smoothed {
+            let length = distance_sq(segment[0], segment[1]).sqrt();
+            assert!(length <= 6.5, "chord segment {segment:?}");
+            let midpoint = [
+                (segment[0][0] + segment[1][0]) / 2.0,
+                (segment[0][1] + segment[1][1]) / 2.0,
+            ];
+            let nearest = scrambled
+                .iter()
+                .map(|raw| segment_distance(midpoint, *raw))
+                .fold(f32::INFINITY, f32::min);
+            assert!(nearest <= 1.0, "segment {segment:?} is {nearest} from raw");
+        }
+    }
+    #[test]
+    fn smoothed_borders_stay_close_to_the_raw_boundary() {
+        // Every smoothed point must lie within about a cell of
+        // the raw boundary and every raw vertex within about a
+        // cell of the smoothed line, with no long chord segments,
+        // for a long winding branch, a narrow peninsula loop and
+        // a narrow concave notch.
+        let check = |raw: &[[[f32; 2]; 2]], smoothed: &[[[f32; 2]; 2]]| {
+            let nearest = |point: [f32; 2], segments: &[[[f32; 2]; 2]]| {
+                segments
+                    .iter()
+                    .map(|segment| point_segment_distance(point, segment[0], segment[1]))
+                    .fold(f32::INFINITY, f32::min)
+            };
+            for segment in smoothed {
+                let length = distance_sq(segment[0], segment[1]).sqrt();
+                assert!(length <= 6.5, "chord segment {segment:?}");
+                for step in 0..=4 {
+                    let t = step as f32 / 4.0;
+                    let point = [
+                        segment[0][0] + (segment[1][0] - segment[0][0]) * t,
+                        segment[0][1] + (segment[1][1] - segment[0][1]) * t,
+                    ];
+                    let distance = nearest(point, raw);
+                    assert!(distance <= 1.0, "{point:?} is {distance} from raw");
+                }
+            }
+            for point in raw.iter().flatten() {
+                let distance = nearest(*point, smoothed);
+                assert!(distance <= 1.0, "raw {point:?} is {distance} from smoothed");
+            }
+        };
+        let segments_of = |points: &[[f32; 2]]| {
+            points
+                .windows(2)
+                .map(|pair| [pair[0], pair[1]])
+                .collect::<Vec<_>>()
+        };
+        // Long winding staircase branch between two junctions.
+        let mut winding = vec![[0.0f32, 0.0]];
+        let mut y = 0i32;
+        for x in 1..=240i32 {
+            let target =
+                (14.0 * (x as f32 / 16.0).sin() + 6.0 * (x as f32 / 5.3).sin()).round() as i32;
+            while y < target {
+                y += 1;
+                winding.push([(x - 1) as f32, y as f32]);
+            }
+            while y > target {
+                y -= 1;
+                winding.push([(x - 1) as f32, y as f32]);
+            }
+            winding.push([x as f32, y as f32]);
+        }
+        let mut raw = segments_of(&winding);
+        for step in 0..8 {
+            raw.push([[-(step as f32), 0.0], [-((step + 1) as f32), 0.0]]);
+        }
+        let end = *winding.last().unwrap();
+        for step in 0..8 {
+            raw.push([
+                [end[0] + step as f32, end[1]],
+                [end[0] + (step + 1) as f32, end[1]],
+            ]);
+        }
+        let smoothed = smooth_segments(&raw);
+        check(&raw, &smoothed);
+        // Narrow peninsula: a two-cell-wide, forty-cell-long loop
+        // attached to a junction keeps its width and length.
+        let mut peninsula = Vec::new();
+        for step in 0..=40 {
+            peninsula.push([0.0, step as f32]);
+        }
+        peninsula.push([1.0, 40.0]);
+        peninsula.push([2.0, 40.0]);
+        for step in (0..40).rev() {
+            peninsula.push([2.0, step as f32]);
+        }
+        peninsula.push([1.0, 0.0]);
+        peninsula.push([0.0, 0.0]);
+        let mut raw = segments_of(&peninsula);
+        for step in 0..8 {
+            raw.push([[-(step as f32), 0.0], [-((step + 1) as f32), 0.0]]);
+        }
+        let smoothed = smooth_segments(&raw);
+        check(&raw, &smoothed);
+        let max_y = smoothed
+            .iter()
+            .flatten()
+            .map(|point| point[1])
+            .fold(f32::MIN, f32::max);
+        assert!(max_y >= 39.0, "peninsula shortened to {max_y}");
+        // Narrow concave notch keeps its depth.
+        let notch: [[f32; 2]; 6] = [
+            [0.0, 0.0],
+            [30.0, 0.0],
+            [30.0, 30.0],
+            [32.0, 30.0],
+            [32.0, 0.0],
+            [62.0, 0.0],
+        ];
+        let mut points = vec![notch[0]];
+        for target in &notch[1..] {
+            let mut point = *points.last().unwrap();
+            while point != *target {
+                if point[0] != target[0] {
+                    point[0] += (target[0] - point[0]).signum();
+                } else {
+                    point[1] += (target[1] - point[1]).signum();
+                }
+                points.push(point);
+            }
+        }
+        let raw = segments_of(&points);
+        let smoothed = smooth_segments(&raw);
+        check(&raw, &smoothed);
+        let max_y = smoothed
+            .iter()
+            .flatten()
+            .map(|point| point[1])
+            .fold(f32::MIN, f32::max);
+        assert!(max_y >= 29.0, "notch filled to {max_y}");
     }
     #[test]
     fn roof_and_upper_cracks_do_not_replace_the_chamber_floor() {

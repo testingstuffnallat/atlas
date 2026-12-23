@@ -282,7 +282,11 @@ impl Evidence {
     /// a current crafting output or ingredient use, a field-guide
     /// source (including food records for cooked and cured items), or
     /// a blueprint route.
-    fn has_positive_route(&self, tech: &str) -> bool {
+    pub(crate) fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    pub(crate) fn has_positive_route(&self, tech: &str) -> bool {
         self.world_techs.contains(tech)
             || self.current_crafted_techs.contains(tech)
             || self.current_recipe_uses.contains(tech)

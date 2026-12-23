@@ -205,6 +205,9 @@ impl Encyclopedia {
                     Ok(None) => Some("Import encyclopedia details to add game statistics, behaviour and unlock information.".into()),
                     Err(error) => Some(format!("Game details unavailable: {error}. Import encyclopedia details again.")),
                 };
+                for entry in &mut doc.entries {
+                    dedupe_alias_details(entry);
+                }
                 self.tree = build_tree(&doc.entries);
                 self.entries = doc.entries;
                 self.rebuild_search_index();
@@ -445,10 +448,8 @@ impl Encyclopedia {
                     let entry = &self.entries[index];
                     ui.add_space(crate::ui_polish::PAGE_TOP_INSET);
                     ui.heading(entry_label(entry));
-                    if let Some(save) = &self.save
-                        && !entry.id.starts_with("tech:")
-                    {
-                        let obtained = crate::saves::contains(save, "encyclopedia", &entry.id);
+                    if let Some(save) = &self.save {
+                        let obtained = entry_obtained(save, entry);
                         crate::ui_polish::badge(
                             ui,
                             if obtained { "Obtained" } else { "Not obtained" },
@@ -636,15 +637,59 @@ struct Acquisition {
     #[serde(default)]
     source: Option<String>,
 }
+
+/// Collapse duplicate acquisition routes and statistic sections
+/// that differ only by which alias TechType they name. Two
+/// TechTypes can point at one encyclopedia entry (for example a
+/// creature and its leviathan variant), and the details import
+/// then repeats the same scan route and item statistics once per
+/// alias. The TechType list itself is kept whole, so Prefer IDs
+/// and Technical Details still show every alias.
+fn dedupe_alias_details(entry: &mut Entry) {
+    let techtypes = entry.details.techtypes.clone();
+    let normalised = |text: &str| {
+        let mut text = text.to_owned();
+        for tech in &techtypes {
+            text = text.replace(tech.as_str(), "\u{1}");
+        }
+        text
+    };
+    let mut seen = HashSet::new();
+    entry
+        .details
+        .acquisition
+        .retain(|route| seen.insert((route.method.clone(), normalised(&route.description))));
+    let mut seen = HashSet::new();
+    entry.details.sections.retain(|section| {
+        let suffix = section
+            .title
+            .split_once(" \u{2014} ")
+            .map(|(_, suffix)| suffix.to_owned())
+            .unwrap_or_else(|| section.title.clone());
+        let rows: Vec<_> = section
+            .rows
+            .iter()
+            .map(|row| (row.label.clone(), normalised(&row.value)))
+            .collect();
+        let notes: Vec<_> = section
+            .notes
+            .iter()
+            .map(|note| normalised(&note.text))
+            .collect();
+        seen.insert((suffix, rows, notes))
+    });
+}
+
 // Explicit flags and placeholder markers come first. A marker may be the
 // whole field or an uppercase prefix followed by a separator and a short
 // developer note, as in "CORRUPTED - Info moved elsewhere". A real story
 // entry merely mentioning corrupted data stays visible.
 //
-// "STATIC" needs corroboration: a legitimate scanner entry can have that
-// exact PDA body, so it only counts when an imported details record for
-// the entry recovered neither an acquisition route nor a TechType. With
-// no details record those lists are unknown, not empty evidence.
+// A PDA body that is exactly "STATIC" is placeholder text, never an
+// in-game entry. Scanner records survive for creatures that cannot
+// actually be scanned, so scan-route evidence does not rescue it;
+// only a non-scanning acquisition route (story, default, script
+// grant and the like) proves the entry is really obtainable.
 //
 // The reachability graph is deliberately narrow. A PDA entry is only
 // hidden as unobtainable when every recovered route is scanning, every
@@ -683,9 +728,29 @@ fn entry_is_unused(entry: &Entry, evidence: &crate::reachability::Evidence) -> b
     }
     let body = plain_text(&entry.body);
     if body.trim().trim_matches(['[', ']', '(', ')']).trim() == "STATIC"
-        && entry.details.present
+        && entry
+            .details
+            .acquisition
+            .iter()
+            .all(|route| route.method == "Scanning")
+    {
+        return true;
+    }
+    // A PDA entry with an imported details record but no
+    // acquisition route at all (no scan, story, default, script
+    // grant or blueprint route recovered) and no TechType with a
+    // positive route is a definition with no verified unlock
+    // path. That is classification by absence, so it requires
+    // complete coherent reachability evidence; with incomplete
+    // evidence the entry stays visible.
+    if entry.details.present
         && entry.details.acquisition.is_empty()
-        && entry.details.techtypes.is_empty()
+        && evidence.is_complete()
+        && entry
+            .details
+            .techtypes
+            .iter()
+            .all(|tech| !evidence.has_positive_route(tech))
     {
         return true;
     }
@@ -813,6 +878,78 @@ fn load_entry_audio(root: &Path) -> HashMap<String, Vec<crate::audio::Track>> {
     result.retain(|_, tracks| !tracks.is_empty());
     result
 }
+
+/// Whether a loaded save shows this entry as obtained. The PDA
+/// encyclopedia dictionary is only one record of that: equipment
+/// entries are also acquired by unlocking the blueprint
+/// (`known_tech`), completing its scan (`scanned_tech`,
+/// `analyzed_tech`) or holding the item (`inventory_items`), and
+/// the save may key the entry by a bare name where the import
+/// carries a path-qualified id, or by an alias TechType. All of
+/// those count, matched case-insensitively, so an acquired Laser
+/// Cutter does not read "Not obtained" because only one of the
+/// save's records was checked.
+fn entry_obtained(save: &serde_json::Value, entry: &Entry) -> bool {
+    let mut keys: Vec<&str> = vec![entry.id.as_str()];
+    if let Some(tech) = entry.id.strip_prefix("tech:") {
+        keys.push(tech);
+    }
+    keys.extend(entry.details.techtypes.iter().map(String::as_str));
+    fn last_segment(value: &str) -> &str {
+        value.rsplit('/').next().unwrap_or(value)
+    }
+    let key_matches = |value: &str| {
+        keys.iter().any(|key| {
+            key.eq_ignore_ascii_case(value)
+                || last_segment(key).eq_ignore_ascii_case(last_segment(value))
+        })
+    };
+    if save["encyclopedia"]
+        .as_array()
+        .is_some_and(|values| values.iter().filter_map(|v| v.as_str()).any(key_matches))
+    {
+        return true;
+    }
+    let tech_ids: Vec<u64> = keys
+        .iter()
+        .filter_map(|key| crate::identifiers::tech_id(key))
+        .collect();
+    if !tech_ids.is_empty()
+        && ["known_tech", "scanned_tech", "analyzed_tech"]
+            .iter()
+            .any(|field| {
+                save[field].as_array().is_some_and(|values| {
+                    values
+                        .iter()
+                        .filter_map(|v| v.as_u64())
+                        .any(|id| tech_ids.contains(&id))
+                })
+            })
+    {
+        return true;
+    }
+    if save["inventory_items"].as_array().is_some_and(|items| {
+        items.iter().any(|item| {
+            item["tech"]
+                .as_str()
+                .is_some_and(|tech| keys.iter().any(|key| key.eq_ignore_ascii_case(tech)))
+        })
+    }) {
+        return true;
+    }
+    // Equipment and pending items are listed by localized name.
+    save["inventories"].as_object().is_some_and(|inventories| {
+        inventories.values().any(|items| {
+            items.as_array().is_some_and(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .any(|name| name.eq_ignore_ascii_case(&entry.title))
+            })
+        })
+    })
+}
+
 fn entry_label(entry: &Entry) -> String {
     if let Some(tech) = entry.id.strip_prefix("tech:") {
         crate::identifiers::tech_label(&entry.title, tech)
@@ -1430,10 +1567,10 @@ fn tree_ui(
             Node::Entry(index) => {
                 let entry = &entries[*index];
                 let display = entry_label(entry);
-                let label = if let Some(save) = save.filter(|_| !entry.id.starts_with("tech:")) {
+                let label = if let Some(save) = save {
                     // Green means obtained (done) only; missing is muted,
                     // not red (red is for destructive actions).
-                    let color = if crate::saves::contains(save, "encyclopedia", &entry.id) {
+                    let color = if entry_obtained(save, entry) {
                         crate::ui_polish::GREEN()
                     } else {
                         crate::ui_polish::MUTED()
@@ -1844,27 +1981,152 @@ mod tests {
         assert!(!entry_is_unused(&story, &evidence));
     }
     #[test]
-    fn static_body_needs_no_route_corroboration() {
+    fn static_body_is_placeholder_despite_scan_routes() {
         let evidence = crate::reachability::Evidence::default();
-        let mut old = entry("SeaEmperorEggHatchingEnzymes", &["Advanced Theories"]);
-        old.title = "Hatching Enzymes Old".into();
+        let mut old = entry("OldEnzymes", &["Advanced Theories"]);
         old.body = "STATIC".into();
-        // Without an imported details record, empty acquisition and
-        // TechType lists are unknown rather than corroboration.
-        assert!(!entry_is_unused(&old, &evidence));
-        old.details.present = true;
         assert!(entry_is_unused(&old, &evidence));
 
-        let mut legitimate = entry("SeaEmperorLeviathan", &["Fauna", "Leviathans"]);
-        legitimate.body = "STATIC".into();
-        legitimate.details.present = true;
-        legitimate.details.techtypes = vec!["SeaEmperor".into()];
-        legitimate.details.acquisition = vec![Acquisition {
-            method: "Scanning".into(),
-            description: "Scan SeaEmperor.".into(),
+        // Scanner records survive for creatures that cannot be
+        // scanned, with one route per alias TechType; that is not
+        // proof the entry is obtainable.
+        let mut emperor = entry("EmperorLeviathan", &["Fauna", "Leviathans"]);
+        emperor.body = "STATIC".into();
+        emperor.details.present = true;
+        emperor.details.techtypes = vec!["EmperorLeviathan".into(), "Emperor".into()];
+        emperor.details.acquisition = vec![
+            Acquisition {
+                method: "Scanning".into(),
+                description: "Scan EmperorLeviathan; scan duration 9 seconds.".into(),
+                source: None,
+            },
+            Acquisition {
+                method: "Scanning".into(),
+                description: "Scan Emperor; scan duration 9 seconds.".into(),
+                source: None,
+            },
+        ];
+        assert!(entry_is_unused(&emperor, &evidence));
+
+        // A non-scanning route proves the entry is really granted.
+        emperor.details.acquisition.push(Acquisition {
+            method: "Story".into(),
+            description: "Granted by a story goal.".into(),
+            source: None,
+        });
+        assert!(!entry_is_unused(&emperor, &evidence));
+    }
+    #[test]
+    fn alias_techtypes_do_not_duplicate_routes_or_statistics() {
+        let mut value = entry("EmperorLeviathan", &["Fauna", "Leviathans"]);
+        value.details.techtypes = vec!["EmperorLeviathan".into(), "Emperor".into()];
+        value.details.acquisition = vec![
+            Acquisition {
+                method: "Scanning".into(),
+                description: "Scan EmperorLeviathan; scan duration 9 seconds.".into(),
+                source: None,
+            },
+            Acquisition {
+                method: "Scanning".into(),
+                description: "Scan Emperor; scan duration 9 seconds.".into(),
+                source: None,
+            },
+            Acquisition {
+                method: "Scanning".into(),
+                description: "Scan Emperor; scan duration 20 seconds.".into(),
+                source: None,
+            },
+        ];
+        let section = |tech: &str, health: &str| DetailSection {
+            title: format!("{tech} \u{2014} item statistics"),
+            rows: vec![DetailRow {
+                label: "Health".into(),
+                value: health.into(),
+                source: Some(format!("tech-info.json: {tech}")),
+            }],
+            notes: vec![],
+            source: None,
+        };
+        value.details.sections = vec![
+            section("EmperorLeviathan", "100"),
+            section("Emperor", "100"),
+            section("Emperor", "50"),
+        ];
+        dedupe_alias_details(&mut value);
+        // Identical alias routes/sections collapse; genuinely
+        // different durations and values stay.
+        assert_eq!(value.details.acquisition.len(), 2);
+        assert_eq!(value.details.sections.len(), 2);
+        assert_eq!(value.details.techtypes.len(), 2);
+    }
+    #[test]
+    fn pda_entry_without_any_acquisition_route_is_unused_on_complete_evidence() {
+        let complete =
+            crate::reachability::Evidence::complete_for_test(&["PlacedThing"], &[], &[], &[]);
+        let incomplete = crate::reachability::Evidence::default();
+        // Real PDA body, imported details, but no scan, story,
+        // default, script or blueprint route recovered.
+        let mut orphan = entry("OrphanTheory", &["Advanced Theories"]);
+        orphan.body = "A real-sounding theory entry.".into();
+        orphan.details.present = true;
+        assert!(entry_is_unused(&orphan, &complete));
+        // Incomplete evidence never hides by absence.
+        assert!(!entry_is_unused(&orphan, &incomplete));
+        // No details record: acquisition is unknown, not empty.
+        orphan.details.present = false;
+        assert!(!entry_is_unused(&orphan, &complete));
+        orphan.details.present = true;
+        // A TechType with a positive world route rescues it.
+        orphan.details.techtypes = vec!["PlacedThing".into()];
+        assert!(!entry_is_unused(&orphan, &complete));
+        // Any recovered acquisition route rescues it.
+        orphan.details.techtypes = vec![];
+        orphan.details.acquisition = vec![Acquisition {
+            method: "Story".into(),
+            description: "Granted by a story goal.".into(),
             source: None,
         }];
-        assert!(!entry_is_unused(&legitimate, &evidence));
+        assert!(!entry_is_unused(&orphan, &complete));
+    }
+    #[test]
+    fn obtained_status_checks_every_save_record_and_alias() {
+        crate::identifiers::register_tech_ids([("SyntheticCutter", 424_242)]);
+        let mut value = entry("Equipment/SyntheticCutter", &["Equipment"]);
+        value.title = "Synthetic Cutter".into();
+        value.details.techtypes = vec!["SyntheticCutter".into()];
+        // Bare encyclopedia key against a path-qualified entry id.
+        assert!(entry_obtained(
+            &serde_json::json!({"encyclopedia": ["syntheticcutter"]}),
+            &value
+        ));
+        // Blueprint unlocked, scan completed, item held, item equipped.
+        assert!(entry_obtained(
+            &serde_json::json!({"known_tech": [424242]}),
+            &value
+        ));
+        assert!(entry_obtained(
+            &serde_json::json!({"scanned_tech": [424242]}),
+            &value
+        ));
+        assert!(entry_obtained(
+            &serde_json::json!({"inventory_items": [{"tech": "SyntheticCutter"}]}),
+            &value
+        ));
+        assert!(entry_obtained(
+            &serde_json::json!({"inventories": {"Equipment": ["Synthetic Cutter"]}}),
+            &value
+        ));
+        // Nothing in the save: not obtained.
+        assert!(!entry_obtained(
+            &serde_json::json!({"encyclopedia": ["Other"], "known_tech": [7]}),
+            &value
+        ));
+        // Game Reference tech: entries use the same records.
+        let reference = entry("tech:SyntheticCutter", &["Game Reference"]);
+        assert!(entry_obtained(
+            &serde_json::json!({"known_tech": [424242]}),
+            &reference
+        ));
     }
     #[test]
     fn unused_toggle_reveals_entries_without_changing_imported_data() {

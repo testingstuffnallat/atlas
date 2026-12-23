@@ -160,11 +160,18 @@ code.
   evidence file's size and SHA-256; a file changing while the
   snapshot is read also makes it incomplete. Anything less hides
   nothing. Placeholder title and body markers still apply to
-  `tech:` reference entries. A `STATIC` PDA body counts as a
-  placeholder only when an imported details record for that entry
-  recovered neither an acquisition route nor a TechType, because
-  legitimate scanner entries can have that body and a missing
-  details import makes those lists unknown rather than empty.
+  `tech:` reference entries. A PDA body that is exactly `STATIC`
+  is placeholder text, never an in-game entry, and counts as
+  unused even when scanner records name the entry, because scanner
+  records survive for creatures that cannot actually be scanned;
+  only a non-scanning acquisition route (story, default, script
+  grant) proves such an entry is really obtainable. Alias
+  TechTypes pointing at one entry do not duplicate its scan
+  routes or item statistics in the detail view. A PDA entry whose
+  imported details record recovered no acquisition route at all
+  and whose TechTypes have no positive route is likewise unused,
+  but only under complete coherent evidence; incomplete evidence
+  or a missing details record leaves it visible.
 - Why: a scanner record and prefab can survive after the object stops
   being placed or spawned. Absence from world entities alone is not
   enough, because authored scene objects, creatures, fragments and
@@ -177,8 +184,9 @@ code.
   world identifiers visible, including fragments, precursor objects,
   the Sea Emperor, Cuddlefish, Crashfish, Blood Grass and Stalker
   Teeth. Hatching Enzymes Old has a `STATIC` body with no acquisition
-  or TechType, while the legitimate Sea Emperor entry has the same
-  body with a scanner route.
+  or TechType, and the Sea Emperor Leviathan entry has the same
+  body with scanner routes for two alias TechTypes although the
+  emperor cannot be scanned, checked 23 December 2026.
 - Remove by: importing an authored spawn/loot graph that directly
   records every normal route to a scanner target, including nested
   authored objects and runtime spawners, then classifying by that
@@ -498,3 +506,42 @@ code.
 - Remove by: classifying surface triangles at extraction time, so
   the sidecar can be built from surface geometry directly with no
   height-band safety net.
+
+## Display-name mappings
+
+- Where: `src/planning.rs` (`construction_source`),
+  `src/map_screen.rs` and `web-map/app.js` (Technical Details
+  property labels), `src/companion/timeline.rs` (`condition_name`,
+  `effect_name`), `src/companion_data.rs` (`food_group`).
+- Rule: object and piece names are the imported game names, with
+  Prefer IDs as the only deliberate substitution. The former
+  `piece_name` rename of "I compartment" and "I-shaped
+  compartment" to "Straight compartment" was removed on
+  23 December 2026; the piece shows its imported name, in the
+  same letter style as "T compartment". The remaining manually chosen mappings
+  rename categories, property keys or sentence wording, never an
+  object or piece:
+  - Crafting category to construction source, for example
+    "Machines" to "Fabricator, Deployables", "Workbench" to
+    "Modification Station" and "Map Room Upgrades" to
+    "Scanner Room", matching the Crafting menu hierarchy.
+  - Technical Details property keys "FleeOnDamage" to "Escape"
+    and "DropTool, Bleeder damage" to "Damage to attached
+    bleeders", with the raw key kept on hover.
+  - Timeline wording "TechType" to "item" and "game-time
+    seconds" to "seconds" inside condition and effect sentences.
+  - Food/Garden group labels such as "Cooked Food" to "Cooked"
+    and "Raw materials" to "Raw Fish".
+- Why: these strings are Atlas's own grouping and explanatory
+  labels. The imported data carries category and property keys,
+  not the menu station or a readable sentence, so the mapping is
+  the presentation layer's vocabulary rather than a renamed game
+  object.
+- Evidence: display-name audit, 23 December 2026, covering Rust,
+  Python importer/tools, web map, docs and tests. Formatting-only
+  helpers (title casing, camel-case spacing, numbered-suffix
+  spacing, duplicate-name disambiguation and Prefer IDs) do not
+  change which name is shown and are not listed here.
+- Remove by: importing the crafting station, readable property
+  names and group labels from the game data, so no category or
+  key mapping is needed.

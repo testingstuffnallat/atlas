@@ -189,17 +189,6 @@ pub fn power_rate_signed(value: impl Into<f64>) -> String {
     format!("{value:+.2} power/s")
 }
 
-/// Display name for a base piece. The game's I-shaped corridor reads as a
-/// stray letter, so show it as the straight compartment it is.
-pub fn piece_name(name: &str) -> String {
-    for prefix in ["I-shaped compartment", "I compartment"] {
-        if let Some(rest) = name.strip_prefix(prefix) {
-            return format!("Straight compartment{rest}");
-        }
-    }
-    name.to_owned()
-}
-
 /// Display title for an event: space out raw numbered suffixes such as
 /// `Emperor Log2` and `Contact1`.
 pub fn event_title(title: &str) -> String {
@@ -443,8 +432,6 @@ mod tests {
 
     #[test]
     fn display_names() {
-        assert_eq!(piece_name("I compartment"), "Straight compartment");
-        assert_eq!(piece_name("T compartment"), "T compartment");
         assert_eq!(event_title("Emperor Log2"), "Emperor Log 2");
         assert_eq!(event_title("Contact1"), "Contact 1");
         assert_eq!(
