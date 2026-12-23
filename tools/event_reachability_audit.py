@@ -479,6 +479,35 @@ def discover_tools(args):
 # ---------- running the helpers ----------
 
 
+def command_parts(command, windows=None):
+    """Split a helper command without mangling Windows paths.
+
+    The configured dotnet value is normally one executable path, which
+    may contain backslashes and spaces (``C:\\Program Files\\...``), so
+    an existing file is taken whole. A compound command (used by tests
+    to stand a script in for dotnet) is split with the host's rules:
+    POSIX shlex treats backslash as an escape and would strip every
+    separator from a Windows path, so Windows splitting keeps
+    backslashes literal and only strips surrounding quotes.
+    """
+    if isinstance(command, (list, tuple)):
+        return [str(part) for part in command]
+    text = str(command).strip()
+    candidate = Path(text).expanduser()
+    if candidate.is_file():
+        return [str(candidate)]
+    if windows is None:
+        windows = os.name == "nt"
+    if not windows:
+        return shlex.split(text)
+    parts = []
+    for part in shlex.split(text, posix=False):
+        if len(part) >= 2 and part[0] == part[-1] and part[0] in "\"'":
+            part = part[1:-1]
+        parts.append(part)
+    return parts
+
+
 def dump_bundles(root, bundles, assetstudio, dotnet, work, limit=None):
     """AssetStudio MonoBehaviour dump per bundle; parse and discard.
 
@@ -496,7 +525,7 @@ def dump_bundles(root, bundles, assetstudio, dotnet, work, limit=None):
         out.mkdir(parents=True, exist_ok=True)
         source = bundle.relative_to(root).as_posix()
         command = [
-            *shlex.split(str(dotnet)),
+            *command_parts(dotnet),
             str(assetstudio),
             str(bundle),
             "-o",
@@ -592,7 +621,7 @@ def decompile_evidence(assembly, schema_probe, dotnet, work, known_keys):
     out = work / "code"
     out.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, DOTNET_ROLL_FORWARD="Major")
-    base = [*shlex.split(str(dotnet)), str(schema_probe)]
+    base = [*command_parts(dotnet), str(schema_probe)]
 
     def run(command):
         try:

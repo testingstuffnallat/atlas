@@ -259,6 +259,52 @@ class ReportTests(unittest.TestCase):
             )
 
 
+class CommandPartsTests(unittest.TestCase):
+    def test_windows_paths_keep_backslashes(self):
+        # Regression: POSIX shlex.split stripped every separator from
+        # the fake-dotnet command on Windows CI, so neither helper ran.
+        command = (
+            r"C:\hostedtoolcache\windows\Python\python.exe"
+            r" C:\Users\runneradmin\fake_dotnet.py"
+        )
+        self.assertEqual(
+            audit.command_parts(command, windows=True),
+            [
+                r"C:\hostedtoolcache\windows\Python\python.exe",
+                r"C:\Users\runneradmin\fake_dotnet.py",
+            ],
+        )
+
+    def test_windows_quoted_paths_with_spaces(self):
+        command = r'"C:\Program Files\dotnet\dotnet.exe" --flag'
+        self.assertEqual(
+            audit.command_parts(command, windows=True),
+            [r"C:\Program Files\dotnet\dotnet.exe", "--flag"],
+        )
+
+    def test_existing_executable_path_with_spaces_is_whole(self):
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "my tools" / "dotnet.exe"
+            exe.parent.mkdir()
+            exe.write_bytes(b"fake")
+            self.assertEqual(
+                audit.command_parts(str(exe), windows=True), [str(exe)]
+            )
+            self.assertEqual(
+                audit.command_parts(str(exe), windows=False), [str(exe)]
+            )
+
+    def test_posix_and_sequence_commands(self):
+        self.assertEqual(
+            audit.command_parts("python3 'fake dotnet.py'", windows=False),
+            ["python3", "fake dotnet.py"],
+        )
+        self.assertEqual(
+            audit.command_parts(["dotnet", "--flag"]), ["dotnet", "--flag"]
+        )
+        self.assertEqual(audit.command_parts("dotnet"), ["dotnet"])
+
+
 class DecompileTests(unittest.TestCase):
     def test_one_bad_type_does_not_lose_all_code_evidence(self):
         with tempfile.TemporaryDirectory() as td:
