@@ -12,7 +12,13 @@
 //! - Since then: AssetStudio batching actually engages, event-audio
 //!   sourcing narrowed (~40k to ~11k exported assets), SchemaProbe
 //!   union pass, parallel addons, terrain pipelining/prefetch/overlap.
-//!   Expected cold full-terrain total is roughly 8-14 minutes.
+//! - Later M-series Mac logs (2026-12-19) completed default imports
+//!   in 5m 52s, 7m 04s and 8m 06s. Their parallel stage times were
+//!   map 2m 40s-4m 28s, base-planner 1m 55s-4m 43s, encyclopedia
+//!   58s-3m 50s, planning 12s-3m 48s, field-guide 7s-3m 53s,
+//!   events including audio 41s-1m 26s and crafting 8s-24s. Wide
+//!   variation mostly reflects shared exports and parallel contention,
+//!   so per-option ranges below are deliberately coarse and do not sum.
 //! - Centres below target that post-optimisation behaviour. The range
 //!   is deliberately narrower than the old 0.5x-2x (which produced
 //!   "42m-2h 50m"): time 0.65x-1.5x, size 0.75x-1.35x. Slower disks,
@@ -29,6 +35,46 @@ pub fn time(seconds: f64) -> String {
 /// Range factors around an estimate centre: (size low, size high,
 /// time low, time high).
 pub const RANGE_FACTORS: (f64, f64, f64, f64) = (0.75, 1.35, 0.65, 1.5);
+fn coarse_time(seconds: f64) -> String {
+    if seconds < 45. {
+        return "<1m".into();
+    }
+    if seconds < 600. {
+        let rounded = (seconds / 30.).round() * 30.;
+        return if rounded % 60. == 0. {
+            format!("{}m", rounded / 60.)
+        } else {
+            format!("{}m 30s", rounded as u64 / 60)
+        };
+    }
+    format!("{}m", (seconds / 60.).round())
+}
+
+/// Coarse cold-cache time range for display beside one checkbox.
+/// This is the option's own stage time, not necessarily the amount
+/// it adds to the whole import: sections overlap in parallel and
+/// share exports, so the dynamic total uses `full_import` instead
+/// of summing these labels.
+pub fn time_range(seconds: f64) -> String {
+    let (_, _, low, high) = RANGE_FACTORS;
+    let low = coarse_time(seconds * low);
+    let high = coarse_time(seconds * high);
+    if low == high {
+        format!("~{low}")
+    } else {
+        format!("~{low}–{high}")
+    }
+}
+
+pub fn size_range(bytes: f64) -> String {
+    let (low, high, _, _) = RANGE_FACTORS;
+    format!(
+        "Estimated size {}–{}",
+        size(bytes * low),
+        size(bytes * high)
+    )
+}
+
 pub fn range(bytes: f64, seconds: f64) -> String {
     let (size_low, size_high, time_low, time_high) = RANGE_FACTORS;
     format!(
@@ -55,14 +101,14 @@ pub fn remaining(start: Instant, progress: f32) -> String {
 /// `cell` is metres per cell (1, 2 or 4). Cost grows sub-quadratically
 /// as cells shrink: meshing is driven by tree count (fixed) plus raster
 /// volume, so the exponent is 1.2, not the old 1.5. Full terrain at
-/// 1 m with textures centres near 7 minutes of map-stage time, inside
-/// the 8-14 minute cold-total expectation once overlapped catalog work
-/// and parallel addons are added. Textures add ~35% time (terrain
+/// 1 m with textures centres near 3m 30s of map-stage time, matching
+/// the 2m 40s-4m 28s map stages in the later logs above. Textures
+/// add ~35% time (terrain
 /// colours/material sampling), not the old 2.2x.
 pub fn map(cell: f64, full: bool, textures: bool) -> (f64, f64) {
     let complexity = (4. / cell).powf(1.2);
     let bytes = (if full { 150. } else { 60. }) * 1_048_576. * complexity;
-    let seconds = (if full { 62. } else { 30. }) * complexity;
+    let seconds = (if full { 30. } else { 15. }) * complexity;
     if textures {
         (bytes * 1.4, seconds * 1.35)
     } else {
@@ -93,24 +139,45 @@ pub fn mesh_depth(resolution: usize) -> (f64, f64) {
 /// exports are now name-filtered, hence minutes, not the old 10.
 pub fn section(key: &str) -> (f64, f64) {
     let (mb, seconds) = match key {
-        "audio" | "event-audio" => (350., 180.),
-        "encyclopedia" => (700., 210.),
+        "audio" | "event-audio" => (350., 60.),
+        "encyclopedia" => (700., 180.),
         "aurora-models" => (90., 90.),
         "base-models" => (900., 300.),
         "object-models" => (1_200., 420.),
         "base-planner" => (300., 180.),
-        "crafting" => (40., 60.),
-        "event-entries" | "events" => (5., 30.),
-        "planning" => (25., 45.),
+        "crafting" => (40., 20.),
+        "event-entries" | "events" => (5., 20.),
+        "planning" => (25., 120.),
         "fragment-models" => (120., 180.),
-        "field-guide" => (25., 60.),
-        "terrain" | "mesh3d" | "map" | "all" => (500., 300.),
+        "field-guide" => (25., 120.),
+        "terrain" | "mesh3d" | "map" | "all" => (500., 210.),
         key if key.contains("model") => (600., 300.),
         key if key.contains("texture") => (400., 240.),
         key if key.contains("icon") || key.contains("image") => (100., 90.),
         _ => (25., 45.),
     };
     (mb * 1_048_576., seconds)
+}
+
+/// Explicit cold-cache stage-time range for one Other Data section.
+/// Default sections use the logged stage ranges in the module basis.
+/// The four default-off model sections were not present in those
+/// default-import logs, so their ranges stay broad and inferred from
+/// their export volume rather than presented as measured.
+pub fn section_time_range(key: &str) -> &'static str {
+    match key {
+        "encyclopedia" => "~1–4m",
+        "crafting" => "~<1m",
+        "base-planner" => "~2–5m",
+        "planning" | "field-guide" => "~<1–4m",
+        "event-entries" | "events" => "~<1m",
+        "audio" | "event-audio" => "~30s–2m",
+        "fragment-models" => "~1m 30s–6m",
+        "aurora-models" => "~45s–3m",
+        "base-models" => "~3–10m",
+        "object-models" => "~4–15m",
+        _ => "~<1–2m",
+    }
 }
 
 /// Aggregate a full setup import: bootstrap/base, selected maps, and
@@ -120,9 +187,10 @@ pub fn section(key: &str) -> (f64, f64) {
 /// itself overlaps catalog work. Summing serially was a large part of
 /// the old inflated ranges.
 pub fn full_import(maps: &[(f64, f64)], sections: &[&str]) -> (f64, f64) {
-    // Tool download/bootstrap and shared evidence, cold.
+    // Tool setup and shared evidence, cold. Download time itself
+    // depends on the connection and is labelled separately in the UI.
     let mut bytes = 160. * 1_048_576.;
-    let mut seconds = 60.;
+    let mut seconds = 45.;
     for (map_bytes, map_seconds) in maps {
         bytes += map_bytes;
         seconds += map_seconds;
@@ -138,7 +206,11 @@ pub fn full_import(maps: &[(f64, f64)], sections: &[&str]) -> (f64, f64) {
             first_group = first_group.max(section_seconds);
         }
     }
-    (bytes, seconds + first_group + second_group)
+    // Addon groups overlap the map stage and each other, while
+    // still contending for CPU, disk and shared exports. The logged
+    // totals sit well below a serial sum of stage times; 0.55 of
+    // each group's slowest member is the planning allowance.
+    (bytes, seconds + 0.55 * (first_group + second_group))
 }
 
 #[cfg(test)]
@@ -160,10 +232,10 @@ mod tests {
     #[test]
     fn full_terrain_1m_default_import_estimate_is_realistic() {
         // Default full setup: full 1 m map with textures plus the
-        // default addon sections. Measured pre-optimisation total was
-        // 42m 43s; post-optimisation expectation is roughly 8-14 min,
-        // so the centre must land near that and the whole range must
-        // stay well under the old 42m-2h 50m.
+        // default addon sections. Later logged totals were 5m 52s,
+        // 7m 04s and 8m 06s, so the centre must land in that span
+        // and the range must cover it without returning to the old
+        // inflated estimates.
         let (bytes, seconds) = full_import(
             &[map(1., true, true)],
             &[
@@ -177,13 +249,16 @@ mod tests {
             ],
         );
         assert!(
-            (8. * 60. ..=16. * 60.).contains(&seconds),
+            (5.5 * 60. ..=8.5 * 60.).contains(&seconds),
             "centre {seconds}s"
         );
-        assert!(seconds * RANGE_FACTORS.2 >= 5. * 60., "range floor too low");
         assert!(
-            seconds * RANGE_FACTORS.3 <= 25. * 60.,
-            "range ceiling too high"
+            seconds * RANGE_FACTORS.2 <= 5. * 60. + 52.,
+            "range misses fastest log"
+        );
+        assert!(
+            seconds * RANGE_FACTORS.3 >= 8. * 60. + 6.,
+            "range misses slowest log"
         );
         assert!(
             (2. ..=5.).contains(&(bytes / 1_073_741_824.)),
@@ -195,7 +270,8 @@ mod tests {
     fn mini2_default_import_estimate_is_realistic() {
         // Mini2 2 m with textures was a 20+ minute import pre-
         // optimisation, addon-dominated; centre should now be
-        // single-digit minutes, not tens.
+        // single-digit minutes, not tens. No later Mini2 log is
+        // available, so this remains an inferred planning centre.
         let (_, seconds) = full_import(
             &[map(2., false, true)],
             &[
@@ -209,7 +285,7 @@ mod tests {
             ],
         );
         assert!(
-            (5. * 60. ..=12. * 60.).contains(&seconds),
+            (4. * 60. ..=8. * 60.).contains(&seconds),
             "centre {seconds}s"
         );
     }
@@ -222,6 +298,14 @@ mod tests {
         assert!(size_high / size_low < 1.9);
         let text = range(3. * 1_073_741_824., 12. * 60.);
         assert!(!text.contains("2h"), "{text}");
+    }
+
+    #[test]
+    fn checkbox_time_ranges_are_coarse_and_labelled() {
+        assert_eq!(time_range(20.), "~<1m");
+        assert_eq!(section_time_range("encyclopedia"), "~1–4m");
+        assert_eq!(section_time_range("object-models"), "~4–15m");
+        assert!(time_range(map(1., true, true).1).starts_with('~'));
     }
 
     #[test]

@@ -331,6 +331,39 @@ pub fn normalize_game(input: &Path) -> Result<PathBuf, String> {
     }
     Ok(root)
 }
+/// Other Data options on the first import screen, in display order.
+/// The boolean is the fresh-import default. Default-off options are
+/// grouped under Unfinished; they are not removed or preselected.
+const OTHER_DATA_OPTIONS: [(&str, &str, bool); 11] = [
+    (
+        "encyclopedia",
+        "Encyclopedia entries, images and details",
+        true,
+    ),
+    ("crafting", "Crafting recipes and icons", true),
+    (
+        "base-planner",
+        "Base Planning catalogue, rules and models",
+        true,
+    ),
+    (
+        "planning",
+        "Blueprint, scanner, temperature and fuel rules",
+        true,
+    ),
+    ("fragment-models", "Fragment models and textures", false),
+    ("field-guide", "Farming, food and resource renewal", true),
+    ("aurora-models", "Aurora models and textures", false),
+    ("base-models", "Alien and Degasi base models", false),
+    (
+        "object-models",
+        "Wreck, lifepod and static prop models",
+        false,
+    ),
+    ("event-entries", "Events and radio message entries", true),
+    ("audio", "Event/radio audio and music", true),
+];
+
 pub struct Setup {
     game: String,
     mode: ImportMode,
@@ -496,17 +529,11 @@ impl Setup {
             mesh_depth_resolution: selection.3,
             mesh_depth_memory_mb: selection.4,
             warning: None,
-            setup_sections: [
-                "encyclopedia".into(),
-                "crafting".into(),
-                "base-planner".into(),
-                "planning".into(),
-                "field-guide".into(),
-                "event-entries".into(),
-                "audio".into(),
-            ]
-            .into_iter()
-            .collect(),
+            setup_sections: OTHER_DATA_OPTIONS
+                .iter()
+                .filter(|(_, _, default)| *default)
+                .map(|(key, _, _)| (*key).to_owned())
+                .collect(),
             download: true,
             running: false,
             queued: false,
@@ -621,6 +648,39 @@ impl Setup {
     /// only while Enable Mesh Depth is on, in Full setup, map
     /// profile imports, map section imports and explicit
     /// generation for an existing import.
+    fn other_data_checkbox(&mut self, ui: &mut egui::Ui, key: &str, label: &str) {
+        if !crate::data_manager::part_available(key) {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            let mut selected = self.setup_sections.contains(key);
+            if ui
+                .checkbox(&mut selected, crate::identifiers::id_label(label, key))
+                .changed()
+            {
+                if selected {
+                    self.setup_sections.insert(key.into());
+                    if key == "field-guide" {
+                        self.setup_sections.insert("encyclopedia".into());
+                        self.setup_sections.insert("planning".into());
+                    }
+                    if key == "audio" {
+                        self.setup_sections.insert("event-entries".into());
+                    }
+                } else {
+                    self.setup_sections.remove(key);
+                    if matches!(key, "encyclopedia" | "planning") {
+                        self.setup_sections.remove("field-guide");
+                    }
+                    if key == "event-entries" {
+                        self.setup_sections.remove("audio");
+                    }
+                }
+            }
+            ui.weak(crate::estimates::section_time_range(key));
+        });
+    }
+
     fn mesh_depth_controls(&mut self, ui: &mut egui::Ui) {
         if !self.mesh_depth_feature || !self.mesh_depth_applies() {
             return;
@@ -628,13 +688,23 @@ impl Setup {
         ui.separator();
         ui.strong("Mesh Depth");
         let explicit = self.mesh_depth_explicit();
-        if !explicit
-            && ui
-                .checkbox(&mut self.mesh_depth, "Mesh Depth Map")
-                .on_hover_text("After the map import, generate a surface depth sidecar from the imported mesh. Failure warns and leaves the map import complete.")
-                .changed()
-        {
-            self.save_selection();
+        if !explicit {
+            let mut changed = false;
+            ui.horizontal_wrapped(|ui| {
+                changed = ui
+                    .checkbox(&mut self.mesh_depth, "Mesh Depth Map")
+                    .on_hover_text("After the map import, generate a surface depth sidecar from the imported mesh. Failure warns and leaves the map import complete.")
+                    .changed();
+                ui.weak(format!(
+                    "{} per map",
+                    crate::estimates::time_range(
+                        crate::estimates::mesh_depth(self.mesh_depth_resolution).1
+                    )
+                ));
+            });
+            if changed {
+                self.save_selection();
+            }
         }
         if self.mesh_depth || explicit {
             let mut changed = false;
@@ -1301,7 +1371,7 @@ impl Setup {
                     }
                     if matches!(self.mode, ImportMode::Full) {
                         ui.separator(); ui.strong("Maps");
-                        ui.weak("Select one or more map types. Choosing Textures also selects its mesh.");
+                        ui.weak("Select one or more map types. Choosing Textures also selects its mesh. Times are rough cold-cache estimates; warm reimports are usually much faster.");
                         for (source, heading, description) in [
                             ("mini2", "Mini2 — Scanner Mesh", "Lightweight scanner-room terrain. Considerably less detail than Full Mesh."),
                             ("full", "Full Mesh — World Terrain", "Complete world terrain at the selected detail, including sub-metre options."),
@@ -1311,7 +1381,9 @@ impl Setup {
                             ui.label(egui::RichText::new(heading).strong().size(ui.text_style_height(&egui::TextStyle::Body) + 3.));
                             ui.weak(description);
                             for option in crate::map_imports::options().into_iter().filter(|o| o.source == source) {
-                                ui.horizontal_top(|ui| {
+                                let (mesh_bytes, mesh_seconds) = crate::estimates::map(option.cell_metres, option.source == "full", false);
+                                let (texture_bytes, texture_seconds) = crate::estimates::map(option.cell_metres, option.source == "full", true);
+                                ui.horizontal_wrapped(|ui| {
                                     let display = crate::identifiers::id_label(&option.label, &option.id);
                                     crate::ui_polish::list_label(ui, 180f32.min(ui.available_width() * 0.4), egui::RichText::new(&display), &display);
                                     let mut mesh = self.setup_maps.contains(&option.id);
@@ -1320,35 +1392,48 @@ impl Setup {
                                         else { self.setup_maps.remove(&option.id); self.setup_textures.remove(&option.id); }
                                         self.save_selection();
                                     }
+                                    ui.weak(crate::estimates::time_range(mesh_seconds));
                                     let mut textures = self.setup_textures.contains(&option.id);
                                     if ui.checkbox(&mut textures, "Textures").changed() {
                                         if textures { self.setup_textures.insert(option.id.clone()); self.setup_maps.insert(option.id.clone()); }
                                         else { self.setup_textures.remove(&option.id); }
                                         self.save_selection();
                                     }
+                                    ui.weak(format!("+{}", crate::estimates::time_range(texture_seconds - mesh_seconds)));
                                 });
-                                let (bytes, time) = crate::estimates::map(option.cell_metres, option.source == "full", self.setup_textures.contains(&option.id));
-                                ui.weak(crate::estimates::range(bytes, time));
+                                let bytes = if self.setup_textures.contains(&option.id) { texture_bytes } else { mesh_bytes };
+                                ui.weak(crate::estimates::size_range(bytes));
                             }
                         }
                         self.mesh_depth_controls(ui);
                         ui.separator(); ui.strong("Other Data");
-                        for (key, label) in [("encyclopedia", "Encyclopedia entries, images and details"),
-                            ("crafting", "Crafting recipes and icons"), ("base-planner", "Base Planning catalogue, rules and models"), ("planning", "Blueprint, scanner, temperature and fuel rules"), ("fragment-models", "Fragment models and textures"), ("field-guide", "Farming, food and resource renewal"), ("aurora-models", "Aurora models and textures"), ("base-models", "Alien and Degasi base models"), ("object-models", "Wreck, lifepod and static prop models"), ("event-entries", "Events and radio message entries"), ("audio", "Event/radio audio and music")] {
-                            if !crate::data_manager::part_available(key) { continue; }
-                            let mut selected = self.setup_sections.contains(key);
-                            if ui
-                                .checkbox(
-                                    &mut selected,
-                                    crate::identifiers::id_label(label, key),
-                                )
-                                .changed()
-                            {
-                                if selected { self.setup_sections.insert(key.into());if key=="field-guide"{self.setup_sections.insert("encyclopedia".into());self.setup_sections.insert("planning".into());}
-                                    if key == "audio" { self.setup_sections.insert("event-entries".into()); } } else { self.setup_sections.remove(key);if matches!(key,"encyclopedia"|"planning"){self.setup_sections.remove("field-guide");}
-                                    if key == "event-entries" { self.setup_sections.remove("audio"); } }
+                        ui.weak("Times are rough cold-cache stage estimates. Sections overlap in parallel and share exports, so they do not add up; warm reimports are usually much faster.");
+                        for (key, label, default) in OTHER_DATA_OPTIONS {
+                            if default {
+                                self.other_data_checkbox(ui, key, label);
                             }
                         }
+                        let unfinished_selected = OTHER_DATA_OPTIONS
+                            .iter()
+                            .filter(|(key, _, default)| {
+                                !default && self.setup_sections.contains(*key)
+                            })
+                            .count();
+                        let unfinished_heading = if unfinished_selected == 0 {
+                            "Unfinished".to_owned()
+                        } else {
+                            format!("Unfinished ({unfinished_selected} selected)")
+                        };
+                        egui::CollapsingHeader::new(unfinished_heading)
+                            .id_salt("import-unfinished-other-data")
+                            .default_open(unfinished_selected > 0)
+                            .show(ui, |ui| {
+                                for (key, label, default) in OTHER_DATA_OPTIONS {
+                                    if !default {
+                                        self.other_data_checkbox(ui, key, label);
+                                    }
+                                }
+                            });
                         ui.separator();
                     } else if matches!(&self.mode, ImportMode::Section(key) if ["terrain", "mesh3d", "map", "all"].contains(&key.as_str())) {
                         crate::ui_polish::labelled_combo_box(
@@ -1378,6 +1463,7 @@ impl Setup {
                         self.mesh_depth_controls(ui);
                     }
                     if !self.mesh_depth_explicit() {
+                    ui.horizontal_wrapped(|ui| {
                     ui.checkbox(&mut self.download, concat!(
                         "Download missing extraction tools and prepare a private Python environment (first time: about ",
                         // AssetStudio + .NET runtime + Python, exact sizes in
@@ -1391,6 +1477,8 @@ impl Setup {
                         },
                         " plus Python packages)"
                     ));
+                    ui.weak("time varies by connection");
+                    });
                     ui.collapsing("Tool Locations", |ui| {
                         ui.label("Leave AssetStudio and .NET blank to use the private tools cache or an installed runtime.");
                         // Explicit measured label column, not a Grid:
@@ -1437,7 +1525,7 @@ impl Setup {
                     }
                     let (bytes, seconds) = self.estimate();
                     ui.weak(crate::estimates::range(bytes, seconds));
-                    ui.weak("Rough estimates; downloads and disk speed affect time.");
+                    ui.weak("Rough cold-cache total; selected sections overlap, so per-option times do not add up. Downloads, disk speed and warm caches affect time.");
                     let deleting = matches!(&self.mode, ImportMode::Profile(request) if request.action == "delete");
                     if deleting {
                         ui.colored_label(crate::ui_polish::RED(), "This permanently deletes the selected imported map data. It can be imported again from your game.");
@@ -1501,6 +1589,68 @@ mod tests {
             assert!(!setup.terrain_full);
             assert_eq!(setup.terrain_resolution, 2048);
         }
+    }
+
+    #[test]
+    fn first_import_groups_default_off_options_under_unfinished() {
+        let render = |setup: &mut Setup| {
+            let ctx = egui::Context::default();
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1450.0, 3000.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| setup.ui(ctx),
+            );
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut setup = Setup::new(None);
+        let expected_defaults: std::collections::BTreeSet<_> = OTHER_DATA_OPTIONS
+            .iter()
+            .filter(|(_, _, default)| *default)
+            .map(|(key, _, _)| (*key).to_owned())
+            .collect();
+        assert_eq!(setup.setup_sections, expected_defaults);
+        let labels = render(&mut setup);
+        assert!(labels.iter().any(|label| label == "Unfinished"));
+        assert!(
+            labels
+                .iter()
+                .any(|label| label == "Farming, food and resource renewal")
+        );
+        assert!(labels.iter().any(|label| label == "~1–4m"));
+        for (_, label, default) in OTHER_DATA_OPTIONS {
+            assert_eq!(
+                labels.iter().any(|shown| shown == label),
+                default,
+                "{label}"
+            );
+        }
+        // A selected unfinished option opens the group on a fresh
+        // render and is counted in its heading, so it cannot hide.
+        setup.setup_sections.insert("fragment-models".into());
+        let labels = render(&mut setup);
+        assert!(
+            labels
+                .iter()
+                .any(|label| label == "Unfinished (1 selected)")
+        );
+        assert!(
+            labels
+                .iter()
+                .any(|label| label == "Fragment models and textures")
+        );
+        assert!(labels.iter().any(|label| label == "~1m 30s–6m"));
     }
 
     #[test]
