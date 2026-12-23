@@ -47,9 +47,24 @@ struct DetailsDocument {
     #[serde(default = "details_version")]
     schema_version: u32,
     #[serde(default)]
+    provenance: DetailsProvenance,
+    #[serde(default)]
     entries: HashMap<String, EntryDetails>,
     #[serde(default)]
     extra_entries: Vec<Entry>,
+}
+#[derive(Deserialize, Default)]
+struct DetailsProvenance {
+    #[serde(default)]
+    acquisition_coverage: AcquisitionCoverage,
+}
+#[derive(Deserialize, Default, Clone, Copy)]
+struct AcquisitionCoverage {
+    /// Only a details import that proves every acquisition source
+    /// was covered may hide entries for having no route. Absent or
+    /// incomplete coverage keeps no-route entries visible.
+    #[serde(default)]
+    complete: bool,
 }
 #[derive(Debug)]
 enum Node {
@@ -82,6 +97,7 @@ pub struct Encyclopedia {
     show_unused: bool,
     show_only_unused: bool,
     reachability: crate::reachability::Evidence,
+    acquisition_coverage: AcquisitionCoverage,
     audio: HashMap<String, Vec<crate::audio::Track>>,
     player: crate::audio::Player,
     last_query: String,
@@ -118,6 +134,7 @@ impl Encyclopedia {
             show_unused: false,
             show_only_unused: false,
             reachability: Default::default(),
+            acquisition_coverage: Default::default(),
             audio: HashMap::new(),
             player: Default::default(),
             last_query: String::new(),
@@ -189,6 +206,7 @@ impl Encyclopedia {
                 }
                 self.details_status = match load_details(&self.data_dir) {
                     Ok(Some(mut details)) => {
+                        self.acquisition_coverage = details.provenance.acquisition_coverage;
                         let mut ids: HashSet<String> = doc.entries.iter().map(|entry| entry.id.clone()).collect();
                         doc.entries.extend(details.extra_entries.drain(..).filter(|entry| ids.insert(entry.id.clone())));
                         for entry in &mut doc.entries {
@@ -222,7 +240,7 @@ impl Encyclopedia {
             .iter()
             .map(|entry| SearchText {
                 fields: search_fields(entry),
-                unused: entry_is_unused(entry, &self.reachability),
+                unused: entry_is_unused(entry, &self.reachability, self.acquisition_coverage),
                 reference: entry.id.starts_with("tech:"),
             })
             .collect();
@@ -314,7 +332,11 @@ impl Encyclopedia {
             self.last_query = query.clone();
         }
         if self.selected.is_some_and(|i| {
-            let unused = entry_is_unused(&self.entries[i], &self.reachability);
+            let unused = entry_is_unused(
+                &self.entries[i],
+                &self.reachability,
+                self.acquisition_coverage,
+            );
             if self.show_only_unused {
                 !unused
             } else {
@@ -697,7 +719,11 @@ fn dedupe_alias_details(entry: &mut Entry) {
 // crafting, field-guide or blueprint route. That distinguishes orphaned
 // resource prefabs from authored scene objects, creatures, fragments and
 // story entries that also have no world-entity identifier.
-fn entry_is_unused(entry: &Entry, evidence: &crate::reachability::Evidence) -> bool {
+fn entry_is_unused(
+    entry: &Entry,
+    evidence: &crate::reachability::Evidence,
+    coverage: AcquisitionCoverage,
+) -> bool {
     if entry.unused || entry.deprecated || entry.enabled == Some(false) {
         return true;
     }
@@ -736,22 +762,16 @@ fn entry_is_unused(entry: &Entry, evidence: &crate::reachability::Evidence) -> b
     {
         return true;
     }
-    // A PDA entry with an imported details record but no
-    // acquisition route at all (no scan, story, default, script
-    // grant or blueprint route recovered) and no TechType with a
-    // positive route is a definition with no verified unlock
-    // path. That is classification by absence, so it requires
-    // complete coherent reachability evidence; with incomplete
-    // evidence the entry stays visible.
-    if entry.details.present
-        && entry.details.acquisition.is_empty()
-        && evidence.is_complete()
-        && entry
-            .details
-            .techtypes
-            .iter()
-            .all(|tech| !evidence.has_positive_route(tech))
-    {
+    // No acquisition route in the details record is not proof that
+    // a PDA entry is unobtainable. The details importer recovers
+    // scanner, default, TechType, event and literal script grants,
+    // but not every authored PDA pickup or terminal download: a
+    // real-data audit on 23 December 2026 found 95 such entries,
+    // most of them ordinary Degasi, Aurora and lifepod logs.
+    // Hiding by that absence would hide obtainable entries, so
+    // no-route PDA entries stay visible until the details import
+    // proves acquisition coverage complete.
+    if coverage.complete && entry.details.present && entry.details.acquisition.is_empty() {
         return true;
     }
     !entry.details.acquisition.is_empty()
@@ -1845,7 +1865,8 @@ mod tests {
                     let b = app.search_results(query);
                     assert!(std::sync::Arc::ptr_eq(&a, &b));
                     for (i, e) in app.entries.iter().enumerate() {
-                        let entry_unused = entry_is_unused(e, &app.reachability);
+                        let entry_unused =
+                            entry_is_unused(e, &app.reachability, AcquisitionCoverage::default());
                         let unused_visible = if only_unused {
                             entry_unused
                         } else {
@@ -1863,21 +1884,49 @@ mod tests {
         let evidence = crate::reachability::Evidence::default();
         let mut valid = entry("Valid", &["Technical"]);
         valid.body = "The transmission was corrupted, but some data remains.".into();
-        assert!(!entry_is_unused(&valid, &evidence));
+        assert!(!entry_is_unused(
+            &valid,
+            &evidence,
+            AcquisitionCoverage::default()
+        ));
         let mut placeholder = entry("Placeholder", &["Technical"]);
         placeholder.body = "<b>CORRUPTED</b>".into();
-        assert!(entry_is_unused(&placeholder, &evidence));
+        assert!(entry_is_unused(
+            &placeholder,
+            &evidence,
+            AcquisitionCoverage::default()
+        ));
         placeholder.body = "CORRUPTED - Info moved to display case".into();
-        assert!(entry_is_unused(&placeholder, &evidence));
+        assert!(entry_is_unused(
+            &placeholder,
+            &evidence,
+            AcquisitionCoverage::default()
+        ));
         placeholder.body = "CORRUPTED data was recovered from the terminal.".into();
-        assert!(!entry_is_unused(&placeholder, &evidence));
+        assert!(!entry_is_unused(
+            &placeholder,
+            &evidence,
+            AcquisitionCoverage::default()
+        ));
         let mut removed = entry("Removed", &[]);
         removed.title = "REMOVED".into();
-        assert!(entry_is_unused(&removed, &evidence));
+        assert!(entry_is_unused(
+            &removed,
+            &evidence,
+            AcquisitionCoverage::default()
+        ));
         valid.deprecated = true;
-        assert!(entry_is_unused(&valid, &evidence));
+        assert!(entry_is_unused(
+            &valid,
+            &evidence,
+            AcquisitionCoverage::default()
+        ));
         valid.id = "tech:DebugThing".into();
-        assert!(entry_is_unused(&valid, &evidence));
+        assert!(entry_is_unused(
+            &valid,
+            &evidence,
+            AcquisitionCoverage::default()
+        ));
 
         // Placeholder markers apply to tech: reference entries too;
         // they do not bypass classification by returning early.
@@ -1885,13 +1934,21 @@ mod tests {
         tech_placeholder.title = "REMOVED".into();
         let complete =
             crate::reachability::Evidence::complete_for_test(&["RemovedThing"], &[], &[], &[]);
-        assert!(entry_is_unused(&tech_placeholder, &complete));
+        assert!(entry_is_unused(
+            &tech_placeholder,
+            &complete,
+            AcquisitionCoverage::default()
+        ));
 
         // A legacy-only tech: entry stays visible when reachability
         // evidence is incomplete.
         let mut legacy = entry("tech:LegacyThing", &["Game Reference"]);
         legacy.title = "Legacy Thing".into();
-        assert!(!entry_is_unused(&legacy, &evidence));
+        assert!(!entry_is_unused(
+            &legacy,
+            &evidence,
+            AcquisitionCoverage::default()
+        ));
     }
     #[test]
     fn unused_filter_classifies_orphan_resources_without_hiding_authored_entries() {
@@ -1934,7 +1991,11 @@ mod tests {
             ),
         ] {
             assert!(
-                entry_is_unused(&scanner_entry(id, tech, components), &evidence),
+                entry_is_unused(
+                    &scanner_entry(id, tech, components),
+                    &evidence,
+                    AcquisitionCoverage::default()
+                ),
                 "{id}"
             );
         }
@@ -1964,7 +2025,11 @@ mod tests {
             ),
         ] {
             assert!(
-                !entry_is_unused(&scanner_entry(id, tech, components), &evidence),
+                !entry_is_unused(
+                    &scanner_entry(id, tech, components),
+                    &evidence,
+                    AcquisitionCoverage::default()
+                ),
                 "{id}"
             );
         }
@@ -1978,14 +2043,22 @@ mod tests {
             description: "Granted by a story goal.".into(),
             source: None,
         });
-        assert!(!entry_is_unused(&story, &evidence));
+        assert!(!entry_is_unused(
+            &story,
+            &evidence,
+            AcquisitionCoverage::default()
+        ));
     }
     #[test]
     fn static_body_is_placeholder_despite_scan_routes() {
         let evidence = crate::reachability::Evidence::default();
         let mut old = entry("OldEnzymes", &["Advanced Theories"]);
         old.body = "STATIC".into();
-        assert!(entry_is_unused(&old, &evidence));
+        assert!(entry_is_unused(
+            &old,
+            &evidence,
+            AcquisitionCoverage::default()
+        ));
 
         // Scanner records survive for creatures that cannot be
         // scanned, with one route per alias TechType; that is not
@@ -2006,7 +2079,11 @@ mod tests {
                 source: None,
             },
         ];
-        assert!(entry_is_unused(&emperor, &evidence));
+        assert!(entry_is_unused(
+            &emperor,
+            &evidence,
+            AcquisitionCoverage::default()
+        ));
 
         // A non-scanning route proves the entry is really granted.
         emperor.details.acquisition.push(Acquisition {
@@ -2014,7 +2091,11 @@ mod tests {
             description: "Granted by a story goal.".into(),
             source: None,
         });
-        assert!(!entry_is_unused(&emperor, &evidence));
+        assert!(!entry_is_unused(
+            &emperor,
+            &evidence,
+            AcquisitionCoverage::default()
+        ));
     }
     #[test]
     fn alias_techtypes_do_not_duplicate_routes_or_statistics() {
@@ -2060,33 +2141,34 @@ mod tests {
         assert_eq!(value.details.techtypes.len(), 2);
     }
     #[test]
-    fn pda_entry_without_any_acquisition_route_is_unused_on_complete_evidence() {
+    fn pda_entry_without_any_acquisition_route_stays_visible() {
         let complete =
             crate::reachability::Evidence::complete_for_test(&["PlacedThing"], &[], &[], &[]);
-        let incomplete = crate::reachability::Evidence::default();
-        // Real PDA body, imported details, but no scan, story,
-        // default, script or blueprint route recovered.
+        // Real PDA body and imported details, but no recovered
+        // route. Authored PDA pickups and terminal downloads are
+        // not recovered as acquisition routes yet, and ordinary
+        // obtainable logs look exactly like this in real data, so
+        // absence must not hide the entry even on complete
+        // reachability evidence.
         let mut orphan = entry("OrphanTheory", &["Advanced Theories"]);
         orphan.body = "A real-sounding theory entry.".into();
         orphan.details.present = true;
-        assert!(entry_is_unused(&orphan, &complete));
-        // Incomplete evidence never hides by absence.
-        assert!(!entry_is_unused(&orphan, &incomplete));
-        // No details record: acquisition is unknown, not empty.
+        assert!(!entry_is_unused(
+            &orphan,
+            &complete,
+            AcquisitionCoverage::default()
+        ));
+        assert!(entry_is_unused(
+            &orphan,
+            &complete,
+            AcquisitionCoverage { complete: true }
+        ));
         orphan.details.present = false;
-        assert!(!entry_is_unused(&orphan, &complete));
-        orphan.details.present = true;
-        // A TechType with a positive world route rescues it.
-        orphan.details.techtypes = vec!["PlacedThing".into()];
-        assert!(!entry_is_unused(&orphan, &complete));
-        // Any recovered acquisition route rescues it.
-        orphan.details.techtypes = vec![];
-        orphan.details.acquisition = vec![Acquisition {
-            method: "Story".into(),
-            description: "Granted by a story goal.".into(),
-            source: None,
-        }];
-        assert!(!entry_is_unused(&orphan, &complete));
+        assert!(!entry_is_unused(
+            &orphan,
+            &complete,
+            AcquisitionCoverage::default()
+        ));
     }
     #[test]
     fn obtained_status_checks_every_save_record_and_alias() {

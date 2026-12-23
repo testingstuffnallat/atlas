@@ -237,6 +237,7 @@ def build(
     tech_info=None,
     recipes=None,
     events=None,
+    overlay_sites=None,
 ):
     enum = {
         int(n): s
@@ -251,6 +252,8 @@ def build(
     info = read(tech_info, {})
     recipe_list = read(recipes, [])
     event_list = read(events, {"events": []})
+    site_list = read(overlay_sites, {"sites": []}).get("sites", [])
+    unresolved = []
     td = {
         enum.get(e["techType"], str(e["techType"])): e
         for e in jsonc(tech_data)["entries"]
@@ -259,14 +262,32 @@ def build(
         e["id"]: {"sections": [], "acquisition": [], "techtypes": []}
         for e in doc["entries"]
     }
+    def resolve_entry(key):
+        """Exact, then unique casefold, then unique last path segment."""
+        if key in entries:
+            return key
+        for candidate in (str(key).casefold(), str(key).replace("\\", "/").rsplit("/", 1)[-1].casefold()):
+            matches = [k for k in entries if k.casefold() == candidate or k.replace("\\", "/").rsplit("/", 1)[-1].casefold() == candidate]
+            if len(matches) == 1:
+                return matches[0]
+        unresolved.append(str(key))
+        return None
+
     tech_to_entries = collections.defaultdict(set)
+    enum_names = collections.defaultdict(list)
+    for name, number in re.findall(r"^\s*(\w+)\s*=\s*(\d+)", enum_path.read_text(encoding="utf-8-sig"), re.M):
+        enum_names[int(number)].append(name)
+    alias_names = {name for names in enum_names.values() for name in names}
     for key in entries:
-        if key in enum.values():
-            tech_to_entries[key].add(key)
+        segment = key.replace("\\", "/").rsplit("/", 1)[-1]
+        for name in (key, segment):
+            if name in alias_names:
+                tech_to_entries[name].add(key)
     for scan in scanner_records(pda_text):
-        key = json.loads(scan.get("encyclopedia", '""'))
+        raw_key = json.loads(scan.get("encyclopedia", '""'))
+        key = resolve_entry(raw_key) if raw_key else None
         tech = enum.get(int(scan["key"])) if "key" in scan else None
-        if key in entries and tech:
+        if key and tech:
             tech_to_entries[tech].add(key)
             seconds = float(scan.get("scanTime", 0))
             fragment = scan.get("isFragment") == "True"
@@ -285,17 +306,8 @@ def build(
             )
     # Default encyclopedia availability is explicitly serialized, independent of default blueprint ownership.
     for record in entries_from_dump(pda_text):
-        key = record["id"]
-        section = re.search(
-            r"string key = " + re.escape(json.dumps(key)) + r"\n(.*?)(?=\n\t{3}\[|\Z)",
-            pda_text,
-            re.S,
-        )
-        if (
-            section
-            and re.search(r"bool unlocked = True\b", section[1])
-            and key in entries
-        ):
+        key = resolve_entry(record["id"])
+        if record.get("unlocked") and key:
             entries[key]["acquisition"].append(
                 {
                     "method": "Default",
@@ -312,7 +324,10 @@ def build(
         | set(info.get("by_tech", {}))
         | set(recipe_by_tech)
         | set(routes)
+        | {u.get("tech") for e in event_list["events"] for u in e.get("blueprint_unlocks", [])}
+        | {s.get("properties", {}).get("TechType") for s in site_list if s.get("kind") == "DataBox"}
     )
+    all_tech.discard(None)
     # The spawner produces the mobile Warper; its controller is not an animal with its own creature statistics.
     if "Warper" in all_tech:
         tech_to_entries["WarperSpawner"].update(tech_to_entries["Warper"])
@@ -393,45 +408,77 @@ def build(
                 )
             pdata = prefabs.get("by_tech", {}).get(tech, {})
             entry["sections"].extend(pdata.get("sections", []))
-    localized_tech = {r["name"].casefold(): r["tech_type"] for r in recipe_list}
+    # Ambiguous localized names resolve to nothing rather than guessing.
+    localized_tech, ambiguous = {}, set()
+    for r in recipe_list:
+        name = r["name"].casefold()
+        if name in localized_tech and localized_tech[name] != r["tech_type"]:
+            ambiguous.add(name)
+        localized_tech.setdefault(name, r["tech_type"])
+    for name in ambiguous:
+        localized_tech.pop(name, None)
     for event in event_list["events"]:
+        description = event_acquisition_description(event)
+        for unlock in event.get("blueprint_unlocks", []):
+            tech, mode = unlock.get("tech"), unlock.get("mode")
+            for key in tech_to_entries.get(tech, []):
+                entries[key]["acquisition"].append({
+                    "method": (event.get("category", "Story") + " blueprint") if mode == 1 else "PDA blueprint listing",
+                    "description": description + ("" if mode == 1 else " Lists the blueprint in the PDA; does not unlock it."),
+                    "source": event.get("source", "events.json"),
+                })
         for effect in event.get("effects", []):
-            blueprint = re.fullmatch(
-                r"(?:Unlock blueprint|Make blueprint available): (.+)\.",
-                effect,
-            )
-            if blueprint:
-                tech = localized_tech.get(blueprint[1].casefold(), blueprint[1])
-                for key in tech_to_entries.get(tech, []):
-                    entries[key]["acquisition"].append(
-                        {
+            blueprint = re.fullmatch(r"(?:Unlock blueprint|Make blueprint available): (.+)\.", effect)
+            if blueprint and not event.get("blueprint_unlocks"):
+                tech = localized_tech.get(blueprint[1].casefold())
+                if tech:
+                    for key in tech_to_entries.get(tech, []):
+                        entries[key]["acquisition"].append({
                             "method": event.get("category", "Story") + " blueprint",
-                            "description": event["title"]
-                            + "; "
-                            + "; ".join(event.get("conditions", [])),
+                            "description": description,
                             "source": event.get("source", "events.json"),
-                        }
-                    )
-            match = re.fullmatch(r"Add encyclopedia entry (.+)\.", effect)
-            if match and match[1] in entries:
-                description = event_acquisition_description(event)
-                entries[match[1]]["acquisition"].append(
-                    {
-                        "method": event.get("category", "Story"),
+                        })
+            match = re.fullmatch(r"Add (?:the )?PDA log entry (.+)\.|Add encyclopedia entry (.+)\.", effect)
+            if match:
+                key = resolve_entry(match[1] or match[2])
+                if key:
+                    entries[key]["acquisition"].append({
+                        "method": "Authored PDA / terminal" if "PDA log" in effect else event.get("category", "Story"),
                         "description": description,
                         "source": event.get("source", "events.json"),
-                    }
-                )
+                    })
+    # Authored placements recovered by the overlay extractor: databox
+    # blueprint sites and PDA pickups naming their story log key.
+    databox_counts = collections.Counter()
+    for site in site_list:
+        props = site.get("properties", {}) if isinstance(site, dict) else {}
+        if site.get("kind") == "DataBox" and props.get("TechType"):
+            databox_counts[props["TechType"]] += 1
+        if site.get("kind") == "PDA" and props.get("Story log key"):
+            key = resolve_entry(props["Story log key"])
+            if key:
+                entries[key]["acquisition"].append({
+                    "method": "Authored PDA / terminal",
+                    "description": "Pick up the authored PDA at " + str(site.get("name", "a recorded site")) + ".",
+                    "source": "overlay-sites.json",
+                })
+    for tech, count in databox_counts.items():
+        for key in tech_to_entries.get(tech, []):
+            entries[key]["acquisition"].append({
+                "method": "Databox",
+                "description": f"Open a databox ({count} recorded site{'s' if count != 1 else ''}); a databox only spawns while this blueprint is unknown.",
+                "source": "overlay-sites.json / DataboxSpawner",
+            })
     # Literal script grants are discovered by Cecil, with their declaring method and IL location.
-    for grant in read(code_dir / "encyclopedia-code.json", {}).get("grants", []):
-        if grant["entry"] in entries:
-            entries[grant["entry"]]["acquisition"].append(
-                {
-                    "method": "Game script",
-                    "description": grant["method"],
-                    "source": grant["source"],
-                }
-            )
+    code_grants = read(code_dir / "encyclopedia-code.json", {}).get("grants", [])
+    for grant in code_grants:
+        key = resolve_entry(grant["entry"])
+        if key:
+            entries[key]["acquisition"].append({
+                "method": "Game script",
+                "description": grant["method"],
+                "source": grant["source"],
+            })
     properties = warper_properties(prefabs, code_dir)
     for key in tech_to_entries.get("Warper", set()) | tech_to_entries.get(
         "WarperSpawner", set()
@@ -470,6 +517,14 @@ def build(
         "provenance": {
             "method": "Selected game PDAData, TechData, EntTechData-prefab mapping, serialized prefab defaults, local decompilation and story goals.",
             "coverage": "Serialized defaults and discovered code rules are not a complete runtime simulation. Missing values or unlock routes are not guessed.",
+            "acquisition_coverage": {
+                "complete": False,
+                "reason": "Authored PDA/terminal, databox, event, scanner, default, analysis, compound and literal script grants are joined, but placement, dynamic script grants and runtime conditions are not yet proven complete; no-route entries must stay visible.",
+                "events": len(event_list["events"]),
+                "overlay_sites": len(site_list),
+                "code_grants": len(code_grants),
+                "unresolved_keys": sorted(set(unresolved)),
+            },
         },
     }
 
@@ -709,7 +764,7 @@ def main():
         "output",
     ]:
         p.add_argument("--" + name, type=Path, required=True)
-    for name in ["metadata", "tech-info", "recipes", "events"]:
+    for name in ["metadata", "tech-info", "recipes", "events", "overlay-sites"]:
         p.add_argument("--" + name, type=Path)
     a = p.parse_args()
     status("Joining Encyclopedia statistics and unlock conditions", 0.05)
@@ -724,6 +779,7 @@ def main():
         a.tech_info,
         a.recipes,
         a.events,
+        a.overlay_sites,
     )
     status("Writing Encyclopedia reference data", 0.95)
     a.output.write_text(

@@ -158,7 +158,9 @@ class EventsTests(unittest.TestCase):
                 "\tStoryGoal disableOnGoal\n"
                 '\t\tstring key = "Test_Radio2"\n'
                 "\tStoryGoal triggerIfTrue\n"
-                '\t\tstring key = "Call_Test2"\n',
+                '\t\tstring key = "Call_Test2"\n'
+                "\tStoryGoal onUseGoal\n"
+                '\t\tstring key = "RealLog"\n',
                 encoding="utf-8",
             )
             language = root / "english.json"
@@ -217,6 +219,9 @@ class EventsTests(unittest.TestCase):
                 events["Test_Radio1"]["conditions"][0],
             )
             self.assertNotIn("routes", events["Test_Radio1"])
+            # Non-placeholder authored triggers publish a route too.
+            self.assertIn("Add the PDA log entry RealLog.", events["RealLog"]["effects"])
+            self.assertTrue(any("onUseGoal" in c for c in events["RealLog"]["conditions"]))
             self.assertNotIn("Test_Radio2", events)
             self.assertTrue(events["Deprecated_Log"]["placeholder"])
             self.assertEqual(

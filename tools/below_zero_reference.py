@@ -366,8 +366,6 @@ def extract_events(dump, pda, language, tech_enum, output):
         prefab-scan by the importer and scanned here; see
         docs/TARGETED_RULES.md.
         """
-        if not placeholder_keys:
-            return
         scan_rows = list(rows)
         prefab_scan = dump / "prefab-scan"
         if prefab_scan.is_dir():
@@ -401,6 +399,10 @@ def extract_events(dump, pda, language, tech_enum, output):
                         if match:
                             references.append((json.loads(match[1]), block[2]))
                             break
+                if component == "StoryHandTarget":
+                    hand = re.match(r'^\t+string key = ("(?:\\.|[^"\\])*")\s*$', line)
+                    if hand:
+                        references.append((json.loads(hand[1]), "key"))
                 custom = re.match(
                     r'^\t+string (\w*[Cc]ustomGoal\w*) = ("(?:\\.|[^"\\])*")\s*$',
                     line,
@@ -408,15 +410,13 @@ def extract_events(dump, pda, language, tech_enum, output):
                 if custom:
                     references.append((json.loads(custom[2]), custom[1]))
             for key, field_name in references:
-                if key not in placeholder_keys:
-                    continue
                 event = record(key)
                 condition = (
-                    "Referenced by serialized "
+                    "Authored interaction: serialized "
                     + component
                     + " field "
                     + field_name
-                    + ", trigger evidence in the imported story dumps."
+                    + " triggers this entry."
                 )
                 if condition not in event["conditions"]:
                     event["conditions"].append(condition)
@@ -424,6 +424,9 @@ def extract_events(dump, pda, language, tech_enum, output):
                     "Current story data; alternative routes are "
                     "evaluated separately."
                 )
+                effect = "Add PDA log entry " + key + "."
+                if effect not in event["effects"]:
+                    event["effects"].append(effect)
                 event["source"] = component + " @" + str(row["ident"])
 
     serialized_placeholder_references()

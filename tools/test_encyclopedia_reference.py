@@ -11,6 +11,7 @@ from extract_encyclopedia_details import (
     warper_properties,
     update_warper_info,
     event_acquisition_description,
+    build as build_details,
 )
 from extract_encyclopedia_prefabs import (
     prefab_root,
@@ -37,6 +38,45 @@ class ReferenceTests(unittest.TestCase):
             "Serialized story condition: All prerequisite story goals "
             "completed: One, Two. Then schedule after 10 game-time seconds.",
         )
+
+    def test_details_join_log_databox_and_structured_unlock_routes(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            (root / "encyclopedia.json").write_text(json.dumps({"entries": [
+                {"id": "SyntheticLog", "title": "Log", "category": [], "body": "x"},
+                {"id": "Suit", "title": "Suit", "category": [], "body": "x"},
+            ]}))
+            (root / "pda.txt").write_text(
+                "List`1 encyclopedia\n\t\tint size = 2\n"
+                "\t\t\t[0]\n\t\t\t\tstring key = \"SyntheticLog\"\n\t\t\t\tstring path = \"Logs\"\n\t\t\t\tSInt32 kind = 0\n\t\t\t\tbool unlocked = False\n\t\t\t\tPPtr<Texture2D> image\n\t\t\t\t\tint m_FileID = 0\n\t\t\t\t\tSInt64 m_PathID = 0\n"
+                "\t\t\t[1]\n\t\t\t\tstring key = \"Suit\"\n\t\t\t\tstring path = \"Blueprints\"\n\t\t\t\tSInt32 kind = 0\n\t\t\t\tbool unlocked = True\n\t\t\t\tPPtr<Texture2D> image\n\t\t\t\t\tint m_FileID = 0\n\t\t\t\t\tSInt64 m_PathID = 0\n"
+                "\tList`1 scanner\n\t\tint size = 0\n"
+            )
+            (root / "TechType.cs").write_text("Suit = 7\nSuitAlias = 7\n")
+            (root / "tech.json").write_text('{"entries": []}')
+            (root / "events.json").write_text(json.dumps({"events": [
+                {"id": "SyntheticLog", "title": "Log", "category": "Story",
+                 "conditions": ["Authored interaction"], "source": "prefab",
+                 "effects": ["Add the PDA log entry SyntheticLog."]},
+                {"id": "goal", "title": "Goal", "category": "Story",
+                 "conditions": [], "source": "table", "effects": [],
+                 "blueprint_unlocks": [{"tech": "Suit", "mode": 0}]},
+            ]}))
+            (root / "sites.json").write_text(json.dumps({"sites": [
+                {"kind": "DataBox", "name": "Box", "properties": {"TechType": "Suit"}},
+                {"kind": "PDA", "name": "PDA", "properties": {"Story log key": "SyntheticLog"}},
+            ]}))
+            doc = build_details(root / "encyclopedia.json", root / "pda.txt",
+                                root / "TechType.cs", root / "tech.json", None,
+                                root, events=root / "events.json",
+                                overlay_sites=root / "sites.json")
+            log_methods = [r["method"] for r in doc["entries"]["SyntheticLog"]["acquisition"]]
+            suit_methods = [r["method"] for r in doc["entries"]["Suit"]["acquisition"]]
+            self.assertIn("Authored PDA / terminal", log_methods)
+            self.assertIn("Databox", suit_methods)
+            self.assertIn("PDA blueprint listing", suit_methods)
+            self.assertIn("Default", suit_methods)
+            self.assertFalse(doc["provenance"]["acquisition_coverage"]["complete"])
 
     def test_pointer_ids_are_not_statistics(self):
         rows = component_rows(

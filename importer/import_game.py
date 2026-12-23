@@ -60,8 +60,8 @@ REQUIRED_FILES = [
 # in docs/TARGETED_RULES.md. It is bounded and cached through the
 # asset export cache; exceeding the cap fails loudly rather than
 # silently scanning a subset.
-TARGETED_STORY_PREFAB = re.compile(r"(terminal|teleporter|story|goal)", re.I)
-TARGETED_STORY_PREFAB_CAP = 256
+TARGETED_STORY_PREFAB = re.compile(r"(terminal|teleporter|story|goal|pda|databox|download)", re.I)
+TARGETED_STORY_PREFAB_CAP = 512
 
 
 def targeted_story_prefab_bundles(bundles):
@@ -1216,6 +1216,7 @@ _STAGE_SPECS = {
             ("data", "tech-info.json"),
             ("data", "recipes.json"),
             ("data", "events.json"),
+            ("data", "overlay-sites.json"),
         ],
     },
     "planning": {
@@ -3568,6 +3569,8 @@ class Importer:
             self.build / "data/recipes.json",
             "--events",
             self.build / "data/events.json",
+            "--overlay-sites",
+            self.build / "data/overlay-sites.json",
             "--output",
             self.build / "data/encyclopedia-details.json",
         )
@@ -3598,6 +3601,7 @@ class Importer:
             "tech-info.json",
             "recipes.json",
             "events.json",
+            "overlay-sites.json",
         ),
         "planning": ("overlay-sites.json", "events.json"),
         "field-guide": (

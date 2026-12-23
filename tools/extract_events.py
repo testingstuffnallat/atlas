@@ -254,7 +254,7 @@ def extract(dump, pda, language, tech_enum, code, output):
         record(key)
 
     def serialized_placeholder_references():
-        """Publish placeholders referenced by dumps already in the import.
+        """Publish authored triggers referenced by dumps already in the import.
 
         Scans the MonoBehaviour dumps handed to this extractor for
         StoryGoal trigger fields and custom-goal string fields naming
@@ -265,8 +265,6 @@ def extract(dump, pda, language, tech_enum, code, output):
         story and goal stems) are dumped into prefab-scan by the
         importer and scanned here; see docs/TARGETED_RULES.md.
         """
-        if not placeholder_keys:
-            return
         handled = (
             "PDAData",
             "BiomeGoalData",
@@ -297,6 +295,10 @@ def extract(dump, pda, language, tech_enum, code, output):
                         if match:
                             references.append((json.loads(match[1]), block[2]))
                             break
+                if component == "StoryHandTarget":
+                    hand = re.match(r'^\t+string key = ("(?:\\.|[^"\\])*")\s*$', line)
+                    if hand:
+                        references.append((json.loads(hand[1]), "key"))
                 custom = re.match(
                     r'^\t+string (\w*[Cc]ustomGoal\w*) = ("(?:\\.|[^"\\])*")\s*$',
                     line,
@@ -304,18 +306,21 @@ def extract(dump, pda, language, tech_enum, code, output):
                 if custom:
                     references.append((json.loads(custom[2]), custom[1]))
             for key, field_name in references:
-                if key not in placeholder_keys:
-                    continue
                 event = record(key)
                 condition = (
-                    "Referenced by serialized "
+                    "Authored interaction: serialized "
                     + component
                     + " field "
                     + field_name
-                    + ", trigger evidence in the imported story dumps."
+                    + " in "
+                    + path.parent.name
+                    + " triggers this entry."
                 )
                 if condition not in event["conditions"]:
                     event["conditions"].append(condition)
+                effect = "Add the PDA log entry " + key + "."
+                if effect not in event["effects"]:
+                    event["effects"].append(effect)
                 sources.setdefault(key, set()).add(path.name)
 
     serialized_placeholder_references()

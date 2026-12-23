@@ -167,11 +167,20 @@ code.
   only a non-scanning acquisition route (story, default, script
   grant) proves such an entry is really obtainable. Alias
   TechTypes pointing at one entry do not duplicate its scan
-  routes or item statistics in the detail view. A PDA entry whose
-  imported details record recovered no acquisition route at all
-  and whose TechTypes have no positive route is likewise unused,
-  but only under complete coherent evidence; incomplete evidence
-  or a missing details record leaves it visible.
+  routes or item statistics in the detail view. Encyclopedia
+  acquisition joins scanner, default, analysis, compound,
+  structured event blueprint unlocks (mode 0 labelled as a PDA
+  listing, never an unlock), authored PDA/terminal story-goal
+  triggers from the targeted prefab scan, overlay PDA pickups
+  and databox sites, and literal script grants. A PDA entry
+  whose imported details record recovered no acquisition route
+  is classified unused by that absence only when the details
+  provenance proves acquisition coverage complete. Current
+  imports report coverage incomplete (placement, dynamic script
+  grants and runtime conditions are not proven), so no-route
+  entries stay visible: a real-data audit on 23 December 2026
+  found 95 no-route entries, most of them ordinary obtainable
+  logs, before the authored PDA/terminal and databox joins.
 - Why: a scanner record and prefab can survive after the object stops
   being placed or spawned. Absence from world entities alone is not
   enough, because authored scene objects, creatures, fragments and

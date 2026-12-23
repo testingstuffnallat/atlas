@@ -43,6 +43,7 @@ def entries_from_dump(text):
                 image_file=int(image[1]),
                 image_id=int(image[2]),
                 kind=int(re.search(r"SInt32 kind = (\d+)", block)[1]),
+                unlocked=bool(re.search(r"bool unlocked = True\b", block)),
             )
         )
     if len(entries) != expected:
