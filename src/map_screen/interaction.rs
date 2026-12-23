@@ -16,16 +16,13 @@ pub(crate) fn derive_map_layer(
         MapLayer::from_index(biome_step.index().clamp(1, 5)).unwrap_or(MapLayer::Surface)
     }
 }
-/// Footer height below the 2D map: counts row (with its Export
-/// button) plus detail-tile and terrain-texture status lines, in
-/// every toggle state. Derived from the current text size so the
-/// lines are neither clipped at large text nor waste space at
-/// small text; constant for a given text size, so toggling terrain
-/// textures or LOD never shrinks or shifts the map viewport.
-fn map_status_reserve(ui: &egui::Ui) -> f32 {
-    let body = ui.text_style_height(&egui::TextStyle::Body);
-    let small = ui.text_style_height(&egui::TextStyle::Small);
-    crate::ui_polish::row_height(ui).max(small) + body * 2.0 + ui.spacing().item_spacing.y * 3.0
+/// Footer height below the 2D map: exactly the one shared bottom
+/// bar row (Fit Map, centred counter, Export Map PNG) plus the
+/// spacing above it. Detail-tile and terrain-texture status lines
+/// overlay the map only while they have something to say, instead
+/// of reserving two permanently blank lines under it.
+fn map_bottom_reserve(ui: &egui::Ui) -> f32 {
+    crate::ui_polish::map_bottom_bar_height(ui) + ui.spacing().item_spacing.y
 }
 
 impl Atlas {
@@ -302,7 +299,6 @@ impl Atlas {
                                         } else {
                                             self.maps[MapLayer::SmallCaves.index()] = view;
                                         }
-                                        self.refresh_biome_filter(ctx);
                                     }
                                 } else {
                                     // Surface includes land. The slider is
@@ -356,7 +352,6 @@ impl Atlas {
                                             &self.batches,
                                             self.cave_height,
                                         );
-                                        self.refresh_biome_filter(ctx);
                                         self.min_y = self.cave_height - 20.0;
                                         self.max_y = self.cave_height + 20.0;
                                         self.reset_map_selection();
@@ -385,13 +380,6 @@ impl Atlas {
                                     let terrain = ui.add_enabled(available, egui::Checkbox::new(&mut self.terrain_colours, "Terrain Textures"));
                                     toggles_changed |= terrain.changed();
                                     if available { terrain.on_hover_text("Show the game's ground textures in both maps."); } else { terrain.on_disabled_hover_text("Import Terrain textures in Import data."); }
-                                    let mut smooth_edges = self.smooth_edges;
-                                    if ui.checkbox(&mut smooth_edges, "Smooth Edges")
-                                        .on_hover_text("Smooth crater, world and biome edges instead of showing raster stair-steps. Also smooths the Trim Map Edge cut.")
-                                        .changed()
-                                    {
-                                        self.set_smooth_edges(ctx, smooth_edges);
-                                    }
                                     ui.checkbox(&mut self.trim_map_edge, "Trim Map Edge")
                                         .on_hover_text("Cut off terrain texture and mesh outside the world, crater or void edge.");
                                     toggles_changed |= ui.checkbox(&mut self.terrain_lod, "Terrain LOD")
@@ -956,10 +944,7 @@ impl Atlas {
         }
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.scope(|ui| {
-                // Reserve room for every status line below the map, not
-                // just the counts row: detail-tile and terrain-texture
-                // lines used to fall below the panel and never show.
-                let status_reserve = map_status_reserve(ui);
+                let status_reserve = map_bottom_reserve(ui);
                 let map_size = ui.available_size() - Vec2::new(0.0, status_reserve);
                 let (response, painter) = ui.allocate_painter(
                     Vec2::new(map_size.x.max(0.0), map_size.y.max(0.0)),
@@ -1071,7 +1056,7 @@ impl Atlas {
                         painter.line_segment(
                             [a, b],
                             Stroke::new(
-                                maps::BIOME_BORDER_WIDTH,
+                                maps::biome_border_width(self.zoom),
                                 Color32::from_rgba_unmultiplied(
                                     248,
                                     197,
@@ -1472,7 +1457,10 @@ impl Atlas {
                                     screen(p[0], p[1])
                                 },
                             ],
-                            Stroke::new(maps::CRATER_OUTLINE_WIDTH, crate::ui_polish::GOLD()),
+                            Stroke::new(
+                                maps::crater_outline_width(self.zoom),
+                                crate::ui_polish::GOLD(),
+                            ),
                         );
                     }
                 }
@@ -1630,40 +1618,55 @@ impl Atlas {
                         String::new()
                     }
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if let Some((viewer, _)) = terrain_view.as_mut()
-                        && ui.button("Export Map PNG").clicked()
-                    {
-                        viewer.request_export(self);
-                    }
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        let status = self.status.clone();
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(&status)
-                                    .small()
-                                    .color(crate::ui_polish::MUTED()),
-                            )
-                            .truncate()
-                            .halign(egui::Align::Min),
-                        )
-                        .on_hover_text(status);
-                    });
-                });
+                // Conditional detail/terrain status overlays the map
+                // just above the footer, so the footer itself stays
+                // one row high in every toggle state.
+                let mut status_lines = Vec::new();
                 if (!self.terrain_lod || self.terrain_colours)
                     && let Some((viewer, _)) = terrain_view.as_ref()
                     && !viewer.detail_status().is_empty()
                 {
-                    let status = viewer.detail_status();
-                    ui.add(egui::Label::new(egui::RichText::new(status).weak()).truncate())
-                        .on_hover_text(status);
+                    status_lines.push(viewer.detail_status().to_owned());
                 }
                 if self.terrain_colours
                     && let Some((viewer, _)) = terrain_view.as_ref()
                     && let Some(status) = viewer.terrain_texture_status()
                 {
-                    ui.add(egui::Label::new(egui::RichText::new(&status).weak()).truncate())
-                        .on_hover_text(status);
+                    status_lines.push(status);
+                }
+                let mut caption_bottom = rect.bottom() - 10.0;
+                for line in status_lines.iter().rev() {
+                    let painted = crate::ui_polish::map_caption_wrapped(
+                        &painter,
+                        egui::pos2(rect.center().x, caption_bottom),
+                        egui::Align2::CENTER_BOTTOM,
+                        line,
+                        egui::TextStyle::Small.resolve(ui.style()),
+                        (rect.width() - 24.0).clamp(40.0, 720.0),
+                    );
+                    caption_bottom = painted.top() - 6.0;
+                }
+                let counter = self.status.clone();
+                let counter_hover = if status_lines.is_empty() {
+                    counter.clone()
+                } else {
+                    format!("{counter}\n{}", status_lines.join("\n"))
+                };
+                let (fit_clicked, export_clicked) = crate::ui_polish::map_bottom_bar(
+                    ui,
+                    &counter,
+                    &counter_hover,
+                    terrain_view.is_some(),
+                );
+                if fit_clicked {
+                    self.center = [0.0, 0.0];
+                    self.zoom = 1.0;
+                    if let Some((viewer, _)) = terrain_view.as_mut() {
+                        viewer.reset();
+                    }
+                }
+                if export_clicked && let Some((viewer, _)) = terrain_view.as_mut() {
+                    viewer.request_export(self);
                 }
             });
         });
@@ -2039,7 +2042,7 @@ impl Atlas {
 
 #[cfg(test)]
 mod tests {
-    use super::{derive_map_layer, map_status_reserve};
+    use super::{derive_map_layer, map_bottom_reserve};
     use crate::MapLayer;
     use eframe::egui;
 
@@ -2080,14 +2083,14 @@ mod tests {
         );
     }
     #[test]
-    fn map_status_reserve_scales_with_text_size() {
+    fn map_bottom_reserve_is_one_row_and_scales_with_text_size() {
         let reserve_at = |text_size: f32| {
             let ctx = egui::Context::default();
             crate::apply_atlas_theme(&ctx, text_size);
             let mut reserve = 0.0;
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    reserve = map_status_reserve(ui);
+                    reserve = map_bottom_reserve(ui);
                 });
             });
             reserve
@@ -2095,8 +2098,8 @@ mod tests {
         let small = reserve_at(14.0);
         let large = reserve_at(26.0);
         assert!(large > small, "{small} -> {large}");
-        // Three status lines plus spacing at the largest text size
-        // need far more than the old fixed 68px reserve.
-        assert!(large > 68.0, "{large}");
+        // One button row plus spacing only: far less than the old
+        // three-line reserve, even at the largest text size.
+        assert!(large < 68.0, "{large}");
     }
 }

@@ -353,9 +353,9 @@ code.
   world. That label alone does not mask imported terrain. Desktop
   and web depth rasters shade every finite imported height; only
   Trim Map Edge, off by default, applies the void mask as a cut.
-  Smooth Edges, on by default, interpolates that cut and biome
-  edges instead of showing raster stair-steps. The web map excludes
-  both toggles, so it follows the desktop Trim-off default. Depth
+  Biome borders, the crater/world outline and that cut follow exact
+  raster cell edges. The web map excludes the Trim toggle, so it
+  follows the desktop Trim-off default. Depth
   Void Exclusion controls only whether void heights enter the
   relief range, not whether finite void terrain is drawn.
 - Why: authored terrain mesh and height raster extend past the

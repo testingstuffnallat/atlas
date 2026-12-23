@@ -1,4 +1,4 @@
-//! Build terrain textures and smoothed biome boundaries from imported raster data.
+//! Build terrain textures and exact biome boundaries from imported raster data.
 use atlas_core::*;
 use eframe::egui::{self, Color32};
 use std::{
@@ -49,7 +49,6 @@ pub struct MapView {
     pub heights: Vec<f32>,
     pub biome: egui::TextureHandle,
     pub borders: Vec<[[f32; 2]; 2]>,
-    pub borders_smooth: Vec<[[f32; 2]; 2]>,
     pub depth: egui::TextureHandle,
     neutral: Option<egui::TextureHandle>,
     depth_params: DepthParams,
@@ -68,7 +67,6 @@ impl MapView {
             .saturating_add(
                 self.borders
                     .capacity()
-                    .saturating_add(self.borders_smooth.capacity())
                     .saturating_mul(std::mem::size_of::<[[f32; 2]; 2]>()),
             )
             .saturating_add(
@@ -84,31 +82,6 @@ impl MapView {
                     .as_ref()
                     .map_or(0, |_| self.heights.capacity().saturating_mul(4)),
             )
-    }
-    /// Re-upload the biome raster with linear (Smooth Edges) or
-    /// nearest filtering. Pixels are regenerated from the stored
-    /// regions, so no second copy of the raster is kept in memory.
-    pub fn set_biome_smooth(&mut self, ctx: &egui::Context, meta: &Metadata, smooth: bool) {
-        let mut pixels = Vec::with_capacity(self.regions.len());
-        for y in (0..meta.height).rev() {
-            for x in 0..meta.width {
-                let region = self.regions[y * meta.width + x];
-                pixels.push(if region == REGION_NONE {
-                    Color32::TRANSPARENT
-                } else {
-                    super::color(region as usize)
-                });
-            }
-        }
-        self.biome = ctx.load_texture(
-            "Biomes filtered",
-            egui::ColorImage::new([meta.width, meta.height], pixels),
-            if smooth {
-                egui::TextureOptions::LINEAR
-            } else {
-                egui::TextureOptions::NEAREST
-            },
-        );
     }
     // Allocate uncoloured terrain only when requested, avoiding another texture per layer at startup.
     /// Current depth texture, rerendering this view once if shared
@@ -380,13 +353,39 @@ fn prepare_datasets(
     Ok(prepared)
 }
 
-/// Shared 2D outline style. Biome borders use one alpha now that
+/// Shared outline style. Biome borders use one alpha now that
 /// contour generation emits each shared boundary once; 247/255
 /// preserves the near-opaque result desktop previously got by
 /// stroking the same segment twice at alpha 210.
-pub(crate) const BIOME_BORDER_WIDTH: f32 = 2.65;
+///
+/// Widths are screen points, not world metres. At fit-to-world
+/// zoom the exact staircase needs a heavier stroke to read as a
+/// continuous border instead of thin dashes; as the user zooms in
+/// it eases back so it does not cover the cells it outlines. The
+/// same zoom curve is used by desktop and web. 3D has no directly
+/// comparable map zoom, so it uses a constant width between the
+/// fit and close values. Export is a full-map image, so it uses
+/// the fit width scaled by the export sampling scale.
+pub(crate) const BIOME_BORDER_WIDTH_FIT: f32 = 3.6;
+pub(crate) const BIOME_BORDER_WIDTH_CLOSE: f32 = 2.9;
+pub(crate) const BIOME_BORDER_WIDTH_3D: f32 = 3.4;
 pub(crate) const BIOME_BORDER_ALPHA: u8 = 247;
-pub(crate) const CRATER_OUTLINE_WIDTH: f32 = 1.5;
+pub(crate) const CRATER_OUTLINE_WIDTH_FIT: f32 = 2.0;
+pub(crate) const CRATER_OUTLINE_WIDTH_CLOSE: f32 = 1.7;
+
+fn outline_width(zoom: f32, fit: f32, close: f32) -> f32 {
+    if !zoom.is_finite() || zoom <= 1.0 {
+        return fit;
+    }
+    let t = (zoom.ln() / 8.0_f32.ln()).clamp(0.0, 1.0);
+    fit + (close - fit) * t
+}
+pub(crate) fn biome_border_width(zoom: f32) -> f32 {
+    outline_width(zoom, BIOME_BORDER_WIDTH_FIT, BIOME_BORDER_WIDTH_CLOSE)
+}
+pub(crate) fn crater_outline_width(zoom: f32) -> f32 {
+    outline_width(zoom, CRATER_OUTLINE_WIDTH_FIT, CRATER_OUTLINE_WIDTH_CLOSE)
+}
 
 /// Exact region borders in raster coordinates.
 ///
@@ -403,354 +402,72 @@ pub(crate) const CRATER_OUTLINE_WIDTH: f32 = 1.5;
 /// at a multi-biome junction crossed the threshold at slightly
 /// different places and met with offsets, spurs and gaps, and the
 /// supposedly unsmoothed lines were already diagonal curves. Cell
-/// edges make unsmoothed borders the raster staircase itself and
+/// edges make borders the raster staircase itself and
 /// give every branch at a junction the same integer grid vertex.
-fn contours(regions: &[u16], w: usize, h: usize) -> Vec<[[f32; 2]; 2]> {
+pub(crate) fn border_segments(regions: &[u16], w: usize, h: usize) -> Vec<[[f32; 2]; 2]> {
     if w == 0 || h == 0 || regions.len() != w.saturating_mul(h) {
         return Vec::new();
     }
-    let mut result = Vec::new();
+    // Collect unit edges by the grid line they lie on, then merge
+    // contiguous collinear edges into one segment. The geometry is
+    // still exactly the raster staircase; merging only stops the
+    // renderer stroking thousands of one-cell segments separately,
+    // which read as thin dashes at fit-to-world zoom. A merged run
+    // may pass through a junction where another branch meets it;
+    // that branch still ends on the same grid vertex.
+    let mut vertical: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut horizontal: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for y in 0..h {
         for x in 0..w {
             let region = regions[y * w + x];
             if x + 1 < w && regions[y * w + x + 1] != region {
-                result.push([[(x + 1) as f32, y as f32], [(x + 1) as f32, (y + 1) as f32]]);
+                vertical.entry(x + 1).or_default().push(y);
             }
             if y + 1 < h && regions[(y + 1) * w + x] != region {
-                result.push([[x as f32, (y + 1) as f32], [(x + 1) as f32, (y + 1) as f32]]);
+                horizontal.entry(y + 1).or_default().push(x);
             }
+        }
+    }
+    let mut result = Vec::new();
+    for (x, mut starts) in vertical {
+        starts.sort_unstable();
+        let mut run_start = None;
+        let mut previous = None;
+        for y in starts {
+            match (run_start, previous) {
+                (Some(_), Some(prev)) if y == prev + 1 => {}
+                (Some(start), Some(prev)) => {
+                    result.push([[x as f32, start as f32], [x as f32, (prev + 1) as f32]]);
+                    run_start = Some(y);
+                }
+                _ => run_start = Some(y),
+            }
+            previous = Some(y);
+        }
+        if let (Some(start), Some(prev)) = (run_start, previous) {
+            result.push([[x as f32, start as f32], [x as f32, (prev + 1) as f32]]);
+        }
+    }
+    for (y, mut starts) in horizontal {
+        starts.sort_unstable();
+        let mut run_start = None;
+        let mut previous = None;
+        for x in starts {
+            match (run_start, previous) {
+                (Some(_), Some(prev)) if x == prev + 1 => {}
+                (Some(start), Some(prev)) => {
+                    result.push([[start as f32, y as f32], [(prev + 1) as f32, y as f32]]);
+                    run_start = Some(x);
+                }
+                _ => run_start = Some(x),
+            }
+            previous = Some(x);
+        }
+        if let (Some(start), Some(prev)) = (run_start, previous) {
+            result.push([[start as f32, y as f32], [(prev + 1) as f32, y as f32]]);
         }
     }
     result
-}
-
-/// Smoothed region-border segments in raster coordinates, using the
-/// same contour tracing and smoothing as the desktop map. The web
-/// map strokes these as vectors so border width stays constant in
-/// screen space at every zoom instead of shrinking with a baked
-/// raster when the whole world is fitted to the canvas.
-pub(crate) fn smooth_border_segments(regions: &[u16], w: usize, h: usize) -> Vec<[[f32; 2]; 2]> {
-    smooth_segments(&contours(regions, w, h))
-}
-
-/// Smooth raster contour stair-steps without moving junctions.
-///
-/// Segments form a graph. Vertices whose degree is not two are
-/// anchors: free endpoints, T-junctions, four-way junctions and
-/// any higher-degree meeting point. The graph is split into
-/// branches between anchors and each branch is simplified and
-/// corner-cut independently with both endpoints exact, so every
-/// branch still meets at the one shared junction point. A loop
-/// attached to a junction is an anchored branch whose two ends are
-/// that junction, not a free loop. Only a component where every
-/// vertex has degree two is smoothed as a closed loop.
-///
-/// Joining segments into one chain through a junction and then
-/// simplifying that chain moved the junction and separated the
-/// branches, which is the offset/spur artefact this replaces.
-/// Branches are therefore always traversed from an anchor first;
-/// only segments left over after every anchored branch has been
-/// claimed can belong to a pure degree-two cycle. Starting a
-/// branch at an arbitrary mid-branch segment and treating it as a
-/// cycle instead connected the far junction straight back to that
-/// arbitrary point, drawing random lines radiating from junctions
-/// across biome interiors.
-/// This is what Smooth Edges draws for biome borders and the
-/// crater/world outline instead of the raw per-cell segments.
-pub(crate) fn smooth_segments(segments: &[[[f32; 2]; 2]]) -> Vec<[[f32; 2]; 2]> {
-    use std::collections::HashMap;
-    let key = |p: [f32; 2]| {
-        [
-            (p[0] * 4096.0).round() as i64,
-            (p[1] * 4096.0).round() as i64,
-        ]
-    };
-    // Canonical point per vertex, so branches that share a vertex
-    // share the exact same coordinates even if an input endpoint
-    // differed by less than the quantisation step.
-    let mut vertices: HashMap<[i64; 2], [f32; 2]> = HashMap::new();
-    let mut adjacency: HashMap<[i64; 2], Vec<(usize, usize)>> = HashMap::new();
-    for (index, segment) in segments.iter().enumerate() {
-        if key(segment[0]) == key(segment[1]) {
-            continue;
-        }
-        for (end, point) in segment.iter().enumerate() {
-            vertices.entry(key(*point)).or_insert(*point);
-            adjacency.entry(key(*point)).or_default().push((index, end));
-        }
-    }
-    let anchor = |vertex: [i64; 2]| adjacency.get(&vertex).is_none_or(|ends| ends.len() != 2);
-    let mut used = vec![false; segments.len()];
-    let mut result = Vec::with_capacity(segments.len());
-    // Traverse one branch from `start`/`start_end`, claiming its
-    // segments. An open branch ends at the first anchor reached
-    // (which may be its own starting anchor, for an attached
-    // loop); a closed traversal ends when it returns to its start
-    // vertex without meeting an anchor.
-    let traverse = |used: &mut [bool], start: usize, start_end: usize, closed: bool| {
-        let start_vertex = key(segments[start][start_end]);
-        let mut points = vec![vertices[&start_vertex]];
-        let mut index = start;
-        let mut end = start_end;
-        loop {
-            used[index] = true;
-            let other_vertex = key(segments[index][1 - end]);
-            if closed && other_vertex == start_vertex {
-                break;
-            }
-            points.push(vertices[&other_vertex]);
-            if !closed && anchor(other_vertex) {
-                break;
-            }
-            // Degree-two vertex: continue along the one segment
-            // that is not the segment just traversed.
-            let Some(&(next, next_end)) = adjacency[&other_vertex]
-                .iter()
-                .find(|&&(candidate, _)| candidate != index && !used[candidate])
-            else {
-                break;
-            };
-            index = next;
-            end = next_end;
-        }
-        points
-    };
-    let emit = |result: &mut Vec<[[f32; 2]; 2]>, points: &[[f32; 2]], closed: bool| {
-        let smoothed = smooth_chain(points, closed);
-        let count = if closed {
-            smoothed.len()
-        } else {
-            smoothed.len().saturating_sub(1)
-        };
-        for i in 0..count {
-            result.push([smoothed[i], smoothed[(i + 1) % smoothed.len()]]);
-        }
-    };
-    // Phase one: every anchored branch, started at its anchor.
-    // Anchors are visited in sorted order so the output order is
-    // deterministic rather than hash iteration order.
-    let mut anchors: Vec<[i64; 2]> = adjacency
-        .keys()
-        .copied()
-        .filter(|vertex| anchor(*vertex))
-        .collect();
-    anchors.sort_unstable();
-    for vertex in anchors {
-        for (index, end) in adjacency[&vertex].clone() {
-            if used[index] {
-                continue;
-            }
-            let points = traverse(&mut used, index, end, false);
-            emit(&mut result, &points, false);
-        }
-    }
-    // Phase two: anything still unclaimed has no anchor anywhere
-    // in its component, so it is a pure degree-two cycle.
-    for start in 0..segments.len() {
-        if used[start] || key(segments[start][0]) == key(segments[start][1]) {
-            continue;
-        }
-        let points = traverse(&mut used, start, 0, true);
-        emit(&mut result, &points, true);
-    }
-    result
-}
-
-/// Smooth one branch, staying close to the raw raster boundary.
-///
-/// All distances are in raster cells, so the deviation bound
-/// scales with the import's cell size. Three bounds keep the
-/// result honest:
-///
-/// - Simplification uses point-to-segment distance (not distance
-///   to the infinite line, which let points beyond a chord's ends
-///   pass as "close") with a tolerance just over the 0.71-cell
-///   deviation of a diagonal staircase, and no simplified chord
-///   may exceed twelve cells, so a long winding branch keeps
-///   vertices along its length instead of collapsing to a few
-///   long chords.
-/// - The simplified chain is densified to segments of at most two
-///   cells before Chaikin corner cutting, and each cut is capped
-///   at 0.6 cells from its corner. Uncapped Chaikin cuts a quarter
-///   of each adjoining segment, so on a long simplified segment
-///   it rounded corners tens of cells away from the boundary.
-/// - A final light simplification removes the near-collinear
-///   points densifying created, with a 0.08-cell tolerance and a
-///   six-cell maximum chord, so no drawn segment is a long chord
-///   and the total deviation from the raw boundary stays under
-///   about a cell.
-///
-/// Open endpoints are exact throughout, so branches keep meeting
-/// at their shared junction point.
-fn smooth_chain(points: &[[f32; 2]], closed: bool) -> Vec<[f32; 2]> {
-    if points.len() < 3 {
-        return points.to_vec();
-    }
-    const TOLERANCE: f32 = 0.75;
-    const MAX_CHORD: f32 = 12.0;
-    let simplified = simplify_maybe_closed(points, closed, TOLERANCE, MAX_CHORD);
-    let densified = densify_chain(&simplified, closed, 2.0);
-    // Chaikin corner cutting, twice, with the cut distance capped
-    // so rounding stays local to each corner.
-    const MAX_CUT: f32 = 0.6;
-    let mut current = densified;
-    for _ in 0..2 {
-        if current.len() < 3 {
-            break;
-        }
-        let mut next = Vec::with_capacity(current.len() * 2);
-        if !closed {
-            next.push(current[0]);
-        }
-        let count = if closed {
-            current.len()
-        } else {
-            current.len() - 1
-        };
-        for i in 0..count {
-            let a = current[i];
-            let b = current[(i + 1) % current.len()];
-            let length = distance_sq(a, b).sqrt();
-            if length == 0.0 {
-                continue;
-            }
-            let t = (0.25 * length).min(MAX_CUT) / length;
-            next.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
-            next.push([b[0] - (b[0] - a[0]) * t, b[1] - (b[1] - a[1]) * t]);
-        }
-        if !closed {
-            next.push(*current.last().unwrap());
-        }
-        current = next;
-    }
-    simplify_maybe_closed(&current, closed, 0.08, 6.0)
-}
-
-/// Simplify a chain, splitting a closed loop at the point
-/// farthest from the first so both arcs simplify with exact
-/// shared endpoints.
-fn simplify_maybe_closed(
-    points: &[[f32; 2]],
-    closed: bool,
-    tolerance: f32,
-    max_chord: f32,
-) -> Vec<[f32; 2]> {
-    if !closed || points.len() < 4 {
-        return simplify_chain(points, tolerance, max_chord);
-    }
-    let farthest = (1..points.len())
-        .max_by(|&a, &b| {
-            distance_sq(points[a], points[0]).total_cmp(&distance_sq(points[b], points[0]))
-        })
-        .unwrap_or(0);
-    if farthest == 0 {
-        return points.to_vec();
-    }
-    let mut first: Vec<_> = points[..=farthest].to_vec();
-    let mut second: Vec<_> = points[farthest..].to_vec();
-    second.push(points[0]);
-    first = simplify_chain(&first, tolerance, max_chord);
-    second = simplify_chain(&second, tolerance, max_chord);
-    first.pop();
-    second.pop();
-    first.extend(second);
-    first
-}
-
-/// Insert points so no segment exceeds `max_length` cells.
-fn densify_chain(points: &[[f32; 2]], closed: bool, max_length: f32) -> Vec<[f32; 2]> {
-    if points.len() < 2 {
-        return points.to_vec();
-    }
-    let mut result = Vec::with_capacity(points.len());
-    let count = if closed {
-        points.len()
-    } else {
-        points.len() - 1
-    };
-    for i in 0..count {
-        let a = points[i];
-        let b = points[(i + 1) % points.len()];
-        result.push(a);
-        let length = distance_sq(a, b).sqrt();
-        let steps = (length / max_length).floor() as usize;
-        for step in 1..=steps {
-            let t = step as f32 / (steps + 1) as f32;
-            result.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
-        }
-    }
-    if !closed {
-        result.push(*points.last().unwrap());
-    }
-    result
-}
-
-fn distance_sq(a: [f32; 2], b: [f32; 2]) -> f32 {
-    (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)
-}
-
-/// Distance from a point to a segment, clamped to the segment's
-/// ends rather than measured to its infinite line.
-fn point_segment_distance(point: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
-    let vx = b[0] - a[0];
-    let vy = b[1] - a[1];
-    let length_sq = vx * vx + vy * vy;
-    let t = if length_sq == 0.0 {
-        0.0
-    } else {
-        (((point[0] - a[0]) * vx + (point[1] - a[1]) * vy) / length_sq).clamp(0.0, 1.0)
-    };
-    distance_sq(point, [a[0] + vx * t, a[1] + vy * t]).sqrt()
-}
-
-/// Ramer-Douglas-Peucker simplification, iterative so long crater
-/// chains cannot overflow the stack. A span is also split at its
-/// midpoint when its chord exceeds `max_chord`, even if every
-/// point is within tolerance, so long branches keep vertices
-/// along their length and no chord can shortcut a winding path
-/// that happens to stay near the chord line.
-fn simplify_chain(points: &[[f32; 2]], tolerance: f32, max_chord: f32) -> Vec<[f32; 2]> {
-    if points.len() < 3 {
-        return points.to_vec();
-    }
-    let mut keep = vec![false; points.len()];
-    keep[0] = true;
-    keep[points.len() - 1] = true;
-    let mut stack = vec![(0usize, points.len() - 1)];
-    while let Some((first, last)) = stack.pop() {
-        if last <= first + 1 {
-            continue;
-        }
-        let a = points[first];
-        let b = points[last];
-        let mut farthest = first + 1;
-        let mut farthest_distance = 0.0;
-        for (index, point) in points.iter().enumerate().take(last).skip(first + 1) {
-            let distance = point_segment_distance(*point, a, b);
-            if distance > farthest_distance {
-                farthest_distance = distance;
-                farthest = index;
-            }
-        }
-        let chord = distance_sq(a, b).sqrt();
-        let split = if farthest_distance > tolerance {
-            Some(farthest)
-        } else if chord > max_chord {
-            Some((first + last) / 2)
-        } else {
-            None
-        };
-        if let Some(index) = split {
-            keep[index] = true;
-            stack.push((first, index));
-            stack.push((index, last));
-        }
-    }
-    points
-        .iter()
-        .zip(keep)
-        .filter_map(|(point, keep)| keep.then_some(*point))
-        .collect()
 }
 
 /// Detailed depth-map shading controls shared by desktop, web and
@@ -1816,7 +1533,6 @@ pub(crate) struct PreparedView {
     regions: Vec<u16>,
     heights: Vec<f32>,
     borders: Vec<[[f32; 2]; 2]>,
-    borders_smooth: Vec<[[f32; 2]; 2]>,
     bio: Vec<Color32>,
     depth: Vec<Color32>,
 }
@@ -1832,7 +1548,6 @@ impl PreparedView {
         MapView {
             depth_params: depth_params(),
             neutral: None,
-            borders_smooth: self.borders_smooth,
             borders: self.borders,
             names: self.names,
             regions: self.regions,
@@ -1840,9 +1555,8 @@ impl PreparedView {
             biome: ctx.load_texture(
                 format!("Biomes {label}"),
                 egui::ColorImage::new([meta.width, meta.height], self.bio),
-                // Smooth Edges is on by default; turning it off
-                // switches this texture back to nearest filtering.
-                egui::TextureOptions::LINEAR,
+                // Exact raster cells, matching the border geometry.
+                egui::TextureOptions::NEAREST,
             ),
             depth: ctx.load_texture(
                 format!("Depth {label}"),
@@ -1994,11 +1708,9 @@ fn prepare_view(
     // the default map state; the grey render is built lazily by
     // neutral_depth when Biome Map is turned off.
     let depth = depth_pixels(meta, &heights, &regions, &names, params, true);
-    let borders = contours(&regions, meta.width, meta.height);
-    let borders_smooth = smooth_segments(&borders);
+    let borders = border_segments(&regions, meta.width, meta.height);
     PreparedView {
         layer,
-        borders_smooth,
         borders,
         names,
         regions,
@@ -2028,7 +1740,7 @@ pub fn crater_outline_from(meta: &Metadata, biomes: &[u8]) -> Vec<[[f32; 2]; 2]>
             }
         })
         .collect();
-    contours(&regions, meta.width, meta.height)
+    border_segments(&regions, meta.width, meta.height)
 }
 #[derive(Default)]
 pub struct CaveIntervals {
@@ -2566,51 +2278,6 @@ impl CaveIntervals {
 mod tests {
     use super::*;
     #[test]
-    fn smooth_segments_remove_stair_steps_and_keep_endpoints() {
-        // Diagonal staircase: alternating horizontal/vertical steps.
-        let mut segments = Vec::new();
-        let mut point = [0.0f32, 0.0];
-        for i in 0..40 {
-            let next = if i % 2 == 0 {
-                [point[0] + 1.0, point[1]]
-            } else {
-                [point[0], point[1] + 1.0]
-            };
-            segments.push([point, next]);
-            point = next;
-        }
-        let smoothed = smooth_segments(&segments);
-        assert!(smoothed.len() < segments.len());
-        assert_eq!(smoothed.first().unwrap()[0], [0.0, 0.0]);
-        assert_eq!(smoothed.last().unwrap()[1], point);
-        // Interior points move toward the diagonal x == y.
-        let deviation = |segments: &[[[f32; 2]; 2]]| {
-            segments
-                .iter()
-                .flat_map(|segment| segment.iter())
-                .map(|p| (p[0] - p[1]).abs())
-                .sum::<f32>()
-        };
-        assert!(deviation(&smoothed) < deviation(&segments) * 0.5);
-        // Closed square loop stays closed with the same segment count.
-        let square = [
-            [[0.0, 0.0], [4.0, 0.0]],
-            [[4.0, 0.0], [4.0, 4.0]],
-            [[4.0, 4.0], [0.0, 4.0]],
-            [[0.0, 4.0], [0.0, 0.0]],
-        ];
-        let smoothed = smooth_segments(&square);
-        assert_eq!(smoothed.last().unwrap()[1], smoothed.first().unwrap()[0]);
-        // Corners are cut, not kept sharp.
-        assert!(
-            smoothed
-                .iter()
-                .flat_map(|segment| segment.iter())
-                .all(|p| *p != [4.0, 4.0])
-        );
-    }
-
-    #[test]
     #[ignore = "requires an explicitly imported local profile fixture"]
     fn local_profile_arrays_load() {
         let root = std::path::PathBuf::from(
@@ -2743,7 +2410,7 @@ mod tests {
                 }
             })
             .collect();
-        let lines = contours(&regions, w, h);
+        let lines = border_segments(&regions, w, h);
         // Every differing adjacent pair contributes exactly its one
         // shared cell edge, and nothing else is emitted.
         let mut expected = BTreeSet::new();
@@ -2757,31 +2424,53 @@ mod tests {
                 }
             }
         }
-        let actual: BTreeSet<_> = lines
-            .iter()
-            .map(|segment| {
-                segment.map(|point| {
-                    assert_eq!(point[0].fract(), 0.0, "non-integer x in {segment:?}");
-                    assert_eq!(point[1].fract(), 0.0, "non-integer y in {segment:?}");
-                    [point[0] as usize, point[1] as usize]
-                })
-            })
-            .collect();
-        assert_eq!(actual.len(), lines.len(), "duplicate border segments");
-        assert_eq!(actual, expected);
-        // Unsmoothed borders are the raster staircase: axis-aligned
-        // unit edges only, never diagonal or curved approximations.
+        // Contiguous collinear unit edges merge into one segment,
+        // so expand each merged run back to unit edges to compare
+        // against the exact expected set.
+        let mut actual = BTreeSet::new();
         for segment in &lines {
-            let dx = (segment[1][0] - segment[0][0]).abs();
-            let dy = (segment[1][1] - segment[0][1]).abs();
+            let [a, b] = segment.map(|point| {
+                assert_eq!(point[0].fract(), 0.0, "non-integer x in {segment:?}");
+                assert_eq!(point[1].fract(), 0.0, "non-integer y in {segment:?}");
+                [point[0] as usize, point[1] as usize]
+            });
             assert!(
-                (dx == 1.0 && dy == 0.0) || (dx == 0.0 && dy == 1.0),
-                "not a unit cell edge: {segment:?}"
+                a[0] == b[0] || a[1] == b[1],
+                "not axis-aligned: {segment:?}"
             );
+            let steps = a[0].abs_diff(b[0]).max(a[1].abs_diff(b[1]));
+            assert!(steps > 0, "zero-length segment: {segment:?}");
+            let direction = [
+                (b[0] as isize - a[0] as isize).signum(),
+                (b[1] as isize - a[1] as isize).signum(),
+            ];
+            for step in 0..steps {
+                let start = [
+                    (a[0] as isize + direction[0] * step as isize) as usize,
+                    (a[1] as isize + direction[1] * step as isize) as usize,
+                ];
+                let end = [
+                    (start[0] as isize + direction[0]) as usize,
+                    (start[1] as isize + direction[1]) as usize,
+                ];
+                assert!(
+                    actual.insert([start, end]),
+                    "duplicate unit edge in {segment:?}"
+                );
+            }
         }
+        assert_eq!(actual, expected);
+        // Merging must actually happen somewhere in this fixture,
+        // otherwise full-map borders return to one-cell dashes.
+        assert!(
+            lines.iter().any(|segment| {
+                (segment[1][0] - segment[0][0]).abs() + (segment[1][1] - segment[0][1]).abs() > 1.0
+            }),
+            "no collinear edges merged"
+        );
     }
     #[test]
-    fn multi_biome_junctions_meet_at_one_point_raw_and_smoothed() {
+    fn multi_biome_junctions_meet_at_one_point() {
         let endpoints_at = |segments: &[[[f32; 2]; 2]], point: [f32; 2]| {
             segments
                 .iter()
@@ -2789,268 +2478,19 @@ mod tests {
                 .filter(|endpoint| **endpoint == point)
                 .count()
         };
-        // Four biomes in four quadrants: all four branches share
+        // Four biomes in four quadrants: collinear branches merge
+        // into one vertical and one horizontal segment crossing at
         // the centre grid vertex.
-        let four = contours(&[0, 1, 2, 3], 2, 2);
-        assert_eq!(four.len(), 4);
-        assert_eq!(endpoints_at(&four, [1.0, 1.0]), 4);
-        let four_smooth = smooth_segments(&four);
-        assert_eq!(endpoints_at(&four_smooth, [1.0, 1.0]), 4);
-        // Three biomes at a T-junction.
-        let tee = contours(&[0, 0, 1, 2], 2, 2);
-        assert_eq!(tee.len(), 3);
-        assert_eq!(endpoints_at(&tee, [1.0, 1.0]), 3);
-        assert_eq!(endpoints_at(&smooth_segments(&tee), [1.0, 1.0]), 3);
-        // Longer staircase branches still anchor at the junction
-        // while their interiors smooth.
-        let mut branches = Vec::new();
-        for (dx, dy) in [(1.0f32, 0.0f32), (0.0, 1.0), (-1.0, -1.0)] {
-            let mut point = [0.0, 0.0];
-            for step in 0..12 {
-                let next = if dx != 0.0 && dy != 0.0 && step % 2 == 1 {
-                    [point[0], point[1] + dy]
-                } else {
-                    [point[0] + dx, point[1] + if dx == 0.0 { dy } else { 0.0 }]
-                };
-                branches.push([point, next]);
-                point = next;
-            }
-        }
-        let smoothed = smooth_segments(&branches);
-        assert_eq!(endpoints_at(&smoothed, [0.0, 0.0]), 3);
-        assert!(smoothed.len() < branches.len());
-        // A loop attached to a junction keeps both of its ends on
-        // the junction instead of smoothing away from it.
-        let attached = [
-            [[0.0, 0.0], [4.0, 0.0]],
-            [[4.0, 0.0], [4.0, 4.0]],
-            [[4.0, 4.0], [0.0, 4.0]],
-            [[0.0, 4.0], [0.0, 0.0]],
-            [[0.0, 0.0], [-4.0, 0.0]],
-        ];
-        assert_eq!(endpoints_at(&smooth_segments(&attached), [0.0, 0.0]), 3);
-    }
-    #[test]
-    fn smoothed_branches_only_connect_their_true_junctions() {
-        // A network of long winding branches between five
-        // junctions, fed in scrambled order so the first segment
-        // is mid-branch. Starting traversal there and treating
-        // the branch as a cycle used to draw a straight line from
-        // the far junction back to that arbitrary mid-branch
-        // point: random lines radiating from junctions.
-        let expand = |waypoints: &[[f32; 2]]| {
-            let mut points = vec![waypoints[0]];
-            for target in &waypoints[1..] {
-                let mut point = *points.last().unwrap();
-                let mut step = 0;
-                while point != *target {
-                    if point[0] != target[0] && (point[1] == target[1] || step % 2 == 0) {
-                        point[0] += (target[0] - point[0]).signum();
-                    } else {
-                        point[1] += (target[1] - point[1]).signum();
-                    }
-                    points.push(point);
-                    step += 1;
-                }
-            }
-            points
-        };
-        let a = [0.0, 0.0];
-        let b = [60.0, 0.0];
-        let c = [60.0, 44.0];
-        let d = [0.0, 44.0];
-        let e = [30.0, 22.0];
-        let branches: [&[[f32; 2]]; 12] = [
-            &[a, [18.0, 6.0], [36.0, -4.0], b],
-            &[b, [66.0, 14.0], [54.0, 30.0], c],
-            &[c, [42.0, 50.0], [18.0, 38.0], d],
-            &[d, [-6.0, 30.0], [6.0, 14.0], a],
-            &[a, [12.0, 16.0], e],
-            &[b, [48.0, 10.0], e],
-            &[c, [44.0, 34.0], e],
-            &[d, [14.0, 32.0], e],
-            &[a, [-8.0, 0.0]],
-            &[b, [68.0, 0.0]],
-            &[c, [68.0, 44.0]],
-            &[d, [-8.0, 44.0]],
-        ];
-        let mut segments = Vec::new();
-        for branch in branches {
-            let points = expand(branch);
-            segments.extend(points.windows(2).map(|pair| [pair[0], pair[1]]));
-        }
-        // Deterministic scramble: reverse, rotate, interleave.
-        segments.reverse();
-        segments.rotate_left(37);
-        let (first, second) = segments.split_at(segments.len() / 2);
-        let mut scrambled = Vec::with_capacity(segments.len());
-        for i in 0..second.len() {
-            scrambled.push(second[i]);
-            if i < first.len() {
-                scrambled.push(first[i]);
-            }
-        }
-        let smoothed = smooth_segments(&scrambled);
-        // Every junction keeps exactly its raw degree of branch
-        // endpoints, at the junction itself.
-        for (junction, degree) in [(a, 4), (b, 4), (c, 4), (d, 4), (e, 4)] {
-            let count = smoothed
-                .iter()
-                .flatten()
-                .filter(|endpoint| **endpoint == junction)
-                .count();
-            assert_eq!(count, degree, "junction {junction:?}");
-        }
-        // No smoothed segment is a chord across the network, and
-        // every segment stays near some raw boundary segment.
-        let segment_distance = |point: [f32; 2], segment: [[f32; 2]; 2]| {
-            let [p, q] = segment;
-            let vx = q[0] - p[0];
-            let vy = q[1] - p[1];
-            let length_sq = vx * vx + vy * vy;
-            let t = if length_sq == 0.0 {
-                0.0
-            } else {
-                (((point[0] - p[0]) * vx + (point[1] - p[1]) * vy) / length_sq).clamp(0.0, 1.0)
-            };
-            distance_sq(point, [p[0] + vx * t, p[1] + vy * t]).sqrt()
-        };
-        for segment in &smoothed {
-            let length = distance_sq(segment[0], segment[1]).sqrt();
-            assert!(length <= 6.5, "chord segment {segment:?}");
-            let midpoint = [
-                (segment[0][0] + segment[1][0]) / 2.0,
-                (segment[0][1] + segment[1][1]) / 2.0,
-            ];
-            let nearest = scrambled
-                .iter()
-                .map(|raw| segment_distance(midpoint, *raw))
-                .fold(f32::INFINITY, f32::min);
-            assert!(nearest <= 1.0, "segment {segment:?} is {nearest} from raw");
-        }
-    }
-    #[test]
-    fn smoothed_borders_stay_close_to_the_raw_boundary() {
-        // Every smoothed point must lie within about a cell of
-        // the raw boundary and every raw vertex within about a
-        // cell of the smoothed line, with no long chord segments,
-        // for a long winding branch, a narrow peninsula loop and
-        // a narrow concave notch.
-        let check = |raw: &[[[f32; 2]; 2]], smoothed: &[[[f32; 2]; 2]]| {
-            let nearest = |point: [f32; 2], segments: &[[[f32; 2]; 2]]| {
-                segments
-                    .iter()
-                    .map(|segment| point_segment_distance(point, segment[0], segment[1]))
-                    .fold(f32::INFINITY, f32::min)
-            };
-            for segment in smoothed {
-                let length = distance_sq(segment[0], segment[1]).sqrt();
-                assert!(length <= 6.5, "chord segment {segment:?}");
-                for step in 0..=4 {
-                    let t = step as f32 / 4.0;
-                    let point = [
-                        segment[0][0] + (segment[1][0] - segment[0][0]) * t,
-                        segment[0][1] + (segment[1][1] - segment[0][1]) * t,
-                    ];
-                    let distance = nearest(point, raw);
-                    assert!(distance <= 1.0, "{point:?} is {distance} from raw");
-                }
-            }
-            for point in raw.iter().flatten() {
-                let distance = nearest(*point, smoothed);
-                assert!(distance <= 1.0, "raw {point:?} is {distance} from smoothed");
-            }
-        };
-        let segments_of = |points: &[[f32; 2]]| {
-            points
-                .windows(2)
-                .map(|pair| [pair[0], pair[1]])
-                .collect::<Vec<_>>()
-        };
-        // Long winding staircase branch between two junctions.
-        let mut winding = vec![[0.0f32, 0.0]];
-        let mut y = 0i32;
-        for x in 1..=240i32 {
-            let target =
-                (14.0 * (x as f32 / 16.0).sin() + 6.0 * (x as f32 / 5.3).sin()).round() as i32;
-            while y < target {
-                y += 1;
-                winding.push([(x - 1) as f32, y as f32]);
-            }
-            while y > target {
-                y -= 1;
-                winding.push([(x - 1) as f32, y as f32]);
-            }
-            winding.push([x as f32, y as f32]);
-        }
-        let mut raw = segments_of(&winding);
-        for step in 0..8 {
-            raw.push([[-(step as f32), 0.0], [-((step + 1) as f32), 0.0]]);
-        }
-        let end = *winding.last().unwrap();
-        for step in 0..8 {
-            raw.push([
-                [end[0] + step as f32, end[1]],
-                [end[0] + (step + 1) as f32, end[1]],
-            ]);
-        }
-        let smoothed = smooth_segments(&raw);
-        check(&raw, &smoothed);
-        // Narrow peninsula: a two-cell-wide, forty-cell-long loop
-        // attached to a junction keeps its width and length.
-        let mut peninsula = Vec::new();
-        for step in 0..=40 {
-            peninsula.push([0.0, step as f32]);
-        }
-        peninsula.push([1.0, 40.0]);
-        peninsula.push([2.0, 40.0]);
-        for step in (0..40).rev() {
-            peninsula.push([2.0, step as f32]);
-        }
-        peninsula.push([1.0, 0.0]);
-        peninsula.push([0.0, 0.0]);
-        let mut raw = segments_of(&peninsula);
-        for step in 0..8 {
-            raw.push([[-(step as f32), 0.0], [-((step + 1) as f32), 0.0]]);
-        }
-        let smoothed = smooth_segments(&raw);
-        check(&raw, &smoothed);
-        let max_y = smoothed
-            .iter()
-            .flatten()
-            .map(|point| point[1])
-            .fold(f32::MIN, f32::max);
-        assert!(max_y >= 39.0, "peninsula shortened to {max_y}");
-        // Narrow concave notch keeps its depth.
-        let notch: [[f32; 2]; 6] = [
-            [0.0, 0.0],
-            [30.0, 0.0],
-            [30.0, 30.0],
-            [32.0, 30.0],
-            [32.0, 0.0],
-            [62.0, 0.0],
-        ];
-        let mut points = vec![notch[0]];
-        for target in &notch[1..] {
-            let mut point = *points.last().unwrap();
-            while point != *target {
-                if point[0] != target[0] {
-                    point[0] += (target[0] - point[0]).signum();
-                } else {
-                    point[1] += (target[1] - point[1]).signum();
-                }
-                points.push(point);
-            }
-        }
-        let raw = segments_of(&points);
-        let smoothed = smooth_segments(&raw);
-        check(&raw, &smoothed);
-        let max_y = smoothed
-            .iter()
-            .flatten()
-            .map(|point| point[1])
-            .fold(f32::MIN, f32::max);
-        assert!(max_y >= 29.0, "notch filled to {max_y}");
+        let four = border_segments(&[0, 1, 2, 3], 2, 2);
+        assert_eq!(four.len(), 2, "{four:?}");
+        assert!(four.contains(&[[1.0, 0.0], [1.0, 2.0]]));
+        assert!(four.contains(&[[0.0, 1.0], [2.0, 1.0]]));
+        // Three biomes at a T-junction: the horizontal run passes
+        // through the junction and the vertical branch ends on it.
+        let tee = border_segments(&[0, 0, 1, 2], 2, 2);
+        assert_eq!(tee.len(), 2, "{tee:?}");
+        assert!(tee.contains(&[[0.0, 1.0], [2.0, 1.0]]));
+        assert_eq!(endpoints_at(&tee, [1.0, 1.0]), 1);
     }
     #[test]
     fn roof_and_upper_cracks_do_not_replace_the_chamber_floor() {
@@ -4064,41 +3504,41 @@ mod tests {
         }
     }
     #[test]
-    fn raw_borders_follow_the_raster_and_smoothed_loops_stay_closed() {
+    fn border_width_is_heavier_at_fit_and_eases_with_zoom() {
+        assert_eq!(biome_border_width(0.4), BIOME_BORDER_WIDTH_FIT);
+        assert_eq!(biome_border_width(1.0), BIOME_BORDER_WIDTH_FIT);
+        assert_eq!(biome_border_width(f32::NAN), BIOME_BORDER_WIDTH_FIT);
+        let mid = biome_border_width(2.828);
+        assert!(mid < BIOME_BORDER_WIDTH_FIT && mid > BIOME_BORDER_WIDTH_CLOSE);
+        assert!((biome_border_width(8.0) - BIOME_BORDER_WIDTH_CLOSE).abs() < 0.001);
+        assert_eq!(biome_border_width(150.0), BIOME_BORDER_WIDTH_CLOSE);
+        assert_eq!(crater_outline_width(1.0), CRATER_OUTLINE_WIDTH_FIT);
+        assert_eq!(crater_outline_width(150.0), CRATER_OUTLINE_WIDTH_CLOSE);
+        // The fit width is a real increase over the previous
+        // constant 2.65 that read as thin dashes at full map.
+        const { assert!(BIOME_BORDER_WIDTH_FIT > 2.65) };
+        const { assert!(BIOME_BORDER_WIDTH_CLOSE > 2.65) };
+    }
+    #[test]
+    fn raw_borders_follow_the_raster() {
         let mut regions = vec![REGION_NONE; 16 * 16];
         for y in 4..12 {
             for x in 4..12 {
                 regions[y * 16 + x] = 0;
             }
         }
-        let lines = contours(&regions, 16, 16);
-        // The unsmoothed border is the exact cell-edge perimeter of
-        // the 8x8 block: 32 unit edges on x/y = 4 and x/y = 12.
-        assert_eq!(lines.len(), 32);
+        let lines = border_segments(&regions, 16, 16);
+        // The border is the exact cell-edge perimeter of the 8x8
+        // block, merged into four runs on x/y = 4 and x/y = 12.
+        assert_eq!(lines.len(), 4);
         assert!(lines.iter().flatten().all(|point| {
             point.iter().all(|value| value.fract() == 0.0)
                 && point.iter().all(|value| (4.0..=12.0).contains(value))
                 && point.iter().any(|value| *value == 4.0 || *value == 12.0)
         }));
-        // Smoothing the pure loop cuts its corners to subpixel
-        // points while keeping the loop closed.
-        let smoothed = smooth_segments(&lines);
-        assert_eq!(smoothed.last().unwrap()[1], smoothed.first().unwrap()[0]);
-        assert!(
-            smoothed
-                .iter()
-                .flatten()
-                .any(|p| p[0].fract() != 0.0 || p[1].fract() != 0.0)
-        );
-        assert!(
-            smoothed
-                .iter()
-                .flatten()
-                .all(|p| *p != [4.0, 4.0] && *p != [12.0, 12.0])
-        );
-        assert!(contours(&vec![0; 256], 16, 16).is_empty());
+        assert!(border_segments(&vec![0; 256], 16, 16).is_empty());
         // No outer raster perimeter is invented at the raster edge.
-        assert!(contours(&[0, 0, 0, 0], 2, 2).is_empty());
+        assert!(border_segments(&[0, 0, 0, 0], 2, 2).is_empty());
     }
     #[test]
     fn contours_emit_shared_region_boundaries_once() {
@@ -4108,9 +3548,11 @@ mod tests {
                 regions[y * 16 + x] = 1;
             }
         }
-        let lines = contours(&regions, 16, 16);
-        // One vertical cell edge per row on x = 8, emitted once.
-        assert_eq!(lines.len(), 16);
+        let lines = border_segments(&regions, 16, 16);
+        // The shared boundary on x = 8 merges into one segment,
+        // emitted once.
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0], [[8.0, 0.0], [8.0, 16.0]]);
         assert!(
             lines
                 .iter()

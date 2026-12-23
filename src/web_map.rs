@@ -441,16 +441,15 @@ fn overlays_payload(
         "height_slice_cells": derived_cells(height_slice_cells),
         "world_edge_cells": derived_cells(crate::grids::world_edge_cells(meta, biomes)),
     });
-    let crater: Vec<_> =
-        crate::maps::smooth_segments(&crate::maps::crater_outline_from(meta, biomes))
-            .iter()
-            .map(|segment| {
-                [
-                    crate::maps::contour_world(meta, segment[0]),
-                    crate::maps::contour_world(meta, segment[1]),
-                ]
-            })
-            .collect();
+    let crater: Vec<_> = crate::maps::crater_outline_from(meta, biomes)
+        .iter()
+        .map(|segment| {
+            [
+                crate::maps::contour_world(meta, segment[0]),
+                crate::maps::contour_world(meta, segment[1]),
+            ]
+        })
+        .collect();
     serde_json::json!({
         "world_edge_label": capabilities.world_edge_label,
         "floating_island": capabilities.floating_island,
@@ -1469,7 +1468,7 @@ fn border_segments_json(
         .collect();
     let regions = layer_regions(meta, batches, layer, names, biomes, &heights);
     let round = |value: f32| (value * 10.0).round() / 10.0;
-    let segments: Vec<_> = crate::maps::smooth_border_segments(&regions, meta.width, meta.height)
+    let segments: Vec<_> = crate::maps::border_segments(&regions, meta.width, meta.height)
         .iter()
         .map(|segment| {
             segment.map(|point| {
@@ -2686,8 +2685,9 @@ mod tests {
             )
             .is_err()
         );
-        // Four quadrants meeting at the world origin: every smoothed
-        // branch endpoint at the junction is the same rounded point.
+        // Four quadrants meeting at the world origin: collinear
+        // exact branches merge into one vertical and one horizontal
+        // segment crossing at the origin.
         let quadrants = [
             0, 0, 1, 1, //
             0, 0, 1, 1, //
@@ -2706,14 +2706,26 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(
+        assert_eq!(segments.len(), 2, "{segments:?}");
+        assert!(
             segments
                 .iter()
-                .flatten()
-                .filter(|point| **point == [0.0, 0.0])
-                .count(),
-            4,
-            "{segments:?}"
+                .all(|segment| segment[0][0] == segment[1][0] || segment[0][1] == segment[1][1]),
+            "not axis-aligned: {segments:?}"
+        );
+        assert!(
+            segments.iter().any(|segment| segment[0][0] == 0.0
+                && segment[1][0] == 0.0
+                && segment[0][1] < 0.0
+                && segment[1][1] > 0.0),
+            "no vertical segment through origin: {segments:?}"
+        );
+        assert!(
+            segments.iter().any(|segment| segment[0][1] == 0.0
+                && segment[1][1] == 0.0
+                && segment[0][0] < 0.0
+                && segment[1][0] > 0.0),
+            "no horizontal segment through origin: {segments:?}"
         );
         assert!(bake_png(&meta, MapLayer::Surface, "biome", 1024, &[0], &depth, None).is_err());
         // Highlight masks use the desktop gold, flip rows north-first,

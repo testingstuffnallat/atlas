@@ -1326,6 +1326,7 @@ impl Viewer {
                 self.bounds = bounds;
             }
         }
+        let mut fit_map = false;
         egui::CentralPanel::default().show(ctx, |ui| {
             let panel_rect = ui.max_rect();
             if let Some(gpu) = self.gpu.clone() {
@@ -1391,16 +1392,24 @@ impl Viewer {
                     );
                 });
                 // Always occupy the detail-status row so its first
-                // appearance does not shrink the 3D viewport.
-                ui.add(
-                    egui::Label::new(egui::RichText::new(&self.detail_status).weak()).truncate(),
-                );
+                // appearance does not shrink the 3D viewport. The
+                // terrain-texture outcome shares this row instead of
+                // taking footer space from the shared bottom bar.
+                let status_line = match self.terrain_texture_status() {
+                    Some(terrain) if !self.detail_status.is_empty() => {
+                        format!("{}, {terrain}", self.detail_status)
+                    }
+                    Some(terrain) => terrain,
+                    None => self.detail_status.clone(),
+                };
+                ui.add(egui::Label::new(egui::RichText::new(&status_line).weak()).truncate())
+                    .on_hover_text(status_line);
                 let (response, painter) = ui.allocate_painter(
                     egui::vec2(
                         panel_rect.width(),
                         (panel_rect.bottom()
                             - ui.cursor().top()
-                            - ui.spacing().interact_size.y
+                            - crate::ui_polish::map_bottom_bar_height(ui)
                             - ui.spacing().item_spacing.y)
                             .max(1.0),
                     ),
@@ -1609,25 +1618,24 @@ impl Viewer {
                         },
                     );
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if let Some(a) = atlas.as_deref()
-                        && ui.button("Export Map PNG").clicked()
-                    {
-                        self.request_export(a);
-                    }
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        // Detail status already shows above the canvas; this
-                        // row carries the terrain-texture outcome, which was
-                        // previously only shown when no GPU terrain existed.
-                        let line = self
-                            .terrain_texture_status()
-                            .unwrap_or_else(|| self.detail_status.clone());
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(&line).small().weak()).truncate(),
+                let counter = atlas.as_deref().map_or_else(
+                    || "0 placed, 0 slots".to_owned(),
+                    |a| {
+                        format!(
+                            "{} placed, {} slots",
+                            crate::format::grouped(a.visible_objects.len()),
+                            crate::format::grouped(a.visible_slots.len())
                         )
-                        .on_hover_text(line);
-                    });
-                });
+                    },
+                );
+                let (fit_clicked, export_clicked) =
+                    crate::ui_polish::map_bottom_bar(ui, &counter, &counter, atlas.is_some());
+                if fit_clicked {
+                    fit_map = true;
+                }
+                if export_clicked && let Some(a) = atlas.as_deref() {
+                    self.request_export(a);
+                }
             } else {
                 ui.heading("3D Map");
                 if self.receiver.is_some() {
@@ -1648,6 +1656,15 @@ impl Viewer {
                 }
             }
         });
+        if fit_map {
+            // Same Fit Map as the 2D bottom bar: frame the whole map
+            // in both views.
+            if let Some(a) = atlas {
+                a.center = [0.0, 0.0];
+                a.zoom = 1.0;
+            }
+            self.reset();
+        }
         import
     }
 }

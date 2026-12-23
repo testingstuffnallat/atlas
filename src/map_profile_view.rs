@@ -57,7 +57,6 @@ impl Atlas {
             caves,
             maps: views,
             crater,
-            crater_smooth: Vec::new(),
             object_layers,
             slot_layers,
         };
@@ -117,7 +116,6 @@ impl Atlas {
             caves: std::mem::take(&mut self.cave_intervals),
             maps,
             crater: std::mem::take(&mut self.crater_lines),
-            crater_smooth: std::mem::take(&mut self.crater_lines_smooth),
             object_layers: std::mem::take(&mut self.object_layers),
             slot_layers: std::mem::take(&mut self.slot_layers),
         }
@@ -133,7 +131,6 @@ impl Atlas {
             caves,
             mut maps,
             crater,
-            crater_smooth,
             object_layers,
             slot_layers,
         } = profile;
@@ -157,12 +154,6 @@ impl Atlas {
         self.map_data_root = root;
         self.maps = maps;
         self.cave_intervals = caves;
-        self.refresh_biome_filter(ctx);
-        self.crater_lines_smooth = if crater_smooth.is_empty() {
-            crate::maps::smooth_segments(&crater)
-        } else {
-            crater_smooth
-        };
         self.crater_lines = crater;
         self.object_layers = object_layers;
         self.slot_layers = slot_layers;
@@ -199,7 +190,6 @@ pub(crate) struct CachedMapProfile {
     caves: maps::CaveIntervals,
     maps: Vec<maps::MapView>,
     crater: Vec<[[f32; 2]; 2]>,
-    crater_smooth: Vec<[[f32; 2]; 2]>,
     object_layers: Vec<MapLayer>,
     slot_layers: Vec<MapLayer>,
 }
@@ -223,7 +213,6 @@ impl CachedMapProfile {
             .saturating_add(
                 self.crater
                     .capacity()
-                    .saturating_add(self.crater_smooth.capacity())
                     .saturating_mul(std::mem::size_of::<[[f32; 2]; 2]>()),
             )
             .saturating_add(

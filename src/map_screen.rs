@@ -136,7 +136,6 @@ pub(crate) struct Atlas {
     pub(crate) goto_marker: Option<[f32; 2]>,
     pub(crate) crater_outline: bool,
     pub(crate) crater_lines: Vec<[[f32; 2]; 2]>,
-    pub(crate) crater_lines_smooth: Vec<[[f32; 2]; 2]>,
     pub(crate) cave_height: f32,
     pub(crate) cave_intervals: maps::CaveIntervals,
     pub(crate) batches: BTreeMap<[i32; 3], String>,
@@ -153,7 +152,6 @@ pub(crate) struct Atlas {
     pub(crate) terrain_colours: bool,
     pub(crate) terrain_lod: bool,
     pub(crate) trim_map_edge: bool,
-    pub(crate) smooth_edges: bool,
     pub(crate) map_render_debug: debug::MapRenderDebug,
     /// Trim mask texture with the background colour baked into it;
     /// rebuilt when the theme colour changes.
@@ -482,7 +480,6 @@ impl Atlas {
         let cave_intervals = maps::CaveIntervals::load();
         let mut maps = maps::load(ctx, &meta, &batches, &cave_intervals);
         let crater_lines = maps::crater_outline(&meta);
-        let crater_lines_smooth = maps::smooth_segments(&crater_lines);
         maps.push(cave_intervals.view(ctx, &meta, &batches, -100.0));
         // Corrupt pins/visited are backed up and reported by load_state,
         // not silently emptied and overwritten on exit.
@@ -636,7 +633,6 @@ impl Atlas {
             goto_marker: None,
             crater_outline: false,
             crater_lines,
-            crater_lines_smooth,
             cave_height: -100.0,
             cave_intervals,
             batches,
@@ -655,7 +651,6 @@ impl Atlas {
             terrain_colours: false,
             terrain_lod: true,
             trim_map_edge: false,
-            smooth_edges: true,
             map_render_debug: debug::MapRenderDebug::Off,
             trim_texture: None,
             render_floating_island: true,
@@ -1152,7 +1147,6 @@ impl Atlas {
                 bounds,
             ));
         }
-        self.refresh_biome_filter(ctx);
         if let Some(alternate) = &mut self.alternate_surface {
             std::mem::swap(&mut self.maps[MapLayer::Surface.index()], alternate);
             self.surface_has_island = self.floating_island_enabled();
@@ -1428,49 +1422,14 @@ impl Atlas {
             .unwrap_or_default()
     }
 
-    /// Biome border segments for the current Smooth Edges setting.
+    /// Exact biome border segments: raster cell edges matching
+    /// the Biome Map, with no smoothing.
     pub(crate) fn biome_border_segments(&self) -> &[[[f32; 2]; 2]] {
-        let map = &self.maps[self.layer.index()];
-        if self.smooth_edges {
-            &map.borders_smooth
-        } else {
-            &map.borders
-        }
+        &self.maps[self.layer.index()].borders
     }
-    /// Crater/world outline segments for the current setting.
+    /// Exact crater/world outline segments.
     pub(crate) fn crater_segments(&self) -> &[[[f32; 2]; 2]] {
-        if self.smooth_edges {
-            &self.crater_lines_smooth
-        } else {
-            &self.crater_lines
-        }
-    }
-    /// Apply Smooth Edges: contour chains are precomputed both
-    /// ways, so this only switches raster filtering (biome map and
-    /// trim mask) between linear and nearest.
-    pub(crate) fn set_smooth_edges(&mut self, ctx: &egui::Context, smooth: bool) {
-        if self.smooth_edges == smooth {
-            return;
-        }
-        self.smooth_edges = smooth;
-        self.apply_biome_filter(ctx, smooth);
-        self.trim_texture = None;
-    }
-    /// Re-apply the current filtering to every map view, including
-    /// views created after the setting was chosen (profile switch,
-    /// cave views, floating-island alternate).
-    pub(crate) fn refresh_biome_filter(&mut self, ctx: &egui::Context) {
-        if !self.smooth_edges {
-            self.apply_biome_filter(ctx, false);
-        }
-    }
-    fn apply_biome_filter(&mut self, ctx: &egui::Context, smooth: bool) {
-        for map in &mut self.maps {
-            map.set_biome_smooth(ctx, &self.meta, smooth);
-        }
-        if let Some(alternate) = &mut self.alternate_surface {
-            alternate.set_biome_smooth(ctx, &self.meta, smooth);
-        }
+        &self.crater_lines
     }
     /// Opaque map-background outside the world edge, transparent
     /// inside: drawn over the terrain raster/textures for Trim Map
@@ -1500,11 +1459,7 @@ impl Atlas {
                 ctx.load_texture(
                     "Trim Map Edge",
                     egui::ColorImage::new([self.meta.width, self.meta.height], pixels),
-                    if self.smooth_edges {
-                        egui::TextureOptions::LINEAR
-                    } else {
-                        egui::TextureOptions::NEAREST
-                    },
+                    egui::TextureOptions::NEAREST,
                 ),
             ));
         }

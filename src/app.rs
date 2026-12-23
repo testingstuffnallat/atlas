@@ -58,6 +58,10 @@ pub(crate) fn merged_preferences(
 ) -> Option<serde_json::Value> {
     preferences_version(stored)?;
     let mut merged = stored.as_object().cloned().unwrap_or_default();
+    // Retired preferences are removed on save rather than preserved
+    // as unknown keys. Smooth Edges was removed; exact raster edges
+    // are now the only behaviour.
+    merged.remove("smooth_edges");
     if let Some(known) = known.as_object() {
         for (key, value) in known {
             merged.insert(key.clone(), value.clone());
@@ -70,15 +74,11 @@ pub(crate) fn merged_preferences(
     Some(serde_json::Value::Object(merged))
 }
 
-/// Trim Map Edge and Smooth Edges from stored preferences, in that
-/// order. Missing or malformed values from older preferences use
-/// the defaults: full imported terrain, with smoothed edges. An
-/// explicit stored choice is preserved exactly.
-fn map_edge_preferences(preferences: &serde_json::Value) -> (bool, bool) {
-    (
-        preferences["trim_map_edge"].as_bool().unwrap_or(false),
-        preferences["smooth_edges"].as_bool().unwrap_or(true),
-    )
+/// Trim Map Edge from stored preferences. Missing or malformed
+/// values from older preferences use the default: full imported
+/// terrain. An explicit stored choice is preserved exactly.
+fn trim_map_edge_preference(preferences: &serde_json::Value) -> bool {
+    preferences["trim_map_edge"].as_bool().unwrap_or(false)
 }
 
 /// Map view state worth restoring next launch: which layer/cave slice,
@@ -260,10 +260,8 @@ fn load_initial_map(
     atlas.render_floating_island = preferences["render_floating_island"]
         .as_bool()
         .unwrap_or(true);
-    let (trim_map_edge, smooth_edges) = map_edge_preferences(preferences);
-    atlas.trim_map_edge = trim_map_edge;
+    atlas.trim_map_edge = trim_map_edge_preference(preferences);
     atlas.show_markers = preferences["show_markers"].as_bool().unwrap_or(true);
-    atlas.set_smooth_edges(ctx, smooth_edges);
     if let Ok(view) = serde_json::from_value::<MapViewState>(preferences["map_view"].clone()) {
         view.apply(&mut atlas);
     }
@@ -510,10 +508,8 @@ impl DistributionApp {
             atlas.render_floating_island = preferences["render_floating_island"]
                 .as_bool()
                 .unwrap_or(true);
-            let (trim_map_edge, smooth_edges) = map_edge_preferences(&preferences);
-            atlas.trim_map_edge = trim_map_edge;
+            atlas.trim_map_edge = trim_map_edge_preference(&preferences);
             atlas.show_markers = preferences["show_markers"].as_bool().unwrap_or(true);
-            atlas.set_smooth_edges(ctx, smooth_edges);
             if let Ok(view) =
                 serde_json::from_value::<MapViewState>(preferences["map_view"].clone())
             {
@@ -644,7 +640,6 @@ impl DistributionApp {
             known["terrain_lod"] = serde_json::json!(atlas.terrain_lod);
             known["trim_map_edge"] = serde_json::json!(atlas.trim_map_edge);
             known["show_markers"] = serde_json::json!(atlas.show_markers);
-            known["smooth_edges"] = serde_json::json!(atlas.smooth_edges);
             known["map_view"] = serde_json::json!(MapViewState::capture(atlas));
         }
         // A preferences file from a newer schema is never rewritten by
@@ -1050,16 +1045,12 @@ impl DistributionApp {
                             atlas.placing_site = false;
                         }
                     }
-                    // Panel toggles and Fit map pinned to the right of
-                    // the same toolbar row (was a separate third bar).
+                    // Panel toggles pinned to the right of the second
+                    // toolbar. Fit Map lives in the shared bottom bar
+                    // of both map views instead.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Fit Map").clicked() {
-                            atlas.center = [0.0, 0.0];
-                            atlas.zoom = 1.0;
-                            self.map3d.reset();
-                        }
-                        ui.toggle_value(&mut atlas.right_open, "Information panel");
-                        ui.toggle_value(&mut atlas.left_open, "Explore panel");
+                        ui.toggle_value(&mut atlas.right_open, "Information Panel");
+                        ui.toggle_value(&mut atlas.left_open, "Display Panel");
                     });
                 }
             });
@@ -2526,6 +2517,7 @@ mod game_parity_tests {
             "text_size": 18.0,
             "render_floating_island": false,
             "terrain_lod": false,
+            "smooth_edges": true,
             "from_a_newer_build": {"nested": [1, 2]}
         });
         // Atlas failed to load, so save_preferences omits the atlas-owned
@@ -2539,6 +2531,9 @@ mod game_parity_tests {
         assert_eq!(merged["marker_scale"], 1.5);
         assert_eq!(merged["render_floating_island"], false);
         assert_eq!(merged["terrain_lod"], false);
+        // The retired Smooth Edges key is removed, not preserved as
+        // an unknown key.
+        assert!(merged.get("smooth_edges").is_none());
         assert_eq!(
             merged["from_a_newer_build"]["nested"],
             serde_json::json!([1, 2])
@@ -2548,32 +2543,22 @@ mod game_parity_tests {
         assert_eq!(merged["schema_version"], PREFERENCES_SCHEMA_VERSION);
     }
     #[test]
-    fn map_edge_preferences_default_and_preserve_explicit_choices() {
-        // Older preferences without either key, and malformed
-        // hand edits, use Trim off and Smooth on.
-        assert_eq!(map_edge_preferences(&serde_json::json!({})), (false, true));
-        assert_eq!(
-            map_edge_preferences(&serde_json::json!({
-                "trim_map_edge": "yes",
-                "smooth_edges": 1
-            })),
-            (false, true)
-        );
+    fn trim_map_edge_preference_defaults_and_preserves_explicit_choices() {
+        // Older preferences without the key, and malformed hand
+        // edits, use Trim off. A retired smooth_edges key is ignored.
+        assert!(!trim_map_edge_preference(&serde_json::json!({})));
+        assert!(!trim_map_edge_preference(&serde_json::json!({
+            "trim_map_edge": "yes",
+            "smooth_edges": true
+        })));
         // Explicit choices survive migration in either direction.
-        assert_eq!(
-            map_edge_preferences(&serde_json::json!({
-                "trim_map_edge": true,
-                "smooth_edges": false
-            })),
-            (true, false)
-        );
-        assert_eq!(
-            map_edge_preferences(&serde_json::json!({
-                "trim_map_edge": false,
-                "smooth_edges": true
-            })),
-            (false, true)
-        );
+        assert!(trim_map_edge_preference(&serde_json::json!({
+            "trim_map_edge": true,
+            "smooth_edges": false
+        })));
+        assert!(!trim_map_edge_preference(&serde_json::json!({
+            "trim_map_edge": false
+        })));
     }
     #[test]
     fn future_or_invalid_preferences_are_never_rewritten() {

@@ -1349,6 +1349,95 @@ pub fn button_group<R>(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui) ->
     .inner
 }
 
+/// Height of the shared map bottom bar: one button row, sized by
+/// the button line height itself so Export Map PNG is never clipped.
+/// One-row map footer shared by desktop 2D and 3D: Fit Map at the
+/// left edge, the placed/slot counter centred in the bar, and
+/// Export Map PNG at the right edge. The side columns reserve the
+/// same width (the wider button), so the counter stays centred in
+/// the whole bar rather than in the leftover space. At narrow
+/// widths the counter truncates first; both button labels stay
+/// whole. The bar is exactly one interactive row high, so the map
+/// keeps every point the old multi-line status reserve wasted.
+/// Returns `(fit_clicked, export_clicked)`.
+pub fn map_bottom_bar_height(ui: &egui::Ui) -> f32 {
+    let button_line = ui
+        .painter()
+        .layout_no_wrap(
+            "Ag".to_owned(),
+            egui::TextStyle::Button.resolve(ui.style()),
+            Color32::WHITE,
+        )
+        .size()
+        .y;
+    row_height(ui)
+        .max(ui.spacing().interact_size.y)
+        .max(button_line + ui.spacing().button_padding.y * 2.0 + 2.0)
+}
+pub fn map_bottom_bar(
+    ui: &mut egui::Ui,
+    counter: &str,
+    counter_hover: &str,
+    export_enabled: bool,
+) -> (bool, bool) {
+    let height = map_bottom_bar_height(ui);
+    let width = ui.available_width().max(0.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let button_width = |label: &str| {
+        ui.painter()
+            .layout_no_wrap(
+                label.to_owned(),
+                egui::TextStyle::Button.resolve(ui.style()),
+                Color32::WHITE,
+            )
+            .size()
+            .x
+            + ui.spacing().button_padding.x * 2.0
+            + 2.0
+    };
+    let fit_width = button_width("Fit Map");
+    let export_width = button_width("Export Map PNG");
+    let side = fit_width.max(export_width).min(rect.width() / 2.0);
+    let fit_rect = egui::Rect::from_min_size(rect.min, egui::vec2(fit_width, height));
+    let export_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.right() - export_width, rect.top()),
+        egui::vec2(export_width, height),
+    );
+    let gap = ui.spacing().item_spacing.x;
+    let centre_rect = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + side + gap, rect.top()),
+        egui::pos2(
+            (rect.right() - side - gap).max(rect.left() + side + gap),
+            rect.bottom(),
+        ),
+    );
+    let fit_clicked = ui.put(fit_rect, egui::Button::new("Fit Map")).clicked();
+    if centre_rect.width() > 0.0 {
+        let label_height = ui.text_style_height(&egui::TextStyle::Small);
+        let label_rect = egui::Rect::from_center_size(
+            centre_rect.center(),
+            egui::vec2(centre_rect.width(), label_height),
+        );
+        ui.put(
+            label_rect,
+            egui::Label::new(RichText::new(counter).small().color(MUTED()))
+                .truncate()
+                .halign(egui::Align::Center),
+        )
+        .on_hover_text(counter_hover);
+    }
+    let export_clicked = ui
+        .scope_builder(egui::UiBuilder::new().max_rect(export_rect), |ui| {
+            if !export_enabled {
+                ui.disable();
+            }
+            ui.put(export_rect, egui::Button::new("Export Map PNG"))
+                .clicked()
+        })
+        .inner;
+    (fit_clicked, export_clicked)
+}
+
 pub fn expand_collapse_all(ui: &mut egui::Ui, open: &mut Option<bool>) {
     expand_collapse_all_enabled(ui, open, true);
 }
@@ -1885,6 +1974,25 @@ pub fn map_caption(
     painter.rect_filled(rect.expand2(egui::vec2(5., 3.)), 3., background);
     painter.galley(rect.min, galley, text_color);
 }
+/// Wrapped variant for conditional map status lines, which overlay
+/// the map instead of reserving permanent footer height. Returns
+/// the painted background rect so callers can stack lines.
+pub fn map_caption_wrapped(
+    painter: &egui::Painter,
+    pos: egui::Pos2,
+    anchor: egui::Align2,
+    text: &str,
+    font: egui::FontId,
+    max_width: f32,
+) -> egui::Rect {
+    let (background, text_color) = map_caption_colors();
+    let galley = painter.layout(text.into(), font, text_color, max_width.max(40.0));
+    let rect = anchor.anchor_size(pos, galley.size());
+    let painted = rect.expand2(egui::vec2(5., 3.));
+    painter.rect_filled(painted, 3., background);
+    painter.galley(rect.min, galley, text_color);
+    painted
+}
 /// X/Z only, no depth/elevation: player-placed markers are map
 /// annotations, not surveyed objects.
 pub fn coordinates_xz(ui: &mut egui::Ui, p: [f32; 2]) {
@@ -2409,6 +2517,76 @@ mod tests {
             })
             .unwrap();
         assert!(pos.x < 40., "label centred in its slot at x={}", pos.x);
+    }
+
+    #[test]
+    fn map_bottom_bar_is_one_row_with_centred_counter() {
+        for width in [900.0, 460.0] {
+            let ctx = egui::Context::default();
+            crate::apply_atlas_theme(&ctx, 18.0);
+            let mut bar_height = 0.0;
+            let mut row = 0.0;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 200.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            row = map_bottom_bar_height(ui);
+                            let before = ui.cursor().top();
+                            map_bottom_bar(
+                                ui,
+                                "1,234 placed, 5,678 slots, 90 drawn",
+                                "1,234 placed, 5,678 slots, 90 drawn",
+                                true,
+                            );
+                            bar_height = ui.cursor().top() - before - ui.spacing().item_spacing.y;
+                        });
+                },
+            );
+            assert!(
+                (bar_height - row).abs() < 0.5,
+                "width {width}: bar {bar_height} vs one row {row}"
+            );
+            let centre = |label: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == label => Some(
+                            text.pos
+                                + egui::vec2(
+                                    text.galley.rows[0].pos.x + text.galley.size().x * 0.5,
+                                    text.galley.size().y * 0.5,
+                                ),
+                        ),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing {label} at width {width}"))
+            };
+            let fit = centre("Fit Map");
+            let counter = centre("1,234 placed, 5,678 slots, 90 drawn");
+            let export = centre("Export Map PNG");
+            assert!(fit.x < width * 0.25, "Fit Map not left at {width}: {fit:?}");
+            assert!(
+                (counter.x - width / 2.0).abs() < 2.0,
+                "counter not centred at {width}: {counter:?}"
+            );
+            assert!(
+                export.x > width * 0.75,
+                "Export not right at {width}: {export:?}"
+            );
+            assert!(
+                (fit.y - counter.y).abs() < 3.0 && (export.y - counter.y).abs() < 3.0,
+                "footer not one row at {width}: {fit:?} {counter:?} {export:?}"
+            );
+        }
     }
 
     #[test]

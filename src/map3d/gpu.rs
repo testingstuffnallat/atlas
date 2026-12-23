@@ -548,14 +548,8 @@ impl Gpu {
                     glow::UNSIGNED_BYTE,
                     glow::PixelUnpackData::Slice(Some(&mask)),
                 );
-                // Smooth Edges interpolates the mask so the shader
-                // discard threshold follows a sub-cell edge instead
-                // of raster stair-steps.
-                let filter = if atlas.smooth_edges {
-                    glow::LINEAR
-                } else {
-                    glow::NEAREST
-                } as i32;
+                // The trim cut follows exact raster cell edges.
+                let filter = glow::NEAREST as i32;
                 for axis in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
                     gl.tex_parameter_i32(glow::TEXTURE_2D, axis, filter);
                 }
@@ -1311,9 +1305,9 @@ impl Gpu {
                 let dy = (ends[1][1] - ends[0][1]) * h as f32;
                 let length = (dx * dx + dy * dy).sqrt().max(0.001);
                 let offset = [
-                    -dy / length * crate::maps::BIOME_BORDER_WIDTH * info.pixels_per_point
+                    -dy / length * crate::maps::BIOME_BORDER_WIDTH_3D * info.pixels_per_point
                         / w as f32,
-                    dx / length * crate::maps::BIOME_BORDER_WIDTH * info.pixels_per_point
+                    dx / length * crate::maps::BIOME_BORDER_WIDTH_3D * info.pixels_per_point
                         / h as f32,
                 ];
                 let corners = [

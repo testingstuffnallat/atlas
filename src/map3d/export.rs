@@ -30,7 +30,6 @@ pub(super) struct Options {
     only_current_layer: bool,
     floating_island: bool,
     trim_map_edge: bool,
-    smooth_edges: bool,
     depth: bool,
     /// Depth shading frozen when the export is queued or started.
     /// The 3D shader applies relief, ambient, light, neutral and
@@ -265,7 +264,6 @@ impl Default for Options {
             only_current_layer: false,
             floating_island: true,
             trim_map_edge: false,
-            smooth_edges: true,
             depth: true,
             depth_params: maps::DepthParams::default(),
             mesh_depth: false,
@@ -810,7 +808,6 @@ pub fn run_export_worker(path: Option<PathBuf>) -> eframe::Result {
             atlas.trim_map_edge = config.options.trim_map_edge;
             atlas.mesh_depth_enabled = config.options.mesh_depth;
             atlas.mesh_depth_use = config.options.mesh_depth;
-            atlas.set_smooth_edges(&cc.egui_ctx, config.options.smooth_edges);
             atlas.update_floating_island_bounds();
             atlas.update_floating_island_depth(&cc.egui_ctx);
             atlas.aurora_exploded = config.options.exploded;
@@ -829,7 +826,6 @@ pub fn run_export_worker(path: Option<PathBuf>) -> eframe::Result {
                     atlas.cave_step,
                 ));
             }
-            atlas.refresh_biome_filter(&cc.egui_ctx);
             let mut viewer = Viewer::new(config.root);
             viewer.export_worker = true;
             viewer.export_status = Some(status.clone());
@@ -1524,7 +1520,6 @@ impl Viewer {
             floating_island: atlas.meta.capabilities().floating_island
                 && atlas.render_floating_island,
             trim_map_edge: atlas.trim_map_edge,
-            smooth_edges: atlas.smooth_edges,
             texture: atlas.terrain_colours && !atlas.mesh_depth_effective(),
             mesh_depth: atlas.mesh_depth_effective(),
             mesh_depth_key: if atlas.map_data_root == self.root {
@@ -1641,8 +1636,6 @@ impl Viewer {
                         {
                             self.export_options.mesh_depth = false;
                         }
-                        ui.checkbox(&mut self.export_options.smooth_edges, "Smooth Edges")
-                            .on_hover_text("Smooth crater, world and biome edges instead of raster stair-steps. Also smooths the Trim Map Edge cut.");
                         ui.checkbox(&mut self.export_options.trim_map_edge, "Trim Map Edge")
                             .on_hover_text("Cut off terrain texture and mesh outside the world, crater or void edge.");
                         if atlas.meta.capabilities().floating_island {
@@ -2523,17 +2516,23 @@ impl Job {
                 let n = ((b[0] - a[0]).abs().max((b[1] - a[1]).abs()) * 2.)
                     .ceil()
                     .max(1.) as usize;
-                // Keep border weight constant in map pixels: the
-                // brush grows with sampling scale instead of thinning
-                // to a hairline at 16x (and stays 1 px at 1/4x).
-                let radius = self.options.sampling_scale.ceil() as isize;
+                // Export is a full-map image, so use the fit-to-world
+                // border width, scaled by sampling scale. A circular
+                // brush keeps the weight even at segment joins instead
+                // of the old square brush, whose corners made the
+                // staircase look blocky and dashed at 1x.
+                let radius = maps::BIOME_BORDER_WIDTH_FIT * self.options.sampling_scale / 2.0;
+                let reach = radius.ceil() as isize;
                 for i in 0..=n {
                     let t = i as f32 / n as f32;
                     let x = (a[0] + (b[0] - a[0]) * t).round() as isize;
                     let y = (a[1] + (b[1] - a[1]) * t).round() as isize;
-                    for dy in -radius..=radius {
-                        for dx in -radius..=radius {
-                            if x + dx >= 0 && y + dy >= 0 {
+                    for dy in -reach..=reach {
+                        for dx in -reach..=reach {
+                            if (dx * dx + dy * dy) as f32 <= radius * radius
+                                && x + dx >= 0
+                                && y + dy >= 0
+                            {
                                 blend(
                                     (x + dx) as usize,
                                     (y + dy) as usize,
@@ -2899,7 +2898,7 @@ mod tests {
         let options: Options = serde_json::from_value(serde_json::json!({
             "profile":"full-quarter-m", "grid":true, "subgrid":true,
             "texture":false, "biome":false, "borders":true, "aurora":true,
-            "exploded":false, "depth":false
+            "exploded":false, "depth":false, "smooth_edges":true
         }))
         .unwrap();
         let restored: Options =
@@ -2910,9 +2909,10 @@ mod tests {
         let defaults: Options = serde_json::from_str("{}").unwrap();
         assert!(defaults.texture && defaults.depth);
         // Missing export options from older queued configurations
-        // keep the full imported edge, with smoothing on.
-        assert!(!defaults.trim_map_edge && defaults.smooth_edges);
-        assert!(!Options::default().trim_map_edge && Options::default().smooth_edges);
+        // keep the full imported edge. A retired smooth_edges key in
+        // an older queued configuration is ignored on deserialize.
+        assert!(!defaults.trim_map_edge);
+        assert!(!Options::default().trim_map_edge);
         assert_eq!(
             defaults.depth_params,
             maps::DepthPreset::DesktopNew.params()

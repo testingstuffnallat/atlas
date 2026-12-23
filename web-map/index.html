@@ -9,12 +9,14 @@
 <body>
 <header id="toolbar">
   <strong id="game-title">Atlas Map</strong>
-  <button id="toggle-explore" type="button" aria-pressed="true">Explore</button>
-  <button id="toggle-info" type="button" aria-pressed="true">Information</button>
   <span id="status" role="status"></span>
+  <div id="panel-toggles">
+    <button id="toggle-display" type="button" aria-pressed="true">Display Panel</button>
+    <button id="toggle-info" type="button" aria-pressed="true">Information Panel</button>
+  </div>
 </header>
 <main>
-  <aside id="panel" aria-label="Explore">
+  <aside id="panel" aria-label="Display Panel">
     <div id="panel-scroll">
       <details id="markers-section">
         <summary>Markers</summary>
@@ -157,9 +159,13 @@
       <div id="scale-bar" hidden><span></span><label>100 m</label></div>
       <div id="compass" aria-hidden="true"><span class="n">N</span><span class="e">E</span><span class="s">S</span><span class="w">W</span></div>
     </div>
-    <footer id="map-footer"><span id="counts" title=""></span></footer>
+    <footer id="map-footer">
+      <button id="fit-map" type="button">Fit Map</button>
+      <span id="counts" title=""></span>
+      <span aria-hidden="true"></span>
+    </footer>
   </div>
-  <aside id="info-panel" aria-label="Information">
+  <aside id="info-panel" aria-label="Information Panel">
     <div id="info-scroll">
       <details open><summary>Object Data</summary><div id="object-data">Select a marker to inspect it.</div></details>
       <details open><summary>Biome</summary><div id="biome-data" class="note">Select a biome.</div></details>

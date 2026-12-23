@@ -19,12 +19,20 @@ const VISITED_COLOUR = "#8c9ba5";
 const GOLD = "#e8c877";
 const ACCENT = "#57b7d6";
 // Outline widths in CSS pixels. The canvas transform scales these by
-// devicePixelRatio, and worldToScreen keeps them independent of map
-// zoom, so outlines stay the same crisp width fitted or zoomed in.
-// Biome borders were previously a baked raster that shrank below
-// one pixel at fit-to-world and broke into dotted steps.
-const BIOME_BORDER_WIDTH = 2.65;
-const CRATER_OUTLINE_WIDTH = 1.5;
+// devicePixelRatio. At fit-to-world zoom the exact staircase needs a
+// heavier stroke to read as a continuous border instead of thin
+// dashes; as the user zooms in it eases back so it does not cover
+// the cells it outlines. This is the same zoom curve as desktop:
+// fit width at zoom 1, close width from zoom 8.
+const BIOME_BORDER_WIDTH_FIT = 3.6;
+const BIOME_BORDER_WIDTH_CLOSE = 2.9;
+const CRATER_OUTLINE_WIDTH_FIT = 2.0;
+const CRATER_OUTLINE_WIDTH_CLOSE = 1.7;
+function outlineWidth(fit, close) {
+  if (!Number.isFinite(state.zoom) || state.zoom <= 1) return fit;
+  const t = Math.min(1, Math.max(0, Math.log(state.zoom) / Math.log(8)));
+  return fit + (close - fit) * t;
+}
 
 function validMarker(value) {
   if (!value || typeof value !== "object" || typeof value.name !== "string") return null;
@@ -589,11 +597,13 @@ function strokeSegments(segments, colour, width) {
 function drawBiomeBorders() {
   // Desktop gold at alpha 247/255, emitted once per boundary.
   strokeSegments(state.bordersByLayer.get(state.layer),
-    "rgba(248,197,95,0.969)", BIOME_BORDER_WIDTH);
+    "rgba(248,197,95,0.969)",
+    outlineWidth(BIOME_BORDER_WIDTH_FIT, BIOME_BORDER_WIDTH_CLOSE));
 }
 function drawCraterOutline() {
   if ($("opt-crater").checked && Array.isArray(state.overlays?.crater)) {
-    strokeSegments(state.overlays.crater, "rgba(248,197,95,1)", CRATER_OUTLINE_WIDTH);
+    strokeSegments(state.overlays.crater, "rgba(248,197,95,1)",
+      outlineWidth(CRATER_OUTLINE_WIDTH_FIT, CRATER_OUTLINE_WIDTH_CLOSE));
   }
 }
 function biomeHighlightKey(region) {
@@ -2406,10 +2416,15 @@ $("layer-slider").addEventListener("input", (event) => {
 for (const id of ["mode-biome", "mode-depth", "layer-resolution", "opt-floating-island"]) {
   $(id).addEventListener("change", loadLayerImage);
 }
-$("toggle-explore").addEventListener("click", () => {
+$("toggle-display").addEventListener("click", () => {
   const panel = $("panel");
   panel.classList.toggle("hidden");
-  $("toggle-explore").setAttribute("aria-pressed", String(!panel.classList.contains("hidden")));
+  $("toggle-display").setAttribute("aria-pressed", String(!panel.classList.contains("hidden")));
+  scheduleDraw();
+});
+$("fit-map").addEventListener("click", () => {
+  state.center = [0, 0];
+  state.zoom = 1;
   scheduleDraw();
 });
 $("toggle-info").addEventListener("click", () => {

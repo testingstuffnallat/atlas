@@ -57,6 +57,39 @@ fn saved_slot_locations_checkbox_sits_above_loaded_slots_in_save_data() {
     );
 }
 #[test]
+fn map_toolbar_and_footer_layout_match_on_desktop_and_web() {
+    // Display/Information Panel toggles sit at the right of the
+    // desktop second toolbar and the web toolbar; Fit Map is in
+    // the one-row bottom bar on desktop 2D, desktop 3D and web,
+    // with the counter centred. Export stays desktop-only.
+    let app = include_str!("app.rs");
+    assert!(app.contains("\"Display Panel\""));
+    assert!(app.contains("\"Information Panel\""));
+    assert!(!app.contains("Explore panel"));
+    let toolbar = app.split("pub(crate) fn map_toolbar").nth(1).unwrap();
+    let toolbar = toolbar
+        .split("pub(crate) fn switching_busy")
+        .next()
+        .unwrap();
+    assert!(
+        !toolbar.contains("button(\"Fit Map\")"),
+        "Fit Map left the toolbar"
+    );
+    let footer = include_str!("ui_polish.rs");
+    assert!(footer.contains("pub fn map_bottom_bar"));
+    assert!(footer.contains("\"Fit Map\""));
+    assert!(footer.contains("\"Export Map PNG\""));
+    let web = include_str!("../web-map/index.html");
+    assert!(web.contains(">Display Panel</button>"));
+    assert!(web.contains(">Information Panel</button>"));
+    assert!(web.contains("id=\"fit-map\""));
+    assert!(web.contains("id=\"counts\""));
+    assert!(!web.contains("Export Map PNG"));
+    let css = include_str!("../web-map/style.css");
+    assert!(css.contains("grid-template-columns: 1fr auto 1fr"));
+    assert!(css.contains("#panel-toggles"));
+}
+#[test]
 fn grid_availability_notes_match_on_desktop_and_web() {
     // A grid the import cannot draw is disabled upfront with the
     // same note on both maps, not left tickable on desktop while
@@ -807,11 +840,11 @@ fn side_panels_can_be_hidden_and_reopened() {
     let mut atlas = Atlas::from_context(&ctx);
     ctx.style_mut(|s| s.animation_time = 0.0);
     let output = frame(&mut atlas, &ctx, vec![]);
-    let toggle = text_position(&output, "Explore panel");
+    let toggle = text_position(&output, "Display Panel");
     click(&mut atlas, &ctx, toggle);
     assert!(!atlas.left_open);
     let output = frame(&mut atlas, &ctx, vec![]);
-    let toggle = text_position(&output, "Explore panel");
+    let toggle = text_position(&output, "Display Panel");
     click(&mut atlas, &ctx, toggle);
     assert!(atlas.left_open);
     let output = frame(&mut atlas, &ctx, vec![]);

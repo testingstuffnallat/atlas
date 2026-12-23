@@ -3,11 +3,14 @@
 A local, browser version of the Atlas 2D map: biome and depth layers,
 placed objects, spawn slots, authored sites, custom markers and Goto.
 
-Layout mirrors the desktop Map: Explore panel (Markers, Map with
-Options, Grids, Overlays and Scanner Room Coverage subsections, Object
-Filters, Objects, and Goto pinned below the scrolling sections),
-centre map with footer counts, and Information panel (Object Data,
-Biome, Marker Colours, Biome Legend). Objects use the desktop
+Layout mirrors the desktop Map: Display Panel and Information
+Panel toggles at the right of the toolbar, Display Panel (Markers,
+Map with Options, Grids, Overlays and Scanner Room Coverage
+subsections, Object Filters, Objects, and Goto pinned below the
+scrolling sections), centre map with a one-row footer (Fit Map at
+the left, placed/slot counter centred, no Export Map PNG because
+export is desktop-only), and Information Panel (Object Data, Biome,
+Marker Colours, Biome Legend). Objects use the desktop
 category grouping, merged variants, placed/slot counts, search,
 capability filters and category checkboxes. Authored sites follow
 the selected object prefabs, as on desktop; there is no separate
@@ -46,7 +49,7 @@ shows.
 
 Excluded, by request or because the data is not served: themes
 (Atlas Dark palette only), terrain textures and their toggles
-(Terrain LOD, Trim Map Edge, Smooth Edges; without Trim Map Edge the
+(Terrain LOD and Trim Map Edge; without Trim Map Edge the
 web depth edge shows the full imported terrain, matching the desktop
 toggle-off default), Depth Map Settings
 (desktop only; the web map still renders the shared applied depth
