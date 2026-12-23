@@ -913,7 +913,7 @@ impl Dashboard {
                         crate::ui_polish::metric_card(
                             ui,
                             "Remaining on the saved game clock",
-                            &duration(Some(seconds)),
+                            &crate::format::duration_optional(Some(seconds)),
                             ACCENT(),
                         );
                         ui.add_space(crate::ui_polish::SPACE_SM);
@@ -932,7 +932,7 @@ impl Dashboard {
                         });
                     }
                     if !snapshot.next.is_empty() {
-                        egui::CollapsingHeader::new("Next events")
+                        crate::ui_polish::collapsing_header(ui, "Next events")
                             .default_open(true)
                             .show(ui, |ui| {
                                 for id in &snapshot.next {
@@ -966,15 +966,18 @@ impl Dashboard {
             ids.sort_by_key(|id| snapshot.index.title(id).to_lowercase());
         }
         let rows = columns.values().map(Vec::len).max().unwrap_or(1);
-        let col_w = 196.;
+        let columns_wide = (max_layer - min_layer + 1).max(1) as f32;
+        // Fit the diagram to the panel: no horizontal scrollbar.
+        // Narrow panels get narrower columns and truncated labels.
+        let col_w = (ui.available_width() / columns_wide).clamp(72., 196.);
         let row_h = 58.;
-        let width = ((max_layer - min_layer + 1) as f32 * col_w).max(ui.available_width());
+        let width = columns_wide * col_w;
         let height = rows as f32 * row_h + 30.;
         ui.weak(format!(
             "{} connected events, {} connections. Routes are alternatives (OR), inputs on one route are all required (AND).",
             nodes.len(), edges.len()
         ));
-        egui::ScrollArea::horizontal()
+        crate::ui_polish::vertical_scroll_area()
             .id_salt("progression-diagram")
             .auto_shrink([false, true])
             .show(ui, |ui| {
@@ -1083,9 +1086,9 @@ impl Dashboard {
                         self.selected = snapshot.index.display(id);
                     }
                 }
-                ui.painter().text(rect.left_bottom(), egui::Align2::LEFT_BOTTOM,
+                crate::ui_polish::painted_label(ui.painter(), rect.left_bottom(), egui::Align2::LEFT_BOTTOM,
                     "Earlier / Selected / Next, numbered circles are alternative routes, red dashed must not complete, gold numbered are ordered",
-                    crate::ui_polish::diagram_font(ui, 0.61), MUTED());
+                    crate::ui_polish::diagram_font(ui, 0.61), MUTED(), rect.width());
             });
     }
     /// Recursive OR/AND tree for the selected event. Every connected
@@ -1224,7 +1227,10 @@ impl Dashboard {
                     ui.label(condition);
                 }
                 if let Some(seconds) = route.delay {
-                    ui.weak(format!("Then wait {}", duration(Some(seconds))));
+                    ui.weak(format!(
+                        "Then wait {}",
+                        crate::format::duration_optional(Some(seconds))
+                    ));
                 }
             });
             if !route.guard.is_empty() {

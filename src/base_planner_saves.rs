@@ -705,11 +705,12 @@ impl Planner {
             let mut open = true;
             let mut apply = false;
             let mut cancel = false;
-            egui::Window::new("Rename Base Plan")
-                .collapsible(false)
-                .resizable(false)
-                .open(&mut open)
-                .show(ctx, |ui| {
+            crate::ui_polish::dialog_window(
+                ctx,
+                "Rename Base Plan",
+                Some(&mut open),
+                crate::ui_polish::DialogOptions::default(),
+                |ui| {
                     ui.add(egui::TextEdit::singleline(&mut name).char_limit(100));
                     crate::ui_polish::button_group(ui, |ui| {
                         cancel = ui.button("Cancel").clicked();
@@ -721,7 +722,8 @@ impl Planner {
                             apply = rename.clicked();
                         }
                     });
-                });
+                },
+            );
             if apply {
                 match self.library.rename_file(&path, &name) {
                     Ok(()) => self.library.status = Some("Renamed plan.".into()),
@@ -738,11 +740,12 @@ impl Planner {
             let mut open = true;
             let mut remove = false;
             let mut cancel = false;
-            egui::Window::new("Delete base plan?")
-                .collapsible(false)
-                .resizable(false)
-                .open(&mut open)
-                .show(ctx, |ui| {
+            crate::ui_polish::dialog_window(
+                ctx,
+                "Delete base plan?",
+                Some(&mut open),
+                crate::ui_polish::DialogOptions::default(),
+                |ui| {
                     ui.label(format!(
                         "Delete {}?",
                         path.file_stem().unwrap_or_default().to_string_lossy()
@@ -751,7 +754,8 @@ impl Planner {
                         cancel = ui.button("Cancel").clicked();
                         remove = ui.add(crate::ui_polish::danger_button("Delete")).clicked();
                     });
-                });
+                },
+            );
             if remove {
                 match std::fs::remove_file(&path) {
                     Ok(()) => {
@@ -772,11 +776,12 @@ impl Planner {
             let mut open = true;
             let mut save = false;
             let mut cancel = false;
-            egui::Window::new("Save Base Plan")
-                .collapsible(false)
-                .resizable(false)
-                .open(&mut open)
-                .show(ctx, |ui| {
+            crate::ui_polish::dialog_window(
+                ctx,
+                "Save Base Plan",
+                Some(&mut open),
+                crate::ui_polish::DialogOptions::default(),
+                |ui| {
                     ui.label(format!(
                         "{} components",
                         draft.plan.placements.len() + draft.plan.attachments.len()
@@ -796,7 +801,8 @@ impl Planner {
                             save = save_button.clicked();
                         }
                     });
-                });
+                },
+            );
             if save {
                 match self.library.write_save(&draft.name, &draft.plan) {
                     Ok(path) => {
@@ -819,11 +825,12 @@ impl Planner {
             let mut open = true;
             let mut action = None;
             let mut cancel = false;
-            egui::Window::new("Load Base Plan")
-                .collapsible(false)
-                .resizable(false)
-                .open(&mut open)
-                .show(ctx, |ui| {
+            crate::ui_polish::dialog_window(
+                ctx,
+                "Load Base Plan",
+                Some(&mut open),
+                crate::ui_polish::DialogOptions::default(),
+                |ui| {
                     ui.strong(&draft.name);
                     let groups = groups(&draft.plan, &self.data.pieces);
                     let selected = draft
@@ -876,7 +883,8 @@ impl Planner {
                             }
                         });
                     }
-                });
+                },
+            );
             if let Some(replace) = action {
                 let groups = groups(&draft.plan, &self.data.pieces);
                 let members = draft.base.and_then(|id| {

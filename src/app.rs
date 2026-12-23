@@ -1033,7 +1033,7 @@ impl DistributionApp {
         egui::TopBottomPanel::top("map_toolbar").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(10., 7.);
-                ui.add_space(4.);
+                ui.add_space(crate::ui_polish::SPACE_XS);
                 selected = Some(self.profile_toolbar_contents(ui));
                 if self.saves.snapshot.is_some() {
                     ui.separator();
@@ -1131,12 +1131,10 @@ impl DistributionApp {
                 let mut sections_open = None;
                 crate::ui_polish::expand_collapse_all(ui, &mut sections_open);
                 ui.add_space(crate::ui_polish::SPACE_LG);
-                crate::ui_polish::resizable_section_state(
+                crate::ui_polish::collapsing_section_state(
                     ui,
                     "settings-appearance",
                     "Appearance",
-                    crate::ui_polish::SECTION_HEIGHT_SM,
-                    crate::ui_polish::SECTION_MIN_HEIGHT,
                     true,
                     sections_open,
                     |ui| {
@@ -1210,12 +1208,10 @@ impl DistributionApp {
                     },
                 );
                 if self.unfinished.mcp {
-                crate::ui_polish::resizable_section_state(
+                crate::ui_polish::collapsing_section_state(
                     ui,
                     "settings-mcp",
                     "AI Control (MCP)",
-                    crate::ui_polish::SECTION_HEIGHT_SM,
-                    crate::ui_polish::SECTION_MIN_HEIGHT,
                     false,
                     sections_open,
                     |ui| {
@@ -1248,24 +1244,20 @@ impl DistributionApp {
                     },
                 );
                 }
-                crate::ui_polish::resizable_section_state(
+                crate::ui_polish::collapsing_section_state(
                     ui,
                     "settings-storage",
                     "Import Data Storage",
-                    crate::ui_polish::SECTION_HEIGHT_MD,
-                    crate::ui_polish::SECTION_MIN_HEIGHT,
                     false,
                     sections_open,
                     |ui| {
                         restart = self.storage.ui(ui, busy);
                     },
                 );
-                crate::ui_polish::resizable_section_state(
+                crate::ui_polish::collapsing_section_state(
                     ui,
                     "settings-object-info",
                     "Object Information",
-                    crate::ui_polish::SECTION_HEIGHT_SM,
-                    crate::ui_polish::SECTION_MIN_HEIGHT,
                     false,
                     sections_open,
                     |ui| {
@@ -1275,12 +1267,10 @@ impl DistributionApp {
                         ui.checkbox(&mut self.display.file_paths, "Show object file paths");
                     },
                 );
-                crate::ui_polish::resizable_section_state(
+                crate::ui_polish::collapsing_section_state(
                     ui,
                     "settings-keybinds",
                     "Keybinds",
-                    crate::ui_polish::SECTION_HEIGHT_MD,
-                    crate::ui_polish::SECTION_MIN_HEIGHT,
                     false,
                     sections_open,
                     |ui| {
@@ -1301,12 +1291,10 @@ impl DistributionApp {
                         }
                     },
                 );
-                crate::ui_polish::resizable_section_state(
+                crate::ui_polish::collapsing_section_state(
                     ui,
                     "settings-unfinished",
                     "Unfinished",
-                    crate::ui_polish::SECTION_HEIGHT_SM,
-                    crate::ui_polish::SECTION_MIN_HEIGHT,
                     false,
                     sections_open,
                     |ui| {
@@ -1364,12 +1352,10 @@ impl DistributionApp {
                         }
                     },
                 );
-                crate::ui_polish::resizable_section_state(
+                crate::ui_polish::collapsing_section_state(
                     ui,
                     "settings-debug",
                     "Debug",
-                    crate::ui_polish::SECTION_HEIGHT_MD,
-                    crate::ui_polish::SECTION_MIN_HEIGHT,
                     false,
                     sections_open,
                     |ui| {
@@ -1572,12 +1558,10 @@ impl DistributionApp {
                         }
                     },
                 );
-                crate::ui_polish::resizable_section_state(
+                crate::ui_polish::collapsing_section_state(
                     ui,
                     "settings-about",
                     "About",
-                    crate::ui_polish::SECTION_HEIGHT_SM,
-                    crate::ui_polish::SECTION_MIN_HEIGHT,
                     false,
                     sections_open,
                     |ui| {
@@ -1714,12 +1698,14 @@ impl DistributionApp {
         let mut params = self.depth_pending.unwrap_or(self.debug.depth);
         let mut changed = false;
         let mut refresh = false;
-        egui::Window::new("Depth Map Settings")
-            .open(&mut open)
-            .resizable(true)
-            .default_width(360.0)
-            .default_height(640.0)
-            .show(ctx, |ui| {
+        crate::ui_polish::dialog_window(
+            ctx,
+            "Depth Map Settings",
+            Some(&mut open),
+            crate::ui_polish::DialogOptions::default()
+                .resizable()
+                .default_size([360.0, 640.0]),
+            |ui| {
                 crate::ui_polish::button_group(ui, |ui| {
                     for preset in maps::DepthPreset::ALL {
                         if ui
@@ -1751,7 +1737,7 @@ impl DistributionApp {
                     });
                 });
                 ui.separator();
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                crate::ui_polish::vertical_scroll_area().show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         changed |= ui.checkbox(&mut params.hillshade, "Hillshade").changed();
                         changed |= ui
@@ -1867,7 +1853,8 @@ impl DistributionApp {
                         51.0..=100.0,
                     );
                 });
-            });
+            },
+        );
         self.depth_window_open = open;
         if changed {
             // Sliders, checkboxes and presets edit pending values
@@ -1909,21 +1896,18 @@ impl DistributionApp {
         let previous = self.screen;
         self.tab_keyboard(ctx);
         egui::TopBottomPanel::top("application_tabs").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    self.navigation_tab(ui, AppScreen::Settings, "Settings");
-                    if game_profile::capabilities().save_files {
-                        self.navigation_tab(ui, AppScreen::Saves, "Saves");
-                    }
-                    self.navigation_tab(ui, AppScreen::GameData, "Import Data");
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        for (screen, name) in
-                            primary_tabs(game_profile::active(), self.unfinished.map_3d)
-                        {
-                            self.navigation_tab(ui, screen, name);
-                        }
-                    });
-                });
+            // Wrapped, never clipped: at narrow widths or large
+            // text the tabs flow onto a second row in reading
+            // order instead of running off the window edge.
+            ui.horizontal_wrapped(|ui| {
+                for (screen, name) in primary_tabs(game_profile::active(), self.unfinished.map_3d) {
+                    self.navigation_tab(ui, screen, name);
+                }
+                self.navigation_tab(ui, AppScreen::GameData, "Import Data");
+                if game_profile::capabilities().save_files {
+                    self.navigation_tab(ui, AppScreen::Saves, "Saves");
+                }
+                self.navigation_tab(ui, AppScreen::Settings, "Settings");
             });
         });
         if previous == AppScreen::Encyclopedia && self.screen != previous {

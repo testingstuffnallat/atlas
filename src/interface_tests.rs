@@ -1122,3 +1122,104 @@ fn below_zero_import_renders_each_major_2d_layer() {
         );
     }
 }
+
+#[test]
+fn ui_token_guardrail_and_no_horizontal_scrollbars() {
+    // Design tokens live in ui_polish. Map/data/debug palettes are
+    // named exemptions beside the data they encode; every other
+    // screen uses palette accessors, diagram_font and SPACE_*
+    // tokens. Horizontal scrollbars are banned everywhere: content
+    // wraps or scales to the panel instead.
+    const EXEMPT: &[&str] = &[
+        "src/ui_polish.rs",
+        "src/map_screen.rs",
+        "src/map_screen/interaction.rs",
+        "src/map3d/scene.rs",
+        "src/map3d/export.rs",
+        "src/map3d/planner.rs",
+        "src/overlays.rs",
+        "src/debug.rs",
+        "src/maps.rs",
+        "src/mesh_depth.rs",
+        "src/planning.rs",
+        "src/companion/sharing.rs",
+        "src/game_profile.rs",
+        "src/structures.rs",
+        "src/terrain_colours.rs",
+    ];
+    fn visit(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                visit(&path, root, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(
+                    path.strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                );
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    visit(&root.join("src"), root, &mut files);
+    let mut failures = Vec::new();
+    for file in files {
+        let source = std::fs::read_to_string(root.join(&file)).unwrap();
+        // Test modules may set explicit sizes to exercise layouts.
+        let production = source.split("#[cfg(test)]").next().unwrap_or(&source);
+        for banned in [
+            "ScrollArea::both",
+            "ScrollArea::horizontal",
+            "ScrollArea::vertical",
+        ] {
+            // The one both-axes viewport lives in vertical_scroll_area,
+            // with horizontal scrolling disabled.
+            let haystack = if file == "src/ui_polish.rs" {
+                production.replace(
+                    "egui::ScrollArea::both().hscroll(false).min_scrolled_width(0.)",
+                    "",
+                )
+            } else {
+                production.to_owned()
+            };
+            if haystack.contains(banned) {
+                failures.push(format!("{file}: {banned}, use vertical_scroll_area"));
+            }
+        }
+        if file != "src/ui_polish.rs" && production.contains("CollapsingHeader::new") {
+            failures.push(format!(
+                "{file}: raw CollapsingHeader::new, use collapsing_header"
+            ));
+        }
+        if file != "src/ui_polish.rs" && production.contains("Window::new") {
+            failures.push(format!("{file}: raw Window::new, use dialog_window"));
+        }
+        if EXEMPT.contains(&file.as_str()) {
+            continue;
+        }
+        for (label, needle) in [
+            ("literal colour", "Color32::from_rgb("),
+            ("literal colour", "Color32::from_rgba"),
+            ("literal font", "FontId::proportional("),
+        ] {
+            // Dynamic colours/fonts from data or tokens are fine;
+            // only a numeric literal as first argument is chrome drift.
+            for (index, _) in production.match_indices(needle) {
+                let rest = production[index + needle.len()..].trim_start();
+                if rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                    failures.push(format!("{file}: {label} {needle}"));
+                }
+            }
+        }
+        for (index, _) in production.match_indices("add_space(") {
+            let rest = production[index + "add_space(".len()..].trim_start();
+            if rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                failures.push(format!("{file}: literal add_space"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

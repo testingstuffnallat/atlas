@@ -341,7 +341,7 @@ impl Crafting {
             // Closed-set model: searching forces groups open without
             // touching the set, so clearing restores them exactly.
             let open = searching || !self.category_closed.contains(&path);
-            let header = egui::CollapsingHeader::new(name)
+            let header = crate::ui_polish::collapsing_header(ui, name)
                 .id_salt(&path)
                 .open(Some(open))
                 .show(ui, |ui| self.category_tree(ui, child, &path, searching));
@@ -571,8 +571,8 @@ impl Crafting {
         self.refresh_stock();
         egui::SidePanel::left("catalog")
             // Wider than the list token: rows carry a quantity stepper.
-            .default_width(400.0)
-            .width_range(crate::ui_polish::LIST_SIDEBAR.min..=650.0)
+            .default_width(400.0_f32.min(crate::ui_polish::window_width(ctx) * 0.5))
+            .width_range(180.0..=(crate::ui_polish::window_width(ctx) * 0.55).clamp(180.0, 650.0))
             .resizable(true)
             .show(ctx, |ui| {
                 crate::ui_polish::sidebar_scroll_pill(ui, "crafting-sidebar-scroll", false, |ui| {

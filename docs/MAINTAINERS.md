@@ -39,6 +39,12 @@ Imported game-derived files live under the user's application data directory (`d
 
 Keep game-derived content out of GitHub. The packager's audit is a final guard, not a substitute for checking what an extractor writes.
 
+## GUI consistency
+
+Shared chrome tokens, components, scrolling and responsive rules,
+plus the split/rename/expand-on-touch conventions, are in
+`docs/GUI_CONSISTENCY.md`.
+
 ## Making changes safely
 
 Trace a user action from its screen into the model or importer, then check the state owner and data lifecycle before editing. Prefer adding a small named helper when parsing, validation, coordinate conversion, or ownership rules need explanation. Comment on why a rule exists or what evidence supports it; avoid comments that only repeat the next line of code. Keep the map independent of other tabs so the app can start when no map dataset is installed.

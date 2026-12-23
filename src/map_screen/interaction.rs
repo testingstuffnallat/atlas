@@ -72,8 +72,8 @@ impl Atlas {
             // Wider than the shared list default so paired controls
             // such as the Aurora Before/After explosion buttons fit
             // on one line without their labels wrapping.
-            .default_width(360.0)
-            .width_range(crate::ui_polish::LIST_SIDEBAR.range())
+            .default_width(360.0_f32.min(crate::ui_polish::window_width(ctx) * 0.42))
+            .width_range(crate::ui_polish::LIST_SIDEBAR.responsive_range(crate::ui_polish::window_width(ctx), 0.42))
             .show_animated(ctx, self.left_open, |ui| {
                 // Go To is pinned below the scrolling sections: a
                 // single non-collapsible, non-resizable row stuck to
@@ -851,8 +851,14 @@ impl Atlas {
                 );
             });
         egui::SidePanel::right("inspector")
-            .default_width(crate::ui_polish::INSPECTOR_SIDEBAR.default)
-            .width_range(crate::ui_polish::INSPECTOR_SIDEBAR.range())
+            .default_width(
+                crate::ui_polish::INSPECTOR_SIDEBAR
+                    .responsive_default(crate::ui_polish::window_width(ctx), 0.42),
+            )
+            .width_range(
+                crate::ui_polish::INSPECTOR_SIDEBAR
+                    .responsive_range(crate::ui_polish::window_width(ctx), 0.42),
+            )
             .show_animated(ctx, self.right_open, |ui| {
                 crate::ui_polish::sidebar_scroll(ui, "inspector_scroll", |ui| {
                     crate::ui_polish::resizable_section_state(

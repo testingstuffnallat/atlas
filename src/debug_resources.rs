@@ -174,14 +174,16 @@ impl ResourceMonitor {
         ctx.request_repaint_after(SAMPLE_INTERVAL);
         let enabled = self.enabled;
         let latest = self.latest.as_ref();
-        egui::Window::new("Resource Monitor")
-            .open(open)
-            .movable(true)
-            .resizable(true)
-            .collapsible(true)
-            .default_size([380.0, 560.0])
-            .min_width(300.0)
-            .show(ctx, |ui| {
+        crate::ui_polish::dialog_window(
+            ctx,
+            "Resource Monitor",
+            Some(open),
+            crate::ui_polish::DialogOptions::default()
+                .resizable()
+                .collapsible()
+                .default_size([380.0, 560.0])
+                .min_width(300.0),
+            |ui| {
                 if !enabled {
                     ui.label("Sampling is disabled.");
                     ui.small("Enable the resource monitor to start sampling.");
@@ -195,7 +197,8 @@ impl ResourceMonitor {
                     return;
                 };
                 sample_ui(ui, sample);
-            });
+            },
+        );
     }
 }
 
@@ -206,14 +209,14 @@ impl Drop for ResourceMonitor {
 }
 
 fn sample_ui(ui: &mut egui::Ui, sample: &ResourceSample) {
-    metric_row(
+    crate::ui_polish::resource_metric_row(
         ui,
         "System CPU",
         sample.cpu_percent.map(|percent| format!("{percent:.1}%")),
         sample.cpu_percent.map(|percent| percent / 100.0),
         "Sampling…",
     );
-    metric_row(
+    crate::ui_polish::resource_metric_row(
         ui,
         "Process CPU",
         sample
@@ -223,49 +226,59 @@ fn sample_ui(ui: &mut egui::Ui, sample: &ResourceSample) {
         "Sampling…",
     );
     ui.separator();
-    metric_row(
+    crate::ui_polish::resource_metric_row(
         ui,
         "Memory",
         match (sample.memory_used_bytes, sample.memory_total_bytes) {
             (Some(used), Some(total)) => Some(format!(
                 "{} of {} used",
-                format_bytes(used),
-                format_bytes(total)
+                crate::format::size_bytes_binary(used),
+                crate::format::size_bytes_binary(total)
             )),
-            (Some(used), None) => Some(format!("{} used", format_bytes(used))),
+            (Some(used), None) => Some(format!("{} used", crate::format::size_bytes_binary(used))),
             _ => None,
         },
         fraction(sample.memory_used_bytes, sample.memory_total_bytes),
         "Not available on this system",
     );
-    metric_row(
+    crate::ui_polish::resource_metric_row(
         ui,
         "Process Memory",
-        sample.process_memory_bytes.map(format_bytes),
+        sample
+            .process_memory_bytes
+            .map(crate::format::size_bytes_binary),
         fraction(sample.process_memory_bytes, sample.memory_total_bytes),
         "Not available on this system",
     );
     ui.separator();
     if sample.gpu_percent.is_none() && sample.gpu_memory_used_bytes.is_none() {
-        metric_row(ui, "GPU", None, None, "Not available on this system");
+        crate::ui_polish::resource_metric_row(
+            ui,
+            "GPU",
+            None,
+            None,
+            "Not available on this system",
+        );
     } else {
-        metric_row(
+        crate::ui_polish::resource_metric_row(
             ui,
             "GPU",
             sample.gpu_percent.map(|percent| format!("{percent:.1}%")),
             sample.gpu_percent.map(|percent| percent / 100.0),
             "Not available on this system",
         );
-        metric_row(
+        crate::ui_polish::resource_metric_row(
             ui,
             "GPU Memory",
             match (sample.gpu_memory_used_bytes, sample.gpu_memory_total_bytes) {
                 (Some(used), Some(total)) => Some(format!(
                     "{} of {} used",
-                    format_bytes(used),
-                    format_bytes(total)
+                    crate::format::size_bytes_binary(used),
+                    crate::format::size_bytes_binary(total)
                 )),
-                (Some(used), None) => Some(format!("{} used", format_bytes(used))),
+                (Some(used), None) => {
+                    Some(format!("{} used", crate::format::size_bytes_binary(used)))
+                }
                 _ => None,
             },
             fraction(sample.gpu_memory_used_bytes, sample.gpu_memory_total_bytes),
@@ -273,17 +286,17 @@ fn sample_ui(ui: &mut egui::Ui, sample: &ResourceSample) {
         );
     }
     ui.separator();
-    metric_row(
+    crate::ui_polish::resource_metric_row(
         ui,
         "Disk",
         match (sample.disk_used_bytes, sample.disk_total_bytes) {
             (Some(used), Some(total)) => Some(format!(
                 "{} of {} used, {} free",
-                format_bytes(used),
-                format_bytes(total),
-                format_bytes(total.saturating_sub(used))
+                crate::format::size_bytes_binary(used),
+                crate::format::size_bytes_binary(total),
+                crate::format::size_bytes_binary(total.saturating_sub(used))
             )),
-            (Some(used), None) => Some(format!("{} used", format_bytes(used))),
+            (Some(used), None) => Some(format!("{} used", crate::format::size_bytes_binary(used))),
             _ => None,
         },
         fraction(sample.disk_used_bytes, sample.disk_total_bytes),
@@ -310,55 +323,10 @@ fn sample_ui(ui: &mut egui::Ui, sample: &ResourceSample) {
     }
 }
 
-/// One labelled metric: label and value on a line, bar underneath when a
-/// fraction is known. `missing_text` is shown when there is no value.
-fn metric_row(
-    ui: &mut egui::Ui,
-    label: &str,
-    value: Option<String>,
-    fraction: Option<f32>,
-    missing_text: &str,
-) {
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(label).strong());
-        ui.with_layout(
-            egui::Layout::right_to_left(egui::Align::Center),
-            |ui| match &value {
-                Some(value) => ui.label(value),
-                None => ui.label(egui::RichText::new(missing_text).weak()),
-            },
-        );
-    });
-    if let Some(fraction) = fraction {
-        ui.add(
-            egui::ProgressBar::new(fraction.clamp(0.0, 1.0))
-                .desired_width(ui.available_width())
-                .desired_height(10.0),
-        );
-    }
-    ui.add_space(4.0);
-}
-
 fn fraction(used: Option<u64>, total: Option<u64>) -> Option<f32> {
     match (used, total) {
         (Some(used), Some(total)) if total > 0 => Some(used as f32 / total as f32),
         _ => None,
-    }
-}
-
-/// Human-readable byte count, for example `512 B`, `12.3 MiB`, `1.0 GiB`.
-fn format_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
     }
 }
 
@@ -1403,12 +1371,18 @@ mod tests {
     }
 
     #[test]
-    fn format_bytes_units() {
-        assert_eq!(format_bytes(0), "0 B");
-        assert_eq!(format_bytes(512), "512 B");
-        assert_eq!(format_bytes(1536), "1.5 KiB");
-        assert_eq!(format_bytes(12 * 1024 * 1024), "12.0 MiB");
-        assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.0 GiB");
+    fn size_bytes_binary_units() {
+        assert_eq!(crate::format::size_bytes_binary(0), "0 B");
+        assert_eq!(crate::format::size_bytes_binary(512), "512 B");
+        assert_eq!(crate::format::size_bytes_binary(1536), "1.5 KiB");
+        assert_eq!(
+            crate::format::size_bytes_binary(12 * 1024 * 1024),
+            "12.0 MiB"
+        );
+        assert_eq!(
+            crate::format::size_bytes_binary(3 * 1024 * 1024 * 1024),
+            "3.0 GiB"
+        );
     }
 
     #[test]

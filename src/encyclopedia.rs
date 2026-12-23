@@ -349,8 +349,8 @@ impl Encyclopedia {
         let previous_selection = self.selected;
         let matches = self.search_results(&query);
         egui::SidePanel::left("encyclopedia_sidebar")
-            .default_width(crate::ui_polish::LIST_SIDEBAR.default)
-            .width_range(crate::ui_polish::LIST_SIDEBAR.range())
+            .default_width(crate::ui_polish::LIST_SIDEBAR.responsive_default(crate::ui_polish::window_width(ctx), 0.45))
+            .width_range(crate::ui_polish::LIST_SIDEBAR.responsive_range(crate::ui_polish::window_width(ctx), 0.45))
             .show(ctx, |ui| {
                 // Outer scroll so neither section is stranded off-panel
                 // in a short window; left panel gets no pill clearance.
@@ -540,9 +540,9 @@ impl Encyclopedia {
                         crate::ui_polish::card(ui, |ui| self.player.ui(ui, &self.data_dir, tracks));
                     }
                     {
-                        ui.add_space(10.0);
+                        ui.add_space(crate::ui_polish::SPACE_SM);
                         if !entry.body.trim().is_empty() {
-                            egui::CollapsingHeader::new("PDA entry")
+                            crate::ui_polish::collapsing_header(ui, "PDA entry")
                                 .id_salt(("entry_body", &entry.id))
                                 .default_open(true)
                                 .show(ui, |ui| {
@@ -567,9 +567,12 @@ impl Encyclopedia {
                             if (self.display.tech_name || self.display.prefer_ids)
                                 && !entry.details.techtypes.is_empty()
                             {
-                                egui::CollapsingHeader::new("Technical Details").show(ui, |ui| {
-                                    ui.label(entry.details.techtypes.join(", "));
-                                });
+                                crate::ui_polish::collapsing_header(ui, "Technical Details").show(
+                                    ui,
+                                    |ui| {
+                                        ui.label(entry.details.techtypes.join(", "));
+                                    },
+                                );
                             }
                         });
                         if let Some(status) = &self.details_status {
@@ -586,12 +589,15 @@ impl Encyclopedia {
         if self.enlarged
             && let Some((_, Ok(texture))) = &self.image
         {
-            egui::Window::new("Encyclopedia image")
-                .id(egui::Id::new("encyclopedia_image_window"))
-                .open(&mut self.enlarged)
-                .resizable(true)
-                .default_size([900.0, 650.0])
-                .show(ctx, |ui| {
+            crate::ui_polish::dialog_window(
+                ctx,
+                "Encyclopedia image",
+                Some(&mut self.enlarged),
+                crate::ui_polish::DialogOptions::default()
+                    .resizable()
+                    .id("encyclopedia_image_window")
+                    .default_size([900.0, 650.0]),
+                |ui| {
                     ui.horizontal_wrapped(|ui| {
                         crate::ui_polish::button_group(ui, |ui| {
                             if ui.selectable_label(self.fit, "Fit").clicked() {
@@ -615,15 +621,22 @@ impl Encyclopedia {
                             self.fit = false;
                         }
                     });
-                    let size = if self.fit {
+                    let mut size = if self.fit {
                         fit_size(texture.size_vec2(), ui.available_size())
                     } else {
                         texture.size_vec2() * self.zoom
                     };
-                    egui::ScrollArea::both().show(ui, |ui| {
+                    // No horizontal scrollbar: cap the displayed
+                    // width to the window and scroll vertically.
+                    let max_width = ui.available_width().max(24.);
+                    if size.x > max_width {
+                        size *= max_width / size.x;
+                    }
+                    crate::ui_polish::vertical_scroll_area().show(ui, |ui| {
                         ui.add(egui::Image::new(texture).fit_to_exact_size(size));
                     });
-                });
+                },
+            );
         }
         import
     }
@@ -1042,7 +1055,7 @@ fn acquisition_ui(ui: &mut egui::Ui, items: &[Acquisition], paths: bool) {
     if items.is_empty() {
         return;
     }
-    egui::CollapsingHeader::new("Acquisition & unlock")
+    crate::ui_polish::collapsing_header(ui, "Acquisition & unlock")
         .id_salt("entry_acquisition")
         .default_open(true)
         .show(ui, |ui| {
@@ -1060,7 +1073,7 @@ fn acquisition_ui(ui: &mut egui::Ui, items: &[Acquisition], paths: bool) {
                         response.on_hover_text(&item.description);
                     }
                 }
-                ui.add_space(6.0);
+                ui.add_space(crate::ui_polish::SPACE_XS);
             }
         });
 }
@@ -1071,7 +1084,7 @@ fn sections_ui(
     curve_previews: bool,
 ) {
     for (index, section) in sections.iter().enumerate() {
-        egui::CollapsingHeader::new(&section.title)
+        crate::ui_polish::collapsing_header(ui, &section.title)
             .id_salt(("entry_details", index))
             .default_open(true)
             .show(ui, |ui| {
@@ -1086,7 +1099,7 @@ fn sections_ui(
                     detail_rows_grid(ui, &rows, display.file_paths, index);
                 }
                 for note in &section.notes {
-                    ui.add_space(5.0);
+                    ui.add_space(crate::ui_polish::SPACE_XS);
                     let friendly = crate::format::friendly_script_refs(&note.text);
                     let response = ui.label(&friendly);
                     if friendly != note.text {
@@ -1305,7 +1318,7 @@ fn paint_curve_preview(ui: &egui::Ui, rect: egui::Rect, keys: &[CurveKey]) {
             rect.center(),
             egui::Align2::CENTER_CENTER,
             "No curve keys",
-            egui::FontId::proportional(12.0),
+            crate::ui_polish::diagram_font(ui, 0.72),
             visuals.weak_text_color(),
         );
         return;
@@ -1611,7 +1624,7 @@ fn tree_ui(
                 children,
             } => {
                 let expanded = open.contains(key);
-                let response = egui::CollapsingHeader::new(name)
+                let response = crate::ui_polish::collapsing_header(ui, name)
                     .id_salt(("encyclopedia_category", key))
                     .open(Some(expanded))
                     .show(ui, |ui| {

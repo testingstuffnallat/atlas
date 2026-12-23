@@ -273,12 +273,10 @@ impl Saves {
                         continue;
                     }
                     let open = searching || self.sections_open.contains(*key);
-                    let (_, header_clicked) = crate::ui_polish::resizable_section_state(
+                    let (_, header_clicked) = crate::ui_polish::collapsing_section_state(
                         ui,
                         &format!("save-{key}"),
                         &format!("{title} ({})", labels.len()),
-                        crate::ui_polish::SECTION_HEIGHT_MD,
-                        crate::ui_polish::SECTION_MIN_HEIGHT,
                         false,
                         Some(open),
                         |ui| {

@@ -443,12 +443,10 @@ impl Manager {
                     ("Base Planning", "Base Planning"),
                     ("Planning", "Tools"),
                 ] {
-                    crate::ui_polish::resizable_section_state(
+                    crate::ui_polish::collapsing_section_state(
                         ui,
                         &format!("game-data-{group}"),
                         display,
-                        crate::ui_polish::SECTION_HEIGHT_LG,
-                        crate::ui_polish::SECTION_MIN_HEIGHT,
                         // Primary group open by default, the rest closed.
                         group == "Map",
                         sections_open,
@@ -467,12 +465,10 @@ impl Manager {
                         },
                     );
                     if group == "Map" {
-                        crate::ui_polish::resizable_section_state(
+                        crate::ui_polish::collapsing_section_state(
                             ui,
                             "game-data-map-imports",
                             "Map Imports",
-                            crate::ui_polish::SECTION_HEIGHT_LG,
-                            crate::ui_polish::SECTION_MIN_HEIGHT,
                             true,
                             sections_open,
                             |ui| {
@@ -491,10 +487,12 @@ impl Manager {
             });
         });
         if let Some((key, label)) = self.confirm.clone() {
-            egui::Window::new("Delete imported data?")
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
+            crate::ui_polish::dialog_window(
+                ctx,
+                "Delete imported data?",
+                None,
+                crate::ui_polish::DialogOptions::default().anchor_center(),
+                |ui| {
                     ui.label(format!(
                         "Delete {} ({})?",
                         crate::identifiers::id_label(&label, &key),
@@ -515,15 +513,14 @@ impl Manager {
                             crate::ui_polish::danger_button("Delete Data"),
                         );
                         if self.imports_busy {
-                            delete.on_disabled_hover_text(
-                                "Wait for the current import to finish.",
-                            );
+                            delete.on_disabled_hover_text("Wait for the current import to finish.");
                         } else if delete.clicked() {
                             self.confirm = None;
                             action = Some(Action::Delete(key));
                         }
                     });
-                });
+                },
+            );
         }
         if self.worker.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));

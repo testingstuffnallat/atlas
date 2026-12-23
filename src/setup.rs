@@ -1199,16 +1199,21 @@ impl Setup {
             ));
         }
         let height = ui.available_height().max(80.);
-        egui::ScrollArea::both()
+        crate::ui_polish::vertical_scroll_area()
             .id_salt("import_log")
             .max_height(height)
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
+                let width = ui.available_width().max(24.);
+                ui.set_width(width);
+                ui.set_max_width(width);
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                 for line in &self.logs {
                     ui.add(
-                        egui::Label::new(egui::RichText::new(line).monospace()).selectable(true),
+                        egui::Label::new(egui::RichText::new(line).monospace())
+                            .selectable(true)
+                            .wrap(),
                     );
                 }
             });
@@ -1236,10 +1241,10 @@ impl Setup {
         }
         ui.separator();
         self.overall_progress_ui(ui);
-        ui.add_space(4.);
+        ui.add_space(crate::ui_polish::SPACE_XS);
         self.steps_ui(ui);
         if self.running {
-            ui.add_space(4.);
+            ui.add_space(crate::ui_polish::SPACE_XS);
             // Fine-grained progress inside the current operation, distinct
             // from the per-step bars above.
             let fraction = self
@@ -1377,7 +1382,7 @@ impl Setup {
                             ("full", "Full Mesh — World Terrain", "Complete world terrain at the selected detail, including sub-metre options."),
                         ] {
                             if source == "mini2" && !crate::game_profile::capabilities().scanner_terrain { continue; }
-                            ui.add_space(6.);
+                            ui.add_space(crate::ui_polish::SPACE_XS);
                             ui.label(egui::RichText::new(heading).strong().size(ui.text_style_height(&egui::TextStyle::Body) + 3.));
                             ui.weak(description);
                             for option in crate::map_imports::options().into_iter().filter(|o| o.source == source) {
@@ -2411,11 +2416,11 @@ mod progress_tests {
     #[test]
     fn elapsed_prefix_format() {
         assert_eq!(
-            runner::format_elapsed(std::time::Duration::from_secs(204)),
+            crate::format::elapsed_clock(std::time::Duration::from_secs(204)),
             "[00:03:24]"
         );
         assert_eq!(
-            runner::format_elapsed(std::time::Duration::from_secs(3725)),
+            crate::format::elapsed_clock(std::time::Duration::from_secs(3725)),
             "[01:02:05]"
         );
     }

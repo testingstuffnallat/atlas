@@ -27,16 +27,7 @@ fn camera_input_active(ctx: &egui::Context) -> bool {
             || i.pointer.secondary_down()
             || i.pointer.middle_down()
             || i.smooth_scroll_delta != egui::Vec2::ZERO
-            || [
-                egui::Key::W,
-                egui::Key::A,
-                egui::Key::S,
-                egui::Key::D,
-                egui::Key::C,
-                egui::Key::Space,
-            ]
-            .iter()
-            .any(|k| i.key_down(*k))
+            || camera::CAMERA_MOVE_KEYS.iter().any(|k| i.key_down(*k))
     })
 }
 mod camera;
@@ -1444,21 +1435,7 @@ impl Viewer {
                     } else {
                         self.camera.distance * 0.5
                     };
-                    let mut movement = [0.0; 3];
-                    let right = [-self.camera.yaw.cos(), 0.0, self.camera.yaw.sin()];
-                    let forward = [-self.camera.yaw.sin(), 0.0, -self.camera.yaw.cos()];
-                    for (key, direction) in [
-                        (egui::Key::W, forward),
-                        (egui::Key::S, mul(forward, -1.0)),
-                        (egui::Key::D, right),
-                        (egui::Key::A, mul(right, -1.0)),
-                        (egui::Key::Space, [0.0, 1.0, 0.0]),
-                        (egui::Key::C, [0.0, -1.0, 0.0]),
-                    ] {
-                        if ctx.input(|i| i.key_down(key)) {
-                            movement = add(movement, mul(direction, step));
-                        }
-                    }
+                    let movement = wasd_movement(ctx, self.camera.yaw, step);
                     if movement != [0.0; 3] {
                         if self.camera.first_person {
                             self.camera.position = add(self.camera.position, movement);
@@ -1587,12 +1564,14 @@ impl Viewer {
                     })),
                 });
                 if inside_label {
-                    painter.text(
+                    crate::ui_polish::painted_label(
+                        &painter,
                         rect.left_top() + egui::vec2(10.0, 10.0),
                         egui::Align2::LEFT_TOP,
                         "Inside cave",
                         crate::ui_polish::diagram_font(ui, 0.78),
                         crate::ui_polish::TEXT(),
+                        (rect.width() - 20.).max(1.),
                     );
                 }
                 if self.map_render_debug != debug::MapRenderDebug::Off {

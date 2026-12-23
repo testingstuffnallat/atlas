@@ -389,9 +389,27 @@ pub struct SidebarWidths {
     pub max: f32,
 }
 impl SidebarWidths {
-    pub fn range(self) -> std::ops::RangeInclusive<f32> {
-        self.min..=self.max
+    /// Width range capped to a share of the window, so a sidebar
+    /// shrinks at narrow widths instead of squeezing the centre
+    /// panel to nothing. The floor keeps rows usable; content wraps.
+    pub fn responsive_range(
+        self,
+        window_width: f32,
+        max_fraction: f32,
+    ) -> std::ops::RangeInclusive<f32> {
+        let cap = (window_width * max_fraction).clamp(160., self.max);
+        let min = self.min.min(cap);
+        min..=cap.max(min)
     }
+    pub fn responsive_default(self, window_width: f32, max_fraction: f32) -> f32 {
+        self.default
+            .min((window_width * max_fraction).clamp(160., self.max))
+    }
+}
+
+/// Window width for responsive panel decisions.
+pub fn window_width(ctx: &egui::Context) -> f32 {
+    ctx.content_rect().width()
 }
 /// The Tools navigation sidebar is fixed-width, not resizable: its
 /// ten short entries never need a wider panel. 192 keeps the same
@@ -1203,7 +1221,7 @@ pub fn labelled_path_field(
 pub fn danger_button(text: &str) -> egui::Button<'_> {
     egui::Button::new(RichText::new(text).color(RED()))
         .fill(RED().gamma_multiply(0.14))
-        .wrap_mode(egui::TextWrapMode::Extend)
+        .wrap_mode(egui::TextWrapMode::Wrap)
 }
 
 /// In-row destructive action (the small-button rule above).
@@ -1215,6 +1233,110 @@ pub fn danger_small_button(text: &str) -> egui::Button<'_> {
 pub fn icon_button(ui: &mut egui::Ui, text: &str, tooltip: &str) -> egui::Response {
     ui.add_sized([28., 28.], egui::Button::new(text))
         .on_hover_text(tooltip)
+}
+
+/// Shared dialog window: one place for collapsible/resizable
+/// defaults, sizing and open-state handling. Screens supply only
+/// title, options that differ, and body content.
+#[derive(Clone, Copy, Default)]
+pub struct DialogOptions {
+    pub collapsible: bool,
+    pub resizable: bool,
+    pub default_size: Option<[f32; 2]>,
+    pub min_size: Option<[f32; 2]>,
+    pub min_width: Option<f32>,
+    pub id: Option<&'static str>,
+    pub anchor_center: bool,
+}
+impl DialogOptions {
+    pub fn resizable(mut self) -> Self {
+        self.resizable = true;
+        self
+    }
+    pub fn collapsible(mut self) -> Self {
+        self.collapsible = true;
+        self
+    }
+    pub fn default_size(mut self, size: [f32; 2]) -> Self {
+        self.default_size = Some(size);
+        self
+    }
+    pub fn min_size(mut self, size: [f32; 2]) -> Self {
+        self.min_size = Some(size);
+        self
+    }
+    pub fn min_width(mut self, width: f32) -> Self {
+        self.min_width = Some(width);
+        self
+    }
+    pub fn id(mut self, id: &'static str) -> Self {
+        self.id = Some(id);
+        self
+    }
+    pub fn anchor_center(mut self) -> Self {
+        self.anchor_center = true;
+        self
+    }
+}
+pub fn dialog_window<R>(
+    ctx: &egui::Context,
+    title: &str,
+    open: Option<&mut bool>,
+    options: DialogOptions,
+    content: impl FnOnce(&mut egui::Ui) -> R,
+) -> Option<egui::InnerResponse<R>> {
+    let mut window = egui::Window::new(title)
+        .collapsible(options.collapsible)
+        .resizable(options.resizable);
+    if let Some(id) = options.id {
+        window = window.id(egui::Id::new(id));
+    }
+    if let Some(size) = options.default_size {
+        window = window.default_size(size);
+    }
+    if let Some(size) = options.min_size {
+        window = window.min_size(size);
+    }
+    if let Some(width) = options.min_width {
+        window = window.min_width(width);
+    }
+    if options.anchor_center {
+        window = window.anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO);
+    }
+    if let Some(open) = open {
+        window = window.open(open);
+    }
+    window.show(ctx, content).and_then(|response| {
+        response.inner.map(|inner| egui::InnerResponse {
+            inner,
+            response: response.response,
+        })
+    })
+}
+
+/// Labelled metric with optional fraction bar, shared by the
+/// resource monitor and any future inspector-style meters.
+pub fn resource_metric_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: Option<String>,
+    fraction: Option<f32>,
+    missing_text: &str,
+) {
+    let status = value.as_deref().unwrap_or(missing_text);
+    if fraction.is_some() {
+        bar_row(ui, Some(label), fraction, status, BAR_HEIGHT_SM);
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(label).strong());
+            if value.is_some() {
+                ui.label(status);
+            } else {
+                ui.label(RichText::new(status).weak());
+            }
+        });
+    }
+    ui.add_space(SPACE_XS);
 }
 
 /// Confirmation dialog for whole-plan / irreversible actions.
@@ -1230,12 +1352,12 @@ pub fn confirm_window(
 ) -> Option<bool> {
     let mut open = true;
     let mut decision = None;
-    egui::Window::new(title)
-        .collapsible(false)
-        .resizable(false)
-        .open(&mut open)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .show(ctx, |ui| {
+    dialog_window(
+        ctx,
+        title,
+        Some(&mut open),
+        DialogOptions::default().anchor_center(),
+        |ui| {
             ui.label(body);
             button_group(ui, |ui| {
                 if ui.button("Cancel").clicked() {
@@ -1245,7 +1367,8 @@ pub fn confirm_window(
                     decision = Some(true);
                 }
             });
-        });
+        },
+    );
     if !open || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         decision = Some(false);
     }
@@ -1890,9 +2013,20 @@ pub fn slider(
     let reserved = if text.is_empty() && value_sample.is_empty() {
         0.
     } else {
-        text_width(ui, value_sample) + 16. + text_width(ui, text) + 2. * ui.spacing().item_spacing.x
+        text_width(ui, value_sample) + 24. + text_width(ui, text) + 2. * ui.spacing().item_spacing.x
     };
     let previous = ui.spacing().slider_width;
+    if !text.is_empty() && ui.available_width() < reserved + SLIDER_MIN_WIDTH {
+        // Narrow panel or large text: label above, rail and value
+        // below, instead of the row forcing the panel wider.
+        ui.label(text);
+        let value_reserved = text_width(ui, value_sample) + 24. + ui.spacing().item_spacing.x;
+        ui.spacing_mut().slider_width =
+            (ui.available_width() - value_reserved).clamp(SLIDER_MIN_WIDTH, SLIDER_MAX_WIDTH);
+        let response = ui.add(slider.text(""));
+        ui.spacing_mut().slider_width = previous;
+        return response;
+    }
     ui.spacing_mut().slider_width =
         (ui.available_width() - reserved).clamp(SLIDER_MIN_WIDTH, SLIDER_MAX_WIDTH);
     let response = ui.add(slider);
@@ -1960,7 +2094,78 @@ fn map_caption_colors() -> (Color32, Color32) {
         TEXT(),
     )
 }
+/// Truncate one line to a pixel width with an ellipsis, measuring
+/// with the painter so diagram labels never run past their rect.
+pub fn truncate_to_width(
+    painter: &egui::Painter,
+    text: &str,
+    font: &egui::FontId,
+    max_width: f32,
+) -> String {
+    let max_width = max_width.max(1.);
+    if painter
+        .layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE)
+        .size()
+        .x
+        <= max_width
+    {
+        return text.to_owned();
+    }
+    let mut kept: Vec<char> = text.chars().collect();
+    while !kept.is_empty() {
+        kept.pop();
+        let candidate: String = kept.iter().collect::<String>() + "…";
+        if painter
+            .layout_no_wrap(candidate.clone(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+            <= max_width
+        {
+            return candidate;
+        }
+    }
+    "…".to_owned()
+}
+
+/// Shared painted diagram label: truncates each line to
+/// `max_width`, then clamps the label rect inside the painter's
+/// clip rect so it cannot run off a map or diagram edge.
+pub fn painted_label(
+    painter: &egui::Painter,
+    pos: egui::Pos2,
+    anchor: egui::Align2,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+    max_width: f32,
+) -> egui::Rect {
+    let clipped = text
+        .lines()
+        .map(|line| truncate_to_width(painter, line, &font, max_width))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let galley = painter.layout_no_wrap(clipped, font, color);
+    let mut rect = anchor.anchor_size(pos, galley.size());
+    let clip = painter.clip_rect();
+    if rect.width() <= clip.width() {
+        rect = rect.translate(egui::vec2(
+            (clip.left() - rect.left()).max(0.) + (clip.right() - rect.right()).min(0.),
+            0.,
+        ));
+    }
+    if rect.height() <= clip.height() {
+        rect = rect.translate(egui::vec2(
+            0.,
+            (clip.top() - rect.top()).max(0.) + (clip.bottom() - rect.bottom()).min(0.),
+        ));
+    }
+    painter.with_clip_rect(clip).galley(rect.min, galley, color);
+    rect
+}
+
 /// Keep map labels readable against pale sand as well as dark depth shading.
+/// The caption truncates to the painter clip width and clamps
+/// inside it, so long names cannot run off the map edge.
 pub fn map_caption(
     painter: &egui::Painter,
     pos: egui::Pos2,
@@ -1969,8 +2174,15 @@ pub fn map_caption(
     font: egui::FontId,
 ) {
     let (background, text_color) = map_caption_colors();
-    let galley = painter.layout_no_wrap(text.into(), font, text_color);
-    let rect = anchor.anchor_size(pos, galley.size());
+    let max_width = (painter.clip_rect().width() - 10.).max(1.);
+    let clipped = truncate_to_width(painter, text, &font, max_width);
+    let galley = painter.layout_no_wrap(clipped, font, text_color);
+    let mut rect = anchor.anchor_size(pos, galley.size());
+    let clip = painter.clip_rect();
+    rect = rect.translate(egui::vec2(
+        (clip.left() + 5. - rect.left()).max(0.) + (clip.right() - 5. - rect.right()).min(0.),
+        (clip.top() + 3. - rect.top()).max(0.) + (clip.bottom() - 3. - rect.bottom()).min(0.),
+    ));
     painter.rect_filled(rect.expand2(egui::vec2(5., 3.)), 3., background);
     painter.galley(rect.min, galley, text_color);
 }
@@ -2021,8 +2233,20 @@ pub fn coordinates(ui: &mut egui::Ui, p: [f32; 3]) {
     }
 }
 
+/// Vertical-only scroll area whose viewport is capped at the
+/// available width. A plain vertical area reports content width as
+/// its minimum and can widen a resizable panel; a both-axes
+/// viewport with horizontal scrolling disabled keeps the cap while
+/// never showing a horizontal scrollbar. Content is pinned and
+/// wraps, so nothing needs horizontal scrolling.
+pub fn vertical_scroll_area() -> egui::ScrollArea {
+    egui::ScrollArea::both()
+        .hscroll(false)
+        .min_scrolled_width(0.)
+}
+
 /// Keep a resizable sidebar's outer viewport independent of its content width.
-/// Text wraps first; unusually wide controls remain reachable by scrolling.
+/// Text wraps to the pinned width; scrolling is vertical only.
 pub fn sidebar_scroll<R>(
     ui: &mut egui::Ui,
     id: &str,
@@ -2041,7 +2265,7 @@ pub fn sidebar_scroll_pill<R>(
     content: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
     let width = ui.available_width();
-    egui::ScrollArea::both()
+    vertical_scroll_area()
         .id_salt(id)
         .auto_shrink([false, false])
         .max_width(width)
@@ -2070,11 +2294,9 @@ pub fn sidebar_scroll_pill<R>(
 }
 
 /// A list scroll area whose viewport cannot be widened by its contents.
-/// A vertical-only ScrollArea reports its content width as its minimum
-/// width; inside a resizable SidePanel that lets one overflowing row expand
-/// the panel frame, which egui stores and re-applies wider next frame,
-/// squeezing the central panel. Scrolling both ways caps the viewport at
-/// the available width and leaves any overflow reachable instead.
+/// The viewport is capped at the available width and the content is
+/// pinned narrower than it, so rows wrap instead of widening a
+/// resizable panel. Scrolling is vertical only.
 pub fn bounded_list_scroll<R>(
     ui: &mut egui::Ui,
     id: impl std::hash::Hash,
@@ -2082,7 +2304,7 @@ pub fn bounded_list_scroll<R>(
     content: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
     let viewport_width = ui.available_width();
-    let mut area = egui::ScrollArea::both()
+    let mut area = vertical_scroll_area()
         .id_salt(id)
         .auto_shrink([false, false])
         .max_width(viewport_width);
@@ -2147,7 +2369,7 @@ pub fn bounded_variable_virtual_list_scroll<R>(
     } else {
         row_heights.iter().sum::<f32>() + spacing_y * (row_heights.len() - 1) as f32
     };
-    let mut area = egui::ScrollArea::both()
+    let mut area = vertical_scroll_area()
         .id_salt(id)
         .auto_shrink([false, false])
         .max_width(viewport_width);
@@ -2220,7 +2442,7 @@ pub fn central_scroll<R>(
     content: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
     let width = ui.available_width();
-    let mut area = egui::ScrollArea::both()
+    let mut area = vertical_scroll_area()
         .id_salt(id)
         .auto_shrink([false, false])
         .max_width(width);
@@ -2239,6 +2461,62 @@ pub fn central_scroll<R>(
     .inner
 }
 
+/// Section heading truncated to the panel: egui collapsing
+/// headers lay their text out unwrapped, so a long title would
+/// paint past a narrow panel instead of wrapping.
+pub fn section_heading(ui: &egui::Ui, title: &str) -> String {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let max_width =
+        (ui.available_width() - ui.spacing().indent - ui.spacing().button_padding.x).max(1.);
+    truncate_to_width(ui.painter(), title, &font, max_width)
+}
+
+/// Collapsing header with its title truncated to the panel, for
+/// tree/category headers that are not full sections.
+pub fn collapsing_header(ui: &egui::Ui, title: &str) -> egui::CollapsingHeader {
+    egui::CollapsingHeader::new(section_heading(ui, title))
+}
+
+/// `collapsing_header` with a coloured title.
+pub fn collapsing_header_rich(
+    ui: &egui::Ui,
+    title: &str,
+    color: Color32,
+) -> egui::CollapsingHeader {
+    egui::CollapsingHeader::new(RichText::new(section_heading(ui, title)).color(color))
+}
+
+/// Plain collapsing section for navigation groups and settings
+/// categories whose contents do not need a drag-resizable height.
+/// Same header, open-state handling and separator as
+/// `resizable_section_state`, without the divider drag or nested
+/// scroll area: the surrounding panel scrolls vertically.
+pub fn collapsing_section_state<R>(
+    ui: &mut egui::Ui,
+    id: &str,
+    title: &str,
+    default_open: bool,
+    open: Option<bool>,
+    content: impl FnOnce(&mut egui::Ui) -> R,
+) -> (Option<R>, bool) {
+    let mut result = None;
+    let heading = section_heading(ui, title);
+    let response = egui::CollapsingHeader::new(heading)
+        .id_salt(("resizable-section", id))
+        .default_open(default_open)
+        .open(open)
+        .show(ui, |ui| {
+            let width = ui.available_width().max(24.);
+            ui.set_width(width);
+            ui.set_max_width(width);
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            result = Some(content(ui));
+        });
+    ui.separator();
+    let header = response.header_response.on_hover_text(title);
+    (result, header.clicked())
+}
+
 /// A collapsible section whose body height the user can drag-resize.
 /// Until the user drags the divider, the body auto-fits its *full*
 /// content height however long the content is: there is no internal
@@ -2248,8 +2526,8 @@ pub fn central_scroll<R>(
 /// already all laid out inside the old capped scroll area, so
 /// auto-fitting does not render any more rows than before.
 /// A dragged height persists in egui memory and is respected
-/// thereafter, scrolling internally (bounded both ways, so content
-/// can never widen or black out the panel); double-click the divider
+/// thereafter, scrolling internally (vertical only, content pinned
+/// so it can never widen or black out the panel); double-click the divider
 /// to return to auto-fit. `default_height` no longer caps auto-fit;
 /// it only seeds the height if the divider is dragged while the
 /// section is closed, and is kept so existing call sites (including
@@ -2339,10 +2617,11 @@ pub fn resizable_section_enabled<R>(
     // overwritten with the measured height whenever the body shows.
     let mut body_height =
         user_height.unwrap_or_else(|| default_height.clamp(min_height, MAX_SECTION_HEIGHT));
-    let heading = match hint {
+    let full_heading = match hint {
         Some(hint) if !enabled => format!("{title} — {hint}"),
         _ => title.to_owned(),
     };
+    let heading = section_heading(ui, &full_heading);
     let response = ui
         .add_enabled_ui(enabled, |ui| {
             egui::CollapsingHeader::new(heading)
@@ -2350,53 +2629,46 @@ pub fn resizable_section_enabled<R>(
                 .default_open(default_open && enabled)
                 .open(if enabled { open } else { Some(false) })
                 .show(ui, |ui| {
-                    // Auto-fit: horizontal-only scrolling, so the
-                    // body takes its full content height and the
-                    // vertical wheel reaches the outer panel instead
-                    // of being swallowed by a nested scroll area
-                    // with nowhere to scroll. Only a user-dragged
-                    // height scrolls internally, both ways.
-                    let area = match user_height {
-                        Some(height) => egui::ScrollArea::both()
+                    // No second scrollbar inset here: every caller
+                    // already sits inside a sidebar, central or
+                    // bounded list scroll that reserved it.
+                    // Subtracting it again stranded another empty
+                    // strip beside list rows, truncating names with
+                    // room to spare.
+                    let width = ui.available_width().max(24.);
+                    if let Some(height) = user_height {
+                        // User-dragged height: scroll internally,
+                        // vertical only, viewport exactly that tall
+                        // even around shorter content.
+                        let output = vertical_scroll_area()
+                            .id_salt(("resizable-section-scroll", id))
                             .auto_shrink([false, false])
-                            .max_height(height),
-                        None => egui::ScrollArea::horizontal().auto_shrink([false, true]),
-                    };
-                    let output = area
-                        .id_salt(("resizable-section-scroll", id))
-                        .max_width(ui.available_width())
-                        .show(ui, |ui| {
-                            // No second scrollbar inset here: every
-                            // caller already sits inside a sidebar,
-                            // central or bounded list scroll that
-                            // reserved it, and this section's own
-                            // auto-fit scroll is horizontal-only (a
-                            // user-dragged height's vertical bar is
-                            // floating and overlays the edge).
-                            // Subtracting it again stranded another
-                            // empty strip beside list rows in
-                            // Encyclopedia, Crafting, Base Planning
-                            // and every other sectioned panel,
-                            // truncating names with room to spare.
-                            let width = ui.available_width().max(24.);
-                            ui.set_width(width);
-                            ui.set_max_width(width);
-                            content(ui)
-                        });
-                    // Drag seed: the height actually shown. In
-                    // auto-fit that is the content height (the
-                    // horizontal scroll viewport can be taller than
-                    // the content); at a user height it is the
-                    // viewport, even around shorter content.
-                    body_height = if user_height.is_some() {
-                        output.inner_rect.height()
+                            .max_width(width)
+                            .max_height(height)
+                            .show(ui, |ui| {
+                                ui.set_width(width);
+                                ui.set_max_width(width);
+                                content(ui)
+                            });
+                        body_height = output.inner_rect.height();
+                        result = Some(output.inner);
                     } else {
-                        output.content_size.y
-                    };
-                    result = Some(output.inner);
+                        // Auto-fit: no scroll area at all, so the
+                        // body takes its full content height and
+                        // the outer panel scrolls.
+                        let top = ui.cursor().top();
+                        ui.set_width(width);
+                        ui.set_max_width(width);
+                        result = Some(content(ui));
+                        body_height = ui.cursor().top() - top;
+                    }
                 })
         })
         .inner;
+    response
+        .header_response
+        .clone()
+        .on_hover_text(&full_heading);
     // Drag divider under the section, rendered whether open or closed so
     // it can serve as the one separator line between stacked sections.
     let (rect, divider) = ui.allocate_exact_size(
@@ -4246,5 +4518,134 @@ mod tests {
         );
         render(key(egui::Key::Escape, egui::Modifiers::NONE), &mut search);
         assert_eq!(search, "");
+    }
+
+    #[test]
+    fn targeted_text_size_narrow_panel_matrix() {
+        // Highest-risk shared surfaces (map/base sidebars, crafting,
+        // events, settings, first import) are built from these
+        // components. At each text size and panel width, no painted
+        // text may extend past the panel edge: rows wrap, buttons
+        // stack whole, and scrolling is vertical only.
+        for text_size in [14.0_f32, 18.0, 26.0] {
+            for width in [240.0_f32, 320.0, 520.0] {
+                let ctx = egui::Context::default();
+                ctx.style_mut(|style| {
+                    for (text_style, font) in style.text_styles.iter_mut() {
+                        let size = if *text_style == egui::TextStyle::Heading {
+                            text_size + 6.
+                        } else if *text_style == egui::TextStyle::Small {
+                            (text_size - 2.).max(10.)
+                        } else {
+                            text_size
+                        };
+                        *font = egui::FontId::proportional(size);
+                    }
+                });
+                let mut search = "alien containment facility".to_owned();
+                let mut checked = true;
+                let mut output = None;
+                for _ in 0..2 {
+                    output = Some(ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(width, 900.),
+                            )),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::SidePanel::left("matrix-sidebar")
+                                .exact_width(width)
+                                .resizable(false)
+                                .show(ctx, |ui| {
+                                    sidebar_scroll_pill(ui, "matrix-scroll", false, |ui| {
+                                        page_header(ui, "Base Planning");
+                                        search_field(ui, &mut search, "Search base pieces…");
+                                        ui.horizontal_wrapped(|ui| {
+                                            for tab in [
+                                                "Map",
+                                                "Encyclopedia",
+                                                "Base Planning",
+                                                "Import Data",
+                                                "Settings",
+                                            ] {
+                                                let _ = ui.selectable_label(tab == "Map", tab);
+                                            }
+                                        });
+                                        collapsing_section_state(
+                                            ui,
+                                            "matrix-settings",
+                                            "Appearance and Accessibility",
+                                            true,
+                                            None,
+                                            |ui| {
+                                                ui.checkbox(&mut checked, "Wrap List Entry Text");
+                                                button_group(ui, |ui| {
+                                                    let _ = ui.button("Expand All");
+                                                    let _ = ui.button("Collapse All");
+                                                });
+                                            },
+                                        );
+                                        resizable_section(
+                                            ui,
+                                            "matrix-list",
+                                            "Available Supplies and Storage Locations",
+                                            SECTION_HEIGHT_MD,
+                                            SECTION_MIN_HEIGHT,
+                                            |ui| {
+                                                selectable_row(
+                                                    ui,
+                                                    true,
+                                                    "Alien Containment Facility",
+                                                    "Alien Containment Facility",
+                                                );
+                                                metric_row(
+                                                    ui,
+                                                    &[
+                                                        ("Placed", "128".into()),
+                                                        ("Remaining", "4".into()),
+                                                    ],
+                                                );
+                                                bar_row(
+                                                    ui,
+                                                    Some("Importing Encyclopedia Details"),
+                                                    Some(0.5),
+                                                    "50%",
+                                                    BAR_HEIGHT,
+                                                );
+                                                resource_metric_row(
+                                                    ui,
+                                                    "Memory",
+                                                    Some("1.5 GiB".into()),
+                                                    Some(0.25),
+                                                    "Unknown",
+                                                );
+                                            },
+                                        );
+                                    });
+                                });
+                        },
+                    ));
+                }
+                let output = output.unwrap();
+                for shape in &output.shapes {
+                    if let egui::Shape::Text(text) = &shape.shape {
+                        // Visible span: text inside a field or row
+                        // may be laid out wider and clipped to it.
+                        let left = text.pos.x.max(shape.clip_rect.left());
+                        let right =
+                            (text.pos.x + text.galley.size().x).min(shape.clip_rect.right());
+                        assert!(
+                            right <= width + 1. && left >= -1.,
+                            "text {:?} visible {}..{} at {text_size}pt in {width}px panel",
+                            text.galley.text(),
+                            left,
+                            right
+                        );
+                    }
+                }
+            }
+        }
     }
 }

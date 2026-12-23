@@ -1962,7 +1962,7 @@ impl Atlas {
         if matches!(self.pick, Some(Pick::Pin(_))) {
             return;
         }
-        egui::CollapsingHeader::new("Technical Details")
+        crate::ui_polish::collapsing_header(ui, "Technical Details")
             .default_open(false)
             .show(ui, |ui| {
                 if self.inspect_entity.is_none()

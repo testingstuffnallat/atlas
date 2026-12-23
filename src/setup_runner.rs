@@ -314,18 +314,6 @@ pub(super) fn read_lines_lossy<R: Read + Send + 'static>(reader: R) -> mpsc::Rec
     rx
 }
 
-/// Elapsed clock for import-log prefixes: [00:03:24] since the import
-/// (bootstrap included) started, so a copied log shows when each line ran.
-pub(super) fn format_elapsed(elapsed: std::time::Duration) -> String {
-    let total = elapsed.as_secs();
-    format!(
-        "[{:02}:{:02}:{:02}]",
-        total / 3600,
-        total % 3600 / 60,
-        total % 60
-    )
-}
-
 fn forward_line(
     line: String,
     tx: &mpsc::Sender<Message>,
@@ -344,7 +332,10 @@ fn forward_line(
         send_log(
             tx,
             log,
-            format!("{} {message}", format_elapsed(started.elapsed())),
+            format!(
+                "{} {message}",
+                crate::format::elapsed_clock(started.elapsed())
+            ),
         );
         if let Some(progress) = event
             .get("progress")
@@ -369,7 +360,7 @@ fn forward_line(
         send_log(
             tx,
             log,
-            format!("{} {line}", format_elapsed(started.elapsed())),
+            format!("{} {line}", crate::format::elapsed_clock(started.elapsed())),
         );
     }
 }
@@ -421,7 +412,7 @@ pub(super) fn run_command(
                     log,
                     format!(
                         "{} [Atlas: helper output capped; further output is drained and dropped]",
-                        format_elapsed(started.elapsed())
+                        crate::format::elapsed_clock(started.elapsed())
                     ),
                 );
             }
@@ -494,7 +485,7 @@ pub(super) fn run_command(
         send_log(
             tx,
             log,
-            format!("{} {line}", format_elapsed(started.elapsed())),
+            format!("{} {line}", crate::format::elapsed_clock(started.elapsed())),
         );
     }
     if cancelled.load(Ordering::Acquire) {
@@ -521,7 +512,7 @@ pub(super) fn run_import(
     if let Some(warning) = warning {
         let _ = tx.send(Message::Log(format!(
             "{} {warning}",
-            format_elapsed(started.elapsed())
+            crate::format::elapsed_clock(started.elapsed())
         )));
     }
     send_log(
@@ -529,7 +520,7 @@ pub(super) fn run_import(
         &mut log,
         format!(
             "{} Atlas import log: {}",
-            format_elapsed(started.elapsed()),
+            crate::format::elapsed_clock(started.elapsed()),
             options.log_file.display()
         ),
     );
@@ -543,7 +534,10 @@ pub(super) fn run_import(
     send_log(
         tx,
         &mut log,
-        format!("{} {outcome}", format_elapsed(started.elapsed())),
+        format!(
+            "{} {outcome}",
+            crate::format::elapsed_clock(started.elapsed())
+        ),
     );
     result
 }
@@ -1014,7 +1008,7 @@ fn generate_mesh_depth(
                 log,
                 format!(
                     "{} Mesh Depth: {id} sidecar already current at {}.",
-                    format_elapsed(started.elapsed()),
+                    crate::format::elapsed_clock(started.elapsed()),
                     generate.resolution
                 ),
             );
@@ -1025,7 +1019,7 @@ fn generate_mesh_depth(
             log,
             format!(
                 "{} Mesh Depth: generating {id} sidecar at {} × {}, memory budget {} MB. Fresh shading uses Desktop New; saved depth settings are preserved.",
-                format_elapsed(started.elapsed()),
+                crate::format::elapsed_clock(started.elapsed()),
                 generate.resolution,
                 generate.resolution,
                 generate.memory_mb
@@ -1049,7 +1043,7 @@ fn generate_mesh_depth(
                         log,
                         format!(
                             "{} {label} ({id}, {}%)",
-                            format_elapsed(started.elapsed()),
+                            crate::format::elapsed_clock(started.elapsed()),
                             (fraction.clamp(0.0, 1.0) * 100.0) as usize
                         ),
                     );
@@ -1065,7 +1059,7 @@ fn generate_mesh_depth(
                     log,
                     format!(
                         "{} Mesh Depth: {id} sidecar ready, {} × {}, {}.",
-                        format_elapsed(started.elapsed()),
+                        crate::format::elapsed_clock(started.elapsed()),
                         manifest.resolution,
                         manifest.resolution,
                         crate::format::size_bytes(manifest.compressed_bytes)
@@ -1087,7 +1081,10 @@ fn generate_mesh_depth(
                 send_log(
                     tx,
                     log,
-                    format!("{} {message}", format_elapsed(started.elapsed())),
+                    format!(
+                        "{} {message}",
+                        crate::format::elapsed_clock(started.elapsed())
+                    ),
                 );
                 failures.push(message);
                 if cancelled_now {

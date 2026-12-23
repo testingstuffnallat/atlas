@@ -281,7 +281,7 @@ impl Dashboard {
             for (category, rows) in categories {
                 let key = format!("{group}|{category}");
                 let open = searching || !self.completion_closed.contains(&key);
-                let header = egui::CollapsingHeader::new(&category)
+                let header = crate::ui_polish::collapsing_header(ui, &category)
                     .id_salt(("completion", &group, &category))
                     .open(Some(open))
                     .show(ui, |ui| {

@@ -287,12 +287,14 @@ pub(super) fn base_diagram(ui: &mut egui::Ui, plan: &Value) {
             );
         }
     }
-    painter.text(
+    crate::ui_polish::painted_label(
+        &painter,
         rect.left_bottom() + egui::vec2(8., -8.),
         egui::Align2::LEFT_BOTTOM,
         "Layout preview, top down",
         crate::ui_polish::diagram_font(ui, 0.61),
         MUTED(),
+        (rect.width() - 16.).max(1.),
     );
 }
 #[cfg(test)]

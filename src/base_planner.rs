@@ -421,7 +421,7 @@ impl Planner {
         for (name, child) in &branch.children {
             let key = format!("base/{path}/{name}/{interior}");
             let open = searching || self.catalog_open.contains(&key);
-            let header = egui::CollapsingHeader::new(name)
+            let header = crate::ui_polish::collapsing_header(ui, name)
                 .id_salt(&key)
                 .open(Some(open))
                 .show(ui, |ui| {
@@ -942,12 +942,12 @@ impl Planner {
         let mut open = true;
         let mut save = false;
         let mut cancel = false;
-        egui::Window::new("Rename Base")
-            .id(egui::Id::new("planner-rename-base"))
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .show(ctx, |ui| {
+        crate::ui_polish::dialog_window(
+            ctx,
+            "Rename Base",
+            Some(&mut open),
+            crate::ui_polish::DialogOptions::default().id("planner-rename-base"),
+            |ui| {
                 ui.add(egui::TextEdit::singleline(&mut name).char_limit(100));
                 crate::ui_polish::button_group(ui, |ui| {
                     cancel = ui.button("Cancel").clicked();
@@ -959,7 +959,8 @@ impl Planner {
                         save = save_button.clicked();
                     }
                 });
-            });
+            },
+        );
         if save && !name.trim().is_empty() {
             self.plan.base_names.insert(id, name.trim().into());
             self.dirty = true;
@@ -1359,42 +1360,47 @@ impl Planner {
                         .iter()
                         .any(|p| p.tech == "BaseControlRoom");
                     ui.add_enabled_ui(control_room, |ui| {
-                        egui::CollapsingHeader::new("Control Room power settings").show(ui, |ui| {
-                            ui.weak("Turn room loads off for the power estimate.");
-                            for index in 0..self.plan.placements.len() {
-                                let placement = &self.plan.placements[index];
-                                let Some(piece) =
-                                    rules::find_piece(&self.data.pieces, &placement.tech)
-                                else {
-                                    continue;
-                                };
-                                if !piece.is_cell()
-                                    || matches!(
-                                        piece.cell_type.as_str(),
-                                        "Foundation"
-                                            | "RechargePlatform"
-                                            | "ControlRoom"
-                                            | "ControlRoomRotated"
-                                    )
-                                {
-                                    continue;
-                                }
-                                let mut powered = !placement.unpowered;
-                                if ui
-                                    .push_id(placement.id, |ui| {
-                                        ui.checkbox(
-                                            &mut powered,
-                                            format!("{}, {}", piece.display_label(), placement.id),
+                        crate::ui_polish::collapsing_header(ui, "Control Room power settings")
+                            .show(ui, |ui| {
+                                ui.weak("Turn room loads off for the power estimate.");
+                                for index in 0..self.plan.placements.len() {
+                                    let placement = &self.plan.placements[index];
+                                    let Some(piece) =
+                                        rules::find_piece(&self.data.pieces, &placement.tech)
+                                    else {
+                                        continue;
+                                    };
+                                    if !piece.is_cell()
+                                        || matches!(
+                                            piece.cell_type.as_str(),
+                                            "Foundation"
+                                                | "RechargePlatform"
+                                                | "ControlRoom"
+                                                | "ControlRoomRotated"
                                         )
-                                    })
-                                    .inner
-                                    .changed()
-                                {
-                                    self.plan.placements[index].unpowered = !powered;
-                                    self.dirty = true;
+                                    {
+                                        continue;
+                                    }
+                                    let mut powered = !placement.unpowered;
+                                    if ui
+                                        .push_id(placement.id, |ui| {
+                                            ui.checkbox(
+                                                &mut powered,
+                                                format!(
+                                                    "{}, {}",
+                                                    piece.display_label(),
+                                                    placement.id
+                                                ),
+                                            )
+                                        })
+                                        .inner
+                                        .changed()
+                                    {
+                                        self.plan.placements[index].unpowered = !powered;
+                                        self.dirty = true;
+                                    }
                                 }
-                            }
-                        });
+                            });
                     });
                     if !control_room {
                         ui.weak("Add a Control Room to plan room power settings.");
@@ -2131,20 +2137,34 @@ impl Planner {
     }
     fn sidebars(&mut self, ctx: &egui::Context) -> bool {
         let mut import = false;
+        let window = crate::ui_polish::window_width(ctx);
         egui::SidePanel::left("base-options")
-            .default_width(crate::ui_polish::LIST_SIDEBAR.default)
-            .width_range(crate::ui_polish::LIST_SIDEBAR.range())
+            .default_width(crate::ui_polish::LIST_SIDEBAR.responsive_default(window, 0.42))
+            .width_range(crate::ui_polish::LIST_SIDEBAR.responsive_range(window, 0.42))
             .show(ctx, |ui| {
                 import = crate::ui_polish::sidebar_scroll_pill(ui, "base-left", false, |ui| {
                     self.left(ui)
                 });
             });
-        egui::SidePanel::right("base-requirements")
-            .default_width(crate::ui_polish::INSPECTOR_SIDEBAR.default)
-            .width_range(crate::ui_polish::INSPECTOR_SIDEBAR.range())
-            .show(ctx, |ui| {
-                crate::ui_polish::sidebar_scroll(ui, "base-right", |ui| self.right(ui));
-            });
+        if window < 980. {
+            // Narrow window: the requirements inspector collapses
+            // to a bottom strip so the canvas keeps usable width
+            // instead of two sidebars squeezing it to nothing.
+            egui::TopBottomPanel::bottom("base-requirements-bottom")
+                .default_height(220.)
+                .height_range(120.0..=420.0)
+                .resizable(true)
+                .show(ctx, |ui| {
+                    crate::ui_polish::central_scroll(ui, "base-right-bottom", |ui| self.right(ui));
+                });
+        } else {
+            egui::SidePanel::right("base-requirements")
+                .default_width(crate::ui_polish::INSPECTOR_SIDEBAR.responsive_default(window, 0.42))
+                .width_range(crate::ui_polish::INSPECTOR_SIDEBAR.responsive_range(window, 0.42))
+                .show(ctx, |ui| {
+                    crate::ui_polish::sidebar_scroll(ui, "base-right", |ui| self.right(ui));
+                });
+        }
         import
     }
     pub fn ui(&mut self, ctx: &egui::Context, frame: &eframe::Frame) -> bool {
@@ -2561,12 +2581,14 @@ impl Planner {
             self.view
                 .paint(ui, frame.gl(), &input, instances, ghost_instances);
             if let Some(message) = &self.message {
-                ui.painter().text(
+                crate::ui_polish::painted_label(
+                    ui.painter(),
                     input.rect.left_bottom() + egui::vec2(12., -32.),
                     egui::Align2::LEFT_BOTTOM,
                     message,
                     crate::ui_polish::diagram_font(ui, 0.89),
                     crate::ui_polish::RED(),
+                    (input.rect.width() - 24.).max(1.),
                 );
             }
         });

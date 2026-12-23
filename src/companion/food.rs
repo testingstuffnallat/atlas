@@ -188,7 +188,7 @@ impl Dashboard {
                 } else {
                     "Habitat unknown"
                 },
-                duration(food.growth_seconds)
+                crate::format::duration_optional(food.growth_seconds)
             )
         };
         let gap = ui.spacing().item_spacing;
@@ -452,8 +452,8 @@ impl Dashboard {
                                 for (label, value) in [
                                     ("Fresh Food", amount(food.food, "")),
                                     ("Fresh Water", amount(food.water, "")),
-                                    ("Growth Time", duration(food.growth_seconds)),
-                                    ("Fruit Interval", duration(food.fruit_interval)),
+                                    ("Growth Time", crate::format::duration_optional(food.growth_seconds)),
+                                    ("Fruit Interval", crate::format::duration_optional(food.fruit_interval)),
                                     (
                                         "Fruit Capacity",
                                         food.fruit_capacity
@@ -509,7 +509,7 @@ impl Dashboard {
                                     ui.end_row();
                                 }
                             });
-                            egui::CollapsingHeader::new("More Statistics").show(ui, |ui| {
+                            crate::ui_polish::collapsing_header(ui, "More Statistics").show(ui, |ui| {
                                 if let Some(v) = food.stomach_volume {
                                     ui.label(format!("Stomach volume: {v:.1}"));
                                 }
@@ -518,14 +518,14 @@ impl Dashboard {
                                         "Growth variants: {}",
                                         food.growth_variants
                                             .iter()
-                                            .map(|v| duration(Some(*v)))
+                                            .map(|v| crate::format::duration_optional(Some(*v)))
                                             .collect::<Vec<_>>()
                                             .join(", ")
                                     ));
                                 }
                             });
                             if self.food_mode == 0 && food.decomposes == Some(true) {
-                                ui.add_space(8.);
+                                ui.add_space(crate::ui_polish::SPACE_SM);
                                 ui.strong("During the trip");
                                 crate::ui_polish::stat_grid_columns(
                                     ui,
@@ -682,7 +682,7 @@ impl Dashboard {
                             .desired_height(crate::ui_polish::BAR_HEIGHT_SM)
                             .corner_radius(crate::ui_polish::BAR_RADIUS),
                     );
-                    ui.add_space(5.);
+                    ui.add_space(crate::ui_polish::SPACE_XS);
                 }
             }
             ui.weak("Spoilage included; meals spaced evenly through the trip.");
@@ -761,7 +761,7 @@ impl Dashboard {
                     }
                     ui.weak(format!(
                         "First harvest {}, {} in this plan",
-                        duration(growth),
+                        crate::format::duration_optional(growth),
                         crate::format::plural(n, "harvest", "harvests")
                     ));
                 } else {
@@ -784,7 +784,7 @@ impl Dashboard {
         if planned > 0 {
             ui.weak(format!(
                 "All known first harvests ready by {}",
-                duration(Some(first))
+                crate::format::duration_optional(Some(first))
             ));
             if incomplete {
                 ui.colored_label(

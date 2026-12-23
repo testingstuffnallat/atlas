@@ -27,6 +27,38 @@ pub(crate) fn matrix_mul(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
     std::array::from_fn(|i| (0..4).map(|k| a[k * 4 + i % 4] * b[i / 4 * 4 + k]).sum())
 }
 
+/// Keys that move either 3D camera (map and base planner share
+/// one binding set so the two views cannot drift).
+pub(crate) const CAMERA_MOVE_KEYS: [egui::Key; 6] = [
+    egui::Key::W,
+    egui::Key::A,
+    egui::Key::S,
+    egui::Key::D,
+    egui::Key::C,
+    egui::Key::Space,
+];
+
+/// WASD/Space/C movement for one frame at `step` metres, from the
+/// camera yaw. Zero when no move key is held.
+pub(crate) fn wasd_movement(ctx: &egui::Context, yaw: f32, step: f32) -> V3 {
+    let right = [-yaw.cos(), 0.0, yaw.sin()];
+    let forward = [-yaw.sin(), 0.0, -yaw.cos()];
+    let mut movement = [0.0; 3];
+    for (key, direction) in [
+        (egui::Key::W, forward),
+        (egui::Key::S, mul(forward, -1.0)),
+        (egui::Key::D, right),
+        (egui::Key::A, mul(right, -1.0)),
+        (egui::Key::Space, [0.0, 1.0, 0.0]),
+        (egui::Key::C, [0.0, -1.0, 0.0]),
+    ] {
+        if ctx.input(|i| i.key_down(key)) {
+            movement = add(movement, mul(direction, step));
+        }
+    }
+    movement
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Hit {
     pub(crate) pick: Option<Pick>,

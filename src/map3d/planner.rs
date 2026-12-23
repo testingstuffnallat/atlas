@@ -339,21 +339,7 @@ impl View {
                 } else {
                     self.camera.distance * 0.5
                 };
-            let right = [-self.camera.yaw.cos(), 0., self.camera.yaw.sin()];
-            let forward = [-self.camera.yaw.sin(), 0., -self.camera.yaw.cos()];
-            let mut movement = [0.; 3];
-            for (key, d) in [
-                (egui::Key::W, forward),
-                (egui::Key::S, mul(forward, -1.)),
-                (egui::Key::D, right),
-                (egui::Key::A, mul(right, -1.)),
-                (egui::Key::Space, [0., 1., 0.]),
-                (egui::Key::C, [0., -1., 0.]),
-            ] {
-                if ui.input(|i| i.key_down(key)) {
-                    movement = add(movement, mul(d, step));
-                }
-            }
+            let movement = super::wasd_movement(ui.ctx(), self.camera.yaw, step);
             if movement != [0.; 3] {
                 if self.camera.first_person {
                     self.camera.position = add(self.camera.position, movement);
@@ -573,21 +559,25 @@ impl View {
             })),
         });
         if !self.pending.is_empty() {
-            ui.painter().text(
+            crate::ui_polish::painted_label(
+                ui.painter(),
                 input.rect.left_top() + egui::vec2(12., 12.),
                 egui::Align2::LEFT_TOP,
                 "Loading models…",
                 crate::ui_polish::diagram_font(ui, 0.83),
                 crate::ui_polish::MUTED(),
+                (input.rect.width() - 24.).max(1.),
             );
         }
         if let Some(error) = self.error.as_ref().or_else(|| self.failed.values().next()) {
-            ui.painter().text(
+            crate::ui_polish::painted_label(
+                ui.painter(),
                 input.rect.left_bottom() + egui::vec2(12., -12.),
                 egui::Align2::LEFT_BOTTOM,
                 error,
                 crate::ui_polish::diagram_font(ui, 0.78),
                 crate::ui_polish::RED(),
+                (input.rect.width() - 24.).max(1.),
             );
         }
     }

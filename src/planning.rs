@@ -918,12 +918,14 @@ fn tool_route(ui: &mut egui::Ui, nodes: &[(String, String)], color: Color32) {
             Stroke::new(1_f32, color.gamma_multiply(0.6)),
             egui::StrokeKind::Inside,
         );
-        p.text(
+        crate::ui_polish::painted_label(
+            p,
             r.center_top() + egui::vec2(0., 18.),
             egui::Align2::CENTER_CENTER,
             title,
             crate::ui_polish::diagram_font(ui, 0.89),
             color,
+            (cell - 12.).max(1.),
         );
         let galley = p.layout(
             detail.clone(),
@@ -1405,7 +1407,7 @@ impl Tools {
                 ui.weak("Load a save for your unlock progress");
             }
         });
-        ui.add_space(12.);
+        ui.add_space(crate::ui_polish::SPACE_MD);
         let left = crate::ui_polish::list_split_width(ui);
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(
@@ -1413,7 +1415,7 @@ impl Tools {
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     crate::ui_polish::search_field(ui, &mut self.search, "Search blueprints…");
-                    ui.add_space(6.);
+                    ui.add_space(crate::ui_polish::SPACE_XS);
                     crate::ui_polish::button_group(ui, |ui| {
                         ui.label("Group");
                         for (key, label) in [
@@ -1509,7 +1511,7 @@ impl Tools {
                             if self.group == "az" {
                                 show_rows(ui);
                             } else {
-                                let header = egui::CollapsingHeader::new(format!(
+                                let header = crate::ui_polish::collapsing_header(ui, &format!(
                                     "{group} ({})",
                                     techs.len()
                                 ))
@@ -1555,7 +1557,7 @@ impl Tools {
                         "Unlock plan"
                     },
                 );
-                ui.add_space(10.);
+                ui.add_space(crate::ui_polish::SPACE_SM);
                 if let Some(routes) = routes {
                     for route in routes.iter().filter(|r| r.kind == "scan") {
                         let source = route.tech.as_str();
@@ -1588,7 +1590,7 @@ impl Tools {
                             &format!("{done} of {required} scans"),
                             crate::ui_polish::BAR_HEIGHT,
                         );
-                        ui.add_space(10.);
+                        ui.add_space(crate::ui_polish::SPACE_SM);
                     }
                 }
                 crate::ui_polish::central_scroll(ui, "blueprint-routes", |ui| {
@@ -1618,7 +1620,7 @@ impl Tools {
         if scans.is_empty() {
             return;
         }
-        ui.add_space(8.);
+        ui.add_space(crate::ui_polish::SPACE_SM);
         ui.horizontal(|ui| {
             ui.strong("Fragment Models");
             ui.weak("Drag a preview to rotate it.");
@@ -1648,7 +1650,7 @@ impl Tools {
             ui.weak("Import Fragment Models to see 3D previews.");
         }
         for (tech, count, seconds) in scans {
-            ui.add_space(6.);
+            ui.add_space(crate::ui_polish::SPACE_XS);
             ui.horizontal_wrapped(|ui| {
                 ui.label(data.display_name(&tech));
                 ui.weak(format!(
@@ -1690,7 +1692,7 @@ impl Tools {
                 }
             });
         }
-        ui.add_space(8.);
+        ui.add_space(crate::ui_polish::SPACE_SM);
     }
     fn fragment_preview(&mut self, ui: &mut egui::Ui, root: &Path, variant: &FragmentVariant) {
         // Reload when the mesh file changes on disk, including a
@@ -1737,7 +1739,7 @@ impl Tools {
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
                     "No model",
-                    egui::FontId::proportional(12.),
+                    crate::ui_polish::diagram_font(ui, 0.72),
                     MUTED(),
                 );
             }
@@ -1773,7 +1775,7 @@ impl Tools {
                 }
             }
         });
-        ui.add_space(10.);
+        ui.add_space(crate::ui_polish::SPACE_SM);
         match self.fuel_kind.as_str() {
             "thermal" => {
                 self.thermal(ui, data);
@@ -1848,7 +1850,7 @@ impl Tools {
                     ui.label("Reactors");
                     ui.add(egui::DragValue::new(&mut self.reactors).range(1..=10000));
                 });
-                ui.add_space(12.);
+                ui.add_space(crate::ui_polish::SPACE_MD);
                 let Some(energy) = fuels.and_then(|f| f.get(&self.fuel)).filter(|v| **v > 0.)
                 else {
                     crate::ui_polish::empty_detail_state(ui, "Select a fuel.");
@@ -1878,7 +1880,7 @@ impl Tools {
                         GREEN(),
                     );
                 });
-                ui.add_space(14.);
+                ui.add_space(crate::ui_polish::SPACE_MD);
                 tool_route(
                     ui,
                     &[
@@ -1891,7 +1893,7 @@ impl Tools {
                     ],
                     ACCENT(),
                 );
-                ui.add_space(10.);
+                ui.add_space(crate::ui_polish::SPACE_SM);
                 crate::ui_polish::stat_grid(ui, "fuel-statistics", |ui| {
                     for (name, value) in [
                         ("Energy per Item", crate::format::power(*energy)),
@@ -1915,7 +1917,7 @@ impl Tools {
                 });
                 if let Some(Some(rate)) = data.reactor_rates.get(&self.fuel_kind) {
                     let max = rate * self.reactors as f64;
-                    ui.add_space(12.);
+                    ui.add_space(crate::ui_polish::SPACE_MD);
                     ui.colored_label(
                         if self.load > max { RED() } else { GREEN() },
                         format!("Generation capacity: {}", crate::format::power_rate(max)),
@@ -1939,7 +1941,7 @@ impl Tools {
                         ui.colored_label(RED(), "Add reactors or reduce power use");
                     }
                 }
-                ui.add_space(10.);
+                ui.add_space(crate::ui_polish::SPACE_SM);
                 ui.weak("Continuous demand; fuel use pauses when storage is full.");
             });
         });
@@ -1975,10 +1977,10 @@ impl Tools {
                 ""
             }
         ));
-        ui.add_space(6.);
+        ui.add_space(crate::ui_polish::SPACE_XS);
         let mut estimates = Vec::with_capacity(self.thermal_temperatures.len());
         let scroll_height = (ui.available_height() * 0.45).clamp(120., 420.);
-        egui::ScrollArea::vertical()
+        crate::ui_polish::vertical_scroll_area()
             .id_salt("thermal-plant-temperatures")
             .max_height(scroll_height)
             .auto_shrink([false, true])
@@ -2025,7 +2027,7 @@ impl Tools {
         .map(|estimate| estimate.estimate.rate_per_second)
         .unwrap_or(0.);
         let (total, average_efficiency) = thermal_totals(&estimates, full_rate);
-        ui.add_space(10.);
+        ui.add_space(crate::ui_polish::SPACE_SM);
         ui.horizontal_wrapped(|ui| {
             crate::ui_polish::metric_card(
                 ui,
@@ -2040,7 +2042,7 @@ impl Tools {
                 GOLD(),
             );
         });
-        ui.add_space(10.);
+        ui.add_space(crate::ui_polish::SPACE_SM);
         crate::ui_polish::stat_grid(ui, "thermal-statistics", |ui| {
             for (name, value) in [
                 ("Power per Minute", format!("{:.1} power/min", total * 60.)),
@@ -2130,7 +2132,7 @@ impl Tools {
         let total = per_panel * self.solar_count as f32;
         let hour = self.solar_time.floor() as u32 % 24;
         let minute = ((self.solar_time.fract() * 60.).round() as u32) % 60;
-        ui.add_space(10.);
+        ui.add_space(crate::ui_polish::SPACE_SM);
         ui.horizontal_wrapped(|ui| {
             crate::ui_polish::metric_card(
                 ui,
@@ -2151,7 +2153,7 @@ impl Tools {
                 GOLD(),
             );
         });
-        ui.add_space(10.);
+        ui.add_space(crate::ui_polish::SPACE_SM);
         crate::ui_polish::stat_grid(ui, "solar-statistics", |ui| {
             for (name, value) in [
                 ("Time", format!("{hour:02}:{minute:02}")),
@@ -2212,11 +2214,15 @@ fn blueprint_ui(
         return;
     }
     let known = data.known(save, tech);
-    egui::CollapsingHeader::new(RichText::new(data.display_name(tech)).color(if known {
-        ACCENT()
-    } else {
-        crate::ui_polish::TEXT()
-    }))
+    crate::ui_polish::collapsing_header_rich(
+        ui,
+        &data.display_name(tech),
+        if known {
+            ACCENT()
+        } else {
+            crate::ui_polish::TEXT()
+        },
+    )
     .id_salt(("unlock", tech))
     .default_open(true)
     .show(ui, |ui| {
@@ -2311,7 +2317,7 @@ fn blueprint_ui(
                     }
                     _ => {}
                 });
-                ui.add_space(6.);
+                ui.add_space(crate::ui_polish::SPACE_XS);
             }
         } else {
             crate::ui_polish::empty_state(
@@ -2489,7 +2495,7 @@ impl MapTools {
     }
     pub fn scanner_controls(&mut self, ui: &mut egui::Ui, meta: &atlas_core::Metadata) {
         let data = load(&crate::storage::data_dir(), ui.ctx());
-        egui::CollapsingHeader::new("Scanner Room Coverage").show(ui, |ui| {
+        crate::ui_polish::collapsing_header(ui, "Scanner Room Coverage").show(ui, |ui| {
             if data.scan_rules(0, 0).is_none() {
                 ui.weak("Import the Tools section in Import data.");
                 return;
@@ -2572,7 +2578,7 @@ impl MapTools {
                         self.dirty = true;
                         ui.close();
                     }
-                    egui::ScrollArea::both()
+                    crate::ui_polish::vertical_scroll_area()
                         .auto_shrink([false, false])
                         .max_height(crate::ui_polish::scaled_height(ui, 320.))
                         .show(ui, |ui| {
@@ -2650,7 +2656,7 @@ impl MapTools {
     }
     pub fn temperature_controls(&mut self, ui: &mut egui::Ui, meta: &atlas_core::Metadata) {
         let data = load(&crate::storage::data_dir(), ui.ctx());
-        egui::CollapsingHeader::new("Temperature").show(ui,|ui|{
+        crate::ui_polish::collapsing_header(ui, "Temperature").show(ui,|ui|{
    ui.checkbox(&mut self.temperature,"Temperature Overlay")
        .on_hover_text("Estimated water temperature at this layer's terrain height. Local heat sources and Perlin variation are excluded.");
    crate::ui_polish::slider(ui, egui::Slider::new(&mut self.hour,0.0..=24.).text("Time of day"), "Time of day", "24.00");
@@ -2917,7 +2923,7 @@ impl PowerSimulation {
             crate::base_planner_energy::Summary,
         )],
     ) {
-        egui::CollapsingHeader::new("Day/night power simulation").show(ui,|ui|{
+        crate::ui_polish::collapsing_header(ui, "Day/night power simulation").show(ui,|ui|{
    let Some(seconds)=data.day["seconds"].as_f64().filter(|v|*v>0.) else{ui.weak("Import the Tools section in Import data.");return};
    let (Some(rise),Some(set))=(data.day["sunrise"].as_f64(),data.day["sunset"].as_f64()) else{ui.weak("Day/night timing unavailable.");return};
    crate::ui_polish::slider(ui, egui::Slider::new(&mut self.initial,0.0..=1.).text("Starting charge"), "Starting charge", "1.00");crate::ui_polish::slider(ui, egui::Slider::new(&mut self.start,0.0..=24.).text("Start time"), "Start time", "24.00");crate::ui_polish::slider(ui, egui::Slider::new(&mut self.days,1..=10).text("Game days"), "Game days", "10");

@@ -402,8 +402,14 @@ impl Events {
         let badges = self.badges.clone();
         let document = self.document.as_ref().unwrap();
         egui::SidePanel::left("events_sidebar")
-            .default_width(crate::ui_polish::LIST_SIDEBAR.default)
-            .width_range(crate::ui_polish::LIST_SIDEBAR.range())
+            .default_width(
+                crate::ui_polish::LIST_SIDEBAR
+                    .responsive_default(crate::ui_polish::window_width(ctx), 0.45),
+            )
+            .width_range(
+                crate::ui_polish::LIST_SIDEBAR
+                    .responsive_range(crate::ui_polish::window_width(ctx), 0.45),
+            )
             .show(ctx, |ui| {
                 // Pin the content to the panel width the user chose:
                 // unpinned, the search hint, category headers and
@@ -574,7 +580,10 @@ impl Events {
                     {
                         crate::ui_polish::badge(
                             ui,
-                            &format!("{} remaining, saved clock", duration(remaining)),
+                            &format!(
+                                "{} remaining, saved clock",
+                                crate::format::duration_seconds(remaining)
+                            ),
                             crate::ui_polish::GOLD(),
                         );
                     }
@@ -639,7 +648,7 @@ impl Events {
                             section(ui, "Trigger", &event.trigger);
                         }
                         if let Some(delay) = event.delay_seconds {
-                            ui.label(format!("Delay: {}", duration(delay)));
+                            ui.label(format!("Delay: {}", crate::format::duration_seconds(delay)));
                             ui.add_space(crate::ui_polish::SPACE_SM);
                         }
                         if !event.effects.is_empty() {
@@ -882,7 +891,7 @@ fn friendly_condition(text: &str, events: &[Event]) -> String {
         .strip_suffix(" game-time seconds.")
         .and_then(|s| s.parse::<f64>().ok());
     if let Some(seconds) = delay {
-        format!("{body}, after {}", duration(seconds))
+        format!("{body}, after {}", crate::format::duration_seconds(seconds))
     } else if delay.is_none() && text.contains(" Then schedule after ") {
         text.to_string()
     } else {
@@ -920,9 +929,6 @@ fn section(ui: &mut egui::Ui, title: &str, body: &str) {
     crate::ui_polish::section(ui, title, body);
 }
 
-fn duration(seconds: f64) -> String {
-    crate::format::duration_seconds(seconds)
-}
 // Filter first, then group matches so a search never leaves empty category headings.
 fn event_is_unused(event: &Event) -> bool {
     event.placeholder || event.title.trim_end().ends_with("(Placeholder)")

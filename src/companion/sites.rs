@@ -381,7 +381,7 @@ impl Dashboard {
             .changed();
         });
         let mut remove = None;
-        egui::CollapsingHeader::new("Site coordinates")
+        crate::ui_polish::collapsing_header(ui, "Site coordinates")
             .default_open(true)
             .show(ui, |ui| {
                 for (i, site) in self.sites.iter_mut().enumerate() {
@@ -531,7 +531,7 @@ impl Dashboard {
                         }
                         radar(ui, result.groups, maxima);
                         ui.weak("Each axis scaled to the largest compared site");
-                        egui::CollapsingHeader::new("Nearby resources, most expected first")
+                        crate::ui_polish::collapsing_header(ui, "Nearby resources, most expected first")
                             .default_open(true)
                             .id_salt(("site-resources", &result.site.name))
                             .show(ui, |ui| {
@@ -556,7 +556,7 @@ impl Dashboard {
                                             });
                                         }
                                     } else {
-                                        egui::CollapsingHeader::new(heading)
+                                        crate::ui_polish::collapsing_header(ui, &heading)
                                             .id_salt(("resource-yield", &result.site.name, tech))
                                             .default_open(true)
                                             .show(ui, |ui| {
@@ -619,12 +619,14 @@ fn radar(ui: &mut egui::Ui, counts: [f64; 4], maxima: [f64; 4]) {
             [center, edge],
             Stroke::new(1_f32, crate::ui_polish::WIDGET_STROKE()),
         );
-        ui.painter().text(
+        crate::ui_polish::painted_label(
+            ui.painter(),
             center + dir * (radius + 15.),
             egui::Align2::CENTER_CENTER,
-            format!("{}\n{}", names[i], floor_count(*n)),
+            &format!("{}\n{}", names[i], floor_count(*n)),
             crate::ui_polish::diagram_font(ui, 0.56),
             MUTED(),
+            size * 0.48,
         );
         points.push(center + dir * (radius * (*n / maxima[i].max(1.)).sqrt() as f32).max(2.));
     }

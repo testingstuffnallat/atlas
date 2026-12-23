@@ -1234,17 +1234,20 @@ impl Queue {
             let mut open = true;
             let mut remove = None;
             let mut cancel_active = false;
-            egui::Window::new("PNG export queue")
-                .open(&mut open)
-                .resizable(true)
-                // Explicit default height plus scrolling content:
-                // with width only, egui auto-sizes the height to the
-                // full content (preview + queue list), so dragging
-                // the window shorter snapped straight back.
-                .default_size([620., 720.])
-                .min_size([360., 240.])
-                .show(ctx, |ui| {
-                    egui::ScrollArea::vertical()
+            crate::ui_polish::dialog_window(
+                ctx,
+                "PNG export queue",
+                Some(&mut open),
+                crate::ui_polish::DialogOptions::default()
+                    .resizable()
+                    .default_size([620., 720.])
+                    .min_size([360., 240.]),
+                |ui| {
+                    // Explicit default height plus scrolling content:
+                    // with width only, egui auto-sizes the height to the
+                    // full content (preview + queue list), so dragging
+                    // the window shorter snapped straight back.
+                    crate::ui_polish::vertical_scroll_area()
                         .id_salt("png-export-queue-window")
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
@@ -1331,7 +1334,8 @@ impl Queue {
                                 }
                             }
                         });
-                });
+                },
+            );
             self.open = open;
             if let Some(index) = remove {
                 self.pending.remove(index);
@@ -1866,10 +1870,15 @@ impl Viewer {
         if self.export_worker {
             egui::CentralPanel::default().show(ctx, render_ui);
         } else {
-            egui::Window::new("Map PNG export")
-                .resizable(true)
-                .default_width(620.)
-                .show(ctx, render_ui);
+            crate::ui_polish::dialog_window(
+                ctx,
+                "Map PNG export",
+                None,
+                crate::ui_polish::DialogOptions::default()
+                    .resizable()
+                    .default_size([620., 640.]),
+                render_ui,
+            );
         }
         if close {
             if self.export_worker {

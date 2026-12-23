@@ -111,6 +111,24 @@ pub fn size_bytes(bytes: u64) -> String {
     }
 }
 
+/// Binary size with IEC units: `512 B`, `1.5 KiB`, `12.0 MiB`.
+/// Used where the value is a measured memory/disk quantity and the
+/// distinction from decimal units matters.
+pub fn size_bytes_binary(bytes: u64) -> String {
+    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
 /// Size from an estimated byte count, for planning ranges.
 pub fn size_estimate(bytes: impl Into<f64>) -> String {
     let bytes = bytes.into();
@@ -156,6 +174,22 @@ pub fn duration_seconds(seconds: impl Into<f64>) -> String {
         let whole = seconds.round() as i128;
         plural(whole, "second", "seconds")
     }
+}
+
+/// Optional spelled-out duration, em dash when unknown.
+pub fn duration_optional(seconds: Option<f64>) -> String {
+    seconds.map(duration_seconds).unwrap_or_else(|| "—".into())
+}
+
+/// Elapsed clock for log prefixes: `[00:03:24]`.
+pub fn elapsed_clock(elapsed: std::time::Duration) -> String {
+    let total = elapsed.as_secs();
+    format!(
+        "[{:02}:{:02}:{:02}]",
+        total / 3600,
+        total % 3600 / 60,
+        total % 60
+    )
 }
 
 /// Compact duration for estimates and clocks: `45s`, `2m 5s`, `1h 2m`.

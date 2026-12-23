@@ -188,7 +188,9 @@ impl Dashboard {
         // their own nested scrollbars and drag dividers; any stored
         // section heights are simply unread.
         egui::SidePanel::left("planning_navigation")
-            .exact_width(crate::ui_polish::NAV_SIDEBAR_WIDTH)
+            .exact_width(
+                crate::ui_polish::NAV_SIDEBAR_WIDTH.min(crate::ui_polish::window_width(ctx) * 0.34),
+            )
             .resizable(false)
             .show(ctx, |ui| {
                 crate::ui_polish::sidebar_scroll_pill(ui, "planning-navigation", false, |ui| {
@@ -215,7 +217,7 @@ impl Dashboard {
                             &[View::SaveBases, View::Sharing][..],
                         ),
                     ] {
-                        egui::CollapsingHeader::new(title)
+                        crate::ui_polish::collapsing_header(ui, title)
                             .id_salt(("resizable-section", id))
                             .default_open(true)
                             .show(ui, |ui| {
@@ -505,7 +507,7 @@ impl Dashboard {
                                 ui.weak(format!("Trigger: {trigger}"));
                             }
                             if !r.statistics.is_empty() {
-                                egui::CollapsingHeader::new("Details")
+                                crate::ui_polish::collapsing_header(ui, "Details")
                                     .id_salt(("renewal", &r.tech, &r.rule))
                                     .show(ui, |ui| {
                                         crate::ui_polish::stat_grid(
@@ -557,7 +559,7 @@ impl Dashboard {
                                                     };
                                                     ui.weak(name);
                                                     ui.label(if key.ends_with("_seconds") {
-                                                        duration(value.as_f64())
+                                                        crate::format::duration_optional(value.as_f64())
                                                     } else {
                                                         match value {
                                                             Value::Null => "Unknown".into(),
@@ -603,11 +605,14 @@ impl Dashboard {
                         });
                     }
                 };
-                let header = egui::CollapsingHeader::new(format!(
-                    "{} ({})",
-                    crate::identifiers::id_label(&pretty(category), category),
-                    items.len()
-                ))
+                let header = crate::ui_polish::collapsing_header(
+                    ui,
+                    &format!(
+                        "{} ({})",
+                        crate::identifiers::id_label(&pretty(category), category),
+                        items.len()
+                    ),
+                )
                 .id_salt(("renewable-group", category))
                 .open(Some(open))
                 .show(ui, show_cards);
@@ -740,12 +745,6 @@ fn amount(value: Option<f64>, suffix: &str) -> String {
         .map(|v| format!("{v:.1}{suffix}"))
         .unwrap_or_else(|| "—".into())
 }
-fn duration(seconds: Option<f64>) -> String {
-    seconds
-        .map(crate::format::duration_seconds)
-        .unwrap_or_else(|| "—".into())
-}
-
 #[cfg(test)]
 #[path = "companion/tests.rs"]
 mod tests;

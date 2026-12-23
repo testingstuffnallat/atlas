@@ -162,7 +162,7 @@ impl Player {
         if let Some(error) = &self.error {
             crate::ui_polish::error_label(ui, error);
         }
-        ui.add_space(10.0);
+        ui.add_space(crate::ui_polish::SPACE_SM);
     }
 }
 fn clock(seconds: f64) -> String {
