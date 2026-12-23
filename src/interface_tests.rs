@@ -1,5 +1,23 @@
 use super::*;
 #[test]
+fn biome_mesh_controls_are_gated_by_enable_biome_mesh() {
+    // Settings carries the Unfinished gate and desktop Map Options
+    // shows the Biome Mesh toggle only inside the enabled branch.
+    // Biome Mesh is desktop surface only for now, so the web map
+    // has no row or payload handling for it.
+    let app = include_str!("app.rs");
+    assert!(app.contains("\"Enable Biome Mesh\""));
+    let interaction = include_str!("map_screen/interaction.rs");
+    let gate = interaction.find("if self.biome_mesh_enabled {").unwrap();
+    let toggle = interaction[gate..].find("\"Biome Mesh\"").unwrap() + gate;
+    assert!(gate < toggle, "Biome Mesh toggle must sit inside the gate");
+    let web = include_str!("../web-map/index.html");
+    assert!(!web.contains("Biome Mesh"));
+    let script = include_str!("../web-map/app.js");
+    assert!(!script.contains("biomeMesh"));
+    assert!(!script.contains("biome_mesh"));
+}
+#[test]
 #[cfg_attr(
     not(feature = "game-data-tests"),
     ignore = "requires ATLAS_TEST_DATA game data"
@@ -537,17 +555,19 @@ fn unfinished_features_default_off_and_preferences_roundtrip() {
             && !flags.alien_arches
             && !flags.blueprint_fragments
             && !flags.mesh_depth
+            && !flags.biome_mesh
             && !flags.mcp
     );
     // Preferences saved before Enable Mesh Depth existed leave it off.
     let legacy: Unfinished = serde_json::from_str(r#"{"map_3d":true}"#).unwrap();
-    assert!(legacy.map_3d && !legacy.mesh_depth);
+    assert!(legacy.map_3d && !legacy.mesh_depth && !legacy.biome_mesh);
     let flags = Unfinished {
         map_3d: true,
         object_renders: true,
         alien_arches: true,
         blueprint_fragments: true,
         mesh_depth: true,
+        biome_mesh: true,
         mcp: true,
     };
     let saved = serde_json::to_vec(&flags).unwrap();
@@ -558,6 +578,7 @@ fn unfinished_features_default_off_and_preferences_roundtrip() {
             && loaded.alien_arches
             && loaded.blueprint_fragments
             && loaded.mesh_depth
+            && loaded.biome_mesh
             && loaded.mcp
     );
 }

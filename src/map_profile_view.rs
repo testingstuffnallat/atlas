@@ -151,6 +151,8 @@ impl Atlas {
         self.mesh_sidecar = None;
         self.mesh_status = crate::mesh_depth::Status::Missing;
         self.clear_mesh_depth_cache();
+        // Biome polygons belong to the previous profile's grid.
+        self.clear_biome_mesh_cache();
         self.map_data_root = root;
         self.maps = maps;
         self.cave_intervals = caves;

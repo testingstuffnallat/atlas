@@ -480,6 +480,37 @@ code.
   verifying it before execution, which would make layout trust less
   load-bearing.
 
+## Biome Mesh reconstruction caps and picking
+
+- Where: `src/biome_mesh.rs` (`MAX_DEVIATION`,
+  `THIN_MAX_DEVIATION`, `CUT`, `THIN_CUT`, `BiomeMesh::region_at`),
+  used by the desktop surface map only.
+- Rule: a smoothed boundary branch stays within 0.42 raster cells
+  of the raw staircase, or 0.20 cells beside a one-cell-thick strip
+  of either neighbouring biome. Chaikin corner cutting uses a 0.25
+  cut fraction, or 0.12 beside a thin strip. Junction vertices
+  (boundary degree other than two), raster-perimeter vertices and
+  vertices where thin meets non-thin are never moved. Hover and
+  click picking in Biome Mesh mode is polygon membership, with a
+  point exactly on a shared boundary resolving to the lowest biome
+  index among the containing faces. Other layers, the web map, the
+  3D map, exports and all counts keep native raster lookup.
+- Why: the caps are below half a cell, so a smoothed branch cannot
+  cross the parallel boundary on the other side of a one-cell
+  peninsula, island or corridor, and pinned junctions keep every
+  branch meeting at one shared point. Polygon picking keeps hover
+  and click consistent with the drawn fill where smoothing moved a
+  boundary across a cell corner.
+- Evidence: synthetic junction, peninsula, island, corridor, hole,
+  pinch and random-grid tests in `src/biome_mesh.rs` check shared
+  junction points, cell accounting, smoothed area against cell
+  counts, triangulation area against ring area, and cell-centre
+  lookup, checked 23 December 2026. Real imported grids have not
+  been checked yet.
+- Remove by: deriving biome polygons during import from authored
+  biome geometry, if extraction ever exposes it, instead of
+  reconstructing them from the raster at display time.
+
 ## Mesh Depth surface band and void preservation
 
 - Where: `src/mesh_depth.rs` (`SURFACE_BAND_MARGIN_M`,

@@ -99,6 +99,13 @@ type MeshDepthPending = (
 type ScannerCoverageCache = Option<(Vec<([f32; 2], f32)>, Vec<crate::grids::DerivedGridCell>)>;
 
 // Map state owns precomputed visibility/name indexes; avoid rescanning save records during each frame.
+/// Identity of the grid a cached biome mesh was built from:
+/// map profile root and raster dimensions.
+type BiomeMeshKey = (std::path::PathBuf, usize, usize);
+type BiomeMeshPending = (
+    BiomeMeshKey,
+    std::sync::mpsc::Receiver<Option<std::sync::Arc<crate::biome_mesh::BiomeMesh>>>,
+);
 pub(crate) struct Atlas {
     pub(crate) planning: planning::MapTools,
     pub(crate) placing_site: bool,
@@ -162,6 +169,16 @@ pub(crate) struct Atlas {
     pub(crate) surface_has_island: bool,
     /// Settings → Unfinished → Enable Mesh Depth. The Map Options
     /// Mesh Depth toggle is only shown while this is on.
+    /// Settings → Unfinished → Enable Biome Mesh. The Map Options
+    /// Biome Mesh toggle is only shown while this is on.
+    pub(crate) biome_mesh_enabled: bool,
+    /// Map Options choice; defaults on so the reconstructed
+    /// polygons are used as soon as the feature is enabled.
+    pub(crate) biome_mesh_use: bool,
+    pub(crate) biome_mesh: Option<std::sync::Arc<crate::biome_mesh::BiomeMesh>>,
+    biome_mesh_key: Option<BiomeMeshKey>,
+    biome_mesh_pending: Option<BiomeMeshPending>,
+    biome_mesh_failed: Option<BiomeMeshKey>,
     pub(crate) mesh_depth_enabled: bool,
     /// Map Options choice; defaults on so a valid sidecar is used
     /// as soon as the feature is enabled.
@@ -657,6 +674,12 @@ impl Atlas {
             floating_island_bounds: None,
             alternate_surface: None,
             surface_has_island: true,
+            biome_mesh_enabled: false,
+            biome_mesh_use: true,
+            biome_mesh: None,
+            biome_mesh_key: None,
+            biome_mesh_pending: None,
+            biome_mesh_failed: None,
             mesh_depth_enabled: false,
             mesh_depth_use: true,
             mesh_sidecar: None,
@@ -1334,10 +1357,16 @@ impl Atlas {
     }
     pub(crate) fn select_biome(&mut self, ctx: &egui::Context, region: Option<usize>) {
         self.selected_biome = region;
-        self.highlight = self
-            .biome_highlights
-            .then(|| self.highlight_texture(ctx, region, 55))
-            .flatten();
+        // In Biome Mesh mode the highlight is drawn from the cached
+        // polygons, so no raster highlight texture is built. The
+        // map draw rebuilds it if mesh mode is turned off later.
+        self.highlight = if self.biome_mesh_effective() {
+            None
+        } else {
+            self.biome_highlights
+                .then(|| self.highlight_texture(ctx, region, 55))
+                .flatten()
+        };
     }
 
     /// Toggle only the hover and selected biome highlight visuals.
@@ -1348,7 +1377,10 @@ impl Atlas {
             return;
         }
         self.biome_highlights = enabled;
-        if enabled {
+        if enabled && self.biome_mesh_effective() {
+            self.hover_highlight = None;
+            self.highlight = None;
+        } else if enabled {
             self.hover_highlight = self
                 .hover_biome
                 .filter(|region| Some(*region) != self.selected_biome)
@@ -1422,8 +1454,180 @@ impl Atlas {
             .unwrap_or_default()
     }
 
+    fn biome_mesh_key(&self) -> BiomeMeshKey {
+        (
+            self.map_data_root.clone(),
+            self.meta.width,
+            self.meta.height,
+        )
+    }
+    /// Whether reconstructed biome polygons drive the desktop
+    /// surface map right now. Surface only for now: other layers,
+    /// the web map, the 3D map and exports keep the biome raster.
+    pub(crate) fn biome_mesh_effective(&self) -> bool {
+        self.biome_mesh_enabled
+            && self.biome_mesh_use
+            && self.layer == MapLayer::Surface
+            && self.biome_mesh.is_some()
+            && self.biome_mesh_key.as_ref() == Some(&self.biome_mesh_key())
+    }
+    pub(crate) fn clear_biome_mesh_cache(&mut self) {
+        self.biome_mesh = None;
+        self.biome_mesh_key = None;
+        self.biome_mesh_pending = None;
+        self.biome_mesh_failed = None;
+    }
+    /// Build the surface biome mesh in the background from the
+    /// regions already loaded, so no reimport is needed and the
+    /// raster keeps showing until the polygons are ready.
+    pub(crate) fn refresh_biome_mesh(&mut self, ctx: &egui::Context) {
+        if let Some((key, receiver)) = self.biome_mesh_pending.take() {
+            match receiver.try_recv() {
+                Ok(Some(mesh)) => {
+                    if key == self.biome_mesh_key() {
+                        self.biome_mesh = Some(mesh);
+                        self.biome_mesh_key = Some(key);
+                        self.biome_mesh_failed = None;
+                    }
+                }
+                Ok(None) => {
+                    self.biome_mesh_failed = Some(key);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.biome_mesh_pending = Some((key, receiver));
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.biome_mesh_failed = Some(key);
+                }
+            }
+        }
+        if !self.biome_mesh_enabled || !self.biome_mesh_use || self.layer != MapLayer::Surface {
+            return;
+        }
+        let key = self.biome_mesh_key();
+        if self.biome_mesh_key.as_ref() == Some(&key)
+            || self
+                .biome_mesh_pending
+                .as_ref()
+                .is_some_and(|(pending, _)| pending == &key)
+            || self.biome_mesh_failed.as_ref() == Some(&key)
+        {
+            return;
+        }
+        let regions = self.maps[MapLayer::Surface.index()].regions.clone();
+        let (width, height) = (self.meta.width, self.meta.height);
+        let receiver = crate::worker::spawn(ctx.clone(), move || {
+            crate::biome_mesh::BiomeMesh::build(&regions, width, height).map(std::sync::Arc::new)
+        });
+        self.biome_mesh_pending = Some((key, receiver));
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+    pub(crate) fn biome_mesh_note(&self) -> String {
+        if !self.biome_mesh_enabled {
+            return "Biome Mesh is not enabled.".into();
+        }
+        if !self.biome_mesh_use {
+            return "Biome Mesh is off, so the biome raster is used.".into();
+        }
+        if self.layer != MapLayer::Surface {
+            return "Biome Mesh is surface only, so this layer uses the biome raster.".into();
+        }
+        if self.biome_mesh_pending.is_some() {
+            return "Biome Mesh building\u{2026}".into();
+        }
+        if self.biome_mesh_failed.as_ref() == Some(&self.biome_mesh_key()) {
+            return "Biome Mesh could not be built from this import, so the biome raster is used."
+                .into();
+        }
+        match &self.biome_mesh {
+            Some(mesh) if self.biome_mesh_effective() && mesh.degraded => {
+                "Biome Mesh is on, but a biome fill could not be triangulated exactly and may be incomplete.".into()
+            }
+            Some(mesh) if self.biome_mesh_effective() => format!(
+                "Surface fill, borders, highlights and picking use {} reconstructed biome polygons ({:.1} MB). Other layers, web map, 3D map and exports still use the raster.",
+                mesh.faces.len(),
+                mesh.estimated_bytes() as f64 / 1_000_000.0
+            ),
+            _ => "Biome Mesh building\u{2026}".into(),
+        }
+    }
+    /// Biome at a world position for hover and click. In Biome Mesh
+    /// mode this is polygon membership in the drawn faces, so
+    /// picking agrees with the fill where smoothing moved the
+    /// boundary; otherwise it is the native raster lookup.
+    pub(crate) fn biome_at(&self, world: [f32; 2]) -> Option<usize> {
+        if self.biome_mesh_effective()
+            && let Some(mesh) = &self.biome_mesh
+        {
+            let raster = [
+                (world[0] - self.meta.origin[0]) / self.meta.world_size * mesh.width as f32,
+                (world[1] - self.meta.origin[2]) / self.meta.world_size * mesh.height as f32,
+            ];
+            return mesh.region_at(raster);
+        }
+        region_at(
+            &self.meta,
+            &self.maps[self.layer.index()].regions,
+            world[0],
+            world[1],
+        )
+    }
+    /// Paint cached biome polygon triangles. With `only_region`
+    /// set, only that region's faces are painted in `highlight`
+    /// colour; otherwise every face is painted in its biome colour
+    /// at `alpha`.
+    pub(crate) fn paint_biome_mesh(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        screen: impl Fn(f32, f32) -> Pos2,
+        alpha: u8,
+        only_region: Option<usize>,
+        highlight: Option<Color32>,
+    ) {
+        let Some(mesh) = &self.biome_mesh else {
+            return;
+        };
+        let mut egui_mesh = egui::Mesh::default();
+        for face in &mesh.faces {
+            if only_region.is_some_and(|region| face.region as usize != region) {
+                continue;
+            }
+            let min = maps::contour_world(&self.meta, [face.bounds[0], face.bounds[1]]);
+            let max = maps::contour_world(&self.meta, [face.bounds[2], face.bounds[3]]);
+            if !rect.intersects(Rect::from_two_pos(
+                screen(min[0], min[1]),
+                screen(max[0], max[1]),
+            )) {
+                continue;
+            }
+            let colour = match highlight {
+                Some(colour) => colour,
+                None => {
+                    let base = color(face.region as usize);
+                    Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha)
+                }
+            };
+            let offset = egui_mesh.vertices.len() as u32;
+            for point in &face.points {
+                let world = maps::contour_world(&self.meta, *point);
+                egui_mesh.colored_vertex(screen(world[0], world[1]), colour);
+            }
+            for triangle in &face.triangles {
+                egui_mesh
+                    .indices
+                    .extend(triangle.iter().map(|index| index + offset));
+            }
+        }
+        if !egui_mesh.indices.is_empty() {
+            painter.add(egui::Shape::mesh(egui_mesh));
+        }
+    }
     /// Exact biome border segments: raster cell edges matching
-    /// the Biome Map, with no smoothing.
+    /// the Biome Map, with no smoothing. The 3D map and exports
+    /// use these raster contours even in Biome Mesh mode; only
+    /// the desktop 2D map draws mesh borders.
     pub(crate) fn biome_border_segments(&self) -> &[[[f32; 2]; 2]] {
         &self.maps[self.layer.index()].borders
     }

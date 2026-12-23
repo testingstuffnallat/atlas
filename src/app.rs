@@ -164,6 +164,7 @@ pub(crate) struct Unfinished {
     pub(crate) alien_arches: bool,
     pub(crate) blueprint_fragments: bool,
     pub(crate) mesh_depth: bool,
+    pub(crate) biome_mesh: bool,
     pub(crate) mcp: bool,
 }
 /// Coordinates independent screens and app-wide import/preferences state.
@@ -1337,6 +1338,20 @@ impl DistributionApp {
                             }
                         }
                         if ui
+                            .checkbox(&mut self.unfinished.biome_mesh, "Enable Biome Mesh")
+                            .on_hover_text("Show Biome Mesh in Map Options. Surface biome fill, borders, highlights and picking use reconstructed biome polygons instead of the raster. No reimport needed.")
+                            .changed()
+                            && !self.unfinished.biome_mesh
+                        {
+                            // Turning the feature off returns the
+                            // surface map to the biome raster
+                            // immediately; the cached polygons stay
+                            // for if it is turned back on.
+                            if let Some(atlas) = &mut self.atlas {
+                                atlas.biome_mesh_enabled = false;
+                            }
+                        }
+                        if ui
                             .checkbox(&mut self.unfinished.mcp, "AI Control (MCP)")
                             .changed()
                             && !self.unfinished.mcp
@@ -2077,6 +2092,7 @@ impl eframe::App for DistributionApp {
             atlas.alien_arches_enabled = self.unfinished.alien_arches;
             atlas.mesh_depth_enabled = self.unfinished.mesh_depth;
             atlas.refresh_mesh_depth();
+            atlas.biome_mesh_enabled = self.unfinished.biome_mesh;
             // Object-render toggles keep their values while the feature
             // is off; consumption sites gate on object_renders_enabled
             // instead of this frame loop clearing independent toggles.
