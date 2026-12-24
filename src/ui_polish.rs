@@ -223,11 +223,6 @@ pub fn list_entry_wrap() -> bool {
 pub fn list_entry_scale() -> f32 {
     list_entry_options().1
 }
-/// Height for a list entry designed at `base`, honouring text size
-/// and the Appearance entry scale.
-pub fn entry_height(ui: &egui::Ui, base: f32) -> f32 {
-    scaled_height(ui, base) * list_entry_scale()
-}
 pub fn set_palette(theme: ThemeName, dark: bool) {
     let selected = (theme, dark, palette(theme, dark));
     #[cfg(test)]
@@ -480,13 +475,18 @@ pub fn checkbox_row(
         ui.cursor().min,
         egui::vec2(ui.available_width().max(0.0), row_height(ui)),
     );
+    let mut response = ui.checkbox(checked, text);
+    // Register the whole-row sense after the checkbox, like group
+    // headers: registering it first left the far-right row area
+    // unclickable in egui's hit test. The checkbox itself can span
+    // the row in a vertical layout; toggling again for the row
+    // sense would cancel its click.
     let row_response = ui
         .interact(rect, ui.next_auto_id(), egui::Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    let mut response = ui.checkbox(checked, text);
-    if row_response.clicked() {
+    if row_response.clicked() && !response.clicked() {
         *checked = !*checked;
-        response.changed = true;
+        response.mark_changed();
     }
     response
 }
@@ -1833,7 +1833,10 @@ pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
         ))
         .corner_radius(BADGE_RADIUS)
         .show(ui, |ui| {
-            ui.label(RichText::new(text).small().strong().color(color));
+            ui.add(
+                egui::Label::new(RichText::new(text).small().strong().color(color))
+                    .selectable(false),
+            );
         })
         .response;
     response.on_hover_text(text)
@@ -2768,15 +2771,13 @@ pub struct CollapsingHeader {
     id_salt: egui::Id,
     default_open: bool,
     open: Option<bool>,
-    enabled: bool,
 }
 
 /// Response from [`CollapsingHeader::show`], mirroring egui's.
-pub struct CollapsingResponse<R> {
+pub struct CollapsingResponse {
     pub header_response: egui::Response,
+    #[cfg(test)]
     pub body_response: Option<egui::Response>,
-    pub body_returned: Option<R>,
-    pub openness: f32,
 }
 
 impl CollapsingHeader {
@@ -2788,7 +2789,6 @@ impl CollapsingHeader {
             id_salt,
             default_open: false,
             open: None,
-            enabled: true,
         }
     }
 
@@ -2807,20 +2807,12 @@ impl CollapsingHeader {
         self
     }
 
-    pub fn enabled(mut self, enabled: bool) -> Self {
-        self.enabled = enabled;
-        self
-    }
-
     pub fn show<R>(
         self,
         ui: &mut egui::Ui,
         add_body: impl FnOnce(&mut egui::Ui) -> R,
-    ) -> CollapsingResponse<R> {
+    ) -> CollapsingResponse {
         ui.vertical(|ui| {
-            if !self.enabled {
-                ui.disable();
-            }
             let id = ui.make_persistent_id(self.id_salt);
             let width = ui.available_width().max(0.0);
             let height = row_height(ui);
@@ -2842,7 +2834,7 @@ impl CollapsingHeader {
             }
             let openness = state.openness(ui.ctx());
             if ui.is_rect_visible(rect) {
-                let visuals = ui.style().interact(&header_response);
+                let text_color = ui.style().interact(&header_response).text_color();
                 if header_response.hovered() || header_response.has_focus() {
                     ui.painter().rect(
                         rect,
@@ -2870,7 +2862,7 @@ impl CollapsingHeader {
                     egui::TextStyle::Button,
                 );
                 let text_pos = egui::pos2(text_pos.x, rect.center().y - galley.size().y / 2.0);
-                ui.painter().galley(text_pos, galley, visuals.text_color());
+                ui.painter().galley(text_pos, galley, text_color);
             }
             header_response.widget_info(|| {
                 egui::WidgetInfo::labeled(
@@ -2881,17 +2873,15 @@ impl CollapsingHeader {
             });
             let header_response = header_response.on_hover_cursor(egui::CursorIcon::PointingHand);
             match state.show_body_indented(&header_response, ui, add_body) {
-                Some(body) => CollapsingResponse {
+                Some(_body) => CollapsingResponse {
                     header_response,
-                    body_response: Some(body.response),
-                    body_returned: Some(body.inner),
-                    openness,
+                    #[cfg(test)]
+                    body_response: Some(_body.response),
                 },
                 None => CollapsingResponse {
                     header_response,
+                    #[cfg(test)]
                     body_response: None,
-                    body_returned: None,
-                    openness,
                 },
             }
         })
@@ -3258,11 +3248,12 @@ mod tests {
                             }
                             heights.2 = ui.cursor().top() - before - ui.spacing().item_spacing.y;
                             widths.0 = ui.available_width();
-                            let header = collapsing_header(ui, "Edible")
-                                .default_open(false)
-                                .show(ui, |ui| {
+                            let header = collapsing_header(ui, "Edible").default_open(false).show(
+                                ui,
+                                |ui| {
                                     ui.label("body");
-                                });
+                                },
+                            );
                             *collapsing_open = header.body_response.is_some();
                             widths.1 = header.header_response.rect.width();
                             checkbox_row(ui, checked, "Decorative");

@@ -1305,11 +1305,10 @@ impl Setup {
                 ),
             )
             .show(ui, |ui| {
-                    for (label, _, _) in &done {
-                        ui.weak(label.as_str());
-                    }
-                },
-            );
+                for (label, _, _) in &done {
+                    ui.weak(label.as_str());
+                }
+            });
         }
         for (label, _, fraction) in &active {
             crate::ui_polish::bar_row(

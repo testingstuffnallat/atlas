@@ -2400,10 +2400,8 @@ async function init() {
     renderObjectData();
     renderLegendAndColours();
     applyOverlays(overlays);
-    if (await loadLayerImage()) {
-      setStatus(`${state.objects.length.toLocaleString()} objects, ` +
-        `${state.sites.length.toLocaleString()} sites` +
-        (sites ? "" : ", sites unavailable"));
+    if (await loadLayerImage() && !sites) {
+      setStatus("Sites unavailable");
     }
     scheduleDraw();
   } catch (error) {

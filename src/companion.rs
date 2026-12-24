@@ -336,14 +336,20 @@ impl Dashboard {
                 });
             }
             if let Some(error) = &self.cache.error {
-                crate::ui_polish::collapsing_header(ui, "Tools data could not be refreshed").show(ui, |ui| {
-                    ui.label(error);
-                });
+                crate::ui_polish::collapsing_header(ui, "Tools data could not be refreshed").show(
+                    ui,
+                    |ui| {
+                        ui.label(error);
+                    },
+                );
             }
             if let Some(error) = &rules_reference.error {
-                crate::ui_polish::collapsing_header(ui, "Tools rules could not be refreshed").show(ui, |ui| {
-                    ui.label(error);
-                });
+                crate::ui_polish::collapsing_header(ui, "Tools rules could not be refreshed").show(
+                    ui,
+                    |ui| {
+                        ui.label(error);
+                    },
+                );
             }
             if !self.cache.ready || !rules_reference.ready {
                 crate::ui_polish::loading_row(ui, "Loading tools data…");

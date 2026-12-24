@@ -239,6 +239,7 @@ pub struct GardenProjection {
     pub food: Option<f64>,
     pub water: Option<f64>,
 }
+#[allow(clippy::too_many_arguments)]
 pub fn garden_projection(
     plants: u32,
     first_harvest: u32,

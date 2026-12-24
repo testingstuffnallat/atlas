@@ -2987,6 +2987,8 @@ mod tests {
         // when the desktop debug option toggles.
         assert!(payload["prefer_ids"].is_boolean());
         assert!(APP_JS.contains("applyPreferIds(payload)"));
+        assert!(!APP_JS.contains("objects, "));
+        assert!(!APP_JS.contains("sites`"));
         // Picking shares the cached selection with drawing; a
         // draw-local suppressed set here broke every map click.
         assert!(!APP_JS.contains("suppressedObjects"));

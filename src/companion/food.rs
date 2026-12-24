@@ -348,7 +348,8 @@ impl Dashboard {
                                                             ui.add(
                                                                 egui::Label::new(crate::ui_polish::wrapped_list_text(ui, food_label(food), text_width, egui::TextStyle::Body))
                                                                     .wrap_mode(if crate::ui_polish::list_entry_wrap() { egui::TextWrapMode::Extend } else { egui::TextWrapMode::Truncate })
-                                                                    .halign(egui::Align::Min),
+                                                                    .halign(egui::Align::Min)
+                                                                    .selectable(false),
                                                             )
                                                             .on_hover_text(food_label(food));
                                                             if self.food_mode == 0 {
@@ -399,7 +400,8 @@ impl Dashboard {
                                                                 ui.add(
                                                                     egui::Label::new(crate::ui_polish::wrapped_list_text(ui, detail.clone(), text_width, egui::TextStyle::Body))
                                                                         .wrap_mode(if crate::ui_polish::list_entry_wrap() { egui::TextWrapMode::Extend } else { egui::TextWrapMode::Truncate })
-                                                                        .halign(egui::Align::Min),
+                                                                        .halign(egui::Align::Min)
+                                                                        .selectable(false),
                                                                 )
                                                                 .on_hover_text(detail);
                                                             }

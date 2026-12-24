@@ -683,11 +683,14 @@ impl Events {
                                     .wrap()
                                     .halign(egui::Align::Min),
                             );
-                            crate::ui_polish::collapsing_header(ui, "Raw conditions and effects").show(ui, |ui| {
-                                for text in event.conditions.iter().chain(&event.effects) {
-                                    ui.add(egui::Label::new(text).wrap().halign(egui::Align::Min));
-                                }
-                            });
+                            crate::ui_polish::collapsing_header(ui, "Raw conditions and effects")
+                                .show(ui, |ui| {
+                                    for text in event.conditions.iter().chain(&event.effects) {
+                                        ui.add(
+                                            egui::Label::new(text).wrap().halign(egui::Align::Min),
+                                        );
+                                    }
+                                });
                             if self.display.file_paths && !event.source.is_empty() {
                                 ui.add(
                                     egui::Label::new(&event.source)
@@ -696,12 +699,15 @@ impl Events {
                                 );
                             }
                             if !event.code.is_empty() {
-                                crate::ui_polish::collapsing_header(ui, "Extracted Trigger Code").show(ui, |ui| {
-                                    ui.add(
-                                        egui::Label::new(RichText::new(&event.code).monospace())
+                                crate::ui_polish::collapsing_header(ui, "Extracted Trigger Code")
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&event.code).monospace(),
+                                            )
                                             .wrap(),
-                                    );
-                                });
+                                        );
+                                    });
                             }
                         },
                     );
@@ -1006,7 +1012,8 @@ mod tests {
         let output = ctx.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 for title in ["Short", "A much longer event title"] {
-                    bounds.push(event_row(ui, 300.0, false, title, egui::Color32::WHITE).rect);
+                    bounds
+                        .push(event_row(ui, 300.0, false, title, title, egui::Color32::WHITE).rect);
                 }
             });
         });
