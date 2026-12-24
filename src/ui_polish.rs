@@ -2766,6 +2766,13 @@ pub fn section_heading(ui: &egui::Ui, title: &str) -> String {
 /// at the shared normal row height. Egui's own header only
 /// allocates icon-plus-title width, so clicking the empty right
 /// side of a category row did nothing.
+/// One collapsing style everywhere: list categories, detail
+/// sections and egui tree headers all use this triangle size and
+/// indent. Egui's tree header paints 0.75 of `spacing.icon_width`,
+/// so the theme sets that to match the 7px triangle here.
+pub const COLLAPSING_TRIANGLE_SIZE: f32 = 7.0;
+pub const COLLAPSING_INDENT: f32 = 18.0;
+
 pub struct CollapsingHeader {
     title: egui::WidgetText,
     id_salt: egui::Id,
@@ -2812,79 +2819,103 @@ impl CollapsingHeader {
         ui: &mut egui::Ui,
         add_body: impl FnOnce(&mut egui::Ui) -> R,
     ) -> CollapsingResponse {
-        ui.vertical(|ui| {
-            let id = ui.make_persistent_id(self.id_salt);
-            let width = ui.available_width().max(0.0);
-            let height = row_height(ui);
-            let (rect, mut header_response) =
-                ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
-            let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
-                ui.ctx(),
-                id,
-                self.default_open,
-            );
-            if let Some(open) = self.open {
-                if open != state.is_open() {
+        ui.scope_builder(
+            egui::UiBuilder::new().layout(egui::Layout::top_down(egui::Align::Min)),
+            |ui| {
+                let id = ui.make_persistent_id(self.id_salt);
+                let width = ui.available_width().max(0.0);
+                let height = row_height(ui);
+                let (rect, mut header_response) =
+                    ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+                let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+                    ui.ctx(),
+                    id,
+                    self.default_open,
+                );
+                if let Some(open) = self.open {
+                    if open != state.is_open() {
+                        state.toggle(ui);
+                        header_response.mark_changed();
+                    }
+                } else if header_response.clicked() {
                     state.toggle(ui);
                     header_response.mark_changed();
+                    // Mouse click should not leave a keyboard-focus
+                    // outline around the category. Keyboard focus is
+                    // untouched and still shows the outline.
+                    header_response.surrender_focus();
                 }
-            } else if header_response.clicked() {
-                state.toggle(ui);
-                header_response.mark_changed();
-            }
-            let openness = state.openness(ui.ctx());
-            if ui.is_rect_visible(rect) {
-                let text_color = ui.style().interact(&header_response).text_color();
-                if header_response.hovered() || header_response.has_focus() {
-                    ui.painter().rect(
-                        rect,
-                        ROW_RADIUS,
-                        WIDGET_HOVER_FILL(),
-                        if header_response.has_focus() {
-                            egui::Stroke::new(1_f32, ACCENT())
-                        } else {
-                            egui::Stroke::NONE
-                        },
-                        egui::StrokeKind::Inside,
+                let openness = state.openness(ui.ctx());
+                if ui.is_rect_visible(rect) {
+                    let text_color = ui.style().interact(&header_response).text_color();
+                    // Fixed-size triangle: egui's default icon expands
+                    // on hover/focus, which made category triangles
+                    // look larger than the surrounding rows.
+                    let icon_size = COLLAPSING_TRIANGLE_SIZE;
+                    let icon_rect = egui::Rect::from_center_size(
+                        egui::pos2(rect.left() + ui.spacing().indent / 2.0, rect.center().y),
+                        egui::vec2(icon_size, icon_size),
                     );
+                    let mut points = vec![
+                        icon_rect.left_top(),
+                        icon_rect.right_top(),
+                        icon_rect.center_bottom(),
+                    ];
+                    let rotation = egui::emath::Rot2::from_angle(egui::remap(
+                        openness,
+                        0.0..=1.0,
+                        -std::f32::consts::TAU / 4.0..=0.0,
+                    ));
+                    for point in &mut points {
+                        *point = icon_rect.center() + rotation * (*point - icon_rect.center());
+                    }
+                    ui.painter().add(egui::Shape::convex_polygon(
+                        points,
+                        text_color,
+                        egui::Stroke::NONE,
+                    ));
+                    let text_pos = egui::pos2(rect.left() + ui.spacing().indent, rect.top());
+                    // Category titles are explicitly left-aligned,
+                    // never inherited from a centred parent layout.
+                    let mut job = self.title.clone().into_layout_job(
+                        ui.style(),
+                        egui::FontSelection::Style(egui::TextStyle::Button),
+                        egui::Align::Center,
+                    );
+                    let job = std::sync::Arc::make_mut(&mut job);
+                    job.halign = egui::Align::Min;
+                    job.justify = false;
+                    job.wrap = egui::text::TextWrapping::from_wrap_mode_and_width(
+                        egui::TextWrapMode::Extend,
+                        (rect.right() - text_pos.x).max(1.0),
+                    );
+                    let galley = ui.painter().layout_job(job.clone());
+                    let text_pos = egui::pos2(text_pos.x, rect.center().y - galley.size().y / 2.0);
+                    ui.painter().galley(text_pos, galley, text_color);
                 }
-                let icon_rect = egui::Rect::from_center_size(
-                    egui::pos2(rect.left() + ui.spacing().indent / 2.0, rect.center().y),
-                    egui::vec2(ui.spacing().icon_width, ui.spacing().icon_width),
-                );
-                let icon_response = header_response.clone().with_new_rect(icon_rect);
-                egui::collapsing_header::paint_default_icon(ui, openness, &icon_response);
-                let text_pos = egui::pos2(rect.left() + ui.spacing().indent, rect.top());
-                let galley = self.title.clone().into_galley(
-                    ui,
-                    Some(egui::TextWrapMode::Extend),
-                    (rect.right() - text_pos.x).max(1.0),
-                    egui::TextStyle::Button,
-                );
-                let text_pos = egui::pos2(text_pos.x, rect.center().y - galley.size().y / 2.0);
-                ui.painter().galley(text_pos, galley, text_color);
-            }
-            header_response.widget_info(|| {
-                egui::WidgetInfo::labeled(
-                    egui::WidgetType::CollapsingHeader,
-                    ui.is_enabled(),
-                    self.title.text(),
-                )
-            });
-            let header_response = header_response.on_hover_cursor(egui::CursorIcon::PointingHand);
-            match state.show_body_indented(&header_response, ui, add_body) {
-                Some(_body) => CollapsingResponse {
-                    header_response,
-                    #[cfg(test)]
-                    body_response: Some(_body.response),
-                },
-                None => CollapsingResponse {
-                    header_response,
-                    #[cfg(test)]
-                    body_response: None,
-                },
-            }
-        })
+                header_response.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::CollapsingHeader,
+                        ui.is_enabled(),
+                        self.title.text(),
+                    )
+                });
+                let header_response =
+                    header_response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                match state.show_body_indented(&header_response, ui, add_body) {
+                    Some(_body) => CollapsingResponse {
+                        header_response,
+                        #[cfg(test)]
+                        body_response: Some(_body.response),
+                    },
+                    None => CollapsingResponse {
+                        header_response,
+                        #[cfg(test)]
+                        body_response: None,
+                    },
+                }
+            },
+        )
         .inner
     }
 }

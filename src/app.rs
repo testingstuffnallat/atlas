@@ -2652,9 +2652,9 @@ pub(crate) fn atlas_visuals() -> egui::Visuals {
         ui::WIDGET_HOVER_FILL(),
         ui::WIDGET_HOVER_STROKE(),
         ui::TEXT(),
-        1.,
+        0.,
     );
-    visuals.widgets.active = widget(ui::WIDGET_ACTIVE_FILL(), ui::ACCENT(), ui::TEXT(), 1.);
+    visuals.widgets.active = widget(ui::WIDGET_ACTIVE_FILL(), ui::ACCENT(), ui::TEXT(), 0.);
     visuals.widgets.open = widget(ui::WIDGET_HOVER_FILL(), ui::WIDGET_STROKE(), ui::TEXT(), 0.);
     // Selection matches the framed selectable rows (SELECTED_FILL()).
     visuals.selection.bg_fill = ui::SELECTED_FILL();
@@ -2715,6 +2715,11 @@ pub(crate) fn apply_atlas_theme(ctx: &egui::Context, text_size: f32) {
         style.spacing.item_spacing = crate::ui_polish::ITEM_SPACING;
         style.spacing.slider_width = crate::ui_polish::SLIDER_WIDTH;
         style.spacing.combo_width = crate::ui_polish::COMBO_WIDTH;
+        // Match egui tree/detail collapsing headers to the shared
+        // Atlas category header: same indent, and icon_width whose
+        // 0.75 painted triangle equals COLLAPSING_TRIANGLE_SIZE.
+        style.spacing.indent = crate::ui_polish::COLLAPSING_INDENT;
+        style.spacing.icon_width = crate::ui_polish::COLLAPSING_TRIANGLE_SIZE / 0.75;
         for (kind, points) in [
             (egui::TextStyle::Body, text_size),
             (egui::TextStyle::Button, text_size),
