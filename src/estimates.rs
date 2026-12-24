@@ -117,33 +117,76 @@ pub fn remaining(start: Instant, progress: f32) -> String {
 }
 /// Map mesh/textures estimate for one map option.
 ///
-/// `cell` is metres per cell (1, 2 or 4). Cost grows sub-quadratically
-/// as cells shrink: meshing is driven by tree count (fixed) plus raster
-/// volume, so the exponent is 1.2, not the old 1.5. Full terrain at
-/// 1 m with textures centres near 3m 30s of map-stage time, matching
-/// the 2m 40s-4m 28s map stages in the later logs above. Textures
-/// add ~35% time (terrain
-/// colours/material sampling), not the old 2.2x.
+/// Subnautica centres are measured published profile sizes from
+/// 2026-12-25: the full import supplied Full Mesh 1 m, then the
+/// all-resolutions profile import supplied every other Mini2 and
+/// Full Mesh profile. Profile mesh bytes include the duplicated
+/// raster/depth/cave entries stored in each profile folder, and
+/// texture bytes are the profile terrain-colours tree. Times are
+/// the sequential profile durations from that run, split using the
+/// logged material-sampling and texture-deduplication stages; the
+/// first Mini2 profile included an export-cache miss and later
+/// profiles reused it, so the coarse range factors still apply.
+/// Full Mesh 1 m time is the 282.1s map stage from the preceding
+/// full import, where parallel sections contended with it.
+///
+/// Below Zero has only a measured Full Mesh 1 m centre. Its other
+/// Full Mesh profiles scale that centre by the measured Subnautica
+/// profile ratios and remain inferred until a Below Zero
+/// all-resolutions import is measured. Mini2 is not offered there.
 pub fn map(cell: f64, full: bool, textures: bool, below_zero: bool) -> (f64, f64) {
-    // Measured Full Mesh 1m centres, 2026-12-24 section sizes:
-    // Subnautica mesh 2.38GiB plus 289MiB textures; Below Zero
-    // mesh 1.71GiB plus 557MiB textures. Other cells and Mini2
-    // are scaled from those centres and remain inferred.
-    let (mesh_mib, texture_mib, mesh_seconds, texture_seconds) = if below_zero {
-        (1751., 557., 210., 82.)
-    } else {
-        (2437., 289., 180., 60.)
+    // (full, cell metres, mesh bytes, texture bytes, mesh seconds,
+    // texture seconds), measured Subnautica profiles.
+    const SUBNAUTICA: &[(bool, f64, f64, f64, f64, f64)] = &[
+        (false, 4.0, 295_924_121., 233_344_164., 37., 20.),
+        (false, 2.0, 534_239_277., 238_193_695., 32., 20.),
+        (false, 1.0, 1_015_063_505., 239_099_864., 40., 21.),
+        (true, 4.0, 243_367_733., 224_530_540., 121., 13.),
+        (true, 2.0, 736_166_119., 240_884_639., 119., 12.),
+        (true, 1.0, 2_552_956_396., 302_601_482., 257., 25.),
+        (true, 0.5, 7_440_102_181., 534_154_841., 182., 36.),
+        (true, 1.0 / 3.0, 8_201_202_300., 564_172_352., 187., 39.),
+        (true, 0.25, 8_621_746_756., 580_253_049., 196., 37.),
+    ];
+    let measured = SUBNAUTICA
+        .iter()
+        .find(|(source_full, measured_cell, ..)| {
+            *source_full == full && (measured_cell - cell).abs() < 0.001
+        })
+        .copied();
+    let (mut mesh_bytes, mut texture_bytes, mut mesh_seconds, mut texture_seconds) = match measured
+    {
+        Some((_, _, mesh_bytes, texture_bytes, mesh_seconds, texture_seconds)) => {
+            (mesh_bytes, texture_bytes, mesh_seconds, texture_seconds)
+        }
+        None => {
+            // No authored profile matches this cell. Keep a
+            // bounded fallback for legacy/custom callers rather
+            // than returning zero.
+            let source_factor = if full { 1. } else { 0.4 };
+            (
+                2_552_956_396. * cell.powf(-1.1) * source_factor,
+                302_601_482. * cell.powf(-1.0) * source_factor,
+                257. * cell.powf(-1.2) * source_factor,
+                25. * cell.powf(-1.0) * source_factor,
+            )
+        }
     };
-    let source_factor = if full { 1. } else { 0.4 };
-    let mesh_scale = cell.powf(-1.1) * source_factor;
-    let texture_scale = cell.powf(-1.0) * source_factor;
-    let mut bytes = mesh_mib * 1_048_576. * mesh_scale;
-    let mut seconds = mesh_seconds * cell.powf(-1.2) * source_factor;
-    if textures {
-        bytes += texture_mib * 1_048_576. * texture_scale;
-        seconds += texture_seconds * texture_scale;
+    if below_zero {
+        // Measured Below Zero Full Mesh 1 m centre, 2026-12-24:
+        // mesh 1.71GiB plus 557MiB textures. Other profiles retain
+        // the measured Subnautica ratios above.
+        let sn_full_1m = SUBNAUTICA[5];
+        mesh_bytes = 1751. * 1_048_576. * mesh_bytes / sn_full_1m.2;
+        texture_bytes = 557. * 1_048_576. * texture_bytes / sn_full_1m.3;
+        mesh_seconds = 210. * mesh_seconds / sn_full_1m.4;
+        texture_seconds = 82. * texture_seconds / sn_full_1m.5;
     }
-    (bytes, seconds)
+    if textures {
+        (mesh_bytes + texture_bytes, mesh_seconds + texture_seconds)
+    } else {
+        (mesh_bytes, mesh_seconds)
+    }
 }
 
 /// Mesh Depth sidecar estimate for one map: (bytes, seconds).
@@ -230,10 +273,22 @@ pub fn full_import(maps: &[(f64, f64)], sections: &[&str], below_zero: bool) -> 
     // Tool setup and shared evidence, cold. Download time itself
     // depends on the connection and is labelled separately in the UI.
     let mut bytes = 145. * 1_048_576.;
-    let mut seconds = 45.;
-    for (map_bytes, map_seconds) in maps {
+    let mut map_seconds = 0.;
+    for (map_bytes, seconds) in maps {
         bytes += map_bytes;
-        seconds += map_seconds;
+        map_seconds += seconds;
+    }
+    if let Some((first_map_bytes, _)) = maps.first() {
+        // The first selected map in catalogue order also supplies
+        // the core terrain, so a fresh dataset stores that profile
+        // twice: once in map-imports and once as core mesh3d and
+        // terrain-colours. The measured 2026-12-25 Subnautica full
+        // import leaves 44,453,742 further shared-core bytes after
+        // selected maps and sections are accounted for. Add the
+        // duplicate and shared core once, not once per map. Below
+        // Zero shared core is inferred from Subnautica until its
+        // full import is measured the same way.
+        bytes += first_map_bytes + 44_453_742.;
     }
     let mut first_group = 0.0_f64;
     let mut second_group = 0.0_f64;
@@ -247,10 +302,15 @@ pub fn full_import(maps: &[(f64, f64)], sections: &[&str], below_zero: bool) -> 
         }
     }
     // Addon groups overlap the map stage and each other, while
-    // still contending for CPU, disk and shared exports. The logged
-    // totals sit well below a serial sum of stage times; 0.55 of
-    // each group's slowest member is the planning allowance.
-    (bytes, seconds + 0.55 * (first_group + second_group))
+    // still contending for CPU, disk and shared exports. The
+    // measured 2026-12-25 full import took 344s with a 282.1s map
+    // stage, so neither a serial sum nor the map stage alone is
+    // the centre. Take the longer of map work and the discounted
+    // addon groups, plus a quarter of the shorter as contention
+    // and non-overlapped tail, on top of bootstrap.
+    let addon_seconds = 0.55 * (first_group + second_group);
+    let seconds = 45. + map_seconds.max(addon_seconds) + 0.25 * map_seconds.min(addon_seconds);
+    (bytes, seconds)
 }
 
 #[cfg(test)]
@@ -267,6 +327,44 @@ mod tests {
         assert!(
             remaining(Instant::now() - std::time::Duration::from_millis(9500), 0.5).contains("10s")
         );
+    }
+
+    #[test]
+    fn subnautica_map_profiles_use_measured_sizes_and_times() {
+        // Published profile folders measured 2026-12-25. Texture
+        // values are the increment over mesh-only.
+        let cases = [
+            (4., false, 295_924_121., 233_344_164., 57.),
+            (2., false, 534_239_277., 238_193_695., 52.),
+            (1., false, 1_015_063_505., 239_099_864., 61.),
+            (4., true, 243_367_733., 224_530_540., 134.),
+            (2., true, 736_166_119., 240_884_639., 131.),
+            (1., true, 2_552_956_396., 302_601_482., 282.),
+            (0.5, true, 7_440_102_181., 534_154_841., 218.),
+            (1. / 3., true, 8_201_202_300., 564_172_352., 226.),
+            (0.25, true, 8_621_746_756., 580_253_049., 233.),
+        ];
+        for (cell, full, mesh_bytes, texture_bytes, seconds) in cases {
+            assert_eq!(map(cell, full, false, false).0, mesh_bytes);
+            let with_textures = map(cell, full, true, false);
+            assert_eq!(with_textures.0, mesh_bytes + texture_bytes);
+            assert_eq!(with_textures.1, seconds);
+        }
+        // Sub-metre mesh size plateaus in the measured profiles; it
+        // must not return to the old power-law extrapolation.
+        assert!(map(0.25, true, false, false).0 < map(1., true, false, false).0 * 3.5);
+    }
+
+    #[test]
+    fn below_zero_map_profiles_scale_measured_ratios() {
+        let full_1m = map(1., true, true, true);
+        assert_eq!(full_1m.0, (1751. + 557.) * 1_048_576.);
+        assert_eq!(full_1m.1, 292.);
+        // Full Mesh 4 m keeps the measured Subnautica mesh ratio
+        // rather than the old cell power law.
+        let full_4m_mesh = map(4., true, false, true).0;
+        let expected = 1751. * 1_048_576. * 243_367_733. / 2_552_956_396.;
+        assert!((full_4m_mesh - expected).abs() < 1.);
     }
 
     #[test]
@@ -301,8 +399,11 @@ mod tests {
             seconds * RANGE_FACTORS.3 >= 8. * 60. + 6.,
             "range misses slowest log"
         );
+        // Measured 2026-12-25: dataset 7,184,040,908 bytes plus
+        // tools 151,875,986 bytes is about 6.83GiB, including the
+        // duplicated core Full Mesh 1 m profile.
         assert!(
-            (3. ..=5.).contains(&(bytes / 1_073_741_824.)),
+            (6.5..=7.1).contains(&(bytes / 1_073_741_824.)),
             "bytes {bytes}"
         );
     }
