@@ -1676,7 +1676,7 @@ fn generate_mesh_depth(
             tx,
             log,
             format!(
-                "{} Mesh Depth: generating {id} sidecar at {} × {}, memory budget {} MB. Fresh shading uses Desktop New; saved depth settings are preserved.",
+                "{} Mesh Depth: generating {id} sidecar at {} × {}, memory budget {} MB. Fresh shading uses Desktop Classic; saved depth settings are preserved.",
                 crate::format::elapsed_clock(started.elapsed()),
                 generate.resolution,
                 generate.resolution,

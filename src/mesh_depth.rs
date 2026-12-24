@@ -28,7 +28,7 @@
 //!   no-hit). Maximum error is 0.5 mm, far below shading
 //!   sensitivity. The sidecar keeps unsmoothed selected heights;
 //!   smoothing is a shading step shared by every preset.
-//! - Fresh/reset depth shading is Desktop New. Generating a
+//! - Fresh/reset depth shading is Desktop Classic. Generating a
 //!   sidecar never changes saved depth settings: a saved Reference,
 //!   Desktop Classic or custom setting shades the mesh exactly as
 //!   saved, and Reference remains an available preset.
@@ -1196,7 +1196,7 @@ fn generate_into(
         cell_metres: meta.world_size / meta.width as f32,
         mesh_signature: signatures.mesh,
         surface_signature: signatures.surface,
-        initial_preset: DepthPreset::DesktopNew.label().into(),
+        initial_preset: DepthPreset::DesktopClassic.label().into(),
         void_semantics: VOID_SEMANTICS.into(),
         coverage_pixels: metrics.covered,
         void_coverage_pixels: metrics.void_covered,
@@ -1609,7 +1609,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut output = None;
     let mut resolution = 8192usize;
     let mut megabytes = 1024usize;
-    let mut preset = DepthPreset::DesktopNew;
+    let mut preset = DepthPreset::DesktopClassic;
     let mut compare = true;
     let mut crop = None;
     let mut i = 0;
@@ -1753,7 +1753,7 @@ impl DetailMetric {
 /// Debug prototype CLI. It runs the same generation and shading
 /// code as the in-app sidecar, writing the sidecar, triangle bins,
 /// shaded PNG, height-grid comparison and metrics into the chosen
-/// output folder. The default preset is Desktop New; Reference is
+/// output folder. The default preset is Desktop Classic; Reference is
 /// available with `--preset reference`.
 pub(crate) fn run(args: &[String]) -> Result<String, String> {
     let options = parse_args(args)?;
@@ -2378,7 +2378,7 @@ mod tests {
             &cancelled,
         )
         .unwrap();
-        assert_eq!(manifest.initial_preset, "Desktop New");
+        assert_eq!(manifest.initial_preset, "Desktop Classic");
         assert_eq!(manifest.void_semantics, "preserve-finite");
         assert!(manifest.void_coverage_pixels > 0);
         assert!(manifest.filled_above_pixels > 0);
@@ -2446,9 +2446,9 @@ mod tests {
     }
 
     #[test]
-    fn prototype_defaults_to_desktop_new() {
+    fn prototype_defaults_to_desktop_classic() {
         let options = parse_args(&["root".into(), "out".into()]).unwrap();
-        assert_eq!(options.preset, DepthPreset::DesktopNew);
+        assert_eq!(options.preset, DepthPreset::DesktopClassic);
         assert_eq!(options.resolution, 8192);
         let reference = parse_args(&[
             "root".into(),

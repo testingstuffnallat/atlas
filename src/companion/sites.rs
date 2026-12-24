@@ -227,7 +227,7 @@ impl Dashboard {
             .map(|e| Entity {
                 tech: e.tech.clone(),
                 name: if e.tech.starts_with("Drillable") {
-                    format!("Large deposit, {}", e.name)
+                    format!("Large deposit — {}", e.name)
                 } else {
                     e.name.clone()
                 },
@@ -531,7 +531,7 @@ impl Dashboard {
                         }
                         radar(ui, result.groups, maxima);
                         ui.weak("Each axis scaled to the largest compared site");
-                        crate::ui_polish::collapsing_header(ui, "Nearby resources, most expected first")
+                        crate::ui_polish::collapsing_header(ui, "Nearby resources — most expected first")
                             .default_open(true)
                             .id_salt(("site-resources", &result.site.name))
                             .show(ui, |ui| {
@@ -801,7 +801,7 @@ mod tests {
             .map(|e| Entity {
                 tech: e.tech.clone(),
                 name: if e.tech.starts_with("Drillable") {
-                    format!("Large deposit, {}", e.name)
+                    format!("Large deposit — {}", e.name)
                 } else {
                     e.name.clone()
                 },

@@ -1350,6 +1350,17 @@ pub fn confirm_window(
     body: &str,
     confirm_label: &str,
 ) -> Option<bool> {
+    confirm_window_with_labels(ctx, title, body, "Cancel", confirm_label)
+}
+/// Confirmation with explicit keep/confirm labels, for cases where a
+/// plain "Cancel" button would be ambiguous (cancelling an import).
+pub fn confirm_window_with_labels(
+    ctx: &egui::Context,
+    title: &str,
+    body: &str,
+    keep_label: &str,
+    confirm_label: &str,
+) -> Option<bool> {
     let mut open = true;
     let mut decision = None;
     dialog_window(
@@ -1360,7 +1371,7 @@ pub fn confirm_window(
         |ui| {
             ui.label(body);
             button_group(ui, |ui| {
-                if ui.button("Cancel").clicked() {
+                if ui.button(keep_label).clicked() {
                     decision = Some(false);
                 }
                 if ui.add(danger_button(confirm_label)).clicked() {

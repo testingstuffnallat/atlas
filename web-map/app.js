@@ -2269,7 +2269,9 @@ function updateReadout(x, z) {
       const depth = point.height === null ? "" :
         point.height > 0 ? `\nElevation - ${Math.round(point.height)}M`
           : `\nDepth - ${Math.round(-point.height)}M`;
-      readout.textContent = `X ${Math.round(x)}, Z ${Math.round(z)}${depth}`;
+      const biome = typeof point.biome === "string" && point.biome
+        ? `\n${biomeLabel(point.biome, point.region)}` : "";
+      readout.textContent = `X ${Math.round(x)}, Z ${Math.round(z)}${depth}${biome}`;
     } catch {}
   }, 160);
 }

@@ -40,7 +40,7 @@ regenerated. Signature checks are sampled, so a change that keeps
 the tile index, counts, bounds, cell size and file sizes identical
 may not be detected.
 
-Fresh and reset depth shading uses **Desktop New**. Generating a
+Fresh and reset depth shading uses **Desktop Classic**. Generating a
 sidecar never changes saved depth settings: a saved Reference,
 Desktop Classic or custom setting shades the mesh exactly as saved,
 and Reference remains an available preset. An older saved file that

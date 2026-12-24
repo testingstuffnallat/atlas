@@ -1661,6 +1661,7 @@ impl Atlas {
                         &format!("X {:.0}, Z {:.0}", p[0], p[1]),
                         font.clone(),
                     );
+                    let mut caption_line = 1.0;
                     if let Some(h) = map_index(&self.meta, p[0], p[1])
                         .map(|i| self.maps[self.layer.index()].heights[i])
                         .filter(|h| h.is_finite())
@@ -1672,9 +1673,30 @@ impl Atlas {
                         };
                         crate::ui_polish::map_caption(
                             &painter,
-                            rect.left_top() + Vec2::new(14., 14. + line),
+                            rect.left_top() + Vec2::new(14., 14. + line * caption_line),
                             egui::Align2::LEFT_TOP,
                             &label,
+                            font.clone(),
+                        );
+                        caption_line += 1.0;
+                    }
+                    // Current hovered biome beneath the coordinate
+                    // and depth labels, using the imported name.
+                    // Computed directly so it still shows when the
+                    // hovered biome is the selected one (hover_biome
+                    // is filtered for highlight purposes).
+                    if let Some(region) = self.biome_at(p)
+                        && let Some(name) = self.maps[self.layer.index()].names.get(region)
+                    {
+                        crate::ui_polish::map_caption(
+                            &painter,
+                            rect.left_top() + Vec2::new(14., 14. + line * caption_line),
+                            egui::Align2::LEFT_TOP,
+                            &crate::identifiers::preferred_label(
+                                name,
+                                Some(name),
+                                Some(region as u64),
+                            ),
                             font,
                         );
                     }

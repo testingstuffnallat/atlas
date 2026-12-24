@@ -44,6 +44,21 @@ fn category_path(item: &Item) -> Vec<&str> {
         _ => vec!["Other", &item.category],
     }
 }
+/// Construction-source label shown under each item, e.g.
+/// `Fabricator: Personal`. The category tree already nests these
+/// levels, but the item rows themselves only showed the raw imported
+/// category (`Equipment`), so the hierarchy was not visible on the
+/// row. The first two path levels name the station and its group.
+fn category_label(item: &Item) -> String {
+    if item.legacy {
+        return format!("{} (Legacy)", item.category);
+    }
+    category_path(item)
+        .into_iter()
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(": ")
+}
 pub struct Crafting {
     pub snapshot: Option<std::sync::Arc<serde_json::Value>>,
     use_inventory: bool,
@@ -273,17 +288,9 @@ impl Crafting {
             )
             .on_hover_text(item_label(item));
             ui.add(
-                egui::Label::new(
-                    RichText::new(if item.legacy {
-                        format!("{}, Legacy", item.category)
-                    } else {
-                        item.category.clone()
-                    })
-                    .small()
-                    .color(MUTED()),
-                )
-                .wrap()
-                .halign(egui::Align::Min),
+                egui::Label::new(RichText::new(category_label(item)).small().color(MUTED()))
+                    .wrap()
+                    .halign(egui::Align::Min),
             );
         });
     }
@@ -507,18 +514,6 @@ impl Crafting {
                     );
                 })
                 .body(|ui| {
-                    if item.output > 1 {
-                        ui.label(
-                            RichText::new(format!(
-                                "{}, {} produced, {} spare",
-                                crate::format::plural(node.batches, "craft", "crafts"),
-                                crate::format::grouped(node.batches * item.output),
-                                crate::format::grouped(node.batches * item.output - node.quantity)
-                            ))
-                            .small()
-                            .color(MUTED()),
-                        );
-                    }
                     if !item.linked_items.is_empty() {
                         ui.label(
                             RichText::new(format!(
@@ -777,9 +772,9 @@ impl Crafting {
             let nodes=&calculation.nodes;
             let complete = self.checklist.checklist.total.keys().filter(|id| self.checklist.checklist.is_complete(id)).count();
             let summary = if self.checklist.checklist.total.is_empty() {
-                format!("{} selected items, {} total requested", self.plan.selected.len(), self.plan.selected.values().sum::<u64>())
+                format!("{} Selected Items — {} Total Requested", self.plan.selected.len(), self.plan.selected.values().sum::<u64>())
             } else {
-                format!("{} selected items, {} total requested, {} of {} checklist items complete", self.plan.selected.len(), self.plan.selected.values().sum::<u64>(), complete, self.checklist.checklist.total.len())
+                format!("{} Selected Items — {} Total Requested — {} of {} Complete", self.plan.selected.len(), self.plan.selected.values().sum::<u64>(), complete, self.checklist.checklist.total.len())
             };
             ui.label(RichText::new(summary).color(MUTED()));
             crate::ui_polish::button_group(ui, |ui| { ui.selectable_value(&mut self.totals, false, "Crafting hierarchy"); ui.selectable_value(&mut self.totals, true, "Materials by step"); });
@@ -825,6 +820,9 @@ impl Crafting {
                     for node in nodes {
                         crate::ui_polish::card(ui, |ui| { self.tree(ui, &calculation, node, node.id.clone(), true, false); });
                     }
+                }
+                if !nodes.is_empty() {
+                    ui.label(RichText::new(format!("{} Spare Items", crate::format::grouped(calculation.spare_items))).color(MUTED()));
                 }
             });
         });
@@ -971,6 +969,7 @@ mod tests {
         let calculation = Arc::new(cache::Calculation {
             nodes: Vec::new(),
             levels: Default::default(),
+            spare_items: 0,
         });
         let ctx = egui::Context::default();
         let _ = ctx.run(Default::default(), |ctx| {
@@ -1002,6 +1001,7 @@ mod tests {
         let calculation = Arc::new(cache::Calculation {
             nodes: Vec::new(),
             levels: Default::default(),
+            spare_items: 0,
         });
         let ctx = egui::Context::default();
         let _ = ctx.run(Default::default(), |ctx| {
@@ -1047,6 +1047,15 @@ mod tests {
         assert_eq!(
             category_path(&item("Water", "drink")),
             ["Fabricator", "Water"]
+        );
+        assert_eq!(
+            category_label(&item("Equipment", "suit")),
+            "Fabricator: Personal"
+        );
+        assert_eq!(category_label(&item("Water", "drink")), "Fabricator: Water");
+        assert_eq!(
+            category_label(&item("Raw materials", "ore")),
+            "Raw Materials"
         );
     }
     #[test]

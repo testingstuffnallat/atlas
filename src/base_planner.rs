@@ -332,16 +332,17 @@ impl Planner {
                     .ingredients
                     .iter()
                     .map(|i| {
-                        crate::format::quantity(
-                            &crate::identifiers::tech_label(
+                        format!(
+                            "{}x {}",
+                            crate::format::grouped(i.quantity),
+                            crate::identifiers::tech_label(
                                 self.catalog
                                     .items
                                     .get(&i.item)
                                     .map(|i| i.name.as_str())
                                     .unwrap_or(&i.item),
                                 &i.item,
-                            ),
-                            i.quantity,
+                            )
                         )
                     })
                     .collect::<Vec<_>>()
@@ -363,24 +364,48 @@ impl Planner {
                 ui.horizontal(|ui| {
                     self.icon(ui, &piece);
                     ui.vertical(|ui| {
-                        if ui.selectable_label(active, piece.display_label()).clicked() {
-                            if self.selected_piece.as_deref() != Some(piece.key()) {
-                                self.auto_slot = true;
-                                self.slot = 0;
+                        let integrity =
+                            crate::base_planner_energy::piece_integrity(&self.data.rules, &piece);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.selectable_label(active, piece.display_label()).clicked() {
+                                if self.selected_piece.as_deref() != Some(piece.key()) {
+                                    self.auto_slot = true;
+                                    self.slot = 0;
+                                }
+                                self.selected_piece = Some(piece.key().into());
+                                self.yaw %= rules::rotation_count(&piece).max(1);
+                                self.inspect = false;
+                                self.message = None;
                             }
-                            self.selected_piece = Some(piece.key().into());
-                            self.yaw %= rules::rotation_count(&piece).max(1);
-                            self.inspect = false;
-                            self.message = None;
-                        }
+                            if integrity != 0. {
+                                // Button-like value box beside the
+                                // name: green for positive, red for
+                                // negative, sign kept, no label.
+                                let color = if integrity > 0. {
+                                    crate::ui_polish::GREEN()
+                                } else {
+                                    crate::ui_polish::RED()
+                                };
+                                egui::Frame::new()
+                                    .fill(color.gamma_multiply(0.14))
+                                    .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.55)))
+                                    .corner_radius(crate::ui_polish::CONTROL_RADIUS)
+                                    .inner_margin(egui::Margin::symmetric(7, 2))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{integrity:+.2}"))
+                                                .small()
+                                                .strong()
+                                                .color(color),
+                                        );
+                                    })
+                                    .response
+                                    .on_hover_text("Integrity");
+                            }
+                        });
                         ui.weak(RichText::new(self.compact_cost(&piece)).small());
                         if piece.mesh.is_empty() {
                             ui.weak(RichText::new("No imported model available").small());
-                        }
-                        let integrity =
-                            crate::base_planner_energy::piece_integrity(&self.data.rules, &piece);
-                        if integrity != 0. {
-                            ui.weak(RichText::new(format!("Integrity {integrity:+.2}")).small());
                         }
                     });
                 });
@@ -1175,12 +1200,12 @@ impl Planner {
                 ui,
                 "base-component-slot",
                 if self.auto_slot {
-                    "Placement, Automatic".into()
+                    "Placement: Automatic".into()
                 } else {
                     label(self.slot)
                 },
                 |ui| {
-                    ui.selectable_value(&mut self.auto_slot, true, "Automatic, first available");
+                    ui.selectable_value(&mut self.auto_slot, true, "Automatic — first available");
                     for slot in 0..count {
                         let allowed = component.as_ref().map(|p| {
                             rules::interior_allowed(
@@ -1387,7 +1412,7 @@ impl Planner {
                                             ui.checkbox(
                                                 &mut powered,
                                                 format!(
-                                                    "{}, {}",
+                                                    "{}: {}",
                                                     piece.display_label(),
                                                     placement.id
                                                 ),
@@ -2021,7 +2046,7 @@ impl Planner {
                     crate::ui_polish::badge(
                         ui,
                         &format!(
-                            "{}, {}",
+                            "{}: {}",
                             if self.inspect {
                                 "Inspecting"
                             } else {
@@ -2047,12 +2072,12 @@ impl Planner {
                     ui.add(egui::DragValue::new(&mut self.level).range(-100..=100));
                     ui.weak(format!("{:.1} m", self.level as f32 * rules::CELL_SIZE[1]));
                 });
-                if ui
-                    .button(format!("Rotate, {}°", self.yaw as u16 * 90))
-                    .clicked()
-                {
-                    self.rotate_selection();
-                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Rotate").clicked() {
+                        self.rotate_selection();
+                    }
+                    ui.label(format!("{}°", self.yaw as u16 * 90));
+                });
                 if ui.button("Deselect Catalogue Piece").clicked() {
                     self.selected_piece = None;
                 }

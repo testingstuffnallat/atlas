@@ -471,11 +471,12 @@ pub(crate) fn border_segments(regions: &[u16], w: usize, h: usize) -> Vec<[[f32;
 }
 
 /// Detailed depth-map shading controls shared by desktop, web and
-/// export. The application default is the Desktop New preset.
-/// Missing fields in an existing saved depth object still fill from
-/// the legacy Desktop Classic values below, so making Desktop New
-/// the fresh-install and Reset default does not rewrite a partial
-/// saved custom or preset setting during migration. Those legacy
+/// export. The application default is the Desktop Classic preset.
+/// Missing fields in an existing saved depth object fill from the
+/// same Desktop Classic values below. A complete saved depth object
+/// (Desktop New, Reference, custom or any other preset) is preserved
+/// exactly; only fresh installs, Reset and other default paths use
+/// Desktop Classic. Those legacy
 /// values no longer reproduce the original formula exactly at
 /// discontinuities: every preset now shares the shaded-slope cap
 /// and discontinuity-aware local relief that stop cliff and
@@ -524,15 +525,15 @@ pub(crate) struct DepthParams {
 }
 impl Default for DepthParams {
     fn default() -> Self {
-        DepthPreset::DesktopNew.params()
+        DepthPreset::DesktopClassic.params()
     }
 }
 impl DepthParams {
     /// Original desktop values. These remain the Desktop Classic
     /// preset, the base every other preset overrides, the fallback
     /// for invalid saved values, and the fill for fields missing
-    /// from an older saved depth object. They are no longer the
-    /// application default.
+    /// from an older saved depth object, and the application
+    /// default for fresh installs and Reset.
     fn legacy_default() -> Self {
         Self {
             relief_strength: 0.95,
@@ -2845,9 +2846,9 @@ mod tests {
     }
     #[test]
     fn depth_presets_defaults_and_custom_detection() {
-        assert_eq!(DepthParams::default(), DepthPreset::DesktopNew.params());
-        assert_eq!(DepthParams::default().preset(), DepthPreset::DesktopNew);
-        assert_ne!(DepthPreset::DesktopClassic.params(), DepthParams::default());
+        assert_eq!(DepthParams::default(), DepthPreset::DesktopClassic.params());
+        assert_eq!(DepthParams::default().preset(), DepthPreset::DesktopClassic);
+        assert_ne!(DepthPreset::DesktopNew.params(), DepthParams::default());
         for preset in DepthPreset::ALL {
             assert_eq!(preset.params().preset(), preset, "{}", preset.label());
         }
@@ -2881,7 +2882,6 @@ mod tests {
         expected.highlight_rolloff = 1.0;
         expected.black_point = 0.07;
         assert_eq!(DepthPreset::DesktopNew.params(), expected);
-        assert_eq!(DepthParams::default(), expected);
         assert_eq!(DepthPreset::DesktopClassic.label(), "Desktop Classic");
         assert_eq!(DepthPreset::ALL[0], DepthPreset::DesktopClassic);
         assert_eq!(DepthPreset::DesktopNew.label(), "Desktop New");
@@ -2903,7 +2903,7 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&reference).unwrap()).unwrap();
         assert_eq!(round_trip, reference);
         // A partial saved object keeps the legacy fill for missing
-        // fields instead of silently becoming Desktop New, while a
+        // fields instead of silently becoming another preset, while a
         // complete saved Desktop Classic or custom value round-trips
         // unchanged.
         let partial: DepthParams = serde_json::from_str(r#"{"ambient_fill":0.5}"#).unwrap();

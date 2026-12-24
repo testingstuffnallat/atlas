@@ -944,19 +944,23 @@ impl DistributionApp {
         } else if let Some((id, running)) = cancel {
             if let Some(index) = id {
                 if running {
-                    self.background_imports[index].cancel();
+                    self.background_imports[index].request_cancel();
                 } else {
                     // Dropping the finished Setup drops its receiver,
                     // capped logs and telemetry; no worker remains.
                     self.background_imports.remove(index);
                 }
             } else if running {
-                self.setup.cancel();
+                self.setup.request_cancel();
             } else {
                 let profile = self.setup.profile();
                 self.setup = setup::Setup::new_for(profile, None);
                 self.show_setup = false;
             }
+        }
+        self.setup.cancel_confirmation(ctx);
+        for setup in &mut self.background_imports {
+            setup.cancel_confirmation(ctx);
         }
         if rows.iter().any(|row| row.running) {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
@@ -1863,7 +1867,7 @@ impl DistributionApp {
                         changed = true;
                     }
                 });
-                ui.label(format!("Preset, {}", params.preset().label()));
+                ui.label(format!("Preset: {}", params.preset().label()));
                 ui.horizontal(|ui| {
                     let unapplied = depth_unapplied(self.debug.depth, Some(params));
                     if ui

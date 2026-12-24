@@ -207,16 +207,32 @@ impl Catalog {
         plan: &Plan,
         stock: &BTreeMap<String, u64>,
     ) -> Result<Vec<Node>, String> {
+        Ok(self.with_inventory_and_spare_items(plan, stock)?.0)
+    }
+    /// As [`Catalog::with_inventory`], plus the net number of spare
+    /// items left from multi-output recipes after spare output has
+    /// been reused elsewhere in the plan. Initial stock and linked
+    /// outputs are not counted as spares.
+    pub fn with_inventory_and_spare_items(
+        &self,
+        plan: &Plan,
+        stock: &BTreeMap<String, u64>,
+    ) -> Result<(Vec<Node>, u64), String> {
         fn walk(
             catalog: &Catalog,
             id: &str,
             wanted: u64,
             stock: &mut BTreeMap<String, u64>,
+            spare_stock: &mut BTreeMap<String, u64>,
             path: &mut BTreeSet<String>,
         ) -> Result<Option<Node>, String> {
             let have = stock.entry(id.into()).or_default();
             let used = wanted.min(*have);
             *have -= used;
+            // Generated spares are allocated before other stock, so
+            // what remains in spare_stock is genuinely left over.
+            let spare = spare_stock.entry(id.into()).or_default();
+            *spare -= used.min(*spare);
             let quantity = wanted - used;
             if quantity == 0 {
                 return Ok(None);
@@ -237,7 +253,9 @@ impl Catalog {
                 let count = batches
                     .checked_mul(ingredient.quantity)
                     .ok_or("Quantity overflow")?;
-                if let Some(node) = walk(catalog, &ingredient.item, count, stock, path)? {
+                if let Some(node) =
+                    walk(catalog, &ingredient.item, count, stock, spare_stock, path)?
+                {
                     children.push(node)
                 }
             }
@@ -248,6 +266,10 @@ impl Catalog {
                     - quantity;
                 let owned = stock.entry(id.into()).or_default();
                 *owned = owned.checked_add(spare).ok_or("Quantity overflow")?;
+                if item.output > 1 {
+                    let spare_owned = spare_stock.entry(id.into()).or_default();
+                    *spare_owned = spare_owned.checked_add(spare).ok_or("Quantity overflow")?;
+                }
                 let linked_ids = if item.linked_item_ids.is_empty() {
                     item.linked_items
                         .iter()
@@ -278,13 +300,25 @@ impl Catalog {
             }))
         }
         let mut stock = stock.clone();
+        let mut spare_stock = BTreeMap::new();
         let mut result = vec![];
         for (id, count) in &plan.selected {
-            if let Some(node) = walk(self, id, *count, &mut stock, &mut BTreeSet::new())? {
+            if let Some(node) = walk(
+                self,
+                id,
+                *count,
+                &mut stock,
+                &mut spare_stock,
+                &mut BTreeSet::new(),
+            )? {
                 result.push(node)
             }
         }
-        Ok(result)
+        let spare_items = spare_stock
+            .values()
+            .try_fold(0u64, |total, count| total.checked_add(*count))
+            .ok_or("Quantity overflow")?;
+        Ok((result, spare_items))
     }
     /// Reference implementation for tests; production uses inventory-aware levels.
     #[cfg(test)]
@@ -455,8 +489,14 @@ mod tests {
         let mut p = Plan::default();
         p.selected.insert("alloy".into(), 1);
         p.selected.insert("part".into(), 1);
-        let nodes = c.with_inventory(&p, &BTreeMap::new()).unwrap();
+        let (nodes, spare_items) = c
+            .with_inventory_and_spare_items(&p, &BTreeMap::new())
+            .unwrap();
         assert_eq!(Catalog::totals(&nodes)["salvage"], 2);
+        // Alloy outputs 4 per craft: selecting 1 leaves 3 spare, the
+        // part consumes 5 (3 spare plus 2 newly crafted, leaving 2),
+        // so 2 spare items remain in total.
+        assert_eq!(spare_items, 2);
         for field in [r#""linked_item_ids":["ore"]"#, r#""linked_items":["Ore"]"#] {
             let json = format!(
                 r#"[{{"id":"a","name":"A","category":"x","ingredients":[{{"item":"raw","quantity":1}}],{field}}},{{"id":"ore","name":"Ore","category":"x"}},{{"id":"raw","name":"Raw","category":"x"}}]"#

@@ -7,6 +7,7 @@ use std::{
 pub(crate) struct Calculation {
     pub(crate) nodes: Vec<Node>,
     pub(crate) levels: BTreeMap<usize, BTreeMap<String, u64>>,
+    pub(crate) spare_items: u64,
 }
 #[derive(Default)]
 pub(crate) struct CalculationCache {
@@ -26,7 +27,7 @@ impl CalculationCache {
             selected != &plan.selected || *revision != stock_revision || *used != use_stock
         }) {
             let result = catalog
-                .with_inventory(
+                .with_inventory_and_spare_items(
                     plan,
                     if use_stock {
                         stock
@@ -34,9 +35,13 @@ impl CalculationCache {
                         const { &BTreeMap::new() }
                     },
                 )
-                .map(|nodes| {
+                .map(|(nodes, spare_items)| {
                     let levels = catalog.remaining_levels(&nodes);
-                    Arc::new(Calculation { nodes, levels })
+                    Arc::new(Calculation {
+                        nodes,
+                        levels,
+                        spare_items,
+                    })
                 });
             self.key = Some((plan.selected.clone(), stock_revision, use_stock));
             self.result = Some(result);

@@ -157,7 +157,10 @@ mod tests {
         assert!(!options.prefer_ids);
         assert!(!options.runtime_log);
         assert_eq!(options.depth, crate::maps::DepthParams::default());
-        assert_eq!(options.depth.preset(), crate::maps::DepthPreset::DesktopNew);
+        assert_eq!(
+            options.depth.preset(),
+            crate::maps::DepthPreset::DesktopClassic
+        );
         assert_eq!(
             options.log_path(Path::new("/atlas")),
             Path::new("/atlas/atlas-runtime.log")
@@ -168,17 +171,20 @@ mod tests {
         assert_eq!(partial.map_render, MapRenderDebug::Off);
         assert!(!partial.encyclopedia_curve_previews);
         assert!(!partial.show_only_unused_enabled);
-        // No saved depth settings means the new application default.
-        assert_eq!(partial.depth.preset(), crate::maps::DepthPreset::DesktopNew);
-        // A complete saved Desktop Classic or custom depth object is
-        // preserved rather than migrated to Desktop New.
-        let saved_classic: Options = serde_json::from_value(serde_json::json!({
-            "depth": crate::maps::DepthPreset::DesktopClassic.params()
+        // No saved depth settings means the application default.
+        assert_eq!(
+            partial.depth.preset(),
+            crate::maps::DepthPreset::DesktopClassic
+        );
+        // A complete saved depth object is preserved rather than
+        // migrated to the Desktop Classic default.
+        let saved_new: Options = serde_json::from_value(serde_json::json!({
+            "depth": crate::maps::DepthPreset::DesktopNew.params()
         }))
         .unwrap();
         assert_eq!(
-            saved_classic.depth,
-            crate::maps::DepthPreset::DesktopClassic.params()
+            saved_new.depth,
+            crate::maps::DepthPreset::DesktopNew.params()
         );
         let mut custom = crate::maps::DepthPreset::Reference.params();
         custom.ambient_fill += 0.01;
@@ -241,7 +247,7 @@ impl TileState {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Loaded => "Full detail",
-            Self::Retained => "Loaded, not wanted",
+            Self::Retained => "Loaded — not wanted",
             Self::Loading => "Loading",
             Self::Queued => "Queued",
             Self::Overview => "Overview / lower LOD",

@@ -206,17 +206,17 @@ fn construction_source(category: &str, legacy: bool) -> &'static str {
     }
     match category {
         "Raw materials" => "Raw Materials",
-        "Cooked Food" | "Cured Food" | "Water" => "Fabricator, Food and Water",
+        "Cooked Food" | "Cured Food" | "Water" => "Fabricator: Food and Water",
         "Basic Materials" | "Advanced Materials" | "Electronics" | "Crafted items" => {
-            "Fabricator, Resources"
+            "Fabricator: Resources"
         }
-        "Equipment" | "Tools" => "Fabricator, Personal",
-        "Machines" => "Fabricator, Deployables",
-        "Interior Module" => "Builder Tool, Interior Modules",
-        "Interior Piece" | "Interior Room" => "Builder Tool, Interior Pieces",
-        "Exterior Module" | "Exterior Other" | "Exterior Light" => "Builder Tool, Exterior Modules",
-        "Base Piece" | "Base Room" | "Base Wall" => "Builder Tool, Base Pieces",
-        "Misc" | "Misc Hullplates" => "Builder Tool, Miscellaneous",
+        "Equipment" | "Tools" => "Fabricator: Personal",
+        "Machines" => "Fabricator: Deployables",
+        "Interior Module" => "Builder Tool: Interior Modules",
+        "Interior Piece" | "Interior Room" => "Builder Tool: Interior Pieces",
+        "Exterior Module" | "Exterior Other" | "Exterior Light" => "Builder Tool: Exterior Modules",
+        "Base Piece" | "Base Room" | "Base Wall" => "Builder Tool: Base Pieces",
+        "Misc" | "Misc Hullplates" => "Builder Tool: Miscellaneous",
         "Workbench" => "Modification Station",
         "Vehicle Upgrades" => "Vehicle Upgrade Console",
         "Map Room Upgrades" => "Scanner Room",
@@ -3057,7 +3057,7 @@ mod tests {
             ],
         );
         data.categories
-            .insert("Part".into(), "Fabricator, Personal".into());
+            .insert("Part".into(), "Fabricator: Personal".into());
         let all = vec!["Part".to_string()];
         let unlock = data.grouped(&all, "unlock", |_| false);
         assert_eq!(unlock.len(), 3);
@@ -3066,7 +3066,7 @@ mod tests {
         let construction = data.grouped(&all, "construction", |_| false);
         assert_eq!(
             construction,
-            vec![("Fabricator, Personal".into(), all.clone())]
+            vec![("Fabricator: Personal".into(), all.clone())]
         );
     }
     #[test]

@@ -399,6 +399,7 @@ pub struct Setup {
     cancelled: Arc<AtomicBool>,
     cancel_file: PathBuf,
     cancelling: bool,
+    confirm_cancel: bool,
     picking: bool,
     logs: VecDeque<String>,
     /// Full uncapped log on disk (see runner::import_log_path). The
@@ -558,6 +559,7 @@ impl Setup {
             cancelled: Arc::new(AtomicBool::new(false)),
             cancel_file: PathBuf::new(),
             cancelling: false,
+            confirm_cancel: false,
             picking: false,
             logs: VecDeque::new(),
             log_file: runner::import_log_path(&app_dir()),
@@ -785,7 +787,7 @@ impl Setup {
                 "Surface only, stored in the chosen Atlas data folder. {} A smaller memory budget uses smaller strips and fewer workers, never lower quality. Temporary triangle bins also use disk during generation and are deleted afterwards.",
                 crate::estimates::range(bytes, seconds)
             ));
-            ui.weak("Fresh shading uses Desktop New. Saved depth settings, including Reference, are preserved and shade the mesh as saved. Finite void terrain is kept; Trim Map Edge remains the opt-in mask.");
+            ui.weak("Fresh shading uses Desktop Classic. Saved depth settings, including Reference, are preserved and shade the mesh as saved. Finite void terrain is kept; Trim Map Edge remains the opt-in mask.");
         }
     }
     pub fn start_saved(&mut self, ctx: &egui::Context) -> bool {
@@ -892,6 +894,53 @@ impl Setup {
             self.cancelled.store(true, Ordering::Release);
             let _ = std::fs::create_dir_all(app_dir());
             let _ = std::fs::write(&self.cancel_file, b"cancel");
+        }
+    }
+    /// Ask before cancelling: every Cancel surface routes here so a
+    /// stray click cannot stop a long import.
+    pub fn request_cancel(&mut self) {
+        if self.running && !self.cancelling {
+            self.confirm_cancel = true;
+        }
+    }
+    /// Render this job's cancel confirmation, if requested. The
+    /// popup names the game and job, states the consequences, and
+    /// offers Keep Importing as the safe option.
+    pub fn cancel_confirmation(&mut self, ctx: &egui::Context) {
+        if !self.confirm_cancel {
+            return;
+        }
+        if !self.running || self.cancelling {
+            self.confirm_cancel = false;
+            return;
+        }
+        let body = if self.queued {
+            format!(
+                "Cancel the queued {} import for {}? It will be removed from the queue and will not start. Other imports are not affected.",
+                self.job_title(),
+                self.profile.label()
+            )
+        } else {
+            format!(
+                "Cancel the {} import for {}? It stops after the current tool step, progress in this job is lost, and it will need to be started again. Existing imported data is retained, but anything this job had not finished stays as it was. Other imports are not affected.",
+                self.job_title(),
+                self.profile.label()
+            )
+        };
+        match crate::ui_polish::confirm_window_with_labels(
+            ctx,
+            "Cancel import?",
+            &body,
+            "Keep Importing",
+            "Cancel Import",
+        ) {
+            Some(true) => {
+                self.confirm_cancel = false;
+                self.cancel();
+                self.cancelling = true;
+            }
+            Some(false) => self.confirm_cancel = false,
+            None => {}
         }
     }
     fn push(&mut self, line: String) {
@@ -1048,8 +1097,8 @@ impl Setup {
     pub fn has_activity(&self) -> bool {
         self.running || !self.logs.is_empty() || self.error.is_some() || self.ready
     }
-    pub fn label(&self) -> String {
-        let title = match &self.mode {
+    fn job_title(&self) -> String {
+        match &self.mode {
             ImportMode::Profile(request) => {
                 let name = crate::map_imports::options()
                     .into_iter()
@@ -1068,7 +1117,10 @@ impl Setup {
                 .map(|p| p.label.clone())
                 .unwrap_or_else(|| key.clone()),
             _ => self.mode.title().into(),
-        };
+        }
+    }
+    pub fn label(&self) -> String {
+        let title = self.job_title();
         let status = if self.running {
             if self.cancelled.load(Ordering::Acquire) {
                 "Cancelling"
@@ -1339,8 +1391,7 @@ impl Setup {
                     .on_disabled_hover_text("Cancellation already requested\u{2026}");
             }
             if cancel.clicked() {
-                self.cancel();
-                self.cancelling = true;
+                self.request_cancel();
             }
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
@@ -1650,11 +1701,11 @@ let below_zero = self.below_zero();
                         crate::ui_polish::labelled_combo_box(
                             ui,
                             "Terrain import detail",
-                            match self.terrain_resolution { 4096 => "Ultra, 1 m", 2048 => "High, 2 m", _ => "Standard, 4 m" },
+                            match self.terrain_resolution { 4096 => "Ultra — 1 m", 2048 => "High — 2 m", _ => "Standard — 4 m" },
                             |ui| {
-                                ui.selectable_value(&mut self.terrain_resolution, 1024, "Standard, 1024 × 1024, 4 m");
-                                ui.selectable_value(&mut self.terrain_resolution, 2048, "High, 2048 × 2048, 2 m");
-                                ui.selectable_value(&mut self.terrain_resolution, 4096, "Ultra, 4096 × 4096, 1 m");
+                                ui.selectable_value(&mut self.terrain_resolution, 1024, "Standard — 1024 × 1024, 4 m");
+                                ui.selectable_value(&mut self.terrain_resolution, 2048, "High — 2048 × 2048, 2 m");
+                                ui.selectable_value(&mut self.terrain_resolution, 4096, "Ultra — 4096 × 4096, 1 m");
                             });
                         ui.weak("Grid detail controls map sampling; finer detail takes longer.");
                         } else {

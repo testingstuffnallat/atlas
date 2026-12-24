@@ -2924,11 +2924,11 @@ mod tests {
         assert!(!Options::default().trim_map_edge);
         assert_eq!(
             defaults.depth_params,
-            maps::DepthPreset::DesktopNew.params()
+            maps::DepthPreset::DesktopClassic.params()
         );
         assert_eq!(
             Options::default().depth_params,
-            maps::DepthPreset::DesktopNew.params()
+            maps::DepthPreset::DesktopClassic.params()
         );
         assert!(!defaults.mesh_depth && defaults.mesh_depth_key.is_empty());
         // Frozen Mesh Depth source and params survive the queue

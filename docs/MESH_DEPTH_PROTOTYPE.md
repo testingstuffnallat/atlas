@@ -5,7 +5,7 @@ remains for offline comparison and metrics. It answers one question:
 does rendering surface depth straight from imported Full Mesh geometry
 at 4096/8192/12288/16384 mirror the reference depth map better than
 the height grid plus a depth preset? The default preset is
-Desktop New; `--preset reference` remains available.
+Desktop Classic; `--preset reference` remains available.
 
 ## Run it
 
