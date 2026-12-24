@@ -91,10 +91,6 @@ pub struct Data {
     pub blueprint_labels: BTreeMap<String, String>,
     #[serde(skip)]
     pub blueprint_search: BTreeMap<String, String>,
-    /// Extracted game sprite paths per blueprint source, from the
-    /// icon import's reserved `__ui__/` keys.
-    #[serde(skip)]
-    pub source_icons: BTreeMap<BlueprintSource, String>,
     /// Extracted item icon paths by TechType, from crafting-icons.json.
     #[serde(skip)]
     pub item_icons: BTreeMap<String, String>,
@@ -172,24 +168,6 @@ fn build(values: &[Arc<Value>], revisions: &[u64]) -> Result<Data, String> {
                     data.item_icons.insert(tech.clone(), path.into());
                 }
             }
-            for source in [
-                BlueprintSource::Default,
-                BlueprintSource::FragmentScan,
-                BlueprintSource::ObjectScan,
-                BlueprintSource::DataBox,
-                BlueprintSource::Hand,
-                BlueprintSource::Event,
-                BlueprintSource::Compound,
-                BlueprintSource::Other,
-            ] {
-                if let Some(path) = icons
-                    .get(&format!("__ui__/{}", source.icon_key()))
-                    .and_then(|v| v.as_str())
-                    .filter(|path| crate::crafting_model::valid_icon_path(path))
-                {
-                    data.source_icons.insert(source, path.into());
-                }
-            }
         }
         if let Some(base_planner) = values.get(3) {
             data.generator_rules = base_planner["rules"].clone();
@@ -238,18 +216,6 @@ pub enum BlueprintSource {
     Other,
 }
 impl BlueprintSource {
-    pub fn icon_key(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::FragmentScan => "fragment-scan",
-            Self::ObjectScan => "object-scan",
-            Self::DataBox => "data-box",
-            Self::Hand => "hand",
-            Self::Event => "event",
-            Self::Compound => "compound",
-            Self::Other => "other",
-        }
-    }
     pub fn label(self) -> &'static str {
         match self {
             Self::Default => "Default (PDA)",
@@ -322,18 +288,17 @@ impl Data {
         }
         self.compute_sources(tech)
     }
-    /// Icons to show beside a blueprint: extracted sprites only.
-    /// A combined unlock has no sprite of its own in either game, so
-    /// it shows the unlock icons of each required blueprint instead
-    /// (recursively, cycle-safe, de-duplicated). A route with no
-    /// extracted sprite shows no icon at all, never a drawn symbol.
-    pub fn display_sources(&self, tech: &str) -> Vec<(BlueprintSource, String)> {
+    /// Text labels for a blueprint's unlock sources. A combined
+    /// unlock expands to the sources of each required blueprint
+    /// (recursively, cycle-safe, de-duplicated by source).
+    pub fn source_labels(&self, tech: &str) -> Vec<String> {
         fn expand(
             data: &Data,
             tech: &str,
             via: Option<&str>,
             seen: &mut BTreeSet<String>,
-            out: &mut Vec<(BlueprintSource, String)>,
+            seen_sources: &mut BTreeSet<BlueprintSource>,
+            out: &mut Vec<String>,
         ) {
             if !seen.insert(tech.to_owned()) {
                 return;
@@ -343,7 +308,7 @@ impl Data {
                     for route in data.blueprints.get(tech).into_iter().flatten() {
                         if route.kind == "compound" {
                             for required in &route.requires {
-                                expand(data, required, Some(tech), seen, out);
+                                expand(data, required, Some(tech), seen, seen_sources, out);
                             }
                         }
                     }
@@ -358,15 +323,22 @@ impl Data {
                         }
                         None => source.label().to_owned(),
                     };
-                    if !out.iter().any(|(existing, _)| *existing == source) {
-                        out.push((source, label));
+                    if seen_sources.insert(source) {
+                        out.push(label);
                     }
                 }
             }
             seen.remove(tech);
         }
         let mut out = Vec::new();
-        expand(self, tech, None, &mut BTreeSet::new(), &mut out);
+        expand(
+            self,
+            tech,
+            None,
+            &mut BTreeSet::new(),
+            &mut BTreeSet::new(),
+            &mut out,
+        );
         out
     }
     fn compute_sources(&self, tech: &str) -> Vec<BlueprintSource> {
@@ -562,36 +534,6 @@ impl Data {
         }
         groups
     }
-}
-/// Blueprint source icon: the extracted game sprite, centred in a
-/// fixed cell matching the row height. No extracted sprite means no
-/// icon; drawn substitute symbols are not used.
-fn centred_icon_rect(center: egui::Pos2, size: egui::Vec2) -> Rect {
-    centred_icon_rect_sized(center, size, 18.)
-}
-fn centred_icon_rect_sized(center: egui::Pos2, size: egui::Vec2, max: f32) -> Rect {
-    let scale = max / size.x.max(size.y).max(1.);
-    Rect::from_center_size(center, size * scale)
-}
-fn source_icon(
-    ui: &mut egui::Ui,
-    label: &str,
-    texture: Option<egui::TextureHandle>,
-    cell_height: f32,
-) {
-    let Some(texture) = texture else {
-        return;
-    };
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(20., cell_height), egui::Sense::hover());
-    let image_rect = centred_icon_rect(rect.center(), texture.size_vec2());
-    ui.painter().image(
-        texture.id(),
-        image_rect,
-        Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)),
-        Color32::WHITE,
-    );
-    response.on_hover_text(label);
 }
 pub(crate) fn load_state(root: &Path, ctx: &egui::Context) -> crate::reference_cache::State<Data> {
     CACHE
@@ -1501,15 +1443,6 @@ impl Tools {
         options: ToolOptions,
         action: &mut Option<Action>,
     ) {
-        // Extracted game sprites for unlock sources, loaded once per
-        // frame through the bounded icon cache. Revision tracks the
-        // icon index so a reimport refreshes them in-session.
-        let icon_revision = data.icons_revision;
-        let source_textures: BTreeMap<BlueprintSource, Option<egui::TextureHandle>> = data
-            .source_icons
-            .iter()
-            .map(|(source, path)| (*source, self.icons.get(ui.ctx(), root, path, icon_revision)))
-            .collect();
         let known_ids = Data::known_ids(save);
         let known = |tech: &str| data.known_with(&known_ids, tech);
         // Sorted blueprint list from the load-time index; only the
@@ -1745,17 +1678,11 @@ impl Tools {
                 }
                 let known = known(&self.selected);
                 let routes = data.blueprints.get(&self.selected);
-                ui.horizontal(|ui| {
-                    ui.heading(data.blueprint_label(&self.selected));
-                    for (source, label) in data.display_sources(&self.selected) {
-                        source_icon(
-                            ui,
-                            &label,
-                            source_textures.get(&source).cloned().flatten(),
-                            crate::ui_polish::entry_height(ui, 34.),
-                        );
-                    }
-                });
+                ui.heading(data.blueprint_label(&self.selected));
+                let source_labels = data.source_labels(&self.selected);
+                if !source_labels.is_empty() {
+                    ui.weak(source_labels.join(" \u{2013} "));
+                }
                 ui.colored_label(
                     if known { ACCENT() } else { GOLD() },
                     if known {
@@ -1773,39 +1700,82 @@ impl Tools {
                     *action = Some(Action::Crafting(self.selected.clone()));
                 }
                 ui.add_space(crate::ui_polish::SPACE_SM);
-                if let Some(routes) = routes {
-                    for route in routes.iter().filter(|r| r.kind == "scan") {
-                        let source = route.tech.as_str();
-                        let required = route.count.unwrap_or(1).max(1);
-                        let done = if known {
-                            required
+                {
+                    let routes: &[BlueprintRoute] =
+                        routes.map(Vec::as_slice).unwrap_or_default();
+                    let unlock_routes: Vec<&BlueprintRoute> =
+                        routes.iter().filter(|r| !is_pda_listing(r)).collect();
+                    let location_counts: BTreeMap<String, usize> = routes
+                        .iter()
+                        .filter(|r| r.kind == "location")
+                        .fold(BTreeMap::new(), |mut map, r| {
+                            *map.entry(r.name.clone().unwrap_or_default()).or_default() += 1;
+                            map
+                        });
+                    let mut shown_summaries = BTreeSet::new();
+                    for route in &unlock_routes {
+                        if route.kind == "scan" {
+                            let source = route.tech.as_str();
+                            let required = route.count.unwrap_or(1).max(1);
+                            let done = if known {
+                                required
+                            } else {
+                                data.scanned(save, source, &self.selected).min(required)
+                            };
+                            ui.label(format!("Scan {}", data.display_name(source)));
+                            crate::ui_polish::bar_row(
+                                ui,
+                                None,
+                                Some(done as f32 / required as f32),
+                                &format!("{done} of {required} scans"),
+                                crate::ui_polish::BAR_HEIGHT,
+                            );
+                            ui.add_space(crate::ui_polish::SPACE_SM);
                         } else {
-                            data.scanned(save, source, &self.selected).min(required)
-                        };
-                        tool_route(
-                            ui,
-                            &[
-                                ("Find Fragments".into(), data.display_name(source)),
-                                ("Scan".into(), format!("{done} / {required}")),
-                                (
-                                    "Blueprint".into(),
-                                    if known {
-                                        "Ready".into()
-                                    } else {
-                                        "Unlock".into()
-                                    },
-                                ),
-                            ],
-                            ACCENT(),
-                        );
-                        crate::ui_polish::bar_row(
-                            ui,
-                            None,
-                            Some(done as f32 / required as f32),
-                            &format!("{done} of {required} scans"),
-                            crate::ui_polish::BAR_HEIGHT,
-                        );
-                        ui.add_space(crate::ui_polish::SPACE_SM);
+                            let location_count = location_counts
+                                .get(route.name.as_deref().unwrap_or_default())
+                                .copied()
+                                .unwrap_or(1);
+                            if let Some(summary) = blueprint_method_summary(
+                                data,
+                                save,
+                                known,
+                                route,
+                                location_count,
+                            ) && shown_summaries.insert(summary.clone())
+                            {
+                                ui.label(summary);
+                                ui.add_space(crate::ui_polish::SPACE_XS);
+                            }
+                        }
+                    }
+                    if unlock_routes.is_empty() {
+                        if data
+                            .sources(&self.selected)
+                            .contains(&BlueprintSource::Default)
+                        {
+                            ui.label(format!(
+                                "Default (PDA) \u{2013} {}",
+                                if known {
+                                    "Unlocked"
+                                } else if save.is_none() {
+                                    "Save Not Loaded"
+                                } else {
+                                    "Not Unlocked"
+                                }
+                            ));
+                            ui.add_space(crate::ui_polish::SPACE_XS);
+                        } else {
+                            for route in routes.iter().filter(|r| is_pda_listing(r)) {
+                                if let Some(summary) =
+                                    blueprint_method_summary(data, save, known, route, 1)
+                                    && shown_summaries.insert(summary.clone())
+                                {
+                                    ui.label(summary);
+                                    ui.add_space(crate::ui_polish::SPACE_XS);
+                                }
+                            }
+                        }
                     }
                 }
                 crate::ui_polish::central_scroll(ui, "blueprint-routes", |ui| {
@@ -3295,6 +3265,69 @@ fn scan_time_label(seconds: Option<f64>) -> String {
 fn is_pda_listing(route: &BlueprintRoute) -> bool {
     route.kind == "event" && route.mode == Some(0)
 }
+/// Compact method and status for a non-scan blueprint route.
+/// Scan routes return `None`: they show a progress bar and counter
+/// instead. Data-box, analysis, event, compound and other routes
+/// have no meaningful scan fraction, so no bar is shown for them.
+fn blueprint_method_summary(
+    data: &Data,
+    save: Option<&Value>,
+    known: bool,
+    route: &BlueprintRoute,
+    location_count: usize,
+) -> Option<String> {
+    if route.kind == "scan" {
+        return None;
+    }
+    let status = if known {
+        "Unlocked".to_owned()
+    } else if save.is_none() {
+        "Save Not Loaded".to_owned()
+    } else if route.kind == "event" && !route.id.is_empty() {
+        crate::saves::event_status(save.unwrap(), route.id.as_str()).to_owned()
+    } else {
+        "Not Unlocked".to_owned()
+    };
+    let method = match route.kind.as_str() {
+        "location" => format!(
+            "Data Box: {}{}",
+            route.name.as_deref().unwrap_or("Data box"),
+            if location_count > 1 {
+                format!(", {location_count} locations")
+            } else {
+                String::new()
+            }
+        ),
+        "analysis" => format!("Pick Up Item: {}", data.display_name(&route.tech)),
+        "event" if is_pda_listing(route) => format!(
+            "PDA Listing: {} (does not unlock)",
+            route.name.as_deref().unwrap_or("Unknown")
+        ),
+        "event" => format!(
+            "Story Event: {}",
+            route.name.as_deref().unwrap_or("Unknown")
+        ),
+        "compound" => format!(
+            "Combined Unlock: {}",
+            route
+                .requires
+                .iter()
+                .map(|required| data.display_name(required))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        _ => {
+            let label = route
+                .name
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .or_else(|| route.source.as_deref().filter(|source| !source.is_empty()))
+                .unwrap_or(route.kind.as_str());
+            format!("Other Route: {label}")
+        }
+    };
+    Some(format!("{method} \u{2013} {status}"))
+}
 fn blueprint_ui(
     ui: &mut egui::Ui,
     data: &Data,
@@ -4087,16 +4120,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
-    fn source_icons_are_centred_and_parsed_from_ui_keys() {
-        let centre = egui::pos2(10., 17.);
-        assert_eq!(
-            centred_icon_rect(centre, egui::vec2(128., 64.)).size(),
-            egui::vec2(18., 9.)
-        );
-        assert_eq!(
-            centred_icon_rect(centre, egui::vec2(64., 128.)).center(),
-            centre
-        );
+    fn item_icons_ignore_reserved_ui_keys() {
         let icon = format!("crafting-icons/{}.png", "a".repeat(64));
         let data = build(
             &[
@@ -4107,14 +4131,14 @@ mod tests {
             &[0, 0, 7],
         )
         .unwrap();
-        assert_eq!(data.source_icons.len(), 1);
+        assert_eq!(data.item_icon("__ui__/default"), None);
         assert_eq!(data.item_icon("ReactorRod"), Some(icon.as_str()));
         assert_eq!(data.item_icon("REACTORROD"), None);
         assert_eq!(data.item_icon("Missing"), None);
         assert_eq!(data.icons_revision, 7);
     }
     #[test]
-    fn combined_unlock_shows_required_blueprint_icons() {
+    fn combined_unlock_shows_required_blueprint_source_labels() {
         let mut data = Data::default();
         data.default_blueprints.push("Free".into());
         data.blueprints.insert(
@@ -4142,17 +4166,52 @@ mod tests {
             }],
         );
         data.build_indexes();
-        let shown = data.display_sources("Combo");
+        let shown = data.source_labels("Combo");
         assert_eq!(
-            shown.iter().map(|(source, _)| *source).collect::<Vec<_>>(),
-            vec![BlueprintSource::Default, BlueprintSource::FragmentScan]
+            shown,
+            vec![
+                "Combined Unlock: Free (Default (PDA))".to_owned(),
+                "Combined Unlock: ScanPart (Scan Fragments)".to_owned(),
+            ]
         );
-        assert!(
-            shown
-                .iter()
-                .all(|(_, label)| label.starts_with("Combined Unlock:"))
+        assert!(data.source_labels("EmptyCombo").is_empty());
+    }
+    #[test]
+    fn non_scan_blueprint_routes_show_method_and_status_not_progress() {
+        let data = Data::default();
+        let save = json!({});
+        let databox = BlueprintRoute {
+            kind: "location".into(),
+            name: Some("Aurora".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            blueprint_method_summary(&data, Some(&save), false, &databox, 2).as_deref(),
+            Some("Data Box: Aurora, 2 locations \u{2013} Not Unlocked")
         );
-        assert!(data.display_sources("EmptyCombo").is_empty());
+        assert_eq!(
+            blueprint_method_summary(&data, Some(&save), true, &databox, 1).as_deref(),
+            Some("Data Box: Aurora \u{2013} Unlocked")
+        );
+        let scan = BlueprintRoute {
+            kind: "scan".into(),
+            tech: "PartFragment".into(),
+            count: Some(3),
+            ..Default::default()
+        };
+        assert_eq!(
+            blueprint_method_summary(&data, Some(&save), false, &scan, 1),
+            None
+        );
+        let other = BlueprintRoute {
+            kind: "analysis".into(),
+            tech: "Thing".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            blueprint_method_summary(&data, None, false, &other, 1).as_deref(),
+            Some("Pick Up Item: Thing \u{2013} Save Not Loaded")
+        );
     }
     #[test]
     fn future_planning_schema_is_rejected_but_absent_means_not_imported() {

@@ -2158,12 +2158,39 @@ pub fn list_label(
     response.on_hover_text(full_text)
 }
 
+/// Paint a progress bar with a visible background track.
+///
+/// Atlas sets egui's extreme background to the panel fill for
+/// scrollbar tracks, which makes `egui::ProgressBar`'s own track
+/// invisible and leaves only its minimum-width fill blob at zero.
+/// Painting the track and fill directly keeps the full bar readable
+/// at every fraction, including 0%.
+pub fn paint_progress_bar(ui: &egui::Ui, rect: egui::Rect, fraction: f32, fill: Color32) {
+    let painter = ui.painter();
+    painter.rect_filled(rect, BAR_RADIUS, TEXT_EDIT_FILL());
+    painter.rect_stroke(
+        rect,
+        BAR_RADIUS,
+        egui::Stroke::new(1_f32, CARD_STROKE()),
+        egui::StrokeKind::Inside,
+    );
+    let fraction = if fraction.is_finite() {
+        fraction.clamp(0., 1.)
+    } else {
+        0.
+    };
+    if fraction > 0. {
+        let width = (rect.width() * fraction).max((BAR_RADIUS as f32 * 2.).min(rect.width()));
+        let fill_rect = egui::Rect::from_min_size(rect.min, egui::vec2(width, rect.height()));
+        painter.rect_filled(fill_rect, BAR_RADIUS, fill);
+    }
+}
+
 /// Label, progress bar and status text on one row with exact rects.
 ///
-/// Percentage/status text sits outside the bar, never inside it: egui
-/// paints bar text at the left edge, where the animated-bar spinner arc
-/// and the minimum filled width paint over it at low progress. The label
-/// truncates and the bar flexes, so nothing overlaps at any width.
+/// Percentage/status text sits outside the bar, never inside it. The
+/// label truncates and the bar flexes, so nothing overlaps at any
+/// width.
 pub fn bar_row(
     ui: &mut egui::Ui,
     label: Option<&str>,
@@ -2207,14 +2234,12 @@ pub fn bar_row_fill(
         egui::pos2(x, rect.center().y - bar_height / 2.),
         egui::vec2(bar_width, bar_height),
     );
-    // Explicit fill: egui's default is the selection colour, which
-    // is a row background here, far too dark for a progress fill.
-    let bar = egui::ProgressBar::new(fraction.map_or(0., |f| f.clamp(0., 1.)))
-        .desired_width(bar_width)
-        .desired_height(bar_height)
-        .corner_radius(BAR_RADIUS)
-        .fill(fill.unwrap_or(ACCENT()));
-    ui.put(bar_rect, bar);
+    paint_progress_bar(
+        ui,
+        bar_rect,
+        fraction.unwrap_or(0.),
+        fill.unwrap_or(ACCENT()),
+    );
     let status_rect = egui::Rect::from_min_size(
         egui::pos2(rect.right() - status_width, rect.top()),
         egui::vec2(status_width, height),
@@ -3466,6 +3491,45 @@ mod tests {
         assert_eq!(tall.center(), slot.center());
         // Square source fills the slot exactly.
         assert_eq!(aspect_fit_rect(egui::vec2(64., 64.), slot), slot);
+    }
+
+    #[test]
+    fn progress_bar_paints_track_without_zero_fill_blob() {
+        let ctx = egui::Context::default();
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(320., 120.),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    bar_row(ui, None, Some(0.), "0 of 3 scans", BAR_HEIGHT);
+                    bar_row(ui, None, Some(1. / 3.), "1 of 3 scans", BAR_HEIGHT);
+                });
+            },
+        );
+        let rects: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) => Some(rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            rects
+                .iter()
+                .filter(|rect| rect.fill == TEXT_EDIT_FILL())
+                .count(),
+            2,
+            "both bars need a visible background track"
+        );
+        let fills: Vec<_> = rects.iter().filter(|rect| rect.fill == ACCENT()).collect();
+        assert_eq!(fills.len(), 1, "0% must not paint a fill blob");
+        assert!(fills[0].rect.width() > BAR_MIN_WIDTH);
     }
 
     #[test]
