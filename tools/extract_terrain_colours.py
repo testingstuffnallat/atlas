@@ -246,7 +246,7 @@ def extract(a):
 
     scene = a.work / "global-palette"
     if profile_for_game_root(a.game).pointer_reference:
-        from addressables_catalog import load, label_dependencies
+        from addressables_catalog import label_dependencies, load_game
 
         meta = (
             (world_dir(a.game) / "meta.txt")
@@ -257,7 +257,7 @@ def extract(a):
         if len(meta) < 2:
             raise ValueError("Missing selected world's palette label")
         _, names = label_dependencies(
-            load(a.game / "StreamingAssets/aa/catalog.json"), meta[1]
+            load_game(a.game), meta[1]
         )
         palette_inputs = [bundles / name for name in names]
         run(

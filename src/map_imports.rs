@@ -97,7 +97,14 @@ pub fn statuses(root: &Path) -> Vec<Status> {
 pub fn available(root: &Path) -> Vec<Status> {
     statuses(root)
         .into_iter()
-        .filter(|s| s.id == "legacy" || s.mesh_ready)
+        .filter(|s| {
+            s.id == "legacy"
+                || (s.mesh_ready
+                    && !crate::import_failures::failed_for_data(
+                        root,
+                        &format!("map:{}:mesh", s.id),
+                    ))
+        })
         .collect()
 }
 /// Stored map-import selection wins. The legacy core map is only an
@@ -443,12 +450,21 @@ pub fn panel(
                     // request below queues mesh + textures together.
                     ("textures", status.textures_ready, core_ready),
                 ] {
+                    let failed = crate::import_failures::failed_for_data(
+                        root,
+                        &format!("map:{}:{part}", status.id),
+                    );
+                    let ready = ready && !failed;
                     ui.vertical(|ui| {
                         ui.set_width(pair_width);
                         crate::ui_polish::left_label(
                             ui,
                             pair_width,
-                            egui::RichText::new(if ready { "Imported" } else { "Not imported" }),
+                            if failed {
+                                egui::RichText::new("Failed Import").color(crate::ui_polish::RED())
+                            } else {
+                                egui::RichText::new(if ready { "Imported" } else { "Not imported" })
+                            },
                         );
                         let mut buttons = |ui: &mut egui::Ui| {
                             let import = action_button(

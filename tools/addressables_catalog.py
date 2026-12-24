@@ -144,6 +144,27 @@ def load(path):
     return catalog
 
 
+def catalog_path(game):
+    """Addressables catalog path for a game install.
+
+    Subnautica ships JSON text in catalog.json. Below Zero ships the
+    binary catalog in a file with that same name on some installs,
+    and as catalog.bin on others, so existence, not extension,
+    selects the file and decode() selects the format from content.
+    """
+    folder = Path(game) / "StreamingAssets/aa"
+    for name in ("catalog.json", "catalog.bin"):
+        candidate = folder / name
+        if candidate.is_file():
+            return candidate
+    return folder / "catalog.json"
+
+
+def load_game(game):
+    """Load a game install's Addressables catalog in either format."""
+    return load(catalog_path(game))
+
+
 def label_dependencies(catalog, label):
     """Resolve an authored label and its dependency closure from catalog buckets."""
     keys = base64.b64decode(catalog["m_KeyDataString"])

@@ -28,7 +28,7 @@ from extract_encyclopedia_prefabs import (
 from model_bundle_cache import BundleCache, batches as _bundle_batches
 from game_layout import bundle_dir
 from game_profile import profile_for_game_root, profile_from_metadata
-from addressables_catalog import load as load_catalog
+from addressables_catalog import load_game as load_catalog
 from base_planner_textures import write_bindings, combine_materials, export_textures
 from base_planner_rules import apply_rules
 from base_planner_skin import prepare_skin as _prepare_skin
@@ -1376,7 +1376,7 @@ def _extract(args):
     workers = _worker_count(scheduled=getattr(args, 'wait_file', None) is not None)
     numeric_by_name = {name: n for n, name in numeric_names.items()}
     main_piece_values = set(main_piece.values())
-    catalog = load_catalog(game / "StreamingAssets/aa/catalog.json")
+    catalog = load_catalog(game)
     deps = dependency_index(catalog)
     # Runtime reactor storage lives on module prefabs, not their visible
     # generator geometry or their Habitat Builder ghosts.

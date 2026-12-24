@@ -246,9 +246,10 @@ impl Manager {
             command
                 .arg(crate::setup::resources().join("importer/manage_data.py"))
                 .arg("--data")
-                .arg(root)
+                .arg(&root)
                 .arg("--delete")
                 .arg(&key);
+            let state_root = root;
             let result = crate::process::output_capped(
                 &mut command,
                 std::time::Duration::from_secs(300),
@@ -262,6 +263,9 @@ impl Manager {
                     Err(String::from_utf8_lossy(&o.stderr).trim().to_owned())
                 }
             });
+            if result.is_ok() {
+                crate::import_failures::clear_for_data(&state_root, &key);
+            }
             let _ = tx.send((key, result));
         });
     }
@@ -276,7 +280,15 @@ impl Manager {
         let snapshot = self.snapshot.as_ref().filter(|s| s.root == root);
         let (count, bytes) = self.cached_status(root, key);
         let mut action = None;
-        let status = if snapshot.is_none() {
+        let failures = crate::import_failures::failures_for_data(root);
+        let failed = failures.contains_key(key)
+            || (key == "all" && !failures.is_empty())
+            || parts()
+                .iter()
+                .any(|part| part.group.to_lowercase() == key && failures.contains_key(&part.key));
+        let status = if failed {
+            "Failed Import".into()
+        } else if snapshot.is_none() {
             "Loading section sizes…".into()
         } else if count == 0 {
             "Not imported".into()
@@ -348,7 +360,7 @@ impl Manager {
             });
             let button = ui.add_enabled(
                 self.worker.is_none() && snapshot.is_some() && missing.is_empty(),
-                egui::Button::new(if count == 0 {
+                egui::Button::new(if count == 0 || failed {
                     "Import…"
                 } else {
                     "Replace…"

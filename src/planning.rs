@@ -1636,8 +1636,12 @@ impl Tools {
             .as_ref()
             .is_none_or(|(cached, cached_stamp, _)| cached != root || *cached_stamp != stamp)
         {
-            let index = read_capped(&index_path, FRAGMENT_INDEX_MAX_BYTES)
-                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            let index = if crate::import_failures::failed_for_data(root, "fragment-models") {
+                None
+            } else {
+                read_capped(&index_path, FRAGMENT_INDEX_MAX_BYTES)
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            };
             let map = index.as_ref().map(fragment_variants).unwrap_or_default();
             self.fragment_index = Some((root.to_path_buf(), stamp, map));
             self.fragment_meshes.clear();

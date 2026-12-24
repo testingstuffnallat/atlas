@@ -11,7 +11,7 @@ from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
-from addressables_catalog import decode, label_dependencies, load
+from addressables_catalog import catalog_path, decode, label_dependencies, load, load_game
 from extract_crafting_icons import atlas_dependencies
 
 
@@ -101,6 +101,19 @@ class CatalogTests(unittest.TestCase):
         catalog["m_BucketDataString"] = base64.b64encode(buckets[:-1]).decode()
         with self.assertRaises(ValueError):
             label_dependencies(catalog, label)
+
+    def test_binary_catalog_in_json_named_file_and_bin_fallback(self):
+        with tempfile.TemporaryDirectory() as temp:
+            game = Path(temp)
+            folder = game / "StreamingAssets/aa"
+            folder.mkdir(parents=True)
+            (folder / "catalog.json").write_bytes(self.binary())
+            self.assertEqual(catalog_path(game), folder / "catalog.json")
+            self.assertEqual(atlas_dependencies(load_game(game)), ["icons.bundle"])
+            (folder / "catalog.json").unlink()
+            (folder / "catalog.bin").write_bytes(self.binary())
+            self.assertEqual(catalog_path(game), folder / "catalog.bin")
+            self.assertEqual(atlas_dependencies(load_game(game)), ["icons.bundle"])
 
     def test_truncation_trailing_bytes_and_negative_counts_rejected(self):
         data = self.binary()

@@ -67,6 +67,18 @@ impl ImportMode {
             }
         }
     }
+    pub(super) fn log_label(&self) -> String {
+        match self {
+            Self::Full => "full".into(),
+            Self::Encyclopedia => "encyclopedia".into(),
+            Self::Crafting => "crafting".into(),
+            Self::Events => "events".into(),
+            Self::Section(key) => format!("section-{key}"),
+            Self::Profile(request) => {
+                format!("profile-{}-{}-{}", request.id, request.part, request.action)
+            }
+        }
+    }
     pub(super) fn argument(&self) -> Option<&'static str> {
         match self {
             Self::Profile(_) => None,
@@ -79,6 +91,7 @@ impl ImportMode {
     }
 }
 pub(super) struct ImportOptions {
+    pub(super) game_id: &'static str,
     pub(super) game: PathBuf,
     pub(super) python: String,
     pub(super) assetstudio: String,
@@ -103,9 +116,6 @@ pub(super) struct ImportOptions {
     pub(super) log_file: PathBuf,
 }
 
-/// Stable, discoverable home for the full timestamped import log:
-/// `<Atlas app folder>/atlas-import.log`, next to the tools/data folders
-/// rather than buried in the importer's scratch directory.
 /// Keep every child-process cache and temporary file inside the
 /// Atlas root: tool downloads, .NET/NuGet/pip caches and TMPDIR
 /// must not leak into the platform default folder or system temp
@@ -124,14 +134,169 @@ fn root_env(command: &mut Command, home: &Path) {
         .env("PYTHONDONTWRITEBYTECODE", "1");
 }
 
+/// Stable, discoverable latest-log path:
+/// `<Atlas app folder>/atlas-import.log`. Every run also gets its own
+/// permanent archive under `<Atlas app folder>/logs/imports/`, named by
+/// local start time, game, mode and final status. Starting another
+/// import truncates only the latest copy, never an archive.
 pub(super) fn import_log_path(home: &Path) -> PathBuf {
     home.join("atlas-import.log")
 }
 
-/// The uncapped on-disk copy of the UI log. Every line is written and
-/// flushed as it arrives, so the file (including the timing summary)
-/// survives failure, cancellation and the app closing. A write failure
-/// only loses the file copy; the in-app log keeps working.
+pub(super) fn import_log_history_dir(home: &Path) -> PathBuf {
+    home.join("logs").join("imports")
+}
+
+fn log_label(value: &str) -> String {
+    let mut label = String::new();
+    for ch in value.chars() {
+        if ch.is_ascii_alphanumeric() {
+            label.push(ch.to_ascii_lowercase());
+        } else if !label.ends_with('-') {
+            label.push('-');
+        }
+    }
+    let label = label.trim_matches('-');
+    if label.is_empty() {
+        "unknown".into()
+    } else {
+        label.chars().take(80).collect()
+    }
+}
+
+fn unique_archive_file(
+    dir: &Path,
+    base: &str,
+    status: &str,
+) -> std::io::Result<(PathBuf, std::fs::File)> {
+    std::fs::create_dir_all(dir)?;
+    for suffix in 0..10_000 {
+        let stem = if suffix == 0 {
+            base.to_owned()
+        } else {
+            format!("{base}-{suffix}")
+        };
+        let path = dir.join(format!("{stem}_{status}.log"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate a unique import log archive name",
+    ))
+}
+
+fn archive_base_exists(dir: &Path, base: &str) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(&format!("{base}_")) && name.ends_with(".log"))
+        })
+    })
+}
+
+fn same_file_bytes(left: &Path, right: &Path) -> bool {
+    let Ok(left_meta) = std::fs::metadata(left) else {
+        return false;
+    };
+    let Ok(right_meta) = std::fs::metadata(right) else {
+        return false;
+    };
+    left_meta.len() == right_meta.len()
+        && std::fs::read(left).is_ok_and(|a| std::fs::read(right).is_ok_and(|b| a == b))
+}
+
+fn legacy_log_identity(text: &str) -> (String, String, String) {
+    let mut game = "unknown".to_owned();
+    let mut mode = "legacy".to_owned();
+    let mut status = "unknown".to_owned();
+    for line in text.lines() {
+        if let Some(json) = line.split("ATLAS_IMPORT_SIZES_JSON ").nth(1)
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(json.trim())
+        {
+            if let Some(value) = value.get("game").and_then(|v| v.as_str()) {
+                game = log_label(value);
+            }
+            if let Some(value) = value.get("mode").and_then(|v| v.as_str()) {
+                mode = log_label(value);
+            }
+            if let Some(value) = value.get("status").and_then(|v| v.as_str()) {
+                status = log_label(value);
+            }
+        }
+        if line.contains("Import finished.") {
+            status = "complete".into();
+        } else if line.contains("Import cancelled") || line.contains("cancelled while queued") {
+            status = "cancelled".into();
+        } else if line.contains("Import stopped:") && status == "unknown" {
+            status = "failed".into();
+        }
+        if game == "unknown" && (line.contains("SubnauticaZero") || line.contains("below-zero")) {
+            game = "below-zero".into();
+        }
+    }
+    (game, mode, status)
+}
+
+/// Preserve a pre-history `atlas-import.log` before the latest copy is
+/// truncated. Returns an error only when preservation was needed but
+/// failed; the caller then leaves the latest file untouched.
+fn migrate_legacy_import_log(home: &Path) -> Result<Option<PathBuf>, String> {
+    let latest = import_log_path(home);
+    let metadata = match std::fs::metadata(&latest) {
+        Ok(metadata) if metadata.is_file() && metadata.len() > 0 => metadata,
+        _ => return Ok(None),
+    };
+    let dir = import_log_history_dir(home);
+    if std::fs::read_dir(&dir).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| same_file_bytes(&latest, &entry.path()))
+    }) {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(&latest).unwrap_or_default();
+    if let Some(base) = text.lines().find_map(|line| {
+        line.split("ATLAS_IMPORT_LOG_ARCHIVE base=")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .map(str::to_owned)
+    }) {
+        if archive_base_exists(&dir, &base) {
+            return Ok(None);
+        }
+        let status = legacy_log_identity(&text).2;
+        let (path, mut file) = unique_archive_file(&dir, &base, &status)
+            .map_err(|e| format!("Could not preserve the previous import log: {e}"))?;
+        file.write_all(text.as_bytes())
+            .map_err(|e| format!("Could not preserve the previous import log: {e}"))?;
+        return Ok(Some(path));
+    }
+    let stamp = metadata
+        .created()
+        .or_else(|_| metadata.modified())
+        .map(chrono::DateTime::<chrono::Local>::from)
+        .unwrap_or_else(|_| chrono::Local::now());
+    let (game, mode, status) = legacy_log_identity(&text);
+    let base = format!("{}_{}_{}", stamp.format("%Y-%m-%d_%H-%M-%S"), game, mode);
+    let (path, mut file) = unique_archive_file(&dir, &base, &status)
+        .map_err(|e| format!("Could not preserve the previous import log: {e}"))?;
+    let bytes = std::fs::read(&latest)
+        .map_err(|e| format!("Could not preserve the previous import log: {e}"))?;
+    file.write_all(&bytes)
+        .map_err(|e| format!("Could not preserve the previous import log: {e}"))?;
+    Ok(Some(path))
+}
+
 /// Robustness caps for helper output. Legitimate import logs are far
 /// below these; a malfunctioning or hostile helper must not be able to
 /// grow memory, the UI queue or the log file without bound. Excess
@@ -142,12 +307,19 @@ const MAX_LOG_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_RETAINED_EVENTS: usize = 200;
 const MAX_RETAINED_ERRORS: usize = 200;
 
+/// The on-disk log, written live to both the permanent archive and the
+/// latest-copy path. Every line is flushed as it arrives, so both
+/// survive failure, cancellation and the app closing. A write failure
+/// only loses that file copy; the in-app log keeps working.
 pub(super) struct LogFile {
-    file: Option<std::fs::File>,
+    files: Vec<std::fs::File>,
     written: u64,
     capped: bool,
+    archive_path: Option<PathBuf>,
+    archive_base: Option<String>,
 }
 impl LogFile {
+    #[cfg(test)]
     pub(super) fn open(path: &Path) -> (Self, Option<String>) {
         let opened = path
             .parent()
@@ -156,17 +328,21 @@ impl LogFile {
         match opened {
             Ok(file) => (
                 Self {
-                    file: Some(file),
+                    files: vec![file],
                     written: 0,
                     capped: false,
+                    archive_path: None,
+                    archive_base: None,
                 },
                 None,
             ),
             Err(error) => (
                 Self {
-                    file: None,
+                    files: Vec::new(),
                     written: 0,
                     capped: false,
+                    archive_path: None,
+                    archive_base: None,
                 },
                 Some(format!(
                     "Could not write the import log file {}: {error}",
@@ -175,36 +351,169 @@ impl LogFile {
             ),
         }
     }
+
+    pub(super) fn open_historical(
+        home: &Path,
+        game_id: &str,
+        mode: &ImportMode,
+    ) -> (Self, Vec<String>) {
+        Self::open_historical_at(home, game_id, mode, chrono::Local::now())
+    }
+
+    fn open_historical_at(
+        home: &Path,
+        game_id: &str,
+        mode: &ImportMode,
+        started: chrono::DateTime<chrono::Local>,
+    ) -> (Self, Vec<String>) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut warnings = Vec::new();
+        let preserve_latest = match migrate_legacy_import_log(home) {
+            Ok(_) => false,
+            Err(warning) => {
+                warnings.push(warning);
+                true
+            }
+        };
+        let base = format!(
+            "{}_{}_{}_{}-{}",
+            started.format("%Y-%m-%d_%H-%M-%S"),
+            log_label(game_id),
+            log_label(&mode.log_label()),
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let dir = import_log_history_dir(home);
+        let mut files = Vec::new();
+        let mut archive_path = None;
+        let mut archive_base = None;
+        match unique_archive_file(&dir, &base, "running") {
+            Ok((path, file)) => {
+                archive_base = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .map(|stem| stem.trim_end_matches("_running").to_owned());
+                archive_path = Some(path);
+                files.push(file);
+            }
+            Err(error) => warnings.push(format!(
+                "Could not write the historical import log in {}: {error}",
+                dir.display()
+            )),
+        }
+        if !preserve_latest {
+            let latest = import_log_path(home);
+            match latest
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::File::create(&latest))
+            {
+                Ok(file) => files.push(file),
+                Err(error) => warnings.push(format!(
+                    "Could not write the latest import log {}: {error}",
+                    latest.display()
+                )),
+            }
+        }
+        (
+            Self {
+                files,
+                written: 0,
+                capped: false,
+                archive_path,
+                archive_base,
+            },
+            warnings,
+        )
+    }
+
+    pub(super) fn archive_path(&self) -> Option<&Path> {
+        self.archive_path.as_deref()
+    }
+
+    pub(super) fn archive_base(&self) -> Option<&str> {
+        self.archive_base.as_deref()
+    }
+
+    /// Close the files and rename the archive from `running` to its
+    /// final status, without ever replacing an existing archive.
+    pub(super) fn finish(mut self, status: &str) -> (Option<PathBuf>, Option<String>) {
+        self.files.clear();
+        let Some(path) = self.archive_path.take() else {
+            return (None, None);
+        };
+        let Some(base) = self.archive_base.take() else {
+            return (Some(path), None);
+        };
+        let dir = path.parent().unwrap_or(Path::new("."));
+        for suffix in 0..10_000 {
+            let stem = if suffix == 0 {
+                base.clone()
+            } else {
+                format!("{base}-{suffix}")
+            };
+            let target = dir.join(format!("{stem}_{}.log", log_label(status)));
+            if target == path {
+                return (Some(path), None);
+            }
+            if target.exists() {
+                continue;
+            }
+            match std::fs::hard_link(&path, &target).and_then(|()| std::fs::remove_file(&path)) {
+                Ok(()) => return (Some(target), None),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return (
+                        Some(path.clone()),
+                        Some(format!(
+                            "Could not label the historical import log {} as {status}: {error}",
+                            path.display()
+                        )),
+                    );
+                }
+            }
+        }
+        (
+            Some(path.clone()),
+            Some(format!(
+                "Could not label the historical import log {} as {status}: no unique name",
+                path.display()
+            )),
+        )
+    }
+
     #[cfg(all(test, unix))]
     pub(super) fn disabled() -> Self {
         Self {
-            file: None,
+            files: Vec::new(),
             written: 0,
             capped: false,
+            archive_path: None,
+            archive_base: None,
         }
     }
     fn write_line(&mut self, line: &str) {
         if self.capped {
             return;
         }
-        if let Some(file) = &mut self.file {
-            let bytes = line.len() as u64 + 1;
-            if self.written.saturating_add(bytes) > MAX_LOG_FILE_BYTES {
-                self.capped = true;
+        let bytes = line.len() as u64 + 1;
+        if self.written.saturating_add(bytes) > MAX_LOG_FILE_BYTES {
+            self.capped = true;
+            for file in &mut self.files {
                 let _ = writeln!(
                     file,
                     "[Atlas: import log file capped at {} MiB; further lines are shown in the app only]",
                     MAX_LOG_FILE_BYTES / (1024 * 1024)
                 );
                 let _ = file.flush();
-                return;
             }
-            // Best effort: a full disk must not fail the import itself.
-            if writeln!(file, "{line}").is_ok() {
-                self.written += bytes;
-            }
+            return;
+        }
+        for file in &mut self.files {
+            let _ = writeln!(file, "{line}");
             let _ = file.flush();
         }
+        self.written += bytes;
     }
 }
 
@@ -230,15 +539,49 @@ pub(super) fn import_queue() -> &'static mpsc::Sender<QueuedImport> {
                 let result = if job.cancelled.load(Ordering::Acquire) {
                     // Still leave a log file for this attempt at the
                     // advertised path instead of a stale previous import.
-                    let (mut log, warning) = LogFile::open(&job.options.log_file);
-                    if let Some(warning) = warning {
+                    let (mut log, warnings) = LogFile::open_historical(
+                        &job.options.home,
+                        job.options.game_id,
+                        &job.options.mode,
+                    );
+                    for warning in warnings {
                         let _ = job.sender.send(Message::Log(warning));
+                    }
+                    if let (Some(archive), Some(base)) = (
+                        log.archive_path().map(Path::to_owned),
+                        log.archive_base().map(str::to_owned),
+                    ) {
+                        send_log(
+                            &job.sender,
+                            &mut log,
+                            format!(
+                                "[00:00:00] ATLAS_IMPORT_LOG_ARCHIVE base={} game={} mode={}",
+                                base,
+                                job.options.game_id,
+                                job.options.mode.log_label()
+                            ),
+                        );
+                        send_log(
+                            &job.sender,
+                            &mut log,
+                            format!("[00:00:00] Historical import log: {}", archive.display()),
+                        );
                     }
                     send_log(
                         &job.sender,
                         &mut log,
                         "[00:00:00] Import cancelled while queued.".into(),
                     );
+                    let (archive, warning) = log.finish("cancelled");
+                    if let Some(archive) = archive {
+                        let _ = job.sender.send(Message::Log(format!(
+                            "[00:00:00] Historical import log: {}",
+                            archive.display()
+                        )));
+                    }
+                    if let Some(warning) = warning {
+                        let _ = job.sender.send(Message::Log(warning));
+                    }
                     Err("Queued import cancelled.".into())
                 } else {
                     let _ = job.sender.send(Message::Started);
@@ -508,28 +851,71 @@ pub(super) fn run_import(
     cancelled: &Arc<AtomicBool>,
 ) -> Result<(), String> {
     let started = std::time::Instant::now();
-    let (mut log, warning) = LogFile::open(&options.log_file);
-    if let Some(warning) = warning {
+    let started_local = chrono::Local::now();
+    let (mut log, warnings) =
+        LogFile::open_historical_at(&options.home, options.game_id, &options.mode, started_local);
+    for warning in warnings {
         let _ = tx.send(Message::Log(format!(
             "{} {warning}",
             crate::format::elapsed_clock(started.elapsed())
         )));
     }
+    if let (Some(archive), Some(base)) = (
+        log.archive_path().map(Path::to_owned),
+        log.archive_base().map(str::to_owned),
+    ) {
+        send_log(
+            tx,
+            &mut log,
+            format!(
+                "{} ATLAS_IMPORT_LOG_ARCHIVE base={} game={} mode={} started_local={}",
+                crate::format::elapsed_clock(started.elapsed()),
+                base,
+                options.game_id,
+                options.mode.log_label(),
+                started_local.to_rfc3339()
+            ),
+        );
+        send_log(
+            tx,
+            &mut log,
+            format!(
+                "{} Historical import log: {}",
+                crate::format::elapsed_clock(started.elapsed()),
+                archive.display()
+            ),
+        );
+    }
     send_log(
         tx,
         &mut log,
         format!(
-            "{} Atlas import log: {}",
+            "{} Latest import log: {}",
             crate::format::elapsed_clock(started.elapsed()),
             options.log_file.display()
         ),
     );
+    let attempted = attempted_option_keys(&options);
+    let state_dir = options
+        .data
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| options.home.clone());
+    let deleting =
+        matches!(&options.mode, ImportMode::Profile(request) if request.action == "delete");
+    let log_path = options.log_file.clone();
     let result = run_import_inner(options, tx, cancelled, started, &mut log);
+    update_import_failures(&state_dir, &attempted, &log_path, &result, deleting);
     // The file must say how the import ended even when the failure came
     // from the runner itself, not a tool's own log lines.
-    let outcome = match &result {
-        Ok(()) => "Import finished.".to_owned(),
-        Err(error) => format!("Import stopped: {error}"),
+    let (outcome, status) = match &result {
+        Ok(()) => ("Import finished.".to_owned(), "complete"),
+        Err(error)
+            if cancelled.load(Ordering::Acquire) || error.to_lowercase().contains("cancel") =>
+        {
+            (format!("Import stopped: {error}"), "cancelled")
+        }
+        Err(error) => (format!("Import stopped: {error}"), "failed"),
     };
     send_log(
         tx,
@@ -539,7 +925,108 @@ pub(super) fn run_import(
             crate::format::elapsed_clock(started.elapsed())
         ),
     );
+    let (archive, warning) = log.finish(status);
+    if let Some(archive) = archive {
+        let _ = tx.send(Message::Log(format!(
+            "{} Historical import log saved: {}",
+            crate::format::elapsed_clock(started.elapsed()),
+            archive.display()
+        )));
+    }
+    if let Some(warning) = warning {
+        let _ = tx.send(Message::Log(format!(
+            "{} {warning}",
+            crate::format::elapsed_clock(started.elapsed())
+        )));
+    }
     result
+}
+
+fn attempted_option_keys(options: &ImportOptions) -> Vec<String> {
+    match &options.mode {
+        ImportMode::Full => {
+            let mut keys: Vec<_> = options.setup_sections.iter().cloned().collect();
+            for id in &options.setup_maps {
+                keys.push(format!("map:{id}:mesh"));
+                if options.setup_textures.contains(id) {
+                    keys.push(format!("map:{id}:textures"));
+                }
+            }
+            keys
+        }
+        ImportMode::Encyclopedia => vec!["encyclopedia".into()],
+        ImportMode::Crafting => vec!["crafting".into()],
+        ImportMode::Events => vec!["events".into(), "event-entries".into(), "audio".into()],
+        ImportMode::Section(key) => vec![key.clone()],
+        ImportMode::Profile(request) => {
+            let ids: Vec<_> = if request.id == "all" {
+                crate::map_imports::options()
+                    .into_iter()
+                    .map(|o| o.id)
+                    .collect()
+            } else {
+                vec![request.id.clone()]
+            };
+            let parts: Vec<&str> = match request.part.as_str() {
+                "all" => vec!["mesh", "textures"],
+                part => vec![part],
+            };
+            ids.into_iter()
+                .flat_map(|id| parts.iter().map(move |part| format!("map:{id}:{part}")))
+                .collect()
+        }
+    }
+}
+
+fn update_import_failures(
+    state_dir: &Path,
+    attempted: &[String],
+    log_path: &Path,
+    result: &Result<(), String>,
+    deleting: bool,
+) {
+    if deleting {
+        if result.is_ok() {
+            crate::import_failures::clear(state_dir, attempted.iter().cloned());
+        }
+        return;
+    }
+    let log = std::fs::read_to_string(log_path).unwrap_or_default();
+    let mut failed: Vec<String> = attempted
+        .iter()
+        .filter(|key| {
+            log.contains(&format!("Failed Import: {key}"))
+                || log.contains(&format!(
+                    "Mesh Depth generation failed for {}",
+                    key.trim_start_matches("map:")
+                        .trim_end_matches(":mesh-depth")
+                ))
+        })
+        .cloned()
+        .collect();
+    if result.is_err() && failed.is_empty() && attempted.len() == 1 {
+        failed = attempted.to_vec();
+    }
+    for key in &failed {
+        crate::import_failures::mark(
+            state_dir,
+            key,
+            result
+                .as_ref()
+                .err()
+                .map(String::as_str)
+                .unwrap_or("Failed Import"),
+        );
+    }
+    if result.is_ok() {
+        crate::import_failures::clear(
+            state_dir,
+            attempted
+                .iter()
+                .filter(|key| !failed.contains(key))
+                .cloned(),
+        );
+    }
 }
 
 const MAX_BOOTSTRAP_CONFIG_BYTES: u64 = 1024 * 1024;
@@ -1252,4 +1739,109 @@ pub(super) fn profile_arguments(command: &mut Command, request: &crate::map_impo
         .arg(&request.part)
         .arg("--profile-action")
         .arg(&request.action);
+}
+
+#[cfg(test)]
+mod historical_log_tests {
+    use super::*;
+
+    fn temp_home(name: &str) -> PathBuf {
+        let home = std::env::temp_dir().join(format!(
+            "atlas-historical-log-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        home
+    }
+
+    #[test]
+    fn archive_and_latest_both_written_and_status_renames_without_overwrite() {
+        let home = temp_home("status");
+        let started =
+            chrono::TimeZone::with_ymd_and_hms(&chrono::Local, 2026, 12, 24, 23, 11, 59).unwrap();
+        let (mut log, warnings) =
+            LogFile::open_historical_at(&home, "subnautica", &ImportMode::Full, started);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let running = log.archive_path().unwrap().to_owned();
+        assert!(
+            running
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("2026-12-24_23-11-59_subnautica_full_")
+        );
+        assert!(running.to_str().unwrap().ends_with("_running.log"));
+        log.write_line("hello");
+        let (saved, warning) = log.finish("complete");
+        assert!(warning.is_none());
+        let saved = saved.unwrap();
+        assert!(saved.to_str().unwrap().ends_with("_complete.log"));
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), "hello\n");
+        assert_eq!(
+            std::fs::read_to_string(import_log_path(&home)).unwrap(),
+            "hello\n"
+        );
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn next_import_preserves_previous_archive_and_legacy_log() {
+        let home = temp_home("legacy");
+        std::fs::write(
+            import_log_path(&home),
+            "[00:01:00] ATLAS_IMPORT_SIZES_JSON {\"game\":\"subnautica\",\"mode\":\"setup\",\"status\":\"complete\"}\n[00:01:01] Import finished.\n",
+        )
+        .unwrap();
+        let started =
+            chrono::TimeZone::with_ymd_and_hms(&chrono::Local, 2026, 12, 24, 23, 12, 0).unwrap();
+        let (mut first, warnings) =
+            LogFile::open_historical_at(&home, "below-zero", &ImportMode::Full, started);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        first.write_line("below zero");
+        let (first_saved, _) = first.finish("failed");
+        let first_saved = first_saved.unwrap();
+
+        let (mut second, warnings) =
+            LogFile::open_historical_at(&home, "subnautica", &ImportMode::Events, started);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        second.write_line("events");
+        let (second_saved, _) = second.finish("cancelled");
+        let second_saved = second_saved.unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&first_saved).unwrap(),
+            "below zero\n"
+        );
+        assert_eq!(std::fs::read_to_string(&second_saved).unwrap(), "events\n");
+        assert!(second_saved.to_str().unwrap().contains("_events_"));
+        assert!(second_saved.to_str().unwrap().ends_with("_cancelled.log"));
+        let names: Vec<_> = std::fs::read_dir(import_log_history_dir(&home))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names
+                .iter()
+                .any(|name| name.contains("_subnautica_setup_complete.log")),
+            "{names:?}"
+        );
+        assert_eq!(names.len(), 3, "{names:?}");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn mode_labels_are_filename_safe() {
+        assert_eq!(
+            ImportMode::Section("event entries".into()).log_label(),
+            "section-event entries"
+        );
+        assert_eq!(log_label("section-event entries"), "section-event-entries");
+        assert_eq!(log_label("///"), "unknown");
+    }
 }

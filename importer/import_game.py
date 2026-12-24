@@ -788,7 +788,19 @@ def validate_fragment_models(data):
         not isinstance(doc, dict)
         or doc.get("schema_version") != 1
         or not isinstance(doc.get("models"), list)
-        or not doc["models"]
+        or (
+            not doc["models"]
+            and not (
+                isinstance(doc.get("omitted"), list)
+                and doc["omitted"]
+                and isinstance(doc.get("provenance"), dict)
+                and any(
+                    isinstance(warning, str)
+                    and warning.startswith("Addressables catalog unavailable")
+                    for warning in doc["provenance"].get("warnings", [])
+                )
+            )
+        )
         or len(doc["models"]) > MAX_VALIDATOR_MODELS
         or not isinstance(doc.get("omitted"), list)
         or len(doc["omitted"]) > MAX_VALIDATOR_MODELS
@@ -3722,17 +3734,25 @@ class Importer:
         started = time.monotonic()
         outcome = "Finished"
         try:
-            return self._execute_addon(
+            result = self._execute_addon(
                 key,
                 skip_textures=skip_textures,
                 wait_for=wait_for,
                 scheduled=scheduled,
                 scheduled_supplies=scheduled_supplies,
             )
-        except BaseException:
+        except BaseException as error:
             # A failed section must not read as finished in the log; the
             # encyclopedia failure hid behind four "Finished" lines.
             outcome = "Stopped"
+            emit(
+                event="import-option-result",
+                stage=key,
+                option=key,
+                status="failed",
+                message=f"Failed Import: {key}",
+                detail=str(error)[:4096],
+            )
             raise
         finally:
             # Never let a scheduler callback leak into later work on a
@@ -3746,6 +3766,15 @@ class Importer:
                 message=f"{outcome} {key} section in {format_duration(duration)}",
                 progress=None,
             )
+        if key != "fragment-models":
+            emit(
+                event="import-option-result",
+                stage=key,
+                option=key,
+                status="succeeded",
+                message=f"Imported {key}",
+            )
+        return result
 
     def _execute_addon(
         self,
@@ -5560,6 +5589,27 @@ class Importer:
             self.args.dotnet,
             "--schema-probe",
             self.args.schema_probe or HERE / "SchemaProbe/published/SchemaProbe.dll",
+        )
+        index = sections.read(
+            self.build / "data/fragment-models", "index.json", {}
+        )
+        warnings = index.get("provenance", {}).get("warnings", [])
+        catalog_failed = not index.get("models") and any(
+            isinstance(warning, str)
+            and warning.startswith("Addressables catalog unavailable")
+            for warning in warnings
+        )
+        emit(
+            event="import-option-result",
+            stage="fragment-models",
+            option="fragment-models",
+            status="failed" if catalog_failed else "succeeded",
+            message=(
+                "Failed Import: fragment-models"
+                if catalog_failed
+                else "Imported fragment-models"
+            ),
+            detail="; ".join(warnings)[:4096] if catalog_failed else "",
         )
 
     def aurora_models(self):

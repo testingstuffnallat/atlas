@@ -14,6 +14,7 @@ from extract_aurora_shape import local_matrix
 from extract_model_textures import material_bindings
 from model_bundle_cache import BundleCache, TextureCache
 from game_layout import bundle_dir
+from addressables_catalog import load_game
 from fs_utils import ensure_dir
 
 EXPLODED = {
@@ -318,9 +319,7 @@ def preview(
 def extract(a):
     ensure_dir(a.output, parents=True, exist_ok=True)
     ensure_dir(a.work, parents=True, exist_ok=True)
-    catalog = json.loads(
-        (a.game / "StreamingAssets/aa/catalog.json").read_text(encoding="utf-8-sig")
-    )
+    catalog = load_game(a.game)
     scene = next(
         p for p in catalog["m_InternalIds"] if p.lower().endswith("/aurora.unity")
     )

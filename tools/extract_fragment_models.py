@@ -24,6 +24,7 @@ from extract_encyclopedia_prefabs import (
     prefab_root,
     source_links,
 )
+from addressables_catalog import load_game
 from fs_utils import ensure_dir
 from game_layout import bundle_dir
 from model_bundle_cache import BundleCache, TextureCache
@@ -572,11 +573,7 @@ def extract(a):
             "TechType enum unavailable; numeric TechTag matching is disabled"
         )
     try:
-        addressables = json.loads(
-            (a.game / "StreamingAssets/aa/catalog.json").read_text(
-                encoding="utf-8-sig"
-            )
-        )
+        addressables = load_game(a.game)
         prepared = dependency_index(addressables)
         dependency_setup_error = None
     except Exception as error:
@@ -748,6 +745,13 @@ def extract(a):
             json.dumps(dict(event="fragment-model", message="Warning: " + warning)),
             flush=True,
         )
+    if not built and dependency_setup_error:
+        # Fragment models are an Unfinished option. A genuinely
+        # unreadable Addressables catalog must not fail the whole
+        # import, but it also must not leave a previous dataset
+        # looking available: publish the explicit empty index below
+        # with every omitted variant and the catalog warning.
+        pass
     try:
         document = publish_models(
             built,
@@ -755,7 +759,7 @@ def extract(a):
             a.output,
             texture_resolver,
             provenance=provenance,
-            require_models=True,
+            require_models=dependency_setup_error is None,
         )
     except ValueError:
         (a.work / "assessment.json").write_text(
@@ -791,7 +795,7 @@ def extract(a):
         + "\n",
         encoding="utf-8",
     )
-    if not document["models"]:
+    if not document["models"] and dependency_setup_error is None:
         raise ValueError(
             "No fragment models recovered; omitted variants are recorded in "
             + str(a.work / "assessment.json")

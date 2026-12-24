@@ -22,6 +22,7 @@ from model_bundle_cache import BundleCache, TextureCache
 from game_layout import bundle_dir
 from game_world import world_dir
 from fs_utils import ensure_dir
+from addressables_catalog import catalog_path, load_game
 import cache_key
 
 
@@ -315,9 +316,7 @@ def extract(a):
     targets = {cid: e for cid, e in targets.items() if cid in used}
     if not targets:
         raise ValueError("No fixed placements found for the selected model categories")
-    catalog = json.loads(
-        (a.game / "StreamingAssets/aa/catalog.json").read_text(encoding="utf-8-sig")
-    )
+    catalog = load_game(a.game)
     prepared = dependency_index(catalog)
     dependencies = {
         cid: prefab_dependencies(catalog, e["prefab"], prepared)
@@ -356,9 +355,7 @@ def extract(a):
             "assetstudio": cache_key.binary_digest(a.assetstudio),
             "schema_probe": cache_key.binary_digest(a.schema_probe),
             "dotnet": cache_key.dotnet_identity(a.dotnet),
-            "catalog": cache_key.file_digest(
-                a.game / "StreamingAssets/aa/catalog.json"
-            ),
+            "catalog": cache_key.file_digest(catalog_path(a.game)),
             "prefabs_db": cache_key.file_digest(
                 a.game / "StreamingAssets/SNUnmanagedData/prefabs.db"
             ),

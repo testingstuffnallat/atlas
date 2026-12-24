@@ -76,7 +76,7 @@ def _concise_event_title(key, candidates, message):
 
 
 def stage_main(game, destination):
-    from addressables_catalog import load
+    from addressables_catalog import load_game
     from extract_encyclopedia_prefabs import (
         dependency_index,
         prefab_dependencies,
@@ -85,7 +85,7 @@ def stage_main(game, destination):
     from game_layout import bundle_dir
 
     game, destination = Path(game), Path(destination)
-    catalog = load(game / "StreamingAssets/aa/catalog.json")
+    catalog = load_game(game)
     scenes = [p for p in catalog["m_InternalIds"] if p.lower().endswith("/main.unity")]
     if len(scenes) != 1:
         raise ValueError("Expected one selected-game Main scene")

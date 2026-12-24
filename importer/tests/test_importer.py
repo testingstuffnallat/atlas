@@ -62,6 +62,35 @@ class ImporterTests(unittest.TestCase):
                 )
             )
             module.validate_fragment_models(root)
+            (folder / "index.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "models": [],
+                        "omitted": [{"tech": "SeamothFragment"}],
+                        "provenance": {
+                            "warnings": [
+                                "Addressables catalog unavailable (ValueError: bad)"
+                            ]
+                        },
+                    }
+                )
+            )
+            module.validate_fragment_models(root)
+            (folder / "index.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "models": [{"mesh": "Part.bin", "vertices": 3, "triangles": 1}],
+                        "omitted": [],
+                        "provenance": {
+                            "inputs": {
+                                "planning.json": hashlib.sha256(b"{}").hexdigest()
+                            }
+                        },
+                    }
+                )
+            )
             (root / "planning.json").write_text('{"changed": true}')
             with self.assertRaisesRegex(ValueError, "stale"):
                 module.validate_fragment_models(root)

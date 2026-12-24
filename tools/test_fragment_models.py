@@ -287,6 +287,19 @@ class FragmentModelsTests(unittest.TestCase):
             self.assertEqual(document["models"], [])
             self.assertEqual(len(document["omitted"]), 2)
 
+    def test_publish_empty_catalog_unavailable_index(self):
+        with tempfile.TemporaryDirectory() as temp:
+            document = publish_models(
+                [],
+                [{"tech": "SeamothFragment", "reason": "catalog unavailable"}],
+                Path(temp) / "out",
+                lambda ident, source: None,
+                provenance={"warnings": ["Addressables catalog unavailable (ValueError: bad)"]},
+                require_models=False,
+            )
+            self.assertEqual(document["models"], [])
+            self.assertEqual(len(document["omitted"]), 1)
+
     def test_publish_omits_uv_mismatch_and_mesh_name_is_relative(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

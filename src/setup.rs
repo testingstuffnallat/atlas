@@ -4,7 +4,9 @@ mod runner;
 use eframe::egui;
 #[cfg(all(test, unix))]
 use runner::run_command;
-use runner::{ImportMode, ImportOptions, Message, QueuedImport, import_queue};
+use runner::{
+    ImportMode, ImportOptions, Message, QueuedImport, import_log_history_dir, import_queue,
+};
 #[cfg(test)]
 use runner::{profile_arguments, read_lines_lossy, validate_bootstrap_ready};
 use std::{
@@ -395,7 +397,8 @@ pub struct Setup {
     /// in-memory view stays capped; Copy reads this file.
     log_file: PathBuf,
     /// True once a log line from the current import has arrived, which
-    /// proves the file was truncated for this import and is not stale.
+    /// proves the latest-copy file belongs to this import, not a stale
+    /// previous one. The permanent archive is under logs/imports.
     log_file_current: bool,
     /// Lines received this import, including ones the capped view dropped.
     log_lines_total: usize,
@@ -678,6 +681,9 @@ impl Setup {
                 }
             }
             ui.weak(crate::estimates::section_estimate(key));
+            if crate::import_failures::failed_in_state(&crate::game_profile::state_dir(), key) {
+                ui.colored_label(crate::ui_polish::RED(), "Failed Import");
+            }
         });
     }
 
@@ -798,6 +804,7 @@ impl Setup {
                 self.show_options = false;
                 self.cancelling = false;
                 let options = ImportOptions {
+                    game_id: crate::game_profile::active().id(),
                     game,
                     terrain_resolution: self.terrain_resolution,
                     terrain_full: self.terrain_full,
@@ -1180,14 +1187,18 @@ impl Setup {
                 ui.ctx().copy_text(self.log_file.display().to_string());
             }
             if ui.small_button("Open Log Folder").clicked() {
-                open_folder(self.log_file.parent().unwrap_or(&self.log_file));
+                open_folder(&import_log_history_dir(&app_dir()));
             }
         });
         ui.add(
             egui::Label::new(
-                egui::RichText::new(format!("Full log: {}", self.log_file.display()))
-                    .small()
-                    .weak(),
+                egui::RichText::new(format!(
+                    "Latest log: {}  History: {}",
+                    self.log_file.display(),
+                    import_log_history_dir(&app_dir()).display()
+                ))
+                .small()
+                .weak(),
             )
             .selectable(true),
         );
@@ -1503,6 +1514,14 @@ impl Setup {
                         ImportMode::Profile(request) if request.action == "delete" => "Delete selected map data",
                         ImportMode::Profile(request) if request.part == "mesh-depth" => "Generate Mesh Depth",
                         ImportMode::Profile(_) => "Start selected map import",
+                        ImportMode::Section(key)
+                            if crate::import_failures::failed_in_state(
+                                &crate::game_profile::state_dir(),
+                                key,
+                            ) =>
+                        {
+                            "Import"
+                        }
                         _ => "Import Data",
                     };
                     if let ImportMode::Profile(request) = &self.mode {
@@ -1519,6 +1538,22 @@ impl Setup {
                             },
                             match request.action.as_str() {
                                 "import" => "Import",
+                                "reimport"
+                                    if crate::import_failures::failed_in_state(
+                                        &crate::game_profile::state_dir(),
+                                        &format!(
+                                            "map:{}:{}",
+                                            request.id,
+                                            if request.part == "all" {
+                                                "mesh"
+                                            } else {
+                                                &request.part
+                                            }
+                                        ),
+                                    ) =>
+                                {
+                                    "Import"
+                                }
                                 "reimport" => "Reimport",
                                 "delete" => "Delete",
                                 "generate" => "Generate",
