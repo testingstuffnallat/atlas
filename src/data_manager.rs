@@ -149,7 +149,7 @@ impl Snapshot {
                 };
                 terrain
                     .pixel_metres
-                    .map(|metres| format!("{source}, {metres} m grid"))
+                    .map(|metres| format!("{source} — {metres} m grid"))
             });
         // Import Data must not present Events as successfully imported
         // when the Events tab will reject the same file. Legacy blank

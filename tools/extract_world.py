@@ -250,6 +250,116 @@ _EXCLUDED_CIDS = {
 }
 
 
+# Placed AtmosphereVolume instances are the authored biome evidence the
+# prefab bundles alone cannot provide: a bundle definition carries
+# overrideBiome/priority but no world placement or collider instance.
+# The streamed trees decoded here do carry placement, so _ingest_tree
+# records each placed volume (classId, source, world position and
+# scale, and its raw component fields) and run() aggregates them into
+# extraction-report.json. Field numbers are reported, not interpreted:
+# which field is overrideBiome and which is priority must be identified
+# from the aggregated values against prefab evidence before any biome
+# geometry is derived from them. Nothing here changes map outputs.
+_ATMOSPHERE_REPORT_VALUE_CAP = 512
+
+
+def _report_value(value):
+    if isinstance(value, bytes):
+        try:
+            decoded = value.decode("utf-8")
+        except UnicodeDecodeError:
+            return {"bytes": len(value)}
+        if all(ch.isprintable() for ch in decoded):
+            return decoded
+        return {"bytes": len(value)}
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    return value
+
+
+def _atmosphere_summary(instances, prefabs):
+    by_cid = collections.Counter()
+    by_source = collections.Counter()
+    fields_summary = {}
+    for instance in instances:
+        by_cid[instance["cid"]] += 1
+        by_source[instance["src"].split("/")[0]] += 1
+        for key, values in instance["fields"].items():
+            entry = fields_summary.setdefault(
+                key,
+                dict(
+                    types=collections.Counter(),
+                    strings=collections.Counter(),
+                    ints=collections.Counter(),
+                    float_min=None,
+                    float_max=None,
+                    byte_lengths=collections.Counter(),
+                ),
+            )
+            for value in values:
+                if isinstance(value, str):
+                    entry["types"]["string"] += 1
+                    entry["strings"][value] += 1
+                elif isinstance(value, dict):
+                    entry["types"]["bytes"] += 1
+                    entry["byte_lengths"][value["bytes"]] += 1
+                elif isinstance(value, float):
+                    entry["types"]["float"] += 1
+                    entry["float_min"] = (
+                        value
+                        if entry["float_min"] is None
+                        else min(entry["float_min"], value)
+                    )
+                    entry["float_max"] = (
+                        value
+                        if entry["float_max"] is None
+                        else max(entry["float_max"], value)
+                    )
+                else:
+                    entry["types"]["int"] += 1
+                    entry["ints"][value] += 1
+
+    def capped(counter):
+        items = counter.most_common(_ATMOSPHERE_REPORT_VALUE_CAP)
+        return dict(items), len(counter) > len(items)
+
+    fields_out = {}
+    for key in sorted(fields_summary, key=int):
+        entry = fields_summary[key]
+        strings, strings_truncated = capped(entry["strings"])
+        ints, ints_truncated = capped(
+            collections.Counter({str(k): v for k, v in entry["ints"].items()})
+        )
+        fields_out[key] = dict(
+            types=dict(entry["types"]),
+            string_values=strings,
+            string_values_truncated=strings_truncated,
+            int_values=ints,
+            int_values_truncated=ints_truncated,
+            float_min=entry["float_min"],
+            float_max=entry["float_max"],
+            byte_lengths={str(k): v for k, v in sorted(entry["byte_lengths"].items())},
+        )
+    return dict(
+        placed=len(instances),
+        by_source=dict(by_source),
+        by_cid={
+            cid: dict(prefab=prefabs.get(cid), placed=count)
+            for cid, count in sorted(by_cid.items())
+        },
+        fields=fields_out,
+        samples=[
+            dict(
+                cid=instance["cid"],
+                src=instance["src"],
+                position_xyz=instance["position_xyz"],
+                scale=instance["scale"],
+            )
+            for instance in instances[:8]
+        ],
+    )
+
+
 def _ingest_tree(b, src, origin, result):
     objects = decode_tree(b, src)
     result["stats"]["objects_decoded"] += len(objects)
@@ -265,14 +375,39 @@ def _ingest_tree(b, src, origin, result):
                 obj["trs"] = (new, q, scale)
     cache = TransformCache(objects)
     for o in objects.values():
+        atmosphere = o["components"].get("AtmosphereVolume")
         try:
             pos = cache.point(o, [0, 0, 0])
         except ValueError as e:
             result["stats"][str(e)] += 1
+            if atmosphere is not None:
+                result["stats"]["atmosphere_volumes_unplaced"] += 1
             continue
         if not all(math.isfinite(v) and abs(v) < 20000 for v in pos):
             result["stats"]["invalid_position"] += 1
+            if atmosphere is not None:
+                result["stats"]["atmosphere_volumes_unplaced"] += 1
             continue
+        if atmosphere is not None:
+            matrix, _offset = cache.world(o)
+            result.setdefault("atmosphere", []).append(
+                dict(
+                    cid=o["cid"],
+                    src=src,
+                    position_xyz=[round(v, 3) for v in pos],
+                    scale=[
+                        round(
+                            math.sqrt(sum(matrix[row][col] ** 2 for row in range(3))),
+                            5,
+                        )
+                        for col in range(3)
+                    ],
+                    fields={
+                        str(key): [_report_value(value) for value in values]
+                        for key, values in sorted(atmosphere.items())
+                    },
+                )
+            )
         if not o["parent"]:
             result["anchors"].append([src, *pos])
         if o["cid"] in _EXCLUDED_CIDS:
@@ -318,7 +453,12 @@ def _process_file(job):
     folder, path, origin = job
     src = folder + "/" + Path(path).name
     result = dict(
-        points=[], slots=[], anchors=[], stats=collections.Counter(), error=None
+        points=[],
+        slots=[],
+        anchors=[],
+        atmosphere=[],
+        stats=collections.Counter(),
+        error=None,
     )
     try:
         b = Path(path).read_bytes()
@@ -440,6 +580,7 @@ def run():
     stats = collections.Counter()
     seen = set()
     anchors = []
+    atmosphere = []
 
     jobs = [
         (folder, str(path), ORIGIN)
@@ -472,6 +613,7 @@ def run():
         stats.update(result["stats"])
         anchors.extend(result["anchors"])
         slots.extend(result["slots"])
+        atmosphere.extend(result.get("atmosphere", []))
         for cid, x, y, z, src, uid in result["points"]:
             if uid in seen:
                 continue
@@ -494,6 +636,7 @@ def run():
                     types=len(types),
                     errors=errors,
                     root_anchor_samples=anchors[:8],
+                    atmosphere_volumes=_atmosphere_summary(atmosphere, prefabs),
                 ),
                 indent=2,
             ),
@@ -561,6 +704,7 @@ def run():
         errors=errors,
         grid=[w, h],
         root_anchor_samples=anchors[:8],
+        atmosphere_volumes=_atmosphere_summary(atmosphere, prefabs),
     )
     (OUT / "extraction-report.json").write_text(
         json.dumps(report, indent=2), encoding="utf-8"

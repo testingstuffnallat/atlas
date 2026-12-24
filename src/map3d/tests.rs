@@ -1318,7 +1318,7 @@ fn successful_map_counts_are_diagnostic_but_failures_are_actionable() {
         "33 / 2325 detail tiles loaded, 2941040 triangles, distance-based LOD"
     ));
     assert!(detail_status_is_diagnostic(
-        "Full Mesh, 1 m, fixed resolution, 33 / 2325 sections, 2941040 triangles"
+        "Full Mesh — 1 m, fixed resolution, 33 / 2325 sections, 2941040 triangles"
     ));
     assert!(!detail_status_is_diagnostic(
         "Map tiles do not match the selected import. Reimport this map."

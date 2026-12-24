@@ -138,14 +138,14 @@ fn size(bytes: u64) -> String {
     crate::format::size_bytes(bytes)
 }
 /// Source column text: the authored label without its detail suffix
-/// ("Full Mesh, 1/2 m" -> "Full Mesh").
+/// ("Full Mesh — 1/2 m" -> "Full Mesh").
 fn display_label(option: &OptionRecord) -> String {
     crate::identifiers::id_label(source_label(option), &option.id)
 }
 fn source_label(option: &OptionRecord) -> &str {
     option
         .label
-        .split_once(", ")
+        .split_once(" — ")
         .map_or(&option.label, |(source, _)| source)
 }
 /// Detail column text: the mesh spacing as an exact fraction.
@@ -167,11 +167,31 @@ fn missing_estimate(option: &OptionRecord, status: &Status) -> Option<(f64, f64)
     let full = option.source == "full";
     match (status.mesh_ready, status.textures_ready) {
         (true, true) => None,
-        (false, false) => Some(crate::estimates::map(option.cell_metres, full, true)),
-        (false, true) => Some(crate::estimates::map(option.cell_metres, full, false)),
+        (false, false) => Some(crate::estimates::map(
+            option.cell_metres,
+            full,
+            true,
+            crate::game_profile::active() == crate::game_profile::Game::BelowZero,
+        )),
+        (false, true) => Some(crate::estimates::map(
+            option.cell_metres,
+            full,
+            false,
+            crate::game_profile::active() == crate::game_profile::Game::BelowZero,
+        )),
         (true, false) => {
-            let with = crate::estimates::map(option.cell_metres, full, true);
-            let without = crate::estimates::map(option.cell_metres, full, false);
+            let with = crate::estimates::map(
+                option.cell_metres,
+                full,
+                true,
+                crate::game_profile::active() == crate::game_profile::Game::BelowZero,
+            );
+            let without = crate::estimates::map(
+                option.cell_metres,
+                full,
+                false,
+                crate::game_profile::active() == crate::game_profile::Game::BelowZero,
+            );
             Some((with.0 - without.0, with.1 - without.1))
         }
     }
@@ -643,7 +663,7 @@ mod tests {
     fn table_columns_split_source_and_detail() {
         for option in options() {
             assert_eq!(
-                format!("{}, {}", source_label(&option), detail_label(&option)),
+                format!("{} — {}", source_label(&option), detail_label(&option)),
                 option.label
             );
         }

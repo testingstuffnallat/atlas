@@ -105,6 +105,51 @@ class ExcludedCidTests(unittest.TestCase):
         self.assertEqual(result["stats"]["excluded_cid:" + excluded[1]], 1)
 
 
+class AtmosphereVolumeEvidenceTests(unittest.TestCase):
+    def test_placed_volumes_are_recorded_and_unplaced_counted(self):
+        placed = obj("volume", pos=(10, -20, 30), scale=(2, 3, 4))
+        placed["components"]["AtmosphereVolume"] = {
+            2: [b"kelpForest_Cave"],
+            5: [15],
+            7: [0.5],
+            9: [b"\xff\x00"],
+        }
+        unplaced = obj("lost", pos=(0, 0, 0))
+        unplaced["trs"] = None
+        unplaced["components"]["AtmosphereVolume"] = {2: [b"void"]}
+        objects = {o["id"]: o for o in (placed, unplaced)}
+        result = dict(
+            points=[], slots=[], anchors=[],
+            stats=world.collections.Counter(), error=None,
+        )
+        original = world.decode_tree
+        world.decode_tree = lambda b, src: objects
+        try:
+            world._ingest_tree(b"", "CellsCache/test.bin", [0, 0, 0], result)
+        finally:
+            world.decode_tree = original
+        self.assertEqual(result["stats"]["atmosphere_volumes_unplaced"], 1)
+        self.assertEqual(len(result["atmosphere"]), 1)
+        instance = result["atmosphere"][0]
+        self.assertEqual(instance["position_xyz"], [10, -20, 30])
+        self.assertEqual(instance["scale"], [2, 3, 4])
+        summary = world._atmosphere_summary(
+            result["atmosphere"], {placed["cid"]: "WorldEntities/Atmosphere/Cave"}
+        )
+        self.assertEqual(summary["placed"], 1)
+        self.assertEqual(summary["by_source"], {"CellsCache": 1})
+        self.assertEqual(
+            summary["by_cid"][placed["cid"]]["prefab"],
+            "WorldEntities/Atmosphere/Cave",
+        )
+        self.assertEqual(
+            summary["fields"]["2"]["string_values"], {"kelpForest_Cave": 1}
+        )
+        self.assertEqual(summary["fields"]["5"]["int_values"], {"15": 1})
+        self.assertEqual(summary["fields"]["7"]["float_min"], 0.5)
+        self.assertEqual(summary["fields"]["9"]["byte_lengths"], {"2": 1})
+
+
 class RequirePrefabsTests(unittest.TestCase):
     def test_missing_hardcoded_guid_names_role_and_guid(self):
         import augment_object_catalog as catalog

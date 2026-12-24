@@ -59,3 +59,33 @@ most of their area.
 - The crater/world outline still comes from the raster contour.
 - Depth shading itself is unchanged; only the biome tint over it
   moves from raster pixels to polygons.
+
+## Authored volumes and the raster
+
+The game also authors `AtmosphereVolume` prefabs carrying an
+`overrideBiome` name and a priority. A probe of both installs on
+24 December 2026 found 685 such prefab definitions (284 in
+Subnautica, 401 in Below Zero; 219 are byte-identical definitions
+shipped in both games, so the counts are definitions, not placed
+volumes). Most name cave, interior, wreck or thermal subtypes rather
+than surface biomes, and 36 name no biome at all. The probe recovered
+no placement, transform or collider for any of them, so it could not
+compare authored volumes against the biome raster at all: zero cells
+were sampled. Prefab definitions alone therefore cannot replace or
+correct the raster, and Biome Mesh remains a reconstruction of the
+raster (native resolution 1024 by 1024 cells over 4096 m, so 4 m per
+cell before profile upscaling).
+
+Placed volumes are a different source. The streamed batch and cell
+trees the importer already decodes carry world transforms, and world
+import now records placed `AtmosphereVolume` instances in
+`extraction-report.json`: classId and prefab, source, position,
+scale, and the raw component fields aggregated by field number.
+Identifying which field is `overrideBiome` and which is priority
+against the prefab evidence, then joining each placed instance to its
+prefab collider shape, is what would make authored biome geometry
+measurable against the raster. Until a reimport provides that, no
+conclusion about authored-versus-raster agreement is available, and
+the existing authored evidence stays the 160 m batch `overrideBiome`
+tags behind the cave layers, which are membership tags, not volume
+contours.

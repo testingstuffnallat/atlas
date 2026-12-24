@@ -326,7 +326,7 @@ impl Viewer {
                                 .map(str::to_owned)
                                 .unwrap_or_else(|| {
                                     format!(
-                                        "{}, {} m",
+                                        "{} — {} m",
                                         if source == "mini2" {
                                             "Mini2"
                                         } else {

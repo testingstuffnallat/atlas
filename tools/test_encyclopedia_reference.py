@@ -61,6 +61,12 @@ class ReferenceTests(unittest.TestCase):
                 {"id": "goal", "title": "Goal", "category": "Story",
                  "conditions": [], "source": "table", "effects": [],
                  "blueprint_unlocks": [{"tech": "Suit", "mode": 0}]},
+                {"id": "LogOnly", "title": "Log only", "category": "Story",
+                 "conditions": [], "source": "table",
+                 "effects": ["Add the PDA log entry LogOnly."]},
+                {"id": "MissingEntry", "title": "Missing", "category": "Story",
+                 "conditions": [], "source": "table",
+                 "effects": ["Add encyclopedia entry MissingEntry."]},
             ]}))
             (root / "sites.json").write_text(json.dumps({"sites": [
                 {"kind": "DataBox", "name": "Box", "properties": {"TechType": "Suit"}},
@@ -76,7 +82,26 @@ class ReferenceTests(unittest.TestCase):
             self.assertIn("Databox", suit_methods)
             self.assertIn("PDA blueprint listing", suit_methods)
             self.assertIn("Default", suit_methods)
-            self.assertFalse(doc["provenance"]["acquisition_coverage"]["complete"])
+            coverage = doc["provenance"]["acquisition_coverage"]
+            self.assertFalse(coverage["complete"])
+            # A PDA log goal with no encyclopedia counterpart is
+            # expected and must not read as a coverage gap; an
+            # encyclopedia effect naming a missing entry must.
+            self.assertEqual(coverage["pda_log_only_keys"], ["LogOnly"])
+            self.assertEqual(coverage["unresolved_keys"], ["MissingEntry"])
+            self.assertEqual(
+                coverage["unresolved_sources"], {"MissingEntry": ["table"]}
+            )
+            self.assertEqual(coverage["encyclopedia_entries"], 2)
+            self.assertEqual(coverage["encyclopedia_entries_with_route"], 2)
+            self.assertEqual(coverage["no_route_entry_ids"], [])
+            self.assertEqual(coverage["route_methods"]["Databox"], 1)
+            self.assertEqual(coverage["databox_techs"], ["Suit"])
+            self.assertEqual(coverage["databox_sites_with_tech"], 1)
+            self.assertEqual(coverage["pda_sites_with_key"], 1)
+            self.assertEqual(
+                coverage["overlay_site_kinds"], {"DataBox": 1, "PDA": 1}
+            )
 
     def test_pointer_ids_are_not_statistics(self):
         rows = component_rows(

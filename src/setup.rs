@@ -680,7 +680,10 @@ impl Setup {
                     }
                 }
             }
-            ui.weak(crate::estimates::section_estimate(key));
+            ui.weak(crate::estimates::section_estimate(
+                key,
+                crate::game_profile::active() == crate::game_profile::Game::BelowZero,
+            ));
             if crate::import_failures::failed_in_state(&crate::game_profile::state_dir(), key) {
                 ui.colored_label(crate::ui_polish::RED(), "Failed Import");
             }
@@ -947,9 +950,17 @@ impl Setup {
                             o.cell_metres,
                             o.source == "full",
                             request.part != "mesh",
+                            crate::game_profile::active() == crate::game_profile::Game::BelowZero,
                         );
                         add(if request.part == "textures" {
-                            (bytes * 0.45, time * 0.6)
+                            let (mesh_bytes, mesh_time) = crate::estimates::map(
+                                o.cell_metres,
+                                o.source == "full",
+                                false,
+                                crate::game_profile::active()
+                                    == crate::game_profile::Game::BelowZero,
+                            );
+                            (bytes - mesh_bytes, time - mesh_time)
                         } else {
                             (bytes, time)
                         });
@@ -965,16 +976,33 @@ impl Setup {
                             o.cell_metres,
                             o.source == "full",
                             self.setup_textures.contains(&o.id),
+                            crate::game_profile::active() == crate::game_profile::Game::BelowZero,
                         )
                     })
                     .collect();
                 let sections: Vec<_> = self.setup_sections.iter().map(String::as_str).collect();
-                add(crate::estimates::full_import(&maps, &sections));
+                add(crate::estimates::full_import(
+                    &maps,
+                    &sections,
+                    crate::game_profile::active() == crate::game_profile::Game::BelowZero,
+                ));
             }
-            ImportMode::Section(key) => add(crate::estimates::section(key)),
-            ImportMode::Encyclopedia => add(crate::estimates::section("encyclopedia")),
-            ImportMode::Crafting => add(crate::estimates::section("crafting")),
-            ImportMode::Events => add(crate::estimates::section("event-entries")),
+            ImportMode::Section(key) => add(crate::estimates::section(
+                key,
+                crate::game_profile::active() == crate::game_profile::Game::BelowZero,
+            )),
+            ImportMode::Encyclopedia => add(crate::estimates::section(
+                "encyclopedia",
+                crate::game_profile::active() == crate::game_profile::Game::BelowZero,
+            )),
+            ImportMode::Crafting => add(crate::estimates::section(
+                "crafting",
+                crate::game_profile::active() == crate::game_profile::Game::BelowZero,
+            )),
+            ImportMode::Events => add(crate::estimates::section(
+                "event-entries",
+                crate::game_profile::active() == crate::game_profile::Game::BelowZero,
+            )),
         }
         if self.mesh_depth_snapshot().is_some() {
             let count = match &self.mode {
@@ -1387,7 +1415,59 @@ impl Setup {
                     }
                     if matches!(self.mode, ImportMode::Full) {
                         ui.separator(); ui.strong("Maps");
-                        ui.weak("Select one or more map types. Choosing Textures also selects its mesh. Time and storage beside each option are rough cold-cache estimates. Texture figures are the extra time and storage beyond Mesh. Warm reimports are usually much faster.");
+                        let below_zero = crate::game_profile::active()
+                            == crate::game_profile::Game::BelowZero;
+                        let all_estimates: Vec<_> = crate::map_imports::options()
+                            .into_iter()
+                            .filter(|o| {
+                                o.source == "full"
+                                    || crate::game_profile::capabilities().scanner_terrain
+                            })
+                            .map(|option| {
+                                let mesh = crate::estimates::map(
+                                    option.cell_metres,
+                                    option.source == "full",
+                                    false,
+                                    below_zero,
+                                );
+                                let with_textures = crate::estimates::map(
+                                    option.cell_metres,
+                                    option.source == "full",
+                                    true,
+                                    below_zero,
+                                );
+                                (
+                                    crate::estimates::option_estimate(mesh.0, mesh.1),
+                                    crate::estimates::option_estimate(
+                                        with_textures.0 - mesh.0,
+                                        with_textures.1 - mesh.1,
+                                    ),
+                                )
+                            })
+                            .collect();
+                        let available = ui.available_width();
+                        let label_width = 180f32.min(available * 0.28);
+                        let checkbox_width =
+                            crate::ui_polish::text_width(ui, "Textures") + 28.0;
+                        let mesh_width = checkbox_width
+                            + ui.spacing().item_spacing.x
+                            + all_estimates
+                                .iter()
+                                .map(|(mesh, _)| crate::ui_polish::text_width(ui, mesh))
+                                .fold(0.0_f32, f32::max);
+                        let texture_width = checkbox_width
+                            + ui.spacing().item_spacing.x
+                            + all_estimates
+                                .iter()
+                                .map(|(_, textures)| {
+                                    crate::ui_polish::text_width(ui, textures)
+                                })
+                                .fold(0.0_f32, f32::max);
+                        let side_by_side = label_width
+                            + mesh_width
+                            + texture_width
+                            + ui.spacing().item_spacing.x * 2.0
+                            <= available;
                         for (source, heading, description) in [
                             ("mini2", "Mini2 — Scanner Mesh", "Lightweight scanner-room terrain. Considerably less detail than Full Mesh."),
                             ("full", "Full Mesh — World Terrain", "Complete world terrain at the selected detail, including sub-metre options."),
@@ -1396,32 +1476,114 @@ impl Setup {
                             ui.add_space(crate::ui_polish::SPACE_XS);
                             ui.label(egui::RichText::new(heading).strong().size(ui.text_style_height(&egui::TextStyle::Body) + 3.));
                             ui.weak(description);
-                            for option in crate::map_imports::options().into_iter().filter(|o| o.source == source) {
-                                let (mesh_bytes, mesh_seconds) = crate::estimates::map(option.cell_metres, option.source == "full", false);
-                                let (texture_bytes, texture_seconds) = crate::estimates::map(option.cell_metres, option.source == "full", true);
-                                ui.horizontal_wrapped(|ui| {
-                                    let display = crate::identifiers::id_label(&option.label, &option.id);
-                                    crate::ui_polish::list_label(ui, 180f32.min(ui.available_width() * 0.4), egui::RichText::new(&display), &display);
-                                    let mut mesh = self.setup_maps.contains(&option.id);
-                                    if ui.checkbox(&mut mesh, "Mesh").changed() {
-                                        if mesh { self.setup_maps.insert(option.id.clone()); }
-                                        else { self.setup_maps.remove(&option.id); self.setup_textures.remove(&option.id); }
-                                        self.save_selection();
+                            let map_options: Vec<_> = crate::map_imports::options()
+                                .into_iter()
+                                .filter(|o| o.source == source)
+                                .collect();
+                            let estimates: Vec<_> = map_options
+                                .iter()
+                                .map(|option| {
+                                    let mesh = crate::estimates::map(
+                                        option.cell_metres,
+                                        option.source == "full",
+                                        false,
+                                        below_zero,
+                                    );
+                                    let with_textures = crate::estimates::map(
+                                        option.cell_metres,
+                                        option.source == "full",
+                                        true,
+                                        below_zero,
+                                    );
+                                    (
+                                        crate::estimates::option_estimate(mesh.0, mesh.1),
+                                        crate::estimates::option_estimate(
+                                            with_textures.0 - mesh.0,
+                                            with_textures.1 - mesh.1,
+                                        ),
+                                    )
+                                })
+                                .collect();
+                            for (option, (mesh_estimate, texture_estimate)) in
+                                map_options.iter().zip(&estimates)
+                            {
+                                let display =
+                                    crate::identifiers::id_label(&option.label, &option.id);
+                                let mesh_before = self.setup_maps.contains(&option.id);
+                                let textures_before =
+                                    self.setup_textures.contains(&option.id);
+                                let mut mesh = mesh_before;
+                                let mut textures = textures_before;
+                                let mut changed = false;
+                                if side_by_side {
+                                    ui.horizontal(|ui| {
+                                        crate::ui_polish::list_label(
+                                            ui,
+                                            label_width,
+                                            egui::RichText::new(&display),
+                                            &display,
+                                        );
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(mesh_width, ui.spacing().interact_size.y),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                changed |= ui.checkbox(&mut mesh, "Mesh").changed();
+                                                ui.weak(mesh_estimate);
+                                            },
+                                        );
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(
+                                                texture_width,
+                                                ui.spacing().interact_size.y,
+                                            ),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                changed |=
+                                                    ui.checkbox(&mut textures, "Textures").changed();
+                                                ui.weak(texture_estimate);
+                                            },
+                                        );
+                                    });
+                                } else {
+                                    crate::ui_polish::list_label(
+                                        ui,
+                                        available,
+                                        egui::RichText::new(&display),
+                                        &display,
+                                    );
+                                    ui.horizontal_wrapped(|ui| {
+                                        changed |= ui.checkbox(&mut mesh, "Mesh").changed();
+                                        ui.weak(mesh_estimate);
+                                    });
+                                    ui.horizontal_wrapped(|ui| {
+                                        changed |= ui.checkbox(&mut textures, "Textures").changed();
+                                        ui.weak(texture_estimate);
+                                    });
+                                }
+                                if changed {
+                                    if mesh != mesh_before && !mesh {
+                                        textures = false;
                                     }
-                                    ui.weak(crate::estimates::option_estimate(mesh_bytes, mesh_seconds));
-                                    let mut textures = self.setup_textures.contains(&option.id);
-                                    if ui.checkbox(&mut textures, "Textures").changed() {
-                                        if textures { self.setup_textures.insert(option.id.clone()); self.setup_maps.insert(option.id.clone()); }
-                                        else { self.setup_textures.remove(&option.id); }
-                                        self.save_selection();
+                                    if textures != textures_before && textures {
+                                        mesh = true;
                                     }
-                                    ui.weak(crate::estimates::option_estimate(texture_bytes - mesh_bytes, texture_seconds - mesh_seconds));
-                                });
+                                    if textures {
+                                        self.setup_textures.insert(option.id.clone());
+                                        self.setup_maps.insert(option.id.clone());
+                                    } else {
+                                        self.setup_textures.remove(&option.id);
+                                        if mesh {
+                                            self.setup_maps.insert(option.id.clone());
+                                        } else {
+                                            self.setup_maps.remove(&option.id);
+                                        }
+                                    }
+                                    self.save_selection();
+                                }
                             }
                         }
                         self.mesh_depth_controls(ui);
                         ui.separator(); ui.strong("Other Data");
-                        ui.weak("Time and storage beside each option are rough cold-cache stage estimates. Sections overlap in parallel and share exports, so times do not add up; warm reimports are usually much faster.");
                         for (key, label, default) in OTHER_DATA_OPTIONS {
                             if default {
                                 self.other_data_checkbox(ui, key, label);
@@ -1478,20 +1640,7 @@ impl Setup {
                     }
                     if !self.mesh_depth_explicit() {
                     ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut self.download, concat!(
-                        "Download missing extraction tools and prepare a private Python environment (first time: about ",
-                        // AssetStudio + .NET runtime + Python, exact sizes in
-                        // distribution/tool-catalog.json; packages extra.
-                        cfg_select! {
-                            all(target_os = "macos", target_arch = "aarch64") => "69 MB",
-                            target_os = "macos" => "71 MB",
-                            target_os = "windows" => "79 MB",
-                            target_arch = "aarch64" => "81 MB",
-                            _ => "88 MB",
-                        },
-                        " plus Python packages)"
-                    ));
-                    ui.weak("storage as shown, time varies by connection");
+                    ui.checkbox(&mut self.download, "Download missing extraction tools and prepare a private Python environment");
                     });
                     ui.collapsing("Tool Locations", |ui| {
                         ui.label("Leave AssetStudio and .NET blank to use the private tools cache or an installed runtime.");
@@ -1562,18 +1711,23 @@ impl Setup {
                         ));
                     }
                     let (bytes, seconds) = self.estimate();
-                    ui.weak(crate::estimates::range(bytes, seconds));
-                    ui.weak("Rough cold-cache total; selected sections overlap, so per-option times do not add up. Downloads, disk speed and warm caches affect time.");
                     let deleting = matches!(&self.mode, ImportMode::Profile(request) if request.action == "delete");
                     if deleting {
                         ui.colored_label(crate::ui_polish::RED(), "This permanently deletes the selected imported map data. It can be imported again from your game.");
                     }
-                    let start = if deleting {
-                        ui.add(crate::ui_polish::danger_button(action))
-                    } else {
-                        ui.button(action)
-                    };
-                    if start.clicked() { self.start(ctx); }
+                    let mut start_clicked = false;
+                    ui.horizontal_wrapped(|ui| {
+                        let start = if deleting {
+                            ui.add(crate::ui_polish::danger_button(action))
+                        } else {
+                            ui.button(action)
+                        };
+                        start_clicked = start.clicked();
+                        if !deleting {
+                            ui.weak(crate::estimates::total_estimate(bytes, seconds));
+                        }
+                    });
+                    if start_clicked { self.start(ctx); }
 
                 });
                 if let Some(error)=&self.error { crate::ui_polish::error_label(ui,error); }
@@ -1688,11 +1842,7 @@ mod tests {
                 .iter()
                 .any(|label| label == "Fragment models and textures")
         );
-        assert!(
-            labels
-                .iter()
-                .any(|label| label == "1 min 30 sec–6 min, 90–162 MB")
-        );
+        assert!(labels.iter().any(|label| label == "2-6min, 82-111MB"));
     }
 
     #[test]

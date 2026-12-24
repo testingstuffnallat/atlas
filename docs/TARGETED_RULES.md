@@ -181,6 +181,18 @@ code.
   entries stay visible: a real-data audit on 23 December 2026
   found 95 no-route entries, most of them ordinary obtainable
   logs, before the authored PDA/terminal and databox joins.
+  The details provenance separates keys that name a PDA log goal
+  with no encyclopedia counterpart (`pda_log_only_keys`, expected,
+  since the two catalogues overlap only partly) from keys that
+  name an encyclopedia entry directly but do not resolve
+  (`unresolved_keys`, with `unresolved_sources`), and records
+  per-entry route counts, no-route entry IDs, route-method
+  counts and overlay databox/PDA site counts, so a reimport shows
+  whether a missing method is an extraction gap or a join gap.
+  None of that makes coverage complete: authored terminal and
+  data-download placement, dynamic script grants and runtime
+  conditions still have to be proven before `complete` may turn
+  true and no-route entries may hide.
 - Why: a scanner record and prefab can survive after the object stops
   being placed or spawned. Absence from world entities alone is not
   enough, because authored scene objects, creatures, fragments and
@@ -195,7 +207,16 @@ code.
   Teeth. Hatching Enzymes Old has a `STATIC` body with no acquisition
   or TechType, and the Sea Emperor Leviathan entry has the same
   body with scanner routes for two alias TechTypes although the
-  emperor cannot be scanned, checked 23 December 2026.
+  emperor cannot be scanned, checked 23 December 2026. A
+  Subnautica-only acquisition probe on 24 December 2026, run
+  before that evening's event-recovery change and before full
+  reimports of either game, found 285 of 323 encyclopedia
+  entries with a route and 38 without; 12 of the 38 carry
+  placeholder titles, and most of the rest are authored
+  terminal or data-download entries whose placement join is
+  not yet proven, alongside already-known orphan entries.
+  That is a single-game, pre-reimport snapshot, not a
+  full-data conclusion for either game.
 - Remove by: importing an authored spawn/loot graph that directly
   records every normal route to a scanner target, including nested
   authored objects and runtime spawners, then classifying by that
@@ -518,7 +539,13 @@ code.
   been checked yet.
 - Remove by: deriving biome polygons during import from authored
   biome geometry, if extraction ever exposes it, instead of
-  reconstructing them from the raster at display time.
+  reconstructing them from the raster at display time. The
+  24 December 2026 AtmosphereVolume probe exposed prefab definitions
+  only (685 across both games, 219 shared, no placement or collider,
+  zero raster cells sampled), so it does not meet that bar; placed
+  instances recorded in `extraction-report.json` on world import are
+  the next evidence step, and authored-versus-raster agreement stays
+  unmeasured until a reimport supplies them.
 
 ## Mesh Depth surface band and void preservation
 

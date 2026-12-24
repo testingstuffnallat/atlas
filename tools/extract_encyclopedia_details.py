@@ -253,7 +253,13 @@ def build(
     recipe_list = read(recipes, [])
     event_list = read(events, {"events": []})
     site_list = read(overlay_sites, {"sites": []}).get("sites", [])
-    unresolved = []
+    # Keys that were expected to name an encyclopedia entry but did
+    # not resolve are genuine coverage gaps. A PDA log goal whose key
+    # has no encyclopedia entry is expected: the PDA log catalogue and
+    # the encyclopedia overlap only partly, so those keys are recorded
+    # separately instead of inflating the unresolved list.
+    unresolved = collections.defaultdict(set)
+    pda_log_only = collections.defaultdict(set)
     td = {
         enum.get(e["techType"], str(e["techType"])): e
         for e in jsonc(tech_data)["entries"]
@@ -262,15 +268,25 @@ def build(
         e["id"]: {"sections": [], "acquisition": [], "techtypes": []}
         for e in doc["entries"]
     }
-    def resolve_entry(key):
-        """Exact, then unique casefold, then unique last path segment."""
+    def resolve_entry(key, source, *, pda_log=False):
+        """Exact, then unique casefold, then unique last path segment.
+
+        ``pda_log`` marks a key that names a PDA log goal: resolving
+        to an encyclopedia entry is a route, but not resolving only
+        means the log has no encyclopedia counterpart. Every other
+        caller names an encyclopedia entry directly, so a miss there
+        is an unresolved coverage gap tagged with its source.
+        """
         if key in entries:
             return key
         for candidate in (str(key).casefold(), str(key).replace("\\", "/").rsplit("/", 1)[-1].casefold()):
             matches = [k for k in entries if k.casefold() == candidate or k.replace("\\", "/").rsplit("/", 1)[-1].casefold() == candidate]
             if len(matches) == 1:
                 return matches[0]
-        unresolved.append(str(key))
+        if pda_log:
+            pda_log_only[str(key)].add(source)
+        else:
+            unresolved[str(key)].add(source)
         return None
 
     tech_to_entries = collections.defaultdict(set)
@@ -285,7 +301,7 @@ def build(
                 tech_to_entries[name].add(key)
     for scan in scanner_records(pda_text):
         raw_key = json.loads(scan.get("encyclopedia", '""'))
-        key = resolve_entry(raw_key) if raw_key else None
+        key = resolve_entry(raw_key, "PDAData.scanner.encyclopedia") if raw_key else None
         tech = enum.get(int(scan["key"])) if "key" in scan else None
         if key and tech:
             tech_to_entries[tech].add(key)
@@ -306,7 +322,7 @@ def build(
             )
     # Default encyclopedia availability is explicitly serialized, independent of default blueprint ownership.
     for record in entries_from_dump(pda_text):
-        key = resolve_entry(record["id"])
+        key = resolve_entry(record["id"], "PDAData.encyclopedia")
         if record.get("unlocked") and key:
             entries[key]["acquisition"].append(
                 {
@@ -440,7 +456,14 @@ def build(
                         })
             match = re.fullmatch(r"Add (?:the )?PDA log entry (.+)\.|Add encyclopedia entry (.+)\.", effect)
             if match:
-                key = resolve_entry(match[1] or match[2])
+                # A PDA log effect names a log goal, which only
+                # sometimes has an encyclopedia counterpart; an
+                # encyclopedia effect names the entry directly.
+                key = resolve_entry(
+                    match[1] or match[2],
+                    event.get("source", "events.json"),
+                    pda_log=match[1] is not None,
+                )
                 if key:
                     entries[key]["acquisition"].append({
                         "method": "Authored PDA / terminal" if "PDA log" in effect else event.get("category", "Story"),
@@ -455,7 +478,7 @@ def build(
         if site.get("kind") == "DataBox" and props.get("TechType"):
             databox_counts[props["TechType"]] += 1
         if site.get("kind") == "PDA" and props.get("Story log key"):
-            key = resolve_entry(props["Story log key"])
+            key = resolve_entry(props["Story log key"], "overlay-sites.json", pda_log=True)
             if key:
                 entries[key]["acquisition"].append({
                     "method": "Authored PDA / terminal",
@@ -472,7 +495,7 @@ def build(
     # Literal script grants are discovered by Cecil, with their declaring method and IL location.
     code_grants = read(code_dir / "encyclopedia-code.json", {}).get("grants", [])
     for grant in code_grants:
-        key = resolve_entry(grant["entry"])
+        key = resolve_entry(grant["entry"], grant.get("source", "encyclopedia-code.json"))
         if key:
             entries[key]["acquisition"].append({
                 "method": "Game script",
@@ -498,6 +521,7 @@ def build(
                 }
             )
     add_rules(entries, tech_to_entries, prefabs, code_dir)
+    encyclopedia_ids = [e["id"] for e in doc["entries"]]
     for entry in entries.values():
         entry["techtypes"] = sorted(set(entry["techtypes"]))
         for key in ("sections", "acquisition"):
@@ -510,6 +534,33 @@ def build(
                     or seen.add(json.dumps(r, sort_keys=True))
                 )
             ]
+    # Coverage diagnostics over the encyclopedia entries themselves
+    # (not the extra TechType reference records), so a reimport alone
+    # shows whether routes moved and whether a missing method is an
+    # extraction gap or a join gap. Identifiers and counts only.
+    route_methods = collections.Counter()
+    no_route_ids = []
+    for entry_id in encyclopedia_ids:
+        methods = {
+            route["method"]
+            for route in entries.get(entry_id, {}).get("acquisition", [])
+        }
+        route_methods.update(methods)
+        if not methods:
+            no_route_ids.append(entry_id)
+    site_kinds = collections.Counter(
+        site.get("kind", "") for site in site_list if isinstance(site, dict)
+    )
+    databox_sites = [
+        site
+        for site in site_list
+        if isinstance(site, dict) and site.get("kind") == "DataBox"
+    ]
+    pda_sites = [
+        site
+        for site in site_list
+        if isinstance(site, dict) and site.get("kind") == "PDA"
+    ]
     return {
         "schema_version": 1,
         "entries": entries,
@@ -522,8 +573,36 @@ def build(
                 "reason": "Authored PDA/terminal, databox, event, scanner, default, analysis, compound and literal script grants are joined, but placement, dynamic script grants and runtime conditions are not yet proven complete; no-route entries must stay visible.",
                 "events": len(event_list["events"]),
                 "overlay_sites": len(site_list),
+                "overlay_site_kinds": dict(sorted(site_kinds.items())),
+                "databox_sites": len(databox_sites),
+                "databox_sites_with_tech": sum(
+                    1
+                    for site in databox_sites
+                    if site.get("properties", {}).get("TechType")
+                ),
+                "databox_techs": sorted(databox_counts),
+                "pda_sites": len(pda_sites),
+                "pda_sites_with_key": sum(
+                    1
+                    for site in pda_sites
+                    if site.get("properties", {}).get("Story log key")
+                ),
                 "code_grants": len(code_grants),
-                "unresolved_keys": sorted(set(unresolved)),
+                "encyclopedia_entries": len(encyclopedia_ids),
+                "encyclopedia_entries_with_route": len(encyclopedia_ids)
+                - len(no_route_ids),
+                "no_route_entry_ids": sorted(no_route_ids),
+                "route_methods": dict(sorted(route_methods.items())),
+                "unresolved_keys": sorted(unresolved),
+                "unresolved_sources": {
+                    key: sorted(sources)
+                    for key, sources in sorted(unresolved.items())
+                },
+                "pda_log_only_keys": sorted(pda_log_only),
+                "pda_log_only_sources": {
+                    key: sorted(sources)
+                    for key, sources in sorted(pda_log_only.items())
+                },
             },
         },
     }

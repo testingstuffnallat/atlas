@@ -31,50 +31,22 @@ pub fn time(seconds: f64) -> String {
 }
 /// Range factors around an estimate centre: (size low, size high,
 /// time low, time high).
-pub const RANGE_FACTORS: (f64, f64, f64, f64) = (0.75, 1.35, 0.65, 1.5);
-fn coarse_time(seconds: f64) -> String {
-    if seconds < 45. {
-        return "under 1 min".into();
-    }
-    if seconds < 60. {
-        return "45 sec".into();
-    }
-    if seconds < 600. {
-        let rounded = (seconds / 30.).round() * 30.;
-        return if rounded % 60. == 0. {
-            format!("{} min", rounded / 60.)
-        } else {
-            format!("{} min 30 sec", rounded as u64 / 60)
-        };
-    }
-    format!("{} min", (seconds / 60.).round())
+pub const RANGE_FACTORS: (f64, f64, f64, f64) = (0.85, 1.15, 0.65, 1.5);
+fn coarse_minutes(seconds: f64) -> u64 {
+    ((seconds / 60.).round() as u64).max(1)
 }
 
-fn join_time_range(low: &str, high: &str) -> String {
-    if low == high {
-        low.to_owned()
-    } else if low == "under 1 min" {
-        format!("under 1 min to {high}")
-    } else if let (Some(low), Some(high)) = (low.strip_suffix(" min"), high.strip_suffix(" min")) {
-        // Keep the unit once: "1–4 min", not "1 min–4 min".
-        if !low.contains(' ') && !high.contains(' ') {
-            return format!("{low}–{high} min");
-        }
-        format!("{low} min–{high} min")
-    } else {
-        format!("{low} to {high}")
-    }
-}
-
-/// Coarse cold-cache time range for display beside one checkbox.
-/// This is the option's own stage time, not necessarily the amount
-/// it adds to the whole import: sections overlap in parallel and
-/// share exports, so the dynamic total uses `full_import` instead
-/// of summing these labels. Wording is deliberately symbol-free:
-/// "under 1 min", "1–4 min", "1 min 30 sec–6 min".
+/// Coarse cold-cache time range beside one checkbox, rounded to
+/// whole minutes with no seconds or spaces: "1min", "1-3min".
 pub fn time_range(seconds: f64) -> String {
     let (_, _, low, high) = RANGE_FACTORS;
-    join_time_range(&coarse_time(seconds * low), &coarse_time(seconds * high))
+    let low = coarse_minutes(seconds * low);
+    let high = coarse_minutes(seconds * high);
+    if low == high {
+        format!("{low}min")
+    } else {
+        format!("{low}-{high}min")
+    }
 }
 
 fn size_parts(bytes: f64) -> (String, &'static str) {
@@ -85,25 +57,25 @@ fn size_parts(bytes: f64) -> (String, &'static str) {
     }
 }
 
-/// Storage range for display beside one checkbox: "112–202 MB"
-/// or "831 MB–1.5 GB" when the range crosses a unit.
+/// Storage range beside one checkbox: "112-202MB" or
+/// "831MB-1.5GB" when the range crosses a unit.
 pub fn size_range(bytes: f64) -> String {
     let (low, high, _, _) = RANGE_FACTORS;
     let (low_value, low_unit) = size_parts(bytes * low);
     let (high_value, high_unit) = size_parts(bytes * high);
     if low_unit == high_unit {
         if low_value == high_value {
-            format!("{low_value} {low_unit}")
+            format!("{low_value}{low_unit}")
         } else {
-            format!("{low_value}–{high_value} {low_unit}")
+            format!("{low_value}-{high_value}{low_unit}")
         }
     } else {
-        format!("{low_value} {low_unit}–{high_value} {high_unit}")
+        format!("{low_value}{low_unit}-{high_value}{high_unit}")
     }
 }
 
 /// Time and storage beside one import option, for example
-/// "1–4 min, 525–945 MB". The surrounding screen labels these as
+/// "1-4min, 525-945MB". The surrounding screen labels these as
 /// estimates, so the label itself carries no symbols or prefix.
 pub fn option_estimate(bytes: f64, seconds: f64) -> String {
     format!("{}, {}", time_range(seconds), size_range(bytes))
@@ -112,12 +84,17 @@ pub fn option_estimate(bytes: f64, seconds: f64) -> String {
 /// Time and storage for one Other Data section. The explicit
 /// logged stage-time range is paired with the section storage
 /// centre from `section`, widened by the same range factors.
-pub fn section_estimate(key: &str) -> String {
+pub fn section_estimate(key: &str, below_zero: bool) -> String {
     format!(
         "{}, {}",
         section_time_range(key),
-        size_range(section(key).0)
+        size_range(section(key, below_zero).0)
     )
+}
+
+/// Total beside the import button: "3.5-4.7GB, 5-10min".
+pub fn total_estimate(bytes: f64, seconds: f64) -> String {
+    format!("{}, {}", size_range(bytes), time_range(seconds))
 }
 
 pub fn range(bytes: f64, seconds: f64) -> String {
@@ -147,15 +124,26 @@ pub fn remaining(start: Instant, progress: f32) -> String {
 /// the 2m 40s-4m 28s map stages in the later logs above. Textures
 /// add ~35% time (terrain
 /// colours/material sampling), not the old 2.2x.
-pub fn map(cell: f64, full: bool, textures: bool) -> (f64, f64) {
-    let complexity = (4. / cell).powf(1.2);
-    let bytes = (if full { 150. } else { 60. }) * 1_048_576. * complexity;
-    let seconds = (if full { 30. } else { 15. }) * complexity;
-    if textures {
-        (bytes * 1.4, seconds * 1.35)
+pub fn map(cell: f64, full: bool, textures: bool, below_zero: bool) -> (f64, f64) {
+    // Measured Full Mesh 1m centres, 2026-12-24 section sizes:
+    // Subnautica mesh 2.38GiB plus 289MiB textures; Below Zero
+    // mesh 1.71GiB plus 557MiB textures. Other cells and Mini2
+    // are scaled from those centres and remain inferred.
+    let (mesh_mib, texture_mib, mesh_seconds, texture_seconds) = if below_zero {
+        (1751., 557., 210., 82.)
     } else {
-        (bytes, seconds)
+        (2437., 289., 180., 60.)
+    };
+    let source_factor = if full { 1. } else { 0.4 };
+    let mesh_scale = cell.powf(-1.1) * source_factor;
+    let texture_scale = cell.powf(-1.0) * source_factor;
+    let mut bytes = mesh_mib * 1_048_576. * mesh_scale;
+    let mut seconds = mesh_seconds * cell.powf(-1.2) * source_factor;
+    if textures {
+        bytes += texture_mib * 1_048_576. * texture_scale;
+        seconds += texture_seconds * texture_scale;
     }
+    (bytes, seconds)
 }
 
 /// Mesh Depth sidecar estimate for one map: (bytes, seconds).
@@ -179,23 +167,33 @@ pub fn mesh_depth(resolution: usize) -> (f64, f64) {
 /// sections are the expensive ones (prefab/texture/model exports);
 /// audio rendering itself is small (244 events) and its sourcing
 /// exports are now name-filtered, hence minutes, not the old 10.
-pub fn section(key: &str) -> (f64, f64) {
-    let (mb, seconds) = match key {
-        "audio" | "event-audio" => (350., 60.),
-        "encyclopedia" => (700., 180.),
-        "aurora-models" => (90., 90.),
-        "base-models" => (900., 300.),
-        "object-models" => (1_200., 420.),
-        "base-planner" => (300., 180.),
-        "crafting" => (40., 20.),
-        "event-entries" | "events" => (5., 20.),
-        "planning" => (25., 120.),
-        "fragment-models" => (120., 180.),
-        "field-guide" => (25., 120.),
-        "terrain" | "mesh3d" | "map" | "all" => (500., 210.),
-        key if key.contains("model") => (600., 300.),
-        key if key.contains("texture") => (400., 240.),
-        key if key.contains("icon") || key.contains("image") => (100., 90.),
+pub fn section(key: &str, below_zero: bool) -> (f64, f64) {
+    // Storage centres are measured 2026-12-24 section sizes in MiB.
+    // Below Zero fragment/Aurora/base/object model sizes were not
+    // measured, so those retain Subnautica centres as inferred.
+    let (mb, seconds) = match (key, below_zero) {
+        ("audio" | "event-audio", false) => (905.2, 60.),
+        ("audio" | "event-audio", true) => (2723.8, 120.),
+        ("encyclopedia", false) => (85.9, 180.),
+        ("encyclopedia", true) => (130.5, 240.),
+        ("aurora-models", _) => (64.8, 90.),
+        ("base-models", _) => (2037.8, 300.),
+        ("object-models", _) => (807., 420.),
+        ("base-planner", false) => (364.9, 180.),
+        ("base-planner", true) => (513.3, 300.),
+        ("crafting", false) => (5.6, 20.),
+        ("crafting", true) => (7.7, 20.),
+        ("event-entries" | "events", false) => (0.57, 20.),
+        ("event-entries" | "events", true) => (1.46, 20.),
+        ("planning", false) => (0.13, 120.),
+        ("planning", true) => (0.17, 120.),
+        ("fragment-models", _) => (96.4, 180.),
+        ("field-guide", false) => (0.33, 120.),
+        ("field-guide", true) => (0.43, 120.),
+        ("terrain" | "mesh3d" | "map" | "all", _) => (2437., 210.),
+        (key, _) if key.contains("model") => (600., 300.),
+        (key, _) if key.contains("texture") => (400., 240.),
+        (key, _) if key.contains("icon") || key.contains("image") => (100., 90.),
         _ => (25., 45.),
     };
     (mb * 1_048_576., seconds)
@@ -208,17 +206,17 @@ pub fn section(key: &str) -> (f64, f64) {
 /// their export volume rather than presented as measured.
 pub fn section_time_range(key: &str) -> &'static str {
     match key {
-        "encyclopedia" => "1–4 min",
-        "crafting" => "under 1 min",
-        "base-planner" => "2–5 min",
-        "planning" | "field-guide" => "under 1 min to 4 min",
-        "event-entries" | "events" => "under 1 min",
-        "audio" | "event-audio" => "30 sec–2 min",
-        "fragment-models" => "1 min 30 sec–6 min",
-        "aurora-models" => "45 sec–3 min",
-        "base-models" => "3–10 min",
-        "object-models" => "4–15 min",
-        _ => "under 1 min to 2 min",
+        "encyclopedia" => "1-4min",
+        "crafting" => "1min",
+        "base-planner" => "2-5min",
+        "planning" | "field-guide" => "1-4min",
+        "event-entries" | "events" => "1min",
+        "audio" | "event-audio" => "1-2min",
+        "fragment-models" => "2-6min",
+        "aurora-models" => "1-3min",
+        "base-models" => "3-10min",
+        "object-models" => "4-15min",
+        _ => "1-2min",
     }
 }
 
@@ -228,10 +226,10 @@ pub fn section_time_range(key: &str) -> &'static str {
 /// planning, then base-planner/field-guide) after the map stage, which
 /// itself overlaps catalog work. Summing serially was a large part of
 /// the old inflated ranges.
-pub fn full_import(maps: &[(f64, f64)], sections: &[&str]) -> (f64, f64) {
+pub fn full_import(maps: &[(f64, f64)], sections: &[&str], below_zero: bool) -> (f64, f64) {
     // Tool setup and shared evidence, cold. Download time itself
     // depends on the connection and is labelled separately in the UI.
-    let mut bytes = 160. * 1_048_576.;
+    let mut bytes = 145. * 1_048_576.;
     let mut seconds = 45.;
     for (map_bytes, map_seconds) in maps {
         bytes += map_bytes;
@@ -240,7 +238,7 @@ pub fn full_import(maps: &[(f64, f64)], sections: &[&str]) -> (f64, f64) {
     let mut first_group = 0.0_f64;
     let mut second_group = 0.0_f64;
     for key in sections {
-        let (section_bytes, section_seconds) = section(key);
+        let (section_bytes, section_seconds) = section(key, below_zero);
         bytes += section_bytes;
         if matches!(*key, "base-planner" | "field-guide") {
             second_group = second_group.max(section_seconds);
@@ -260,9 +258,9 @@ mod tests {
     use super::*;
     #[test]
     fn finer_meshes_and_textures_increase_planning_estimates() {
-        let a = map(4., false, false);
-        let b = map(1., false, false);
-        let c = map(1., true, true);
+        let a = map(4., false, false, false);
+        let b = map(1., false, false, false);
+        let c = map(1., true, true, false);
         assert!(a.0 < b.0 && a.1 < b.1);
         assert!(b.0 < c.0 && b.1 < c.1);
         assert!(remaining(Instant::now(), 0.).contains("Estimating"));
@@ -279,7 +277,7 @@ mod tests {
         // and the range must cover it without returning to the old
         // inflated estimates.
         let (bytes, seconds) = full_import(
-            &[map(1., true, true)],
+            &[map(1., true, true, false)],
             &[
                 "encyclopedia",
                 "crafting",
@@ -289,6 +287,7 @@ mod tests {
                 "event-entries",
                 "audio",
             ],
+            false,
         );
         assert!(
             (5.5 * 60. ..=8.5 * 60.).contains(&seconds),
@@ -303,7 +302,7 @@ mod tests {
             "range misses slowest log"
         );
         assert!(
-            (2. ..=5.).contains(&(bytes / 1_073_741_824.)),
+            (3. ..=5.).contains(&(bytes / 1_073_741_824.)),
             "bytes {bytes}"
         );
     }
@@ -315,7 +314,7 @@ mod tests {
         // single-digit minutes, not tens. No later Mini2 log is
         // available, so this remains an inferred planning centre.
         let (_, seconds) = full_import(
-            &[map(2., false, true)],
+            &[map(2., false, true, false)],
             &[
                 "encyclopedia",
                 "crafting",
@@ -325,6 +324,7 @@ mod tests {
                 "event-entries",
                 "audio",
             ],
+            false,
         );
         assert!(
             (4. * 60. ..=8. * 60.).contains(&seconds),
@@ -344,16 +344,16 @@ mod tests {
 
     #[test]
     fn checkbox_time_ranges_are_coarse_and_labelled() {
-        assert_eq!(time_range(20.), "under 1 min");
-        assert_eq!(section_time_range("encyclopedia"), "1–4 min");
-        assert_eq!(section_time_range("object-models"), "4–15 min");
-        assert_eq!(size_range(150. * 1_048_576.), "112–202 MB");
-        let option = option_estimate(section("encyclopedia").0, 180.);
-        assert_eq!(option, "2 min to 4 min 30 sec, 525–945 MB");
-        assert_eq!(section_estimate("encyclopedia"), "1–4 min, 525–945 MB");
+        assert_eq!(time_range(20.), "1min");
+        assert_eq!(section_time_range("encyclopedia"), "1-4min");
+        assert_eq!(section_time_range("object-models"), "4-15min");
+        assert_eq!(size_range(150. * 1_048_576.), "128-172MB");
+        let option = option_estimate(section("encyclopedia", false).0, 180.);
+        assert_eq!(option, "2-5min, 73-99MB");
+        assert_eq!(section_estimate("encyclopedia", false), "1-4min, 73-99MB");
         for text in [
             option,
-            section_estimate("crafting"),
+            section_estimate("crafting", false),
             range(3. * 1_073_741_824., 720.),
         ] {
             assert!(!text.contains(['~', '<', '+']), "{text}");
@@ -362,7 +362,7 @@ mod tests {
 
     #[test]
     fn parallel_addons_do_not_sum_serially() {
-        let (_, one) = full_import(&[], &["encyclopedia"]);
+        let (_, one) = full_import(&[], &["encyclopedia"], false);
         let (_, many) = full_import(
             &[],
             &[
@@ -372,10 +372,11 @@ mod tests {
                 "audio",
                 "planning",
             ],
+            false,
         );
         // Same parallel group: total is the slowest member, not the sum.
         assert_eq!(one, many);
-        let (_, two_groups) = full_import(&[], &["encyclopedia", "base-planner"]);
+        let (_, two_groups) = full_import(&[], &["encyclopedia", "base-planner"], false);
         assert!(two_groups > one);
     }
 }
