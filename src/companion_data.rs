@@ -11,6 +11,13 @@ pub struct Food {
     pub food: Option<f64>,
     pub water: Option<f64>,
     pub stomach_volume: Option<f64>,
+    /// Eatable fields the importer already emits. Absent stays
+    /// unknown; it is never read as zero.
+    pub charges: Option<f64>,
+    pub max_charges: Option<f64>,
+    pub health_value: Option<f64>,
+    pub cold_meter_value: Option<f64>,
+    pub remove_on_use: Option<bool>,
     pub decay_rate: Option<f64>,
     pub decomposes: Option<bool>,
     pub growth_seconds: Option<f64>,
@@ -43,6 +50,9 @@ pub struct Resource {
     pub inputs: Vec<ResourceLink>,
     pub outputs: Vec<ResourceLink>,
     pub trigger: Option<String>,
+    /// Importer provenance: the game components or code the rule
+    /// was recovered from. Empty means none was recovered.
+    pub source: Vec<String>,
 }
 /// Missing extracted rates remain unknown rather than becoming zero.
 #[derive(Default, Deserialize)]
@@ -72,9 +82,11 @@ pub struct Knowledge {
     pub icons_revision: u64,
     /// Revision of events.json, for caches keyed on event data.
     pub events_revision: u64,
-    pub acquisition: std::collections::BTreeSet<String>,
     pub default_entries: std::collections::BTreeSet<String>,
-    pub craftable: std::collections::BTreeSet<String>,
+    /// Alias TechTypes per encyclopedia entry id, from the details
+    /// import. Completion checks obtained status through the same
+    /// records as Encyclopedia, aliases included.
+    pub entry_techtypes: std::collections::BTreeMap<String, Vec<String>>,
     pub recipe_categories: std::collections::BTreeMap<String, String>,
     pub ingredient_techs: std::collections::BTreeSet<String>,
     /// Lowercase search haystacks parallel to guide foods/resources,
@@ -145,38 +157,42 @@ fn assemble(values: &[Arc<Value>], revisions: &[u64]) -> Result<Knowledge, Strin
     let list = |index: usize, key: &str| values[index][key].as_array().cloned().unwrap_or_default();
     let solar = values[4]["rules"]["energy"]["solar"].clone();
     let details = &values[6];
-    let mut acquisition = std::collections::BTreeSet::new();
     let mut default_entries = std::collections::BTreeSet::new();
+    let mut entry_techtypes = std::collections::BTreeMap::new();
     if let Some(entries) = details["entries"].as_object() {
         for (id, entry) in entries {
-            if entry["acquisition"]
-                .as_array()
-                .is_some_and(|v| !v.is_empty())
-            {
-                acquisition.insert(id.clone());
-            }
             if entry["acquisition"]
                 .as_array()
                 .is_some_and(|v| v.iter().any(|a| a["method"] == "Default"))
             {
                 default_entries.insert(id.clone());
             }
+            let techtypes: Vec<String> = entry["techtypes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            if !techtypes.is_empty() {
+                entry_techtypes.insert(id.clone(), techtypes);
+            }
         }
     }
     let events = list(2, "events");
-    for event in &events {
-        for effect in event["effects"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
+    // Game Reference entries live in the details import's
+    // extra_entries; Encyclopedia merges them into its list, and
+    // Completion counts everything Encyclopedia shows.
+    let mut entries = list(1, "entries");
+    let mut entry_ids: std::collections::BTreeSet<String> = entries
+        .iter()
+        .filter_map(|entry| entry["id"].as_str().map(str::to_owned))
+        .collect();
+    for extra in details["extra_entries"].as_array().into_iter().flatten() {
+        if let Some(id) = extra["id"].as_str()
+            && entry_ids.insert(id.to_owned())
         {
-            if let Some(id) = effect
-                .strip_prefix("Add encyclopedia entry ")
-                .and_then(|s| s.strip_suffix('.'))
-            {
-                acquisition.insert(id.to_owned());
-            }
+            entries.push(extra.clone());
         }
     }
     let recipe_categories = values[7]
@@ -207,15 +223,6 @@ fn assemble(values: &[Arc<Value>], revisions: &[u64]) -> Result<Knowledge, Strin
             .filter_map(|i| tech_by_id.get(i["item"].as_str()?).cloned())
             .collect()
     };
-    let craftable = values[7]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|r| {
-            r["legacy"] != true && r["ingredients"].as_array().is_some_and(|v| !v.is_empty())
-        })
-        .filter_map(|r| r["tech_type"].as_str().map(str::to_owned))
-        .collect();
     let food_search = guide
         .foods
         .iter()
@@ -266,12 +273,11 @@ fn assemble(values: &[Arc<Value>], revisions: &[u64]) -> Result<Knowledge, Strin
         food_search,
         resource_search,
         guide,
-        acquisition,
         default_entries,
-        craftable,
+        entry_techtypes,
         recipe_categories,
         ingredient_techs,
-        entries: list(1, "entries"),
+        entries,
         events,
         sites: list(3, "sites"),
         solar,
@@ -345,6 +351,86 @@ pub const FOOD_GROUP_ORDER: [&str; 10] = [
     "Decorative",
     "Miscellaneous",
 ];
+/// Imported harvest facts for one planned crop, resolved through
+/// authored links only: the knife-harvest output recorded for the
+/// crop or its plant, a yield from imported counts or knife cuts,
+/// and whether the harvest can replant the crop.
+#[derive(Clone, Default)]
+pub struct GardenHarvest {
+    /// Harvest output the imported data names, if any.
+    pub imported_output: Option<String>,
+    /// Items at first harvest from imported data, if proven.
+    pub imported_yield: Option<u32>,
+    /// The effective output can replant this crop, so one item
+    /// per plant is reserved from the harvest.
+    pub reserve_per_plant: bool,
+}
+fn harvest_output_of(guide: &Guide, tech: &str) -> Option<String> {
+    guide
+        .resources
+        .iter()
+        .filter(|r| r.category == "harvest" && r.tech == tech)
+        .find_map(|r| {
+            r.statistics
+                .get("harvest_output_tech")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+}
+pub fn garden_harvest(guide: &Guide, crop: &Food, effective_output: &str) -> GardenHarvest {
+    let identities = [
+        Some(crop.tech.as_str()),
+        crop.plant_tech.as_deref(),
+        crop.map_tech.as_deref(),
+    ];
+    let imported_output = identities
+        .into_iter()
+        .flatten()
+        .find_map(|tech| harvest_output_of(guide, tech));
+    let harvest_record = identities.into_iter().flatten().find_map(|tech| {
+        guide
+            .resources
+            .iter()
+            .find(|r| r.category == "harvest" && r.tech == tech)
+    });
+    // Yield, in order of directness: the crop's own imported
+    // harvest count, an output link quantity, then knife cuts
+    // plus the final-cut bonus when both are single known values.
+    let link_yield = harvest_record.and_then(|r| {
+        r.outputs
+            .iter()
+            .filter(|l| Some(&l.tech) == imported_output.as_ref())
+            .find_map(|l| l.quantity)
+            .and_then(|q| {
+                (q.is_finite() && q >= 1. && q.fract() == 0. && q <= 100000.).then_some(q as u32)
+            })
+    });
+    let knife_yield = harvest_record.and_then(|r| {
+        let cuts: Vec<u64> = r
+            .statistics
+            .get("knife_cuts")?
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_u64)
+            .collect();
+        let bonus = r.statistics.get("final_cut_bonus")?.as_f64()?;
+        if cuts.len() == 1 && bonus.is_finite() && bonus >= 0. && bonus.fract() == 0. {
+            u32::try_from(cuts[0] + bonus as u64).ok()
+        } else {
+            None
+        }
+    });
+    let imported_yield = crop.harvest_count.or(link_yield).or(knife_yield);
+    let reserve_per_plant = !effective_output.is_empty()
+        && (effective_output == crop.tech
+            || harvest_output_of(guide, effective_output).as_deref() == Some(crop.tech.as_str()));
+    GardenHarvest {
+        imported_output,
+        imported_yield,
+        reserve_per_plant,
+    }
+}
 pub fn label(row: &Value, key: &str) -> String {
     row[key].as_str().unwrap_or("").to_owned()
 }
@@ -441,6 +527,33 @@ mod tests {
         let guide:Guide=serde_json::from_value(serde_json::json!({"schema_version":1,"foods":[{"tech":"Water","name":"Water","plant_tech":null,"food":0,"water":20,"growth_seconds":null,"harvest_count":null}]})).unwrap();
         assert_eq!(guide.foods.len(), 1);
         assert_eq!(guide.foods[0].water, Some(20.));
+    }
+    #[test]
+    fn garden_harvest_uses_imported_links_only() {
+        let guide: Guide = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "foods": [
+                {"tech": "Seed", "name": "Seed", "plant_tech": "Plant", "growth_seconds": 60},
+                {"tech": "Fruit", "name": "Fruit", "food": 10}
+            ],
+            "resources": [
+                {"tech": "Plant", "name": "Plant", "category": "harvest", "rule": "Cut.",
+                 "statistics": {"harvest_output_tech": "Fruit", "knife_cuts": [4],
+                                "final_cut_bonus": 2},
+                 "outputs": [{"tech": "Fruit", "name": "Fruit"}]},
+                {"tech": "Fruit", "name": "Fruit", "category": "harvest", "rule": "Cut.",
+                 "statistics": {"harvest_output_tech": "Seed"},
+                 "outputs": [{"tech": "Seed", "name": "Seed"}]}
+            ]
+        }))
+        .unwrap();
+        let crop = &guide.foods[0];
+        let harvest = garden_harvest(&guide, crop, "Fruit");
+        assert_eq!(harvest.imported_output.as_deref(), Some("Fruit"));
+        assert_eq!(harvest.imported_yield, Some(6));
+        assert!(harvest.reserve_per_plant);
+        let unlinked = garden_harvest(&guide, crop, "Other");
+        assert!(!unlinked.reserve_per_plant);
     }
     #[test]
     fn selected_local_reference_deserializes() {

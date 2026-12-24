@@ -1,5 +1,11 @@
 use super::*;
 #[derive(Clone)]
+enum Nav {
+    Entry(String),
+    Blueprint(String),
+    Event(String),
+}
+#[derive(Clone)]
 struct Row {
     id: String,
     title: String,
@@ -9,6 +15,30 @@ struct Row {
     position: Option<[f32; 3]>,
     tech: Option<String>,
     manual: bool,
+    /// Marked visited in the shared Map visited store (PDAs and
+    /// Data Boxes only).
+    visited: bool,
+    /// Key in the Map visited store for this row, when it has one.
+    visit_key: Option<String>,
+    nav: Option<Nav>,
+}
+/// Bucket for an event row. Placeholder events stay counted, in
+/// their own labelled bucket, until reachability can prove which
+/// records are truly unreachable.
+fn event_bucket(event: &Value) -> String {
+    let category = label(event, "category");
+    let category = if category.is_empty() {
+        "Other".to_owned()
+    } else {
+        category
+    };
+    let placeholder =
+        event["placeholder"] == true || label(event, "title").trim_end().ends_with("(Placeholder)");
+    if placeholder {
+        format!("{category} \u{2013} Placeholder")
+    } else {
+        category
+    }
 }
 impl Dashboard {
     pub(super) fn completion_ui(
@@ -17,24 +47,16 @@ impl Dashboard {
         data: &Knowledge,
         rules: &crate::planning::Data,
         save: Option<&Value>,
+        atlas: Option<&mut crate::Atlas>,
         action: &mut Option<Action>,
     ) {
         crate::ui_polish::button_group(ui, |ui| {
-            for group in [
-                "PDA Entries",
-                "Blueprints",
-                "Story & radio",
-                "PDAs",
-                "Data Boxes",
-            ] {
+            for group in ["PDA Entries", "Blueprints", "Events", "PDAs", "Data Boxes"] {
                 ui.selectable_value(&mut self.completion_group, group.into(), group);
             }
         });
         if save.is_none() {
             ui.weak("Load a save for recorded progress, or mark items manually.");
-        }
-        if matches!(self.completion_group.as_str(), "PDA Entries" | "Blueprints") {
-            ui.checkbox(&mut self.include_unknown,"Include Unverified Entries").on_hover_text("Includes database records without a recovered unlock route or active crafting recipe. Some may be unused.");
         }
         let group = self.completion_group.clone();
         // Save membership sets built once, instead of a linear scan
@@ -47,26 +69,57 @@ impl Dashboard {
                 .map(str::to_lowercase)
                 .collect()
         };
-        let encyclopedia = save_set("encyclopedia");
         let completed = save_set("completed_goals");
         let pda_log = save_set("pda_log");
         let known_ids = crate::planning::Data::known_ids(save);
+        // The same obtained records Encyclopedia checks: PDA
+        // dictionary, known/scanned/analyzed tech, inventory and
+        // alias TechTypes.
+        let entry_records = save.map(crate::encyclopedia::SaveEntryRecords::build);
+        // Visited state is the Map's store. With the Map loaded its
+        // own set is authoritative (including placement-alias
+        // keys); without it, visited.json is read and written
+        // directly, and the Map migrates site keys to placement
+        // keys when it next loads.
+        let site_group = matches!(group.as_str(), "PDAs" | "Data Boxes");
+        if site_group && atlas.is_none() && self.visited_fallback.is_none() {
+            self.visited_fallback = Some(crate::persistence::load_state(
+                &self.visited_path,
+                BTreeSet::new(),
+            ));
+        }
+        let visit_keys: std::collections::BTreeMap<String, String> = atlas
+            .as_deref()
+            .map(|atlas| {
+                atlas
+                    .overlays
+                    .sites
+                    .iter()
+                    .map(|site| (site.id.clone(), site.visit_key()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let visited_contains = |key: &str| -> bool {
+            match &atlas {
+                Some(atlas) => atlas.visited.contains(key),
+                None => self
+                    .visited_fallback
+                    .as_ref()
+                    .is_some_and(|visited| visited.contains(key)),
+            }
+        };
         let mut rows = Vec::new();
         match group.as_str() {
             "PDA Entries" => {
                 for e in &data.entries {
                     let id = label(e, "id");
-                    let recorded = encyclopedia.contains(&id.to_lowercase());
-                    if !self.include_unknown && !recorded && !data.acquisition.contains(&id) {
-                        continue;
-                    }
+                    let title = label(e, "title");
                     rows.push(Row {
                         id: format!("entry:{id}"),
-                        title: label(e, "title"),
                         display: if let Some(tech) = id.strip_prefix("tech:") {
                             rules.display_name(tech)
                         } else {
-                            crate::identifiers::id_label(&label(e, "title"), &id)
+                            crate::identifiers::id_label(&title, &id)
                         },
                         category: e["category"]
                             .as_array()
@@ -76,15 +129,29 @@ impl Dashboard {
                                     .collect::<Vec<_>>()
                                     .join(" › ")
                             })
-                            .unwrap_or_default(),
+                            .filter(|category| !category.is_empty())
+                            .unwrap_or_else(|| "Other".into()),
                         obtained: if data.default_entries.contains(&id) {
                             Some(true)
                         } else {
-                            save.map(|_| recorded)
+                            entry_records.as_ref().map(|records| {
+                                records.obtained(
+                                    &id,
+                                    &title,
+                                    data.entry_techtypes
+                                        .get(&id)
+                                        .map(Vec::as_slice)
+                                        .unwrap_or_default(),
+                                )
+                            })
                         },
                         position: None,
                         tech: None,
                         manual: false,
+                        visited: false,
+                        visit_key: None,
+                        nav: Some(Nav::Entry(id)),
+                        title,
                     });
                 }
             }
@@ -95,9 +162,6 @@ impl Dashboard {
                     .chain(rules.default_blueprints.iter())
                     .collect::<BTreeSet<_>>()
                 {
-                    if !self.include_unknown && !data.craftable.contains(tech) {
-                        continue;
-                    }
                     rows.push(Row {
                         id: format!("blueprint:{tech}"),
                         title: rules.name(tech).into(),
@@ -111,15 +175,15 @@ impl Dashboard {
                         position: None,
                         tech: Some(tech.clone()),
                         manual: false,
+                        visited: false,
+                        visit_key: None,
+                        nav: Some(Nav::Blueprint(tech.clone())),
                     });
                 }
             }
-            "Story & radio" => {
+            "Events" => {
                 for e in &data.events {
                     let category = label(e, "category");
-                    if !matches!(category.as_str(), "Story" | "Radio" | "Contacts") {
-                        continue;
-                    }
                     let id = label(e, "id");
                     let title = crate::format::event_display_title(
                         &id,
@@ -129,8 +193,7 @@ impl Dashboard {
                     rows.push(Row {
                         id: format!("event:{id}"),
                         display: crate::identifiers::id_label(&title, &id),
-                        title,
-                        category: category.clone(),
+                        category: event_bucket(e),
                         obtained: save.map(|_| {
                             let lower = id.to_lowercase();
                             (category != "Radio" && completed.contains(&lower))
@@ -140,6 +203,10 @@ impl Dashboard {
                         position: None,
                         tech: None,
                         manual: false,
+                        visited: false,
+                        visit_key: None,
+                        nav: Some(Nav::Event(id)),
+                        title,
                     });
                 }
             }
@@ -165,6 +232,11 @@ impl Dashboard {
                     } else {
                         &id
                     };
+                    let visit_key = visit_keys
+                        .get(&id)
+                        .cloned()
+                        .unwrap_or_else(|| format!("site:{id}"));
+                    let visited = visited_contains(&visit_key);
                     rows.push(Row {
                         id: format!("site:{id}"),
                         display: crate::identifiers::id_label(&title, internal),
@@ -174,6 +246,9 @@ impl Dashboard {
                         position: point(site, "position_xyz"),
                         tech: None,
                         manual: false,
+                        visited,
+                        visit_key: Some(visit_key),
+                        nav: None,
                     });
                 }
             }
@@ -183,30 +258,26 @@ impl Dashboard {
             row.manual = self.manual.contains(&format!("{prefix}|{}", row.id));
         }
         if rows.is_empty() {
-            if !self.include_unknown
-                && ((group == "PDA Entries" && !data.entries.is_empty())
-                    || (group == "Blueprints" && !rules.blueprints.is_empty()))
-            {
-                ui.weak("No verified routes are available. Include unverified entries or import Encyclopedia statistics and crafting recipes.");
-                return;
-            }
             Self::import_hint(
                 ui,
                 "Import this reference data to start tracking.",
                 match group.as_str() {
                     "PDA Entries" => "encyclopedia-entries",
                     "Blueprints" => "planning",
-                    "Story & radio" => "event-entries",
+                    "Events" => "event-entries",
                     _ => "sites",
                 },
                 action,
             );
             return;
         }
+        // The denominator is every imported record in the group,
+        // placeholder and unverified records included, until
+        // reachability can prove which ones are truly unreachable.
         let recorded = rows.iter().filter(|r| r.obtained == Some(true)).count();
         let marked = rows
             .iter()
-            .filter(|r| r.manual && r.obtained != Some(true))
+            .filter(|r| (r.manual || r.visited) && r.obtained != Some(true))
             .count();
         let done = recorded + marked;
         let total = rows.len();
@@ -226,14 +297,22 @@ impl Dashboard {
             crate::ui_polish::BAR_HEIGHT,
             Some(ACCENT()),
         );
-        ui.horizontal(|ui|{ui.checkbox(&mut self.only_missing,"Show Remaining Only");if group=="Data Boxes"{ui.weak("Visited checkmarks are manual; an unlocked blueprint does not prove a particular box was opened.");}});
+        ui.weak("Counts every imported record. Some may be unused or unreachable, so 100% may not be possible.");
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut self.only_missing, "Show Remaining Only");
+            if group == "Data Boxes" {
+                ui.weak("Visited checkmarks sync with the Map; an unlocked blueprint does not prove a particular box was opened.");
+            } else if group == "PDAs" {
+                ui.weak("Visited checkmarks sync with the Map.");
+            }
+        });
         self.search(ui, "Search progress…");
         let query = crate::ui_polish::normalised_query(&self.search);
         let searching = !query.is_empty();
         let mut categories = std::collections::BTreeMap::<String, Vec<Row>>::new();
         let mut shown = 0usize;
         for row in rows {
-            if (!self.only_missing || !(row.obtained == Some(true) || row.manual))
+            if (!self.only_missing || !(row.obtained == Some(true) || row.manual || row.visited))
                 && (query.is_empty()
                     || format!("{} {} {} {}", row.title, row.display, row.id, row.category)
                         .to_lowercase()
@@ -277,6 +356,9 @@ impl Dashboard {
                 }
             }
         }
+        // Visited toggles are collected and applied after the list
+        // renders, so the row closure never borrows the Map.
+        let mut visited_toggles: Vec<(String, bool)> = Vec::new();
         crate::ui_polish::central_scroll(ui, "completion-list", |ui| {
             for (category, rows) in categories {
                 let key = format!("{group}|{category}");
@@ -286,10 +368,11 @@ impl Dashboard {
                     .open(Some(open))
                     .show(ui, |ui| {
                         for row in rows {
+                            let mut toggle = false;
                             ui.horizontal_top(|ui| {
-                                let row_key = format!("{prefix}|{}", row.id);
                                 let recorded = row.obtained == Some(true);
-                                let mut checked = row.manual || recorded;
+                                let marked = row.manual || row.visited;
+                                let mut checked = marked || recorded;
                                 // Recorded rows are done: green, and the
                                 // checkbox cannot un-record them.
                                 let checkbox = ui
@@ -298,34 +381,39 @@ impl Dashboard {
                                     checkbox.on_disabled_hover_text(
                                         "Recorded in your save; this cannot be unchecked here.",
                                     );
-                                } else if checkbox.on_hover_text("Mark as done manually").changed()
-                                {
-                                    if checked {
-                                        self.manual.insert(row_key.clone());
+                                } else if checkbox
+                                    .on_hover_text(if row.visit_key.is_some() {
+                                        "Mark visited, synced with the Map"
                                     } else {
-                                        self.manual.remove(&row_key);
-                                    }
-                                    if let Err(e) = crate::persistence::write_json(
-                                        &self.manual_path,
-                                        &self.manual,
-                                    ) {
-                                        self.status = Some(format!("Cannot save checkmarks: {e}"));
-                                    }
+                                        "Mark as done manually"
+                                    })
+                                    .changed()
+                                {
+                                    toggle = true;
                                 }
-                                // Title click toggles the manual mark too.
-                                // Measured reserve (Map only) so the
-                                // title wraps instead of truncating when enabled.
-                                // Status is shown by title colour and
-                                // explained once in the legend above.
-                                let reserved = if row.position.is_some() || row.tech.is_some() {
-                                    crate::ui_polish::small_button_width(ui, "Map")
-                                        + ui.spacing().item_spacing.x
-                                } else {
-                                    0.0
-                                };
+                                // Title click toggles the mark too.
+                                // Measured reserve (Open/Map buttons)
+                                // so the title wraps instead of
+                                // truncating. Status is shown by title
+                                // colour and explained once in the
+                                // legend above.
+                                let mut buttons: Vec<&str> = Vec::new();
+                                if row.nav.is_some() {
+                                    buttons.push("Open");
+                                }
+                                if row.position.is_some() || row.tech.is_some() {
+                                    buttons.push("Map");
+                                }
+                                let reserved = buttons
+                                    .iter()
+                                    .map(|label| {
+                                        crate::ui_polish::small_button_width(ui, label)
+                                            + ui.spacing().item_spacing.x
+                                    })
+                                    .sum::<f32>();
                                 let title_color = if recorded {
                                     GREEN()
-                                } else if row.manual {
+                                } else if marked {
                                     GOLD()
                                 } else {
                                     ui.visuals().text_color()
@@ -349,19 +437,9 @@ impl Dashboard {
                                     ))
                                     .clicked()
                                 {
-                                    if row.manual {
-                                        self.manual.remove(&row_key);
-                                    } else {
-                                        self.manual.insert(row_key.clone());
-                                    }
-                                    if let Err(e) = crate::persistence::write_json(
-                                        &self.manual_path,
-                                        &self.manual,
-                                    ) {
-                                        self.status = Some(format!("Cannot save checkmarks: {e}"));
-                                    }
+                                    toggle = true;
                                 }
-                                // Bound the right-aligned Map control
+                                // Bound the right-aligned controls
                                 // to the row height: an unbounded
                                 // right-to-left layout inside the
                                 // scroll area inherits the full
@@ -386,9 +464,57 @@ impl Dashboard {
                                                 position: row.position,
                                             });
                                         }
+                                        if let Some(nav) = &row.nav
+                                            && ui
+                                                .small_button("Open")
+                                                .on_hover_text(match nav {
+                                                    Nav::Entry(_) => "Open in Encyclopedia",
+                                                    Nav::Blueprint(_) => "Open in Blueprints",
+                                                    Nav::Event(_) => "Open in Progression",
+                                                })
+                                                .clicked()
+                                        {
+                                            *action = Some(match nav {
+                                                Nav::Entry(id) => Action::Entry(id.clone()),
+                                                Nav::Blueprint(tech) => {
+                                                    Action::Blueprint(tech.clone())
+                                                }
+                                                Nav::Event(id) => Action::Event(id.clone()),
+                                            });
+                                        }
                                     },
                                 );
                             });
+                            if toggle {
+                                let row_key = format!("{prefix}|{}", row.id);
+                                if row.manual || row.visited {
+                                    // Unmark everywhere the mark
+                                    // could live: the per-save
+                                    // manual set and the shared
+                                    // visited store.
+                                    if self.manual.remove(&row_key)
+                                        && let Err(e) = crate::persistence::write_json(
+                                            &self.manual_path,
+                                            &self.manual,
+                                        )
+                                    {
+                                        self.status = Some(format!("Cannot save checkmarks: {e}"));
+                                    }
+                                    if let Some(visit_key) = &row.visit_key {
+                                        visited_toggles.push((visit_key.clone(), false));
+                                    }
+                                } else if let Some(visit_key) = &row.visit_key {
+                                    visited_toggles.push((visit_key.clone(), true));
+                                } else {
+                                    self.manual.insert(row_key);
+                                    if let Err(e) = crate::persistence::write_json(
+                                        &self.manual_path,
+                                        &self.manual,
+                                    ) {
+                                        self.status = Some(format!("Cannot save checkmarks: {e}"));
+                                    }
+                                }
+                            }
                         }
                     });
                 if header.header_response.clicked() && !searching {
@@ -400,6 +526,36 @@ impl Dashboard {
                 }
             }
         });
+        if !visited_toggles.is_empty() {
+            match atlas {
+                // The Map persists its visited set on exit, the
+                // same as toggles made on the Map itself.
+                Some(atlas) => {
+                    for (key, visited) in visited_toggles {
+                        if visited {
+                            atlas.visited.insert(key);
+                        } else {
+                            atlas.visited.remove(&key);
+                        }
+                    }
+                }
+                None => {
+                    let fallback = self.visited_fallback.get_or_insert_with(|| {
+                        crate::persistence::load_state(&self.visited_path, BTreeSet::new())
+                    });
+                    for (key, visited) in visited_toggles {
+                        if visited {
+                            fallback.insert(key);
+                        } else {
+                            fallback.remove(&key);
+                        }
+                    }
+                    if let Err(e) = crate::persistence::write_json(&self.visited_path, fallback) {
+                        self.status = Some(format!("Cannot save visited checkmarks: {e}"));
+                    }
+                }
+            }
+        }
     }
 }
 pub(super) fn point(value: &Value, key: &str) -> Option<[f32; 3]> {
@@ -413,4 +569,25 @@ pub(super) fn point(value: &Value, key: &str) -> Option<[f32; 3]> {
         p[2].as_f64()? as f32,
     ];
     p.iter().all(|v| v.is_finite()).then_some(p)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn placeholder_events_keep_their_own_bucket() {
+        assert_eq!(
+            event_bucket(&serde_json::json!({"category":"Story","title":"Repair"})),
+            "Story"
+        );
+        assert_eq!(
+            event_bucket(
+                &serde_json::json!({"category":"Radio","title":"Test (Placeholder)","placeholder":true})
+            ),
+            "Radio \u{2013} Placeholder"
+        );
+        assert_eq!(
+            event_bucket(&serde_json::json!({"title":"World event"})),
+            "Other"
+        );
+    }
 }

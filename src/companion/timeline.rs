@@ -425,7 +425,10 @@ fn progression_graph(data: &Knowledge, selected: &str) -> (Vec<(String, i32)>, V
 pub(super) struct EventIndex {
     by_id: std::collections::BTreeMap<String, usize>,
     titles: Vec<String>,
-    titles_lower: Vec<String>,
+    /// Lowercase search haystack per event: title, id, category,
+    /// message, trigger, conditions, effects and route text, so
+    /// searching a message phrase or condition finds its event.
+    search_lower: Vec<String>,
     categories: Vec<String>,
     routes: Vec<Vec<Route>>,
     unlocks: Vec<Vec<(String, Option<i64>)>>,
@@ -438,10 +441,46 @@ impl EventIndex {
             by_id.entry(label(event, "id")).or_insert(i);
         }
         let titles: Vec<String> = data.events.iter().map(event_title).collect();
-        let titles_lower = titles
+        let search_lower = titles
             .iter()
             .zip(&data.events)
-            .map(|(t, event)| format!("{} {}", t, label(event, "id")).to_lowercase())
+            .map(|(t, event)| {
+                let mut parts = vec![
+                    t.clone(),
+                    label(event, "id"),
+                    label(event, "category"),
+                    label(event, "message"),
+                    label(event, "trigger"),
+                ];
+                for key in ["conditions", "effects"] {
+                    parts.extend(
+                        event[key]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned),
+                    );
+                }
+                for route in event["routes"].as_array().into_iter().flatten() {
+                    for key in ["condition", "guard", "kind"] {
+                        if let Some(text) = route[key].as_str() {
+                            parts.push(text.to_owned());
+                        }
+                    }
+                    for key in ["required", "forbidden", "ordered_predecessors"] {
+                        parts.extend(
+                            route[key]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned),
+                        );
+                    }
+                }
+                parts.join("\n").to_lowercase()
+            })
             .collect();
         let categories = data
             .events
@@ -454,7 +493,7 @@ impl EventIndex {
         Self {
             by_id,
             titles,
-            titles_lower,
+            search_lower,
             categories,
             routes,
             unlocks,
@@ -555,7 +594,7 @@ impl Cache {
                             index.categories[*i].as_str(),
                             "Story" | "Radio" | "Contacts" | "World"
                         ) && (filter.is_empty() || index.categories[*i] == filter)
-                            && index.titles_lower[*i].contains(query)
+                            && index.search_lower[*i].contains(query)
                     })
                     .map(|(i, _)| i)
                     .collect(),
@@ -575,6 +614,8 @@ fn valid_selection(index: &EventIndex, selected: &str) -> Option<String> {
 struct SaveGoals {
     completed: std::collections::HashSet<String>,
     pda: std::collections::HashSet<String>,
+    scheduled: std::collections::HashSet<String>,
+    pending_radio: std::collections::HashSet<String>,
     present: bool,
 }
 impl SaveGoals {
@@ -590,6 +631,14 @@ impl SaveGoals {
         Self {
             completed: set("completed_goals"),
             pda: set("pda_log"),
+            scheduled: save
+                .and_then(|s| s["scheduled"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|goal| goal["goal"].as_str())
+                .map(str::to_lowercase)
+                .collect(),
+            pending_radio: set("pending_radio"),
             present: save.is_some(),
         }
     }
@@ -600,6 +649,12 @@ impl SaveGoals {
                     .completed
                     .contains(&format!("onplay{}", id.to_lowercase()))
                 || self.pda.contains(&id.to_lowercase()))
+    }
+    fn is_scheduled(&self, id: &str) -> bool {
+        self.scheduled.contains(&id.to_lowercase())
+    }
+    fn is_pending_radio(&self, id: &str) -> bool {
+        self.pending_radio.contains(&id.to_lowercase())
     }
     fn event_complete(&self, id: &str, category: &str) -> bool {
         if category == "Radio" {
@@ -756,6 +811,94 @@ fn effect_name(data: &Knowledge, rules: &crate::planning::Data, text: &str) -> S
     }
     text.replace("TechType", "item")
 }
+/// One route judged against a save: which goals are missing,
+/// which must-not-complete goals already closed it, and which
+/// non-goal conditions goal records cannot verify.
+struct RouteAssessment {
+    missing: Vec<String>,
+    forbidden_done: Vec<String>,
+    extra: Vec<String>,
+    delay: Option<f64>,
+    ready: bool,
+}
+fn assess_route(index: &EventIndex, goals: &SaveGoals, route: &Route) -> RouteAssessment {
+    let mut inputs: Vec<String> = Vec::new();
+    for id in route.required.iter().chain(&route.ordered) {
+        if !inputs.contains(id) {
+            inputs.push(id.clone());
+        }
+    }
+    let missing: Vec<String> = inputs
+        .iter()
+        .filter(|id| !index.done(goals, id))
+        .cloned()
+        .collect();
+    let forbidden_done: Vec<String> = route
+        .forbidden
+        .iter()
+        .filter(|id| index.done(goals, id))
+        .cloned()
+        .collect();
+    let mut extra: Vec<String> = Vec::new();
+    // A condition that only restates the route's goal inputs is
+    // already judged by `missing`; anything else (items, places,
+    // timers) cannot be verified from goal records.
+    let explained = route.condition.is_empty()
+        || route
+            .condition
+            .starts_with("All prerequisite story goals completed: ")
+        || route
+            .condition
+            .starts_with("StoryGoalCustomEventHandler SunbeamGoal trigger: ")
+        || route.condition.starts_with("Listen to radio message ");
+    if !explained {
+        extra.push(condition_name(index, &route.condition));
+    }
+    if !route.guard.is_empty() {
+        extra.push(route.guard.clone());
+    }
+    if inputs.is_empty() && extra.is_empty() {
+        extra.push("An in-world trigger, which goal records cannot verify.".into());
+    }
+    let ready = goals.present
+        && !inputs.is_empty()
+        && missing.is_empty()
+        && forbidden_done.is_empty()
+        && extra.is_empty();
+    RouteAssessment {
+        missing,
+        forbidden_done,
+        extra,
+        delay: route.delay,
+        ready,
+    }
+}
+/// Events whose every goal input on some route is recorded and
+/// which are not already scheduled or queued: what can happen
+/// next, from goal records alone. No spoiler gating: every
+/// imported event is judged the same way.
+fn available_next(data: &Knowledge, index: &EventIndex, goals: &SaveGoals) -> Vec<String> {
+    if !goals.present {
+        return Vec::new();
+    }
+    data.events
+        .iter()
+        .enumerate()
+        .filter(|(i, event)| {
+            let id = label(event, "id");
+            matches!(
+                index.categories[*i].as_str(),
+                "Story" | "Radio" | "Contacts" | "World"
+            ) && !index.done(goals, &id)
+                && !goals.is_scheduled(&id)
+                && !goals.is_pending_radio(&id)
+                && index.routes[*i]
+                    .iter()
+                    .any(|route| assess_route(index, goals, route).ready)
+        })
+        .map(|(_, event)| label(event, "id"))
+        .collect()
+}
 impl Dashboard {
     pub(super) fn timeline_ui(
         &mut self,
@@ -779,6 +922,7 @@ impl Dashboard {
                 ("Radio", "Radio"),
                 ("Story", "Story"),
                 ("Contacts", "Contacts"),
+                ("World", "World"),
             ] {
                 ui.selectable_value(&mut self.event_filter, key.into(), name);
             }
@@ -800,7 +944,21 @@ impl Dashboard {
             .progression
             .rows(data, &self.event_filter.clone(), &query);
         let goals = SaveGoals::build(save);
-        ui.weak(format!("{} matching events, in story order", rows.len()));
+        // The denominator is every imported event in the listed
+        // categories, placeholder and unreachable records
+        // included, until reachability can prove otherwise.
+        let total = index
+            .categories
+            .iter()
+            .filter(|category| {
+                matches!(category.as_str(), "Story" | "Radio" | "Contacts" | "World")
+            })
+            .count();
+        ui.weak(format!(
+            "{} matching events of {} imported, in story order",
+            rows.len(),
+            total
+        ));
         if self.selected.is_empty()
             && let Some(i) = rows.first()
         {
@@ -809,28 +967,37 @@ impl Dashboard {
         if save.is_none() {
             ui.weak("Load a save to see your current progress.");
         }
+        let next = available_next(data, &index, &goals);
         let stat = |n: usize| {
             if save.is_some() {
                 n.to_string()
             } else {
-                "—".into()
+                "\u{2013}".into()
             }
         };
+        let recorded = data
+            .events
+            .iter()
+            .enumerate()
+            .filter(|(i, e)| {
+                matches!(
+                    index.categories[*i].as_str(),
+                    "Story" | "Radio" | "Contacts" | "World"
+                ) && goals.event_complete(&label(e, "id"), &index.categories[*i])
+            })
+            .count();
         metrics(
             ui,
             &[
                 (
                     "Recorded Goals",
-                    stat(
-                        data.events
-                            .iter()
-                            .enumerate()
-                            .filter(|(i, e)| {
-                                goals.event_complete(&label(e, "id"), &index.categories[*i])
-                            })
-                            .count(),
-                    ),
+                    if save.is_some() {
+                        format!("{recorded} / {total}")
+                    } else {
+                        format!("\u{2013} / {total}")
+                    },
                 ),
+                ("Available Next", stat(next.len())),
                 (
                     "Scheduled",
                     stat(
@@ -840,7 +1007,7 @@ impl Dashboard {
                     ),
                 ),
                 (
-                    "Radio queue",
+                    "Radio Queue",
                     stat(
                         save.and_then(|s| s["pending_radio"].as_array())
                             .map(Vec::len)
@@ -849,6 +1016,27 @@ impl Dashboard {
                 ),
             ],
         );
+        ui.weak(
+            "Counts every imported story, radio, contact and world event; some may be unreachable.",
+        );
+        if save.is_some() {
+            crate::ui_polish::collapsing_header(ui, &format!("Available Next ({})", next.len()))
+                .id_salt("progression-available-next")
+                .default_open(true)
+                .show(ui, |ui| {
+                    if next.is_empty() {
+                        ui.weak("No event has every goal on a trigger route recorded yet.");
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            for id in &next {
+                                if ui.link(index.title(id)).clicked() {
+                                    self.selected = id.clone();
+                                }
+                            }
+                        });
+                    }
+                });
+        }
         let list_width = crate::ui_polish::list_split_width(ui);
         let height = ui.available_height();
         ui.horizontal_top(|ui| {
@@ -906,13 +1094,14 @@ impl Dashboard {
                             },
                         );
                     }
+                    self.progression_synthesis(ui, &snapshot, &goals);
                     self.progression_diagram(ui, &snapshot, &goals);
                     if let Some(seconds) =
                         save.and_then(|s| crate::saves::scheduled_remaining(s, &self.selected))
                     {
                         crate::ui_polish::metric_card(
                             ui,
-                            "Remaining on the saved game clock",
+                            "Remaining on the Saved Game Clock",
                             &crate::format::duration_optional(Some(seconds)),
                             ACCENT(),
                         );
@@ -932,11 +1121,19 @@ impl Dashboard {
                         });
                     }
                     if !snapshot.next.is_empty() {
-                        crate::ui_polish::collapsing_header(ui, "Next events")
+                        crate::ui_polish::collapsing_header(ui, "Next Events")
                             .default_open(true)
                             .show(ui, |ui| {
                                 for id in &snapshot.next {
-                                    if ui.link(snapshot.index.title(id)).clicked() {
+                                    let title = snapshot.index.title(id);
+                                    if crate::ui_polish::selectable_row(
+                                        ui,
+                                        self.selected == *id,
+                                        &title,
+                                        &title,
+                                    )
+                                    .clicked()
+                                    {
                                         self.selected = id.clone();
                                     }
                                 }
@@ -944,6 +1141,106 @@ impl Dashboard {
                     }
                 });
             });
+        });
+    }
+    /// Plain-language synthesis for the selected event: recorded,
+    /// queued, available next, or blocked by the closest route's
+    /// missing goals and unverifiable conditions. Judged from
+    /// goal records only, with no spoiler gating.
+    fn progression_synthesis(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot, goals: &SaveGoals) {
+        if !goals.present {
+            return;
+        }
+        let index = &snapshot.index;
+        let selected = self.selected.clone();
+        card(ui, |ui| {
+            if index.done(goals, &selected) {
+                ui.strong("Recorded");
+                ui.label("Recorded in your save.");
+                return;
+            }
+            if goals.is_pending_radio(&selected) {
+                ui.strong("Queued");
+                ui.label("Queued on the radio \u{2013} play it to record this event.");
+                return;
+            }
+            if goals.is_scheduled(&selected) {
+                ui.strong("Scheduled");
+                ui.label("Scheduled on the saved game clock.");
+                return;
+            }
+            let Some(event_index) = index.by_id.get(&selected).copied() else {
+                return;
+            };
+            let routes = &index.routes[event_index];
+            if routes.is_empty() {
+                ui.strong("Blocked By");
+                ui.label(
+                    "No trigger route was recovered, so what blocks this cannot be told from the imported data.",
+                );
+                return;
+            }
+            let assessments: Vec<RouteAssessment> = routes
+                .iter()
+                .map(|route| assess_route(index, goals, route))
+                .collect();
+            if let Some(ready) = assessments.iter().find(|assessment| assessment.ready) {
+                ui.strong("Available Next");
+                ui.label("Every goal on a trigger route is recorded.");
+                if let Some(seconds) = ready.delay {
+                    ui.weak(format!(
+                        "A wait of {} follows the trigger.",
+                        crate::format::duration_optional(Some(seconds))
+                    ));
+                }
+                return;
+            }
+            ui.strong("Blocked By");
+            let all_closed = assessments
+                .iter()
+                .all(|assessment| !assessment.forbidden_done.is_empty());
+            if all_closed {
+                ui.label(
+                    "A goal that must not complete is recorded, closing every recovered route:",
+                );
+                let mut blockers: Vec<String> = Vec::new();
+                for assessment in &assessments {
+                    for id in &assessment.forbidden_done {
+                        if !blockers.contains(id) {
+                            blockers.push(id.clone());
+                        }
+                    }
+                }
+                for id in &blockers {
+                    if ui.link(index.title(id)).clicked() {
+                        self.selected = index.display(id);
+                    }
+                }
+                return;
+            }
+            // Closest open route: fewest missing goals and
+            // unverifiable conditions.
+            let best = assessments
+                .iter()
+                .filter(|assessment| assessment.forbidden_done.is_empty())
+                .min_by_key(|assessment| assessment.missing.len() + assessment.extra.len());
+            let Some(best) = best else {
+                return;
+            };
+            for id in &best.missing {
+                if ui.link(index.title(id)).clicked() {
+                    self.selected = index.display(id);
+                }
+            }
+            for extra in &best.extra {
+                ui.label(extra);
+            }
+            if routes.len() > 1 {
+                ui.weak(format!(
+                    "Closest of {} routes; other routes may need different goals.",
+                    routes.len()
+                ));
+            }
         });
     }
     /// Full selected-centred DAG: all ancestors and descendants, OR
@@ -1138,7 +1435,7 @@ impl Dashboard {
                 if done {
                     "Done"
                 } else if goals.present {
-                    "Not recorded"
+                    "Not Recorded"
                 } else {
                     ""
                 },
@@ -1242,7 +1539,7 @@ impl Dashboard {
             if !route.required.is_empty() {
                 ui.horizontal(|ui| {
                     ui.add_space(indent + 36.);
-                    ui.weak("All required (AND):");
+                    ui.weak("All Required (AND):");
                 });
                 for required in &route.required {
                     self.tree_event(
@@ -1261,7 +1558,7 @@ impl Dashboard {
             if !route.ordered.is_empty() {
                 ui.horizontal(|ui| {
                     ui.add_space(indent + 36.);
-                    ui.weak("In order:");
+                    ui.weak("In Order:");
                 });
                 for (i, ordered) in route.ordered.iter().enumerate() {
                     ui.horizontal(|ui| {
@@ -1284,7 +1581,7 @@ impl Dashboard {
             for forbidden in &route.forbidden {
                 ui.horizontal(|ui| {
                     ui.add_space(indent + 36.);
-                    badge(ui, "Must not complete", RED());
+                    badge(ui, "Must Not Complete", RED());
                     if ui.link(snapshot.index.title(forbidden)).clicked() {
                         self.selected = snapshot.index.display(forbidden);
                     }
@@ -1594,5 +1891,43 @@ mod tests {
         assert_eq!(valid_selection(&index, "StoryA").as_deref(), Some("StoryA"));
         assert_eq!(valid_selection(&index, "OnPlayMissing"), None);
         assert_eq!(valid_selection(&index, "Missing"), None);
+    }
+    #[test]
+    fn available_next_and_blocked_by_follow_goal_records() {
+        let data = Knowledge {
+            events: vec![
+                serde_json::json!({"id":"A","title":"Alpha","category":"Story","routes":[]}),
+                serde_json::json!({"id":"B","title":"Beta","category":"Radio","message":"This is Beta calling","routes":[{"required":["A"],"condition":"All prerequisite story goals completed: A."}]}),
+                serde_json::json!({"id":"C","title":"Gamma","category":"World","routes":[{"required":["A","B"]}]}),
+                serde_json::json!({"id":"D","title":"Delta","category":"Story","routes":[{"required":["A"],"condition":"Add Titanium to inventory."}]}),
+                serde_json::json!({"id":"E","title":"Epsilon","category":"Story","routes":[{"required":["A"],"forbidden":["A"]}]}),
+                serde_json::json!({"id":"F","title":"Zeta","category":"Story","routes":[{"required":["A"]}]}),
+            ],
+            ..Default::default()
+        };
+        let index = EventIndex::build(&data);
+        let save = serde_json::json!({
+            "completed_goals": ["A"],
+            "scheduled": [{"goal": "F"}],
+        });
+        let goals = SaveGoals::build(Some(&save));
+        // B is ready; C still needs B, D needs an item goal
+        // records cannot verify, E is closed by its forbidden
+        // goal, and F is already scheduled.
+        assert_eq!(available_next(&data, &index, &goals), vec!["B"]);
+        let blocked = assess_route(&index, &goals, &index.routes[2][0]);
+        assert_eq!(blocked.missing, vec!["B"]);
+        assert!(!blocked.ready);
+        let item_route = assess_route(&index, &goals, &index.routes[3][0]);
+        assert!(item_route.missing.is_empty());
+        assert_eq!(item_route.extra.len(), 1);
+        assert!(item_route.extra[0].starts_with("Acquire"));
+        let closed = assess_route(&index, &goals, &index.routes[4][0]);
+        assert_eq!(closed.forbidden_done, vec!["A"]);
+        // Search covers message and condition text, not just titles.
+        assert!(index.search_lower[1].contains("beta calling"));
+        assert!(index.search_lower[3].contains("add titanium to inventory"));
+        // No save: nothing is claimed available.
+        assert!(available_next(&data, &index, &SaveGoals::build(None)).is_empty());
     }
 }

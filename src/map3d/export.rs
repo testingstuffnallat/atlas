@@ -1698,7 +1698,7 @@ impl Viewer {
                         });
                     }
                     if atlas.object_renders_enabled {
-                        ui.collapsing("Object Renders", |ui| {
+                        crate::ui_polish::collapsing_header(ui, "Object Renders").show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui.checkbox(&mut self.export_options.alien, "Alien Bases");
                                 if self.export_options.alien {

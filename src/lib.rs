@@ -42,8 +42,6 @@ pub struct Capabilities {
     pub subzero_temperatures: bool,
     /// Seed the example base plan on first use.
     pub example_plan: bool,
-    /// Without imported data, open Import Data instead of the map.
-    pub setup_first_without_data: bool,
     /// Events screen heading ("radio" vs "contacts").
     pub events_title: &'static str,
     /// World-boundary overlay label.
@@ -84,7 +82,6 @@ impl Capabilities {
         scanner_terrain: false,
         subzero_temperatures: false,
         example_plan: false,
-        setup_first_without_data: true,
         events_title: "Events",
         world_edge_label: "Outline World Edge",
         void_biome: "",
@@ -170,7 +167,6 @@ impl Game {
                 scanner_terrain: true,
                 subzero_temperatures: false,
                 example_plan: true,
-                setup_first_without_data: false,
                 events_title: "Events and radio",
                 world_edge_label: "Outline Crater",
                 void_biome: "void",
@@ -200,7 +196,6 @@ impl Game {
                 scanner_terrain: false,
                 subzero_temperatures: true,
                 example_plan: false,
-                setup_first_without_data: true,
                 events_title: "Events and contacts",
                 world_edge_label: "Outline World Edge",
                 void_biome: "waterVoid",
@@ -502,7 +497,7 @@ impl Metadata {
     /// Major-layer definitions for this data: the importer-supplied
     /// ones when present, otherwise this game's own definitions with
     /// any legacy recorded names. An unknown game gets generic
-    /// definitions with no biome tags — never another game's names.
+    /// definitions with no biome tags – never another game's names.
     pub fn layer_definitions(&self) -> Vec<LayerDefinition> {
         if self.layers.len() == MapLayer::MAJOR.len() {
             return self.layers.clone();

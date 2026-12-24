@@ -2,7 +2,7 @@
   {
     "id": "mini2-4m",
     "source": "mini2",
-    "label": "Mini2 — 4 m",
+    "label": "Mini2 – 4 m",
     "detail_numerator": 4,
     "detail_denominator": 1,
     "cell_metres": 4.0,
@@ -11,7 +11,7 @@
   {
     "id": "mini2-2m",
     "source": "mini2",
-    "label": "Mini2 — 2 m",
+    "label": "Mini2 – 2 m",
     "detail_numerator": 2,
     "detail_denominator": 1,
     "cell_metres": 2.0,
@@ -20,7 +20,7 @@
   {
     "id": "mini2-1m",
     "source": "mini2",
-    "label": "Mini2 — 1 m",
+    "label": "Mini2 – 1 m",
     "detail_numerator": 1,
     "detail_denominator": 1,
     "cell_metres": 1.0,
@@ -29,7 +29,7 @@
   {
     "id": "full-4m",
     "source": "full",
-    "label": "Full Mesh — 4 m",
+    "label": "Full Mesh – 4 m",
     "detail_numerator": 4,
     "detail_denominator": 1,
     "cell_metres": 4.0,
@@ -38,7 +38,7 @@
   {
     "id": "full-2m",
     "source": "full",
-    "label": "Full Mesh — 2 m",
+    "label": "Full Mesh – 2 m",
     "detail_numerator": 2,
     "detail_denominator": 1,
     "cell_metres": 2.0,
@@ -47,7 +47,7 @@
   {
     "id": "full-1m",
     "source": "full",
-    "label": "Full Mesh — 1 m",
+    "label": "Full Mesh – 1 m",
     "detail_numerator": 1,
     "detail_denominator": 1,
     "cell_metres": 1.0,
@@ -56,7 +56,7 @@
   {
     "id": "full-half",
     "source": "full",
-    "label": "Full Mesh — 1/2 m",
+    "label": "Full Mesh – 1/2 m",
     "detail_numerator": 1,
     "detail_denominator": 2,
     "cell_metres": 0.5,
@@ -65,7 +65,7 @@
   {
     "id": "full-third",
     "source": "full",
-    "label": "Full Mesh — 1/3 m",
+    "label": "Full Mesh – 1/3 m",
     "detail_numerator": 1,
     "detail_denominator": 3,
     "cell_metres": 0.3333333333333333,
@@ -74,7 +74,7 @@
   {
     "id": "full-quarter",
     "source": "full",
-    "label": "Full Mesh — 1/4 m",
+    "label": "Full Mesh – 1/4 m",
     "detail_numerator": 1,
     "detail_denominator": 4,
     "cell_metres": 0.25,

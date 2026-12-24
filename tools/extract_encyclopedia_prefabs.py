@@ -464,7 +464,7 @@ def read_components(
             }
         for row in rows:
             row["source"] = f"{tech} prefab / {name} @{ident}"
-        sections.append({"title": f"{tech} — {name} defaults", "rows": rows})
+        sections.append({"title": f"{tech} – {name} defaults", "rows": rows})
         scalars.setdefault(name, {}).update(simple)
         documents.setdefault(name, []).append(text)
     return sections, scalars, documents

@@ -166,9 +166,9 @@ pub fn duration_seconds(seconds: impl Into<f64>) -> String {
     }
 }
 
-/// Optional spelled-out duration, em dash when unknown.
+/// Optional spelled-out duration, en dash when unknown.
 pub fn duration_optional(seconds: Option<f64>) -> String {
-    seconds.map(duration_seconds).unwrap_or_else(|| "—".into())
+    seconds.map(duration_seconds).unwrap_or_else(|| "–".into())
 }
 
 /// Elapsed clock for log prefixes: `[00:03:24]`.

@@ -42,13 +42,13 @@ Atlas contains a map, encyclopedia, crafting calculator, base planner and a few 
   </tr>
 </table>
 
-- **Map** — Explore every layer of the map including smaller caves with a vast array of configurable options including the biome map, terrain textures, and countless overlays. You can display every location for any object, item or resource, possible object slots / spawn locations. Objects can be inspected to see any available details, such as inventory or statistics.
-- **Encyclopedia** — PDA entries and images. Item, creature and object information and statistics. Unlock requirements
-- **Crafting** — Choose items and quantities, get the raw materials and crafting steps. Can account for what a loaded save already has.
-- **Base Planning** — Create a base in 3D and check materials, structural integrity and power requirements. Bases can be saved and shared. Interior placements may be a little buggy.
-- **Events** — View what triggers radio messages, story events, and game audio. Might be missing some audio connections. 
-- **Tools** — Food and garden planning, completion tracking, base location comparison, story progression, renewables, reactor fuel.
-- **Saves** — Load a save to see progress, inventories and objects, or bring a saved base into the planner. 
+- **Map** – Explore every layer of the map including smaller caves with a vast array of configurable options including the biome map, terrain textures, and countless overlays. You can display every location for any object, item or resource, possible object slots / spawn locations. Objects can be inspected to see any available details, such as inventory or statistics.
+- **Encyclopedia** – PDA entries and images. Item, creature and object information and statistics. Unlock requirements
+- **Crafting** – Choose items and quantities, get the raw materials and crafting steps. Can account for what a loaded save already has.
+- **Base Planning** – Create a base in 3D and check materials, structural integrity and power requirements. Bases can be saved and shared. Interior placements may be a little buggy.
+- **Events** – View what triggers radio messages, story events, and game audio. Might be missing some audio connections. 
+- **Tools** – Food and garden planning, completion tracking, base location comparison, story progression, renewables, reactor fuel.
+- **Saves** – Load a save to see progress, inventories and objects, or bring a saved base into the planner. 
 
 ## Download
 

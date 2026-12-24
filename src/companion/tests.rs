@@ -196,6 +196,7 @@ fn completion_marks_and_single_file_preview_do_not_apply_the_plan() {
     ctx.style_mut(|s| s.animation_time = 0.);
     let mut d = Dashboard {
         manual_path: root.join("completion.json"),
+        visited_path: root.join("visited.json"),
         ..Default::default()
     };
     d.view = View::Completion;
@@ -214,8 +215,15 @@ fn completion_marks_and_single_file_preview_do_not_apply_the_plan() {
         })
         .unwrap();
     click(&mut d, &ctx, &root, Pos2::new(title_left - 15., title.y));
-    assert!(d.manual.contains("test slot|site:box"));
-    assert!(root.join("completion.json").is_file());
+    // Data Box checkmarks live in the shared Map visited store,
+    // not the per-save manual set.
+    assert!(!d.manual.contains("test slot|site:box"));
+    assert!(
+        d.visited_fallback
+            .as_ref()
+            .is_some_and(|visited| visited.contains("site:box"))
+    );
+    assert!(root.join("visited.json").is_file());
     let mut plan = SharedPlan::empty("Shared test".into());
     plan.base = Some(serde_json::json!({"placements":[{"tech":"BaseRoom","position":[0,0,0]}]}));
     let file = root.join("test.atlasplan");
@@ -612,9 +620,9 @@ fn unreadable_saved_base_shows_unavailable_metrics_not_zeroes() {
     assert_eq!(
         saved_base_metrics(&unreadable),
         [
-            ("Base Pieces", "—".into()),
-            ("Interiors", "—".into()),
-            ("Depth", "—".into()),
+            ("Base Pieces", "–".into()),
+            ("Interiors", "–".into()),
+            ("Depth", "–".into()),
         ]
     );
 
@@ -660,7 +668,7 @@ fn unreadable_saved_base_shows_unavailable_metrics_not_zeroes() {
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(texts.iter().filter(|text| text.as_str() == "—").count(), 3);
+    assert_eq!(texts.iter().filter(|text| text.as_str() == "–").count(), 3);
     assert!(!texts.iter().any(|text| text == "0" || text == "0 m"));
     assert!(
         texts

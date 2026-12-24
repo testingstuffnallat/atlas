@@ -506,7 +506,7 @@ fn screen_id(screen: AppScreen) -> &'static str {
         AppScreen::PlanningTools => "tools",
         AppScreen::Events => "events",
         AppScreen::Saves => "saves",
-        AppScreen::GameData => "game-data",
+        AppScreen::ImportData => "game-data",
         AppScreen::Settings => "settings",
     }
 }
@@ -588,7 +588,7 @@ fn execute(
             expected_game(args)?;
             let value = app.companion.mcp_state(args, &storage::data_dir())?;
             if args.get("view").is_some() {
-                app.show_setup = false;
+                app.show_setup_screen = false;
                 app.screen = AppScreen::PlanningTools;
             }
             Ok(value)
@@ -599,7 +599,7 @@ fn execute(
                 .ok_or("parent_id must be an integer")?,
         ),
         "atlas_status" => Ok(
-            json!({"application":"Atlas","version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),"game":game_profile::active().id(),"screen":screen_id(app.screen),"data_directory":storage::data_dir(),"map_loaded":app.atlas.is_some(),"map_reload_required":app.map_restart,"busy":app.mutation_busy(),"ai_control":{"enabled":app.ai_control.enabled,"allow_changes":app.ai_control.allow_changes},"map_error":app.map_error,"profile_error":app.profile_error,"imports":std::iter::once(&app.setup).chain(app.background_imports.iter()).map(|s|s.mcp_status()).collect::<Vec<_>>(),"deferred_features":game_profile::capabilities().deferred_features()}),
+            json!({"application":"Atlas","version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),"game":game_profile::active().id(),"screen":screen_id(app.screen),"data_directory":storage::data_dir(),"map_loaded":app.atlas.is_some(),"map_reload_required":app.map_restart,"busy":app.mutation_busy(),"ai_control":{"enabled":app.ai_control.enabled,"allow_changes":app.ai_control.allow_changes},"map_error":app.map_error,"profile_error":app.profile_error,"imports":std::iter::once(&app.setup_screen).chain(app.background_imports.iter()).map(|s|s.mcp_status()).collect::<Vec<_>>(),"deferred_features":game_profile::capabilities().deferred_features()}),
         ),
         "atlas_switch_game" => {
             if app.switching_busy() {
@@ -637,13 +637,13 @@ fn execute(
                 "tools" => AppScreen::PlanningTools,
                 "events" => AppScreen::Events,
                 "saves" => AppScreen::Saves,
-                "game-data" => AppScreen::GameData,
+                "game-data" => AppScreen::ImportData,
                 "settings" => AppScreen::Settings,
                 _ => return Err("Unknown screen".into()),
             };
             app.encyclopedia.stop_audio();
             app.events.stop_audio();
-            app.show_setup = false;
+            app.show_setup_screen = false;
             app.screen = screen;
             if let Some(id) = args["entry"].as_str() {
                 let selected = match screen {
@@ -669,7 +669,7 @@ fn execute(
             let selected: BTreeMap<String, u64> =
                 serde_json::from_value(args["items"].clone()).map_err(|e| e.to_string())?;
             app.crafting.mcp_select(selected)?;
-            app.show_setup = false;
+            app.show_setup_screen = false;
             app.screen = AppScreen::Crafting;
             Ok(json!({"selected":args["items"]}))
         }
@@ -710,7 +710,7 @@ fn execute(
                 atlas.only_current_layer = false;
             }
             atlas.dirty = true;
-            app.show_setup = false;
+            app.show_setup_screen = false;
             app.screen = AppScreen::Map;
             Ok(
                 json!({"center_xz":atlas.center,"layer":atlas.layer.index(),"layer_name":atlas.meta.layer_name(atlas.layer),"zoom":atlas.zoom}),
@@ -774,7 +774,7 @@ fn execute(
                 args["expected_revision"].as_str(),
             )?;
             if apply {
-                app.show_setup = false;
+                app.show_setup_screen = false;
                 app.screen = AppScreen::BasePlanning;
             }
             Ok(result)
@@ -791,7 +791,7 @@ fn execute(
                 args["expected_revision"].as_str(),
             )?;
             if apply {
-                app.show_setup = false;
+                app.show_setup_screen = false;
                 app.screen = AppScreen::BasePlanning;
             }
             Ok(result)
@@ -810,7 +810,7 @@ fn execute(
                 args["expected_revision"].as_str(),
             )?;
             if apply {
-                app.show_setup = false;
+                app.show_setup_screen = false;
                 app.screen = AppScreen::BasePlanning;
             }
             Ok(result)
@@ -833,7 +833,7 @@ fn execute(
             app.base_planner.ensure_loaded();
             expected_game(args)?;
             let result = app.base_planner.mcp_view(args)?;
-            app.show_setup = false;
+            app.show_setup_screen = false;
             app.screen = AppScreen::BasePlanning;
             Ok(result)
         }
@@ -852,11 +852,11 @@ fn execute(
                 return Err(format!("Cannot start import: {}", setup.mcp_status()));
             }
             let status = setup.mcp_status();
-            app.open_setup(setup);
+            app.open_setup_screen(setup);
             Ok(status)
         }
         "atlas_import_cancel" => {
-            app.setup.cancel();
+            app.setup_screen.cancel();
             for job in &app.background_imports {
                 job.cancel()
             }

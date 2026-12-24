@@ -681,7 +681,7 @@ impl Events {
                                     .wrap()
                                     .halign(egui::Align::Min),
                             );
-                            ui.collapsing("Raw conditions and effects", |ui| {
+                            crate::ui_polish::collapsing_header(ui, "Raw conditions and effects").show(ui, |ui| {
                                 for text in event.conditions.iter().chain(&event.effects) {
                                     ui.add(egui::Label::new(text).wrap().halign(egui::Align::Min));
                                 }
@@ -694,7 +694,7 @@ impl Events {
                                 );
                             }
                             if !event.code.is_empty() {
-                                ui.collapsing("Extracted Trigger Code", |ui| {
+                                crate::ui_polish::collapsing_header(ui, "Extracted Trigger Code").show(ui, |ui| {
                                     ui.add(
                                         egui::Label::new(RichText::new(&event.code).monospace())
                                             .wrap(),

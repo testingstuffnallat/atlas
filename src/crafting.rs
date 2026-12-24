@@ -192,6 +192,27 @@ impl Crafting {
             self.plan.selected.entry(item.id.clone()).or_insert(1);
         }
     }
+    /// Show a blueprint's recipe (Blueprints cross-link): search
+    /// for its TechType and clear filters that could hide it,
+    /// without adding anything to the crafting plan. Returns
+    /// false when no recipe for the tech is imported.
+    pub fn focus_tech(&mut self, tech: &str) -> bool {
+        self.ensure_loaded();
+        let item = self
+            .catalog
+            .items
+            .values()
+            .find(|i| i.tech_type == tech && !i.legacy)
+            .or_else(|| self.catalog.items.values().find(|i| i.tech_type == tech));
+        let Some(item) = item else {
+            return false;
+        };
+        self.search = item.tech_type.clone();
+        self.selected_only = false;
+        self.show_only_unused = false;
+        self.show_legacy = item.legacy;
+        true
+    }
     pub fn ensure_loaded(&mut self) {
         if !self.loaded {
             self.reload();
@@ -272,9 +293,7 @@ impl Crafting {
             && let Some(name) = name
             && let Some(texture) = self.icons.get(ui.ctx(), &self.data_dir, name, 0)
         {
-            egui::Image::new(&texture)
-                .fit_to_exact_size(size)
-                .paint_at(ui, rect);
+            crate::ui_polish::paint_icon_aspect(ui, &texture, rect);
         }
     }
     fn item_text(&self, ui: &mut egui::Ui, item: &Item, width: f32) {
@@ -319,7 +338,7 @@ impl Crafting {
                 ui,
                 count > 0,
                 crate::ui_polish::ROW_FILL(),
-                10.,
+                crate::ui_polish::SPACE_XS,
                 |ui| {
                     // Measure every fixed part of the row. The old
                     // text width reserved only the stepper, then
@@ -327,7 +346,7 @@ impl Crafting {
                     // width exceeded the panel and egui snapped the
                     // panel back when dragged narrower.
                     let icon = if self.show_icons {
-                        crate::ui_polish::ICON_MD
+                        crate::ui_polish::ICON_SM
                     } else {
                         0.0
                     };
@@ -341,7 +360,7 @@ impl Crafting {
                     if crafting_item_row_stacked(available, icon, stepper, gap) {
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
-                                self.icon(ui, item.icon.as_deref(), crate::ui_polish::ICON_MD);
+                                self.icon(ui, item.icon.as_deref(), crate::ui_polish::ICON_SM);
                                 let text_width =
                                     available - icon - if icon > 0.0 { gap } else { 0.0 };
                                 self.item_text(ui, item, text_width);
@@ -352,7 +371,7 @@ impl Crafting {
                         });
                     } else {
                         ui.horizontal(|ui| {
-                            self.icon(ui, item.icon.as_deref(), crate::ui_polish::ICON_MD);
+                            self.icon(ui, item.icon.as_deref(), crate::ui_polish::ICON_SM);
                             let text_width = available
                                 - icon
                                 - stepper
@@ -421,8 +440,7 @@ impl Crafting {
                 ui.visuals().text_color()
             });
             let text = if checked { text.strikethrough() } else { text };
-            if ui
-                .checkbox(&mut checked, text)
+            if crate::ui_polish::checkbox_row(ui, &mut checked, text)
                 .on_hover_text(crate::format::checkoff_hover(
                     explicit,
                     total > 0 && remaining == 0,
@@ -772,9 +790,9 @@ impl Crafting {
             let nodes=&calculation.nodes;
             let complete = self.checklist.checklist.total.keys().filter(|id| self.checklist.checklist.is_complete(id)).count();
             let summary = if self.checklist.checklist.total.is_empty() {
-                format!("{} Selected Items — {} Total Requested", self.plan.selected.len(), self.plan.selected.values().sum::<u64>())
+                format!("{} Selected Items – {} Total Requested", self.plan.selected.len(), self.plan.selected.values().sum::<u64>())
             } else {
-                format!("{} Selected Items — {} Total Requested — {} of {} Complete", self.plan.selected.len(), self.plan.selected.values().sum::<u64>(), complete, self.checklist.checklist.total.len())
+                format!("{} Selected Items – {} Total Requested – {} of {} Complete", self.plan.selected.len(), self.plan.selected.values().sum::<u64>(), complete, self.checklist.checklist.total.len())
             };
             ui.label(RichText::new(summary).color(MUTED()));
             crate::ui_polish::button_group(ui, |ui| { ui.selectable_value(&mut self.totals, false, "Crafting hierarchy"); ui.selectable_value(&mut self.totals, true, "Materials by step"); });
@@ -787,7 +805,7 @@ impl Crafting {
                     crate::ui_polish::resizable_section_state(
                         ui, "crafting-supplies", "Available Supplies and Storage Locations",
                         crate::ui_polish::SECTION_HEIGHT_MD, crate::ui_polish::SECTION_MIN_HEIGHT, false, None, |ui|{
-                        for (id,locations) in &self.stock_locations{if let Some(item)=self.catalog.items.get(id){ui.collapsing(format!("{} × {}",item_label(item),self.stock[id]),|ui|{
+                        for (id,locations) in &self.stock_locations{if let Some(item)=self.catalog.items.get(id){crate::ui_polish::collapsing_header(ui,&format!("{} × {}",item_label(item),self.stock[id])).show(ui,|ui|{
                             for (owner,count) in locations{
                                 let marker=self.snapshot.as_ref().and_then(|s|s["map_objects"].as_array()).and_then(|v|v.iter().find(|v|v["id"]==owner.as_str()));
                                 let location=marker.map(|v|format!("{}, {}",v["name"].as_str().unwrap_or(owner),v["position"])).unwrap_or_else(||owner.clone());

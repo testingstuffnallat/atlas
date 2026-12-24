@@ -10,6 +10,26 @@ pub(super) struct SiteResult {
     radiation: Option<bool>,
     nearest_heat: Option<f32>,
     nearest_wreck: Option<f32>,
+    /// Nearest fixed placement whose imported tech info carries
+    /// bite/attack/melee damage evidence. None means no such
+    /// placement is in the imported data, not that the site is safe.
+    nearest_predator: Option<f32>,
+    /// Expected attack-capable fauna within the search radius,
+    /// fixed placements plus normalised spawn-slot expectations.
+    predator_expected: f64,
+    #[allow(clippy::type_complexity)] // channel payload mirrors producer result
+    predators: Vec<(String, String, f64, Option<f32>)>,
+    /// Expected resource objects within the base and fully upgraded
+    /// scanner radii. None when scanner rules were not imported.
+    scanner_counts: Option<[f64; 2]>,
+    /// No entrance records exist in the companion model, so this
+    /// stays unknown rather than being guessed from terrain.
+    nearest_entrance: Option<f32>,
+    /// Expected material units weighted by distance decay, so a
+    /// deposit beside the site counts for more than one at the
+    /// edge of the search radius.
+    #[allow(clippy::type_complexity)] // channel payload mirrors producer result
+    decayed_materials: Vec<(String, String, f64)>,
     travel: Option<f32>,
     expected: f64,
     groups: [f64; 4],
@@ -23,12 +43,36 @@ pub(super) struct SiteResult {
 pub(super) struct Comparison {
     results: Vec<SiteResult>,
     radius: f32,
+    /// Base and fully upgraded scanner radii from the imported
+    /// scanner rules, when those rules are available.
+    scanner_radii: Option<[f32; 2]>,
+    /// Whether any imported entity carries attack damage evidence.
+    /// Without it, predator safety is unknown, never perfect.
+    attack_data_known: bool,
 }
 #[derive(Clone)]
 struct Entity {
     tech: String,
     name: String,
     kind: Kind,
+    /// Imported tech info carries bite/attack/melee damage
+    /// evidence, the same evidence the MCP reports use. This is
+    /// attack capability, not proof of hostility.
+    attack: bool,
+}
+
+/// Distance decay for the site score: 1 at the site, 0.5 at the
+/// search radius. An Atlas heuristic, not a game rule; see
+/// docs/TARGETED_RULES.md.
+fn decay(distance: f32, radius: f32) -> f64 {
+    let scaled = (distance / radius.max(1.)) as f64;
+    1. / (1. + scaled * scaled)
+}
+fn is_resource(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Material | Kind::Outcrop | Kind::Flora | Kind::Food
+    )
 }
 fn in_range(a: [f32; 3], b: [f32; 3], radius: f32) -> bool {
     crate::planning::distance_squared(a, b) <= radius * radius
@@ -37,6 +81,7 @@ fn in_range(a: [f32; 3], b: [f32; 3], radius: f32) -> bool {
 fn compare(
     sites: Vec<Site>,
     radius: f32,
+    scanner_radii: Option<[f32; 2]>,
     entities: Vec<Entity>,
     objects: Vec<Placement>,
     slots: Vec<Slot>,
@@ -49,6 +94,12 @@ fn compare(
     for (site, (biome, temperature, solar, radiation, travel)) in sites.into_iter().zip(background)
     {
         let mut counts = BTreeMap::<usize, f64>::new();
+        let mut decayed_counts = BTreeMap::<usize, f64>::new();
+        let mut predator_species = BTreeMap::<String, (String, f64, Option<f32>)>::new();
+        let mut predator_expected = 0.;
+        let mut nearest_predator: Option<f32> = None;
+        let mut scanner_counts = scanner_radii.map(|_| [0.; 2]);
+        let scan_limit = scanner_radii.map(|r| r[1]).unwrap_or(0.);
         let mut groups = [0.; 4];
         let mut expected = 0.;
         let mut nearest_heat: Option<f32> = None;
@@ -64,6 +115,29 @@ fn compare(
             if matches!(e.kind, Kind::LargeWreck | Kind::Base) {
                 nearest_wreck = Some(nearest_wreck.unwrap_or(f32::INFINITY).min(distance));
             }
+            if e.kind == Kind::Fauna && e.attack {
+                nearest_predator = Some(nearest_predator.unwrap_or(f32::INFINITY).min(distance));
+                if distance <= radius * radius {
+                    predator_expected += 1.;
+                    let row = predator_species.entry(e.tech.clone()).or_insert((
+                        e.name.clone(),
+                        0.,
+                        None,
+                    ));
+                    row.1 += 1.;
+                    let nearest = distance.sqrt();
+                    row.2 = Some(row.2.map_or(nearest, |old| old.min(nearest)));
+                }
+            }
+            if let (Some(radii), Some(counts)) = (scanner_radii, scanner_counts.as_mut())
+                && is_resource(e.kind)
+            {
+                for (slot, limit) in counts.iter_mut().zip(radii) {
+                    if distance <= limit * limit {
+                        *slot += 1.;
+                    }
+                }
+            }
             if distance > radius * radius {
                 continue;
             }
@@ -75,22 +149,45 @@ fn compare(
                 Kind::Wreck | Kind::LargeWreck | Kind::Base => groups[3] += 1.,
                 _ => {}
             }
-            if matches!(
-                e.kind,
-                Kind::Material | Kind::Outcrop | Kind::Flora | Kind::Food
-            ) {
+            if is_resource(e.kind) {
                 *counts.entry(object.entity).or_default() += 1.;
+                *decayed_counts.entry(object.entity).or_default() += decay(distance.sqrt(), radius);
             }
         }
         for slot in &slots {
-            if slot.density <= 0. || !in_range(site.position, slot.position, radius) {
+            if slot.density <= 0. || !in_range(site.position, slot.position, radius.max(scan_limit))
+            {
                 continue;
             }
+            let slot_distance =
+                crate::planning::distance_squared(site.position, slot.position).sqrt();
+            let within = slot_distance <= radius;
             if let Some(entries) = candidates.get(&slot.biome) {
                 for (candidate, count) in atlas_core::expected_candidates(entries, slot) {
                     let Some(e) = entities.get(candidate.entity) else {
                         continue;
                     };
+                    if let (Some(radii), Some(counts)) = (scanner_radii, scanner_counts.as_mut())
+                        && is_resource(e.kind)
+                    {
+                        for (slot_count, limit) in counts.iter_mut().zip(radii) {
+                            if slot_distance <= limit {
+                                *slot_count += count;
+                            }
+                        }
+                    }
+                    if !within {
+                        continue;
+                    }
+                    if e.kind == Kind::Fauna && e.attack {
+                        predator_expected += count;
+                        let row = predator_species.entry(e.tech.clone()).or_insert((
+                            e.name.clone(),
+                            0.,
+                            None,
+                        ));
+                        row.1 += count;
+                    }
                     expected += count;
                     match e.kind {
                         Kind::Material => groups[0] += count,
@@ -99,11 +196,10 @@ fn compare(
                         Kind::Wreck | Kind::LargeWreck | Kind::Base => groups[3] += count,
                         _ => {}
                     }
-                    if matches!(
-                        e.kind,
-                        Kind::Material | Kind::Outcrop | Kind::Flora | Kind::Food
-                    ) {
+                    if is_resource(e.kind) {
                         *counts.entry(candidate.entity).or_default() += count;
+                        *decayed_counts.entry(candidate.entity).or_default() +=
+                            count * decay(slot_distance, radius);
                     }
                 }
             }
@@ -173,6 +269,33 @@ fn compare(
                 (t, n, c)
             })
             .collect();
+        let mut decayed = BTreeMap::<String, f64>::new();
+        for (entity, count) in decayed_counts {
+            let e = &entities[entity];
+            if let Some(yield_rule) = yields.get(&entity) {
+                for (tech, per_object) in &yield_rule.outputs {
+                    *decayed.entry(tech.clone()).or_default() += count * per_object;
+                }
+            } else if e.kind == Kind::Material
+                && !e.tech.is_empty()
+                && !e.tech.starts_with("Drillable")
+            {
+                *decayed.entry(e.tech.clone()).or_default() += count;
+            }
+        }
+        let mut decayed_materials = decayed
+            .into_iter()
+            .map(|(t, c)| {
+                let n = label(&t);
+                (t, n, c)
+            })
+            .collect::<Vec<_>>();
+        decayed_materials.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.1.cmp(&b.1)));
+        let mut predators = predator_species
+            .into_iter()
+            .map(|(tech, (name, count, nearest))| (tech, name, count, nearest))
+            .collect::<Vec<_>>();
+        predators.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.1.cmp(&b.1)));
         results.push(SiteResult {
             site,
             biome,
@@ -181,6 +304,12 @@ fn compare(
             radiation,
             nearest_heat: nearest_heat.map(f32::sqrt),
             nearest_wreck: nearest_wreck.map(f32::sqrt),
+            nearest_predator: nearest_predator.map(f32::sqrt),
+            predator_expected,
+            predators,
+            scanner_counts,
+            nearest_entrance: None,
+            decayed_materials,
             travel,
             expected,
             materials,
@@ -189,9 +318,164 @@ fn compare(
             resources,
         });
     }
-    Comparison { results, radius }
+    Comparison {
+        results,
+        radius,
+        scanner_radii,
+        attack_data_known: entities.iter().any(|e| e.attack),
+    }
+}
+
+/// One scored component: label, 0–100 value when known, and the
+/// evidence behind it. Unknown components are excluded from the
+/// total and the remaining weights renormalise, so missing data
+/// never reads as a zero or a perfect score.
+struct ScorePart {
+    label: &'static str,
+    value: Option<f64>,
+    weight: f64,
+    detail: String,
+}
+struct SiteScore {
+    total: Option<f64>,
+    parts: Vec<ScorePart>,
+}
+/// Transparent Atlas heuristic, not a game rule: resources 40,
+/// solar 20, thermal 20, safety 20, each saturating rather than
+/// linear. Depth, radiation and entrances are shown but not
+/// scored, because no imported rule says what depth is best and
+/// entrance data does not exist in the companion model. See
+/// docs/TARGETED_RULES.md.
+fn site_score(
+    result: &SiteResult,
+    attack_data_known: bool,
+    wanted: &std::collections::BTreeSet<String>,
+) -> SiteScore {
+    let units: f64 = result
+        .decayed_materials
+        .iter()
+        .filter(|(tech, _, _)| wanted.is_empty() || wanted.contains(tech))
+        .map(|(_, _, count)| count)
+        .sum();
+    let parts = vec![
+        ScorePart {
+            label: if wanted.is_empty() {
+                "All Materials"
+            } else {
+                "Wanted Materials"
+            },
+            value: Some(100. * (1. - (-units / 50.).exp())),
+            weight: 40.,
+            detail: format!("{units:.1} decayed units"),
+        },
+        ScorePart {
+            label: "Solar",
+            value: result.solar.map(|v| (v as f64 * 100.).clamp(0., 100.)),
+            weight: 20.,
+            detail: result
+                .solar
+                .map(|v| format!("{:.0}% at depth", v * 100.))
+                .unwrap_or_else(|| "Unknown".into()),
+        },
+        ScorePart {
+            label: "Thermal",
+            value: result
+                .nearest_heat
+                .map(|d| 100. * (-(d as f64) / 300.).exp()),
+            weight: 20.,
+            detail: result
+                .nearest_heat
+                .map(|d| format!("nearest vent {d:.0} m"))
+                .unwrap_or_else(|| "No vent in imported data".into()),
+        },
+        ScorePart {
+            label: "Safety",
+            value: attack_data_known.then(|| 100. * (-result.predator_expected / 5.).exp()),
+            weight: 20.,
+            detail: if attack_data_known {
+                format!(
+                    "{:.1} attack-capable fauna expected",
+                    result.predator_expected
+                )
+            } else {
+                "No attack data imported".into()
+            },
+        },
+    ];
+    let known_weight: f64 = parts
+        .iter()
+        .filter(|part| part.value.is_some())
+        .map(|part| part.weight)
+        .sum();
+    let total = (known_weight > 0.).then(|| {
+        parts
+            .iter()
+            .filter_map(|part| part.value.map(|value| value * part.weight))
+            .sum::<f64>()
+            / known_weight
+    });
+    SiteScore { total, parts }
+}
+/// Sites, search radius and wanted materials survive a restart in
+/// the game state directory, like manual completion marks. Only
+/// user-authored choices are stored, never imported data.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct PersistedSites {
+    sites: Vec<Site>,
+    radius: f32,
+    wanted: std::collections::BTreeSet<String>,
+    wanted_only: bool,
 }
 impl Dashboard {
+    pub(super) fn load_sites(&mut self) {
+        if self.sites_loaded {
+            return;
+        }
+        self.sites_loaded = true;
+        let stored: PersistedSites =
+            crate::persistence::load_state(&self.sites_path, PersistedSites::default());
+        // A site picked before the first Tools render wins over the
+        // stored list; wanted materials still load either way.
+        if self.sites.is_empty() {
+            self.sites = stored
+                .sites
+                .into_iter()
+                .filter(|site| {
+                    site.name.len() <= 256
+                        && site
+                            .position
+                            .iter()
+                            .all(|axis| axis.is_finite() && axis.abs() <= 100_000.)
+                })
+                .take(4)
+                .collect();
+        }
+        if stored.radius.is_finite() && stored.radius > 0. {
+            self.site_radius = stored.radius.clamp(50., 1000.);
+        }
+        self.wanted_materials = stored
+            .wanted
+            .into_iter()
+            .filter(|tech| !tech.is_empty() && tech.len() <= 128)
+            .take(1000)
+            .collect();
+        self.wanted_only = stored.wanted_only;
+    }
+    pub(super) fn save_sites(&mut self) {
+        if !self.sites_loaded {
+            self.load_sites();
+        }
+        crate::persistence::save(
+            &self.sites_path,
+            &PersistedSites {
+                sites: self.sites.clone(),
+                radius: self.site_radius,
+                wanted: self.wanted_materials.clone(),
+                wanted_only: self.wanted_only,
+            },
+        );
+    }
     pub(super) fn poll_sites(&mut self) {
         if let Some(result) = crate::worker::poll(&mut self.site_receiver) {
             match result {
@@ -227,13 +511,37 @@ impl Dashboard {
             .map(|e| Entity {
                 tech: e.tech.clone(),
                 name: if e.tech.starts_with("Drillable") {
-                    format!("Large deposit — {}", e.name)
+                    format!("Large deposit – {}", e.name)
                 } else {
                     e.name.clone()
                 },
                 kind: atlas_core::kind(e),
+                attack: {
+                    let mut fields = atlas.tech_info["by_tech"][&e.tech]
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default();
+                    if let Some(own) = atlas.tech_info["by_entity"][&e.id].as_object() {
+                        fields.extend(own.clone());
+                    }
+                    fields.keys().any(|key| {
+                        let key = key.to_lowercase();
+                        key.contains("damage")
+                            && (key.contains("bite")
+                                || key.contains("attack")
+                                || key.contains("melee"))
+                    })
+                },
             })
             .collect();
+        let scanner_radii = rules.scan_rules(0, 0).map(|(base, _)| {
+            let slots = rules.scanner.upgrade_slots.unwrap_or(0).min(100) as u32;
+            let max = rules
+                .scan_rules(slots, 0)
+                .map(|(range, _)| range)
+                .unwrap_or(base);
+            [base, max]
+        });
         let objects = atlas.objects.clone();
         let slots = atlas.slots.clone();
         let candidates = atlas
@@ -317,7 +625,16 @@ impl Dashboard {
         self.site_error = None;
         self.site_receiver = Some(crate::worker::spawn(ctx.clone(), move || {
             compare(
-                sites, radius, entities, objects, slots, candidates, yields, names, background,
+                sites,
+                radius,
+                scanner_radii,
+                entities,
+                objects,
+                slots,
+                candidates,
+                yields,
+                names,
+                background,
             )
         }));
     }
@@ -416,6 +733,7 @@ impl Dashboard {
         }
         if changed {
             self.comparison = None;
+            self.save_sites();
         }
         ui.horizontal(|ui| {
             let compare = ui.add_enabled(
@@ -445,6 +763,31 @@ impl Dashboard {
         if let Some(error) = &self.site_error {
             crate::ui_polish::error_label(ui, error);
         }
+        ui.horizontal_wrapped(|ui| {
+            if ui.checkbox(&mut self.wanted_only, "Wanted Only").changed() {
+                self.save_sites();
+            }
+            if self.wanted_materials.is_empty() {
+                ui.weak("Tick Wanted beside a material to score and filter by it.");
+            } else {
+                ui.weak(format!(
+                    "{} wanted material{}",
+                    self.wanted_materials.len(),
+                    if self.wanted_materials.len() == 1 {
+                        ""
+                    } else {
+                        "s"
+                    }
+                ));
+                if ui.small_button("Clear Wanted").clicked() {
+                    self.wanted_materials.clear();
+                    self.save_sites();
+                }
+            }
+        });
+        let wanted = self.wanted_materials.clone();
+        let wanted_only = self.wanted_only;
+        let mut wanted_toggles: Vec<String> = vec![];
         let Some(comparison) = &self.comparison else {
             if self.sites.is_empty() {
                 card(ui, |ui| {
@@ -477,7 +820,7 @@ impl Dashboard {
                             result
                                 .solar
                                 .map(|v| format!("{:.0}%", v * 100.))
-                                .unwrap_or_else(|| "—".into())
+                                .unwrap_or_else(|| "–".into())
                         ));
                         ui.label(format!(
                             "Nearest vent / geyser: {}",
@@ -506,13 +849,97 @@ impl Dashboard {
                                 MUTED()
                             },
                         );
-                        if ui.small_button("Find on Map").clicked() {
-                            *action = Some(Action::Map {
-                                tech: None,
-                                position: Some(result.site.position),
-                            })
-                        }
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.small_button("Find on Map").clicked() {
+                                *action = Some(Action::Map {
+                                    tech: None,
+                                    position: Some(result.site.position),
+                                })
+                            }
+                            if ui
+                                .small_button("Add Marker")
+                                .on_hover_text("Drop a named marker here on the map")
+                                .clicked()
+                            {
+                                *action = Some(Action::Marker {
+                                    name: result.site.name.clone(),
+                                    position: result.site.position,
+                                })
+                            }
+                            if ui
+                                .small_button("Plan at Depth")
+                                .on_hover_text(
+                                    "Open Base Planning at this depth and daylight. Existing pieces stay put.",
+                                )
+                                .clicked()
+                            {
+                                *action = Some(Action::PlanSite {
+                                    depth: (-result.site.position[1]).max(0.),
+                                    daylight: result.solar,
+                                })
+                            }
+                        });
                         ui.separator();
+                        let score = site_score(
+                            result,
+                            comparison.attack_data_known,
+                            &wanted,
+                        );
+                        ui.strong(match score.total {
+                            Some(total) => format!("Site Score – {total:.0} / 100"),
+                            None => "Site Score – Unknown".into(),
+                        });
+                        ui.weak(
+                            "Atlas heuristic, not a game rule. Unknown parts are excluded, depth and entrances are not scored.",
+                        );
+                        for part in &score.parts {
+                            ui.label(match part.value {
+                                Some(value) => {
+                                    format!("{} – {value:.0} ({})", part.label, part.detail)
+                                }
+                                None => format!("{} – Unknown ({})", part.label, part.detail),
+                            });
+                        }
+                        match (comparison.scanner_radii, result.scanner_counts) {
+                            (Some(radii), Some(counts)) => {
+                                ui.label(format!(
+                                    "Scanner Base – {} resource objects in {:.0} m",
+                                    floor_count(counts[0]),
+                                    radii[0]
+                                ));
+                                ui.label(format!(
+                                    "Scanner Max – {} resource objects in {:.0} m",
+                                    floor_count(counts[1]),
+                                    radii[1]
+                                ));
+                            }
+                            _ => {
+                                ui.weak("Scanner – No Imported Rules");
+                            }
+                        }
+                        ui.label(format!(
+                            "Nearest Predator – {}",
+                            result
+                                .nearest_predator
+                                .map(|d| format!("{d:.0} m"))
+                                .unwrap_or_else(|| "None in imported placements".into())
+                        ));
+                        for (tech, name, count, nearest) in result.predators.iter().take(5) {
+                            ui.weak(format!(
+                                "{} × {} expected{}",
+                                crate::identifiers::tech_label(name, tech),
+                                floor_count(*count),
+                                nearest
+                                    .map(|d| format!(", nearest {d:.0} m"))
+                                    .unwrap_or_default()
+                            ));
+                        }
+                        ui.weak(match result.nearest_entrance {
+                            Some(d) => format!("Nearest Entrance – {d:.0} m"),
+                            None => {
+                                "Nearest Entrance – Unknown, no imported entrance data".into()
+                            }
+                        });
                         ui.label(format!(
                             "Expected objects: {}",
                             floor_count(result.expected)
@@ -529,13 +956,37 @@ impl Dashboard {
                                 maxima[axis] = maxima[axis].max(*value);
                             }
                         }
-                        radar(ui, result.groups, maxima);
-                        ui.weak("Each axis scaled to the largest compared site");
-                        crate::ui_polish::collapsing_header(ui, "Nearby resources — most expected first")
+                        if comparison.results.len() > 1 {
+                            radar(ui, result.groups, maxima);
+                            ui.weak("Each axis scaled to the largest compared site");
+                        } else {
+                            // A one-site radar scales every axis to
+                            // itself and always looks full, so the
+                            // counts stand alone as text.
+                            for (name, count) in [
+                                "Loose Materials",
+                                "Outcrops",
+                                "Fauna",
+                                "Wrecks / Bases",
+                            ]
+                            .iter()
+                            .zip(result.groups)
+                            {
+                                ui.label(format!("{name} – {}", floor_count(count)));
+                            }
+                        }
+                        crate::ui_polish::collapsing_header(ui, "Nearby resources – most expected first")
                             .default_open(true)
                             .id_salt(("site-resources", &result.site.name))
                             .show(ui, |ui| {
                                 for (tech, name, count, drops) in &result.resources {
+                                    if wanted_only
+                                        && !wanted.is_empty()
+                                        && !wanted.contains(tech)
+                                        && !drops.iter().any(|(drop, _, _)| wanted.contains(drop))
+                                    {
+                                        continue;
+                                    }
                                     let heading = format!(
                                         "{} × {}",
                                         crate::identifiers::tech_label(
@@ -583,12 +1034,33 @@ impl Dashboard {
                                 }
                                 ui.separator();
                                 ui.strong("Expected Materials");
+                                let mut shown = 0;
                                 for (tech, name, count) in &result.materials {
-                                    ui.label(format!(
-                                        "{} × {}",
-                                        crate::identifiers::tech_label(name, tech),
-                                        floor_count(*count)
-                                    ));
+                                    if wanted_only
+                                        && !wanted.is_empty()
+                                        && !wanted.contains(tech)
+                                    {
+                                        continue;
+                                    }
+                                    shown += 1;
+                                    ui.horizontal_wrapped(|ui| {
+                                        let mut ticked = wanted.contains(tech);
+                                        if ui.checkbox(&mut ticked, "Wanted").changed() {
+                                            wanted_toggles.push(tech.clone());
+                                        }
+                                        ui.label(format!(
+                                            "{} × {}",
+                                            crate::identifiers::tech_label(name, tech),
+                                            floor_count(*count)
+                                        ));
+                                    });
+                                }
+                                if shown == 0 {
+                                    ui.weak(if wanted_only && !wanted.is_empty() {
+                                        "No wanted materials expected here."
+                                    } else {
+                                        "No known material yields here."
+                                    });
                                 }
                                 if !result.unknown_yields.is_empty() {
                                     ui.weak(format!(
@@ -602,6 +1074,14 @@ impl Dashboard {
                 }
             })
         });
+        if !wanted_toggles.is_empty() {
+            for tech in wanted_toggles {
+                if !self.wanted_materials.remove(&tech) {
+                    self.wanted_materials.insert(tech);
+                }
+            }
+            self.save_sites();
+        }
     }
 }
 fn radar(ui: &mut egui::Ui, counts: [f64; 4], maxima: [f64; 4]) {
@@ -654,11 +1134,13 @@ mod tests {
                 tech: "LimestoneChunk".into(),
                 name: "Limestone".into(),
                 kind: Kind::Outcrop,
+                attack: false,
             },
             Entity {
                 tech: "SandstoneChunk".into(),
                 name: "Sandstone".into(),
                 kind: Kind::Outcrop,
+                attack: false,
             },
         ];
         let slot = Slot {
@@ -706,6 +1188,7 @@ mod tests {
                 position: [0.; 3],
             }],
             100.,
+            None,
             entities,
             vec![],
             vec![slot; 500],
@@ -801,11 +1284,12 @@ mod tests {
             .map(|e| Entity {
                 tech: e.tech.clone(),
                 name: if e.tech.starts_with("Drillable") {
-                    format!("Large deposit — {}", e.name)
+                    format!("Large deposit – {}", e.name)
                 } else {
                     e.name.clone()
                 },
                 kind: atlas_core::kind(e),
+                attack: false,
             })
             .collect();
         let yields = meta
@@ -831,6 +1315,7 @@ mod tests {
                 position: [0., -30., 0.],
             }],
             500.,
+            None,
             entities,
             objects,
             slots,
@@ -858,21 +1343,25 @@ mod tests {
                 tech: "Ore".into(),
                 name: "Ore".into(),
                 kind: Kind::Material,
+                attack: false,
             },
             Entity {
                 tech: "Ore".into(),
                 name: "Ore variant".into(),
                 kind: Kind::Material,
+                attack: false,
             },
             Entity {
                 tech: "Vent".into(),
                 name: "Vent".into(),
                 kind: Kind::ThermalVent,
+                attack: false,
             },
             Entity {
                 tech: "Wreck".into(),
                 name: "Wreck".into(),
                 kind: Kind::LargeWreck,
+                attack: false,
             },
         ];
         let objects = vec![
@@ -914,6 +1403,7 @@ mod tests {
                 position: [0., 0., 0.],
             }],
             100.,
+            None,
             entities,
             objects,
             slots,
@@ -945,11 +1435,85 @@ mod tests {
         assert_eq!(row.nearest_wreck, Some(1000.));
     }
     #[test]
+    fn decay_halves_at_the_search_radius() {
+        assert_eq!(decay(0., 300.), 1.);
+        assert_eq!(decay(300., 300.), 0.5);
+    }
+    #[test]
+    fn scanner_predator_and_decayed_evidence_come_from_imports() {
+        let entities = vec![
+            Entity {
+                tech: "Titanium".into(),
+                name: "Titanium".into(),
+                kind: Kind::Material,
+                attack: false,
+            },
+            Entity {
+                tech: "Biter".into(),
+                name: "Biter".into(),
+                kind: Kind::Fauna,
+                attack: true,
+            },
+        ];
+        let objects = vec![
+            Placement {
+                position: [0.; 3],
+                entity: 0,
+                source: 0,
+            },
+            Placement {
+                position: [30., 0., 40.],
+                entity: 1,
+                source: 0,
+            },
+        ];
+        let result = compare(
+            vec![Site {
+                name: "A".into(),
+                position: [0.; 3],
+            }],
+            100.,
+            Some([10., 100.]),
+            entities,
+            objects,
+            vec![],
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            vec![("Biome".into(), None, None, None, None)],
+        );
+        let row = &result.results[0];
+        assert!(result.attack_data_known);
+        assert_eq!(row.scanner_counts, Some([1., 1.]));
+        assert_eq!(row.nearest_predator, Some(50.));
+        assert_eq!(row.predator_expected, 1.);
+        assert_eq!(row.predators[0].1, "Biter");
+        assert_eq!(row.decayed_materials[0].0, "Titanium");
+        assert_eq!(row.decayed_materials[0].2, 1.);
+        assert_eq!(row.nearest_entrance, None);
+    }
+    #[test]
+    fn unknown_score_parts_are_excluded_not_zeroed() {
+        let result = SiteResult {
+            decayed_materials: vec![("Titanium".into(), "Titanium".into(), 50.)],
+            ..Default::default()
+        };
+        let score = site_score(&result, false, &Default::default());
+        // Only resources are known, so the total is that part alone.
+        assert!((score.total.unwrap() - score.parts[0].value.unwrap()).abs() < 1e-9);
+        assert!(score.parts[1..].iter().all(|part| part.value.is_none()));
+        let wanted = std::collections::BTreeSet::from(["Copper".to_string()]);
+        let filtered = site_score(&result, false, &wanted);
+        assert_eq!(filtered.parts[0].label, "Wanted Materials");
+        assert_eq!(filtered.parts[0].value, Some(0.));
+    }
+    #[test]
     fn bases_count_with_wrecks_and_set_nearest_site() {
         let entities = vec![Entity {
             tech: String::new(),
             name: "Alterra base".into(),
             kind: Kind::Base,
+            attack: false,
         }];
         let objects = vec![Placement {
             position: [30., 0., 40.],
@@ -962,6 +1526,7 @@ mod tests {
                 position: [0.; 3],
             }],
             100.,
+            None,
             entities,
             objects,
             vec![],

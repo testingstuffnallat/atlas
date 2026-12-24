@@ -495,11 +495,52 @@ fn saved_selection(
         crate::mesh_depth::DEFAULT_MEMORY_MB,
     )
 }
-impl Setup {
-    pub fn new(error: Option<String>) -> Self {
-        Self::new_for(crate::game_profile::active(), error)
+/// One fixed-width Mesh/Textures column. The exact rect is reserved
+/// before drawing, because a shrink-to-content child ui would let
+/// varying estimate lengths move the next column's checkbox.
+fn map_checkbox_column(
+    ui: &mut egui::Ui,
+    width: f32,
+    checked: &mut bool,
+    label: &str,
+    estimate: &str,
+) -> (bool, egui::Rect) {
+    let mut changed = false;
+    let mut checkbox_rect = egui::Rect::NOTHING;
+    // Whole cell toggles, estimate text included; the checkbox
+    // itself sits on top and keeps its own click.
+    let cell_rect = egui::Rect::from_min_size(
+        ui.cursor().min,
+        egui::vec2(width, crate::ui_polish::row_height(ui)),
+    );
+    let cell_response = ui
+        .interact(cell_rect, ui.next_auto_id(), egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    ui.horizontal(|ui| {
+        ui.set_min_width(width);
+        ui.set_max_width(width);
+        let response = ui.checkbox(checked, label);
+        changed = response.changed();
+        checkbox_rect = response.rect;
+        ui.weak(estimate);
+    });
+    if cell_response.clicked() {
+        *checked = !*checked;
+        changed = true;
     }
-    pub fn new_for(profile: crate::game_profile::Game, error: Option<String>) -> Self {
+    (changed, checkbox_rect)
+}
+
+impl Setup {
+    /// First-import setup for the active game: the full setup
+    /// screen form, as opposed to the Import Data tab, which only
+    /// manages or reimports parts of an existing dataset.
+    pub fn first_import(error: Option<String>) -> Self {
+        Self::first_import_for(crate::game_profile::active(), error)
+    }
+    /// First-import setup for one named game, independent of which
+    /// game is active.
+    pub fn first_import_for(profile: crate::game_profile::Game, error: Option<String>) -> Self {
         let (sender, receiver) = mpsc::sync_channel(256);
         let selection = saved_selection(profile);
         Self {
@@ -582,8 +623,14 @@ impl Setup {
         running: bool,
         error: Option<String>,
     ) -> Self {
-        let mut setup = Self::new_for(profile, error);
+        let mut setup = Self::first_import_for(profile, error);
         setup.running = running;
+        setup
+    }
+    #[cfg(test)]
+    pub(crate) fn test_queued_activity(profile: crate::game_profile::Game) -> Self {
+        let mut setup = Self::test_activity(profile, true, None);
+        setup.queued = true;
         setup
     }
     pub fn profile(&self) -> crate::game_profile::Game {
@@ -596,29 +643,29 @@ impl Setup {
         self.profile == crate::game_profile::Game::BelowZero
     }
     pub fn encyclopedia_import() -> Self {
-        let mut setup = Self::new(None);
+        let mut setup = Self::first_import(None);
         setup.mode = ImportMode::Encyclopedia;
         setup
     }
     pub fn crafting_import() -> Self {
-        let mut setup = Self::new(None);
+        let mut setup = Self::first_import(None);
         setup.mode = ImportMode::Crafting;
         setup
     }
     pub fn events_import() -> Self {
-        let mut setup = Self::new(None);
+        let mut setup = Self::first_import(None);
         setup.mode = ImportMode::Events;
         setup
     }
     pub fn section_import(key: String) -> Self {
-        let mut setup = Self::new(None);
+        let mut setup = Self::first_import(None);
         if key != "all" {
             setup.mode = ImportMode::Section(key);
         }
         setup
     }
     pub fn profile_import(request: crate::map_imports::Request) -> Self {
-        let mut setup = Self::new(None);
+        let mut setup = Self::first_import(None);
         setup.mode = ImportMode::Profile(request);
         setup
     }
@@ -691,12 +738,31 @@ impl Setup {
         if !crate::data_manager::part_available_for(self.profile, key) {
             return;
         }
+        // Whole row toggles, estimate and Failed Import text
+        // included; the checkbox sits on top with its own click.
+        let row_rect = egui::Rect::from_min_size(
+            ui.cursor().min,
+            egui::vec2(
+                ui.available_width().max(0.0),
+                crate::ui_polish::row_height(ui),
+            ),
+        );
+        let row_response = ui
+            .interact(
+                row_rect,
+                ui.id().with(("other-data-row", key)),
+                egui::Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
         ui.horizontal_wrapped(|ui| {
             let mut selected = self.setup_sections.contains(key);
-            if ui
+            let checkbox_changed = ui
                 .checkbox(&mut selected, crate::identifiers::id_label(label, key))
-                .changed()
-            {
+                .changed();
+            if row_response.clicked() {
+                selected = !selected;
+            }
+            if checkbox_changed || row_response.clicked() {
                 if selected {
                     self.setup_sections.insert(key.into());
                     if key == "field-guide" {
@@ -1141,7 +1207,7 @@ impl Setup {
         } else {
             String::new()
         };
-        format!("{status}, {} — {title}{eta}", self.profile.label())
+        format!("{status}, {} – {title}{eta}", self.profile.label())
     }
     /// Overall fraction from script telemetry, if any has arrived.
     pub(crate) fn overall_fraction(&self) -> Option<f32> {
@@ -1230,13 +1296,15 @@ impl Setup {
         let active: Vec<_> = steps.iter().filter(|(_, s, _)| s == "active").collect();
         let pending: Vec<_> = steps.iter().filter(|(_, s, _)| s == "pending").collect();
         if !done.is_empty() {
-            ui.collapsing(
-                format!(
+            crate::ui_polish::collapsing_header(
+                ui,
+                &format!(
                     "{} step{} complete",
                     done.len(),
                     if done.len() == 1 { "" } else { "s" }
                 ),
-                |ui| {
+            )
+            .show(ui, |ui| {
                     for (label, _, _) in &done {
                         ui.weak(label.as_str());
                     }
@@ -1256,7 +1324,7 @@ impl Setup {
             ui.colored_label(
                 crate::ui_polish::RED(),
                 format!(
-                    "Import stopped — {} step{} did not run.",
+                    "Import stopped – {} step{} did not run.",
                     pending.len(),
                     if pending.len() == 1 { "" } else { "s" }
                 ),
@@ -1346,7 +1414,7 @@ impl Setup {
                 if self.cancelling {
                     "Cancelling after the current tool step…"
                 } else if self.queued {
-                    "Queued — waiting for the current import."
+                    "Queued – waiting for the current import."
                 } else {
                     "Preparing local data. First import can take several minutes."
                 },
@@ -1546,8 +1614,8 @@ let below_zero = self.below_zero();
                             + ui.spacing().item_spacing.x * 2.0
                             <= available;
                         for (source, heading, description) in [
-                            ("mini2", "Mini2 — Scanner Mesh", "Lightweight scanner-room terrain. Considerably less detail than Full Mesh."),
-                            ("full", "Full Mesh — World Terrain", "Complete world terrain at the selected detail, including sub-metre options."),
+                            ("mini2", "Mini2 – Scanner Mesh", "Lightweight scanner-room terrain. Considerably less detail than Full Mesh."),
+                            ("full", "Full Mesh – World Terrain", "Complete world terrain at the selected detail, including sub-metre options."),
                         ] {
                             if source == "mini2" && !self.profile.capabilities().scanner_terrain { continue; }
                             ui.add_space(crate::ui_polish::SPACE_XS);
@@ -1600,26 +1668,22 @@ let below_zero = self.below_zero();
                                             egui::RichText::new(&display),
                                             &display,
                                         );
-                                        ui.allocate_ui_with_layout(
-                                            egui::vec2(mesh_width, ui.spacing().interact_size.y),
-                                            egui::Layout::left_to_right(egui::Align::Center),
-                                            |ui| {
-                                                changed |= ui.checkbox(&mut mesh, "Mesh").changed();
-                                                ui.weak(mesh_estimate);
-                                            },
-                                        );
-                                        ui.allocate_ui_with_layout(
-                                            egui::vec2(
-                                                texture_width,
-                                                ui.spacing().interact_size.y,
-                                            ),
-                                            egui::Layout::left_to_right(egui::Align::Center),
-                                            |ui| {
-                                                changed |=
-                                                    ui.checkbox(&mut textures, "Textures").changed();
-                                                ui.weak(texture_estimate);
-                                            },
-                                        );
+                                        changed |= map_checkbox_column(
+                                            ui,
+                                            mesh_width,
+                                            &mut mesh,
+                                            "Mesh",
+                                            mesh_estimate,
+                                        )
+                                        .0;
+                                        changed |= map_checkbox_column(
+                                            ui,
+                                            texture_width,
+                                            &mut textures,
+                                            "Textures",
+                                            texture_estimate,
+                                        )
+                                        .0;
                                     });
                                 } else {
                                     crate::ui_polish::list_label(
@@ -1628,14 +1692,22 @@ let below_zero = self.below_zero();
                                         egui::RichText::new(&display),
                                         &display,
                                     );
-                                    ui.horizontal_wrapped(|ui| {
-                                        changed |= ui.checkbox(&mut mesh, "Mesh").changed();
-                                        ui.weak(mesh_estimate);
-                                    });
-                                    ui.horizontal_wrapped(|ui| {
-                                        changed |= ui.checkbox(&mut textures, "Textures").changed();
-                                        ui.weak(texture_estimate);
-                                    });
+                                    changed |= map_checkbox_column(
+                                        ui,
+                                        available,
+                                        &mut mesh,
+                                        "Mesh",
+                                        mesh_estimate,
+                                    )
+                                    .0;
+                                    changed |= map_checkbox_column(
+                                        ui,
+                                        available,
+                                        &mut textures,
+                                        "Textures",
+                                        texture_estimate,
+                                    )
+                                    .0;
                                 }
                                 if changed {
                                     if mesh != mesh_before && !mesh {
@@ -1677,7 +1749,7 @@ let below_zero = self.below_zero();
                         } else {
                             format!("Unfinished ({unfinished_selected} selected)")
                         };
-                        egui::CollapsingHeader::new(unfinished_heading)
+                        crate::ui_polish::collapsing_header(ui, &unfinished_heading)
                             .id_salt("import-unfinished-other-data")
                             .default_open(unfinished_selected > 0)
                             .show(ui, |ui| {
@@ -1701,11 +1773,11 @@ let below_zero = self.below_zero();
                         crate::ui_polish::labelled_combo_box(
                             ui,
                             "Terrain import detail",
-                            match self.terrain_resolution { 4096 => "Ultra — 1 m", 2048 => "High — 2 m", _ => "Standard — 4 m" },
+                            match self.terrain_resolution { 4096 => "Ultra – 1 m", 2048 => "High – 2 m", _ => "Standard – 4 m" },
                             |ui| {
-                                ui.selectable_value(&mut self.terrain_resolution, 1024, "Standard — 1024 × 1024, 4 m");
-                                ui.selectable_value(&mut self.terrain_resolution, 2048, "High — 2048 × 2048, 2 m");
-                                ui.selectable_value(&mut self.terrain_resolution, 4096, "Ultra — 4096 × 4096, 1 m");
+                                ui.selectable_value(&mut self.terrain_resolution, 1024, "Standard – 1024 × 1024, 4 m");
+                                ui.selectable_value(&mut self.terrain_resolution, 2048, "High – 2048 × 2048, 2 m");
+                                ui.selectable_value(&mut self.terrain_resolution, 4096, "Ultra – 4096 × 4096, 1 m");
                             });
                         ui.weak("Grid detail controls map sampling; finer detail takes longer.");
                         } else {
@@ -1719,7 +1791,7 @@ let below_zero = self.below_zero();
                     ui.horizontal_wrapped(|ui| {
                     ui.checkbox(&mut self.download, "Download missing extraction tools and prepare a private Python environment");
                     });
-                    ui.collapsing("Tool Locations", |ui| {
+                    crate::ui_polish::collapsing_header(ui, "Tool Locations").show(ui, |ui| {
                         ui.label("Leave AssetStudio and .NET blank to use the private tools cache or an installed runtime.");
                         // Explicit measured label column, not a Grid:
                         // grid columns bootstrap from the previous
@@ -1821,6 +1893,66 @@ let below_zero = self.below_zero();
 mod tests {
     use super::*;
     #[test]
+    fn map_checkbox_columns_align_across_varying_estimates() {
+        let ctx = egui::Context::default();
+        let mut rows = Vec::new();
+        for _ in 0..3 {
+            rows.clear();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 300.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        for (mesh_estimate, texture_estimate) in [
+                            ("1min, 180-244MB", "1min, 25-33MB"),
+                            ("10-24min, 9.3-12.6GB", "3-6min, 983MB-1.3GB"),
+                        ] {
+                            let mut mesh = false;
+                            let mut textures = false;
+                            ui.horizontal(|ui| {
+                                crate::ui_polish::list_label(
+                                    ui,
+                                    180.0,
+                                    egui::RichText::new("Full Mesh – 1 m"),
+                                    "Full Mesh – 1 m",
+                                );
+                                let (_, mesh_rect) = map_checkbox_column(
+                                    ui,
+                                    260.0,
+                                    &mut mesh,
+                                    "Mesh",
+                                    mesh_estimate,
+                                );
+                                let (_, texture_rect) = map_checkbox_column(
+                                    ui,
+                                    260.0,
+                                    &mut textures,
+                                    "Textures",
+                                    texture_estimate,
+                                );
+                                rows.push((mesh_rect.left(), texture_rect.left()));
+                            });
+                        }
+                    });
+                },
+            );
+        }
+        assert_eq!(rows.len(), 2);
+        assert!(
+            (rows[0].0 - rows[1].0).abs() < 0.5,
+            "Mesh checkboxes misaligned: {rows:?}"
+        );
+        assert!(
+            (rows[0].1 - rows[1].1).abs() < 0.5,
+            "Textures checkboxes misaligned: {rows:?}"
+        );
+    }
+    #[test]
     fn terrain_detail_is_available_for_full_and_terrain_imports_only() {
         for (mode, visible, source_visible) in [
             (ImportMode::Full, false, false),
@@ -1838,7 +1970,7 @@ mod tests {
                 false,
             ),
         ] {
-            let mut setup = Setup::new(None);
+            let mut setup = Setup::first_import(None);
             setup.mode = mode;
             let ctx = egui::Context::default();
             let output = ctx.run(
@@ -1883,7 +2015,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        let mut setup = Setup::new(None);
+        let mut setup = Setup::first_import(None);
         let expected_defaults: std::collections::BTreeSet<_> = OTHER_DATA_OPTIONS
             .iter()
             .filter(|(_, _, default)| *default)
@@ -1945,7 +2077,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        let mut setup = Setup::new(None);
+        let mut setup = Setup::first_import(None);
         setup.mesh_depth = false;
         setup.mesh_depth_resolution = crate::mesh_depth::DEFAULT_RESOLUTION;
         setup.mesh_depth_memory_mb = crate::mesh_depth::DEFAULT_MEMORY_MB;
@@ -2022,8 +2154,8 @@ mod tests {
     }
     #[test]
     fn initial_checklist_mesh_texture_dependency_is_interactive() {
-        let mut setup = Setup::new(None);
-        // Seed the fresh-install selection explicitly: Setup::new
+        let mut setup = Setup::first_import(None);
+        // Seed the fresh-install selection explicitly: Setup::first_import
         // reads the saved selection from the real state folder, and
         // ambient state on the test machine must not decide this.
         setup.setup_maps = ["mini2-2m".into()].into_iter().collect();
@@ -2134,7 +2266,7 @@ mod tests {
     }
     #[test]
     fn setup_identity_is_independent_of_active_game() {
-        let setup = Setup::new_for(crate::game_profile::Game::BelowZero, None);
+        let setup = Setup::first_import_for(crate::game_profile::Game::BelowZero, None);
         assert_eq!(setup.profile(), crate::game_profile::Game::BelowZero);
         assert!(setup.below_zero());
         assert!(setup.label().contains("Below Zero"));
@@ -2146,7 +2278,7 @@ mod tests {
     }
     #[test]
     fn setup_progress_channel_is_bounded() {
-        let mut setup = Setup::new(None);
+        let mut setup = Setup::first_import(None);
         setup.running = true;
         for index in 0..300 {
             let _ = setup.sender.try_send(Message::Log(format!("line {index}")));
@@ -2161,7 +2293,7 @@ mod tests {
     #[test]
     fn setup_receives_progress_and_errors_without_loading_a_map() {
         let ctx = egui::Context::default();
-        let mut setup = Setup::new(None);
+        let mut setup = Setup::first_import(None);
         setup.running = true;
         setup
             .sender
@@ -2553,7 +2685,7 @@ mod progress_tests {
 
     #[test]
     fn import_view_groups_steps_and_log_fills_panel() {
-        let mut setup = Setup::new(None);
+        let mut setup = Setup::first_import(None);
         setup.running = true;
         setup.progress = f32::NAN;
         setup.scripts = Some(serde_json::json!({
@@ -2628,7 +2760,7 @@ mod progress_tests {
         // Photo regression: the animated overall bar painted its spinner
         // over "Preparing…" and the current-operation percentage sat on
         // the bar. Status text now lives outside the bars.
-        let mut setup = Setup::new(None);
+        let mut setup = Setup::first_import(None);
         setup.running = true;
         setup.progress = f32::NAN;
         setup.scripts = None;
@@ -2697,7 +2829,7 @@ mod progress_tests {
 
     #[test]
     fn forwarded_script_log_updates_overall_bar_without_visible_json() {
-        let mut setup = Setup::new(None);
+        let mut setup = Setup::first_import(None);
         setup.push(r#"{"event":"script-progress","script_index":2,"script_total":3,"script_progress":0.38}"#.into());
         assert!(setup.logs.is_empty());
         assert_eq!(setup.scripts.as_ref().unwrap()["script_total"], 3);
@@ -2802,7 +2934,7 @@ print(json.dumps({"event":"timing","message":"Total importer time: 12m 34s"}))
             std::env::temp_dir().join(format!("atlas-import-copy-test-{}.log", std::process::id()));
         let full: Vec<_> = (0..1500).map(|i| format!("[00:00:01] line {i}")).collect();
         std::fs::write(&path, full.join("\n")).unwrap();
-        let mut setup = Setup::new(None);
+        let mut setup = Setup::first_import(None);
         setup.log_file = path.clone();
         for line in &full {
             setup.push(line.clone());
@@ -2857,7 +2989,7 @@ print(json.dumps({"event":"timing","message":"Total importer time: 12m 34s"}))
 
     #[test]
     fn failed_import_marks_remaining_steps_as_not_run() {
-        let mut setup = Setup::new(None);
+        let mut setup = Setup::first_import(None);
         setup.running = false;
         setup.error = Some("same file".into());
         setup.scripts = Some(serde_json::json!({

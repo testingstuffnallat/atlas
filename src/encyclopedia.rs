@@ -698,7 +698,9 @@ fn dedupe_alias_details(entry: &mut Entry) {
     entry.details.sections.retain(|section| {
         let suffix = section
             .title
-            .split_once(" \u{2014} ")
+            // Accept titles imported before the en-dash label change.
+            .split_once(" – ")
+            .or_else(|| section.title.split_once(" \u{2014} "))
             .map(|(_, suffix)| suffix.to_owned())
             .unwrap_or_else(|| section.title.clone());
         let rows: Vec<_> = section
@@ -808,7 +810,11 @@ fn resource_components(entry: &Entry, tech: &str) -> bool {
         let Some(component) = section
             .title
             .strip_prefix(tech)
-            .and_then(|rest| rest.strip_prefix(" — "))
+            // Accept titles imported before the en-dash label change.
+            .and_then(|rest| {
+                rest.strip_prefix(" – ")
+                    .or_else(|| rest.strip_prefix(" — "))
+            })
             .and_then(|rest| rest.strip_suffix(" defaults"))
         else {
             continue;
@@ -912,75 +918,111 @@ fn load_entry_audio(root: &Path) -> HashMap<String, Vec<crate::audio::Track>> {
     result
 }
 
-/// Whether a loaded save shows this entry as obtained. The PDA
-/// encyclopedia dictionary is only one record of that: equipment
-/// entries are also acquired by unlocking the blueprint
-/// (`known_tech`), completing its scan (`scanned_tech`,
-/// `analyzed_tech`) or holding the item (`inventory_items`), and
-/// the save may key the entry by a bare name where the import
-/// carries a path-qualified id, or by an alias TechType. All of
-/// those count, matched case-insensitively, so an acquired Laser
-/// Cutter does not read "Not obtained" because only one of the
-/// save's records was checked.
-fn entry_obtained(save: &serde_json::Value, entry: &Entry) -> bool {
-    let mut keys: Vec<&str> = vec![entry.id.as_str()];
-    if let Some(tech) = entry.id.strip_prefix("tech:") {
-        keys.push(tech);
-    }
-    keys.extend(entry.details.techtypes.iter().map(String::as_str));
-    fn last_segment(value: &str) -> &str {
-        value.rsplit('/').next().unwrap_or(value)
-    }
-    let key_matches = |value: &str| {
-        keys.iter().any(|key| {
-            key.eq_ignore_ascii_case(value)
-                || last_segment(key).eq_ignore_ascii_case(last_segment(value))
-        })
-    };
-    if save["encyclopedia"]
-        .as_array()
-        .is_some_and(|values| values.iter().filter_map(|v| v.as_str()).any(key_matches))
-    {
-        return true;
-    }
-    let tech_ids: Vec<u64> = keys
-        .iter()
-        .filter_map(|key| crate::identifiers::tech_id(key))
-        .collect();
-    if !tech_ids.is_empty()
-        && ["known_tech", "scanned_tech", "analyzed_tech"]
+/// Save records that prove a PDA entry was obtained, built once
+/// so list screens can check every row with set lookups instead
+/// of rescanning the save arrays per row. Shared by Encyclopedia
+/// and Completion so both screens agree on what "obtained" means.
+pub(crate) struct SaveEntryRecords {
+    encyclopedia: HashSet<String>,
+    encyclopedia_last_segments: HashSet<String>,
+    tech_ids: HashSet<u64>,
+    inventory_techs: HashSet<String>,
+    inventory_names: HashSet<String>,
+}
+impl SaveEntryRecords {
+    pub(crate) fn build(save: &serde_json::Value) -> Self {
+        fn last_segment(value: &str) -> &str {
+            value.rsplit('/').next().unwrap_or(value)
+        }
+        let encyclopedia: HashSet<String> = save["encyclopedia"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+            .map(str::to_lowercase)
+            .collect();
+        let encyclopedia_last_segments = encyclopedia
             .iter()
-            .any(|field| {
-                save[field].as_array().is_some_and(|values| {
-                    values
-                        .iter()
-                        .filter_map(|v| v.as_u64())
-                        .any(|id| tech_ids.contains(&id))
-                })
+            .map(|value| last_segment(value).to_owned())
+            .collect();
+        let tech_ids = ["known_tech", "scanned_tech", "analyzed_tech"]
+            .iter()
+            .flat_map(|field| {
+                save[field]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_u64())
             })
-    {
-        return true;
+            .collect();
+        let inventory_techs = save["inventory_items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["tech"].as_str())
+            .map(str::to_lowercase)
+            .collect();
+        let inventory_names = save["inventories"]
+            .as_object()
+            .into_iter()
+            .flat_map(|inventories| inventories.values())
+            .flat_map(|items| items.as_array().into_iter().flatten())
+            .filter_map(|v| v.as_str())
+            .map(str::to_lowercase)
+            .collect();
+        Self {
+            encyclopedia,
+            encyclopedia_last_segments,
+            tech_ids,
+            inventory_techs,
+            inventory_names,
+        }
     }
-    if save["inventory_items"].as_array().is_some_and(|items| {
-        items.iter().any(|item| {
-            item["tech"]
-                .as_str()
-                .is_some_and(|tech| keys.iter().any(|key| key.eq_ignore_ascii_case(tech)))
-        })
-    }) {
-        return true;
+    /// Whether these records show the entry as obtained. The PDA
+    /// encyclopedia dictionary is only one record of that:
+    /// equipment entries are also acquired by unlocking the
+    /// blueprint (`known_tech`), completing its scan
+    /// (`scanned_tech`, `analyzed_tech`) or holding the item
+    /// (`inventory_items`), and the save may key the entry by a
+    /// bare name where the import carries a path-qualified id, or
+    /// by an alias TechType. All of those count, matched
+    /// case-insensitively, so an acquired Laser Cutter does not
+    /// read "Not obtained" because only one of the save's records
+    /// was checked. Equipment and pending items are listed by
+    /// localized name, matched against the entry title.
+    pub(crate) fn obtained(&self, id: &str, title: &str, techtypes: &[String]) -> bool {
+        let mut keys: Vec<&str> = vec![id];
+        if let Some(tech) = id.strip_prefix("tech:") {
+            keys.push(tech);
+        }
+        keys.extend(techtypes.iter().map(String::as_str));
+        if keys.iter().any(|key| {
+            let lower = key.to_lowercase();
+            self.encyclopedia.contains(&lower)
+                || self
+                    .encyclopedia_last_segments
+                    .contains(lower.rsplit('/').next().unwrap_or(&lower))
+        }) {
+            return true;
+        }
+        if keys
+            .iter()
+            .filter_map(|key| crate::identifiers::tech_id(key))
+            .any(|tech_id| self.tech_ids.contains(&tech_id))
+        {
+            return true;
+        }
+        if keys
+            .iter()
+            .any(|key| self.inventory_techs.contains(&key.to_lowercase()))
+        {
+            return true;
+        }
+        self.inventory_names.contains(&title.to_lowercase())
     }
-    // Equipment and pending items are listed by localized name.
-    save["inventories"].as_object().is_some_and(|inventories| {
-        inventories.values().any(|items| {
-            items.as_array().is_some_and(|items| {
-                items
-                    .iter()
-                    .filter_map(|v| v.as_str())
-                    .any(|name| name.eq_ignore_ascii_case(&entry.title))
-            })
-        })
-    })
+}
+fn entry_obtained(save: &serde_json::Value, entry: &Entry) -> bool {
+    SaveEntryRecords::build(save).obtained(&entry.id, &entry.title, &entry.details.techtypes)
 }
 
 fn entry_label(entry: &Entry) -> String {
@@ -1983,7 +2025,7 @@ mod tests {
             value.details.sections = components
                 .iter()
                 .map(|component| DetailSection {
-                    title: format!("{tech} — {component} defaults"),
+                    title: format!("{tech} – {component} defaults"),
                     rows: vec![],
                     notes: vec![],
                     source: None,
@@ -2132,7 +2174,7 @@ mod tests {
             },
         ];
         let section = |tech: &str, health: &str| DetailSection {
-            title: format!("{tech} \u{2014} item statistics"),
+            title: format!("{tech} – item statistics"),
             rows: vec![DetailRow {
                 label: "Health".into(),
                 value: health.into(),
@@ -2201,6 +2243,10 @@ mod tests {
         ));
         assert!(entry_obtained(
             &serde_json::json!({"scanned_tech": [424242]}),
+            &value
+        ));
+        assert!(entry_obtained(
+            &serde_json::json!({"analyzed_tech": [424242]}),
             &value
         ));
         assert!(entry_obtained(

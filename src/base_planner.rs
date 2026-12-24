@@ -103,7 +103,7 @@ struct DerivedCache {
     group_key: Option<u64>,
     summary_key: Option<(u64, u64, u32, u32)>,
     curves_key: Option<(u64, u64, u32, u32, u64)>,
-    /// (selection hash, recoloured instances) — Arc so a frame with an
+    /// (selection hash, recoloured instances) – Arc so a frame with an
     /// unchanged selection clones a pointer, not every Instance/String.
     instances: Option<(u64, Arc<[Instance]>)>,
     groups: Option<Vec<(u64, Vec<u64>)>>,
@@ -318,9 +318,7 @@ impl Planner {
             && ui.is_rect_visible(rect)
             && let Some(texture) = self.icons.get(ui.ctx(), &self.root, &piece.icon, 0)
         {
-            egui::Image::new(&texture)
-                .fit_to_exact_size(size)
-                .paint_at(ui, rect);
+            crate::ui_polish::paint_icon_aspect(ui, &texture, rect);
         }
     }
     fn compact_cost(&self, piece: &Piece) -> String {
@@ -355,11 +353,22 @@ impl Planner {
         let active = self.selected_piece.as_deref() == Some(piece.key());
         // Tightest spacing token, matching other list rows: the
         // catalogue/interior rows carry icon + two text lines already.
-        crate::ui_polish::selectable_frame(
+        // The whole row selects, not just the name; the interior
+        // Add button inside keeps its own click.
+        let estimated_height = crate::ui_polish::ICON_SM
+            + crate::ui_polish::SPACE_XS * 2.0
+            + if interior {
+                ui.spacing().interact_size.y + ui.spacing().item_spacing.y
+            } else {
+                0.0
+            };
+        let (_, row_response) = crate::ui_polish::selectable_frame_clickable(
             ui,
+            ("base-piece-row", index, interior),
             active,
             Color32::TRANSPARENT,
             crate::ui_polish::SPACE_XS,
+            estimated_height,
             |ui| {
                 ui.horizontal(|ui| {
                     self.icon(ui, &piece);
@@ -367,16 +376,11 @@ impl Planner {
                         let integrity =
                             crate::base_planner_energy::piece_integrity(&self.data.rules, &piece);
                         ui.horizontal_wrapped(|ui| {
-                            if ui.selectable_label(active, piece.display_label()).clicked() {
-                                if self.selected_piece.as_deref() != Some(piece.key()) {
-                                    self.auto_slot = true;
-                                    self.slot = 0;
-                                }
-                                self.selected_piece = Some(piece.key().into());
-                                self.yaw %= rules::rotation_count(&piece).max(1);
-                                self.inspect = false;
-                                self.message = None;
-                            }
+                            ui.label(if active {
+                                RichText::new(piece.display_label()).strong()
+                            } else {
+                                RichText::new(piece.display_label())
+                            });
                             if integrity != 0. {
                                 // Button-like value box beside the
                                 // name: green for positive, red for
@@ -388,7 +392,7 @@ impl Planner {
                                 };
                                 egui::Frame::new()
                                     .fill(color.gamma_multiply(0.14))
-                                    .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.55)))
+                                    .stroke(egui::Stroke::new(1.0_f32, color.gamma_multiply(0.55)))
                                     .corner_radius(crate::ui_polish::CONTROL_RADIUS)
                                     .inner_margin(egui::Margin::symmetric(7, 2))
                                     .show(ui, |ui| {
@@ -436,6 +440,16 @@ impl Planner {
                 }
             },
         );
+        if row_response.clicked() {
+            if self.selected_piece.as_deref() != Some(piece.key()) {
+                self.auto_slot = true;
+                self.slot = 0;
+            }
+            self.selected_piece = Some(piece.key().into());
+            self.yaw %= rules::rotation_count(&piece).max(1);
+            self.inspect = false;
+            self.message = None;
+        }
     }
     fn categories(&mut self, ui: &mut egui::Ui, branch: &Branch, path: &str, interior: bool) {
         // Open-set model: a catalog search forces groups open without
@@ -647,6 +661,23 @@ impl Planner {
             }
         }
         serde_json::to_value(plan).map_err(|e| e.to_string())
+    }
+    /// Adopt a scored site's depth and daylight factor without
+    /// touching placed pieces. Plans carry no world location, so
+    /// this is the whole handoff; it is one undoable edit.
+    pub fn open_at_site(&mut self, depth: f32, daylight: Option<f32>) {
+        self.ensure_loaded();
+        let before = self.plan.clone();
+        if depth.is_finite() {
+            self.plan.depth = depth.clamp(0., 2000.);
+        }
+        if let Some(daylight) = daylight.filter(|v| v.is_finite()) {
+            self.plan.daylight = daylight.clamp(0., 1.);
+        }
+        if self.plan.depth != before.depth || self.plan.daylight != before.daylight {
+            self.dirty = true;
+            self.record_edit(before);
+        }
     }
     pub fn load_shared(&mut self, value: serde_json::Value, replace: bool) -> Result<(), String> {
         self.ensure_loaded();
@@ -1106,8 +1137,7 @@ impl Planner {
             },
         );
         let text = if checked { text.strikethrough() } else { text };
-        if ui
-            .checkbox(&mut checked, text)
+        if crate::ui_polish::checkbox_row(ui, &mut checked, text)
             .on_hover_text(crate::format::checkoff_hover(
                 explicit,
                 total > 0 && remaining == 0,
@@ -1205,7 +1235,7 @@ impl Planner {
                     label(self.slot)
                 },
                 |ui| {
-                    ui.selectable_value(&mut self.auto_slot, true, "Automatic — first available");
+                    ui.selectable_value(&mut self.auto_slot, true, "Automatic – first available");
                     for slot in 0..count {
                         let allowed = component.as_ref().map(|p| {
                             rules::interior_allowed(

@@ -312,6 +312,27 @@ pub const ICON_SM: f32 = 36.;
 pub const ICON_MD: f32 = 42.;
 pub const ICON_LG: f32 = 48.;
 
+/// Largest rect with `source` aspect ratio centred inside `box_rect`.
+/// Icons occupy an equal-size slot in every row, but the texture
+/// itself is never stretched to fill it: a wide knife stays wide
+/// and thin rather than rendering thicker than its source.
+pub fn aspect_fit_rect(source: egui::Vec2, box_rect: egui::Rect) -> egui::Rect {
+    if source.x <= 0. || source.y <= 0. || box_rect.width() <= 0. || box_rect.height() <= 0. {
+        return box_rect;
+    }
+    let scale = (box_rect.width() / source.x).min(box_rect.height() / source.y);
+    egui::Rect::from_center_size(box_rect.center(), source * scale)
+}
+
+/// Paint a texture preserving its source aspect ratio, centred in
+/// the equal-size icon slot `rect`.
+pub fn paint_icon_aspect(ui: &egui::Ui, texture: &egui::TextureHandle, rect: egui::Rect) {
+    let fitted = aspect_fit_rect(texture.size_vec2(), rect);
+    egui::Image::new(texture)
+        .fit_to_exact_size(fitted.size())
+        .paint_at(ui, fitted);
+}
+
 /// Progress-bar heights: inline meter, standard row, headline bar.
 pub const BAR_HEIGHT_SM: f32 = 8.;
 pub const BAR_HEIGHT: f32 = 14.;
@@ -447,6 +468,29 @@ pub fn row_height(ui: &egui::Ui) -> f32 {
         * list_entry_scale()
 }
 
+/// Checklist row: the whole row toggles, not just the checkbox and
+/// its label. The click sense sits behind the checkbox, which
+/// keeps its own click and hover text.
+pub fn checkbox_row(
+    ui: &mut egui::Ui,
+    checked: &mut bool,
+    text: impl Into<egui::WidgetText>,
+) -> egui::Response {
+    let rect = egui::Rect::from_min_size(
+        ui.cursor().min,
+        egui::vec2(ui.available_width().max(0.0), row_height(ui)),
+    );
+    let row_response = ui
+        .interact(rect, ui.next_auto_id(), egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let mut response = ui.checkbox(checked, text);
+    if row_response.clicked() {
+        *checked = !*checked;
+        response.changed = true;
+    }
+    response
+}
+
 /// Text size the `scaled_height` call-site constants were designed at.
 /// This is deliberately NOT the app's default text size (18pt, see
 /// app.rs): heights therefore scale by 18/14 at the default setting.
@@ -518,7 +562,7 @@ pub fn left_label(ui: &mut egui::Ui, width: f32, text: RichText) -> egui::Respon
 
 /// Measured width of a button showing `text` (never wraps).
 ///
-/// Buttons render their label in `TextStyle::Button` — including
+/// Buttons render their label in `TextStyle::Button` – including
 /// `.small()` buttons, where egui only drops the vertical padding
 /// and minimum height, not the font size. Measuring any other style
 /// (Body, or Small for small buttons) under-measures whenever the
@@ -1422,48 +1466,78 @@ pub fn search_keyboard(ctx: &egui::Context, search: &mut String, response: &egui
     }
 }
 
-/// Expand all / Collapse all row for screens with three or more groups.
-/// Sets `open` to `Some(true/false)` for one frame; the caller passes it
-/// to its sections and resets it to `None` afterwards so individual
-/// headers stay user-controlled.
+/// Normal height for a category/group header at `width`: the shared
+/// one-line row height, growing only when the title itself wraps.
+/// Category headers must never inherit the taller item-card height
+/// of the rows below them.
+pub fn group_header_height(ui: &egui::Ui, title: &str, count: usize, width: f32) -> f32 {
+    let count_width = text_width(ui, &format!("({count})"));
+    let title_width = (width - 14.0 - count_width - ui.spacing().item_spacing.x * 2.0).max(24.0);
+    list_label_height(ui, RichText::new(title).strong(), title_width)
+}
+
 /// Clickable group header for virtualised lists, where a real
-/// CollapsingHeader cannot own the rows below it. Returns true when
-/// clicked; the caller owns the open/closed state.
+/// CollapsingHeader cannot own the rows below it. The whole row
+/// width is clickable, not just the triangle and title. Returns
+/// true when clicked; the caller owns the open/closed state.
 pub fn group_header_row(ui: &mut egui::Ui, title: &str, count: usize, open: bool) -> bool {
-    let response = ui
-        .horizontal_centered(|ui| {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-            let centre = rect.center();
-            let points = if open {
-                vec![
-                    centre + egui::vec2(-5.0, -3.0),
-                    centre + egui::vec2(5.0, -3.0),
-                    centre + egui::vec2(0.0, 4.0),
-                ]
-            } else {
-                vec![
-                    centre + egui::vec2(-3.0, -5.0),
-                    centre + egui::vec2(-3.0, 5.0),
-                    centre + egui::vec2(4.0, 0.0),
-                ]
-            };
-            ui.painter().add(egui::Shape::convex_polygon(
-                points,
-                MUTED(),
-                egui::Stroke::NONE,
-            ));
-            ui.strong(title);
-            ui.weak(format!("({count})"));
+    let width = ui.available_width().max(0.0);
+    // Virtualised callers reserve the declared row height around
+    // this; never claim more than that, and never claim the whole
+    // remaining panel height in a plain layout.
+    let height = group_header_height(ui, title, count, width).min(ui.available_height().max(0.0));
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    let (icon_rect, _) = child.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+    let centre = icon_rect.center();
+    let points = if open {
+        vec![
+            centre + egui::vec2(-5.0, -3.0),
+            centre + egui::vec2(5.0, -3.0),
+            centre + egui::vec2(0.0, 4.0),
+        ]
+    } else {
+        vec![
+            centre + egui::vec2(-3.0, -5.0),
+            centre + egui::vec2(-3.0, 5.0),
+            centre + egui::vec2(4.0, 0.0),
+        ]
+    };
+    child.painter().add(egui::Shape::convex_polygon(
+        points,
+        MUTED(),
+        egui::Stroke::NONE,
+    ));
+    let title_width =
+        (width - 14.0 - text_width(ui, &format!("({count})")) - ui.spacing().item_spacing.x * 2.0)
+            .max(24.0);
+    child.add_sized(
+        [title_width, height],
+        egui::Label::new(wrapped_list_text(
+            ui,
+            RichText::new(title).strong(),
+            title_width,
+            egui::TextStyle::Body,
+        ))
+        .wrap_mode(if list_entry_wrap() {
+            egui::TextWrapMode::Extend
+        } else {
+            egui::TextWrapMode::Truncate
         })
-        .response;
-    let response = ui.interact(
-        response.rect,
+        .halign(egui::Align::Min),
+    );
+    child.weak(format!("({count})"));
+    ui.interact(
+        rect,
         ui.id().with(("group-header", title)),
         egui::Sense::click(),
-    );
-    response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    .clicked()
 }
 
 /// A row of buttons or selectable mode labels that stacks whole
@@ -1684,7 +1758,7 @@ pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
 /// hint in `MUTED`. Callers pass the hint text unchanged ("Search X…").
 ///
 /// This is a screen's primary search: it subsumes the interaction
-/// rules — a clear (x) button while it has text, Ctrl/Cmd+F to focus
+/// rules – a clear (x) button while it has text, Ctrl/Cmd+F to focus
 /// and Escape to clear while focused (`search_keyboard`). Match counts
 /// stay at the call site, which owns the countable list, and queries
 /// are matched through `normalised_query` (trimmed, lowercased).
@@ -1767,7 +1841,18 @@ pub fn selectable_frame<R>(
     margin: f32,
     content: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
-    egui::Frame::new()
+    selectable_frame_response(ui, selected, unselected_fill, margin, content).0
+}
+
+/// `selectable_frame` plus the frame's own response/rect.
+pub fn selectable_frame_response<R>(
+    ui: &mut egui::Ui,
+    selected: bool,
+    unselected_fill: Color32,
+    margin: f32,
+    content: impl FnOnce(&mut egui::Ui) -> R,
+) -> (R, egui::Response) {
+    let response = egui::Frame::new()
         .fill(if selected {
             SELECTED_FILL()
         } else {
@@ -1775,8 +1860,53 @@ pub fn selectable_frame<R>(
         })
         .inner_margin(margin)
         .corner_radius(ROW_RADIUS)
-        .show(ui, content)
-        .inner
+        .show(ui, content);
+    (response.inner, response.response)
+}
+
+/// A selectable frame whose whole row is clickable: icon, text,
+/// badges and padding, not just a name label. The click sense is
+/// registered behind the contents, so buttons, drag values and
+/// hover text inside the row keep working. The frame height is
+/// only known after layout, so the click rect uses the height
+/// measured last frame (the caller's estimate on the first frame).
+#[allow(clippy::too_many_arguments)]
+pub fn selectable_frame_clickable<R>(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    selected: bool,
+    unselected_fill: Color32,
+    margin: f32,
+    estimated_height: f32,
+    content: impl FnOnce(&mut egui::Ui) -> R,
+) -> (R, egui::Response) {
+    let id = ui.id().with(id);
+    let height_id = id.with("whole-row-height");
+    let height = ui
+        .ctx()
+        .data_mut(|data| data.get_temp::<f32>(height_id))
+        .filter(|height| height.is_finite() && *height > 0.0)
+        .unwrap_or(estimated_height);
+    let rect = egui::Rect::from_min_size(
+        ui.cursor().min,
+        egui::vec2(ui.available_width().max(0.0), height),
+    );
+    let response = ui
+        .interact(rect, id, egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let (inner, frame_response) =
+        selectable_frame_response(ui, selected, unselected_fill, margin, content);
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(height_id, frame_response.rect.height()));
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            frame_response.rect,
+            ROW_RADIUS,
+            egui::Stroke::new(1_f32, ACCENT()),
+            egui::StrokeKind::Inside,
+        );
+    }
+    (inner, response)
 }
 
 // ------------------------------------------------------------------- stat
@@ -2516,19 +2646,156 @@ pub fn section_heading(ui: &egui::Ui, title: &str) -> String {
     truncate_to_width(ui.painter(), title, &font, max_width)
 }
 
+/// Atlas collapsing header: same state, animation and indented
+/// body as egui's, but the header always takes the full row width
+/// at the shared normal row height. Egui's own header only
+/// allocates icon-plus-title width, so clicking the empty right
+/// side of a category row did nothing.
+pub struct CollapsingHeader {
+    title: egui::WidgetText,
+    id_salt: egui::Id,
+    default_open: bool,
+    open: Option<bool>,
+    enabled: bool,
+}
+
+/// Response from [`CollapsingHeader::show`], mirroring egui's.
+pub struct CollapsingResponse<R> {
+    pub header_response: egui::Response,
+    pub body_response: Option<egui::Response>,
+    pub body_returned: Option<R>,
+    pub openness: f32,
+}
+
+impl CollapsingHeader {
+    fn new(title: impl Into<egui::WidgetText>) -> Self {
+        let title = title.into();
+        let id_salt = egui::Id::new(title.text());
+        Self {
+            title,
+            id_salt,
+            default_open: false,
+            open: None,
+            enabled: true,
+        }
+    }
+
+    pub fn default_open(mut self, open: bool) -> Self {
+        self.default_open = open;
+        self
+    }
+
+    pub fn open(mut self, open: Option<bool>) -> Self {
+        self.open = open;
+        self
+    }
+
+    pub fn id_salt(mut self, id_salt: impl std::hash::Hash) -> Self {
+        self.id_salt = egui::Id::new(id_salt);
+        self
+    }
+
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    pub fn show<R>(
+        self,
+        ui: &mut egui::Ui,
+        add_body: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> CollapsingResponse<R> {
+        ui.vertical(|ui| {
+            if !self.enabled {
+                ui.disable();
+            }
+            let id = ui.make_persistent_id(self.id_salt);
+            let width = ui.available_width().max(0.0);
+            let height = row_height(ui);
+            let (rect, mut header_response) =
+                ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+            let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+                ui.ctx(),
+                id,
+                self.default_open,
+            );
+            if let Some(open) = self.open {
+                if open != state.is_open() {
+                    state.toggle(ui);
+                    header_response.mark_changed();
+                }
+            } else if header_response.clicked() {
+                state.toggle(ui);
+                header_response.mark_changed();
+            }
+            let openness = state.openness(ui.ctx());
+            if ui.is_rect_visible(rect) {
+                let visuals = ui.style().interact(&header_response);
+                if header_response.hovered() || header_response.has_focus() {
+                    ui.painter().rect(
+                        rect,
+                        ROW_RADIUS,
+                        WIDGET_HOVER_FILL(),
+                        if header_response.has_focus() {
+                            egui::Stroke::new(1_f32, ACCENT())
+                        } else {
+                            egui::Stroke::NONE
+                        },
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                let icon_rect = egui::Rect::from_center_size(
+                    egui::pos2(rect.left() + ui.spacing().indent / 2.0, rect.center().y),
+                    egui::vec2(ui.spacing().icon_width, ui.spacing().icon_width),
+                );
+                let icon_response = header_response.clone().with_new_rect(icon_rect);
+                egui::collapsing_header::paint_default_icon(ui, openness, &icon_response);
+                let text_pos = egui::pos2(rect.left() + ui.spacing().indent, rect.top());
+                let galley = self.title.clone().into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Extend),
+                    (rect.right() - text_pos.x).max(1.0),
+                    egui::TextStyle::Button,
+                );
+                let text_pos = egui::pos2(text_pos.x, rect.center().y - galley.size().y / 2.0);
+                ui.painter().galley(text_pos, galley, visuals.text_color());
+            }
+            header_response.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::CollapsingHeader,
+                    ui.is_enabled(),
+                    self.title.text(),
+                )
+            });
+            let header_response = header_response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            match state.show_body_indented(&header_response, ui, add_body) {
+                Some(body) => CollapsingResponse {
+                    header_response,
+                    body_response: Some(body.response),
+                    body_returned: Some(body.inner),
+                    openness,
+                },
+                None => CollapsingResponse {
+                    header_response,
+                    body_response: None,
+                    body_returned: None,
+                    openness,
+                },
+            }
+        })
+        .inner
+    }
+}
+
 /// Collapsing header with its title truncated to the panel, for
 /// tree/category headers that are not full sections.
-pub fn collapsing_header(ui: &egui::Ui, title: &str) -> egui::CollapsingHeader {
-    egui::CollapsingHeader::new(section_heading(ui, title))
+pub fn collapsing_header(ui: &egui::Ui, title: &str) -> CollapsingHeader {
+    CollapsingHeader::new(section_heading(ui, title))
 }
 
 /// `collapsing_header` with a coloured title.
-pub fn collapsing_header_rich(
-    ui: &egui::Ui,
-    title: &str,
-    color: Color32,
-) -> egui::CollapsingHeader {
-    egui::CollapsingHeader::new(RichText::new(section_heading(ui, title)).color(color))
+pub fn collapsing_header_rich(ui: &egui::Ui, title: &str, color: Color32) -> CollapsingHeader {
+    CollapsingHeader::new(RichText::new(section_heading(ui, title)).color(color))
 }
 
 /// Plain collapsing section for navigation groups and settings
@@ -2546,7 +2813,7 @@ pub fn collapsing_section_state<R>(
 ) -> (Option<R>, bool) {
     let mut result = None;
     let heading = section_heading(ui, title);
-    let response = egui::CollapsingHeader::new(heading)
+    let response = CollapsingHeader::new(heading)
         .id_salt(("resizable-section", id))
         .default_open(default_open)
         .open(open)
@@ -2663,13 +2930,13 @@ pub fn resizable_section_enabled<R>(
     let mut body_height =
         user_height.unwrap_or_else(|| default_height.clamp(min_height, MAX_SECTION_HEIGHT));
     let full_heading = match hint {
-        Some(hint) if !enabled => format!("{title} — {hint}"),
+        Some(hint) if !enabled => format!("{title} – {hint}"),
         _ => title.to_owned(),
     };
     let heading = section_heading(ui, &full_heading);
     let response = ui
         .add_enabled_ui(enabled, |ui| {
-            egui::CollapsingHeader::new(heading)
+            CollapsingHeader::new(heading)
                 .id_salt(("resizable-section", id))
                 .default_open(default_open && enabled)
                 .open(if enabled { open } else { Some(false) })
@@ -2837,6 +3104,124 @@ mod tests {
     }
 
     #[test]
+    fn category_headers_are_normal_height_and_click_at_far_right() {
+        // Garden/Food category rows once reused the tall item-card
+        // height and only the title text was clickable.
+        let ctx = egui::Context::default();
+        crate::apply_atlas_theme(&ctx, 18.0);
+        let mut group_clicked = false;
+        let mut collapsing_open = false;
+        let mut checked = false;
+        let mut heights = (0.0, 0.0, 0.0);
+        let mut widths = (0.0, 0.0);
+        let mut spacing = 0.0;
+        let frame = |ctx: &egui::Context,
+                     events: Vec<egui::Event>,
+                     group_clicked: &mut bool,
+                     collapsing_open: &mut bool,
+                     checked: &mut bool,
+                     heights: &mut (f32, f32, f32),
+                     widths: &mut (f32, f32),
+                     spacing: &mut f32| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(400.0, 300.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            ui.set_width(400.0);
+                            heights.0 = group_header_height(ui, "Resource", 12, 400.0);
+                            heights.1 = row_height(ui);
+                            *spacing = ui.spacing().item_spacing.y;
+                            let before = ui.cursor().top();
+                            if group_header_row(ui, "Resource", 12, true) {
+                                *group_clicked = true;
+                            }
+                            heights.2 = ui.cursor().top() - before - ui.spacing().item_spacing.y;
+                            widths.0 = ui.available_width();
+                            let header = collapsing_header(ui, "Edible")
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    ui.label("body");
+                                });
+                            *collapsing_open = header.body_response.is_some();
+                            widths.1 = header.header_response.rect.width();
+                            checkbox_row(ui, checked, "Decorative");
+                        });
+                },
+            );
+        };
+        frame(
+            &ctx,
+            Vec::new(),
+            &mut group_clicked,
+            &mut collapsing_open,
+            &mut checked,
+            &mut heights,
+            &mut widths,
+            &mut spacing,
+        );
+        assert!(
+            (heights.0 - heights.1).abs() < 0.5,
+            "group header height {} != normal row {}",
+            heights.0,
+            heights.1
+        );
+        assert!(
+            (heights.2 - heights.1).abs() < 0.5,
+            "group header row height {} != normal row {}",
+            heights.2,
+            heights.1
+        );
+        assert!(
+            (widths.1 - 400.0).abs() < 0.5,
+            "collapsing header width {} != panel 400",
+            widths.1
+        );
+        assert!(!collapsing_open);
+        // Click the far right of each row, past title and count.
+        // Checkbox before the collapsing header: opening it inserts
+        // the body and shifts the checkbox row down.
+        for y in [
+            heights.1 / 2.0,
+            (heights.1 + spacing) * 2.0 + heights.1 / 2.0,
+            heights.1 + spacing + heights.1 / 2.0,
+        ] {
+            let pos = egui::pos2(392.0, y);
+            for pressed in [true, false] {
+                frame(
+                    &ctx,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::default(),
+                        },
+                    ],
+                    &mut group_clicked,
+                    &mut collapsing_open,
+                    &mut checked,
+                    &mut heights,
+                    &mut widths,
+                    &mut spacing,
+                );
+            }
+        }
+        assert!(group_clicked, "group header far-right click missed");
+        assert!(collapsing_open, "collapsing header far-right click missed");
+        assert!(checked, "checkbox row far-right click missed");
+    }
+
+    #[test]
     fn map_bottom_bar_is_one_row_with_centred_counter() {
         for width in [900.0, 460.0] {
             let ctx = egui::Context::default();
@@ -2859,8 +3244,8 @@ mod tests {
                             let before = ui.cursor().top();
                             map_bottom_bar(
                                 ui,
-                                "1,234 Placed — 5,678 Slots — 90 Drawn",
-                                "1,234 Placed — 5,678 Slots — 90 Drawn",
+                                "1,234 Placed – 5,678 Slots – 90 Drawn",
+                                "1,234 Placed – 5,678 Slots – 90 Drawn",
                                 true,
                             );
                             bar_height = ui.cursor().top() - before - ui.spacing().item_spacing.y;
@@ -2888,7 +3273,7 @@ mod tests {
                     .unwrap_or_else(|| panic!("missing {label} at width {width}"))
             };
             let fit = centre("Fit Map");
-            let counter = centre("1,234 Placed — 5,678 Slots — 90 Drawn");
+            let counter = centre("1,234 Placed – 5,678 Slots – 90 Drawn");
             let export = centre("Export Map PNG");
             assert!(fit.x < width * 0.25, "Fit Map not left at {width}: {fit:?}");
             assert!(
@@ -2979,6 +3364,21 @@ mod tests {
         for size in labels {
             assert!(size.x > 110. && size.y < 30., "label wrapped: {size:?}");
         }
+    }
+
+    #[test]
+    fn aspect_fit_preserves_source_ratio_inside_equal_slot() {
+        let slot = egui::Rect::from_min_size(egui::pos2(10., 20.), egui::vec2(36., 36.));
+        // Wide, thin source (knife-like): full slot width, thin height, centred.
+        let wide = aspect_fit_rect(egui::vec2(128., 32.), slot);
+        assert_eq!(wide.size(), egui::vec2(36., 9.));
+        assert_eq!(wide.center(), slot.center());
+        // Tall source: full slot height, narrow width.
+        let tall = aspect_fit_rect(egui::vec2(32., 128.), slot);
+        assert_eq!(tall.size(), egui::vec2(9., 36.));
+        assert_eq!(tall.center(), slot.center());
+        // Square source fills the slot exactly.
+        assert_eq!(aspect_fit_rect(egui::vec2(64., 64.), slot), slot);
     }
 
     #[test]

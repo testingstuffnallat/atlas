@@ -220,9 +220,9 @@ pub fn switch_ui(
                 response.on_hover_text(if busy {
                     "Wait for imports and exports to finish before switching games.".to_owned()
                 } else if not_imported && !selected {
-                    format!("{} \u{2014} not imported, click to import", game.label())
+                    format!("{} – not imported, click to import", game.label())
                 } else if not_imported {
-                    format!("{} \u{2014} not imported", game.label())
+                    format!("{} – not imported", game.label())
                 } else if selected {
                     game.label().to_owned()
                 } else {

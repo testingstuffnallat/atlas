@@ -138,14 +138,14 @@ fn size(bytes: u64) -> String {
     crate::format::size_bytes(bytes)
 }
 /// Source column text: the authored label without its detail suffix
-/// ("Full Mesh — 1/2 m" -> "Full Mesh").
+/// ("Full Mesh – 1/2 m" -> "Full Mesh").
 fn display_label(option: &OptionRecord) -> String {
     crate::identifiers::id_label(source_label(option), &option.id)
 }
 fn source_label(option: &OptionRecord) -> &str {
     option
         .label
-        .split_once(" — ")
+        .split_once(" – ")
         .map_or(&option.label, |(source, _)| source)
 }
 /// Detail column text: the mesh spacing as an exact fraction.
@@ -642,8 +642,8 @@ mod tests {
         );
         assert_eq!(
             records.iter().find(|o| o.id == "full-1m").unwrap().label,
-            "Full Mesh — 1 m",
-            "the Map switcher uses the authored em-dash label"
+            "Full Mesh – 1 m",
+            "the Map switcher uses the authored en-dash label"
         );
     }
     #[test]
@@ -668,7 +668,7 @@ mod tests {
     fn table_columns_split_source_and_detail() {
         for option in options() {
             assert_eq!(
-                format!("{} — {}", source_label(&option), detail_label(&option)),
+                format!("{} – {}", source_label(&option), detail_label(&option)),
                 option.label
             );
         }

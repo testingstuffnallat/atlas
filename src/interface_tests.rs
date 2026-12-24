@@ -271,8 +271,8 @@ fn settings_debug_shows_depth_map_settings_button() {
         depth_pending: None,
         resource_monitor: debug_resources::ResourceMonitor::new(std::env::temp_dir()),
         screen: AppScreen::Settings,
-        setup: setup::Setup::new(None),
-        show_setup: false,
+        setup_screen: setup::Setup::first_import(None),
+        show_setup_screen: false,
         background_imports: Vec::new(),
         changed_games: Default::default(),
         data_manager: Default::default(),
@@ -657,8 +657,8 @@ fn top_tabs_switch_screens_and_preserve_map_state() {
         depth_pending: None,
         resource_monitor: debug_resources::ResourceMonitor::new(std::env::temp_dir()),
         screen: AppScreen::Map,
-        setup: setup::Setup::new(None),
-        show_setup: false,
+        setup_screen: setup::Setup::first_import(None),
+        show_setup_screen: false,
         background_imports: Vec::new(),
         changed_games: Default::default(),
         data_manager: Default::default(),
@@ -675,7 +675,7 @@ fn top_tabs_switch_screens_and_preserve_map_state() {
         map_load_generation: 0,
     };
     apply_atlas_theme(&ctx, 22.0);
-    app.show_setup = true;
+    app.show_setup_screen = true;
     let mut render = |events| {
         let output = ctx.run(
             egui::RawInput {
@@ -693,7 +693,7 @@ fn top_tabs_switch_screens_and_preserve_map_state() {
         ("Encyclopedia", AppScreen::Encyclopedia),
         ("Crafting", AppScreen::Crafting),
         ("Events", AppScreen::Events),
-        ("Import Data", AppScreen::GameData),
+        ("Import Data", AppScreen::ImportData),
         ("Saves", AppScreen::Saves),
         ("Settings", AppScreen::Settings),
         ("Map", AppScreen::Map),
@@ -703,7 +703,7 @@ fn top_tabs_switch_screens_and_preserve_map_state() {
         assert!(position.x < 1050.0 && position.y < 100.0);
         if matches!(
             expected,
-            AppScreen::GameData | AppScreen::Saves | AppScreen::Settings
+            AppScreen::ImportData | AppScreen::Saves | AppScreen::Settings
         ) {
             assert!(position.x > 650.0, "management tabs should be on the right");
         } else {
@@ -727,29 +727,29 @@ fn top_tabs_switch_screens_and_preserve_map_state() {
         assert!(screen == expected);
     }
     assert!(
-        !app.show_setup,
+        !app.show_setup_screen,
         "Tabs must leave setup even when an import screen was open"
     );
     assert_eq!(app.atlas.as_ref().unwrap().center, [123.0, -456.0]);
-    app.show_setup = true;
-    app.screen = AppScreen::GameData;
-    app.completed_setup_navigation(true);
+    app.show_setup_screen = true;
+    app.screen = AppScreen::ImportData;
+    app.completed_setup_screen_navigation(true);
     assert!(
-        !app.show_setup,
+        !app.show_setup_screen,
         "Completed setup must reveal the Atlas screens"
     );
     assert!(app.screen == AppScreen::Map);
     app.screen = AppScreen::Encyclopedia;
-    app.completed_setup_navigation(true);
+    app.completed_setup_screen_navigation(true);
     assert!(
         app.screen == AppScreen::Encyclopedia,
         "Background completion must preserve the current tab"
     );
-    app.show_setup = true;
-    app.screen = AppScreen::GameData;
-    app.completed_setup_navigation(false);
-    assert!(!app.show_setup);
-    assert!(app.screen == AppScreen::GameData);
+    app.show_setup_screen = true;
+    app.screen = AppScreen::ImportData;
+    app.completed_setup_screen_navigation(false);
+    assert!(!app.show_setup_screen);
+    assert!(app.screen == AppScreen::ImportData);
 }
 #[test]
 #[cfg_attr(
@@ -1194,6 +1194,11 @@ fn ui_token_guardrail_and_no_horizontal_scrollbars() {
         if file != "src/ui_polish.rs" && production.contains("CollapsingHeader::new") {
             failures.push(format!(
                 "{file}: raw CollapsingHeader::new, use collapsing_header"
+            ));
+        }
+        if file != "src/ui_polish.rs" && production.contains(".collapsing(") {
+            failures.push(format!(
+                "{file}: raw ui.collapsing, use collapsing_header for a whole-row header"
             ));
         }
         if file != "src/ui_polish.rs" && production.contains("Window::new") {

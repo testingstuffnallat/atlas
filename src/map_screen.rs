@@ -12,7 +12,7 @@ pub(crate) const MAP_DEPTH_MAX_Y: f32 = 200.0;
 pub(crate) const CAVE_HEIGHT_MAX_Y: f32 = 150.0;
 /// Muted map-category palette. These are categorical data colours
 /// (one hue per object kind, also used as legend label colours), so
-/// they are exempt from the chrome palette — but desaturated toward
+/// they are exempt from the chrome palette – but desaturated toward
 /// it, keeping hues distinguishable without the rainbow saturation
 /// the category list used to have. Lifepod and Landmark, formerly
 /// the same pink, are now rose vs magenta.
@@ -433,6 +433,22 @@ pub(crate) fn right_check(
         } else {
             crate::ui_polish::text_width(ui, label).min(available)
         };
+        // Whole row clicks like the name, including the empty
+        // right side past a short label and its checkbox. The
+        // sense sits behind both, so the checkbox keeps its own
+        // click and the label keeps its hover text.
+        let row_height = height.max(crate::ui_polish::list_label_height(
+            ui,
+            egui::RichText::new(label),
+            width,
+        ));
+        let row_rect = egui::Rect::from_min_size(
+            ui.cursor().min,
+            egui::vec2(ui.available_width().max(0.0), row_height),
+        );
+        let row_response = ui
+            .interact(row_rect, ui.next_auto_id(), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
         let label_response = crate::ui_polish::list_label(
             ui,
             width,
@@ -451,7 +467,10 @@ pub(crate) fn right_check(
                 "Checkbox outside panel"
             );
         }
-        (checkbox.changed(), label_response.clicked())
+        (
+            checkbox.changed(),
+            label_response.clicked() || row_response.clicked(),
+        )
     })
     .inner
 }
@@ -1973,7 +1992,7 @@ impl Atlas {
                     for (key, value) in &site.properties {
                         ui.label(format!("{key}: {value}"));
                     }
-                    if self.names.show_paths {ui.collapsing("Object Identifiers", |ui| {
+                    if self.names.show_paths {crate::ui_polish::collapsing_header(ui, "Object Identifiers").show(ui, |ui| {
                         ui.label(egui::RichText::new(&site.prefab).small().weak());
                     });}
                     return;
@@ -2060,7 +2079,7 @@ impl Atlas {
                 if let Some(site) = self.overlays.sites.iter().find(|site| site.prefab == e.prefab) {
                     for (key, value) in &site.properties { ui.label(format!("{key}: {value}")); }
                 }
-                if self.names.show_prefab || self.names.show_paths {ui.collapsing("Object Identifiers",|ui| {
+                if self.names.show_prefab || self.names.show_paths {crate::ui_polish::collapsing_header(ui, "Object Identifiers").show(ui, |ui| {
                     if self.names.show_paths {ui.label(egui::RichText::new(&e.prefab).small().weak());}
                     if self.names.show_prefab {ui.label(egui::RichText::new(&e.id).small().weak());}
                 });}
@@ -2127,7 +2146,7 @@ impl Atlas {
                 ui.ctx().copy_text(format!("{x:.1} {y:.1} {z:.1}"));
             }
             if self.names.show_paths {
-                ui.collapsing("Technical Details", |ui| {
+                crate::ui_polish::collapsing_header(ui, "Technical Details").show(ui, |ui| {
                     ui.label(egui::RichText::new(&site.source).small().weak());
                     ui.label(egui::RichText::new(&site.prefab).small().weak());
                 });
@@ -2211,7 +2230,7 @@ impl Atlas {
                 }
             }
             if self.names.show_prefab {
-                ui.collapsing("Technical Details", |ui| {
+                crate::ui_polish::collapsing_header(ui, "Technical Details").show(ui, |ui| {
                     if let Some(id) = object["id"].as_str() {
                         ui.label(format!("Object ID: {id}"));
                     }
@@ -2295,7 +2314,7 @@ impl Atlas {
                 .copy_text(format!("{:.1} {:.1} {:.1}", pos[0], pos[1], pos[2]));
         }
         if self.names.show_paths {
-            ui.collapsing("Technical Details", |ui| {
+            crate::ui_polish::collapsing_header(ui, "Technical Details").show(ui, |ui| {
                 ui.label(
                     egui::RichText::new(format!("Build18/{}", self.meta.sources[source]))
                         .small()

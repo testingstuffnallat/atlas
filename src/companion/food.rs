@@ -225,20 +225,12 @@ impl Dashboard {
         let row_heights: Vec<f32> = flat
             .iter()
             .map(|row| match row {
-                Row::Header(group, count, _) => {
-                    let title_width = (list_width
-                        - crate::ui_polish::SCROLLBAR_INSET
-                        - 14.0
-                        - crate::ui_polish::text_width(ui, &format!("({count})"))
-                        - gap.x * 2.0)
-                        .max(40.0);
-                    row_height.max(crate::ui_polish::wrapped_text_height(
-                        ui,
-                        egui::RichText::new(*group).strong().into(),
-                        title_width,
-                        egui::TextStyle::Body,
-                    ))
-                }
+                Row::Header(group, count, _) => crate::ui_polish::group_header_height(
+                    ui,
+                    group,
+                    *count,
+                    (list_width - crate::ui_polish::SCROLLBAR_INSET).max(24.0),
+                ),
                 Row::Item(_, food) => {
                     if !crate::ui_polish::list_entry_wrap() {
                         return row_height;
@@ -310,6 +302,21 @@ impl Dashboard {
                                     (group, &food.tech),
                                     row_heights[i],
                                     |ui| {
+                                        // Whole card selects: icon, name,
+                                        // detail/badges and padding, not
+                                        // just the name text. Registered
+                                        // before the contents so the
+                                        // count DragValue drawn later
+                                        // stays on top and keeps its own
+                                        // clicks and drags.
+                                        let row_rect = ui.max_rect();
+                                        let row_response = ui
+                                            .interact(
+                                                row_rect,
+                                                ui.id().with("food-row-select"),
+                                                egui::Sense::click(),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
                                         crate::ui_polish::selectable_frame(
                                             ui,
                                             self.selected == food.tech,
@@ -338,18 +345,12 @@ impl Dashboard {
                                                         ),
                                                         egui::Layout::top_down(egui::Align::Min),
                                                         |ui| {
-                                                            if ui
-                                                            .add(
+                                                            ui.add(
                                                                 egui::Label::new(crate::ui_polish::wrapped_list_text(ui, food_label(food), text_width, egui::TextStyle::Body))
                                                                     .wrap_mode(if crate::ui_polish::list_entry_wrap() { egui::TextWrapMode::Extend } else { egui::TextWrapMode::Truncate })
-                                                                    .halign(egui::Align::Min)
-                                                                    .sense(egui::Sense::click()),
+                                                                    .halign(egui::Align::Min),
                                                             )
-                                                            .on_hover_text(food_label(food))
-                                                            .clicked()
-                                                        {
-                                                            self.selected = food.tech.clone()
-                                                        }
+                                                            .on_hover_text(food_label(food));
                                                             if self.food_mode == 0 {
                                                                 let at_age = |v| {
                                                                     nutrition(
@@ -434,6 +435,20 @@ impl Dashboard {
                                                 });
                                             },
                                         );
+                                        if row_response.has_focus() {
+                                            ui.painter().rect_stroke(
+                                                row_rect,
+                                                crate::ui_polish::ROW_RADIUS,
+                                                egui::Stroke::new(
+                                                    1_f32,
+                                                    crate::ui_polish::ACCENT(),
+                                                ),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                        }
+                                        if row_response.clicked() {
+                                            self.selected = food.tech.clone();
+                                        }
                                     },
                                 );
                             }
@@ -452,6 +467,21 @@ impl Dashboard {
                                 for (label, value) in [
                                     ("Fresh Food", amount(food.food, "")),
                                     ("Fresh Water", amount(food.water, "")),
+                                    (
+                                        "Charges",
+                                        match (
+                                            crate::companion_model::item_uses(food.charges),
+                                            crate::companion_model::item_uses(food.max_charges),
+                                        ) {
+                                            (Some(uses), Some(max)) if max != uses => {
+                                                format!("{uses} of {max}")
+                                            }
+                                            (Some(uses), _) => uses.to_string(),
+                                            _ => "–".into(),
+                                        },
+                                    ),
+                                    ("Health", amount(food.health_value, "")),
+                                    ("Cold", amount(food.cold_meter_value, "")),
                                     ("Growth Time", crate::format::duration_optional(food.growth_seconds)),
                                     ("Fruit Interval", crate::format::duration_optional(food.fruit_interval)),
                                     (
@@ -464,7 +494,7 @@ impl Dashboard {
                                         "Items per harvest",
                                         food.harvest_count
                                             .map(|v| v.to_string())
-                                            .unwrap_or_else(|| "—".into()),
+                                            .unwrap_or_else(|| "–".into()),
                                     ),
                                     (
                                         "Spoilage",
@@ -473,7 +503,7 @@ impl Dashboard {
                                         } else if food.decomposes == Some(true) {
                                             amount(food.decay_rate.map(|v| v * 60.), " / min")
                                         } else {
-                                            "—".into()
+                                            "–".into()
                                         },
                                     ),
                                     (
@@ -504,6 +534,19 @@ impl Dashboard {
                                     if label == "Stomach volume" {
                                         continue;
                                     }
+                                    // Imported extras only appear when
+                                    // known; unknown stays off the card
+                                    // instead of reading as zero.
+                                    if (label == "Charges"
+                                        && crate::companion_model::item_uses(food.charges)
+                                            .is_none())
+                                        || (label == "Health"
+                                            && food.health_value.is_none_or(|v| v == 0.))
+                                        || (label == "Cold"
+                                            && food.cold_meter_value.is_none_or(|v| v == 0.))
+                                    {
+                                        continue;
+                                    }
                                     ui.weak(label);
                                     ui.label(value);
                                     ui.end_row();
@@ -512,6 +555,13 @@ impl Dashboard {
                             crate::ui_polish::collapsing_header(ui, "More Statistics").show(ui, |ui| {
                                 if let Some(v) = food.stomach_volume {
                                     ui.label(format!("Stomach volume: {v:.1}"));
+                                }
+                                if let Some(remove) = food.remove_on_use {
+                                    ui.label(if remove {
+                                        "Removed on use"
+                                    } else {
+                                        "Kept after use"
+                                    });
                                 }
                                 if food.growth_variants.len() > 1 {
                                     ui.label(format!(
@@ -586,7 +636,18 @@ impl Dashboard {
         let floor = data.guide.survival.decay_floor;
         let mut food = 0.;
         let mut water = 0.;
-        let mut unknown = false;
+        let mut health = 0.;
+        let mut cold = 0.;
+        // Each axis is totalled on its own: a drink with no food
+        // value still contributes its water, and only the axis
+        // with a missing value is flagged incomplete.
+        let mut food_incomplete = false;
+        let mut water_incomplete = false;
+        let mut health_known = false;
+        let mut health_incomplete = false;
+        let mut cold_known = false;
+        let mut cold_incomplete = false;
+        let mut charges_unknown = false;
         let mut units = 0;
         for item in &data.guide.foods {
             let n = *self.farm.packed.get(&item.tech).unwrap_or(&0);
@@ -594,6 +655,19 @@ impl Dashboard {
                 continue;
             }
             units += n;
+            // A multi-charge item is eaten charge by charge, so
+            // its uses spread through the trip like separate items.
+            // Unknown charges count as one use and flag the total.
+            let uses = match crate::companion_model::item_uses(item.charges) {
+                Some(uses) => uses,
+                None => {
+                    if item.charges.is_some() {
+                        charges_unknown = true;
+                    }
+                    1
+                }
+            };
+            let count = n.saturating_mul(uses);
             let value = |v| {
                 crate::companion_model::meal_nutrition(
                     v,
@@ -601,25 +675,48 @@ impl Dashboard {
                     item.decomposes.unwrap_or(true),
                     self.age * 60.,
                     self.farm.hours * 3600.,
-                    n,
+                    count,
                     floor,
                 )
             };
-            if let (Some(f), Some(w)) = (value(item.food), value(item.water)) {
-                food += f;
-                water += w;
-            } else {
-                unknown = true
+            match value(item.food) {
+                Some(f) => food += f,
+                None => food_incomplete = true,
+            }
+            match value(item.water) {
+                Some(w) => water += w,
+                None => water_incomplete = true,
+            }
+            // Health and cold only join the summary when some
+            // packed item is known to change them; a missing value
+            // on another item then flags that axis incomplete.
+            match item.health_value {
+                Some(v) => {
+                    health += v * count as f64;
+                    health_known |= v != 0.;
+                }
+                None => health_incomplete = true,
+            }
+            match item.cold_meter_value {
+                Some(v) => {
+                    cold += v * count as f64;
+                    cold_known |= v != 0.;
+                }
+                None => cold_incomplete = true,
             }
         }
-        metrics(
-            ui,
-            &[
-                ("Packed", units.to_string()),
-                ("Food", format!("{food:.0}")),
-                ("Water", format!("{water:.0}")),
-            ],
-        );
+        let mut summary = vec![
+            ("Packed", units.to_string()),
+            ("Food", format!("{food:.0}")),
+            ("Water", format!("{water:.0}")),
+        ];
+        if health_known {
+            summary.push(("Health", format!("{health:.0}")));
+        }
+        if cold_known {
+            summary.push(("Cold", format!("{cold:.0}")));
+        }
+        metrics(ui, &summary);
         card(ui, |ui| {
             ui.strong("Trip Supplies");
             ui.horizontal(|ui| {
@@ -686,11 +783,31 @@ impl Dashboard {
                 }
             }
             ui.weak("Spoilage included; meals spaced evenly through the trip.");
-            if unknown {
-                ui.colored_label(
-                    GOLD(),
-                    "Some packed items have unavailable nutrition values.",
-                );
+            for (incomplete, message) in [
+                (
+                    food_incomplete,
+                    "Food total incomplete: some packed items have no food value.",
+                ),
+                (
+                    water_incomplete,
+                    "Water total incomplete: some packed items have no water value.",
+                ),
+                (
+                    health_known && health_incomplete,
+                    "Health total incomplete: some packed items have no health value.",
+                ),
+                (
+                    cold_known && cold_incomplete,
+                    "Cold total incomplete: some packed items have no cold value.",
+                ),
+                (
+                    charges_unknown,
+                    "Charge count unclear for some packed items; counted as one use each.",
+                ),
+            ] {
+                if incomplete {
+                    ui.colored_label(GOLD(), message);
+                }
             }
         });
     }
@@ -699,77 +816,152 @@ impl Dashboard {
         let mut first = 0.;
         let mut food_total = 0.;
         let mut water_total = 0.;
+        let mut reserved_total = 0.;
         let mut incomplete = false;
         card(ui, |ui| {
             ui.strong("Harvest Plan");
             let chosen = self.farm.crops.clone();
             for (tech, count) in chosen.into_iter().filter(|(_, n)| *n > 0) {
                 let Some(crop) = data.guide.foods.iter().find(|f| f.tech == tech) else {
+                    incomplete = true;
                     continue;
                 };
                 ui.separator();
                 ui.label(crate::format::quantity(&food_label(crop), count));
+                // The imported harvest output wins over a stored
+                // choice that disagrees with it; the mismatch is
+                // flagged instead of silently changing the plan.
+                let probe = crate::companion_data::garden_harvest(&data.guide, crop, "");
                 let output = self.farm.outputs.entry(tech.clone()).or_insert_with(|| {
-                    if crop.food.is_some() {
-                        tech.clone()
-                    } else {
-                        String::new()
-                    }
+                    probe.imported_output.clone().unwrap_or_else(|| {
+                        if crop.food.is_some() {
+                            tech.clone()
+                        } else {
+                            String::new()
+                        }
+                    })
                 });
+                let selected = output.clone();
+                let effective = probe
+                    .imported_output
+                    .clone()
+                    .unwrap_or_else(|| selected.clone());
+                let harvest = crate::companion_data::garden_harvest(&data.guide, crop, &effective);
                 let selected_food = data
                     .guide
                     .foods
                     .iter()
-                    .find(|f| f.tech == *output)
+                    .find(|f| f.tech == selected)
                     .map(food_label)
                     .unwrap_or_else(|| "Choose harvested food".into());
                 crate::ui_polish::combo_box(ui, ("harvest-food", &tech), selected_food, |ui| {
                     for f in data.guide.foods.iter().filter(|f| {
-                        f.food.is_some() && (f.land == Some(true) || f.water_crop == Some(true))
+                        (f.food.is_some() && (f.land == Some(true) || f.water_crop == Some(true)))
+                            || f.tech == effective
+                            || f.tech == selected
                     }) {
                         ui.selectable_value(output, f.tech.clone(), food_label(f));
                     }
                 });
+                if let Some(imported) = &harvest.imported_output
+                    && *imported != selected
+                {
+                    incomplete = true;
+                    let name = data
+                        .guide
+                        .foods
+                        .iter()
+                        .find(|f| f.tech == *imported)
+                        .map(food_label)
+                        .unwrap_or_else(|| imported.clone());
+                    ui.colored_label(
+                        GOLD(),
+                        format!("Imported harvest output is {name}; totals use it."),
+                    );
+                }
                 let quantity = self
                     .farm
                     .harvests
                     .entry(tech.clone())
-                    .or_insert(crop.harvest_count.unwrap_or(1));
+                    .or_insert(harvest.imported_yield.unwrap_or(1));
                 ui.horizontal(|ui| {
-                    ui.label(if crop.harvest_count.is_some() {
+                    ui.label(if harvest.imported_yield.is_some() {
                         "Food at first harvest"
                     } else {
                         "Food at first harvest (assumed, edit if known)"
                     });
                     ui.add(egui::DragValue::new(quantity).range(1..=100000));
                 });
+                if harvest.imported_yield.is_none() {
+                    incomplete = true;
+                } else if harvest.imported_yield != Some(*quantity) {
+                    ui.weak(format!(
+                        "Imported yield is {} per plant.",
+                        harvest.imported_yield.unwrap_or_default()
+                    ));
+                }
                 let growth = crop.growth_seconds;
                 first = f64::max(first, growth.unwrap_or(0.));
-                if let Some(n) =
-                    crate::companion_model::harvests(growth, crop.fruit_interval, self.garden_hours)
-                {
-                    let harvests = if n == 0 {
-                        0.
-                    } else {
-                        count as f64 * (*quantity as f64 + (n - 1) as f64)
-                    };
-                    if let Some(product) = data.guide.foods.iter().find(|f| f.tech == *output) {
-                        food_total += product.food.unwrap_or(0.) * harvests;
-                        water_total += product.water.unwrap_or(0.) * harvests
-                    } else {
-                        incomplete = true
+                let product = data.guide.foods.iter().find(|f| f.tech == effective);
+                let projection = crate::companion_model::garden_projection(
+                    count,
+                    *quantity,
+                    growth,
+                    crop.fruit_interval,
+                    self.garden_hours,
+                    harvest.reserve_per_plant,
+                    product.and_then(|f| f.food),
+                    product.and_then(|f| f.water),
+                );
+                match projection.cycles {
+                    Some(n) => {
+                        ui.weak(format!(
+                            "First harvest {}, {} in this plan",
+                            crate::format::duration_optional(growth),
+                            crate::format::plural(n as usize, "harvest", "harvests")
+                        ));
                     }
-                    ui.weak(format!(
-                        "First harvest {}, {} in this plan",
-                        crate::format::duration_optional(growth),
-                        crate::format::plural(n, "harvest", "harvests")
-                    ));
-                } else {
-                    incomplete = true;
-                    ui.colored_label(GOLD(), "Growth time unavailable.");
+                    None => {
+                        incomplete = true;
+                        ui.colored_label(GOLD(), "Growth time unavailable.");
+                    }
                 }
                 if crop.fruit_interval.is_none() {
                     ui.weak("One harvest counted; regrowth is not assumed.");
+                }
+                if effective.is_empty() || product.is_none() {
+                    incomplete = true;
+                    ui.colored_label(GOLD(), "Harvest food not chosen or not imported.");
+                } else {
+                    // Unknown nutrition stays unknown per axis; it
+                    // never silently totals as zero.
+                    match projection.food {
+                        Some(v) => food_total += v,
+                        None => {
+                            incomplete = true;
+                            ui.colored_label(GOLD(), "Food value unknown for the harvested item.");
+                        }
+                    }
+                    match projection.water {
+                        Some(v) => water_total += v,
+                        None => {
+                            incomplete = true;
+                            ui.colored_label(GOLD(), "Water value unknown for the harvested item.");
+                        }
+                    }
+                }
+                reserved_total += projection.reserved_items;
+                if harvest.reserve_per_plant {
+                    ui.weak(format!(
+                        "{} reserved for replanting, {} left to eat",
+                        crate::format::plural(projection.reserved_items as usize, "item", "items"),
+                        projection.net_items as usize
+                    ));
+                } else if projection.cycles.is_some_and(|n| n > 0) {
+                    incomplete = true;
+                    ui.weak(
+                        "Seed reserve not subtracted: no imported link shows this harvest replanting the crop.",
+                    );
                 }
             }
         });
@@ -786,13 +978,19 @@ impl Dashboard {
                 "All known first harvests ready by {}",
                 crate::format::duration_optional(Some(first))
             ));
+            if reserved_total > 0. {
+                ui.weak(format!(
+                    "Totals are after reserving {} for replanting.",
+                    crate::format::plural(reserved_total as usize, "item", "items")
+                ));
+            }
             if incomplete {
                 ui.colored_label(
                     GOLD(),
-                    "Estimate incomplete: choose a harvest food and check missing growth times.",
+                    "Estimate incomplete: check the flagged crops above.",
                 );
             }
-            ui.weak("Harvest quantities are editable assumptions. Assumes unobstructed plants; totals exclude reserved seeds.");
+            ui.weak("Assumes unobstructed plants.");
         }
     }
 }

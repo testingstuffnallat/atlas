@@ -10,7 +10,11 @@ pub(crate) enum AppScreen {
     Encyclopedia,
     Crafting,
     Events,
-    GameData,
+    /// The Import Data tab: manage or reimport sections of an
+    /// existing dataset. Not the first-import setup screen, which
+    /// is the full-panel `setup_screen` overlay (see
+    /// `DistributionApp::show_setup_screen`).
+    ImportData,
     Saves,
     Settings,
 }
@@ -178,6 +182,25 @@ fn take_preserved_imports(
     }
     preserved
 }
+/// Move the running (or queued) import for `game` out of the
+/// background list, preferring the job actually running over one
+/// still queued behind it, matching the footer representative.
+/// Ownership moves by value: the caller drops the fresh idle
+/// first-import form it replaces, so no duplicate setup page,
+/// channel or log buffer is retained for the same import.
+fn take_running_import_for(
+    game: game_profile::Game,
+    jobs: &mut Vec<setup::Setup>,
+) -> Option<setup::Setup> {
+    let index = jobs
+        .iter()
+        .position(|job| job.profile() == game && job.is_running() && !job.is_queued())
+        .or_else(|| {
+            jobs.iter()
+                .position(|job| job.profile() == game && job.is_running())
+        })?;
+    Some(jobs.remove(index))
+}
 fn prune_finished_imports(jobs: Vec<setup::Setup>) -> Vec<setup::Setup> {
     let mut kept_finished = std::collections::HashSet::new();
     let mut retained = Vec::with_capacity(jobs.len());
@@ -223,8 +246,16 @@ pub(crate) struct DistributionApp {
     pub(crate) depth_pending: Option<maps::DepthParams>,
     pub(crate) resource_monitor: debug_resources::ResourceMonitor,
     pub(crate) screen: AppScreen,
-    pub(crate) setup: setup::Setup,
-    pub(crate) show_setup: bool,
+    /// Foreground import job shown on the setup screen: the
+    /// first-import form for a game with no imported dataset, or a
+    /// section/profile import opened from a tab. Distinct from the
+    /// Import Data tab (`AppScreen::ImportData`), which manages an
+    /// existing dataset and opens jobs on this screen.
+    pub(crate) setup_screen: setup::Setup,
+    /// Whether the setup screen covers the tabs. Landing on a game
+    /// with no imported dataset sets this; the Import Data tab is
+    /// never the substitute for first-import setup.
+    pub(crate) show_setup_screen: bool,
     pub(crate) background_imports: Vec<setup::Setup>,
     /// Games whose imported data changed while another game was
     /// active. Their next switch constructs fresh screens from disk,
@@ -317,7 +348,7 @@ impl DistributionApp {
     pub(crate) fn companion_action(&mut self, action: companion::Action) {
         match action {
             companion::Action::Import(section) => {
-                self.open_setup(setup::Setup::section_import(section.into()))
+                self.open_setup_screen(setup::Setup::section_import(section.into()))
             }
             companion::Action::PickSite => {
                 if let Some(atlas) = &mut self.atlas {
@@ -326,7 +357,7 @@ impl DistributionApp {
                     atlas.placing_pin = false;
                     self.screen = AppScreen::Map;
                 } else {
-                    self.open_setup(setup::Setup::section_import("map".into()));
+                    self.open_setup_screen(setup::Setup::section_import("map".into()));
                 }
             }
             companion::Action::Map { tech, position } => {
@@ -411,12 +442,58 @@ impl DistributionApp {
                     }
                     self.screen = AppScreen::Map;
                 } else {
-                    self.open_setup(setup::Setup::section_import("map".into()));
+                    self.open_setup_screen(setup::Setup::section_import("map".into()));
                 }
+            }
+            companion::Action::Marker { name, position } => {
+                if let Some(atlas) = &mut self.atlas {
+                    let pin = CustomPin {
+                        name: name.clone(),
+                        position: [position[0], position[2]],
+                        height: Some(position[1]),
+                        color: default_pin_color(),
+                    };
+                    if !atlas
+                        .pins
+                        .iter()
+                        .any(|old| old.name == pin.name && old.position == pin.position)
+                    {
+                        atlas.pins.push(pin);
+                        persistence::save(
+                            &game_profile::state_dir().join("markers.json"),
+                            &atlas.pins,
+                        );
+                        self.companion.report(format!("Marker added for {name}."));
+                    } else {
+                        self.companion
+                            .report(format!("A marker for {name} is already there."));
+                    }
+                    atlas.center = [position[0], position[2]];
+                    atlas.goto_marker = Some([position[0], position[2]]);
+                    self.screen = AppScreen::Map;
+                } else {
+                    self.open_setup_screen(setup::Setup::section_import("map".into()));
+                }
+            }
+            companion::Action::PlanSite { depth, daylight } => {
+                self.base_planner.open_at_site(depth, daylight);
+                self.screen = AppScreen::BasePlanning;
             }
             companion::Action::Blueprint(tech) => {
                 self.companion.view = companion::View::Blueprints;
                 self.planning_tools.select_blueprint(tech);
+                self.screen = AppScreen::PlanningTools;
+            }
+            companion::Action::Entry(id) => {
+                if self.encyclopedia.select_entry(&id) {
+                    self.screen = AppScreen::Encyclopedia;
+                } else {
+                    self.companion
+                        .report("That PDA entry is not in the imported Encyclopedia.".into());
+                }
+            }
+            companion::Action::Event(id) => {
+                self.companion.select_event(id);
                 self.screen = AppScreen::PlanningTools;
             }
             companion::Action::Base { plan, replace } => {
@@ -564,21 +641,24 @@ impl DistributionApp {
         {
             atlas.tech_info = info;
         }
-        let show_setup = !data.join("manifest.json").is_file();
+        // No imported dataset for this game (no manifest) lands on
+        // the first-import setup screen, for every game. The Import
+        // Data tab is not the substitute: it manages an existing
+        // dataset. The tab underneath is the map, so Back from
+        // setup and a completed first import both land there.
+        let show_setup_screen = !data.join("manifest.json").is_file();
         let map_expected =
             atlas.is_some() || background_map_load && data_ready && profile_error.is_none();
-        let initial_screen =
-            if game_profile::capabilities().setup_first_without_data && !map_expected {
-                AppScreen::GameData
-            } else if unfinished.map_3d
-                && game_profile::capabilities().map_3d
-                && !map_expected
-                && data.join("mesh3d/terrain.bin").is_file()
-            {
-                AppScreen::Map3d
-            } else {
-                AppScreen::Map
-            };
+        let initial_screen = if !show_setup_screen
+            && unfinished.map_3d
+            && game_profile::capabilities().map_3d
+            && !map_expected
+            && data.join("mesh3d/terrain.bin").is_file()
+        {
+            AppScreen::Map3d
+        } else {
+            AppScreen::Map
+        };
         // Construct the state-owning screens before draining load
         // notices, so a corrupt planner/crafting/pins file is reported
         // in-window at startup alongside any map error.
@@ -626,8 +706,8 @@ impl DistributionApp {
             depth_pending: None,
             resource_monitor: debug_resources::ResourceMonitor::new(setup::app_dir()),
             screen: initial_screen,
-            setup: setup::Setup::new(error.clone()),
-            show_setup,
+            setup_screen: setup::Setup::first_import(error.clone()),
+            show_setup_screen,
             background_imports: Vec::new(),
             changed_games: Default::default(),
             data_manager: Default::default(),
@@ -683,14 +763,14 @@ impl DistributionApp {
         );
     }
     // Refresh independent tabs after import; an already loaded map may require a restart.
-    pub(crate) fn open_setup(&mut self, mut next: setup::Setup) {
+    pub(crate) fn open_setup_screen(&mut self, mut next: setup::Setup) {
         next.mesh_depth_feature = self.unfinished.mesh_depth;
-        let previous = std::mem::replace(&mut self.setup, next);
+        let previous = std::mem::replace(&mut self.setup_screen, next);
         if previous.has_activity() {
             self.background_imports.push(previous);
         }
         self.prune_finished_imports();
-        self.show_setup = true;
+        self.show_setup_screen = true;
     }
     /// Bound retained import state. Running/queued jobs are never
     /// pruned. Finished jobs keep only the most recent one per game
@@ -705,7 +785,7 @@ impl DistributionApp {
         let mut completed = Vec::new();
         let mut completed_current = false;
         let mut completed_current_map = false;
-        for (index, setup) in std::iter::once(&mut self.setup)
+        for (index, setup) in std::iter::once(&mut self.setup_screen)
             .chain(self.background_imports.iter_mut())
             .enumerate()
         {
@@ -726,7 +806,7 @@ impl DistributionApp {
         // Completing a background job must not close another import’s setup page.
         // Only the setup currently being displayed owns this transition.
         if completed_current {
-            self.completed_setup_navigation(completed_current_map);
+            self.completed_setup_screen_navigation(completed_current_map);
         }
         self.prune_finished_imports();
         for (game, profile, map) in completed {
@@ -813,9 +893,9 @@ impl DistributionApp {
             }
         }
     }
-    pub(crate) fn completed_setup_navigation(&mut self, map: bool) {
-        let was_displayed = self.show_setup;
-        self.show_setup = false;
+    pub(crate) fn completed_setup_screen_navigation(&mut self, map: bool) {
+        let was_displayed = self.show_setup_screen;
+        self.show_setup_screen = false;
         if was_displayed && map {
             self.screen = AppScreen::Map;
         }
@@ -837,8 +917,8 @@ impl DistributionApp {
             remaining: String,
         }
         let mut all_jobs = Vec::new();
-        if self.setup.has_activity() {
-            all_jobs.push((None, &self.setup));
+        if self.setup_screen.has_activity() {
+            all_jobs.push((None, &self.setup_screen));
         }
         for (index, setup) in self.background_imports.iter().enumerate() {
             if setup.has_activity() {
@@ -937,9 +1017,9 @@ impl DistributionApp {
         if let Some(id) = details {
             if let Some(index) = id {
                 let selected = self.background_imports.remove(index);
-                self.open_setup(selected);
+                self.open_setup_screen(selected);
             } else {
-                self.show_setup = true;
+                self.show_setup_screen = true;
             }
         } else if let Some((id, running)) = cancel {
             if let Some(index) = id {
@@ -951,14 +1031,14 @@ impl DistributionApp {
                     self.background_imports.remove(index);
                 }
             } else if running {
-                self.setup.request_cancel();
+                self.setup_screen.request_cancel();
             } else {
-                let profile = self.setup.profile();
-                self.setup = setup::Setup::new_for(profile, None);
-                self.show_setup = false;
+                let profile = self.setup_screen.profile();
+                self.setup_screen = setup::Setup::first_import_for(profile, None);
+                self.show_setup_screen = false;
             }
         }
-        self.setup.cancel_confirmation(ctx);
+        self.setup_screen.cancel_confirmation(ctx);
         for setup in &mut self.background_imports {
             setup.cancel_confirmation(ctx);
         }
@@ -1099,7 +1179,6 @@ impl DistributionApp {
             .clone()
             .unwrap_or_else(|| self.selected_map_profile.clone());
         {
-            ui.weak("Map Import");
             if self.pending_map_profile.is_some() {
                 ui.spinner();
                 ui.weak("Loading…");
@@ -1124,7 +1203,7 @@ impl DistributionApp {
                 crate::ui_polish::error_label(ui, error);
             }
             if ui.button("Manage Map Imports").clicked() {
-                self.screen = AppScreen::GameData;
+                self.screen = AppScreen::ImportData;
             }
         }
         selected
@@ -1170,7 +1249,8 @@ impl DistributionApp {
         }
     }
     pub(crate) fn imports_running(&self) -> bool {
-        self.setup.is_running() || self.background_imports.iter().any(setup::Setup::is_running)
+        self.setup_screen.is_running()
+            || self.background_imports.iter().any(setup::Setup::is_running)
     }
     /// Work that must finish before the active game's screens can be
     /// replaced. Imports are deliberately absent: their Setup jobs
@@ -1210,8 +1290,8 @@ impl DistributionApp {
         // exactly like a background job.
         let background_imports = std::mem::take(&mut self.background_imports);
         let current_setup = std::mem::replace(
-            &mut self.setup,
-            setup::Setup::new_for(game_profile::active(), None),
+            &mut self.setup_screen,
+            setup::Setup::first_import_for(game_profile::active(), None),
         );
         let preserved_imports = take_preserved_imports(current_setup, background_imports);
         let mut changed_games = std::mem::take(&mut self.changed_games);
@@ -1231,14 +1311,30 @@ impl DistributionApp {
         {
             *self = Self::from_context_async(ctx);
         }
-        // The fresh app's own setup is for the newly active game.
-        // Preserved jobs stay in the background list, including a
-        // job for the newly active game, until Details selects one;
-        // ownership moves, never clones, so each receiver, cancel
+        // The fresh app already landed for the newly active game:
+        // no imported dataset means its first-import setup screen
+        // is showing, and a game with data lands on its normal
+        // screen. Do not override that landing here. Preserved jobs
+        // move by value, never clones, so each receiver, cancel
         // flag and capped log buffer has exactly one owner.
         self.background_imports = preserved_imports;
         self.changed_games = changed_games;
-        self.show_setup = false;
+        if self.show_setup_screen
+            && let Some(mut running) = take_running_import_for(game, &mut self.background_imports)
+        {
+            // An import for this game is already running or queued:
+            // show its progress on the setup screen instead of a
+            // fresh first-import form that could start a duplicate.
+            // The replaced idle form is dropped, not backgrounded.
+            // Other jobs, including queued jobs for this game and
+            // any job for the other game, stay in the background.
+            running.back_requested = false;
+            running.mesh_depth_feature = self.unfinished.mesh_depth;
+            self.setup_screen = running;
+        }
+        // Bound retained finished jobs now, not only on the next
+        // poll: running and queued jobs are never pruned.
+        self.prune_finished_imports();
         ctx.request_repaint();
     }
     fn persist_for_switch(&mut self, gl: Option<&eframe::glow::Context>) {
@@ -1727,7 +1823,7 @@ impl DistributionApp {
 
     fn go_to_screen(&mut self, screen: AppScreen) {
         self.screen = screen;
-        self.show_setup = false;
+        self.show_setup_screen = false;
         if self.screen != AppScreen::Map
             && let Some(atlas) = &mut self.atlas
         {
@@ -1750,7 +1846,7 @@ impl DistributionApp {
             primary_tabs(game_profile::active(), self.unfinished.map_3d)
                 .map(|(screen, _)| screen)
                 .collect();
-        screens.push(AppScreen::GameData);
+        screens.push(AppScreen::ImportData);
         if game_profile::capabilities().save_files {
             screens.push(AppScreen::Saves);
         }
@@ -2044,7 +2140,7 @@ impl DistributionApp {
         egui::TopBottomPanel::top("application_tabs").show(ctx, |ui| {
             let primary: Vec<_> =
                 primary_tabs(game_profile::active(), self.unfinished.map_3d).collect();
-            let mut utility = vec![(AppScreen::GameData, "Import Data")];
+            let mut utility = vec![(AppScreen::ImportData, "Import Data")];
             if game_profile::capabilities().save_files {
                 utility.push((AppScreen::Saves, "Saves"));
             }
@@ -2110,7 +2206,7 @@ impl eframe::App for DistributionApp {
                     {
                         self.switch_game(ctx, game, frame.gl().map(|gl| gl.as_ref()));
                     }
-                    self.show_setup = false;
+                    self.show_setup_screen = false;
                     let id = value["entry"].as_str().unwrap_or("");
                     match value["screen"].as_str().unwrap_or("tools") {
                         "encyclopedia" => {
@@ -2177,11 +2273,11 @@ impl eframe::App for DistributionApp {
         self.poll_imports(ctx);
         self.poll_map_load(ctx);
         self.import_queue_ui(ctx);
-        self.setup.mesh_depth_feature = self.unfinished.mesh_depth;
+        self.setup_screen.mesh_depth_feature = self.unfinished.mesh_depth;
         for job in &mut self.background_imports {
             job.mesh_depth_feature = self.unfinished.mesh_depth;
         }
-        self.data_manager.imports_busy = std::iter::once(&self.setup)
+        self.data_manager.imports_busy = std::iter::once(&self.setup_screen)
             .chain(self.background_imports.iter())
             .any(|job| job.profile() == game_profile::active() && job.is_running())
             || self.map_load_job.is_some();
@@ -2215,15 +2311,15 @@ impl eframe::App for DistributionApp {
         if let Some((key, Ok(()))) = self.data_manager.poll() {
             self.changed_data(ctx, data_manager::affects_map(&key));
         }
-        if self.show_setup {
-            self.setup.ui(ctx);
-            if self.setup.back_requested {
-                self.setup.back_requested = false;
-                self.show_setup = false;
+        if self.show_setup_screen {
+            self.setup_screen.ui(ctx);
+            if self.setup_screen.back_requested {
+                self.setup_screen.back_requested = false;
+                self.show_setup_screen = false;
                 ctx.request_repaint();
             }
             // A worker may finish between the update poll and drawing its setup page.
-            if self.setup.ready {
+            if self.setup_screen.ready {
                 ctx.request_repaint();
             }
             return;
@@ -2270,7 +2366,7 @@ impl eframe::App for DistributionApp {
         match self.screen {
             AppScreen::BasePlanning => {
                 if self.base_planner.ui(ctx, frame) {
-                    self.open_setup(setup::Setup::section_import("base-planner".into()));
+                    self.open_setup_screen(setup::Setup::section_import("base-planner".into()));
                 }
             }
             AppScreen::Settings => self.settings(ctx),
@@ -2291,13 +2387,13 @@ impl eframe::App for DistributionApp {
                     self.map3d.ui(ctx, frame, None)
                 };
                 if import {
-                    self.open_setup(setup::Setup::section_import("mesh3d".into()));
+                    self.open_setup_screen(setup::Setup::section_import("mesh3d".into()));
                 }
             }
             AppScreen::Saves => {
                 self.saves.ui(ctx);
             }
-            AppScreen::GameData => {
+            AppScreen::ImportData => {
                 if let Some(action) = self.data_manager.ui(
                     ctx,
                     &storage::data_dir(),
@@ -2313,12 +2409,12 @@ impl eframe::App for DistributionApp {
                                 self.background_imports.push(setup);
                                 ctx.request_repaint();
                             } else {
-                                self.open_setup(setup);
+                                self.open_setup_screen(setup);
                             }
                         }
                         data_manager::Action::Restart => self.restart(ctx),
                         data_manager::Action::Import(key) => {
-                            self.open_setup(setup::Setup::section_import(key));
+                            self.open_setup_screen(setup::Setup::section_import(key));
                         }
                         data_manager::Action::Delete(key) => {
                             self.events.stop_audio();
@@ -2352,7 +2448,7 @@ impl eframe::App for DistributionApp {
                                 ui.label(error);
                             }
                             if ui.button("Open Import Data").clicked() {
-                                self.screen = AppScreen::GameData;
+                                self.screen = AppScreen::ImportData;
                             }
                         }
                     });
@@ -2365,7 +2461,7 @@ impl eframe::App for DistributionApp {
                     self.debug.encyclopedia_curve_previews,
                     self.debug.show_only_unused_enabled,
                 ) {
-                    self.open_setup(setup::Setup::encyclopedia_import());
+                    self.open_setup_screen(setup::Setup::encyclopedia_import());
                 }
             }
             AppScreen::PlanningTools => {
@@ -2386,7 +2482,7 @@ impl eframe::App for DistributionApp {
                         ctx,
                         &storage::data_dir(),
                         self.saves.snapshot.as_deref(),
-                        self.atlas.as_ref(),
+                        self.atlas.as_mut(),
                         share,
                     ) {
                         self.companion_action(action);
@@ -2410,11 +2506,19 @@ impl eframe::App for DistributionApp {
                         },
                     ) {
                         match action {
-                            planning::Action::Import => {
-                                self.open_setup(setup::Setup::section_import("planning".into()))
-                            }
+                            planning::Action::Import => self
+                                .open_setup_screen(setup::Setup::section_import("planning".into())),
                             planning::Action::Event(id) => {
                                 self.companion.select_event(id);
+                            }
+                            planning::Action::Crafting(tech) => {
+                                if self.crafting.focus_tech(&tech) {
+                                    self.screen = AppScreen::Crafting;
+                                } else {
+                                    self.companion.report(
+                                        "No crafting recipe for this blueprint is imported.".into(),
+                                    );
+                                }
                             }
                             planning::Action::Map(tech) => {
                                 if let Some(atlas) = &mut self.atlas {
@@ -2453,7 +2557,9 @@ impl eframe::App for DistributionApp {
                                     atlas.dirty = true;
                                     self.screen = AppScreen::Map;
                                 } else {
-                                    self.open_setup(setup::Setup::section_import("map".into()));
+                                    self.open_setup_screen(setup::Setup::section_import(
+                                        "map".into(),
+                                    ));
                                 }
                             }
                         }
@@ -2462,12 +2568,12 @@ impl eframe::App for DistributionApp {
             }
             AppScreen::Crafting => {
                 if self.crafting.ui(ctx, self.debug.show_only_unused_enabled) {
-                    self.open_setup(setup::Setup::crafting_import());
+                    self.open_setup_screen(setup::Setup::crafting_import());
                 }
             }
             AppScreen::Events => {
                 if self.events.ui(ctx, self.debug.show_only_unused_enabled) {
-                    self.open_setup(setup::Setup::events_import());
+                    self.open_setup_screen(setup::Setup::events_import());
                 }
             }
         }
@@ -2480,7 +2586,7 @@ impl eframe::App for DistributionApp {
             self.map3d.destroy(gl);
             self.base_planner.destroy(gl);
         }
-        self.setup.cancel();
+        self.setup_screen.cancel();
         for setup in &self.background_imports {
             setup.cancel();
         }
@@ -2716,7 +2822,7 @@ mod game_parity_tests {
     #[test]
     fn preserved_imports_move_without_duplicating_or_keeping_idle_setup() {
         let running = setup::Setup::test_activity(game_profile::Game::BelowZero, true, None);
-        let idle = setup::Setup::new_for(game_profile::Game::Subnautica, None);
+        let idle = setup::Setup::first_import_for(game_profile::Game::Subnautica, None);
         let preserved = take_preserved_imports(idle, vec![running]);
         assert_eq!(preserved.len(), 1);
         assert_eq!(preserved[0].profile(), game_profile::Game::BelowZero);
@@ -2724,6 +2830,39 @@ mod game_parity_tests {
         let current = setup::Setup::test_activity(game_profile::Game::Subnautica, true, None);
         let preserved = take_preserved_imports(current, preserved);
         assert_eq!(preserved.len(), 2);
+    }
+    #[test]
+    fn switching_to_a_game_without_data_promotes_its_running_import() {
+        // Queued behind the running job, plus the other game's job:
+        // only the running job for the target game moves to the
+        // setup screen, and nothing is duplicated or dropped.
+        let mut jobs = vec![
+            setup::Setup::test_queued_activity(game_profile::Game::BelowZero),
+            setup::Setup::test_activity(game_profile::Game::Subnautica, true, None),
+            setup::Setup::test_activity(game_profile::Game::BelowZero, true, None),
+        ];
+        let promoted = take_running_import_for(game_profile::Game::BelowZero, &mut jobs)
+            .expect("running Below Zero import");
+        assert_eq!(promoted.profile(), game_profile::Game::BelowZero);
+        assert!(promoted.is_running() && !promoted.is_queued());
+        assert_eq!(jobs.len(), 2);
+        assert!(jobs.iter().any(|job| job.is_queued()));
+        assert!(
+            jobs.iter()
+                .any(|job| job.profile() == game_profile::Game::Subnautica)
+        );
+
+        // With only a queued job for the target game, that job is
+        // the one shown, so no duplicate first-import form appears.
+        let promoted = take_running_import_for(game_profile::Game::BelowZero, &mut jobs)
+            .expect("queued Below Zero import");
+        assert!(promoted.is_queued());
+        assert_eq!(jobs.len(), 1);
+
+        // No running job for the target game leaves the fresh
+        // first-import form in place and every job untouched.
+        assert!(take_running_import_for(game_profile::Game::BelowZero, &mut jobs).is_none());
+        assert_eq!(jobs.len(), 1);
     }
     #[test]
     fn finished_import_retention_is_bounded_per_game() {

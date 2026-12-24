@@ -193,6 +193,19 @@ pub fn meal_nutrition(
     Some(above * first - decrement * above * (above - 1.) * 0.5 + (count - above) * floor)
 }
 
+/// Uses in one packed item from its imported Eatable charges.
+/// Only a whole, positive charge count is defensible as a use
+/// count; anything else (absent, fractional, zero, negative)
+/// stays unknown rather than being rounded into a guess.
+pub fn item_uses(charges: Option<f64>) -> Option<u32> {
+    let charges = charges.filter(|v| v.is_finite())?;
+    if charges >= 1. && charges.fract() == 0. && charges <= 1000. {
+        Some(charges as u32)
+    } else {
+        None
+    }
+}
+
 pub fn harvests(growth: Option<f64>, interval: Option<f64>, hours: f64) -> Option<u32> {
     let first = growth?;
     if !first.is_finite() || first < 0. || !hours.is_finite() || hours < 0. {
@@ -209,6 +222,52 @@ pub fn harvests(growth: Option<f64>, interval: Option<f64>, hours: f64) -> Optio
             .unwrap_or(0)
             .saturating_add(1),
     )
+}
+
+/// One crop's garden projection, shared by the GUI and MCP so the
+/// two cannot drift. The first harvest yields the planned amount;
+/// each later regrowth cycle yields one item, matching the
+/// imported one-fruit-per-interval rule. One harvested item per
+/// plant is reserved for replanting when an imported link proves
+/// the harvest can replant the crop.
+#[derive(Clone, Copy, Default)]
+pub struct GardenProjection {
+    pub cycles: Option<u32>,
+    pub gross_items: f64,
+    pub reserved_items: f64,
+    pub net_items: f64,
+    pub food: Option<f64>,
+    pub water: Option<f64>,
+}
+pub fn garden_projection(
+    plants: u32,
+    first_harvest: u32,
+    growth: Option<f64>,
+    interval: Option<f64>,
+    hours: f64,
+    reserve_per_plant: bool,
+    food_per_item: Option<f64>,
+    water_per_item: Option<f64>,
+) -> GardenProjection {
+    let cycles = harvests(growth, interval, hours);
+    let gross_items = match cycles {
+        Some(0) | None => 0.,
+        Some(n) => plants as f64 * (first_harvest as f64 + (n - 1) as f64),
+    };
+    let reserved_items = if reserve_per_plant && cycles.is_some_and(|n| n > 0) {
+        gross_items.min(plants as f64)
+    } else {
+        0.
+    };
+    let net_items = gross_items - reserved_items;
+    GardenProjection {
+        cycles,
+        gross_items,
+        reserved_items,
+        net_items,
+        food: food_per_item.map(|v| v * net_items),
+        water: water_per_item.map(|v| v * net_items),
+    }
 }
 
 #[cfg(test)]
@@ -261,6 +320,29 @@ mod tests {
             meal_nutrition(Some(10.), None, true, 0., 100., 2, Some(-25.)),
             None
         );
+    }
+    #[test]
+    fn multi_charge_items_count_each_use_once() {
+        assert_eq!(item_uses(Some(1.)), Some(1));
+        assert_eq!(item_uses(Some(3.)), Some(3));
+        assert_eq!(item_uses(None), None);
+        assert_eq!(item_uses(Some(0.)), None);
+        assert_eq!(item_uses(Some(1.5)), None);
+        assert_eq!(item_uses(Some(-2.)), None);
+    }
+    #[test]
+    fn garden_projection_reserves_seed_and_keeps_unknown_axes() {
+        let p = garden_projection(4, 3, Some(100.), Some(50.), 1., true, None, Some(5.));
+        assert_eq!(p.cycles, Some(71));
+        assert_eq!(p.gross_items, 4. * (3. + 70.));
+        assert_eq!(p.reserved_items, 4.);
+        assert_eq!(p.net_items, p.gross_items - 4.);
+        assert_eq!(p.food, None);
+        assert_eq!(p.water, Some(5. * p.net_items));
+        let early = garden_projection(4, 3, Some(10000.), None, 1., true, Some(1.), Some(1.));
+        assert_eq!(early.cycles, Some(0));
+        assert_eq!(early.net_items, 0.);
+        assert_eq!(early.reserved_items, 0.);
     }
     #[test]
     fn crops_do_not_regrow_without_evidence() {

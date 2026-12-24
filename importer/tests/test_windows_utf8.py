@@ -32,7 +32,7 @@ class WindowsUtf8Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             args = encyclopedia_tests.EncyclopediaTests().fixture(Path(temporary))
             language = {
-                "Ency_Synthetic": "CO₂ coral — 珊瑚",
+                "Ency_Synthetic": "CO₂ coral – 珊瑚",
                 "EncyDesc_Synthetic": "温度 25°C × 2",
                 "EncyPath_Branch": "生物",
                 "EncyPath_Branch/Leaf": "Flora",

@@ -167,7 +167,7 @@ fn write_icon_cache(cache: &Path, image: &egui::ColorImage) {
 ///
 /// The manifest records the importer's normalized data root, which is
 /// `<install>/Subnautica_Data` on Windows and
-/// `Subnautica.app/Contents/Resources/Data` on macOS — the executable and
+/// `Subnautica.app/Contents/Resources/Data` on macOS – the executable and
 /// `.icns` live one or more levels above it, not inside it. Older or
 /// hand-written manifests may instead name the install root, the
 /// executable, the `.app`, or a `Managed` folder, so walk up from whatever
@@ -311,7 +311,7 @@ fn decode_icon(path: &Path) -> Option<egui::ColorImage> {
 }
 /// Decode the largest icon image in a PNG, `.icns`, `.ico`, or Windows
 /// executable. Icon entries are PNG-compressed at large sizes but legacy
-/// BMP/DIB at small ones — and some executables ship only DIB entries — so
+/// BMP/DIB at small ones – and some executables ship only DIB entries – so
 /// both encodings are handled and the largest image wins either way.
 fn decode_icon_bytes(bytes: &[u8]) -> Option<egui::ColorImage> {
     let entries = icon_entries(bytes);

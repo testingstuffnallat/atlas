@@ -114,7 +114,7 @@ impl Dashboard {
                 Stroke::new(1.5_f32, GOLD()),
             ));
         }
-        response.on_hover_text("Category symbol — no inventory icon in the imported data");
+        response.on_hover_text("Category symbol – no inventory icon in the imported data");
     }
 }
 #[cfg(test)]

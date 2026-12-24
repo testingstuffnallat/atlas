@@ -612,3 +612,84 @@ code.
 - Remove by: importing the crafting station, readable property
   names and group labels from the game data, so no category or
   key mapping is needed.
+
+## Power Load Planner assumptions
+
+- Where: `src/planning.rs` (`load_planner`, `solar_average_daylight`,
+  `night_seconds`, `runtime_seconds`, `fuel_items_per_day`), reusing
+  `forecast` and `daylight_factor`.
+- Rule: the planner uses only imported fields – Tools `fuels`,
+  `reactor_rates` and `day` (`seconds`, `sunrise`, `sunset`), and Base
+  Planning `energy` rates, capacities, solar depth curve and charger
+  fields. No generation rate, storage capacity, fuel value or day
+  length is hardcoded; a missing field makes that result unknown and
+  it is listed under Unknowns. The explicit modelling assumptions
+  are:
+  - Solar daylight follows the existing smooth sunrise-to-sunset
+    sine profile, so daily-average solar generation is peak rate
+    times `2 * (sunset - sunrise) / pi`. Biome sunlight, caves,
+    clouds and local light are not modelled.
+  - Night survival simulates one game day starting at sunset with
+    constant load, fuelled reactors at their imported rate, storage
+    pooled as one base and clamped at the summed imported capacity.
+    Separate bases, charging order and fuel running out mid-day are
+    not simulated; fuel runtime is reported separately.
+  - Fuel accounting is energy accounting at the user load target:
+    net drain is the target less Thermal and daily-average Solar
+    generation, and runtime divides loaded fuel energy (plus initial
+    stored power where shown) by that drain. Fuel use pausing at a
+    full storage cap is not timed.
+  - Reactor slot count, fuel item size and whether a fuel is
+    renewable are not imported. The fuel ranking is therefore energy
+    per item, which is per slot only if one item fills one slot, the
+    user enters how many items are loaded, and renewable is a user
+    tick box shown as unknown until ticked.
+  - One Thermal temperature and one Solar depth apply to every
+    counted unit in the planner; per-plant temperatures stay on the
+    Thermal Plant tab. Both thermal sliders use the Base Planning
+    0–200 °C range.
+  - Charger load assumes a full set of partly discharged standard
+    batteries or cells, and Moonpool/Recharge Platform load needs a
+    vehicle battery capacity, imported standard or user-entered,
+    matching Base Planning.
+- Why: the imported tables carry rates, capacities and day timing
+  but not local light, reactor inventories or fuel renewability, so
+  those parts are either modelled with the stated shape or left
+  unknown rather than filled in from outside knowledge.
+- Evidence: field audit of `tools/extract_planning.py` and
+  `tools/base_planner_rules.py` against `src/planning.rs` and
+  `src/base_planner_energy.rs`, 25 December 2026. The extractors
+  publish no slot count, item size or renewable flag for reactor
+  fuel, and reactor capacity is nullable.
+- Remove by: importing reactor inventory layout, fuel renewability
+  and a local-light/daylight curve from the game data, then ranking
+  per real slot and simulating fuel depletion inside the day cycle.
+
+## Base site score heuristic
+
+- Where: `src/companion/sites.rs` (`site_score`, `decay`).
+- Rule: the Base Locations site score is an Atlas heuristic, not a
+  game rule. Resources weigh 40, solar 20, thermal 20 and safety
+  20, renormalised over the parts with imported evidence. Material
+  units decay as `1 / (1 + (distance / search radius)^2)` and
+  saturate as `100 * (1 - exp(-units / 50))`; thermal saturates
+  over 300 m from the nearest imported vent or geyser; safety
+  saturates over five expected attack-capable fauna in the search
+  radius. Attack-capable means the imported tech info carries a
+  bite, attack or melee damage field, the same evidence the MCP
+  reports use; it is not proof of hostility. Depth, radiation and
+  entrances are shown but never scored: no imported rule says what
+  depth is best, and the companion model has no entrance records,
+  so nearest entrance stays unknown.
+- Why: players asked for one comparable number per site, but the
+  game files carry no site-quality formula. A transparent,
+  labelled heuristic with the evidence beside each part is more
+  honest than an unexplained ranking, and unknown parts are
+  excluded rather than scored as zero or perfect.
+- Evidence: Base Locations already imported scanner radii, solar
+  depth factor, vent placements, spawn expectations and tech-info
+  damage fields; the score only combines those. Checked
+  25 December 2026.
+- Remove by: importing an authored site-quality or danger rule
+  from the game data, including entrance records, and scoring
+  from that instead.

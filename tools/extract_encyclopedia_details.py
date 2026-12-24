@@ -376,7 +376,7 @@ def build(
             if stats:
                 entry["sections"].append(
                     {
-                        "title": tech + " — item statistics",
+                        "title": tech + " – item statistics",
                         "rows": [
                             {
                                 "label": k,
@@ -404,14 +404,14 @@ def build(
                     )
                 if rows:
                     entry["sections"].append(
-                        {"title": tech + " — crafting and equipment", "rows": rows}
+                        {"title": tech + " – crafting and equipment", "rows": rows}
                     )
             recipe = recipe_by_tech.get(tech)
             if recipe and recipe.get("ingredients"):
                 lookup = {r["id"]: r["name"] for r in recipe_list}
                 entry["sections"].append(
                     {
-                        "title": tech + " — crafting cost",
+                        "title": tech + " – crafting cost",
                         "rows": [
                             {
                                 "label": lookup.get(i["item"], i["item"]),

@@ -326,7 +326,7 @@ impl Viewer {
                                 .map(str::to_owned)
                                 .unwrap_or_else(|| {
                                     format!(
-                                        "{} — {} m",
+                                        "{} – {} m",
                                         if source == "mini2" {
                                             "Mini2"
                                         } else {
@@ -1625,10 +1625,10 @@ impl Viewer {
                     );
                 }
                 let counter = atlas.as_deref().map_or_else(
-                    || "0 Placed — 0 Slots".to_owned(),
+                    || "0 Placed – 0 Slots".to_owned(),
                     |a| {
                         format!(
-                            "{} Placed — {} Slots",
+                            "{} Placed – {} Slots",
                             crate::format::grouped(a.visible_objects.len()),
                             crate::format::grouped(a.visible_slots.len())
                         )

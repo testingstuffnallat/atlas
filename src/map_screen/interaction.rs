@@ -364,7 +364,7 @@ impl Atlas {
                                 if view_changed {
                                     self.reset_map_selection();
                                 }
-                                ui.collapsing("Options", |ui| {
+                                crate::ui_polish::collapsing_header(ui, "Options").show(ui, |ui| {
                                     let mut toggles_changed = ui.checkbox(&mut self.biome_map, "Biome Map").changed();
                                     toggles_changed |= ui.checkbox(&mut self.depth_view, "Depth Map").changed();
                                     if self.mesh_depth_enabled {
@@ -420,7 +420,7 @@ impl Atlas {
                                     if self.meta.capabilities().floating_island { ui.checkbox(&mut self.render_floating_island, "Render Floating Island"); }
                                     if ui.checkbox(&mut self.only_current_layer, "Only Display Objects in Current Layer").changed() { self.reset_map_selection(); }
                                 });
-                                ui.collapsing("Grids", |ui| {
+                                crate::ui_polish::collapsing_header(ui, "Grids").show(ui, |ui| {
                                     ui.checkbox(&mut self.grids.grid, "Grid")
                                         .on_hover_text("Adaptive 500 m, 100 m or 50 m lines as you zoom.");
                                     ui.checkbox(&mut self.grids.batch, "Batch Grid")
@@ -549,7 +549,7 @@ impl Atlas {
                                         ui.weak("No void or world-edge cells in this import.");
                                     }
                                 });
-                                ui.collapsing("Overlays", |ui| {
+                                crate::ui_polish::collapsing_header(ui, "Overlays").show(ui, |ui| {
                                     let mut biome_highlights = self.biome_highlights;
                                     if ui
                                         .checkbox(&mut biome_highlights, "Biome Highlights")
@@ -593,7 +593,7 @@ impl Atlas {
                                     }
                                 });
                                 if self.object_renders_enabled {
-                                  ui.collapsing("Object Renders", |ui| {
+                                  crate::ui_polish::collapsing_header(ui, "Object Renders").show(ui, |ui| {
                                     ui.checkbox(&mut self.alien_bases,"Alien Bases");
                                     if self.alien_bases {ui.checkbox(&mut self.alien_base_textures,"Alien base model textures");}
                                     ui.checkbox(&mut self.degasi_bases,"Degasi Bases");
@@ -718,7 +718,7 @@ impl Atlas {
                                 ui.checkbox(&mut self.locators_across_layers, "Player / Vehicles Across Layers");
                                 ui.checkbox(&mut self.save_radiation, "Current Radiation Radius");
                                 ui.add_enabled_ui(self.save.is_some(), |ui| { let slots = ui.checkbox(&mut self.save_slots, "Show Saved Slot Locations"); if self.save.is_none() { slots.on_disabled_hover_text("Load a save in Saves first."); } });
-                                ui.collapsing("Loaded Slots", |ui| {
+                                crate::ui_polish::collapsing_header(ui, "Loaded Slots").show(ui, |ui| {
                                     crate::ui_polish::search_field_secondary(ui, &mut self.loaded_search, "Search loaded objects…");
                                     let query = crate::ui_polish::normalised_query(&self.loaded_search);
                                     for (category, rows) in &self.loaded_groups {
@@ -1702,12 +1702,12 @@ impl Atlas {
                     }
                 }
                 self.status = format!(
-                    "{} Placed — {} Slots — {} Drawn{}",
+                    "{} Placed – {} Slots – {} Drawn{}",
                     crate::format::grouped(self.visible_objects.len()),
                     crate::format::grouped(self.visible_slots.len()),
                     crate::format::grouped(drawn),
                     if saved_drawn > 0 {
-                        format!(" — {} Save Markers", crate::format::grouped(saved_drawn))
+                        format!(" – {} Save Markers", crate::format::grouped(saved_drawn))
                     } else {
                         String::new()
                     }

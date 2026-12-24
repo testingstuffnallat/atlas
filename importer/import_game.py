@@ -1777,7 +1777,7 @@ class Importer:
                             dict(
                                 event="progress",
                                 stage=stage,
-                                message=f"{message} — still working ({seconds}s since the last update)",
+                                message=f"{message} – still working ({seconds}s since the last update)",
                             )
                         ),
                         flush=True,
@@ -2028,7 +2028,7 @@ class Importer:
                     elapsed = int(time.monotonic() - started)
                     emit(
                         stage=self.stage,
-                        message=f"{activity} — still running ({elapsed // 60}m {elapsed % 60:02d}s elapsed)",
+                        message=f"{activity} – still running ({elapsed // 60}m {elapsed % 60:02d}s elapsed)",
                     )
                     last_notice = time.monotonic()
                     if getattr(self, "script_progress", None):
