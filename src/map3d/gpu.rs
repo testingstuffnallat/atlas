@@ -97,6 +97,64 @@ impl AuthoredUniforms {
         }
     }
 }
+/// Create a 1x1 texture that is sampler-complete on every driver.
+///
+/// macOS's GL driver reports `GLD_TEXTURE_INDEX_2D is unloadable` and
+/// substitutes a zero texture when a float sampler points at a unit with
+/// no texture, or at a texture whose minification filter expects mipmaps
+/// that were never generated. Every sampler in the terrain program must
+/// therefore always have a complete texture bound, even for branches the
+/// current draw does not take, so fallbacks are created with an explicit
+/// base/max level of 0, non-mipmap filters and clamp wrapping rather than
+/// relying on texture defaults.
+unsafe fn complete_texture(
+    gl: &glow::Context,
+    internal_format: u32,
+    format: u32,
+    data_type: u32,
+    data: &[u8],
+) -> Result<glow::Texture, String> {
+    // SAFETY: called with a current GL context; the texture is owned by
+    // the caller and `data` holds exactly one texel.
+    unsafe {
+        let texture = gl.create_texture()?;
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+        // Single-channel rows are not padded to four bytes.
+        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            internal_format as i32,
+            1,
+            1,
+            0,
+            format,
+            data_type,
+            glow::PixelUnpackData::Slice(Some(data)),
+        );
+        complete_sampler_parameters(gl);
+        Ok(texture)
+    }
+}
+
+/// Pin sampler state that keeps a single-level texture complete.
+unsafe fn complete_sampler_parameters(gl: &glow::Context) {
+    // SAFETY: called with a current GL context and a bound 2D texture.
+    unsafe {
+        for (parameter, value) in [
+            (glow::TEXTURE_MIN_FILTER, glow::NEAREST),
+            (glow::TEXTURE_MAG_FILTER, glow::NEAREST),
+            (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+            (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+            (glow::TEXTURE_BASE_LEVEL, 0),
+            (glow::TEXTURE_MAX_LEVEL, 0),
+        ] {
+            gl.tex_parameter_i32(glow::TEXTURE_2D, parameter, value as i32);
+        }
+    }
+}
+
 pub(crate) struct Gpu {
     pub(crate) export_pass: bool,
     pub(crate) export_clear: bool,
@@ -141,6 +199,9 @@ pub(crate) struct Gpu {
     pub(crate) floor_span: f32,
     pub(crate) trim_mask: glow::Texture,
     pub(crate) trim_enabled: bool,
+    /// Complete 1x1 fallback bound to terrain samplers that have no
+    /// real texture for the current draw.
+    pub(crate) white_texture: glow::Texture,
     pub(crate) aurora: [Option<Box<Gpu>>; 2],
     pub(crate) structures: std::collections::HashMap<String, Box<Gpu>>,
     pub(crate) model_textures: std::collections::HashMap<String, glow::Texture>,
@@ -367,29 +428,13 @@ impl Gpu {
             gl.vertex_attrib_pointer_f32(2, 3, glow::FLOAT, false, 12, 0);
             gl.bind_vertex_array(None);
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
-            let floor_clip = gl.create_texture()?;
-            gl.bind_texture(glow::TEXTURE_2D, Some(floor_clip));
-            gl.tex_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                glow::R32F as i32,
-                1,
-                1,
-                0,
+            let floor_clip = complete_texture(
+                gl,
+                glow::R32F,
                 glow::RED,
                 glow::FLOAT,
-                glow::PixelUnpackData::Slice(Some(&10000.0f32.to_ne_bytes())),
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MIN_FILTER,
-                glow::NEAREST as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MAG_FILTER,
-                glow::NEAREST as i32,
-            );
+                &10000.0f32.to_ne_bytes(),
+            )?;
             let marker_program = marker_program(gl, &header)?;
             let marker_vao = gl.create_vertex_array()?;
             let marker_buffer = gl.create_buffer()?;
@@ -401,25 +446,15 @@ impl Gpu {
             }
             gl.bind_vertex_array(None);
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
-            let trim_mask = gl.create_texture()?;
-            gl.bind_texture(glow::TEXTURE_2D, Some(trim_mask));
-            gl.tex_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                glow::R8 as i32,
-                1,
-                1,
-                0,
-                glow::RED,
+            let trim_mask =
+                complete_texture(gl, glow::R8, glow::RED, glow::UNSIGNED_BYTE, &[255u8])?;
+            let white_texture = complete_texture(
+                gl,
+                glow::RGBA8,
+                glow::RGBA,
                 glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(Some(&[255u8])),
-            );
-            for axis in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
-                gl.tex_parameter_i32(glow::TEXTURE_2D, axis, glow::NEAREST as i32);
-            }
-            for axis in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T] {
-                gl.tex_parameter_i32(glow::TEXTURE_2D, axis, glow::CLAMP_TO_EDGE as i32);
-            }
+                &[255, 255, 255, 255],
+            )?;
             Ok(Self {
                 aurora: [None, None],
                 structures: Default::default(),
@@ -476,6 +511,7 @@ impl Gpu {
                 top_down: false,
                 floor_clip,
                 trim_mask,
+                white_texture,
                 trim_enabled: false,
                 floor_clip_enabled: false,
                 floor_origin: [0.0; 2],
@@ -493,6 +529,12 @@ impl Gpu {
         self.floor_clip_enabled = self.top_down && !atlas.layer.is_surface_or_land();
         self.floor_origin = [atlas.meta.origin[0], atlas.meta.origin[2]];
         self.floor_span = atlas.meta.world_size;
+        let grid_texels = atlas.meta.width.checked_mul(atlas.meta.height).unwrap_or(0);
+        if self.floor_clip_enabled && atlas.maps[atlas.layer.index()].heights.len() != grid_texels {
+            // A mismatched upload would leave the sampler incomplete;
+            // keep the complete 1x1 fallback and skip floor clipping.
+            self.floor_clip_enabled = false;
+        }
         if self.floor_clip_enabled {
             let cuts: Vec<u8> = atlas.maps[atlas.layer.index()]
                 .heights
@@ -508,6 +550,7 @@ impl Gpu {
             unsafe {
                 gl.active_texture(glow::TEXTURE2);
                 gl.bind_texture(glow::TEXTURE_2D, Some(self.floor_clip));
+                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
                 gl.tex_image_2d(
                     glow::TEXTURE_2D,
                     0,
@@ -519,24 +562,30 @@ impl Gpu {
                     glow::FLOAT,
                     glow::PixelUnpackData::Slice(Some(&cuts)),
                 );
-                for axis in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
-                    gl.tex_parameter_i32(glow::TEXTURE_2D, axis, glow::NEAREST as i32);
-                }
-                for axis in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T] {
-                    gl.tex_parameter_i32(glow::TEXTURE_2D, axis, glow::CLAMP_TO_EDGE as i32);
-                }
+                complete_sampler_parameters(gl);
                 gl.active_texture(glow::TEXTURE0);
             }
         }
-        if self.trim_enabled {
-            let mask: Vec<u8> = crate::maps::trim_inside(&atlas.meta, &atlas.map_biomes)
+        let trim_mask = self.trim_enabled.then(|| {
+            crate::maps::trim_inside(&atlas.meta, &atlas.map_biomes)
                 .iter()
                 .map(|inside| if *inside { 255 } else { 0 })
-                .collect();
+                .collect::<Vec<u8>>()
+        });
+        if trim_mask
+            .as_ref()
+            .is_some_and(|mask| mask.len() != grid_texels)
+        {
+            // Keep the complete 1x1 fallback rather than uploading a
+            // mismatched mask that leaves the sampler incomplete.
+            self.trim_enabled = false;
+        }
+        if let Some(mask) = trim_mask.filter(|_| self.trim_enabled) {
             // SAFETY: called with a current GL context; mask is width*height bytes.
             unsafe {
                 gl.active_texture(glow::TEXTURE3);
                 gl.bind_texture(glow::TEXTURE_2D, Some(self.trim_mask));
+                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
                 gl.tex_image_2d(
                     glow::TEXTURE_2D,
                     0,
@@ -548,11 +597,9 @@ impl Gpu {
                     glow::UNSIGNED_BYTE,
                     glow::PixelUnpackData::Slice(Some(&mask)),
                 );
-                // The trim cut follows exact raster cell edges.
-                let filter = glow::NEAREST as i32;
-                for axis in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
-                    gl.tex_parameter_i32(glow::TEXTURE_2D, axis, filter);
-                }
+                // The trim cut follows exact raster cell edges, so the
+                // complete-sampler parameters use NEAREST filtering.
+                complete_sampler_parameters(gl);
                 gl.active_texture(glow::TEXTURE0);
             }
         }
@@ -705,7 +752,7 @@ impl Gpu {
                     gl.disable(glow::BLEND);
                 }
                 gl.depth_mask(policy.depth_write);
-                gl.bind_texture(glow::TEXTURE_2D, *texture);
+                gl.bind_texture(glow::TEXTURE_2D, texture.or(Some(model.white_texture)));
                 gl.uniform_1_f32(
                     uniforms.textured.as_ref(),
                     if texture.is_some() { 1. } else { -1. },
@@ -931,6 +978,20 @@ impl Gpu {
                 gl.get_uniform_location(self.program, "u_range").as_ref(),
                 &options.range,
             );
+            // Bind a complete texture to every sampler in the program
+            // before the first draw, including the depth prepass whose
+            // branches do not sample them: macOS validates inactive
+            // samplers and substitutes a zero texture for incomplete
+            // units. Terrain colour draws replace units 0 and 1 with
+            // material textures and restore the fallback afterwards.
+            for (unit, uniform) in [(0, "u_texture"), (1, "u_cap_texture")] {
+                gl.active_texture(glow::TEXTURE0 + unit);
+                gl.bind_texture(glow::TEXTURE_2D, Some(self.white_texture));
+                gl.uniform_1_i32(
+                    gl.get_uniform_location(self.program, uniform).as_ref(),
+                    unit as i32,
+                );
+            }
             gl.uniform_1_i32(
                 gl.get_uniform_location(self.program, "u_floor_clip")
                     .as_ref(),
@@ -1410,6 +1471,7 @@ impl Gpu {
                 gl.delete_vertex_array(self.resolve_vao);
                 gl.delete_texture(self.floor_clip);
                 gl.delete_texture(self.trim_mask);
+                gl.delete_texture(self.white_texture);
                 gl.delete_renderbuffer(self.depth);
             }
             for tile in self.export_tiles.drain(..) {

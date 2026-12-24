@@ -844,16 +844,16 @@ impl Graphics {
                         glow::UNSIGNED_BYTE,
                         glow::PixelUnpackData::Slice(Some(&[255, 255, 255, 255])),
                     );
-                    gl.tex_parameter_i32(
-                        glow::TEXTURE_2D,
-                        glow::TEXTURE_MIN_FILTER,
-                        glow::NEAREST as i32,
-                    );
-                    gl.tex_parameter_i32(
-                        glow::TEXTURE_2D,
-                        glow::TEXTURE_MAG_FILTER,
-                        glow::NEAREST as i32,
-                    );
+                    for (parameter, value) in [
+                        (glow::TEXTURE_MIN_FILTER, glow::NEAREST),
+                        (glow::TEXTURE_MAG_FILTER, glow::NEAREST),
+                        (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+                        (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+                        (glow::TEXTURE_BASE_LEVEL, 0),
+                        (glow::TEXTURE_MAX_LEVEL, 0),
+                    ] {
+                        gl.tex_parameter_i32(glow::TEXTURE_2D, parameter, value as i32);
+                    }
                     std::collections::HashMap::from([("__white".into(), white)])
                 },
                 program,

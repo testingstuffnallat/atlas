@@ -520,23 +520,25 @@ impl Events {
                                                 badge_text_width,
                                                 ui.spacing().item_spacing.x,
                                             );
+                                            // One tooltip only: the complete
+                                            // text goes into the row, which
+                                            // attaches it. Adding a second
+                                            // on_hover_text here stacked two
+                                            // popups over the list.
+                                            let tooltip = if crate::identifiers::prefer_ids() {
+                                                title.clone()
+                                            } else {
+                                                format!("{title}\n{}", event.id)
+                                            };
                                             let response = event_row(
                                                 ui,
                                                 width,
                                                 self.selected == Some(*index),
                                                 title,
+                                                &tooltip,
                                                 color,
                                             );
-                                            if response
-                                                .on_hover_text(
-                                                    if crate::identifiers::prefer_ids() {
-                                                        title.clone()
-                                                    } else {
-                                                        format!("{title}\n{}", event.id)
-                                                    },
-                                                )
-                                                .clicked()
-                                            {
+                                            if response.clicked() {
                                                 self.selected = Some(*index);
                                             }
                                             if let Some((badge, color)) = badge {
@@ -807,13 +809,14 @@ fn event_row(
     width: f32,
     selected: bool,
     title: &str,
+    tooltip: &str,
     color: egui::Color32,
 ) -> egui::Response {
     crate::ui_polish::selectable_row_sized(
         ui,
         selected,
         RichText::new(title).color(color),
-        title,
+        tooltip,
         width,
         None,
     )

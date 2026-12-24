@@ -672,6 +672,20 @@ enum WrapEvent {
     Newline,
 }
 
+/// A trailing number belongs to the word before it (`Contact 2`,
+/// `Log 1`, `2/3`): wrapping must move the pair together rather
+/// than orphaning the number on its own line.
+fn is_trailing_number(word: &str) -> bool {
+    let core = word
+        .trim_matches(|c| matches!(c, '(' | ')' | '[' | ']' | '.' | ',' | ';' | ':' | '!' | '?'));
+    !core.is_empty()
+        && core.chars().next().is_some_and(|c| c.is_ascii_digit())
+        && core
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '.' | '/' | '-'))
+        && core.chars().any(|c| c.is_ascii_digit())
+}
+
 /// Lay out list text with explicit line breaks, in preference order:
 /// whole words at whitespace, then capital-letter boundaries inside
 /// a word too wide for the line, then individual letters only when
@@ -765,7 +779,24 @@ pub(crate) fn wrapped_list_job(
             words.push((separator, word_start..cursor));
         }
 
+        // Group a trailing number with its preceding word into one
+        // wrap unit, unless the pair cannot fit a line at all, in
+        // which case the words fall back to wrapping separately.
+        let mut units: Vec<(Option<std::ops::Range<usize>>, std::ops::Range<usize>)> = Vec::new();
         for (separator, word) in words {
+            if is_trailing_number(&job.text[word.clone()])
+                && let Some((_, previous)) = units.last_mut()
+            {
+                let paired = previous.start..word.end;
+                if job_range_width(ui, &job, paired.clone(), &style) <= width + eps {
+                    *previous = paired;
+                    continue;
+                }
+            }
+            units.push((separator, word));
+        }
+
+        for (separator, word) in units {
             let word_width = job_range_width(ui, &job, word.clone(), &style);
             let separator_width = if line_has_text && separator.is_some() {
                 space_width
@@ -969,17 +1000,29 @@ pub(crate) fn wrapped_text_height(
     ui.painter().layout_job(job).size().y
 }
 
-/// The one height for a text-only list row at `width`: the shared
-/// one-line row height, growing only when wrapping is enabled and
-/// the text genuinely needs more lines.
-pub fn text_list_row_height(
+/// Shared layout for a text-only selectable row: the exact galley
+/// that will be painted and the height that contains it. Measuring
+/// and painting must use this one layout; handing the pre-wrapped
+/// job to `egui::Button` let its atom layout re-wrap/truncate at a
+/// slightly narrower width (empty right-text atom plus gaps), so
+/// rows gained a line the virtualised list had not allocated and
+/// painted over the next row, or collapsed to an ellipsis.
+fn selectable_text_layout(
     ui: &egui::Ui,
-    text: impl Into<egui::WidgetText>,
+    text: egui::WidgetText,
     width: f32,
     right_text: Option<&str>,
-) -> f32 {
+) -> (f32, std::sync::Arc<egui::Galley>, f32) {
+    let padding = ui.spacing().button_padding;
+    let right = right_text
+        .filter(|text| !text.is_empty())
+        .map(|text| text_width(ui, text) + ui.spacing().item_spacing.x)
+        .unwrap_or(0.0);
+    let full_inner = (width - padding.x * 2.0).max(1.0);
+    let inner = (full_inner - right).max(1.0);
     if !list_entry_wrap() {
-        return row_height(ui);
+        let job = wrapped_list_job(ui, text, inner, egui::TextStyle::Button);
+        return (row_height(ui), ui.painter().layout_job(job), right);
     }
     // A trailing status must not turn a name that fits the row on
     // its own into a two-line row: that name shares the one line
@@ -987,23 +1030,36 @@ pub fn text_list_row_height(
     // that wraps even without the status wraps in the width left
     // beside it, so measure that narrower width or the extra line
     // the status forces would clip.
-    let text = text.into();
-    let inner = (width - ui.spacing().button_padding.x * 2.0).max(1.0);
-    let one_line = wrapped_text_height(ui, text.clone(), inner, egui::TextStyle::Button)
-        <= egui::TextStyle::Button.resolve(ui.style()).size * 1.3 + 1.0;
+    let one_line_height =
+        wrapped_text_height(ui, text.clone(), full_inner, egui::TextStyle::Button);
+    let one_line = one_line_height <= egui::TextStyle::Button.resolve(ui.style()).size * 1.3 + 1.0;
+    let mut job = wrapped_list_job(ui, text, inner, egui::TextStyle::Button);
     if one_line {
-        return row_height(ui);
+        job.wrap.max_width = inner;
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        return (row_height(ui), ui.painter().layout_job(job), right);
     }
-    let right = right_text
-        .filter(|text| !text.is_empty())
-        .map(|text| text_width(ui, text) + ui.spacing().item_spacing.x)
-        .unwrap_or(0.0);
-    let text_height =
-        wrapped_text_height(ui, text, (inner - right).max(1.0), egui::TextStyle::Button);
+    let galley = ui.painter().layout_job(job);
     // List Entry Size scales the one-line baseline (row_height);
     // multiplying the whole wrapped text height by it as well made
     // two-line rows three to four lines tall at large settings.
-    row_height(ui).max(text_height + ui.spacing().button_padding.y * 2.0 + 2.0)
+    let height = row_height(ui).max(galley.size().y + padding.y * 2.0 + 2.0);
+    (height, galley, right)
+}
+
+/// The one height for a text-only list row at `width`: the shared
+/// one-line row height, growing only when wrapping is enabled and
+/// the text genuinely needs more lines. This is exactly the height
+/// `selectable_row_sized` allocates for the same inputs, so
+/// virtualised lists can declare it up front.
+pub fn text_list_row_height(
+    ui: &egui::Ui,
+    text: impl Into<egui::WidgetText>,
+    width: f32,
+    right_text: Option<&str>,
+) -> f32 {
+    selectable_text_layout(ui, text.into(), width, right_text).0
 }
 
 /// Height for a plain text label inside a list row, using the same
@@ -1019,7 +1075,12 @@ pub fn list_label_height(ui: &egui::Ui, text: RichText, width: f32) -> f32 {
 /// A selectable text-only list row at an explicit width. Short rows
 /// all share `row_height`; long names wrap and grow the row when
 /// Wrap List Entry Text is enabled, otherwise they truncate with
-/// the full text on hover.
+/// the full text on hover. Painted from the measured galley (see
+/// `selectable_text_layout`) rather than through `egui::Button`, so
+/// the painted lines always match the allocated height and a
+/// wrapped row never collapses to an ellipsis. Exactly one hover
+/// tooltip is attached here; callers must pass the complete tooltip
+/// as `full_text` instead of adding a second `on_hover_text`.
 pub fn selectable_row_sized(
     ui: &mut egui::Ui,
     selected: bool,
@@ -1028,27 +1089,53 @@ pub fn selectable_row_sized(
     width: f32,
     right_text: Option<&str>,
 ) -> egui::Response {
-    let text = text.into();
-    let height = text_list_row_height(ui, text.clone(), width, right_text);
-    let right = right_text
-        .filter(|text| !text.is_empty())
-        .map(|text| text_width(ui, text) + ui.spacing().item_spacing.x)
-        .unwrap_or(0.0);
-    let inner = (width - ui.spacing().button_padding.x * 2.0 - right).max(1.0);
-    let full_inner = (width - ui.spacing().button_padding.x * 2.0).max(1.0);
-    let one_line = wrapped_text_height(ui, text.clone(), full_inner, egui::TextStyle::Button)
-        <= egui::TextStyle::Button.resolve(ui.style()).size * 1.3 + 1.0;
-    let text = wrapped_list_text(ui, text, inner, egui::TextStyle::Button);
-    let button = egui::Button::selectable(selected, text).right_text(right_text.unwrap_or(""));
-    ui.add_sized(
-        [width, height],
-        if list_entry_wrap() && !one_line {
-            button.wrap()
-        } else {
-            button.truncate()
-        },
-    )
-    .on_hover_text(full_text)
+    let (height, galley, right) = selectable_text_layout(ui, text.into(), width, right_text);
+    let padding = ui.spacing().button_padding;
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width.max(0.0), height), egui::Sense::click());
+    let visuals = ui.style().interact_selectable(&response, selected);
+    let painter = ui.painter_at(rect);
+    if selected || response.hovered() || response.has_focus() {
+        painter.rect(
+            rect,
+            visuals.corner_radius,
+            visuals.weak_bg_fill,
+            visuals.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
+    painter.galley(
+        egui::pos2(
+            rect.left() + padding.x,
+            rect.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        visuals.text_color(),
+    );
+    if let Some(value) = right_text.filter(|text| !text.is_empty()) {
+        let job = egui::WidgetText::from(RichText::new(value).weak()).into_layout_job(
+            ui.style(),
+            egui::FontSelection::Style(egui::TextStyle::Button),
+            egui::Align::Max,
+        );
+        let mut job = (*job).clone();
+        job.wrap.max_width = (right - ui.spacing().item_spacing.x).max(1.0);
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        let value_galley = painter.layout_job(job);
+        painter.galley(
+            egui::pos2(
+                rect.right() - padding.x - value_galley.size().x,
+                rect.center().y - value_galley.size().y / 2.0,
+            ),
+            value_galley,
+            visuals.text_color(),
+        );
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), full_text)
+    });
+    response.on_hover_text(full_text)
 }
 
 /// A selectable list row with its icon slots inside the selection
@@ -4244,6 +4331,9 @@ mod tests {
                         ("DeepGrandReefAbandonedBase (1/0)", 290.0),
                         ("PDADataTerminal", 120.0),
                         ("Precursor Prison Aquarium", 180.0),
+                        ("Precursor Prison Aquarium Emperor Log 1", 260.0),
+                        ("Emperor Telepathic Contact 2", 240.0),
+                        ("Emperor Telepathic Contact 3", 200.0),
                         ("abcdefghijklmnopqrstuvwxyz", 90.0),
                     ] {
                         let job = wrapped_list_job(ui, text.into(), width, egui::TextStyle::Body);
@@ -4301,9 +4391,34 @@ mod tests {
                 );
             }
         }
+        // A trailing number stays with the word before it instead
+        // of wrapping alone onto the next line.
+        for wrapped in [&results[4].1, &results[5].1, &results[6].1] {
+            for line in wrapped.lines() {
+                assert!(
+                    !matches!(line.trim(), "1" | "2" | "3"),
+                    "orphaned trailing number in {wrapped:?}"
+                );
+            }
+        }
+        assert!(
+            results[4].1.lines().any(|line| line.contains("Log 1")),
+            "{:?}",
+            results[4].1
+        );
+        assert!(
+            results[5].1.lines().any(|line| line.contains("Contact 2")),
+            "{:?}",
+            results[5].1
+        );
+        assert!(
+            results[6].1.lines().any(|line| line.contains("Contact 3")),
+            "{:?}",
+            results[6].1
+        );
         // Long lowercase token falls back to letters.
-        assert!(results[4].1.contains('\n'), "{:?}", results[4].1);
-        assert_eq!(results[4].1.replace('\n', ""), results[4].0);
+        assert!(results[7].1.contains('\n'), "{:?}", results[7].1);
+        assert_eq!(results[7].1.replace('\n', ""), results[7].0);
     }
 
     #[test]
@@ -4503,6 +4618,76 @@ mod tests {
             variable_visible_range(&[10.0, 30.0, 10.0], 5.0, 12.0, 52.0),
             1..3
         );
+    }
+
+    #[test]
+    fn wrapped_selectable_rows_paint_inside_their_declared_height() {
+        // Regression: long Events titles wrapped to a line the
+        // virtualised list had not allocated (painting over the
+        // next row) or collapsed to an ellipsis, because the
+        // pre-wrapped job was re-laid-out by egui::Button at a
+        // narrower width than it was measured at. The painted
+        // galley must be the measured one, inside the declared
+        // height, with no ellipsis while wrapping is on.
+        let ctx = egui::Context::default();
+        crate::apply_atlas_theme(&ctx, 18.0);
+        set_list_entry_options(true, 1.0);
+        let title = "Precursor Prison Aquarium Emperor Log 1";
+        let mut declared = 0.0;
+        let mut rects = Vec::new();
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(420., 500.),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    declared = text_list_row_height(ui, title, 280.0, None);
+                    for _ in 0..2 {
+                        rects.push(selectable_row_sized(ui, false, title, title, 280.0, None).rect);
+                    }
+                });
+            },
+        );
+        set_list_entry_options(DEFAULT_LIST_ENTRY_WRAP, 1.0);
+        assert_eq!(rects[0].height(), declared, "{rects:?} vs {declared}");
+        assert!(
+            rects[1].top() >= rects[0].bottom(),
+            "rows overlap: {rects:?}"
+        );
+        let painted: Vec<&egui::epaint::TextShape> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text().contains("Precursor") => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(painted.len(), 2, "one galley per row");
+        for (text, rect) in painted.iter().zip(&rects) {
+            assert!(
+                !text.galley.text().contains('\u{2026}'),
+                "wrapped row ellipsised: {:?}",
+                text.galley.text()
+            );
+            assert!(
+                text.galley
+                    .text()
+                    .lines()
+                    .any(|line| line.contains("Log 1")),
+                "trailing number orphaned: {:?}",
+                text.galley.text()
+            );
+            assert!(
+                text.pos.y >= rect.top() - 1.0
+                    && text.pos.y + text.galley.size().y <= rect.bottom() + 1.0,
+                "painted text escapes its row: {:?} in {rect:?}",
+                text.galley.text()
+            );
+        }
     }
 
     #[test]

@@ -726,16 +726,16 @@ impl Gpu {
                 glow::UNSIGNED_BYTE,
                 glow::PixelUnpackData::Slice(Some(&[255; 4])),
             );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MIN_FILTER,
-                glow::LINEAR as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MAG_FILTER,
-                glow::LINEAR as i32,
-            );
+            for (parameter, value) in [
+                (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
+                (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+                (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+                (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+                (glow::TEXTURE_BASE_LEVEL, 0),
+                (glow::TEXTURE_MAX_LEVEL, 0),
+            ] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, parameter, value as i32);
+            }
             let type_buffer = gl.create_buffer()?;
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(type_buffer));
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &data.types, glow::STATIC_DRAW);
@@ -935,9 +935,13 @@ impl Gpu {
                 );
                 gl.draw_elements(glow::TRIANGLES, count, glow::UNSIGNED_INT, start);
             }
-            gl.active_texture(glow::TEXTURE1);
-            gl.bind_texture(glow::TEXTURE_2D, None);
-            gl.active_texture(glow::TEXTURE0);
+            // Restore complete fallbacks instead of unbinding: later
+            // draws with this program validate every sampler unit even
+            // when their branch does not sample it.
+            for unit in [1, 0] {
+                gl.active_texture(glow::TEXTURE0 + unit);
+                gl.bind_texture(glow::TEXTURE_2D, Some(self.white_texture));
+            }
         }
     }
     /// (materials, textured materials, uploaded textures) for status lines.
