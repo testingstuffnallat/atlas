@@ -1312,3 +1312,18 @@ fn mesh_rejects_truncation_and_invalid_indices() {
     assert!(read_mesh(&path).is_err());
     std::fs::remove_dir_all(root).unwrap();
 }
+#[test]
+fn successful_map_counts_are_diagnostic_but_failures_are_actionable() {
+    assert!(detail_status_is_diagnostic(
+        "33 / 2325 detail tiles loaded, 2941040 triangles, distance-based LOD"
+    ));
+    assert!(detail_status_is_diagnostic(
+        "Full Mesh, 1 m, fixed resolution, 33 / 2325 sections, 2941040 triangles"
+    ));
+    assert!(!detail_status_is_diagnostic(
+        "Map tiles do not match the selected import. Reimport this map."
+    ));
+    assert!(!detail_status_is_diagnostic(
+        "Unsupported detail tile index"
+    ));
+}

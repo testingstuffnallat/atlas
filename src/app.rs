@@ -1896,19 +1896,43 @@ impl DistributionApp {
         let previous = self.screen;
         self.tab_keyboard(ctx);
         egui::TopBottomPanel::top("application_tabs").show(ctx, |ui| {
-            // Wrapped, never clipped: at narrow widths or large
-            // text the tabs flow onto a second row in reading
-            // order instead of running off the window edge.
-            ui.horizontal_wrapped(|ui| {
-                for (screen, name) in primary_tabs(game_profile::active(), self.unfinished.map_3d) {
-                    self.navigation_tab(ui, screen, name);
-                }
-                self.navigation_tab(ui, AppScreen::GameData, "Import Data");
-                if game_profile::capabilities().save_files {
-                    self.navigation_tab(ui, AppScreen::Saves, "Saves");
-                }
-                self.navigation_tab(ui, AppScreen::Settings, "Settings");
-            });
+            let primary: Vec<_> =
+                primary_tabs(game_profile::active(), self.unfinished.map_3d).collect();
+            let mut utility = vec![(AppScreen::GameData, "Import Data")];
+            if game_profile::capabilities().save_files {
+                utility.push((AppScreen::Saves, "Saves"));
+            }
+            utility.push((AppScreen::Settings, "Settings"));
+            let spacing = ui.spacing().item_spacing.x;
+            let tabs_width = |tabs: &[(AppScreen, &'static str)]| {
+                tabs.iter()
+                    .map(|(_, name)| crate::ui_polish::button_width(ui, name))
+                    .sum::<f32>()
+                    + spacing * tabs.len().saturating_sub(1) as f32
+            };
+            // Keep the utility tabs right-aligned whenever both groups
+            // fit with a clear gap. Only at narrow widths or large text
+            // do all tabs wrap in reading order instead of clipping.
+            if tabs_width(&primary) + tabs_width(&utility) + spacing * 2.0 <= ui.available_width() {
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        for (screen, name) in utility.iter().rev() {
+                            self.navigation_tab(ui, *screen, name);
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            for (screen, name) in &primary {
+                                self.navigation_tab(ui, *screen, name);
+                            }
+                        });
+                    });
+                });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    for (screen, name) in primary.iter().chain(&utility) {
+                        self.navigation_tab(ui, *screen, name);
+                    }
+                });
+            }
         });
         if previous == AppScreen::Encyclopedia && self.screen != previous {
             self.encyclopedia.stop_audio();

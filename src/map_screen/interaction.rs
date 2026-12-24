@@ -1694,15 +1694,16 @@ impl Atlas {
                 // just above the footer, so the footer itself stays
                 // one row high in every toggle state.
                 let mut status_lines = Vec::new();
+                let map_debug = self.map_render_debug != debug::MapRenderDebug::Off;
                 if (!self.terrain_lod || self.terrain_colours)
                     && let Some((viewer, _)) = terrain_view.as_ref()
-                    && !viewer.detail_status().is_empty()
+                    && !viewer.visible_detail_status(map_debug).is_empty()
                 {
-                    status_lines.push(viewer.detail_status().to_owned());
+                    status_lines.push(viewer.visible_detail_status(map_debug).to_owned());
                 }
                 if self.terrain_colours
                     && let Some((viewer, _)) = terrain_view.as_ref()
-                    && let Some(status) = viewer.terrain_texture_status()
+                    && let Some(status) = viewer.terrain_texture_status(map_debug)
                 {
                     status_lines.push(status);
                 }

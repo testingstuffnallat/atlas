@@ -30,6 +30,11 @@ fn camera_input_active(ctx: &egui::Context) -> bool {
             || camera::CAMERA_MOVE_KEYS.iter().any(|k| i.key_down(*k))
     })
 }
+fn detail_status_is_diagnostic(status: &str) -> bool {
+    status.contains("detail tiles loaded")
+        || status.contains("fixed resolution")
+        || status.contains("triangles")
+}
 mod camera;
 use camera::*;
 pub(crate) mod geometry;
@@ -176,8 +181,15 @@ impl Viewer {
             self.reload();
         }
     }
-    pub fn detail_status(&self) -> &str {
-        &self.detail_status
+    /// Detail status for display. Successful tile and triangle counts are
+    /// diagnostics and only show with Map Render Debug enabled; actionable
+    /// mismatch, unsupported-index and load-failure messages always show.
+    pub fn visible_detail_status(&self, debug: bool) -> &str {
+        if debug || !detail_status_is_diagnostic(&self.detail_status) {
+            &self.detail_status
+        } else {
+            ""
+        }
     }
     /// Current detail-tile sections for the Map Render Debug overlay:
     /// load order, loading/queued/overview/failed state per section.
@@ -1061,12 +1073,16 @@ impl Viewer {
             }
         }
     }
-    /// One visible line saying whether terrain textures actually loaded,
-    /// so a flat-looking map can be diagnosed from a screenshot instead of
-    /// guessing which stage silently fell back.
-    pub fn terrain_texture_status(&self) -> Option<String> {
+    /// Terrain-texture outcome for display. Missing-data and load-failure
+    /// messages always show because they are actionable; successful
+    /// material, texture and tile counts are diagnostics and only show
+    /// with Map Render Debug enabled.
+    pub fn terrain_texture_status(&self, debug: bool) -> Option<String> {
         if let Some(status) = &self.status {
             return Some(status.clone());
+        }
+        if !debug {
+            return None;
         }
         let gpu = self.gpu.as_ref()?;
         let g = gpu.lock().unwrap();
@@ -1386,12 +1402,14 @@ impl Viewer {
                 // appearance does not shrink the 3D viewport. The
                 // terrain-texture outcome shares this row instead of
                 // taking footer space from the shared bottom bar.
-                let status_line = match self.terrain_texture_status() {
-                    Some(terrain) if !self.detail_status.is_empty() => {
-                        format!("{}, {terrain}", self.detail_status)
+                let map_debug = self.map_render_debug != debug::MapRenderDebug::Off;
+                let detail_status = self.visible_detail_status(map_debug);
+                let status_line = match self.terrain_texture_status(map_debug) {
+                    Some(terrain) if !detail_status.is_empty() => {
+                        format!("{detail_status}, {terrain}")
                     }
                     Some(terrain) => terrain,
-                    None => self.detail_status.clone(),
+                    None => detail_status.to_owned(),
                 };
                 ui.add(egui::Label::new(egui::RichText::new(&status_line).weak()).truncate())
                     .on_hover_text(status_line);
