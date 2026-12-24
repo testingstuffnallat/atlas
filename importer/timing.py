@@ -59,6 +59,19 @@ class Timing:
         finally:
             self.record(kind, name, self._clock() - started, cached=cached)
 
+    def stage_durations(self):
+        """Aggregate stage durations by name for measured-size rows."""
+        durations = {}
+        cached = {}
+        with self._lock:
+            records = list(self.records)
+        for record in records:
+            if record["kind"] != "stage":
+                continue
+            durations[record["name"]] = durations.get(record["name"], 0.0) + record["duration"]
+            cached[record["name"]] = cached.get(record["name"], False) or record["cached"]
+        return durations, cached
+
     def summary_lines(self, total=None):
         if total is None:
             total = self.elapsed()

@@ -129,16 +129,6 @@ pub fn size_bytes_binary(bytes: u64) -> String {
     }
 }
 
-/// Size from an estimated byte count, for planning ranges.
-pub fn size_estimate(bytes: impl Into<f64>) -> String {
-    let bytes = bytes.into();
-    if bytes >= 1_073_741_824.0 {
-        format!("{:.1} GB", bytes / 1_073_741_824.0)
-    } else {
-        format!("{:.0} MB", (bytes / 1_048_576.0).max(1.0))
-    }
-}
-
 fn trimmed(value: f64) -> String {
     let text = format!("{value:.1}");
     text.strip_suffix(".0").unwrap_or(&text).to_owned()

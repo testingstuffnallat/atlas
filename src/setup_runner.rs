@@ -736,6 +736,71 @@ pub(super) fn validate_bootstrap_ready(
     Ok((config_path, python))
 }
 
+fn measured_tree(path: &Path) -> (u64, u64) {
+    fn walk(path: &Path, bytes: &mut u64, files: &mut u64) {
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if metadata.is_dir() && !metadata.file_type().is_symlink() {
+            if let Ok(entries) = std::fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    walk(&entry.path(), bytes, files);
+                }
+            }
+        } else if metadata.is_file() || metadata.file_type().is_symlink() {
+            *bytes = bytes.saturating_add(metadata.len());
+            *files = files.saturating_add(1);
+        }
+    }
+    let mut bytes = 0;
+    let mut files = 0;
+    walk(path, &mut bytes, &mut files);
+    (bytes, files)
+}
+
+fn log_measured_size(
+    tx: &mpsc::Sender<Message>,
+    log: &mut LogFile,
+    started: std::time::Instant,
+    value: serde_json::Value,
+) {
+    send_log(
+        tx,
+        log,
+        format!(
+            "{} ATLAS_IMPORT_SIZE_JSON {}",
+            crate::format::elapsed_clock(started.elapsed()),
+            value
+        ),
+    );
+}
+
+fn log_final_measured_totals(
+    options: &ImportOptions,
+    tx: &mpsc::Sender<Message>,
+    log: &mut LogFile,
+    started: std::time::Instant,
+) {
+    let (data_bytes, data_files) = measured_tree(&options.data);
+    let (tools_bytes, tools_files) = measured_tree(&options.home.join("tools"));
+    log_measured_size(
+        tx,
+        log,
+        started,
+        serde_json::json!({
+            "format": "atlas-import-size/1",
+            "kind": "final-totals",
+            "data_bytes": data_bytes,
+            "data_files": data_files,
+            "tools_bytes": tools_bytes,
+            "tools_files": tools_files,
+            "combined_bytes": data_bytes.saturating_add(tools_bytes),
+            "combined_files": data_files.saturating_add(tools_files),
+            "elapsed_seconds": started.elapsed().as_secs_f64(),
+        }),
+    );
+}
+
 fn run_import_inner(
     options: ImportOptions,
     tx: &mpsc::Sender<Message>,
@@ -757,7 +822,9 @@ fn run_import_inner(
         let generate = options
             .mesh_depth
             .ok_or("Enable Mesh Depth in Settings, Unfinished first.")?;
-        return generate_mesh_depth(&options, generate, true, tx, cancelled, started, log);
+        let result = generate_mesh_depth(&options, generate, true, tx, cancelled, started, log);
+        log_final_measured_totals(&options, tx, log, started);
+        return result;
     }
     let bootstrap = options.root.join("distribution/bootstrap_tools.py");
     let importer = options.root.join("importer/import_game.py");
@@ -820,7 +887,27 @@ fn run_import_inner(
     if !options.dotnet.trim().is_empty() {
         command.arg("--dotnet").arg(&options.dotnet);
     }
+    let tools_before = measured_tree(&options.home.join("tools"));
+    let bootstrap_started = std::time::Instant::now();
     let events = run_command(&mut command, tx, cancelled, started, log)?;
+    let tools_after = measured_tree(&options.home.join("tools"));
+    log_measured_size(
+        tx,
+        log,
+        started,
+        serde_json::json!({
+            "format": "atlas-import-size/1",
+            "kind": "tools",
+            "download_selected": options.download,
+            "bytes_before": tools_before.0,
+            "files_before": tools_before.1,
+            "bytes_after": tools_after.0,
+            "files_after": tools_after.1,
+            "bytes_delta": tools_after.0 as i128 - tools_before.0 as i128,
+            "files_delta": tools_after.1 as i128 - tools_before.1 as i128,
+            "seconds": bootstrap_started.elapsed().as_secs_f64(),
+        }),
+    );
     if cancel.exists() {
         return Err("Import cancelled. The existing cache, if any, was retained.".into());
     }
@@ -902,6 +989,7 @@ fn run_import_inner(
     if let Some(generate) = options.mesh_depth {
         generate_mesh_depth(&options, generate, false, tx, cancelled, started, log)?;
     }
+    log_final_measured_totals(&options, tx, log, started);
     Ok(())
 }
 
@@ -1003,6 +1091,22 @@ fn generate_mesh_depth(
     let mut failures = Vec::new();
     for (index, (id, root)) in targets.iter().enumerate() {
         if !explicit && mesh_depth_current(root, generate.resolution) {
+            let (bytes, files) = measured_tree(&root.join("mesh-depth"));
+            log_measured_size(
+                tx,
+                log,
+                started,
+                serde_json::json!({
+                    "format": "atlas-import-size/1",
+                    "kind": "mesh-depth",
+                    "map": id,
+                    "status": "already-current",
+                    "resolution": generate.resolution,
+                    "bytes": bytes,
+                    "files": files,
+                    "seconds": 0.0,
+                }),
+            );
             send_log(
                 tx,
                 log,
@@ -1030,6 +1134,7 @@ fn generate_mesh_depth(
             "steps": [{"name": "mesh-depth", "state": "active", "fraction": index as f32 / total}],
         })));
         let mut last_logged = -1.0f32;
+        let generation_started = std::time::Instant::now();
         let result = crate::mesh_depth::generate(
             root,
             generate,
@@ -1054,6 +1159,23 @@ fn generate_mesh_depth(
         match result {
             Ok(manifest) => {
                 update_profile_record(root, &manifest);
+                let (bytes, files) = measured_tree(&root.join("mesh-depth"));
+                log_measured_size(
+                    tx,
+                    log,
+                    started,
+                    serde_json::json!({
+                        "format": "atlas-import-size/1",
+                        "kind": "mesh-depth",
+                        "map": id,
+                        "status": "generated",
+                        "resolution": manifest.resolution,
+                        "bytes": bytes,
+                        "files": files,
+                        "manifest_compressed_bytes": manifest.compressed_bytes,
+                        "seconds": generation_started.elapsed().as_secs_f64(),
+                    }),
+                );
                 send_log(
                     tx,
                     log,
@@ -1085,6 +1207,22 @@ fn generate_mesh_depth(
                         "{} {message}",
                         crate::format::elapsed_clock(started.elapsed())
                     ),
+                );
+                let (bytes, files) = measured_tree(&root.join("mesh-depth"));
+                log_measured_size(
+                    tx,
+                    log,
+                    started,
+                    serde_json::json!({
+                        "format": "atlas-import-size/1",
+                        "kind": "mesh-depth",
+                        "map": id,
+                        "status": if cancelled_now { "cancelled" } else { "failed" },
+                        "resolution": generate.resolution,
+                        "bytes": bytes,
+                        "files": files,
+                        "seconds": generation_started.elapsed().as_secs_f64(),
+                    }),
                 );
                 failures.push(message);
                 if cancelled_now {

@@ -1638,9 +1638,50 @@ class Importer:
             timing = self.timing = Timing()
         return timing
 
-    def emit_timing_summary(self):
+    def emit_timing_summary(self, status="complete"):
         for line in self._timing().summary_lines():
             emit(event="timing", stage="Import timing", message=line)
+        self.emit_size_summary(status=status)
+
+    def emit_size_summary(self, status="complete"):
+        """Append exact published bytes/files/time to the full log.
+
+        Measurement failure must never fail an otherwise complete
+        import, so it is reported in the log and the import outcome
+        remains whatever it already was.
+        """
+        try:
+            import import_sizes
+
+            context = self.__dict__.get("_size_context") or {}
+            durations, cached = self._timing().stage_durations()
+            # Cached sub-stages use display labels; expose the stable
+            # keys the size report joins on as aliases.
+            for key, label in self.STAGE_LABELS.items():
+                if label in durations and key not in durations:
+                    durations[key] = durations[label]
+            report = import_sizes.build_report(
+                self.output,
+                self.profile,
+                status=status,
+                mode=context.get("mode", "import"),
+                selected_options=context.get("selected_options", ()),
+                selected_maps=context.get("selected_maps", ()),
+                selected_textures=context.get("selected_textures", ()),
+                durations=durations,
+                total_seconds=self._timing().elapsed(),
+            )
+            report["cached_stages"] = sorted(
+                name for name, was_cached in cached.items() if was_cached
+            )
+            for line in import_sizes.summary_lines(report):
+                emit(event="timing", stage="Measured import sizes", message=line)
+        except Exception as error:  # noqa: BLE001 - log-only evidence
+            emit(
+                event="timing",
+                stage="Measured import sizes",
+                message=f"Measured import sizes could not be recorded: {error}",
+            )
 
     def start_monitor(self):
         # Includes in-process copying, validation and cleanup, not just subprocesses.
@@ -3670,6 +3711,13 @@ class Importer:
         scheduled=False,
         scheduled_supplies=(),
     ):
+        if not self.__dict__.get("_size_context"):
+            self._size_context = {
+                "mode": "section",
+                "selected_options": [key],
+                "selected_maps": [],
+                "selected_textures": [],
+            }
         emit(stage=key, message=f"Starting {key} section", progress=None)
         started = time.monotonic()
         outcome = "Finished"
@@ -4429,6 +4477,8 @@ class Importer:
         proxy.build = isolated
         proxy.stage = self.stage
         proxy.log = self.log
+        proxy._suppress_profile_timing = True
+        started = time.monotonic()
         try:
             # Setup rebuilds the first profile unconditionally; extra
             # selected profiles must refresh too, not keep a stale
@@ -4451,6 +4501,9 @@ class Importer:
                     sections.ensure_dir(target.parent, parents=True, exist_ok=True)
                     map_profiles.activate(proxy_target, target)
         finally:
+            self._timing().record(
+                "stage", "profile-" + option["id"], time.monotonic() - started
+            )
             shutil.rmtree(isolated, ignore_errors=True)
             shutil.rmtree(proxy_output, ignore_errors=True)
 
@@ -4803,6 +4856,12 @@ class Importer:
             reference="encyclopedia" in extra,
             types=",".join(schema_types) or None,
         )
+        self._size_context = {
+            "mode": "setup",
+            "selected_options": sorted(extra),
+            "selected_maps": [option["id"] for option in map_profiles.OPTIONS if option["id"] in requested],
+            "selected_textures": sorted(textured),
+        }
         choices = [o for o in map_profiles.OPTIONS if o["id"] in requested]
         first = choices[0]
         self.args.terrain_source = first["source"]
@@ -5878,15 +5937,17 @@ def main(argv=None):
             importer.execute_addon("events")
         else:
             importer.execute()
-        importer.emit_timing_summary()
+        importer.emit_timing_summary(status="complete")
         importer.script_progress.complete()
         return 0
     except ImportCancelled as error:
+        if importer is not None:
+            importer.emit_timing_summary(status="cancelled")
         emit(event="cancelled", stage="Cancelled", message=str(error))
         return 2
     except Exception as error:
         if importer is not None:
-            importer.emit_timing_summary()
+            importer.emit_timing_summary(status="failed")
         # The message stays short for the UI; the traceback rides along
         # as detail so the log shows where it actually failed instead
         # of only str(error).

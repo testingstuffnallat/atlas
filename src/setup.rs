@@ -677,7 +677,7 @@ impl Setup {
                     }
                 }
             }
-            ui.weak(crate::estimates::section_time_range(key));
+            ui.weak(crate::estimates::section_estimate(key));
         });
     }
 
@@ -695,11 +695,11 @@ impl Setup {
                     .checkbox(&mut self.mesh_depth, "Mesh Depth Map")
                     .on_hover_text("After the map import, generate a surface depth sidecar from the imported mesh. Failure warns and leaves the map import complete.")
                     .changed();
+                let (bytes, seconds) =
+                    crate::estimates::mesh_depth(self.mesh_depth_resolution);
                 ui.weak(format!(
                     "{} per map",
-                    crate::estimates::time_range(
-                        crate::estimates::mesh_depth(self.mesh_depth_resolution).1
-                    )
+                    crate::estimates::option_estimate(bytes, seconds)
                 ));
             });
             if changed {
@@ -1376,7 +1376,7 @@ impl Setup {
                     }
                     if matches!(self.mode, ImportMode::Full) {
                         ui.separator(); ui.strong("Maps");
-                        ui.weak("Select one or more map types. Choosing Textures also selects its mesh. Times are rough cold-cache estimates; warm reimports are usually much faster.");
+                        ui.weak("Select one or more map types. Choosing Textures also selects its mesh. Time and storage beside each option are rough cold-cache estimates. Texture figures are the extra time and storage beyond Mesh. Warm reimports are usually much faster.");
                         for (source, heading, description) in [
                             ("mini2", "Mini2 — Scanner Mesh", "Lightweight scanner-room terrain. Considerably less detail than Full Mesh."),
                             ("full", "Full Mesh — World Terrain", "Complete world terrain at the selected detail, including sub-metre options."),
@@ -1397,22 +1397,20 @@ impl Setup {
                                         else { self.setup_maps.remove(&option.id); self.setup_textures.remove(&option.id); }
                                         self.save_selection();
                                     }
-                                    ui.weak(crate::estimates::time_range(mesh_seconds));
+                                    ui.weak(crate::estimates::option_estimate(mesh_bytes, mesh_seconds));
                                     let mut textures = self.setup_textures.contains(&option.id);
                                     if ui.checkbox(&mut textures, "Textures").changed() {
                                         if textures { self.setup_textures.insert(option.id.clone()); self.setup_maps.insert(option.id.clone()); }
                                         else { self.setup_textures.remove(&option.id); }
                                         self.save_selection();
                                     }
-                                    ui.weak(format!("+{}", crate::estimates::time_range(texture_seconds - mesh_seconds)));
+                                    ui.weak(crate::estimates::option_estimate(texture_bytes - mesh_bytes, texture_seconds - mesh_seconds));
                                 });
-                                let bytes = if self.setup_textures.contains(&option.id) { texture_bytes } else { mesh_bytes };
-                                ui.weak(crate::estimates::size_range(bytes));
                             }
                         }
                         self.mesh_depth_controls(ui);
                         ui.separator(); ui.strong("Other Data");
-                        ui.weak("Times are rough cold-cache stage estimates. Sections overlap in parallel and share exports, so they do not add up; warm reimports are usually much faster.");
+                        ui.weak("Time and storage beside each option are rough cold-cache stage estimates. Sections overlap in parallel and share exports, so times do not add up; warm reimports are usually much faster.");
                         for (key, label, default) in OTHER_DATA_OPTIONS {
                             if default {
                                 self.other_data_checkbox(ui, key, label);
@@ -1482,7 +1480,7 @@ impl Setup {
                         },
                         " plus Python packages)"
                     ));
-                    ui.weak("time varies by connection");
+                    ui.weak("storage as shown, time varies by connection");
                     });
                     ui.collapsing("Tool Locations", |ui| {
                         ui.label("Leave AssetStudio and .NET blank to use the private tools cache or an installed runtime.");
@@ -1633,7 +1631,7 @@ mod tests {
                 .iter()
                 .any(|label| label == "Farming, food and resource renewal")
         );
-        assert!(labels.iter().any(|label| label == "~1–4m"));
+        assert!(labels.iter().any(|label| label == "1–4 min, 525–945 MB"));
         for (_, label, default) in OTHER_DATA_OPTIONS {
             assert_eq!(
                 labels.iter().any(|shown| shown == label),
@@ -1655,7 +1653,11 @@ mod tests {
                 .iter()
                 .any(|label| label == "Fragment models and textures")
         );
-        assert!(labels.iter().any(|label| label == "~1m 30s–6m"));
+        assert!(
+            labels
+                .iter()
+                .any(|label| label == "1 min 30 sec–6 min, 90–162 MB")
+        );
     }
 
     #[test]

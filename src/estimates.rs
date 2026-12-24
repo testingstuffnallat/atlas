@@ -26,9 +26,6 @@
 //!   the UI says estimates are rough and live remaining time uses
 //!   observed progress instead.
 use std::time::Instant;
-pub fn size(bytes: f64) -> String {
-    crate::format::size_estimate(bytes)
-}
 pub fn time(seconds: f64) -> String {
     crate::format::duration_short(seconds.max(1.))
 }
@@ -37,52 +34,97 @@ pub fn time(seconds: f64) -> String {
 pub const RANGE_FACTORS: (f64, f64, f64, f64) = (0.75, 1.35, 0.65, 1.5);
 fn coarse_time(seconds: f64) -> String {
     if seconds < 45. {
-        return "<1m".into();
+        return "under 1 min".into();
+    }
+    if seconds < 60. {
+        return "45 sec".into();
     }
     if seconds < 600. {
         let rounded = (seconds / 30.).round() * 30.;
         return if rounded % 60. == 0. {
-            format!("{}m", rounded / 60.)
+            format!("{} min", rounded / 60.)
         } else {
-            format!("{}m 30s", rounded as u64 / 60)
+            format!("{} min 30 sec", rounded as u64 / 60)
         };
     }
-    format!("{}m", (seconds / 60.).round())
+    format!("{} min", (seconds / 60.).round())
+}
+
+fn join_time_range(low: &str, high: &str) -> String {
+    if low == high {
+        low.to_owned()
+    } else if low == "under 1 min" {
+        format!("under 1 min to {high}")
+    } else if let (Some(low), Some(high)) = (low.strip_suffix(" min"), high.strip_suffix(" min")) {
+        // Keep the unit once: "1–4 min", not "1 min–4 min".
+        if !low.contains(' ') && !high.contains(' ') {
+            return format!("{low}–{high} min");
+        }
+        format!("{low} min–{high} min")
+    } else {
+        format!("{low} to {high}")
+    }
 }
 
 /// Coarse cold-cache time range for display beside one checkbox.
 /// This is the option's own stage time, not necessarily the amount
 /// it adds to the whole import: sections overlap in parallel and
 /// share exports, so the dynamic total uses `full_import` instead
-/// of summing these labels.
+/// of summing these labels. Wording is deliberately symbol-free:
+/// "under 1 min", "1–4 min", "1 min 30 sec–6 min".
 pub fn time_range(seconds: f64) -> String {
     let (_, _, low, high) = RANGE_FACTORS;
-    let low = coarse_time(seconds * low);
-    let high = coarse_time(seconds * high);
-    if low == high {
-        format!("~{low}")
+    join_time_range(&coarse_time(seconds * low), &coarse_time(seconds * high))
+}
+
+fn size_parts(bytes: f64) -> (String, &'static str) {
+    if bytes >= 1_073_741_824.0 {
+        (format!("{:.1}", bytes / 1_073_741_824.0), "GB")
     } else {
-        format!("~{low}–{high}")
+        (format!("{:.0}", (bytes / 1_048_576.0).max(1.0)), "MB")
     }
 }
 
+/// Storage range for display beside one checkbox: "112–202 MB"
+/// or "831 MB–1.5 GB" when the range crosses a unit.
 pub fn size_range(bytes: f64) -> String {
     let (low, high, _, _) = RANGE_FACTORS;
+    let (low_value, low_unit) = size_parts(bytes * low);
+    let (high_value, high_unit) = size_parts(bytes * high);
+    if low_unit == high_unit {
+        if low_value == high_value {
+            format!("{low_value} {low_unit}")
+        } else {
+            format!("{low_value}–{high_value} {low_unit}")
+        }
+    } else {
+        format!("{low_value} {low_unit}–{high_value} {high_unit}")
+    }
+}
+
+/// Time and storage beside one import option, for example
+/// "1–4 min, 525–945 MB". The surrounding screen labels these as
+/// estimates, so the label itself carries no symbols or prefix.
+pub fn option_estimate(bytes: f64, seconds: f64) -> String {
+    format!("{}, {}", time_range(seconds), size_range(bytes))
+}
+
+/// Time and storage for one Other Data section. The explicit
+/// logged stage-time range is paired with the section storage
+/// centre from `section`, widened by the same range factors.
+pub fn section_estimate(key: &str) -> String {
     format!(
-        "Estimated size {}–{}",
-        size(bytes * low),
-        size(bytes * high)
+        "{}, {}",
+        section_time_range(key),
+        size_range(section(key).0)
     )
 }
 
 pub fn range(bytes: f64, seconds: f64) -> String {
-    let (size_low, size_high, time_low, time_high) = RANGE_FACTORS;
     format!(
-        "Estimated size {}–{}, time {}–{}",
-        size(bytes * size_low),
-        size(bytes * size_high),
-        time(seconds * time_low),
-        time(seconds * time_high)
+        "Estimated size {}, time {}",
+        size_range(bytes),
+        time_range(seconds)
     )
 }
 pub fn remaining(start: Instant, progress: f32) -> String {
@@ -166,17 +208,17 @@ pub fn section(key: &str) -> (f64, f64) {
 /// their export volume rather than presented as measured.
 pub fn section_time_range(key: &str) -> &'static str {
     match key {
-        "encyclopedia" => "~1–4m",
-        "crafting" => "~<1m",
-        "base-planner" => "~2–5m",
-        "planning" | "field-guide" => "~<1–4m",
-        "event-entries" | "events" => "~<1m",
-        "audio" | "event-audio" => "~30s–2m",
-        "fragment-models" => "~1m 30s–6m",
-        "aurora-models" => "~45s–3m",
-        "base-models" => "~3–10m",
-        "object-models" => "~4–15m",
-        _ => "~<1–2m",
+        "encyclopedia" => "1–4 min",
+        "crafting" => "under 1 min",
+        "base-planner" => "2–5 min",
+        "planning" | "field-guide" => "under 1 min to 4 min",
+        "event-entries" | "events" => "under 1 min",
+        "audio" | "event-audio" => "30 sec–2 min",
+        "fragment-models" => "1 min 30 sec–6 min",
+        "aurora-models" => "45 sec–3 min",
+        "base-models" => "3–10 min",
+        "object-models" => "4–15 min",
+        _ => "under 1 min to 2 min",
     }
 }
 
@@ -302,10 +344,20 @@ mod tests {
 
     #[test]
     fn checkbox_time_ranges_are_coarse_and_labelled() {
-        assert_eq!(time_range(20.), "~<1m");
-        assert_eq!(section_time_range("encyclopedia"), "~1–4m");
-        assert_eq!(section_time_range("object-models"), "~4–15m");
-        assert!(time_range(map(1., true, true).1).starts_with('~'));
+        assert_eq!(time_range(20.), "under 1 min");
+        assert_eq!(section_time_range("encyclopedia"), "1–4 min");
+        assert_eq!(section_time_range("object-models"), "4–15 min");
+        assert_eq!(size_range(150. * 1_048_576.), "112–202 MB");
+        let option = option_estimate(section("encyclopedia").0, 180.);
+        assert_eq!(option, "2 min to 4 min 30 sec, 525–945 MB");
+        assert_eq!(section_estimate("encyclopedia"), "1–4 min, 525–945 MB");
+        for text in [
+            option,
+            section_estimate("crafting"),
+            range(3. * 1_073_741_824., 720.),
+        ] {
+            assert!(!text.contains(['~', '<', '+']), "{text}");
+        }
     }
 
     #[test]

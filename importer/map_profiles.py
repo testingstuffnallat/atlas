@@ -181,6 +181,27 @@ def deduplicate_textures(folder, pool):
 
 
 def execute(importer, identity, part="all", action="import"):
+    options = selected(identity, importer.profile)
+    if not importer.__dict__.get("_size_context"):
+        importer._size_context = {
+            "mode": "map-profile",
+            "selected_options": [],
+            "selected_maps": [option["id"] for option in options],
+            "selected_textures": [
+                option["id"] for option in options if part in ("textures", "all")
+            ],
+        }
+    if (
+        importer.__dict__.get("_suppress_profile_timing")
+        or len(options) != 1
+        or not hasattr(importer, "_timing")
+    ):
+        return _execute(importer, identity, part, action)
+    with importer._timing().measure("stage", "profile-" + options[0]["id"]):
+        return _execute(importer, identity, part, action)
+
+
+def _execute(importer, identity, part="all", action="import"):
     from import_game import validate_view_mesh, validate_terrain_colours, emit
 
     options = selected(identity, importer.profile)
