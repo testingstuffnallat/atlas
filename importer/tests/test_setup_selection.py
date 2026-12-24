@@ -181,9 +181,11 @@ class SetupDagDependencies(unittest.TestCase):
             worker, calls = SetupSelection().worker(Path(temp))
             events = []
             lock = threading.Lock()
-            # Map, crafting, events and encyclopedia generation must all
-            # be live at once: free sections start alongside the map.
-            barrier = threading.Barrier(4, timeout=10)
+            # Map, crafting, events, encyclopedia and base-planner early
+            # work must all be live at once: free sections start alongside
+            # the map. Including base-planner makes the overlap assertion
+            # below deterministic rather than a thread-start race.
+            barrier = threading.Barrier(5, timeout=10)
 
             def record(name):
                 with lock:
@@ -191,7 +193,9 @@ class SetupDagDependencies(unittest.TestCase):
 
             def addon(key, skip_textures=False, **kwargs):
                 record("start:" + key)
-                if key in ("map", "crafting", "events", "encyclopedia"):
+                if key == "base-planner" and kwargs.get("wait_for"):
+                    record("early:base-planner")
+                if key in ("map", "crafting", "events", "encyclopedia", "base-planner"):
                     barrier.wait()
                 wait = kwargs.get("wait_for")
                 if key == "encyclopedia" and wait:
@@ -204,7 +208,6 @@ class SetupDagDependencies(unittest.TestCase):
                     wait("field-guide")
                     record("join:field-guide")
                 if key == "base-planner" and wait:
-                    record("early:base-planner")
                     wait("base-planner")
                     record("join:base-planner")
                 record("end:" + key)

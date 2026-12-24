@@ -95,6 +95,7 @@ struct Snapshot {
     sizes: BTreeMap<String, (u64, u64)>,
     present: BTreeSet<String>,
     terrain: Option<String>,
+    invalid_events: bool,
 }
 impl Snapshot {
     fn read(root: &Path) -> Self {
@@ -150,11 +151,18 @@ impl Snapshot {
                     .pixel_metres
                     .map(|metres| format!("{source}, {metres} m grid"))
             });
+        // Import Data must not present Events as successfully imported
+        // when the Events tab will reject the same file. Legacy blank
+        // goal records are accepted by the shared loader; genuine
+        // duplicates and malformed named records are not.
+        let invalid_events =
+            present.contains("events.json") && crate::events::load_document(root).is_err();
         Self {
             root: root.to_path_buf(),
             sizes,
             present,
             terrain,
+            invalid_events,
         }
     }
     fn status(&self, key: &str) -> (u64, u64) {
@@ -281,7 +289,9 @@ impl Manager {
         let (count, bytes) = self.cached_status(root, key);
         let mut action = None;
         let failures = crate::import_failures::failures_for_data(root);
-        let failed = failures.contains_key(key)
+        let failed = (snapshot.is_some_and(|s| s.invalid_events)
+            && matches!(key, "all" | "events" | "event-entries"))
+            || failures.contains_key(key)
             || (key == "all" && !failures.is_empty())
             || parts()
                 .iter()

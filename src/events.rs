@@ -933,7 +933,7 @@ fn section(ui: &mut egui::Ui, title: &str, body: &str) {
 fn event_is_unused(event: &Event) -> bool {
     event.placeholder || event.title.trim_end().ends_with("(Placeholder)")
 }
-fn load_document(data_dir: &Path) -> Result<Document, String> {
+pub(crate) fn load_document(data_dir: &Path) -> Result<Document, String> {
     let path = data_dir.join("events.json");
     let metadata =
         std::fs::metadata(&path).map_err(|_| "Events have not been imported yet.".to_string())?;
@@ -949,12 +949,25 @@ fn load_document(data_dir: &Path) -> Result<Document, String> {
     if !canonical.starts_with(root) {
         return Err("Event data must be inside the imported data folder.".into());
     }
-    let document: Document = serde_json::from_slice(
+    let mut document: Document = serde_json::from_slice(
         &std::fs::read(canonical).map_err(|e| format!("Cannot read events: {e}"))?,
     )
     .map_err(|e| format!("Cannot read event records: {e}. Import events again."))?;
     if document.schema_version != 1 {
         return Err("This event data version is unsupported. Import events again.".into());
+    }
+    // Older imports could publish one blank record for unset serialized
+    // StoryGoal fields, notably databox onUseGoal values. That is not an
+    // event and must not make every valid record unavailable. Genuinely
+    // duplicate or malformed named records are still rejected below.
+    document.events.retain(|event| !event.id.trim().is_empty());
+    for event in &mut document.events {
+        if event.title.trim().is_empty() {
+            event.title = crate::companion_data::pretty(&event.id);
+        }
+        if event.category.trim().is_empty() {
+            event.category = "Story".into();
+        }
     }
     if document.events.is_empty() || document.events.len() > 20_000 {
         return Err("Event data contains no records or too many records.".into());
@@ -1438,6 +1451,29 @@ mod tests {
         let _ = ctx.run(input(), |ctx| {
             assert!(!view.ui(ctx, false));
         });
+    }
+    #[test]
+    fn load_document_discards_legacy_blank_goal_record() {
+        let directory = std::env::temp_dir().join(format!(
+            "atlas-event-blank-goal-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("events.json"),
+            r#"{"schema_version":1,"events":[{"id":"","title":"","category":"Story","effects":["Add the PDA log entry ."]},{"id":"real","title":"","category":""}]}"#,
+        )
+        .unwrap();
+        let document = load_document(&directory).unwrap();
+        assert_eq!(document.events.len(), 1);
+        assert_eq!(document.events[0].id, "real");
+        assert_eq!(document.events[0].title, "Real");
+        assert_eq!(document.events[0].category, "Story");
+        std::fs::remove_dir_all(directory).unwrap();
     }
     #[test]
     fn reload_rejects_duplicate_ids_and_recovers_from_bad_import() {

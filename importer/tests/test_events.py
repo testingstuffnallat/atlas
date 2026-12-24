@@ -160,7 +160,9 @@ class EventsTests(unittest.TestCase):
                 "\tStoryGoal triggerIfTrue\n"
                 '\t\tstring key = "Call_Test2"\n'
                 "\tStoryGoal onUseGoal\n"
-                '\t\tstring key = "RealLog"\n',
+                '\t\tstring key = "RealLog"\n'
+                "\tStoryGoal onUseGoal\n"
+                '\t\tstring key = ""\n',
                 encoding="utf-8",
             )
             language = root / "english.json"
@@ -229,6 +231,9 @@ class EventsTests(unittest.TestCase):
                 ["Deprecated_Log"],
             )
             self.assertIn("RealLog", events)
+            # Unset serialized StoryGoal fields (common on databoxes)
+            # are not blank events.
+            self.assertNotIn("", events)
             self.assertNotIn("placeholder", events["RealLog"])
             # Delimited test token: unreferenced empty Call_Test1 stays
             # hidden, a triggerIfTrue reference publishes Call_Test2

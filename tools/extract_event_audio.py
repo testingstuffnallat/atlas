@@ -238,6 +238,8 @@ def discover(folder, document, bank_events=()):
                 match = re.search(r'string key = ("(?:\\.|[^"\\])*")', goal)
                 if match:
                     goal_key = json.loads(match[1])
+                    if not goal_key.strip():
+                        continue
                     target = records.setdefault(
                         goal_key,
                         dict(

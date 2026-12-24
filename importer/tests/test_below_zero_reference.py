@@ -60,7 +60,8 @@ class BelowZeroReferenceTests(unittest.TestCase):
                 600,
                 header("")
                 + '\tStoryGoal onUseGoal\n\t\tstring key = "Test_Radio1"\n'
-                + '\tStoryGoal disableOnGoal\n\t\tstring key = "Test_Radio2"\n',
+                + '\tStoryGoal disableOnGoal\n\t\tstring key = "Test_Radio2"\n'
+                + '\tStoryGoal onUseGoal\n\t\tstring key = ""\n',
             ),
         ]
         root = ET.Element("Assets")

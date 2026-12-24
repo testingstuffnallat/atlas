@@ -306,6 +306,8 @@ def extract_events(dump, pda, language, tech_enum, output):
     placeholder_keys = set()
 
     def record(key, kind=3):
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("Blank story goal key")
         if key not in records:
             message = clean(lang.get(key, lang.get("EncyDesc_" + key, "")))
             title = _concise_event_title(
@@ -410,6 +412,8 @@ def extract_events(dump, pda, language, tech_enum, output):
                 if custom:
                     references.append((json.loads(custom[2]), custom[1]))
             for key, field_name in references:
+                if not key.strip():
+                    continue
                 event = record(key)
                 condition = (
                     "Authored interaction: serialized "
@@ -435,12 +439,12 @@ def extract_events(dump, pda, language, tech_enum, output):
         return [
             entry.value
             for entry in node.array()
-            if isinstance(entry.value, str) and entry.value
+            if isinstance(entry.value, str) and entry.value.strip()
         ]
 
     def add(goal, owner, condition, required=(), forbidden=(), **extra):
         key = goal.get("key", "")
-        if not key:
+        if not isinstance(key, str) or not key.strip():
             return
         kind = goal.get("goalType", 3)
         event = record(key, kind)
@@ -463,7 +467,11 @@ def extract_events(dump, pda, language, tech_enum, output):
                 "Earlier ordered goals must already be completed or scheduled; select the first incomplete, unscheduled goal"
             )
         required = list(
-            dict.fromkeys([*required, *keys(goal.child("preconditionGoals"))])
+            dict.fromkeys(
+                value
+                for value in [*required, *keys(goal.child("preconditionGoals"))]
+                if isinstance(value, str) and value.strip()
+            )
         )
         # Self-preconditions are delayed self-execution, not a
         # prerequisite connection; never publish a self-loop.
@@ -473,12 +481,16 @@ def extract_events(dump, pda, language, tech_enum, output):
                 " This goal must also have been triggered directly; "
                 "it then schedules this entry after the delay."
             )
-        forbidden = [f for f in forbidden if f != key]
+        forbidden = [
+            f for f in forbidden if isinstance(f, str) and f.strip() and f != key
+        ]
         if extra.get("ordered_predecessors"):
             extra["ordered_predecessors"] = [
                 predecessor
                 for predecessor in extra["ordered_predecessors"]
-                if predecessor != key
+                if isinstance(predecessor, str)
+                and predecessor.strip()
+                and predecessor != key
             ]
         delay = goal.get("delay", 0)
         route = dict(
@@ -576,8 +588,16 @@ def extract_events(dump, pda, language, tech_enum, output):
                 branch.get("branchOnStoryGoal", ""),
             )
             for name, truth in [("triggerIfTrue", True), ("triggerIfFalse", False)]:
-                required = [k for k in [trigger, test if truth else ""] if k]
-                forbidden = [test] if not truth and test else []
+                required = [
+                    k
+                    for k in [trigger, test if truth else ""]
+                    if isinstance(k, str) and k.strip()
+                ]
+                forbidden = (
+                    [test]
+                    if not truth and isinstance(test, str) and test.strip()
+                    else []
+                )
                 add(
                     branch.child(name),
                     owner,
@@ -614,6 +634,8 @@ def extract_events(dump, pda, language, tech_enum, output):
     coverage["scanBounties"] = len(bounties)
     for bounty in bounties:
         key = bounty.get("storyGoal", "")
+        if not isinstance(key, str) or not key.strip():
+            continue
         event = record(key)
         threshold = bounty.get("threshold", 0)
         event["conditions"].append(
@@ -638,7 +660,10 @@ def extract_events(dump, pda, language, tech_enum, output):
         unlocks = owner["node"].child("onGoalUnlocks").array()
         coverage["unlockGoals"] = len(unlocks)
         for unlock in unlocks:
-            event = record(unlock.get("goal", ""))
+            goal = unlock.get("goal", "")
+            if not isinstance(goal, str) or not goal.strip():
+                continue
+            event = record(goal)
             for blueprint in unlock.child("blueprints").array():
                 tech = enum.get(
                     blueprint.get("techType"), str(blueprint.get("techType"))
@@ -664,8 +689,9 @@ def extract_events(dump, pda, language, tech_enum, output):
                     unlocks.append(unlock_record)
             for signal in unlock.child("signals").array():
                 label = signal.get("targetDescription", "")
-                signal_name = lang.get(label, label)
-                event["effects"].append("Unlock signal: " + signal_name + ".")
+                if isinstance(label, str) and label.strip():
+                    signal_name = lang.get(label, label)
+                    event["effects"].append("Unlock signal: " + signal_name + ".")
                 point = [signal.child("targetPosition").get(axis, 0) for axis in "xyz"]
                 event.setdefault("signals", []).append(
                     dict(

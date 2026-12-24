@@ -162,6 +162,8 @@ def extract(dump, pda, language, tech_enum, code, output):
     placeholder_keys = set()
 
     def record(key, kind=3):
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("Blank story goal key")
         if key not in records:
             category = (
                 "Contacts"
@@ -195,6 +197,9 @@ def extract(dump, pda, language, tech_enum, code, output):
         return records[key]
 
     def add(key, kind, condition, delay, source, required=(), guard=""):
+        if not isinstance(key, str) or not key.strip():
+            return
+        required = [value for value in required if isinstance(value, str) and value.strip()]
         r = record(key, kind)
         r["conditions"].append(
             condition + f" Then schedule after {delay:g} game-time seconds."
@@ -243,6 +248,8 @@ def extract(dump, pda, language, tech_enum, code, output):
         raise ValueError("Incomplete PDA log array")
     for key in keys:
         key = json.loads(key)
+        if not key.strip():
+            continue
         if PLACEHOLDER_KEY.search(key) and not clean(
             lang.get(key, lang.get("EncyDesc_" + key, ""))
         ):
@@ -306,6 +313,11 @@ def extract(dump, pda, language, tech_enum, code, output):
                 if custom:
                     references.append((json.loads(custom[2]), custom[1]))
             for key, field_name in references:
+                # Serialized StoryGoal fields are often present but unset,
+                # especially on databoxes. An empty key is no goal at all,
+                # not an event with a blank identity.
+                if not key.strip():
+                    continue
                 event = record(key)
                 condition = (
                     "Authored interaction: serialized "
@@ -333,6 +345,8 @@ def extract(dump, pda, language, tech_enum, code, output):
         path = dump_file(name)
         for block in blocks(path.read_text(encoding="utf-8-sig"), kind):
             key = field(block, "key")
+            if not key.strip():
+                continue
             goaltype = field(block, "goalType", "SInt32")
             delay = field(block, "delay", "float")
             required = []
@@ -345,10 +359,14 @@ def extract(dump, pda, language, tech_enum, code, output):
                 condition = f"Enter within {field(block, 'range', 'float'):g} m of {field(block, 'location')} at ({xyz[0]:g}, {xyz[1]:g}, {xyz[2]:g}); remain for {field(block, 'minStayDuration', 'float'):g} game-time seconds."
             else:
                 required = [
-                    json.loads(v)
-                    for v in re.findall(
-                        r'^\s*string data = ("(?:\\.|[^"\\])*")', block, re.M
+                    value
+                    for value in (
+                        json.loads(v)
+                        for v in re.findall(
+                            r'^\s*string data = ("(?:\\.|[^"\\])*")', block, re.M
+                        )
                     )
+                    if value.strip()
                 ]
                 # A compound goal listing itself as a precondition
                 # is delayed self-execution: completing the goal
@@ -408,6 +426,8 @@ def extract(dump, pda, language, tech_enum, code, output):
     for block in blocks(custom, "SunbeamGoal"):
         key = field(block, "key")
         trigger = field(block, "trigger")
+        if not key.strip() or not trigger.strip():
+            continue
         add(
             key,
             field(block, "goalType", "SInt32"),
@@ -421,6 +441,8 @@ def extract(dump, pda, language, tech_enum, code, output):
         dump_file("OnGoalUnlockData").read_text(encoding="utf-8-sig"), "OnGoalUnlock"
     ):
         key = field(block, "goal")
+        if not key.strip():
+            continue
         r = record(key)
         sources.setdefault(key, set()).add("OnGoalUnlockData.txt")
         for data in re.findall(
@@ -455,7 +477,8 @@ def extract(dump, pda, language, tech_enum, code, output):
             r'string targetDescription = ("(?:\\.|[^"\\])*")', block
         ):
             v = json.loads(label)
-            r["effects"].append("Unlock signal: " + lang.get(v, v) + ".")
+            if v.strip():
+                r["effects"].append("Unlock signal: " + lang.get(v, v) + ".")
         for data in re.findall(r"\b(?:SInt32|int) data = (\d+)", block):
             r["effects"].append("Unlock achievement enum ID " + data + ".")
         r["conditions"].append("Story goal completed: " + key + ".")
