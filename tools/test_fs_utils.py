@@ -2,7 +2,7 @@ import os, sys, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 sys.path.insert(0, str(Path(__file__).parent))
-from fs_utils import ensure_dir, resolve_path
+from fs_utils import ensure_dir, exclusive_lock, resolve_path
 
 class EnsureDirTests(unittest.TestCase):
     def test_creates_nested(self):
@@ -57,5 +57,17 @@ class EnsureDirTests(unittest.TestCase):
             except OSError:
                 self.skipTest("symlinks unavailable")
             self.assertEqual(resolve_path(link/"x"/"y"), Path(os.path.realpath(target))/"x"/"y")
+class ExclusiveLockTests(unittest.TestCase):
+    def test_second_holder_is_rejected_and_release_frees_the_lock(self):
+        with tempfile.TemporaryDirectory() as d:
+            lock = Path(d)/"work.lock"
+            with exclusive_lock(lock):
+                with self.assertRaisesRegex(RuntimeError, "already using"):
+                    with exclusive_lock(lock):
+                        pass
+            # Released with the handle, so a retry after a crash or
+            # cancellation is never blocked by its predecessor.
+            with exclusive_lock(lock):
+                pass
 if __name__ == "__main__":
     unittest.main()

@@ -299,6 +299,56 @@ for line in sys.stdin:
                 self.assertEqual(compressed, zlib.compress(b"canonical mesh bytes", 1))
             self.assertFalse(list((args.output / "mesh3d/tiles").glob("*.bin")))
 
+    def test_stale_detail_tiles_from_interrupted_run_are_cleared(self):
+        # A cancelled/failed import retains the build tree, partial
+        # tiles included; retrying must not fail on the tile keys that
+        # attempt already wrote, nor keep tiles this run never made.
+        with tempfile.TemporaryDirectory() as folder:
+            args, builder = self.detail_args(Path(folder))
+            stale = args.output / "mesh3d/tiles"
+            stale.mkdir(parents=True)
+            (stale / "batch-0.bin.z").write_bytes(b"partial")
+            (stale / "batch-99.bin.z").write_bytes(b"stale")
+            with patch(
+                "extract_full_terrain.subprocess.Popen",
+                side_effect=self.launch_builder(builder),
+            ):
+                report = extract(args)
+            self.assertEqual(report["compression_tiles"], 2)
+            self.assertFalse((stale / "batch-99.bin.z").exists())
+            self.assertNotEqual(
+                (stale / "batch-0.bin.z").read_bytes(), b"partial"
+            )
+
+    def test_duplicate_tile_key_across_workers_is_rejected_by_name(self):
+        # Detail-tile identity is the batch stem across every shard;
+        # two meshers returning one stem must fail naming the key,
+        # not as an unexplained duplicate inside the view builder.
+        with tempfile.TemporaryDirectory() as folder:
+            args, builder = self.detail_args(Path(folder))
+            args.workers = 2
+            with patch(
+                "extract_full_terrain.subprocess.Popen",
+                side_effect=self.launch_builder(builder),
+            ):
+                with self.assertRaisesRegex(
+                    RuntimeError, "Duplicate terrain tile key 'batch-0'"
+                ):
+                    extract(args)
+
+    def test_concurrent_generation_sharing_work_is_rejected(self):
+        # Two coordinators sharing one work/output pair would
+        # interleave tiles under the same keys; the second must fail
+        # by name before touching the output.
+        from fs_utils import exclusive_lock
+
+        with tempfile.TemporaryDirectory() as folder:
+            args, builder = self.detail_args(Path(folder))
+            lock = args.work.with_name(args.work.name + ".lock")
+            with exclusive_lock(lock):
+                with self.assertRaisesRegex(RuntimeError, "already using"):
+                    extract(args)
+
     def test_tile_compression_overlaps_next_batch_consumption(self):
         import time
 

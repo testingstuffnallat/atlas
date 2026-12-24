@@ -13,8 +13,11 @@ loads it by path (importer and tools are sibling folders in both
 source and packaged layouts).
 """
 
+import contextlib
 import os
 from pathlib import Path
+import shutil
+import time
 
 
 def resolve_path(path):
@@ -63,3 +66,75 @@ def ensure_dir(path, parents=False, exist_ok=False):
             raise
         resolved.mkdir(parents=parents, exist_ok=exist_ok)
     return resolved
+
+
+def clear_directory(path):
+    """Remove a generated directory tree, link or file if present.
+
+    A link is unlinked itself, never followed into its target: clearing
+    an owned output that was replaced by a link must not delete data
+    outside the import tree.
+    """
+    path = Path(path)
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def acquire_exclusive_lock(path, blocking=False):
+    """Take an OS advisory lock on ``path``; return the open handle.
+
+    The lock is held by the open file description, so the OS releases
+    it when the holder exits or crashes: a killed import never leaves
+    a stale lock blocking its own retry, unlike a lock directory or
+    pid file. The file itself is left in place (unlinking a held lock
+    file would let a contender create a fresh inode and lock that
+    instead). Raises ``RuntimeError`` naming the lock when another
+    holder has it and ``blocking`` is false.
+    """
+    path = Path(path)
+    ensure_dir(path.parent, parents=True, exist_ok=True)
+    handle = path.open("a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            if not handle.read(1):
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+            while True:
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if not blocking:
+                        raise
+                    time.sleep(0.1)
+        else:
+            import fcntl
+
+            fcntl.flock(
+                handle.fileno(),
+                fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB,
+            )
+    except OSError as error:
+        handle.close()
+        raise RuntimeError(
+            f"Another Atlas import is already using {path.parent}; "
+            "wait for it to finish before starting another import "
+            f"against the same work folder (lock: {path})."
+        ) from error
+    return handle
+
+
+@contextlib.contextmanager
+def exclusive_lock(path, blocking=False):
+    """Hold :func:`acquire_exclusive_lock` for the block's duration."""
+    handle = acquire_exclusive_lock(path, blocking=blocking)
+    try:
+        yield handle
+    finally:
+        handle.close()

@@ -12,7 +12,7 @@ from pathlib import Path
 import shutil
 import time
 import uuid
-from data_sections import ensure_dir
+from data_sections import clear_directory, ensure_dir, exclusive_lock
 
 def digest(path):
     with Path(path).open("rb") as stream:
@@ -144,7 +144,21 @@ class TerrainCache:
             else ["terrain-raster-stats.json", "cave-interval-stats.json"]
         ) + (["full-terrain-report.json"] if kind == "full" else [])
 
+    def _entry_lock(self, blocking=True):
+        # Parallel map profiles generate in isolated build trees but
+        # share this cache through a linked work directory, and two
+        # imports of one game are serial only within one Atlas
+        # process. Restore/store of one entry therefore serialise on
+        # a per-key OS lock: a restore must never read an entry a
+        # concurrent store is replacing, and vice versa. Generation
+        # itself stays parallel; only the copy in/out waits.
+        return exclusive_lock(self.root / (self.key + ".lock"), blocking=blocking)
+
     def restore(self):
+        with self._entry_lock():
+            return self._restore_locked()
+
+    def _restore_locked(self):
         try:
             manifest = json.loads(
                 (self.entry / "cache.json").read_text(encoding="utf-8-sig")
@@ -166,6 +180,12 @@ class TerrainCache:
                     or digest(source) != info["sha256"]
                 ):
                     return False
+            # Restore replaces mesh3d as a whole, after validation: a
+            # retained partial mesh may hold detail tiles this entry
+            # does not, and copying over them would leave stale tiles
+            # beside the restored index (and a later store would cache
+            # them as part of this entry).
+            clear_directory(self.output / "mesh3d")
             for name in files:
                 target = self.output / name
                 ensure_dir(target.parent, parents=True, exist_ok=True)
@@ -180,7 +200,8 @@ class TerrainCache:
     def store(self):
         # Reuse is optional: a cache-copy failure must not discard valid import results.
         try:
-            self._store()
+            with self._entry_lock():
+                self._store()
             return True
         except OSError:
             return False
@@ -227,7 +248,14 @@ class TerrainCache:
                 reverse=True,
             )
             for old in entries[4:]:
-                shutil.rmtree(old)
+                # Never prune an entry another import is restoring or
+                # storing right now; it stays over the bound until a
+                # later store prunes it.
+                try:
+                    with exclusive_lock(self.root / (old.name + ".lock")):
+                        shutil.rmtree(old)
+                except RuntimeError:
+                    pass
         finally:
             if temporary.exists():
                 shutil.rmtree(temporary)

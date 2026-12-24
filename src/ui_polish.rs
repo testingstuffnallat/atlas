@@ -2859,8 +2859,8 @@ mod tests {
                             let before = ui.cursor().top();
                             map_bottom_bar(
                                 ui,
-                                "1,234 placed, 5,678 slots, 90 drawn",
-                                "1,234 placed, 5,678 slots, 90 drawn",
+                                "1,234 Placed — 5,678 Slots — 90 Drawn",
+                                "1,234 Placed — 5,678 Slots — 90 Drawn",
                                 true,
                             );
                             bar_height = ui.cursor().top() - before - ui.spacing().item_spacing.y;
@@ -2888,7 +2888,7 @@ mod tests {
                     .unwrap_or_else(|| panic!("missing {label} at width {width}"))
             };
             let fit = centre("Fit Map");
-            let counter = centre("1,234 placed, 5,678 slots, 90 drawn");
+            let counter = centre("1,234 Placed — 5,678 Slots — 90 Drawn");
             let export = centre("Export Map PNG");
             assert!(fit.x < width * 0.25, "Fit Map not left at {width}: {fit:?}");
             assert!(

@@ -174,7 +174,7 @@ class DataManagerTests(unittest.TestCase):
             # Stop at the first extraction: prerequisites must allow a fresh map,
             # without pretending a standalone textures import can create its mesh.
             obj.schema = Mock(side_effect=RuntimeError("extraction reached"))
-            with self.assertRaisesRegex(RuntimeError, "extraction reached"):
+            with self.assertRaisesRegex(import_game.PartialImport, "extraction reached"):
                 obj.execute_addon("map")
             obj.schema.assert_called_once()
             with self.assertRaisesRegex(ValueError, "missing metadata.json"):

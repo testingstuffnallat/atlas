@@ -26,7 +26,7 @@ import tempfile
 import threading
 import time
 import zlib
-from fs_utils import ensure_dir
+from fs_utils import clear_directory, ensure_dir, exclusive_lock
 
 # Unconsumed batches retained per mesher worker, including the batch being
 # consumed. One batch gave no slack for the large batch-to-batch variance in
@@ -148,8 +148,30 @@ def receive(process, messages):
 
 
 def extract(args):
+    # One terrain generation per work folder: two coordinators sharing
+    # work/output would interleave batch files and detail tiles under
+    # the same keys. The lock file sits beside the work folder, whose
+    # contents are pruned by import cleanup; the OS releases the lock
+    # if this process dies, so a retry is never blocked by its own
+    # crashed predecessor. The importer additionally locks its whole
+    # scratch folder, so this mainly guards standalone tool runs.
+    work = Path(args.work)
+    with exclusive_lock(work.with_name(work.name + ".lock")):
+        return _extract_locked(args)
+
+
+def _extract_locked(args):
     ensure_dir(args.work, parents=True, exist_ok=True)
     ensure_dir(args.output, parents=True, exist_ok=True)
+    if getattr(args, "view_builder", None):
+        # The viewing mesh is this run's owned output. A failed or
+        # cancelled import retains the build tree, so detail tiles from
+        # that attempt are still here on retry; the view builder rightly
+        # rejects a tile key that already exists in its output, which
+        # turned every retry into a duplicate-tile failure. Start from
+        # an empty mesh3d instead of resuming into partial tiles whose
+        # completeness nothing recorded.
+        clear_directory(args.output / "mesh3d")
     children = []
     receivers = []
     generators = []
@@ -398,6 +420,15 @@ def extract(args):
         consumers_eof = set()
         last_ack_at = {}
         awaiting_tiles = deque()
+        # Detail-tile identity is the batch file stem, shared across
+        # every mesher shard: two batches with one stem (or stems that
+        # differ only by case, on case-insensitive filesystems) would
+        # write one tile file and duplicate the index key. The view
+        # builder rejects that too, but only after consuming the batch;
+        # naming the key and worker here identifies the mesher output
+        # at fault. Untiled runs write no per-batch files, so stems may
+        # repeat there.
+        seen_tile_keys = set()
         total_batches = None
         count = triangles = 0
         dispatched = 0
@@ -617,6 +648,15 @@ def extract(args):
                 raise RuntimeError(
                     "Terrain mesher returned a file outside its temporary batch folder."
                 )
+            if compression_pool is not None:
+                tile_key = mesh.stem.casefold()
+                if tile_key in seen_tile_keys:
+                    raise RuntimeError(
+                        f"Duplicate terrain tile key {mesh.stem!r} from "
+                        f"mesher worker {worker}; batch identities must "
+                        "be unique across every shard."
+                    )
+                seen_tile_keys.add(tile_key)
             dispatched += 1
             batch = dict(
                 sequence=dispatched,

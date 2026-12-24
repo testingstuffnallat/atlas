@@ -233,18 +233,22 @@ class SetupDagDependencies(unittest.TestCase):
             for dep in ("encyclopedia", "events", "crafting"):
                 self.assertLess(order["end:" + dep], order["join:base-planner"])
 
-    def test_dag_failure_aborts_and_dependents_never_start(self):
+    def test_dag_failure_does_not_abort_independent_or_optional_sections(self):
+        # Regression: a crafting failure used to abort every sibling
+        # through a shared event, so sections that had run for minutes
+        # published nothing. Base-planner only uses crafting icons as
+        # optional input, so it must finish and publish.
         with tempfile.TemporaryDirectory() as temp:
             worker, calls = SetupSelection().worker(Path(temp))
-            started = []
+            ended = []
 
             def addon(key, skip_textures=False, **kwargs):
-                started.append(key)
                 if key == "crafting":
                     raise ValueError("recipes boom")
                 wait = kwargs.get("wait_for")
                 if key == "base-planner" and wait:
                     wait("base-planner")
+                ended.append(key)
 
             worker.execute_addon = addon
             with patch("import_game.emit"):
@@ -252,9 +256,70 @@ class SetupDagDependencies(unittest.TestCase):
                     worker.execute_setup(
                         "mini2-2m", "crafting,base-planner", "mini2-2m"
                     )
-            # Base-planner may start its game-only work, but its join
-            # must not complete past the failed dependency.
-            self.assertIn("base-planner", started)
+            self.assertIn("base-planner", ended)
+            self.assertIn("map", ended)
+
+    def test_dag_required_dependency_failure_fails_only_the_dependent(self):
+        with tempfile.TemporaryDirectory() as temp:
+            worker, calls = SetupSelection().worker(Path(temp))
+            ended = []
+            join_errors = []
+
+            def addon(key, skip_textures=False, **kwargs):
+                if key == "map":
+                    raise ValueError("terrain boom")
+                wait = kwargs.get("wait_for")
+                if key == "planning" and wait:
+                    try:
+                        wait("planning")
+                    except BaseException as error:
+                        join_errors.append(error)
+                        raise
+                ended.append(key)
+
+            worker.execute_addon = addon
+            with patch("import_game.emit"):
+                with self.assertRaisesRegex(ValueError, "terrain boom"):
+                    worker.execute_setup(
+                        "mini2-2m", "crafting,planning", "mini2-2m"
+                    )
+            # Crafting is independent of the map and still completes;
+            # planning genuinely needs overlay-sites from the map.
+            self.assertIn("crafting", ended)
+            self.assertNotIn("planning", ended)
+            self.assertEqual(len(join_errors), 1)
+            self.assertIsInstance(
+                join_errors[0], import_game.DependencyFailed
+            )
+            self.assertIn("overlay-sites.json", str(join_errors[0]))
+
+    def test_dag_partial_publish_satisfies_required_join(self):
+        # A map that published its catalog before terrain failed still
+        # supplies planning, even though the map node itself failed.
+        with tempfile.TemporaryDirectory() as temp:
+            worker, calls = SetupSelection().worker(Path(temp))
+            ended = []
+
+            def addon(key, skip_textures=False, **kwargs):
+                if key == "map":
+                    worker._record_published("map", ["overlay-sites.json"])
+                    raise import_game.PartialImport(
+                        "map",
+                        published=["sites"],
+                        failed=["terrain"],
+                        errors={"terrain": ValueError("terrain boom")},
+                        failed_options=["map-mesh", "map-textures"],
+                    )
+                wait = kwargs.get("wait_for")
+                if key == "planning" and wait:
+                    wait("planning")
+                ended.append(key)
+
+            worker.execute_addon = addon
+            with patch("import_game.emit"):
+                with self.assertRaises(import_game.PartialImport):
+                    worker.execute_setup("mini2-2m", "planning", "mini2-2m")
+            self.assertIn("planning", ended)
 
 
 class ProfileIsolationTests(unittest.TestCase):
@@ -404,7 +469,8 @@ class ColdSetupPrerequisites(unittest.TestCase):
             worker.field_guide = field_guide
             with patch("import_game.emit"):
                 with self.assertRaisesRegex(
-                    ValueError, "parent dataset.*encyclopedia-prefab-data"
+                    import_game.PartialImport,
+                    "parent dataset.*encyclopedia-prefab-data",
                 ):
                     worker.execute_addon(
                         "field-guide",
@@ -455,8 +521,111 @@ class ColdSetupPrerequisites(unittest.TestCase):
             nodes = worker._setup_nodes({"planning", "fragment-models"}, lambda: None)
             node = next(n for n in nodes if n[0] == "fragment-models")
             self.assertEqual(node[1], [])
-            self.assertEqual(node[2], {"fragment-models": ["map", "planning"]})
+            self.assertEqual(
+                node[2],
+                {
+                    "fragment-models": [
+                        ("map", ("metadata.json", "catalog.json")),
+                        ("planning", ()),
+                    ]
+                },
+            )
             nodes = worker._setup_nodes({"fragment-models"}, lambda: None)
             node = next(n for n in nodes if n[0] == "fragment-models")
             self.assertEqual(node[1], [])
-            self.assertEqual(node[2], {"fragment-models": ["map"]})
+            self.assertEqual(
+                node[2],
+                {"fragment-models": [("map", ("metadata.json", "catalog.json"))]},
+            )
+
+
+class PartialPublishTests(unittest.TestCase):
+    """Successful subparts publish; failed subparts preserve previous."""
+
+    def worker(self, root, identity="below-zero"):
+        worker = import_game.Importer.__new__(import_game.Importer)
+        worker.identity = identity
+        worker.args = SimpleNamespace(
+            keep_work=True, cancel_file=None, terrain_resolution=4096
+        )
+        worker.output = root / "data"
+        worker.output.mkdir()
+        worker.scratch = root / "work"
+        worker.scratch.mkdir()
+        worker.build = worker.scratch / "build"
+        (worker.build / "data").mkdir(parents=True)
+        (worker.build / "work").mkdir()
+        worker.game = root / "game"
+        managed = worker.game / "Managed"
+        managed.mkdir(parents=True)
+        (managed / "Assembly-CSharp.dll").write_bytes(b"assembly")
+        worker.schema = lambda **kwargs: None
+        published = []
+        worker._publish_addon = lambda *args: published.append(args)
+        return worker, published
+
+    def test_map_terrain_failure_publishes_world_catalog(self):
+        with tempfile.TemporaryDirectory() as temp:
+            worker, published = self.worker(Path(temp))
+            worker.map_data = lambda textures=False, sample=False: {
+                "sampled": False,
+                "failures": {"map-terrain": RuntimeError("terrain boom")},
+            }
+            with patch("import_game.emit"):
+                with self.assertRaises(import_game.PartialImport) as caught:
+                    worker.execute_addon("map")
+            error = caught.exception
+            self.assertIn("world", error.published)
+            self.assertIn("sites", error.published)
+            self.assertEqual(
+                set(error.failed), {"terrain", "mesh3d", "terrain-colours"}
+            )
+            self.assertEqual(
+                error.failed_options, ("map-mesh", "map-textures")
+            )
+            self.assertEqual(len(published), 1)
+            owned = published[0][3]
+            self.assertIn("overlay-sites.json", owned)
+            self.assertIn("catalog.json", owned)
+            self.assertNotIn("mesh3d", owned)
+            self.assertNotIn("terrain-colours", owned)
+            self.assertFalse(any(name.startswith("depth-") for name in owned))
+
+    def test_encyclopedia_details_failure_publishes_entries_and_prefabs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            worker, published = self.worker(Path(temp))
+            worker.encyclopedia = lambda: None
+            worker._encyclopedia_prefabs = lambda: ("pda", "td")
+
+            def details(context):
+                raise import_game.DependencyFailed("map failed")
+
+            worker._encyclopedia_details = details
+            with patch("import_game.emit"):
+                with self.assertRaises(import_game.PartialImport) as caught:
+                    worker.execute_addon("encyclopedia")
+            error = caught.exception
+            self.assertIn("encyclopedia-entries", error.published)
+            self.assertIn("encyclopedia-images", error.published)
+            self.assertEqual(error.failed, ("encyclopedia-details",))
+            self.assertEqual(len(published), 1)
+            owned = published[0][3]
+            self.assertIn("encyclopedia.json", owned)
+            self.assertIn("encyclopedia-prefab-data.json", owned)
+            self.assertNotIn("encyclopedia-details.json", owned)
+
+    def test_crafting_icons_failure_publishes_recipes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            worker, published = self.worker(Path(temp))
+            worker.recipes = lambda icons=True: None
+
+            def icons():
+                raise RuntimeError("icons boom")
+
+            worker.icons = icons
+            with patch("import_game.emit"):
+                with self.assertRaises(import_game.PartialImport) as caught:
+                    worker.execute_addon("crafting")
+            self.assertEqual(caught.exception.published, ("recipes",))
+            self.assertEqual(caught.exception.failed, ("icons",))
+            self.assertEqual(published[0][3], ["recipes.json"])

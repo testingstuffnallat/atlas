@@ -1702,12 +1702,12 @@ impl Atlas {
                     }
                 }
                 self.status = format!(
-                    "{} placed, {} slots, {} drawn{}",
+                    "{} Placed — {} Slots — {} Drawn{}",
                     crate::format::grouped(self.visible_objects.len()),
                     crate::format::grouped(self.visible_slots.len()),
                     crate::format::grouped(drawn),
                     if saved_drawn > 0 {
-                        format!(", {} save markers", crate::format::grouped(saved_drawn))
+                        format!(" — {} Save Markers", crate::format::grouped(saved_drawn))
                     } else {
                         String::new()
                     }

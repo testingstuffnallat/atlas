@@ -65,6 +65,18 @@ class TerrainCacheTests(unittest.TestCase):
                 (cache.entry / "mesh3d/terrain.bin").read_bytes(), expected
             )
 
+    def test_restore_removes_stale_tiles_beside_restored_index(self):
+        with tempfile.TemporaryDirectory() as folder:
+            obj = self.fixture(Path(folder))
+            cache = TerrainCache(obj, True, 2048)
+            self.output(cache)
+            cache.store()
+            stale = cache.output / "mesh3d/tiles/stale.bin.z"
+            stale.parent.mkdir(parents=True)
+            stale.write_bytes(b"partial tile from an interrupted import")
+            self.assertTrue(cache.restore())
+            self.assertFalse(stale.exists())
+
     def test_corruption_and_source_changes_invalidate(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

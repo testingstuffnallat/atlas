@@ -151,7 +151,7 @@ class EncyclopediaTests(unittest.TestCase):
                 raise ValueError("bad image")
 
             importer.encyclopedia = fail
-            with self.assertRaisesRegex(ValueError, "bad image"):
+            with self.assertRaisesRegex(pipeline.PartialImport, "bad image"):
                 importer.execute_encyclopedia()
             self.assertEqual((cache / "manifest.json").read_text(), manifest)
             self.assertEqual((cache / "objects.bin").read_bytes(), b"preserve")

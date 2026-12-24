@@ -640,6 +640,11 @@ mod tests {
                 .detail_denominator,
             3
         );
+        assert_eq!(
+            records.iter().find(|o| o.id == "full-1m").unwrap().label,
+            "Full Mesh — 1 m",
+            "the Map switcher uses the authored em-dash label"
+        );
     }
     #[test]
     fn saved_manifest_controls_available_choices_without_mesh_walks() {

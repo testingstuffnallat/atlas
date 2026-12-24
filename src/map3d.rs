@@ -1625,10 +1625,10 @@ impl Viewer {
                     );
                 }
                 let counter = atlas.as_deref().map_or_else(
-                    || "0 placed, 0 slots".to_owned(),
+                    || "0 Placed — 0 Slots".to_owned(),
                     |a| {
                         format!(
-                            "{} placed, {} slots",
+                            "{} Placed — {} Slots",
                             crate::format::grouped(a.visible_objects.len()),
                             crate::format::grouped(a.visible_slots.len())
                         )

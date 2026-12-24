@@ -500,6 +500,71 @@ class ParallelStageTests(unittest.TestCase):
                 imp.parallel_stages([("map", map_branch), ("sibling", wait)])
             imp.check_cancel()
 
+    def test_parallel_group_failure_does_not_poison_other_groups(self):
+        # Independent setup sections run their own parallel groups on
+        # other threads; one group's failure must not cancel another
+        # group's subprocesses through shared abort state.
+        import time
+
+        with tempfile.TemporaryDirectory() as temp:
+            imp = self.importer(Path(temp))
+            imp.build = Path(temp) / "build"
+            outcomes = {}
+
+            def fail():
+                raise RuntimeError("terrain boom")
+
+            def wait():
+                for _ in range(50):
+                    imp.check_cancel()
+                    time.sleep(0.02)
+                return "finished"
+
+            def group(name, stages):
+                try:
+                    imp.parallel_stages(stages)
+                    outcomes[name] = "finished"
+                except BaseException as error:  # noqa: BLE001 - asserted below
+                    outcomes[name] = error
+
+            threads = [
+                threading.Thread(
+                    target=group,
+                    args=("bad", [("bad", fail), ("bad-slow", wait)]),
+                ),
+                threading.Thread(
+                    target=group,
+                    args=("good", [("good-a", wait), ("good-b", wait)]),
+                ),
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=30)
+            self.assertIsInstance(outcomes["bad"], RuntimeError)
+            self.assertEqual(outcomes["good"], "finished")
+            imp.check_cancel()
+
+    def test_parallel_collect_errors_lets_siblings_finish(self):
+        with tempfile.TemporaryDirectory() as temp:
+            imp = self.importer(Path(temp))
+            imp.build = Path(temp) / "build"
+            ended = []
+
+            def fail():
+                raise RuntimeError("branch boom")
+
+            def finish():
+                imp.check_cancel()
+                ended.append("sibling")
+
+            errors = imp.parallel_stages(
+                [("bad", fail), ("good", finish)], collect_errors=True
+            )
+            self.assertEqual(ended, ["sibling"])
+            self.assertIsInstance(errors["bad"], RuntimeError)
+            self.assertNotIn("good", errors)
+
     def test_nested_parallel_workers_inherit_build_tree(self):
         with tempfile.TemporaryDirectory() as temp:
             imp = self.importer(Path(temp))
@@ -651,7 +716,7 @@ class MapDataTests(unittest.TestCase):
             imp.terrain_colour_materials = materials
             imp._world_catalog = catalog
             imp.terrain_colours = colours
-            self.assertTrue(imp.map_data(textures=True, sample=True))
+            self.assertTrue(imp.map_data(textures=True, sample=True)["sampled"])
             self.assertLess(events.index("terrain"), events.index("sampling"))
             self.assertLess(events.index("materials"), events.index("sampling"))
             self.assertLess(events.index("sampling"), events.index("catalog"))
@@ -672,12 +737,16 @@ class MapDataTests(unittest.TestCase):
             )
             imp.map_data()
 
-    def test_branch_failure_aborts_sibling_and_skips_join_resize(self):
+    def test_branch_failure_does_not_abort_sibling_branches(self):
+        # Regression: a terrain helper failure discarded the finished
+        # world catalog. Branches own disjoint outputs, so catalog
+        # must finish and only the terrain branch reports failure.
         import time
 
         with tempfile.TemporaryDirectory() as temp:
             imp = self.importer(Path(temp), identity="below-zero")
             imp._world_decode = lambda: None
+            catalog_finished = []
 
             def rasterize(metadata_snapshot=None):
                 raise RuntimeError("mesher failed")
@@ -685,21 +754,43 @@ class MapDataTests(unittest.TestCase):
             def catalog(world_features=False):
                 path = imp.build / "data/metadata.json"
                 path.write_text(json.dumps(json.loads(path.read_text()), indent=2))
-                for _ in range(200):
+                for _ in range(20):
                     imp.check_cancel()
                     time.sleep(0.02)
+                catalog_finished.append(world_features)
 
             imp.rasterize = rasterize
             imp._world_catalog = catalog
-            imp.world_features = lambda: self.fail("features ran after failure")
-            with self.assertRaisesRegex(RuntimeError, "mesher failed"):
-                imp.map_data()
-            # Join resize never re-asserted the serial layout.
-            self.assertIn(
+            outcome = imp.map_data()
+            self.assertEqual(catalog_finished, [True])
+            self.assertIsInstance(
+                outcome["failures"]["map-terrain"], RuntimeError
+            )
+            self.assertNotIn("map-world", outcome["failures"])
+            # Catalog rewrote metadata, so the join resize re-asserted
+            # the serial layout for publication.
+            self.assertNotIn(
                 '\n  "width"',
                 (imp.build / "data/metadata.json").read_text(),
             )
             imp.check_cancel()
+
+    def test_sampling_failure_keeps_terrain_branch_successful(self):
+        with tempfile.TemporaryDirectory() as temp:
+            imp = self.importer(Path(temp), identity="below-zero")
+            imp._world_decode = lambda: None
+            imp.rasterize = lambda metadata_snapshot=None: None
+            imp._world_catalog = lambda world_features=False: None
+            imp.terrain_colour_materials = lambda: None
+
+            def colours(data, materials_ready=False, metadata=None):
+                raise RuntimeError("sampling failed")
+
+            imp.terrain_colours = colours
+            outcome = imp.map_data(textures=True, sample=True)
+            self.assertFalse(outcome["sampled"])
+            self.assertIn("terrain-colours", outcome["failures"])
+            self.assertNotIn("map-terrain", outcome["failures"])
 
 
 class IsolatedAddonAssetTests(unittest.TestCase):
@@ -832,15 +923,15 @@ class SharedBundleOptionTests(unittest.TestCase):
 
     def test_pda_consumers_share_events_planning_main_dump(self):
         planning = self.options("planning")[0]
-        for method in ("encyclopedia", "encyclopedia_reference", "_world_catalog"):
+        for method in ("encyclopedia", "_encyclopedia_prefabs", "_world_catalog"):
             self.assertIn(planning, self.options(method), method)
 
     def test_resources_consumers_share_union_filters(self):
         prepare = self.options("prepare_resources")
-        self.assertIn(prepare[0], self.options("encyclopedia_reference"))
+        self.assertIn(prepare[0], self.options("_encyclopedia_prefabs"))
         self.assertIn(prepare[1], self.options("recipes"))
         self.assertIn(prepare[1], self.options("field_guide"))
-        self.assertIn(prepare[1], self.options("encyclopedia_reference"))
+        self.assertIn(prepare[1], self.options("_encyclopedia_prefabs"))
 class CatalogChainTests(unittest.TestCase):
     def test_prepare_stats_does_not_copy_dump_roots(self):
         # The poi/ion --load-all dumps stay where they were exported;

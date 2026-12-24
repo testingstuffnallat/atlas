@@ -554,16 +554,16 @@ function draw() {
 }
 let lastCountsText = "";
 function updateCounts() {
-  const text = `${state.visibleObjectCount.toLocaleString()} placed, ` +
-    `${state.visibleSlotCount.toLocaleString()} slots, ` +
-    `${state.drawnCount.toLocaleString()} drawn`;
+  const text = `${state.visibleObjectCount.toLocaleString()} Placed — ` +
+    `${state.visibleSlotCount.toLocaleString()} Slots — ` +
+    `${state.drawnCount.toLocaleString()} Drawn`;
   if (text === lastCountsText) return;
   lastCountsText = text;
   $("counts").textContent = text;
   $("counts").title = text;
   $("info-counts").textContent =
-    `${state.meta.object_total.toLocaleString()} ${state.meta.object_total === 1 ? "placement" : "placements"}, ` +
-    `${state.meta.slot_total.toLocaleString()} ${state.meta.slot_total === 1 ? "slot" : "slots"}`;
+    `${state.meta.object_total.toLocaleString()} ${state.meta.object_total === 1 ? "Placement" : "Placements"} — ` +
+    `${state.meta.slot_total.toLocaleString()} ${state.meta.slot_total === 1 ? "Slot" : "Slots"}`;
 }
 function overlayCircle(x, z, radius, fill, stroke) {
   if (!(radius > 0)) return;
@@ -2280,8 +2280,8 @@ async function init() {
   try {
     setStatus("Loading imported map data…");
     state.meta = validMeta(await fetchJson("api/meta.json"));
-    $("game-title").textContent = `Atlas Map, ${state.meta.game}`;
-    document.title = `Atlas Map, ${state.meta.game}`;
+    $("game-title").textContent = `Atlas Map — ${state.meta.game}`;
+    document.title = `Atlas Map — ${state.meta.game}`;
     const [objectsBuffer, slotsBuffer, sites, overlays] = await Promise.all([
       fetch("api/objects.bin").then((response) => {
         if (!response.ok) throw new Error(`objects: ${response.status}`);

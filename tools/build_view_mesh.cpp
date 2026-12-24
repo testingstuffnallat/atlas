@@ -50,6 +50,10 @@ template<class T,class H> class FlatIndex {
  }
 };
 string json(const string& value){string s="\"";for(unsigned char c:value){if(c=='\\'||c=='\"'){s+='\\';s+=c;}else if(c<32){const char* h="0123456789abcdef";s+="\\u00";s+=h[c>>4];s+=h[c&15];}else s+=c;}return s+'\"';}
+// Tile keys become file names and index identities. Keys differing only
+// by case collide on case-insensitive filesystems (and in the index on
+// every filesystem), so identity comparison folds ASCII case.
+string foldedKey(string key){for(char& c:key)if(c>='A'&&c<='Z')c=char(c-'A'+'a');return key;}
 // Orient and validate a source triangle once, then share the result between
 // the overview and detail meshes. Returns false for degenerate triangles,
 // which are counted as source but never validated or added (as before).
@@ -221,9 +225,9 @@ struct TilePool {
   // the serial build, where only a written file makes a later key a
   // duplicate.
   {lock_guard<mutex> guard(lock);
-   if(claimed.count(job->key)||filesystem::exists(job->target)||filesystem::exists(job->target.string()+".z"))
-    throw runtime_error("Duplicate tile key");
-   claimed.insert(job->key);}
+   if(claimed.count(foldedKey(job->key))||filesystem::exists(job->target)||filesystem::exists(job->target.string()+".z"))
+    throw runtime_error("Duplicate tile key: "+job->key);
+   claimed.insert(foldedKey(job->key));}
   tile.write(job->target);
   ostringstream record;record<<"{\"key\":"<<json(job->key)<<",\"file\":"<<json(filesystem::relative(job->target,outputDir).generic_string())<<",\"cell_metres\":"<<detail<<",\"source_triangles\":"<<tile.source<<",\"vertices\":"<<tile.vertices.size()<<",\"indices\":"<<tile.indices.size()<<",\"triangles\":"<<tile.indices.size()/3<<",\"bounds\":["<<tile.lo.x<<","<<tile.lo.y<<","<<tile.lo.z<<","<<tile.hi.x<<","<<tile.hi.y<<","<<tile.hi.z<<"]}";
   job->record=record.str();job->hasRecord=true;
@@ -286,7 +290,7 @@ int main(int argc,char**argv){try{
   pool=make_unique<TilePool>(detail,argv[2],max<size_t>(4,tileWorkers*2));
   if(!pool->start(tileWorkers))pool.reset();
  }
- Mesh overview(cell);uint64_t meshes=0;string path;vector<string> tileRecords;
+ Mesh overview(cell);uint64_t meshes=0;string path;vector<string> tileRecords;unordered_set<string> seenTileKeys;
  deque<shared_ptr<TileJob>> pending;
  auto collect=[&](bool wait){
   while(!pending.empty()&&(wait||pool->isDone(pending.front()))){
@@ -354,7 +358,7 @@ int main(int argc,char**argv){try{
    collect(false);
   }else{
    if(!tiles.empty()&&!tile.indices.empty()){
-    string key=filesystem::path(path).stem().string();filesystem::path target=filesystem::path(tiles)/(key+".bin");if(filesystem::exists(target)||filesystem::exists(target.string()+".z"))throw runtime_error("Duplicate tile key");tile.write(target);
+    string key=filesystem::path(path).stem().string();filesystem::path target=filesystem::path(tiles)/(key+".bin");if(seenTileKeys.count(foldedKey(key))||filesystem::exists(target)||filesystem::exists(target.string()+".z"))throw runtime_error("Duplicate tile key: "+key);seenTileKeys.insert(foldedKey(key));tile.write(target);
     ostringstream record;record<<"{\"key\":"<<json(key)<<",\"file\":"<<json(filesystem::relative(target,argv[2]).generic_string())<<",\"cell_metres\":"<<detail<<",\"source_triangles\":"<<tile.source<<",\"vertices\":"<<tile.vertices.size()<<",\"indices\":"<<tile.indices.size()<<",\"triangles\":"<<tile.indices.size()/3<<",\"bounds\":["<<tile.lo.x<<","<<tile.lo.y<<","<<tile.lo.z<<","<<tile.hi.x<<","<<tile.hi.y<<","<<tile.hi.z<<"]}";tileRecords.push_back(record.str());
    }
    if(streaming)cout<<"{\"consumed\":"<<json(path)<<"}"<<endl;

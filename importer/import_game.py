@@ -138,6 +138,47 @@ class ImportCancelled(Exception):
     pass
 
 
+class DependencyFailed(Exception):
+    """A section's required fresh input was not published by its producer.
+
+    Distinct from ImportCancelled: nobody cancelled, and independent
+    sections are unaffected. Only the genuinely dependent section
+    fails, preserving its previously published data.
+    """
+
+
+class PartialImport(Exception):
+    """Some subparts of a section published; the rest failed.
+
+    ``published``/``failed`` name catalog part keys, ``failed_options``
+    names the user-facing import options to mark Failed Import (for
+    example ``map-mesh``/``map-textures`` or ``event-entries``/``audio``
+    when the section key itself is not an option), and ``errors`` maps
+    each failed part to its root error. Successful subparts are already
+    published when this is raised; failed subparts keep whatever was
+    previously published.
+    """
+
+    def __init__(self, key, published, failed, errors, failed_options=()):
+        self.key = key
+        self.published = tuple(published)
+        self.failed = tuple(failed)
+        self.errors = dict(errors)
+        self.failed_options = tuple(failed_options)
+        detail = "; ".join(
+            f"{part}: {self.errors[part]}" for part in self.failed if part in self.errors
+        )
+        published_text = (
+            "published " + ", ".join(self.published)
+            if self.published
+            else "published nothing"
+        )
+        super().__init__(
+            f"{key} partially failed ({published_text}; "
+            f"failed {', '.join(self.failed)}): {detail}"
+        )
+
+
 _activity = ("Preparing import", "Preparing import", time.monotonic())
 _emit_lock = threading.Lock()
 _import_started = time.monotonic()
@@ -1458,6 +1499,16 @@ def _stage_code_digest(name, spec, identity="subnautica"):
 
 
 class Importer:
+    # Scratch locks held by this process, by lock-file path. One Atlas
+    # process runs one importer per game job and serialises same-game
+    # jobs itself; the OS lock below guards against a second Atlas
+    # process (or standalone importer) sharing the same scratch, build
+    # tree and dataset. Re-entering from this process (a second
+    # Importer for the same scratch, profile proxies) reuses the held
+    # lock instead of deadlocking against itself.
+    _scratch_locks = {}
+    _scratch_locks_guard = threading.Lock()
+
     # Stage name and log file are thread-local so independent stages can run
     # concurrently without interleaving progress or log relay state.
     @property
@@ -1574,6 +1625,23 @@ class Importer:
             )
         )
         sections.ensure_dir(self.scratch, parents=True, exist_ok=True)
+        # Fail fast if another process is importing into this scratch:
+        # sections, caches, logs and the build tree are all shared
+        # paths, so concurrent imports would interleave outputs (the
+        # duplicate terrain tile key is one symptom) rather than fail
+        # cleanly. The lock file sits beside the scratch folder, whose
+        # contents cleanup prunes, and the OS releases it when this
+        # process exits, so a crashed import never blocks its retry.
+        # Different games have different scratch folders and still run
+        # concurrently; shared tools are read-only during import and
+        # tool setup itself is lock-guarded in bootstrap_tools.
+        lock_path = self.scratch.with_name(self.scratch.name + ".lock")
+        with Importer._scratch_locks_guard:
+            if lock_path not in Importer._scratch_locks:
+                Importer._scratch_locks[lock_path] = (
+                    sections.acquire_exclusive_lock(lock_path)
+                )
+        self._scratch_lock = Importer._scratch_locks[lock_path]
         # Background deletion from a previous import may not have
         # finished before that process exited; sweep its trash and
         # any previous-dataset backups now, off the critical path.
@@ -1724,16 +1792,52 @@ class Importer:
             self.monitor_stop.set()
             self.monitor_thread.join()
 
+    def _abort_stack(self):
+        """Abort events scoped to this thread's parallel groups.
+
+        A failure inside one parallel_stages group aborts only that
+        group's siblings (and nested groups inheriting the stack), never
+        independent setup sections running on other threads. The old
+        single instance-wide event was replaced by whichever group ran
+        last, so a terrain failure either poisoned unrelated sections
+        or was silently disconnected from its own siblings depending on
+        thread timing. The user cancel file remains global.
+        """
+        local = self.__dict__.setdefault("_local", threading.local())
+        return getattr(local, "abort_stack", ())
+
+    def _set_abort_stack(self, stack):
+        local = self.__dict__.setdefault("_local", threading.local())
+        local.abort_stack = tuple(stack)
+
+    def user_cancelled(self):
+        cancel_file = getattr(getattr(self, "args", None), "cancel_file", None)
+        return bool(cancel_file and cancel_file.exists())
+
     def cancelled(self):
-        abort = self.__dict__.get("_abort")
         return bool(
-            (abort is not None and abort.is_set())
-            or (self.args.cancel_file and self.args.cancel_file.exists())
+            self.user_cancelled()
+            or any(event.is_set() for event in self._abort_stack())
         )
 
     def check_cancel(self):
         if self.cancelled():
             raise ImportCancelled("Import cancelled; last complete dataset retained.")
+
+    def _record_published(self, key, entries):
+        """Remember what a section actually published in this run.
+
+        Dependency joins consult this instead of treating a producer's
+        partial failure as total: a dependent section fails only when a
+        file it truly needs was not freshly published.
+        """
+        with self.__dict__.setdefault("_published_lock", threading.Lock()):
+            published = self.__dict__.setdefault("_published_entries", {})
+            published.setdefault(key, set()).update(entries)
+
+    def _published_entries_for(self, key):
+        with self.__dict__.setdefault("_published_lock", threading.Lock()):
+            return set(self.__dict__.get("_published_entries", {}).get(key, ()))
 
     def _log_marker(self, message):
         """Elapsed-timestamped marker in the raw import.log, so the raw
@@ -2298,6 +2402,29 @@ class Importer:
         resize_world_grid(self.build / "data", width)
 
     def rasterize(self, mesh_only=False, metadata_snapshot=None):
+        # One terrain generation per build tree. Parallel sections and
+        # map profiles generate in isolated build trees and proceed
+        # concurrently, but two generations sharing one tree would
+        # clear and rewrite the same mesh3d, depth rasters and helper
+        # binaries under each other; fail by name instead. Cross-
+        # process sharing of the tree is excluded by the scratch lock.
+        with Importer._scratch_locks_guard:
+            locks = self.__dict__.setdefault("_terrain_generation_locks", {})
+            lock = locks.setdefault(str(self.build.resolve()), threading.Lock())
+        if not lock.acquire(blocking=False):
+            raise RuntimeError(
+                "Terrain generation is already running for this import "
+                f"work folder ({self.build}); concurrent sections must "
+                "use isolated build trees."
+            )
+        try:
+            return self._rasterize(
+                mesh_only=mesh_only, metadata_snapshot=metadata_snapshot
+            )
+        finally:
+            lock.release()
+
+    def _rasterize(self, mesh_only=False, metadata_snapshot=None):
         """Rasterize terrain, optionally from a frozen metadata snapshot.
 
         map_data() passes a snapshot taken after resizing the biome grid:
@@ -2332,6 +2459,14 @@ class Importer:
                 if not mesh_only:
                     tracker.finish("build_small_caves.py")
             return
+        # Generation owns mesh3d outright (overview plus any detail
+        # tiles). Clear a retained partial mesh from a failed/cancelled
+        # attempt, or tiles from an earlier tiled/detail choice, before
+        # regenerating: the view builder rejects tile keys that already
+        # exist in its output, and stale tiles beside a fresh index
+        # would otherwise be published or cached as if current. The
+        # full-terrain tool clears again for standalone retries.
+        sections.clear_directory(self.build / "data/mesh3d")
         tags = self.build / "work/terrain-cave-batches.tsv"
         names = ["islands", "surface", "jellyshroom", "lost-river", "ilz", "lava-lakes"]
         records = json.loads(
@@ -3519,6 +3654,17 @@ class Importer:
         )
 
     def encyclopedia_reference(self):
+        context = self._encyclopedia_prefabs()
+        self._encyclopedia_details(context)
+
+    def _encyclopedia_prefabs(self):
+        """Game-only prefab statistics; publishable on their own.
+
+        Base-planner and field-guide consume this file, so it must not
+        be held hostage by the details join on the map: when terrain
+        failed, prefab statistics had still generated successfully and
+        were thrown away with the rest of the encyclopedia section.
+        """
         self.step("Reading encyclopedia statistics and acquisition")
         self.schema(reference=True)
         main = self.reference_main()
@@ -3597,7 +3743,12 @@ class Importer:
                 for argument in ("--existing", self.build / "work" / family)
             ),
         )
-        # Prefab statistics above are game-only; the details join reads
+        return pda, td
+
+    def _encyclopedia_details(self, context):
+        """Acquisition details; joins on map/crafting/events inputs."""
+        pda, td = context
+        # Prefab statistics are game-only; the details join reads
         # metadata/tech-info (map), recipes and events.
         self._await_dependencies("encyclopedia-details")
         self.tool(
@@ -3715,6 +3866,61 @@ class Importer:
     def execute_encyclopedia(self):
         self.execute_addon("encyclopedia")
 
+    def _failed_options(self, key, error):
+        """User-facing import options a section failure should mark."""
+        if isinstance(error, PartialImport):
+            # An empty tuple is meaningful: only subparts with no
+            # user-facing option failed (for example map extras), so
+            # no option should be marked Failed Import.
+            options = list(error.failed_options)
+        else:
+            options = []
+        if not options and not isinstance(error, PartialImport):
+            if key == "events":
+                options = ["event-entries", "audio"]
+            elif key == "map":
+                options = ["map-mesh", "map-textures"]
+            else:
+                options = [key]
+        # The setup map node imports one named profile; record that
+        # profile's mesh/textures, not every selected profile.
+        local = self.__dict__.setdefault("_local", threading.local())
+        profile_id = getattr(local, "map_profile_id", None)
+        if profile_id:
+            options = [
+                f"map:{profile_id}:{option.removeprefix('map-')}"
+                if option in ("map-mesh", "map-textures")
+                else option
+                for option in options
+            ]
+        return options
+
+    def _partial_failed_options(self, key, failed, succeeded):
+        """Options to mark Failed Import for a partial section publish."""
+        if key == "map":
+            options = []
+            if {"terrain", "mesh3d", "world"} & set(failed):
+                options.append("map-mesh")
+            if "terrain-colours" in failed or (
+                {"terrain", "world"} & set(failed)
+                and "terrain-colours" not in succeeded
+            ):
+                options.append("map-textures")
+            return options
+        if key == "encyclopedia":
+            return ["encyclopedia"]
+        if key == "crafting":
+            return ["crafting"]
+        if key == "events":
+            return (
+                ["event-entries", "audio"]
+                if "event-entries" in failed
+                else ["audio"]
+            )
+        if key == "all":
+            return []
+        return [key]
+
     def execute_addon(
         self,
         key,
@@ -3744,6 +3950,10 @@ class Importer:
         except BaseException as error:
             # A failed section must not read as finished in the log; the
             # encyclopedia failure hid behind four "Finished" lines.
+            # Also name the user-facing options that failed: the section
+            # key is not always an option (events covers event-entries
+            # and audio; the setup map covers one profile's mesh and
+            # textures), and failure state is recorded per option.
             outcome = "Stopped"
             emit(
                 event="import-option-result",
@@ -3753,6 +3963,16 @@ class Importer:
                 message=f"Failed Import: {key}",
                 detail=str(error)[:4096],
             )
+            for option in self._failed_options(key, error):
+                if option != key:
+                    emit(
+                        event="import-option-result",
+                        stage=key,
+                        option=option,
+                        status="failed",
+                        message=f"Failed Import: {option}",
+                        detail=str(error)[:4096],
+                    )
             raise
         finally:
             # Never let a scheduler callback leak into later work on a
@@ -3894,121 +4114,369 @@ class Importer:
                         self.output / name, self.build / "data" / name
                     )
         self.total = 5
-        # Publish raster-aligned metadata only after validating its source inputs.
-        if "terrain" in ids:
-            owned = list(dict.fromkeys([*owned, "metadata.json", "biomes.bin"]))
+        # Failure isolation inside a composite section: each subpart
+        # generates independently where its inputs allow, successful
+        # subparts publish, and failed subparts keep their previously
+        # published data. Only after publishing does the section report
+        # PartialImport, so a terrain failure no longer discards a
+        # finished world catalog and an encyclopedia-details join
+        # failure no longer discards entries/images/prefab statistics.
+        # A user cancel is the exception: it publishes nothing new.
+        catalog_files = {part["key"]: part["files"] for part in parts}
+        succeeded = {}
+        failed = {}
+        extra_owned = []
+
+        def mark_failed(part_ids, error):
+            for part_id in part_ids:
+                if part_id in ids:
+                    failed.setdefault(part_id, error)
+
+        def attempt(part_ids, run, requires=()):
+            part_ids = [
+                part_id
+                for part_id in part_ids
+                if part_id in ids
+                and part_id not in succeeded
+                and part_id not in failed
+            ]
+            if not part_ids:
+                return False
+            missing = [name for name in requires if name in failed]
+            if missing:
+                mark_failed(
+                    part_ids,
+                    DependencyFailed(
+                        f"{', '.join(part_ids)} needs "
+                        f"{', '.join(missing)} from this import, which failed"
+                    ),
+                )
+                return False
+            try:
+                run()
+            except BaseException as error:  # noqa: BLE001 - recorded below
+                if self.user_cancelled():
+                    raise
+                mark_failed(part_ids, error)
+                return False
+            for part_id in part_ids:
+                succeeded[part_id] = list(catalog_files[part_id])
+            return True
+
         sampled = False
-        if any(p["group"] == "Map" for p in parts) and key != "terrain-colours":
-            if key not in (
-                "terrain",
-                "mesh3d",
-                "aurora-models",
-                "base-models",
-                "object-models",
-            ):
-                self.schema()
-            if key == "mesh3d":
-                self.rasterize(mesh_only=True)
-            elif key == "terrain":
-                self.rasterize()
-            elif key == "world_features":
-                self.world_features()
-            elif key == "lifepod":
-                self.spawn_area()
-            elif key == "aurora":
-                self.aurora()
-            elif key == "aurora-models":
-                self.aurora_models()
-            elif key == "base-models":
-                self.base_models()
-            elif key == "object-models":
-                self.object_models()
-            elif key in ("sea-treader", "vehicle-bay"):
-                self.routes()
-            elif key in ("world", "sites", "item-data"):
-                self.world_data()
+        map_ids = [part["key"] for part in parts if part["group"] == "Map"]
+        if map_ids and key != "terrain-colours":
+            single = key if key in map_ids and key not in ("map", "all") else None
+            if single is not None:
+                def run_single(single=single):
+                    if single not in (
+                        "terrain",
+                        "mesh3d",
+                        "aurora-models",
+                        "base-models",
+                        "object-models",
+                    ):
+                        self.schema()
+                    if single == "mesh3d":
+                        self.rasterize(mesh_only=True)
+                    elif single == "terrain":
+                        self.rasterize()
+                    elif single == "world_features":
+                        self.world_features()
+                    elif single == "lifepod":
+                        self.spawn_area()
+                    elif single == "aurora":
+                        self.aurora()
+                    elif single == "aurora-models":
+                        self.aurora_models()
+                    elif single == "base-models":
+                        self.base_models()
+                    elif single == "object-models":
+                        self.object_models()
+                    elif single in ("sea-treader", "vehicle-bay"):
+                        self.routes()
+                    elif single in ("world", "sites", "item-data"):
+                        self.world_data()
+
+                if attempt([single], run_single) and single == "terrain":
+                    # Raster-aligned metadata/biomes publish with a
+                    # standalone terrain refresh, as before.
+                    extra_owned += ["mesh3d", "metadata.json", "biomes.bin"]
             else:
-                # Only the map group reaches here; overlap material
-                # extraction and mesh sampling with terrain/catalog when
-                # colours are wanted (skip_textures removed them).
-                sampled = self.map_data(
-                    textures="terrain-colours" in ids,
-                    sample="terrain-colours" in ids,
-                )
-        if "base-planner" in ids:
-            self.base_planner()
-        if "aurora-models" in ids and key != "aurora-models":
-            self.aurora_models()
-        if "base-models" in ids and key != "base-models":
-            self.base_models()
-        if "object-models" in ids and key != "object-models":
-            self.object_models()
+                branch_parts = [
+                    part_id
+                    for part_id in map_ids
+                    if part_id
+                    not in ("aurora-models", "base-models", "object-models")
+                ]
+                outcome = None
+                try:
+                    self.schema()
+                    outcome = self.map_data(
+                        textures="terrain-colours" in ids,
+                        sample="terrain-colours" in ids,
+                    )
+                except BaseException as error:  # noqa: BLE001 - recorded
+                    if self.user_cancelled():
+                        raise
+                    mark_failed(branch_parts, error)
+                if outcome is not None:
+                    sampled = outcome["sampled"]
+                    failures = outcome["failures"]
+                    failed_parts = {}
+                    if "map-terrain" in failures:
+                        for part_id in ("terrain", "mesh3d", "terrain-colours"):
+                            failed_parts[part_id] = failures["map-terrain"]
+                    if "map-world" in failures:
+                        for part_id in (
+                            "world",
+                            "sites",
+                            "item-data",
+                            "world_features",
+                        ):
+                            failed_parts[part_id] = failures["map-world"]
+                    if "map-materials" in failures:
+                        failed_parts.setdefault(
+                            "terrain-colours", failures["map-materials"]
+                        )
+                    for part_id in (
+                        "lifepod",
+                        "aurora",
+                        "sea-treader",
+                        "vehicle-bay",
+                        "terrain-colours",
+                    ):
+                        if part_id in failures:
+                            failed_parts[part_id] = failures[part_id]
+                    # Coherence: new world metadata at a different
+                    # width must not publish over retained terrain
+                    # rasters (or vice versa); the pair would fail
+                    # validation and lose both. Publish the rest and
+                    # preserve the previous coherent pair instead.
+                    previous_width = sections.read(
+                        self.output, "metadata.json", {}
+                    ).get("width")
+                    selected_width = getattr(
+                        self.args, "terrain_resolution", 2048
+                    )
+                    if (
+                        (self.output / "depth-surface.bin").is_file()
+                        and previous_width not in (None, selected_width)
+                    ):
+                        if "terrain" in failed_parts and "world" not in failed_parts:
+                            failed_parts["world"] = DependencyFailed(
+                                "world metadata width would not match the "
+                                "retained terrain; preserving the previous "
+                                "world and terrain pair"
+                            )
+                        elif "world" in failed_parts and "terrain" not in failed_parts:
+                            for part_id in ("terrain", "mesh3d", "terrain-colours"):
+                                failed_parts[part_id] = DependencyFailed(
+                                    "terrain width would not match the "
+                                    "retained world metadata; preserving "
+                                    "the previous world and terrain pair"
+                                )
+                    for part_id in branch_parts:
+                        if part_id in failed_parts:
+                            failed[part_id] = failed_parts[part_id]
+                        else:
+                            succeeded[part_id] = list(catalog_files[part_id])
+                    if "terrain" in succeeded:
+                        extra_owned.append("mesh3d")
+        attempt(["base-planner"], self.base_planner)
+        attempt(["aurora-models"], self.aurora_models)
+        attempt(["base-models"], self.base_models)
+        attempt(["object-models"], self.object_models)
         if "terrain-colours" in ids and not sampled:
-            self.terrain_colours(
-                self.build / "data" if ids & {"terrain", "mesh3d"} else self.output,
-                # map_data already extracted materials alongside terrain.
-                materials_ready=key == "map",
+            attempt(
+                ["terrain-colours"],
+                lambda: self.terrain_colours(
+                    self.build / "data"
+                    if {"terrain", "mesh3d"} & set(succeeded)
+                    else self.output,
+                    # map_data already extracted materials alongside
+                    # terrain when this is a map/all import.
+                    materials_ready=key in ("map", "all"),
+                ),
             )
-        if ids & {"encyclopedia-entries", "encyclopedia-images"}:
-            self.encyclopedia()
-        if "planning" in ids:
-            self.planning()
-        if "fragment-models" in ids:
-            self.fragment_models()
+        attempt(
+            [
+                part_id
+                for part_id in ("encyclopedia-entries", "encyclopedia-images")
+                if part_id in ids
+            ],
+            self.encyclopedia,
+        )
+        attempt(["planning"], self.planning)
+        attempt(["fragment-models"], self.fragment_models)
         if "recipes" in ids:
-            self.schema()
-            self.recipes(icons="icons" in ids)
-        elif "icons" in ids:
-            sections.copy_file(self.output / "recipes.json", self.build / "data/recipes.json")
-            self.icons()
-        if "event-entries" in ids:
-            self.schema(events=True)
-            self.events(audio="audio" in ids)
-        elif "audio" in ids:
-            self.schema(events=True)
-            sections.copy_file(self.output / "events.json", self.build / "data/events.json")
-            self.event_audio()
-        if "encyclopedia-details" in ids:
-            self.encyclopedia_reference()
-            owned = list(
-                dict.fromkeys(
-                    [
-                        *owned,
-                        "encyclopedia-details.json",
-                        "encyclopedia-prefab-data.json",
-                    ]
-                )
+            def run_recipes():
+                self.schema()
+                self.recipes(icons=False)
+
+            attempt(["recipes"], run_recipes)
+        if "icons" in ids:
+            def run_icons():
+                if "recipes" not in ids:
+                    sections.copy_file(
+                        self.output / "recipes.json",
+                        self.build / "data/recipes.json",
+                    )
+                self.icons()
+
+            attempt(
+                ["icons"],
+                run_icons,
+                requires=("recipes",) if "recipes" in ids else (),
             )
-            if (self.build / "data/tech-info.json").is_file():
-                owned.append("tech-info.json")
+        if "event-entries" in ids:
+            def run_events():
+                self.schema(events=True)
+                self.events(audio=False)
+
+            attempt(["event-entries"], run_events)
+        if "audio" in ids:
+            def run_audio():
+                self.schema(events=True)
+                if "event-entries" not in ids:
+                    sections.copy_file(
+                        self.output / "events.json",
+                        self.build / "data/events.json",
+                    )
+                self.event_audio()
+
+            attempt(
+                ["audio"],
+                run_audio,
+                requires=("event-entries",) if "event-entries" in ids else (),
+            )
+        if "encyclopedia-details" in ids:
+            # Prefab statistics publish even when the details join on
+            # the map/crafting/events fails; details preserve their
+            # previously published copy in that case.
+            context = None
+            try:
+                context = self._encyclopedia_prefabs()
+                succeeded["encyclopedia-details"] = [
+                    "encyclopedia-prefab-data.json"
+                ]
+            except BaseException as error:  # noqa: BLE001 - recorded
+                if self.user_cancelled():
+                    raise
+                failed["encyclopedia-details"] = error
+            if context is not None:
+                if "encyclopedia-entries" in failed:
+                    failed["encyclopedia-details"] = DependencyFailed(
+                        "encyclopedia-details needs encyclopedia-entries "
+                        "from this import, which failed"
+                    )
+                else:
+                    try:
+                        self._encyclopedia_details(context)
+                    except BaseException as error:  # noqa: BLE001
+                        if self.user_cancelled():
+                            raise
+                        failed["encyclopedia-details"] = error
+                    else:
+                        succeeded["encyclopedia-details"].append(
+                            "encyclopedia-details.json"
+                        )
+                        if (self.build / "data/tech-info.json").is_file():
+                            extra_owned.append("tech-info.json")
         if "field-guide" in ids:
-            self.field_guide()
+            if (
+                "encyclopedia-details" in ids
+                and "encyclopedia-prefab-data.json"
+                not in succeeded.get("encyclopedia-details", [])
+            ):
+                mark_failed(
+                    ["field-guide"],
+                    DependencyFailed(
+                        "field-guide needs encyclopedia-prefab-data.json "
+                        "from this import, which failed"
+                    ),
+                )
+            else:
+                attempt(
+                    ["field-guide"],
+                    self.field_guide,
+                    requires=("planning",) if "planning" in ids else (),
+                )
+        publish_parts = [
+            {**part, "files": succeeded[part["key"]]}
+            for part in parts
+            if part["key"] in succeeded
+        ]
+        publish_ids = set(succeeded)
+        publish_owned = list(
+            dict.fromkeys(
+                [
+                    name
+                    for part in publish_parts
+                    for name in part["files"]
+                ]
+                + extra_owned
+            )
+        )
+        partial = None
+        if failed:
+            ordered_failed = [
+                part["key"] for part in parts if part["key"] in failed
+            ] + [part_id for part_id in failed if part_id not in ids]
+            partial = PartialImport(
+                key,
+                published=[
+                    part["key"] for part in parts if part["key"] in succeeded
+                ],
+                failed=ordered_failed,
+                errors=failed,
+                failed_options=self._partial_failed_options(
+                    key, failed, succeeded
+                ),
+            )
+            if not succeeded:
+                raise partial
         # Setup groups defer publication so the whole group clones,
-        # checksums, validates and activates once (see _setup_addons).
-        # The job records its own build tree because isolated addons
-        # generate in parallel trees that outlive generation until the
-        # group publish has staged their owned entries.
+        # checksums, validates and activates once. The job records its
+        # own build tree because isolated addons generate in parallel
+        # trees that outlive generation until the group publish has
+        # staged their owned entries.
         deferred = self.__dict__.get("_deferred_publish_jobs")
         if deferred is not None:
             deferred.append(
                 dict(
                     key=key,
-                    parts=parts,
-                    ids=set(ids),
-                    owned=list(owned),
+                    parts=publish_parts,
+                    ids=publish_ids,
+                    owned=publish_owned,
                     manifest=manifest,
                     assembly=assembly,
                     skip_textures=skip_textures,
                     source=self.build / "data",
                 )
             )
+            if partial is not None:
+                raise partial
             return
-        # Merge only media links when replacing a subtype; preserve the other subtype.
-        # Publication swaps the whole output tree, and the merges above it
-        # read the current dataset; serialise that tail while generation
-        # of independent addons runs in parallel isolated build trees.
+        # Merge only media links when replacing a subtype; preserve the
+        # other subtype. Publication swaps the whole output tree, and
+        # the merges above it read the current dataset; serialise that
+        # tail while generation of independent addons runs in parallel
+        # isolated build trees. A publish failure here publishes
+        # nothing and preserves the previous dataset whole.
         with self.__dict__.setdefault("_publish_lock", threading.Lock()):
-            return self._publish_addon(key, parts, ids, owned, manifest, assembly, skip_textures)
+            result = self._publish_addon(
+                key,
+                publish_parts,
+                publish_ids,
+                publish_owned,
+                manifest,
+                assembly,
+                skip_textures,
+            )
+        if partial is not None:
+            raise partial
+        return result
 
     def _publish_phase(self, name, work):
         """Run one publish subphase, labelled in the timing summary."""
@@ -4086,12 +4554,12 @@ class Importer:
             removed = []
             # Replacing the mesh without resampling colours would publish
             # bindings for the old geometry; drop them instead of
-            # leaving an enabled-but-blank terrain toggle.
-            if any(
-                job["skip_textures"] and job["key"] == "map" for job in jobs
-            ) or (
-                any(job["ids"] & {"terrain", "mesh3d"} for job in jobs)
-                and not any("terrain-colours" in job["ids"] for job in jobs)
+            # leaving an enabled-but-blank terrain toggle. Only when the
+            # mesh actually publishes: a partial map publish that
+            # retained the previous mesh (terrain failed, textures
+            # skipped or not) must keep its matching previous colours.
+            if any(job["ids"] & {"terrain", "mesh3d"} for job in jobs) and not any(
+                "terrain-colours" in job["ids"] for job in jobs
             ):
                 removed.append("terrain-colours")
                 sections.remove_tree(ready / "terrain-colours", ignore_errors=True)
@@ -4162,6 +4630,8 @@ class Importer:
             self._publish_phase("validate", lambda: self._validate_publish(jobs, ready))
             self.check_cancel()
             self._publish_phase("activate", lambda: self.activate(ready))
+            for job in jobs:
+                self._record_published(job["key"], job["owned"])
         except BaseException:
             if ready.exists():
                 emit(
@@ -4529,6 +4999,28 @@ class Importer:
                     map_profiles.safe_tree(target)
                     sections.ensure_dir(target.parent, parents=True, exist_ok=True)
                     map_profiles.activate(proxy_target, target)
+            for part in ("mesh", "textures") if textured else ("mesh",):
+                option_key = f"map:{option['id']}:{part}"
+                emit(
+                    event="import-option-result",
+                    stage="profile-" + option["id"],
+                    option=option_key,
+                    status="succeeded",
+                    message=f"Imported {option_key}",
+                )
+        except BaseException as error:
+            if not self.user_cancelled():
+                for part in ("mesh", "textures") if textured else ("mesh",):
+                    option_key = f"map:{option['id']}:{part}"
+                    emit(
+                        event="import-option-result",
+                        stage="profile-" + option["id"],
+                        option=option_key,
+                        status="failed",
+                        message=f"Failed Import: {option_key}",
+                        detail=str(error)[:4096],
+                    )
+            raise
         finally:
             self._timing().record(
                 "stage", "profile-" + option["id"], time.monotonic() - started
@@ -4540,34 +5032,61 @@ class Importer:
         """Run named nodes concurrently respecting start/join dependencies.
 
         Each node is (name, start_deps, joins, run): it starts once its
-        start_deps have published, and run(wait_for) may block at named
-        joins (see _await_dependencies) until those nodes publish.
-        That lets a section do its game-only generation alongside the
-        map and only wait where it truly reads another section's
-        output. First failure aborts siblings through the shared abort
-        event, as in parallel_stages; dependents of a failed node never
-        start. Node order is submission priority when slots are scarce:
-        join targets are always submitted before the nodes waiting on
-        them, so a bounded pool cannot deadlock on a blocked join.
+        start_deps have finished, and run(wait_for) may block at named
+        joins (see _await_dependencies) until those nodes finish. That
+        lets a section do its game-only generation alongside the map
+        and only wait where it truly reads another section's output.
+
+        Failure isolation: a failed node never aborts its siblings.
+        Independent sections run to completion and publish; only a
+        section whose join needs a file the producer did not freshly
+        publish fails, with DependencyFailed naming the missing input.
+        Joins are ``{join_name: [(dep, required_files), ...]}``; an
+        empty ``required_files`` marks an optional enrichment input, so
+        its producer failing degrades that input to the previously
+        published copy (or absence, which the tools already handle)
+        instead of failing the consumer. A producer that partially
+        published still satisfies joins whose required files it did
+        publish. Start dependents likewise start after a failed
+        producer and fail on their own missing inputs if they truly
+        cannot run, rather than being silently cancelled. Only the
+        user cancel file stops the whole DAG. Node order is submission
+        priority when slots are scarce: join targets are always
+        submitted before the nodes waiting on them, so a bounded pool
+        cannot deadlock on a blocked join.
         """
         names = [name for name, _, _, _ in nodes]
         done = {name: threading.Event() for name in names}
         errors = {}
-        abort = threading.Event()
-        previous = self.__dict__.get("_abort")
-        if previous is not None and previous.is_set():
-            abort.set()
-        self._abort = abort
         build = self.build
 
         def wait_for(joins):
             def wait(join):
-                for dep in joins.get(join, ()):
+                for dep, required in joins.get(join, ()):
                     while not done[dep].wait(timeout=0.5):
                         self.check_cancel()
                     if dep in errors:
-                        raise ImportCancelled(
-                            "Import cancelled; last complete dataset retained."
+                        published = self._published_entries_for(dep)
+                        missing = [name for name in required if name not in published]
+                        if missing:
+                            raise DependencyFailed(
+                                f"{join} needs {', '.join(missing)} from the "
+                                f"{dep} section, which failed: {errors[dep]}"
+                            )
+                        emit(
+                            stage=self.stage,
+                            message=(
+                                f"The {dep} section failed, but "
+                                + (
+                                    "it published "
+                                    + ", ".join(required)
+                                    + f" for {join}"
+                                    if required
+                                    else f"{join} only uses it as optional input"
+                                )
+                                + "; continuing"
+                            ),
+                            progress=None,
                         )
                 self.check_cancel()
 
@@ -4577,56 +5096,51 @@ class Importer:
             self.log = self.scratch / ("import-" + name + ".log")
             self.stage = name
             self.build = build
+            # Fresh abort stack: sibling section failures must not
+            # cancel this section's subprocesses. Nested parallel
+            # groups inside the section push their own scoped events.
+            self._set_abort_stack(())
             try:
                 self.check_cancel()
                 run(wait_for(joins))
             except BaseException as error:  # noqa: BLE001 - re-raised below
                 errors[name] = error
-                abort.set()
             finally:
+                self._set_abort_stack(())
                 done[name].set()
 
         pending = list(nodes)
         running = {}
-        try:
-            with concurrent.futures.ThreadPoolExecutor(
-                max_workers=min(6, len(nodes))
-            ) as pool:
-                while pending or running:
-                    for node in list(pending):
-                        name, deps, joins, run = node
-                        if any(dep in errors for dep in deps):
-                            pending.remove(node)
-                            errors[name] = ImportCancelled(
-                                "Import cancelled; last complete dataset retained."
-                            )
-                            done[name].set()
-                        elif all(done[dep].is_set() for dep in deps):
-                            pending.remove(node)
-                            running[pool.submit(worker, name, joins, run)] = name
-                    if not running:
-                        break
-                    finished, _ = concurrent.futures.wait(
-                        running, return_when=concurrent.futures.FIRST_COMPLETED
-                    )
-                    for future in finished:
-                        del running[future]
-        finally:
-            self._abort = threading.Event()
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(6, len(nodes))
+        ) as pool:
+            while pending or running:
+                for node in list(pending):
+                    name, deps, joins, run = node
+                    if all(done[dep].is_set() for dep in deps):
+                        pending.remove(node)
+                        running[pool.submit(worker, name, joins, run)] = name
+                if not running:
+                    break
+                finished, _ = concurrent.futures.wait(
+                    running, return_when=concurrent.futures.FIRST_COMPLETED
+                )
+                for future in finished:
+                    del running[future]
         if errors:
-            cancel_file = getattr(getattr(self, "args", None), "cancel_file", None)
-            if cancel_file and cancel_file.exists():
+            ordered = [errors[name] for name in names if name in errors]
+            if self.user_cancelled():
                 cancelled = [
-                    e for e in errors.values() if isinstance(e, ImportCancelled)
+                    error for error in ordered if isinstance(error, ImportCancelled)
                 ]
                 if cancelled:
                     raise cancelled[0]
             real = [
-                e for e in errors.values() if not isinstance(e, ImportCancelled)
+                error for error in ordered if not isinstance(error, ImportCancelled)
             ]
             if real:
                 raise real[0]
-            raise next(iter(errors.values()))
+            raise ordered[0]
 
     def _setup_nodes(self, extra, map_run, profiles=()):
         """Setup sections as a dependency DAG alongside the map.
@@ -4648,8 +5162,17 @@ class Importer:
         the map. Fragment models start schema/EntTech work with the
         map and join on map/planning before reading their seeded
         metadata/catalog/planning snapshot. Unselected dependencies
-        fall back to the previously
-        published dataset, exactly as the serial order did.
+        fall back to the previously published dataset, exactly as the
+        serial order did.
+
+        Join requirements name the files each consumer truly needs
+        freshly published; a producer failure only fails consumers
+        whose required files it did not publish. Optional inputs
+        (base-planner prefab statistics/icons, planning story grants,
+        field-guide recipe names/metadata types, fragment planning
+        scan routes) degrade to the previously published copy instead
+        of poisoning the consumer, matching how their tools already
+        handle those inputs being absent.
         """
         events_key = None
         if "events" in extra or {"event-entries", "audio"} <= extra:
@@ -4685,6 +5208,12 @@ class Importer:
 
         def deps(*keys):
             return [key for key in keys if key in present]
+
+        def join(*specs):
+            # (producer, required fresh files); empty files = optional.
+            return [
+                (key, tuple(files)) for key, files in specs if key in present
+            ]
 
         def addon(key, supplied_by=()):
             # Outputs the DAG guarantees before this section reads its
@@ -4733,8 +5262,17 @@ class Importer:
                     "encyclopedia",
                     [],
                     {
-                        "encyclopedia-details": deps(
-                            "map", "crafting", events_key
+                        "encyclopedia-details": join(
+                            (
+                                "map",
+                                (
+                                    "metadata.json",
+                                    "tech-info.json",
+                                    "overlay-sites.json",
+                                ),
+                            ),
+                            ("crafting", ("recipes.json",)),
+                            (events_key, ("events.json",)),
                         )
                     },
                     addon(
@@ -4751,8 +5289,15 @@ class Importer:
                     "base-planner",
                     [],
                     {
-                        "base-planner": deps(
-                            "encyclopedia", events_key, "crafting"
+                        "base-planner": join(
+                            ("encyclopedia", ()),
+                            (
+                                events_key,
+                                ("events.json",)
+                                if self.profile.events_before_planning
+                                else (),
+                            ),
+                            ("crafting", ()),
                         )
                     },
                     addon(
@@ -4770,7 +5315,12 @@ class Importer:
                 (
                     "planning",
                     [],
-                    {"planning": deps("map", events_key)},
+                    {
+                        "planning": join(
+                            ("map", ("overlay-sites.json",)),
+                            (events_key, ()),
+                        )
+                    },
                     addon(
                         "planning", supplied_by=deps("map", events_key)
                     ),
@@ -4782,8 +5332,14 @@ class Importer:
                     "field-guide",
                     [],
                     {
-                        "field-guide": deps(
-                            "encyclopedia", "planning", "crafting", "map"
+                        "field-guide": join(
+                            (
+                                "encyclopedia",
+                                ("encyclopedia-prefab-data.json",),
+                            ),
+                            ("planning", ("planning.json",)),
+                            ("crafting", ()),
+                            ("map", ()),
                         )
                     },
                     addon(
@@ -4806,7 +5362,12 @@ class Importer:
                 (
                     "fragment-models",
                     [],
-                    {"fragment-models": deps("map", "planning")},
+                    {
+                        "fragment-models": join(
+                            ("map", ("metadata.json", "catalog.json")),
+                            ("planning", ()),
+                        )
+                    },
                     addon(
                         "fragment-models",
                         supplied_by=deps("map", "planning"),
@@ -4902,18 +5463,35 @@ class Importer:
         self.args.keep_work = True
 
         def map_run():
-            self.execute_addon("map", skip_textures=first["id"] not in textured)
+            local = self.__dict__.setdefault("_local", threading.local())
+            local.map_profile_id = first["id"]
+            partial = None
+            try:
+                self.execute_addon(
+                    "map", skip_textures=first["id"] not in textured
+                )
+            except PartialImport as error:
+                # Successful map subparts already published. Stage the
+                # saved profile too when its mesh inputs published;
+                # a textures-only failure stages a mesh-only profile
+                # and keeps the textures option marked failed.
+                partial = error
+                if not {"terrain", "world"} <= set(error.published):
+                    raise
             # Stage the first saved profile from the map build tree, not
             # the published dataset: addon sections publish (and swap
             # the dataset) concurrently, while build/data is this
             # node's alone. Activation into map-imports is serialised
             # with addon publication so a swap cannot lose it.
+            include_textures = first["id"] in textured and (
+                partial is None or "terrain-colours" in partial.published
+            )
             target = self.output / "map-imports" / first["id"]
             stage = getattr(self, "scratch", self.output.parent) / ("map-profile.ready-" + uuid.uuid4().hex)
             try:
                 sections.ensure_dir(stage)
                 for name in (*map_profiles.MAP_FILES, "mesh3d", "terrain-colours"):
-                    if name == "terrain-colours" and first["id"] not in textured:
+                    if name == "terrain-colours" and not include_textures:
                         continue
                     source = self.build / "data" / name
                     if source.is_dir():
@@ -4928,9 +5506,45 @@ class Importer:
                 with self.__dict__.setdefault("_publish_lock", threading.Lock()):
                     map_profiles.safe_tree(target)
                     map_profiles.activate(stage, target)
+            except BaseException as error:
+                if not self.user_cancelled():
+                    for option in (
+                        f"map:{first['id']}:mesh",
+                        *(
+                            (f"map:{first['id']}:textures",)
+                            if first["id"] in textured
+                            else ()
+                        ),
+                    ):
+                        emit(
+                            event="import-option-result",
+                            stage="map",
+                            option=option,
+                            status="failed",
+                            message=f"Failed Import: {option}",
+                            detail=str(error)[:4096],
+                        )
+                raise
             finally:
                 if stage.exists():
                     shutil.rmtree(stage)
+            emit(
+                event="import-option-result",
+                stage="map",
+                option=f"map:{first['id']}:mesh",
+                status="succeeded",
+                message=f"Imported map:{first['id']}:mesh",
+            )
+            if include_textures:
+                emit(
+                    event="import-option-result",
+                    stage="map",
+                    option=f"map:{first['id']}:textures",
+                    status="succeeded",
+                    message=f"Imported map:{first['id']}:textures",
+                )
+            if partial is not None:
+                raise partial
 
         try:
             self._parallel_dag(
@@ -4965,88 +5579,90 @@ class Importer:
             output=str(self.output),
         )
 
-    def parallel_stages(self, stages):
+    def parallel_stages(self, stages, collect_errors=False):
         """Run independent (name, callable) stages concurrently.
 
-        Each stage gets its own log file and thread-local stage name; emit()
-        and script progress are lock-guarded. The first failure aborts the
-        others through the same cancellation path as a user cancel, so
-        subprocess groups are killed and the previous dataset is retained.
+        Each stage gets its own log file and thread-local stage name;
+        emit() and script progress are lock-guarded. By default the
+        first failure aborts the group's siblings through a group-scoped
+        abort event on each worker's thread-local stack, so subprocess
+        groups are killed and the previous dataset is retained, while
+        independent sections on other threads are never poisoned.
+        Nested groups inherit the calling thread's stack, so an outer
+        failure still reaches inner workers and an inner failure aborts
+        its outer siblings when it propagates. Workers inherit the
+        calling thread's build tree (isolated addons) but not its
+        log/stage.
 
-        One branch may nest a parallel_stages call (map_data inside the
-        outer map stage): the inner abort event replaces the outer one
-        while it runs, inherits an already-set outer abort, and propagates
-        its own abort back to the outer event on exit, so neither level
-        loses a sibling failure. Workers inherit the calling thread's
-        build tree (isolated addons) but not its log/stage.
+        With ``collect_errors`` siblings are not aborted: every stage
+        runs to its own outcome and a ``{name: error}`` dict is
+        returned, letting the caller publish the successful branches
+        and fail only the rest. A user cancel still raises
+        ImportCancelled instead of returning collected errors, so
+        cancelled work is never partially published.
         """
-        if len(stages) == 1:
+        if len(stages) == 1 and not collect_errors:
             stages[0][1]()
-            return
-        depth = self.__dict__.get("_parallel_depth", 0)
-        previous = self.__dict__.get("_abort") if depth else None
+            return {}
+        parent_stack = self._abort_stack()
         abort = threading.Event()
-        if previous is not None and previous.is_set():
-            abort.set()
-        self._abort = abort
-        self._parallel_depth = depth + 1
         build = self.build
-        errors = []
+        errors = {}
+        errors_lock = threading.Lock()
 
         def worker(name, run):
             self.log = self.scratch / ("import-" + name + ".log")
             self.stage = name
             self.build = build
+            self._set_abort_stack(
+                parent_stack if collect_errors else (*parent_stack, abort)
+            )
             try:
                 run()
             except BaseException as error:  # noqa: BLE001 - re-raised below
-                errors.append(error)
-                abort.set()
+                with errors_lock:
+                    errors[name] = error
+                if not collect_errors:
+                    abort.set()
+            finally:
+                self._set_abort_stack(())
 
         # Stages mostly wait on subprocesses, so thread count need not
         # track CPU count; cpu//2 serialised stages on small CI runners.
         workers = min(4, len(stages))
-        try:
-            with concurrent.futures.ThreadPoolExecutor(
-                max_workers=workers
-            ) as pool:
-                futures = [pool.submit(worker, name, run) for name, run in stages]
-                for future in futures:
-                    future.result()
-        finally:
-            self._parallel_depth = depth
-            if previous is not None:
-                if abort.is_set():
-                    previous.set()
-                self._abort = previous
-            else:
-                # Fresh event: a failed group must not poison later work
-                # that the caller chose to continue with.
-                self._abort = threading.Event()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(worker, name, run) for name, run in stages]
+            for future in futures:
+                future.result()
+        if collect_errors:
+            if self.user_cancelled():
+                raise ImportCancelled(
+                    "Import cancelled; last complete dataset retained."
+                )
+            return errors
         if errors:
             # Siblings aborted by a failure raise ImportCancelled and can
             # append before the failing branch (notably an outer stage
             # watching a nested map branch); report the real failure, not
             # a cancellation nobody requested. A user cancel file keeps
             # the cancelled outcome (exit 2) even if a stage also failed.
-            cancel_file = getattr(getattr(self, "args", None), "cancel_file", None)
-            if cancel_file and cancel_file.exists():
+            ordered = [errors[name] for name, _ in stages if name in errors]
+            if self.user_cancelled():
                 cancelled = [
-                    error
-                    for error in errors
-                    if isinstance(error, ImportCancelled)
+                    error for error in ordered if isinstance(error, ImportCancelled)
                 ]
                 if cancelled:
                     raise cancelled[0]
             else:
                 real = [
                     error
-                    for error in errors
+                    for error in ordered
                     if not isinstance(error, ImportCancelled)
                 ]
                 if real:
                     raise real[0]
-            raise errors[0]
+            raise ordered[0]
+        return {}
 
     def execute(self):
         preparation_started = time.monotonic()
@@ -5070,8 +5686,12 @@ class Importer:
         def map_stage():
             # Material extraction overlaps terrain/catalog inside map_data
             # and mesh sampling starts when terrain finishes, not at the
-            # whole-map join.
-            self.map_data(textures=True, sample=True)
+            # whole-map join. A full import publishes one complete
+            # dataset, so any branch failure still fails the stage here;
+            # partial branch publication is for section/setup imports.
+            outcome = self.map_data(textures=True, sample=True)
+            if outcome["failures"]:
+                raise next(iter(outcome["failures"].values()))
 
         map_entries = [
             name
@@ -5235,7 +5855,18 @@ class Importer:
           palette is ready, overlapping the catalog/extras tail instead
           of waiting for the whole-map join; sampling reads the metadata
           snapshot (origin only), never the file catalog rewrites.
-        Returns True when sampling already ran inside the terrain branch.
+
+        Branches are failure-isolated: one branch failing does not
+        abort its siblings, because their outputs are disjoint and
+        independently publishable (a terrain helper failure must not
+        discard a finished world catalog, and vice versa). Returns
+        ``{"sampled": bool, "failures": {branch_or_part: error}}``;
+        the caller publishes the successful branches' parts, preserves
+        the previous data for the failed parts, and only then reports
+        the map section as failed. Extras failures are keyed by part
+        (lifepod/aurora/sea-treader/vehicle-bay) and a sampling failure
+        by terrain-colours, so one extra failing does not discard the
+        others and a sampling failure does not discard the mesh.
 
         Shared state is already parallel-safe: stage/log/build are
         thread-local, emit/script-progress/timing are lock-guarded, the
@@ -5251,36 +5882,70 @@ class Importer:
         sections.ensure_dir(snapshot.parent, parents=True, exist_ok=True)
         shutil.copy2(self.build / "data/metadata.json", snapshot)
 
+        failures = {}
+        failures_lock = threading.Lock()
+
+        def record(name, error):
+            with failures_lock:
+                failures[name] = error
+
         def catalog():
             # World-features needs only augmented metadata/objects, so it
             # overlaps the capabilities/identifiers tail inside.
             self._world_catalog(world_features=True)
 
         def extras():
-            self.spawn_area()
-            self.aurora()
-            self.routes()
+            # Each extra owns disjoint files; isolate them from each
+            # other as well as from terrain/catalog.
+            for part_ids, run in (
+                (("lifepod",), self.spawn_area),
+                (("aurora",), self.aurora),
+                (("sea-treader", "vehicle-bay"), self.routes),
+            ):
+                try:
+                    run()
+                except BaseException as error:  # noqa: BLE001 - recorded
+                    if self.user_cancelled():
+                        raise
+                    for part_id in part_ids:
+                        record(part_id, error)
 
         materials_ready = threading.Event()
+        materials_error = []
 
         def materials():
             try:
                 self.terrain_colour_materials()
+            except BaseException as error:  # noqa: BLE001 - recorded
+                materials_error.append(error)
+                raise
             finally:
-                # Wake the terrain branch even on failure; it re-checks
-                # cancellation before sampling into a failed palette.
+                # Wake the terrain branch even on failure; it must not
+                # sample into a failed palette.
                 materials_ready.set()
+
+        sampled = []
 
         def terrain():
             self.rasterize(metadata_snapshot=snapshot)
             if sample and textures:
                 materials_ready.wait()
                 self.check_cancel()
-                self.terrain_colours(
-                    self.build / "data",
-                    materials_ready=True,
-                    metadata=snapshot,
-                )
+                if materials_error:
+                    record("terrain-colours", materials_error[0])
+                    return
+                try:
+                    self.terrain_colours(
+                        self.build / "data",
+                        materials_ready=True,
+                        metadata=snapshot,
+                    )
+                except BaseException as error:  # noqa: BLE001 - recorded
+                    if self.user_cancelled():
+                        raise
+                    record("terrain-colours", error)
+                    return
+                sampled.append(True)
 
         branches = [
             ("map-terrain", terrain),
@@ -5298,12 +5963,21 @@ class Importer:
             ),
             progress=None,
         )
-        self.parallel_stages(branches)
+        branch_errors = self.parallel_stages(branches, collect_errors=True)
+        for name, error in branch_errors.items():
+            # Extras record per-part failures themselves and only raise
+            # on user cancel, which collect_errors already re-raised.
+            if name != "map-extras":
+                record(name, error)
         # Catalog rewrites preserve width/height but reformat metadata;
         # re-asserting the resize restores the exact serial byte layout
-        # (and final grid size) after the join.
-        self.resize_world(width)
-        return bool(sample and textures)
+        # (and final grid size) after the join. Only when the catalog
+        # branch actually rewrote metadata: after a catalog failure the
+        # build metadata is the unaugmented decode output and must not
+        # be published over the previous augmented copy.
+        if "map-world" not in failures:
+            self.resize_world(width)
+        return {"sampled": bool(sampled), "failures": failures}
 
     def world_data(self):
         """Standalone world/catalog rebuild (no terrain): serial, as before."""
@@ -5422,6 +6096,7 @@ class Importer:
         wait_error = []
         extra = []
         data = self.output
+        join_abort = threading.Event()
         if wait is not None:
             # Scheduled setup: the tool does its game-only bundle and
             # generator work first, then blocks on the wait file while
@@ -5437,17 +6112,27 @@ class Importer:
             def join():
                 local.build = build
                 local.log = log
+                local.stage = "base-planner"
                 local.wait_for = wait
+                local.abort_stack = ()
                 try:
                     self._await_dependencies("base-planner")
                 except BaseException as error:  # noqa: BLE001 - re-raised below
                     wait_error.append(error)
+                    # A required dependency failed: stop the extractor
+                    # now instead of letting it finish minutes of
+                    # assembly work that can never publish. Optional
+                    # dependency failures do not reach here; the join
+                    # only raises for genuinely missing inputs.
+                    join_abort.set()
                 finally:
                     wait_file.touch()
 
             waiter = threading.Thread(target=join, daemon=True)
             waiter.start()
             extra = ["--wait-file", wait_file]
+        parent_stack = self._abort_stack()
+        self._set_abort_stack((*parent_stack, join_abort))
         try:
             self.tool(
                 "extract_base_planner.py",
@@ -5479,7 +6164,14 @@ class Importer:
                     else []
                 ),
             )
+        except ImportCancelled:
+            if waiter is not None:
+                waiter.join()
+            if wait_error and not self.user_cancelled():
+                raise wait_error[0]
+            raise
         finally:
+            self._set_abort_stack(parent_stack)
             if waiter is not None:
                 waiter.join()
         if wait_error:

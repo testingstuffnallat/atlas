@@ -1047,6 +1047,46 @@ fn attempted_option_keys(options: &ImportOptions) -> Vec<String> {
     }
 }
 
+/// Expand one importer result token to the attempted options it covers.
+///
+/// The importer names exact user-facing options (`event-entries`,
+/// `audio`, `map:<profile>:mesh`, ...). The combined `events` section
+/// covers both event options. Generic `map`/`map-mesh`/`map-textures`
+/// tokens are section-level only: the setup map node also emits the
+/// exact profile options, and expanding the generic token would mark
+/// or clear every selected profile for one profile's outcome.
+fn expand_option_token(token: &str, attempted: &[String]) -> Vec<String> {
+    if token == "events" {
+        return attempted
+            .iter()
+            .filter(|key| matches!(key.as_str(), "events" | "event-entries" | "audio"))
+            .cloned()
+            .collect();
+    }
+    if attempted.iter().any(|key| key == token) {
+        return vec![token.to_owned()];
+    }
+    Vec::new()
+}
+
+fn option_result_keys(log: &str, marker: &str, attempted: &[String]) -> Vec<String> {
+    let mut keys = Vec::new();
+    for line in log.lines() {
+        let Some(rest) = line.split(marker).nth(1) else {
+            continue;
+        };
+        let Some(token) = rest.split_whitespace().next() else {
+            continue;
+        };
+        for key in expand_option_token(token, attempted) {
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+    }
+    keys
+}
+
 fn update_import_failures(
     state_dir: &Path,
     attempted: &[String],
@@ -1061,19 +1101,30 @@ fn update_import_failures(
         return;
     }
     let log = std::fs::read_to_string(log_path).unwrap_or_default();
-    let mut failed: Vec<String> = attempted
-        .iter()
-        .filter(|key| {
-            log.contains(&format!("Failed Import: {key}"))
-                || log.contains(&format!(
-                    "Mesh Depth generation failed for {}",
-                    key.trim_start_matches("map:")
-                        .trim_end_matches(":mesh-depth")
-                ))
-        })
-        .cloned()
-        .collect();
-    if result.is_err() && failed.is_empty() && attempted.len() == 1 {
+    // Exact per-option result lines, not substring matches: a partial
+    // import publishes some sections and fails others, and only the
+    // genuinely failed options may be marked Failed Import. Sections
+    // that published clear any previous failure even when the overall
+    // import failed; attempted options with no result line (never
+    // reached) keep their previous state.
+    let mut failed = option_result_keys(&log, "Failed Import: ", attempted);
+    for key in attempted {
+        if !failed.contains(key)
+            && log.contains(&format!(
+                "Mesh Depth generation failed for {}",
+                key.trim_start_matches("map:")
+                    .trim_end_matches(":mesh-depth")
+            ))
+        {
+            failed.push(key.clone());
+        }
+    }
+    let succeeded = option_result_keys(&log, "Imported ", attempted);
+    if result.is_err()
+        && failed.is_empty()
+        && attempted.len() == 1
+        && !succeeded.contains(&attempted[0])
+    {
         failed = attempted.to_vec();
     }
     for key in &failed {
@@ -1087,15 +1138,13 @@ fn update_import_failures(
                 .unwrap_or("Failed Import"),
         );
     }
-    if result.is_ok() {
-        crate::import_failures::clear(
-            state_dir,
-            attempted
-                .iter()
-                .filter(|key| !failed.contains(key))
-                .cloned(),
-        );
-    }
+    crate::import_failures::clear(
+        state_dir,
+        attempted
+            .iter()
+            .filter(|key| !failed.contains(key) && (result.is_ok() || succeeded.contains(key)))
+            .cloned(),
+    );
 }
 
 const MAX_BOOTSTRAP_CONFIG_BYTES: u64 = 1024 * 1024;
@@ -1899,6 +1948,107 @@ mod historical_log_tests {
             "{names:?}"
         );
         assert_eq!(names.len(), 3, "{names:?}");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn partial_import_marks_only_failed_and_clears_published() {
+        // Terrain failed but crafting/events/base-planner published:
+        // only the map profile options are Failed Import, and the
+        // published sections clear previous failures despite the
+        // overall import result being an error.
+        let home = temp_home("partial-failures");
+        let state = home.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        for key in ["crafting", "event-entries", "base-planner"] {
+            crate::import_failures::mark(&state, key, "previous failure");
+        }
+        let log_path = home.join("import.log");
+        std::fs::write(
+            &log_path,
+            "[00:00:09] Imported crafting\n\
+             [00:02:14] Failed Import: map\n\
+             [00:02:14] Failed Import: map:full-1m:mesh\n\
+             [00:02:14] Failed Import: map:full-1m:textures\n\
+             [00:02:21] Imported events\n\
+             [00:03:39] Imported base-planner\n\
+             [00:03:39] Failed Import: planning\n",
+        )
+        .unwrap();
+        let attempted: Vec<String> = [
+            "crafting",
+            "event-entries",
+            "audio",
+            "base-planner",
+            "planning",
+            "map:full-1m:mesh",
+            "map:full-1m:textures",
+            "map:mini2-2m:mesh",
+        ]
+        .iter()
+        .map(|key| key.to_string())
+        .collect();
+        update_import_failures(
+            &state,
+            &attempted,
+            &log_path,
+            &Err("terrain failed".to_owned()),
+            false,
+        );
+        for key in ["crafting", "event-entries", "audio", "base-planner"] {
+            assert!(
+                !crate::import_failures::failed_in_state(&state, key),
+                "{key} published and must clear"
+            );
+        }
+        for key in ["planning", "map:full-1m:mesh", "map:full-1m:textures"] {
+            assert!(
+                crate::import_failures::failed_in_state(&state, key),
+                "{key} genuinely failed and must mark"
+            );
+        }
+        // The generic map line must not mark other profiles, and an
+        // attempted option with no result line keeps previous state.
+        assert!(!crate::import_failures::failed_in_state(
+            &state,
+            "map:mini2-2m:mesh"
+        ));
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn partial_map_textures_failure_keeps_mesh_imported() {
+        let home = temp_home("partial-textures");
+        let state = home.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        crate::import_failures::mark(&state, "map:full-1m:mesh", "previous");
+        let log_path = home.join("import.log");
+        std::fs::write(
+            &log_path,
+            "[00:01:00] Failed Import: map\n\
+             [00:01:00] Failed Import: map:full-1m:textures\n\
+             [00:01:00] Imported map:full-1m:mesh\n",
+        )
+        .unwrap();
+        let attempted: Vec<String> = ["map:full-1m:mesh", "map:full-1m:textures"]
+            .iter()
+            .map(|key| key.to_string())
+            .collect();
+        update_import_failures(
+            &state,
+            &attempted,
+            &log_path,
+            &Err("sampling failed".to_owned()),
+            false,
+        );
+        assert!(!crate::import_failures::failed_in_state(
+            &state,
+            "map:full-1m:mesh"
+        ));
+        assert!(crate::import_failures::failed_in_state(
+            &state,
+            "map:full-1m:textures"
+        ));
         let _ = std::fs::remove_dir_all(home);
     }
 

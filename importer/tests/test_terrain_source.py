@@ -88,6 +88,18 @@ class TerrainSourceTests(unittest.TestCase):
                 obj.tool.call_args_list[-1].args[0], "build_small_caves.py"
             )
 
+    def test_regeneration_clears_retained_partial_mesh(self):
+        # A failed import leaves its partial mesh3d in the retained
+        # build tree; regenerating (either source) must start empty or
+        # the view builder rejects the first tile key already written.
+        with tempfile.TemporaryDirectory() as folder:
+            obj = self.instance(Path(folder), "full")
+            stale = obj.build / "data/mesh3d/tiles/batch-0-0-0.bin.z"
+            stale.parent.mkdir(parents=True)
+            stale.write_bytes(b"partial")
+            obj.rasterize()
+            self.assertFalse((obj.build / "data/mesh3d").exists())
+
     def test_snapshot_metadata_skips_resize_and_feeds_terrain_readers(self):
         # map_data resizes + snapshots before branching; rasterize must
         # not resize again or read the live metadata the catalog branch

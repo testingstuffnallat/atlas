@@ -449,7 +449,7 @@ class ViewMeshTests(unittest.TestCase):
                 text=True,
             )
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("Duplicate tile key", result.stderr)
+            self.assertIn("Duplicate tile key: same", result.stderr)
             self.assertFalse((root / "out/terrain.bin").exists())
             self.assertFalse((root / "out/index.json").exists())
 

@@ -167,6 +167,11 @@ class Profiles(unittest.TestCase):
 
         worker.rasterize = terrain
         worker.terrain_colour_materials = materials
+        worker._abort_stack = lambda: Importer._abort_stack(worker)
+        worker._set_abort_stack = lambda stack: Importer._set_abort_stack(
+            worker, stack
+        )
+        worker.user_cancelled = lambda: False
         worker.parallel_stages = lambda stages: Importer.parallel_stages(
             worker, stages
         )

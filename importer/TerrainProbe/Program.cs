@@ -472,14 +472,16 @@ internal sealed class Terrain : IVoxeland, IVoxelandChunk
             string folder = Path.GetFullPath(args[4]);
             // Validate every tile path before sampling any of them.
             var entriesList = new List<(string key, string mesh, string output)>();
-            var seenKeys = new HashSet<string>();
+            // Tile keys name per-tile output folders; keys differing
+            // only by case collide on case-insensitive filesystems.
+            var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             using (var index = JsonDocument.Parse(File.ReadAllText(Path.Combine(folder, "index.json"))))
             {
                 if (index.RootElement.TryGetProperty("tiles", out var entries)) foreach (var entry in entries.EnumerateArray())
                 {
                     string key = entry.GetProperty("key").GetString() ?? throw new InvalidDataException("Missing tile key.");
                     if (key != Path.GetFileName(key) || key == "." || key == "..") throw new InvalidDataException("Invalid tile key.");
-                    if (!seenKeys.Add(key)) throw new InvalidDataException("Duplicate tile key.");
+                    if (!seenKeys.Add(key)) throw new InvalidDataException($"Duplicate tile key: {key}");
                     string relative = entry.GetProperty("file").GetString() ?? throw new InvalidDataException("Missing tile path.");
                     string mesh = Path.GetFullPath(Path.Combine(folder, relative));
                     if (!mesh.StartsWith(folder + Path.DirectorySeparatorChar, StringComparison.Ordinal)) throw new InvalidDataException("Tile escapes mesh directory.");
@@ -542,6 +544,30 @@ internal sealed class Terrain : IVoxeland, IVoxelandChunk
         var selector = args.Skip(3).FirstOrDefault(v => v != "--stream" && !v.StartsWith("--shard=", StringComparison.Ordinal));
         var files = Directory.GetFiles(terrain.cache, "compiled-batch-*.optoctrees").OrderBy(p => p).ToArray();
         if (selector != null) files = selector.Split(';').Select(value => { var xyz = value.Split(',').Select(int.Parse).ToArray(); return Path.Combine(terrain.cache, $"compiled-batch-{xyz[0]}-{xyz[1]}-{xyz[2]}.optoctrees"); }).ToArray();
+        // Batch coordinates are the detail-tile identity
+        // (batch-x-y-z), shared across every shard. Validate the whole
+        // set before sharding: a non-canonical name (leading zeros, a
+        // case variant the glob matched, an extra suffix) or a repeated
+        // selector entry would otherwise mesh one batch twice under
+        // one tile key, and the failure would surface far downstream
+        // as a duplicate tile with no batch named. Coordinates must
+        // also lie inside the world the index describes.
+        var seenBatches = new HashSet<(int, int, int)>();
+        foreach (var file in files)
+        {
+            var name = Path.GetFileName(file);
+            var parts = name[15..^11].Split('-');
+            if (parts.Length != 3 || !parts.All(part => int.TryParse(part, out _)))
+                throw new InvalidDataException($"Invalid terrain batch name: {name}");
+            var xyz = parts.Select(int.Parse).ToArray();
+            if (name != $"compiled-batch-{xyz[0]}-{xyz[1]}-{xyz[2]}.optoctrees")
+                throw new InvalidDataException($"Non-canonical terrain batch name: {name}");
+            if (xyz[0] < 0 || xyz[1] < 0 || xyz[2] < 0
+                || xyz[0] * 5 >= terrain.dims[0] || xyz[1] * 5 >= terrain.dims[1] || xyz[2] * 5 >= terrain.dims[2])
+                throw new InvalidDataException($"Terrain batch outside the world: {name}");
+            if (!seenBatches.Add((xyz[0], xyz[1], xyz[2])))
+                throw new InvalidDataException($"Duplicate terrain batch: {name}");
+        }
         if (shard != null)
         {
             var parts = shard[8..].Split('/').Select(int.Parse).ToArray();

@@ -576,6 +576,9 @@ def _load_fs_utils():
 _fs_utils = _load_fs_utils()
 resolve_path = _fs_utils.resolve_path
 ensure_dir = _fs_utils.ensure_dir
+clear_directory = _fs_utils.clear_directory
+acquire_exclusive_lock = _fs_utils.acquire_exclusive_lock
+exclusive_lock = _fs_utils.exclusive_lock
 
 
 def link_dir(source, destination, runner=None, platform=None):
