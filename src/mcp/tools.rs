@@ -553,7 +553,7 @@ pub fn dispatch(
         .find(|t| t["name"] == name)
         .ok_or_else(|| format!("Unknown Atlas tool: {name}"))?;
     validate(&spec["inputSchema"], &args, "arguments")?;
-    check_access(app.ai_control, app.switching_busy(), name, &args)?;
+    check_access(app.ai_control, app.mutation_busy(), name, &args)?;
     let result = execute(app, ctx, gl, name, &args, captures, reports)?;
     if serde_json::to_vec(&result)
         .map_err(|e| e.to_string())?
@@ -599,11 +599,11 @@ fn execute(
                 .ok_or("parent_id must be an integer")?,
         ),
         "atlas_status" => Ok(
-            json!({"application":"Atlas","version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),"game":game_profile::active().id(),"screen":screen_id(app.screen),"data_directory":storage::data_dir(),"map_loaded":app.atlas.is_some(),"map_reload_required":app.map_restart,"busy":app.switching_busy(),"ai_control":{"enabled":app.ai_control.enabled,"allow_changes":app.ai_control.allow_changes},"map_error":app.map_error,"profile_error":app.profile_error,"imports":std::iter::once(&app.setup).chain(app.background_imports.iter()).map(|s|s.mcp_status()).collect::<Vec<_>>(),"deferred_features":game_profile::capabilities().deferred_features()}),
+            json!({"application":"Atlas","version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),"game":game_profile::active().id(),"screen":screen_id(app.screen),"data_directory":storage::data_dir(),"map_loaded":app.atlas.is_some(),"map_reload_required":app.map_restart,"busy":app.mutation_busy(),"ai_control":{"enabled":app.ai_control.enabled,"allow_changes":app.ai_control.allow_changes},"map_error":app.map_error,"profile_error":app.profile_error,"imports":std::iter::once(&app.setup).chain(app.background_imports.iter()).map(|s|s.mcp_status()).collect::<Vec<_>>(),"deferred_features":game_profile::capabilities().deferred_features()}),
         ),
         "atlas_switch_game" => {
             if app.switching_busy() {
-                return Err("Wait for imports/exports before switching games".into());
+                return Err("Wait for exports or map loading before switching games".into());
             }
             let game: game_profile::Game =
                 serde_json::from_value(args["game"].clone()).map_err(|e| e.to_string())?;

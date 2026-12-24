@@ -1,5 +1,6 @@
 //! Import subprocess runner and queue, split from the setup form UI.
-//! One job at a time: every extraction writes shared staging/cache files.
+//! One job per game at a time: staging, cache and data are per game,
+//! while shared tools setup is lock-guarded in bootstrap_tools.py.
 use eframe::egui;
 use std::{
     collections::VecDeque,
@@ -120,8 +121,10 @@ pub(super) struct ImportOptions {
 /// Atlas root: tool downloads, .NET/NuGet/pip caches and TMPDIR
 /// must not leak into the platform default folder or system temp
 /// when a custom data directory is set.
-fn root_env(command: &mut Command, home: &Path) {
-    let tmp = home.join("tmp");
+fn root_env(command: &mut Command, home: &Path, game_id: &str) {
+    // Per-game temp: two games importing at once must not share
+    // TMPDIR, where helpers may use fixed file names.
+    let tmp = home.join("tmp").join(game_id);
     let _ = std::fs::create_dir_all(&tmp);
     command
         .env("TMPDIR", &tmp)
@@ -317,6 +320,21 @@ pub(super) struct LogFile {
     capped: bool,
     archive_path: Option<PathBuf>,
     archive_base: Option<String>,
+    /// This run owns the shared latest-copy log. Concurrent imports
+    /// for the other game write only their own archive, so the
+    /// latest copy never interleaves two runs.
+    latest_claim: bool,
+}
+
+/// Single-writer claim for `<home>/atlas-import.log`.
+static LATEST_LOG_CLAIMED: AtomicBool = AtomicBool::new(false);
+
+impl Drop for LogFile {
+    fn drop(&mut self) {
+        if self.latest_claim {
+            LATEST_LOG_CLAIMED.store(false, Ordering::Release);
+        }
+    }
 }
 impl LogFile {
     #[cfg(test)]
@@ -333,6 +351,7 @@ impl LogFile {
                     capped: false,
                     archive_path: None,
                     archive_base: None,
+                    latest_claim: false,
                 },
                 None,
             ),
@@ -343,6 +362,7 @@ impl LogFile {
                     capped: false,
                     archive_path: None,
                     archive_base: None,
+                    latest_claim: false,
                 },
                 Some(format!(
                     "Could not write the import log file {}: {error}",
@@ -401,7 +421,17 @@ impl LogFile {
                 dir.display()
             )),
         }
-        if !preserve_latest {
+        let latest_claim = !preserve_latest
+            && LATEST_LOG_CLAIMED
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok();
+        if !preserve_latest && !latest_claim {
+            warnings.push(
+                "Another import is running; this run writes its historical log only,                  and atlas-import.log stays with the first import."
+                    .into(),
+            );
+        }
+        if latest_claim {
             let latest = import_log_path(home);
             match latest
                 .parent()
@@ -422,6 +452,7 @@ impl LogFile {
                 capped: false,
                 archive_path,
                 archive_base,
+                latest_claim,
             },
             warnings,
         )
@@ -439,6 +470,10 @@ impl LogFile {
     /// final status, without ever replacing an existing archive.
     pub(super) fn finish(mut self, status: &str) -> (Option<PathBuf>, Option<String>) {
         self.files.clear();
+        if self.latest_claim {
+            self.latest_claim = false;
+            LATEST_LOG_CLAIMED.store(false, Ordering::Release);
+        }
         let Some(path) = self.archive_path.take() else {
             return (None, None);
         };
@@ -490,6 +525,7 @@ impl LogFile {
             capped: false,
             archive_path: None,
             archive_base: None,
+            latest_claim: false,
         }
     }
     fn write_line(&mut self, line: &str) {
@@ -519,89 +555,117 @@ impl LogFile {
 
 /// One log line to both destinations: file first, so a line visible in
 /// the UI is already on disk if the app dies.
-fn send_log(tx: &mpsc::Sender<Message>, log: &mut LogFile, line: String) {
+fn send_log(tx: &mpsc::SyncSender<Message>, log: &mut LogFile, line: String) {
     log.write_line(&line);
-    let _ = tx.send(Message::Log(line));
+    // Bounded UI channel: if the UI stalls or the user switches games
+    // repeatedly, droppable log/progress updates cannot accumulate
+    // without limit. The complete log remains on disk; Started,
+    // Warning and Finished use blocking sends so state transitions
+    // are not lost.
+    let _ = tx.try_send(Message::Log(line));
 }
 pub(super) struct QueuedImport {
     pub(super) options: ImportOptions,
-    pub(super) sender: mpsc::Sender<Message>,
+    pub(super) sender: mpsc::SyncSender<Message>,
     pub(super) context: egui::Context,
     pub(super) cancelled: Arc<AtomicBool>,
 }
-// Every extraction writes shared staging/cache files: run one job at a time.
+// Imports for different games may run at the same time: staging,
+// caches, data and failure state are per game, shared tools setup is
+// lock-guarded, and the latest-copy log has a single writer. Jobs for
+// the same game stay serial FIFO, because they share that game's
+// scratch, cache and dataset. Each import already parallelises its
+// own stages, so concurrent games contend for CPU, memory and disk
+// rather than finishing sooner in total.
 pub(super) fn import_queue() -> &'static mpsc::Sender<QueuedImport> {
     static QUEUE: OnceLock<mpsc::Sender<QueuedImport>> = OnceLock::new();
     QUEUE.get_or_init(|| {
         let (sender, receiver) = mpsc::channel::<QueuedImport>();
         thread::spawn(move || {
+            let mut lanes: std::collections::HashMap<&'static str, mpsc::Sender<QueuedImport>> =
+                std::collections::HashMap::new();
             while let Ok(job) = receiver.recv() {
-                let result = if job.cancelled.load(Ordering::Acquire) {
-                    // Still leave a log file for this attempt at the
-                    // advertised path instead of a stale previous import.
-                    let (mut log, warnings) = LogFile::open_historical(
-                        &job.options.home,
-                        job.options.game_id,
-                        &job.options.mode,
-                    );
-                    for warning in warnings {
-                        let _ = job.sender.send(Message::Log(warning));
-                    }
-                    if let (Some(archive), Some(base)) = (
-                        log.archive_path().map(Path::to_owned),
-                        log.archive_base().map(str::to_owned),
-                    ) {
-                        send_log(
-                            &job.sender,
-                            &mut log,
-                            format!(
-                                "[00:00:00] ATLAS_IMPORT_LOG_ARCHIVE base={} game={} mode={}",
-                                base,
-                                job.options.game_id,
-                                job.options.mode.log_label()
-                            ),
-                        );
-                        send_log(
-                            &job.sender,
-                            &mut log,
-                            format!("[00:00:00] Historical import log: {}", archive.display()),
-                        );
-                    }
-                    send_log(
-                        &job.sender,
-                        &mut log,
-                        "[00:00:00] Import cancelled while queued.".into(),
-                    );
-                    let (archive, warning) = log.finish("cancelled");
-                    if let Some(archive) = archive {
-                        let _ = job.sender.send(Message::Log(format!(
-                            "[00:00:00] Historical import log: {}",
-                            archive.display()
-                        )));
-                    }
-                    if let Some(warning) = warning {
-                        let _ = job.sender.send(Message::Log(warning));
-                    }
-                    Err("Queued import cancelled.".into())
-                } else {
-                    let _ = job.sender.send(Message::Started);
-                    job.context.request_repaint();
-                    run_import(job.options, &job.sender, &job.cancelled)
-                };
-                let _ = job.sender.send(Message::Finished(result));
-                job.context.request_repaint();
+                let lane = lanes.entry(job.options.game_id).or_insert_with(|| {
+                    let (lane_sender, lane_receiver) = mpsc::channel::<QueuedImport>();
+                    thread::spawn(move || {
+                        while let Ok(job) = lane_receiver.recv() {
+                            run_queued_import(job);
+                        }
+                    });
+                    lane_sender
+                });
+                if lane.send(job).is_err() {
+                    break;
+                }
             }
         });
         sender
     })
 }
+
+fn run_queued_import(job: QueuedImport) {
+    let result = if job.cancelled.load(Ordering::Acquire) {
+        // Still leave a log file for this attempt at the
+        // advertised path instead of a stale previous import.
+        let (mut log, warnings) =
+            LogFile::open_historical(&job.options.home, job.options.game_id, &job.options.mode);
+        for warning in warnings {
+            let _ = job.sender.try_send(Message::Log(warning));
+        }
+        if let (Some(archive), Some(base)) = (
+            log.archive_path().map(Path::to_owned),
+            log.archive_base().map(str::to_owned),
+        ) {
+            send_log(
+                &job.sender,
+                &mut log,
+                format!(
+                    "[00:00:00] ATLAS_IMPORT_LOG_ARCHIVE base={} game={} mode={}",
+                    base,
+                    job.options.game_id,
+                    job.options.mode.log_label()
+                ),
+            );
+            send_log(
+                &job.sender,
+                &mut log,
+                format!("[00:00:00] Historical import log: {}", archive.display()),
+            );
+        }
+        send_log(
+            &job.sender,
+            &mut log,
+            "[00:00:00] Import cancelled while queued.".into(),
+        );
+        let (archive, warning) = log.finish("cancelled");
+        if let Some(archive) = archive {
+            let _ = job.sender.try_send(Message::Log(format!(
+                "[00:00:00] Historical import log: {}",
+                archive.display()
+            )));
+        }
+        if let Some(warning) = warning {
+            let _ = job.sender.try_send(Message::Log(warning));
+        }
+        Err("Queued import cancelled.".into())
+    } else {
+        let _ = job.sender.send(Message::Started);
+        job.context.request_repaint();
+        run_import(job.options, &job.sender, &job.cancelled)
+    };
+    let _ = job.sender.send(Message::Finished(result));
+    job.context.request_repaint();
+}
 // Forward worker progress and cancellation without blocking the UI thread.
 /// Route script telemetry separately: it must never become user-facing log text.
-pub(super) fn send_script_progress(event: &serde_json::Value, tx: &mpsc::Sender<Message>) -> bool {
+pub(super) fn send_script_progress(
+    event: &serde_json::Value,
+    tx: &mpsc::SyncSender<Message>,
+) -> bool {
     if event.get("event").and_then(serde_json::Value::as_str) != Some("script-progress") {
         return false;
     }
-    let _ = tx.send(Message::Scripts(event.clone()));
+    let _ = tx.try_send(Message::Scripts(event.clone()));
     true
 }
 
@@ -659,7 +723,7 @@ pub(super) fn read_lines_lossy<R: Read + Send + 'static>(reader: R) -> mpsc::Rec
 
 fn forward_line(
     line: String,
-    tx: &mpsc::Sender<Message>,
+    tx: &mpsc::SyncSender<Message>,
     events: &mut VecDeque<serde_json::Value>,
     started: std::time::Instant,
     log: &mut LogFile,
@@ -685,12 +749,12 @@ fn forward_line(
             .and_then(|v| v.as_f64())
             .filter(|v| v.is_finite())
         {
-            let _ = tx.send(Message::Progress(progress as f32));
+            let _ = tx.try_send(Message::Progress(progress as f32));
         } else if event
             .get("progress")
             .is_some_and(serde_json::Value::is_null)
         {
-            let _ = tx.send(Message::ProgressUnknown);
+            let _ = tx.try_send(Message::ProgressUnknown);
         }
         // Bound retention: keep the ready event and recent events.
         if events.len() >= MAX_RETAINED_EVENTS
@@ -710,7 +774,7 @@ fn forward_line(
 
 pub(super) fn run_command(
     command: &mut Command,
-    tx: &mpsc::Sender<Message>,
+    tx: &mpsc::SyncSender<Message>,
     cancelled: &Arc<AtomicBool>,
     started: std::time::Instant,
     log: &mut LogFile,
@@ -847,7 +911,7 @@ pub(super) fn run_command(
 }
 pub(super) fn run_import(
     options: ImportOptions,
-    tx: &mpsc::Sender<Message>,
+    tx: &mpsc::SyncSender<Message>,
     cancelled: &Arc<AtomicBool>,
 ) -> Result<(), String> {
     let started = std::time::Instant::now();
@@ -855,7 +919,7 @@ pub(super) fn run_import(
     let (mut log, warnings) =
         LogFile::open_historical_at(&options.home, options.game_id, &options.mode, started_local);
     for warning in warnings {
-        let _ = tx.send(Message::Log(format!(
+        let _ = tx.try_send(Message::Log(format!(
             "{} {warning}",
             crate::format::elapsed_clock(started.elapsed())
         )));
@@ -903,7 +967,12 @@ pub(super) fn run_import(
         .unwrap_or_else(|| options.home.clone());
     let deleting =
         matches!(&options.mode, ImportMode::Profile(request) if request.action == "delete");
-    let log_path = options.log_file.clone();
+    // Failure marking reads this job's own archive: the latest-copy
+    // log may belong to another game's concurrent import.
+    let log_path = log
+        .archive_path()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| options.log_file.clone());
     let result = run_import_inner(options, tx, cancelled, started, &mut log);
     update_import_failures(&state_dir, &attempted, &log_path, &result, deleting);
     // The file must say how the import ended even when the failure came
@@ -927,14 +996,14 @@ pub(super) fn run_import(
     );
     let (archive, warning) = log.finish(status);
     if let Some(archive) = archive {
-        let _ = tx.send(Message::Log(format!(
+        let _ = tx.try_send(Message::Log(format!(
             "{} Historical import log saved: {}",
             crate::format::elapsed_clock(started.elapsed()),
             archive.display()
         )));
     }
     if let Some(warning) = warning {
-        let _ = tx.send(Message::Log(format!(
+        let _ = tx.try_send(Message::Log(format!(
             "{} {warning}",
             crate::format::elapsed_clock(started.elapsed())
         )));
@@ -1246,7 +1315,7 @@ fn measured_tree(path: &Path) -> (u64, u64) {
 }
 
 fn log_measured_size(
-    tx: &mpsc::Sender<Message>,
+    tx: &mpsc::SyncSender<Message>,
     log: &mut LogFile,
     started: std::time::Instant,
     value: serde_json::Value,
@@ -1264,7 +1333,7 @@ fn log_measured_size(
 
 fn log_final_measured_totals(
     options: &ImportOptions,
-    tx: &mpsc::Sender<Message>,
+    tx: &mpsc::SyncSender<Message>,
     log: &mut LogFile,
     started: std::time::Instant,
 ) {
@@ -1290,7 +1359,7 @@ fn log_final_measured_totals(
 
 fn run_import_inner(
     options: ImportOptions,
-    tx: &mpsc::Sender<Message>,
+    tx: &mpsc::SyncSender<Message>,
     cancelled: &Arc<AtomicBool>,
     started: std::time::Instant,
     log: &mut LogFile,
@@ -1335,7 +1404,7 @@ fn run_import_inner(
         && request.action == "delete"
     {
         let mut command = crate::process::command(&options.python);
-        root_env(&mut command, &options.home);
+        root_env(&mut command, &options.home, options.game_id);
         command
             .arg("-u")
             .arg(&importer)
@@ -1350,7 +1419,7 @@ fn run_import_inner(
         return Ok(());
     }
     let mut command = crate::process::command(&options.python);
-    root_env(&mut command, &options.home);
+    root_env(&mut command, &options.home, options.game_id);
     command
         .arg("-u")
         .arg(bootstrap)
@@ -1406,7 +1475,7 @@ fn run_import_inner(
     let (config, python) =
         validate_bootstrap_ready(ready, &options.home, &options.root, &options.python)?;
     let mut command = crate::process::command(&python);
-    root_env(&mut command, &options.home);
+    root_env(&mut command, &options.home, options.game_id);
     command
         .arg("-u")
         .arg(importer)
@@ -1454,9 +1523,7 @@ fn run_import_inner(
                 .join(","),
         );
     }
-    command
-        .arg("--game-id")
-        .arg(crate::game_profile::active().id());
+    command.arg("--game-id").arg(options.game_id);
     if let Some(argument) = options.mode.argument() {
         command.arg(argument);
         if let ImportMode::Section(key) = &options.mode {
@@ -1561,7 +1628,7 @@ fn generate_mesh_depth(
     options: &ImportOptions,
     generate: crate::mesh_depth::GenerateOptions,
     explicit: bool,
-    tx: &mpsc::Sender<Message>,
+    tx: &mpsc::SyncSender<Message>,
     cancelled: &Arc<AtomicBool>,
     started: std::time::Instant,
     log: &mut LogFile,
@@ -1616,7 +1683,7 @@ fn generate_mesh_depth(
                 generate.memory_mb
             ),
         );
-        let _ = tx.send(Message::Scripts(serde_json::json!({
+        let _ = tx.try_send(Message::Scripts(serde_json::json!({
             "script_progress": 0.95,
             "steps": [{"name": "mesh-depth", "state": "active", "fraction": index as f32 / total}],
         })));
@@ -1627,7 +1694,7 @@ fn generate_mesh_depth(
             generate,
             &mut |fraction, label| {
                 let overall = (index as f32 + fraction.clamp(0.0, 1.0)) / total;
-                let _ = tx.send(Message::Progress(overall));
+                let _ = tx.try_send(Message::Progress(overall));
                 if fraction - last_logged >= 0.25 || fraction >= 1.0 {
                     last_logged = fraction;
                     send_log(
@@ -1718,7 +1785,7 @@ fn generate_mesh_depth(
             }
         }
     }
-    let _ = tx.send(Message::Scripts(serde_json::json!({
+    let _ = tx.try_send(Message::Scripts(serde_json::json!({
         "script_progress": 1.0,
         "steps": [{"name": "mesh-depth", "state": "done", "fraction": 1.0}],
     })));

@@ -289,7 +289,14 @@ fn python_default(root: &Path) -> String {
         "python3".into()
     }
 }
+#[cfg(test)]
 pub fn normalize_game(input: &Path) -> Result<PathBuf, String> {
+    normalize_game_for(crate::game_profile::active(), input)
+}
+pub fn normalize_game_for(
+    expected: crate::game_profile::Game,
+    input: &Path,
+) -> Result<PathBuf, String> {
     let mut candidates = vec![
         input.to_path_buf(),
         input.join("Subnautica_Data"),
@@ -325,10 +332,10 @@ pub fn normalize_game(input: &Path) -> Result<PathBuf, String> {
                 .is_file()
         })
         .collect::<Vec<_>>();
-    if found.len() != 1 || found[0] != crate::game_profile::active() {
+    if found.len() != 1 || found[0] != expected {
         return Err(format!(
             "Select your {} installation, or switch games with the switcher at the bottom-right of Atlas.",
-            crate::game_profile::active().label()
+            expected.label()
         ));
     }
     Ok(root)
@@ -367,6 +374,7 @@ const OTHER_DATA_OPTIONS: [(&str, &str, bool); 11] = [
 ];
 
 pub struct Setup {
+    profile: crate::game_profile::Game,
     game: String,
     mode: ImportMode,
     python: String,
@@ -404,7 +412,7 @@ pub struct Setup {
     log_lines_total: usize,
     error: Option<String>,
     receiver: mpsc::Receiver<Message>,
-    sender: mpsc::Sender<Message>,
+    sender: mpsc::SyncSender<Message>,
     pub ready: bool,
     pub back_requested: bool,
     started: Option<std::time::Instant>,
@@ -415,7 +423,9 @@ pub struct Setup {
 /// Restore the last setup map/texture selection. Without this, reopening
 /// setup silently re-checked the default map import even after the
 /// user had unchecked it, so it imported again.
-fn saved_selection() -> (
+fn saved_selection(
+    profile: crate::game_profile::Game,
+) -> (
     std::collections::BTreeSet<String>,
     std::collections::BTreeSet<String>,
     bool,
@@ -426,7 +436,7 @@ fn saved_selection() -> (
         .into_iter()
         .map(|o| o.id)
         .collect();
-    let saved = std::fs::read(crate::game_profile::state_dir().join("setup-selection.json"))
+    let saved = std::fs::read(profile.state_at(&app_dir()).join("setup-selection.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
     if let Some(saved) = saved {
@@ -452,7 +462,7 @@ fn saved_selection() -> (
         // games where textures were always the default, respect an
         // empty set as a deliberate choice.
         if saved["version"].as_u64().unwrap_or(0) < 2
-            && crate::game_profile::capabilities().migrate_empty_texture_selection
+            && profile.capabilities().migrate_empty_texture_selection
             && textures.is_empty()
         {
             textures = maps.clone();
@@ -470,7 +480,7 @@ fn saved_selection() -> (
             .clamp(128, 4096);
         return (maps, textures, mesh_depth, resolution, memory);
     }
-    let capabilities = crate::game_profile::capabilities();
+    let capabilities = profile.capabilities();
     let default = capabilities.default_map_profile.to_owned();
     (
         [default.clone()].into_iter().collect(),
@@ -486,14 +496,18 @@ fn saved_selection() -> (
 }
 impl Setup {
     pub fn new(error: Option<String>) -> Self {
-        let (sender, receiver) = mpsc::channel();
-        let selection = saved_selection();
+        Self::new_for(crate::game_profile::active(), error)
+    }
+    pub fn new_for(profile: crate::game_profile::Game, error: Option<String>) -> Self {
+        let (sender, receiver) = mpsc::sync_channel(256);
+        let selection = saved_selection(profile);
         Self {
-            game: std::fs::read(crate::game_profile::state_dir().join("import-path.json"))
+            profile,
+            game: std::fs::read(profile.state_at(&app_dir()).join("import-path.json"))
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<String>(&bytes).ok())
                 .or_else(|| {
-                    std::fs::read(crate::storage::data_dir().join("manifest.json"))
+                    std::fs::read(crate::storage::data_dir_for(profile).join("manifest.json"))
                         .ok()
                         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
                         .and_then(|value| {
@@ -505,7 +519,8 @@ impl Setup {
                 })
                 .unwrap_or_else(|| {
                     if cfg!(target_os = "macos") {
-                        crate::game_profile::capabilities()
+                        profile
+                            .capabilities()
                             .mac_steam_app
                             .and_then(|relative| {
                                 std::env::var_os("HOME")
@@ -524,7 +539,7 @@ impl Setup {
             assetstudio: String::new(),
             dotnet: String::new(),
             terrain_resolution: 2048,
-            terrain_full: !crate::game_profile::capabilities().scanner_terrain,
+            terrain_full: !profile.capabilities().scanner_terrain,
             setup_maps: selection.0,
             setup_textures: selection.1,
             mesh_depth_feature: false,
@@ -558,6 +573,25 @@ impl Setup {
             scripts: None,
             show_options: false,
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn test_activity(
+        profile: crate::game_profile::Game,
+        running: bool,
+        error: Option<String>,
+    ) -> Self {
+        let mut setup = Self::new_for(profile, error);
+        setup.running = running;
+        setup
+    }
+    pub fn profile(&self) -> crate::game_profile::Game {
+        self.profile
+    }
+    fn state_dir(&self) -> PathBuf {
+        self.profile.state_at(&app_dir())
+    }
+    fn below_zero(&self) -> bool {
+        self.profile == crate::game_profile::Game::BelowZero
     }
     pub fn encyclopedia_import() -> Self {
         let mut setup = Self::new(None);
@@ -595,7 +629,7 @@ impl Setup {
     }
     pub(crate) fn mcp_configure(&mut self, game_path: Option<&str>) -> Result<(), String> {
         if let Some(path) = game_path {
-            let game = normalize_game(Path::new(path))?;
+            let game = normalize_game_for(self.profile, Path::new(path))?;
             self.game = game.to_string_lossy().into_owned();
         }
         Ok(())
@@ -606,7 +640,7 @@ impl Setup {
     }
     fn save_selection(&self) {
         crate::persistence::save(
-            &crate::game_profile::state_dir().join("setup-selection.json"),
+            &self.state_dir().join("setup-selection.json"),
             &serde_json::json!({
                 "version": 3,
                 "maps": self.setup_maps,
@@ -652,7 +686,7 @@ impl Setup {
     /// profile imports, map section imports and explicit
     /// generation for an existing import.
     fn other_data_checkbox(&mut self, ui: &mut egui::Ui, key: &str, label: &str) {
-        if !crate::data_manager::part_available(key) {
+        if !crate::data_manager::part_available_for(self.profile, key) {
             return;
         }
         ui.horizontal_wrapped(|ui| {
@@ -680,11 +714,8 @@ impl Setup {
                     }
                 }
             }
-            ui.weak(crate::estimates::section_estimate(
-                key,
-                crate::game_profile::active() == crate::game_profile::Game::BelowZero,
-            ));
-            if crate::import_failures::failed_in_state(&crate::game_profile::state_dir(), key) {
+            ui.weak(crate::estimates::section_estimate(key, self.below_zero()));
+            if crate::import_failures::failed_in_state(&self.state_dir(), key) {
                 ui.colored_label(crate::ui_polish::RED(), "Failed Import");
             }
         });
@@ -775,14 +806,14 @@ impl Setup {
         let game = if deletion || explicit_mesh_depth {
             Ok(PathBuf::new())
         } else {
-            normalize_game(Path::new(&self.game))
+            normalize_game_for(self.profile, Path::new(&self.game))
         };
         match game {
             Err(error) => self.error = Some(error),
             Ok(game) => {
                 if !deletion && !explicit_mesh_depth {
                     crate::persistence::save(
-                        &crate::game_profile::state_dir().join("import-path.json"),
+                        &self.state_dir().join("import-path.json"),
                         &self.game,
                     );
                 }
@@ -807,7 +838,7 @@ impl Setup {
                 self.show_options = false;
                 self.cancelling = false;
                 let options = ImportOptions {
-                    game_id: crate::game_profile::active().id(),
+                    game_id: self.profile.id(),
                     game,
                     terrain_resolution: self.terrain_resolution,
                     terrain_full: self.terrain_full,
@@ -820,10 +851,8 @@ impl Setup {
                     download: self.download,
                     root: resources(),
                     home: app_dir(),
-                    data: crate::storage::data_dir(),
-                    scratch: app_dir()
-                        .join("import-work")
-                        .join(crate::game_profile::active().id()),
+                    data: crate::storage::data_dir_for(self.profile),
+                    scratch: app_dir().join("import-work").join(self.profile.id()),
                     mode: self.mode.clone(),
                     mesh_depth: self.mesh_depth_snapshot(),
                     cancel_file: self.cancel_file.clone(),
@@ -854,6 +883,9 @@ impl Setup {
     }
     pub fn is_running(&self) -> bool {
         self.running
+    }
+    pub fn is_queued(&self) -> bool {
+        self.queued
     }
     pub fn cancel(&self) {
         if self.running {
@@ -912,6 +944,9 @@ impl Setup {
                 Message::Finished(result) => {
                     self.running = false;
                     self.queued = false;
+                    // Telemetry can carry a step tree; the capped log
+                    // and final status are enough after completion.
+                    self.scripts = None;
                     let _ = std::fs::remove_file(&self.cancel_file);
                     self.cancelling = false;
                     match result {
@@ -950,15 +985,14 @@ impl Setup {
                             o.cell_metres,
                             o.source == "full",
                             request.part != "mesh",
-                            crate::game_profile::active() == crate::game_profile::Game::BelowZero,
+                            self.below_zero(),
                         );
                         add(if request.part == "textures" {
                             let (mesh_bytes, mesh_time) = crate::estimates::map(
                                 o.cell_metres,
                                 o.source == "full",
                                 false,
-                                crate::game_profile::active()
-                                    == crate::game_profile::Game::BelowZero,
+                                self.below_zero(),
                             );
                             (bytes - mesh_bytes, time - mesh_time)
                         } else {
@@ -976,7 +1010,7 @@ impl Setup {
                             o.cell_metres,
                             o.source == "full",
                             self.setup_textures.contains(&o.id),
-                            crate::game_profile::active() == crate::game_profile::Game::BelowZero,
+                            self.below_zero(),
                         )
                     })
                     .collect();
@@ -984,24 +1018,17 @@ impl Setup {
                 add(crate::estimates::full_import(
                     &maps,
                     &sections,
-                    crate::game_profile::active() == crate::game_profile::Game::BelowZero,
+                    self.below_zero(),
                 ));
             }
-            ImportMode::Section(key) => add(crate::estimates::section(
-                key,
-                crate::game_profile::active() == crate::game_profile::Game::BelowZero,
-            )),
-            ImportMode::Encyclopedia => add(crate::estimates::section(
-                "encyclopedia",
-                crate::game_profile::active() == crate::game_profile::Game::BelowZero,
-            )),
-            ImportMode::Crafting => add(crate::estimates::section(
-                "crafting",
-                crate::game_profile::active() == crate::game_profile::Game::BelowZero,
-            )),
+            ImportMode::Section(key) => add(crate::estimates::section(key, self.below_zero())),
+            ImportMode::Encyclopedia => {
+                add(crate::estimates::section("encyclopedia", self.below_zero()))
+            }
+            ImportMode::Crafting => add(crate::estimates::section("crafting", self.below_zero())),
             ImportMode::Events => add(crate::estimates::section(
                 "event-entries",
-                crate::game_profile::active() == crate::game_profile::Game::BelowZero,
+                self.below_zero(),
             )),
         }
         if self.mesh_depth_snapshot().is_some() {
@@ -1035,7 +1062,7 @@ impl Setup {
                     format!("{name}, {}, {}", request.part, request.action)
                 }
             }
-            ImportMode::Section(key) => crate::data_manager::parts()
+            ImportMode::Section(key) => crate::data_manager::parts_for(self.profile)
                 .into_iter()
                 .find(|p| p.key == *key)
                 .map(|p| p.label.clone())
@@ -1062,7 +1089,7 @@ impl Setup {
         } else {
             String::new()
         };
-        format!("{status}, {title}{eta}")
+        format!("{status}, {} — {title}{eta}", self.profile.label())
     }
     /// Overall fraction from script telemetry, if any has arrived.
     pub(crate) fn overall_fraction(&self) -> Option<f32> {
@@ -1392,7 +1419,7 @@ impl Setup {
                 ui.label("Atlas builds its maps from your installed game. No game data is included in the download.");
                 ui.separator();
                 if !self.mesh_depth_explicit() {
-                    ui.label(format!("{} installation", crate::game_profile::active().label()));
+                    ui.label(format!("{} installation", self.profile.label()));
                 } else {
                     ui.label("Generate a Mesh Depth sidecar from the already imported mesh. No game folder or reimport is needed.");
                 }
@@ -1415,13 +1442,12 @@ impl Setup {
                     }
                     if matches!(self.mode, ImportMode::Full) {
                         ui.separator(); ui.strong("Maps");
-                        let below_zero = crate::game_profile::active()
-                            == crate::game_profile::Game::BelowZero;
+let below_zero = self.below_zero();
                         let all_estimates: Vec<_> = crate::map_imports::options()
                             .into_iter()
                             .filter(|o| {
                                 o.source == "full"
-                                    || crate::game_profile::capabilities().scanner_terrain
+                                    || self.profile.capabilities().scanner_terrain
                             })
                             .map(|option| {
                                 let mesh = crate::estimates::map(
@@ -1472,7 +1498,7 @@ impl Setup {
                             ("mini2", "Mini2 — Scanner Mesh", "Lightweight scanner-room terrain. Considerably less detail than Full Mesh."),
                             ("full", "Full Mesh — World Terrain", "Complete world terrain at the selected detail, including sub-metre options."),
                         ] {
-                            if source == "mini2" && !crate::game_profile::capabilities().scanner_terrain { continue; }
+                            if source == "mini2" && !self.profile.capabilities().scanner_terrain { continue; }
                             ui.add_space(crate::ui_polish::SPACE_XS);
                             ui.label(egui::RichText::new(heading).strong().size(ui.text_style_height(&egui::TextStyle::Body) + 3.));
                             ui.weak(description);
@@ -1617,7 +1643,7 @@ impl Setup {
                             "Terrain source",
                             if self.terrain_full { "Full-Resolution Terrain" } else { "Scanner Mesh (Mini2)" },
                             |ui| {
-                                if crate::game_profile::capabilities().scanner_terrain { ui.selectable_value(&mut self.terrain_full, false, "Scanner Mesh (Mini2)"); }
+                                if self.profile.capabilities().scanner_terrain { ui.selectable_value(&mut self.terrain_full, false, "Scanner Mesh (Mini2)"); }
                                 ui.selectable_value(&mut self.terrain_full, true, "Full-Resolution Terrain");
                             });
                         if !matches!(&self.mode, ImportMode::Section(key) if key == "mesh3d") {
@@ -1665,7 +1691,7 @@ impl Setup {
                         ImportMode::Profile(_) => "Start selected map import",
                         ImportMode::Section(key)
                             if crate::import_failures::failed_in_state(
-                                &crate::game_profile::state_dir(),
+                                &self.state_dir(),
                                 key,
                             ) =>
                         {
@@ -1689,7 +1715,7 @@ impl Setup {
                                 "import" => "Import",
                                 "reimport"
                                     if crate::import_failures::failed_in_state(
-                                        &crate::game_profile::state_dir(),
+                                        &self.state_dir(),
                                         &format!(
                                             "map:{}:{}",
                                             request.id,
@@ -1732,7 +1758,7 @@ impl Setup {
                 });
                 if let Some(error)=&self.error { crate::ui_polish::error_label(ui,error); }
                 ui.separator();
-                ui.label(egui::RichText::new(format!("Imported data folder: {}",crate::storage::data_dir().display())).small().weak());
+                ui.label(egui::RichText::new(format!("Imported data folder: {}",crate::storage::data_dir_for(self.profile).display())).small().weak());
                 ui.label(egui::RichText::new("Game files are read only. Imported data stays on this computer; downloads are extraction tools only.").small().weak());
                 if !self.logs.is_empty() { self.log_ui(ui); }
               });
@@ -1820,7 +1846,7 @@ mod tests {
                 .iter()
                 .any(|label| label == "Farming, food and resource renewal")
         );
-        assert!(labels.iter().any(|label| label == "1–4 min, 525–945 MB"));
+        assert!(labels.iter().any(|label| label == "2-5min, 310-420MB"));
         for (_, label, default) in OTHER_DATA_OPTIONS {
             assert_eq!(
                 labels.iter().any(|shown| shown == label),
@@ -2054,6 +2080,32 @@ mod tests {
                 "reimport"
             ]
         );
+    }
+    #[test]
+    fn setup_identity_is_independent_of_active_game() {
+        let setup = Setup::new_for(crate::game_profile::Game::BelowZero, None);
+        assert_eq!(setup.profile(), crate::game_profile::Game::BelowZero);
+        assert!(setup.below_zero());
+        assert!(setup.label().contains("Below Zero"));
+        assert!(
+            setup
+                .state_dir()
+                .ends_with(std::path::Path::new("games/below-zero"))
+        );
+    }
+    #[test]
+    fn setup_progress_channel_is_bounded() {
+        let mut setup = Setup::new(None);
+        setup.running = true;
+        for index in 0..300 {
+            let _ = setup.sender.try_send(Message::Log(format!("line {index}")));
+        }
+        setup.poll();
+        assert!(setup.logs.len() <= 256);
+        setup.sender.send(Message::Finished(Ok(()))).unwrap();
+        setup.poll();
+        assert!(setup.ready);
+        assert!(setup.scripts.is_none());
     }
     #[test]
     fn setup_receives_progress_and_errors_without_loading_a_map() {
@@ -2615,7 +2667,7 @@ mod progress_tests {
     #[test]
     #[cfg(unix)]
     fn log_lines_carry_elapsed_prefix_and_final_summary_survives_drain() {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(256);
         let mut command = crate::process::command("python3");
         // Summary lines print immediately before exit: the post-exit drain
         // must forward them as log lines, not swallow them.
@@ -2666,7 +2718,7 @@ print(json.dumps({"event":"timing","message":"Total importer time: 12m 34s"}))
             std::env::temp_dir().join(format!("atlas-import-log-test-{}.log", std::process::id()));
         let (mut log, warning) = runner::LogFile::open(&path);
         assert!(warning.is_none());
-        let (tx, _rx) = mpsc::channel();
+        let (tx, _rx) = mpsc::sync_channel(256);
         let mut command = crate::process::command("python3");
         // More lines than the 1000-line in-memory cap, summary last:
         // the file must keep the first line and the summary alike.
@@ -2800,7 +2852,7 @@ print(json.dumps({"event":"timing","message":"Total importer time: 12m 34s"}))
     #[test]
     #[cfg(unix)]
     fn importer_script_event_updates_overall_bar_without_logging_json() {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(256);
         let mut command = crate::process::command("python3");
         command.args(["-c", r#"import json
 print(json.dumps({"event":"script-progress","script_index":2,"script_completed":1,"script_total":3,"script_progress":0.38446601941747577,"script_name":"extract_encyclopedia_prefabs.py","remaining_seconds":38.745381635664884}))

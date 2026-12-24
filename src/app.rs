@@ -168,6 +168,27 @@ pub(crate) struct Unfinished {
     pub(crate) mcp: bool,
 }
 /// Coordinates independent screens and app-wide import/preferences state.
+fn take_preserved_imports(
+    current: setup::Setup,
+    background: Vec<setup::Setup>,
+) -> Vec<setup::Setup> {
+    let mut preserved = background;
+    if current.has_activity() {
+        preserved.push(current);
+    }
+    preserved
+}
+fn prune_finished_imports(jobs: Vec<setup::Setup>) -> Vec<setup::Setup> {
+    let mut kept_finished = std::collections::HashSet::new();
+    let mut retained = Vec::with_capacity(jobs.len());
+    for job in jobs.into_iter().rev() {
+        if job.is_running() || (job.has_activity() && kept_finished.insert(job.profile())) {
+            retained.push(job);
+        }
+    }
+    retained.reverse();
+    retained
+}
 pub(crate) struct DistributionApp {
     pub(crate) ai_control: crate::mcp::Config,
     pub(crate) ai_control_status: String,
@@ -205,6 +226,12 @@ pub(crate) struct DistributionApp {
     pub(crate) setup: setup::Setup,
     pub(crate) show_setup: bool,
     pub(crate) background_imports: Vec<setup::Setup>,
+    /// Games whose imported data changed while another game was
+    /// active. Their next switch constructs fresh screens from disk,
+    /// so no stale in-memory data is carried across; this set only
+    /// records that the completion was deliberately not routed into
+    /// the active game's reload path.
+    pub(crate) changed_games: std::collections::HashSet<game_profile::Game>,
     pub(crate) data_manager: data_manager::Manager,
     pub(crate) map_restart: bool,
     pub(crate) profile_error: Option<String>,
@@ -602,6 +629,7 @@ impl DistributionApp {
             setup: setup::Setup::new(error.clone()),
             show_setup,
             background_imports: Vec::new(),
+            changed_games: Default::default(),
             data_manager: Default::default(),
             map_restart: false,
             profile_error,
@@ -661,7 +689,17 @@ impl DistributionApp {
         if previous.has_activity() {
             self.background_imports.push(previous);
         }
+        self.prune_finished_imports();
         self.show_setup = true;
+    }
+    /// Bound retained import state. Running/queued jobs are never
+    /// pruned. Finished jobs keep only the most recent one per game
+    /// for Details/log inspection; older finished receivers, capped
+    /// logs and telemetry are dropped instead of accumulating across
+    /// repeated imports and game switches.
+    fn prune_finished_imports(&mut self) {
+        self.background_imports =
+            prune_finished_imports(std::mem::take(&mut self.background_imports));
     }
     pub(crate) fn poll_imports(&mut self, ctx: &egui::Context) {
         let mut completed = Vec::new();
@@ -674,11 +712,15 @@ impl DistributionApp {
             setup.poll();
             if setup.ready {
                 setup.ready = false;
-                if index == 0 {
+                if index == 0 && setup.profile() == game_profile::active() {
                     completed_current = true;
                     completed_current_map = setup.changes_map();
                 }
-                completed.push((setup.changed_profile(), setup.changes_map()));
+                completed.push((
+                    setup.profile(),
+                    setup.changed_profile(),
+                    setup.changes_map(),
+                ));
             }
         }
         // Completing a background job must not close another import’s setup page.
@@ -686,8 +728,15 @@ impl DistributionApp {
         if completed_current {
             self.completed_setup_navigation(completed_current_map);
         }
-        for (profile, map) in completed {
-            if let Some(id) = profile {
+        self.prune_finished_imports();
+        for (game, profile, map) in completed {
+            if game != game_profile::active() {
+                // Do not reload/invalidate the active game's map,
+                // tabs, textures or profile cache for the other
+                // game's import. Switching to that game rebuilds
+                // its screens from the newly published data.
+                self.changed_games.insert(game);
+            } else if let Some(id) = profile {
                 self.profile_changed(ctx, &id);
             } else {
                 self.changed_data(ctx, map);
@@ -772,71 +821,118 @@ impl DistributionApp {
         }
     }
     pub(crate) fn import_queue_ui(&mut self, ctx: &egui::Context) {
-        // Overall script progress sits above the current-operation status row.
-        let mut jobs = Vec::new();
+        // One footer row per game lane. Same-game jobs are serial, so
+        // the running (or most recent) job represents that lane and
+        // queued same-game jobs are counted in its info text. This
+        // keeps both games visible with targeted Details/Cancel,
+        // without an unbounded stack of rows for a long queue.
+        #[derive(Clone)]
+        struct JobRow {
+            id: Option<usize>,
+            game: game_profile::Game,
+            running: bool,
+            status: String,
+            progress: f32,
+            info: String,
+            remaining: String,
+        }
+        let mut all_jobs = Vec::new();
         if self.setup.has_activity() {
-            jobs.push((None, self.setup.label(), self.setup.is_running()));
+            all_jobs.push((None, &self.setup));
         }
         for (index, setup) in self.background_imports.iter().enumerate() {
-            jobs.push((Some(index), setup.label(), setup.is_running()));
+            if setup.has_activity() {
+                all_jobs.push((Some(index), setup));
+            }
         }
-        if jobs.is_empty() {
+        if all_jobs.is_empty() {
             return;
         }
-        let active = jobs
-            .iter()
-            .position(|(_, label, running)| *running && !label.starts_with("Queued"))
-            .or_else(|| jobs.iter().position(|(_, _, running)| *running))
-            .unwrap_or(jobs.len() - 1);
-        let queued = jobs
-            .iter()
-            .filter(|(_, label, _)| label.starts_with("Queued"))
-            .count();
-        let (active_id, _, running) = &jobs[active];
-        let setup = active_id
-            .map(|index| &self.background_imports[index])
-            .unwrap_or(&self.setup);
-        let (status, footer_progress, mut info, _step_remaining) = setup.footer();
-        // One bar in the footer: overall import progress. Per-step and
-        // current-operation bars live in the Details view.
-        let progress = if *running {
-            setup.overall_fraction().unwrap_or(f32::NAN)
-        } else {
-            footer_progress
-        };
-        let remaining = if *running {
-            setup.eta_text()
-        } else {
-            String::new()
-        };
-        if queued > 0 {
-            info.push_str(&format!(", {queued} in queue"));
-        }
-        let mut details = None;
-        let mut cancel = false;
-        egui::TopBottomPanel::bottom("background_import_queue").show(ctx, |ui| {
-            crate::status_bar::row(ui, *running, &status, progress, &info, &remaining, |ui| {
-                if ui
-                    .button(if *running { "Cancel" } else { "Close" })
-                    .clicked()
-                {
-                    cancel = true;
-                }
-                if jobs.len() == 1 {
-                    if ui.button("Details").clicked() {
-                        details = Some(*active_id);
-                    }
+        let mut rows: Vec<JobRow> = Vec::new();
+        for game in game_profile::Game::ALL {
+            let lane: Vec<_> = all_jobs
+                .iter()
+                .filter(|(_, setup)| setup.profile() == game)
+                .collect();
+            if lane.is_empty() {
+                continue;
+            }
+            let representative = lane
+                .iter()
+                .find(|(_, setup)| setup.is_running() && !setup.is_queued())
+                .or_else(|| lane.iter().find(|(_, setup)| setup.is_running()))
+                .unwrap_or_else(|| lane.last().unwrap());
+            let (id, setup) = **representative;
+            let queued = lane
+                .iter()
+                .filter(|(job_id, job)| *job_id != id && job.is_queued())
+                .count();
+            let (status, footer_progress, mut info, _step_remaining) = setup.footer();
+            if queued > 0 {
+                info.push_str(&format!(", {queued} in queue"));
+            }
+            rows.push(JobRow {
+                id,
+                game,
+                running: setup.is_running(),
+                status,
+                progress: if setup.is_running() {
+                    setup.overall_fraction().unwrap_or(f32::NAN)
                 } else {
-                    ui.menu_button("Details", |ui| {
-                        for (id, label, _) in &jobs {
-                            if ui.button(label).clicked() {
-                                details = Some(*id);
-                                ui.close();
-                            }
-                        }
-                    });
-                }
+                    footer_progress
+                },
+                info,
+                remaining: if setup.is_running() {
+                    setup.eta_text()
+                } else {
+                    String::new()
+                },
             });
+        }
+        let menu_jobs: Vec<_> = all_jobs
+            .iter()
+            .map(|(id, setup)| (*id, setup.label()))
+            .collect();
+        let mut details = None;
+        let mut cancel: Option<(Option<usize>, bool)> = None;
+        egui::TopBottomPanel::bottom("background_import_queue").show(ctx, |ui| {
+            for row in &rows {
+                crate::status_bar::row(
+                    ui,
+                    row.running,
+                    &row.status,
+                    row.progress,
+                    &row.info,
+                    &row.remaining,
+                    |ui| {
+                        if ui
+                            .button(if row.running { "Cancel" } else { "Close" })
+                            .on_hover_text(format!(
+                                "{} {} import",
+                                if row.running { "Cancel" } else { "Close" },
+                                row.game.label()
+                            ))
+                            .clicked()
+                        {
+                            cancel = Some((row.id, row.running));
+                        }
+                        if menu_jobs.len() == 1 {
+                            if ui.button("Details").clicked() {
+                                details = Some(row.id);
+                            }
+                        } else {
+                            ui.menu_button("Details", |ui| {
+                                for (id, label) in &menu_jobs {
+                                    if ui.button(label).clicked() {
+                                        details = Some(*id);
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        }
+                    },
+                );
+            }
         });
         if let Some(id) = details {
             if let Some(index) = id {
@@ -845,20 +941,24 @@ impl DistributionApp {
             } else {
                 self.show_setup = true;
             }
-        } else if cancel {
-            if let Some(index) = active_id {
-                if *running {
-                    self.background_imports[*index].cancel();
+        } else if let Some((id, running)) = cancel {
+            if let Some(index) = id {
+                if running {
+                    self.background_imports[index].cancel();
                 } else {
-                    self.background_imports.remove(*index);
+                    // Dropping the finished Setup drops its receiver,
+                    // capped logs and telemetry; no worker remains.
+                    self.background_imports.remove(index);
                 }
-            } else if *running {
+            } else if running {
                 self.setup.cancel();
             } else {
-                self.setup = setup::Setup::new(None);
+                let profile = self.setup.profile();
+                self.setup = setup::Setup::new_for(profile, None);
+                self.show_setup = false;
             }
         }
-        if jobs.iter().any(|(_, _, running)| *running) {
+        if rows.iter().any(|row| row.running) {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
@@ -1065,12 +1165,21 @@ impl DistributionApp {
             self.select_profile(ctx, &selected);
         }
     }
+    pub(crate) fn imports_running(&self) -> bool {
+        self.setup.is_running() || self.background_imports.iter().any(setup::Setup::is_running)
+    }
+    /// Work that must finish before the active game's screens can be
+    /// replaced. Imports are deliberately absent: their Setup jobs
+    /// move across the switch and keep running in their own game
+    /// lane. Map loads, exports and data-manager deletions still
+    /// belong to the outgoing screens, so they block switching.
     pub(crate) fn switching_busy(&self) -> bool {
-        self.setup.is_running()
-            || self.background_imports.iter().any(setup::Setup::is_running)
-            || self.map3d.exports_busy()
-            || self.data_manager.is_busy()
-            || self.map_load_job.is_some()
+        self.map3d.exports_busy() || self.data_manager.is_busy() || self.map_load_job.is_some()
+    }
+    /// Broader busy state for mutations/storage changes, where a
+    /// running import for either game must still block.
+    pub(crate) fn mutation_busy(&self) -> bool {
+        self.imports_running() || self.switching_busy()
     }
     pub(crate) fn switch_game(
         &mut self,
@@ -1089,9 +1198,24 @@ impl DistributionApp {
             self.map_error = Some(format!("Cannot switch game: {error}"));
             return;
         }
+        // Move import jobs out before replacing the app. Only jobs
+        // with activity are preserved; an idle setup form belongs to
+        // the outgoing game and is dropped, so repeated switching
+        // cannot accumulate setup pages, channels or log buffers.
+        // The current setup is preserved only when it has activity,
+        // exactly like a background job.
+        let background_imports = std::mem::take(&mut self.background_imports);
+        let current_setup = std::mem::replace(
+            &mut self.setup,
+            setup::Setup::new_for(game_profile::active(), None),
+        );
+        let preserved_imports = take_preserved_imports(current_setup, background_imports);
+        let mut changed_games = std::mem::take(&mut self.changed_games);
+        changed_games.remove(&game);
         // Flush the old profile before changing any path resolution. Keep the
         // eframe runner and root viewport; only replace their application state.
-        eframe::App::on_exit(self, gl);
+        // This is not app exit: running imports must not be cancelled.
+        self.persist_for_switch(gl);
         self.encyclopedia.stop_audio();
         self.events.stop_audio();
         game_profile::activate(game);
@@ -1103,7 +1227,28 @@ impl DistributionApp {
         {
             *self = Self::from_context_async(ctx);
         }
+        // The fresh app's own setup is for the newly active game.
+        // Preserved jobs stay in the background list, including a
+        // job for the newly active game, until Details selects one;
+        // ownership moves, never clones, so each receiver, cancel
+        // flag and capped log buffer has exactly one owner.
+        self.background_imports = preserved_imports;
+        self.changed_games = changed_games;
+        self.show_setup = false;
         ctx.request_repaint();
+    }
+    fn persist_for_switch(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let Some(atlas) = &mut self.atlas {
+            eframe::App::on_exit(atlas, gl);
+        }
+        if let Some(gl) = gl {
+            self.map3d.destroy(gl);
+            self.base_planner.destroy(gl);
+        }
+        self.crafting.save();
+        self.base_planner.checkpoint_if_resumed();
+        self.save_preferences();
+        persistence::report_errors();
     }
     pub(crate) fn restart(&mut self, ctx: &egui::Context) {
         // Persist state before the replacement process reads it.
@@ -1115,10 +1260,7 @@ impl DistributionApp {
     }
 
     pub(crate) fn settings(&mut self, ctx: &egui::Context) {
-        let busy = self.setup.is_running()
-            || self.background_imports.iter().any(|job| job.is_running())
-            || self.map3d.exports_busy()
-            || self.data_manager.is_busy();
+        let busy = self.mutation_busy();
         let mut restart = false;
         egui::CentralPanel::default().show(ctx, |ui| {
             crate::ui_polish::sidebar_scroll(ui, "settings-scroll", |ui| {
@@ -2035,8 +2177,9 @@ impl eframe::App for DistributionApp {
         for job in &mut self.background_imports {
             job.mesh_depth_feature = self.unfinished.mesh_depth;
         }
-        self.data_manager.imports_busy = self.setup.is_running()
-            || self.background_imports.iter().any(setup::Setup::is_running)
+        self.data_manager.imports_busy = std::iter::once(&self.setup)
+            .chain(self.background_imports.iter())
+            .any(|job| job.profile() == game_profile::active() && job.is_running())
             || self.map_load_job.is_some();
         if self.map_load_job.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -2565,6 +2708,35 @@ mod game_parity_tests {
         // The legacy flat layout migrates by stamping the version; all
         // existing keys above kept their values.
         assert_eq!(merged["schema_version"], PREFERENCES_SCHEMA_VERSION);
+    }
+    #[test]
+    fn preserved_imports_move_without_duplicating_or_keeping_idle_setup() {
+        let running = setup::Setup::test_activity(game_profile::Game::BelowZero, true, None);
+        let idle = setup::Setup::new_for(game_profile::Game::Subnautica, None);
+        let preserved = take_preserved_imports(idle, vec![running]);
+        assert_eq!(preserved.len(), 1);
+        assert_eq!(preserved[0].profile(), game_profile::Game::BelowZero);
+
+        let current = setup::Setup::test_activity(game_profile::Game::Subnautica, true, None);
+        let preserved = take_preserved_imports(current, preserved);
+        assert_eq!(preserved.len(), 2);
+    }
+    #[test]
+    fn finished_import_retention_is_bounded_per_game() {
+        let jobs = vec![
+            setup::Setup::test_activity(game_profile::Game::Subnautica, false, Some("old".into())),
+            setup::Setup::test_activity(game_profile::Game::BelowZero, true, None),
+            setup::Setup::test_activity(game_profile::Game::Subnautica, false, Some("new".into())),
+            setup::Setup::test_activity(game_profile::Game::BelowZero, false, None),
+        ];
+        let retained = prune_finished_imports(jobs);
+        assert_eq!(retained.len(), 2);
+        assert!(retained.iter().any(|job| job.is_running()));
+        assert!(
+            retained
+                .iter()
+                .any(|job| job.label().contains("Subnautica"))
+        );
     }
     #[test]
     fn trim_map_edge_preference_defaults_and_preserves_explicit_choices() {
