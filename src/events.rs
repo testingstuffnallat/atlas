@@ -7,7 +7,7 @@ use std::{
 };
 
 #[derive(Deserialize)]
-struct Document {
+pub(crate) struct Document {
     schema_version: u32,
     #[serde(default)]
     presentation_version: u32,

@@ -1352,31 +1352,40 @@ impl Viewer {
                         self.camera.set_first_person(fp);
                     }
                     if fp {
-                        ui.add(
+                        crate::ui_polish::wrapped_toolbar_slider(
+                            ui,
                             egui::Slider::new(&mut self.speed, 5.0..=400.0)
                                 .text("Speed")
                                 .suffix(" m/s"),
+                            "Speed",
+                            "400.0 m/s",
                         );
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.checkbox(&mut self.cave_cutaway, "Cave Opening");
                     if self.cave_cutaway {
-                        ui.add(
+                        crate::ui_polish::wrapped_toolbar_slider(
+                            ui,
                             egui::Slider::new(&mut self.cut_radius, 20.0..=600.0)
                                 .text("Width")
                                 .suffix(" m"),
+                            "Width",
+                            "600.0 m",
                         );
                     }
                     ui.checkbox(&mut self.cutaway, "Height Cut");
                     if self.cutaway {
-                        ui.add(
+                        crate::ui_polish::wrapped_toolbar_slider(
+                            ui,
                             egui::Slider::new(
                                 &mut self.cut_height,
                                 self.bounds[1]..=self.bounds[4],
                             )
                             .text("Hide Above")
                             .suffix(" m"),
+                            "Hide Above",
+                            "-2000.0 m",
                         );
                     }
                 });

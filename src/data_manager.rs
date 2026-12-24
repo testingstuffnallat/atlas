@@ -105,7 +105,7 @@ impl Snapshot {
             .flat_map(|p| p.files.iter().chain(&p.requires))
             .cloned()
             .collect();
-        let present = paths
+        let present: BTreeSet<String> = paths
             .iter()
             .filter(|p| root.join(p).exists())
             .cloned()

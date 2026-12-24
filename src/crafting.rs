@@ -262,6 +262,49 @@ impl Crafting {
                 .paint_at(ui, rect);
         }
     }
+    fn item_text(&self, ui: &mut egui::Ui, item: &Item, width: f32) {
+        ui.vertical(|ui| {
+            ui.set_width(width.max(24.0));
+            ui.set_max_width(width.max(24.0));
+            ui.add(
+                egui::Label::new(RichText::new(item_label(item)).strong())
+                    .wrap()
+                    .halign(egui::Align::Min),
+            )
+            .on_hover_text(item_label(item));
+            ui.add(
+                egui::Label::new(
+                    RichText::new(if item.legacy {
+                        format!("{}, Legacy", item.category)
+                    } else {
+                        item.category.clone()
+                    })
+                    .small()
+                    .color(MUTED()),
+                )
+                .wrap()
+                .halign(egui::Align::Min),
+            );
+        });
+    }
+    fn item_stepper(ui: &mut egui::Ui, item: &Item, count: &mut u64) {
+        if crate::ui_polish::icon_button(
+            ui,
+            "\u{2212}",
+            &format!("Remove one {}", item_label(item)),
+        )
+        .clicked()
+        {
+            *count = count.saturating_sub(1);
+        }
+        ui.add(egui::DragValue::new(count).range(0..=9999).speed(0.2))
+            .on_hover_text(format!("Quantity of {} to craft", item_label(item)));
+        if crate::ui_polish::icon_button(ui, "+", &format!("Add one {}", item_label(item)))
+            .clicked()
+        {
+            *count = count.saturating_add(1).min(9999);
+        }
+    }
     fn item_row(&mut self, ui: &mut egui::Ui, item: &Item) {
         let mut count = self.plan.selected.get(&item.id).copied().unwrap_or(0);
         ui.push_id(&item.id, |ui| {
@@ -271,55 +314,46 @@ impl Crafting {
                 crate::ui_polish::ROW_FILL(),
                 10.,
                 |ui| {
-                    ui.horizontal(|ui| {
-                        self.icon(ui, item.icon.as_deref(), crate::ui_polish::ICON_MD);
+                    // Measure every fixed part of the row. The old
+                    // text width reserved only the stepper, then
+                    // added the icon beside it, so the row's minimum
+                    // width exceeded the panel and egui snapped the
+                    // panel back when dragged narrower.
+                    let icon = if self.show_icons {
+                        crate::ui_polish::ICON_MD
+                    } else {
+                        0.0
+                    };
+                    let stepper = 28.0
+                        + 28.0
+                        + crate::ui_polish::text_width(ui, "9999")
+                        + 24.0
+                        + ui.spacing().item_spacing.x * 2.0;
+                    let gap = ui.spacing().item_spacing.x;
+                    let available = ui.available_width();
+                    if crafting_item_row_stacked(available, icon, stepper, gap) {
                         ui.vertical(|ui| {
-                            // Reserve the measured stepper width
-                            // (−, quantity, +) at the current text
-                            // size instead of a fixed 145px.
-                            let stepper = crate::ui_polish::small_button_width(ui, "−")
-                                + crate::ui_polish::small_button_width(ui, "+")
-                                + crate::ui_polish::text_width(ui, "9999")
-                                + 24.0
-                                + ui.spacing().item_spacing.x * 3.0;
-                            ui.set_width((ui.available_width() - stepper).max(90.0));
-                            ui.add(
-                                egui::Label::new(RichText::new(item_label(item)).strong())
-                                    .wrap()
-                                    .halign(egui::Align::Min),
-                            )
-                            .on_hover_text(item_label(item));
-                            ui.label(
-                                RichText::new(if item.legacy {
-                                    format!("{}, Legacy", item.category)
-                                } else {
-                                    item.category.clone()
-                                })
-                                .small()
-                                .color(MUTED()),
-                            );
+                            ui.horizontal(|ui| {
+                                self.icon(ui, item.icon.as_deref(), crate::ui_polish::ICON_MD);
+                                let text_width =
+                                    available - icon - if icon > 0.0 { gap } else { 0.0 };
+                                self.item_text(ui, item, text_width);
+                            });
+                            ui.horizontal(|ui| {
+                                Self::item_stepper(ui, item, &mut count);
+                            });
                         });
-                        if crate::ui_polish::icon_button(
-                            ui,
-                            "\u{2212}",
-                            &format!("Remove one {}", item_label(item)),
-                        )
-                        .clicked()
-                        {
-                            count = count.saturating_sub(1);
-                        }
-                        ui.add(egui::DragValue::new(&mut count).range(0..=9999).speed(0.2))
-                            .on_hover_text(format!("Quantity of {} to craft", item_label(item)));
-                        if crate::ui_polish::icon_button(
-                            ui,
-                            "+",
-                            &format!("Add one {}", item_label(item)),
-                        )
-                        .clicked()
-                        {
-                            count = count.saturating_add(1).min(9999);
-                        }
-                    });
+                    } else {
+                        ui.horizontal(|ui| {
+                            self.icon(ui, item.icon.as_deref(), crate::ui_polish::ICON_MD);
+                            let text_width = available
+                                - icon
+                                - stepper
+                                - gap * if icon > 0.0 { 2.0 } else { 1.0 };
+                            self.item_text(ui, item, text_width);
+                            Self::item_stepper(ui, item, &mut count);
+                        });
+                    }
                 },
             );
         });
@@ -519,6 +553,16 @@ impl Crafting {
         }
     }
 }
+/// Whether a crafting item row must stack its quantity stepper
+/// below the icon and text. Stacking keeps the row's minimum width
+/// within the panel's stated minimum instead of forcing the panel
+/// wider than the user dragged it.
+fn crafting_item_row_stacked(available: f32, icon: f32, stepper: f32, gap: f32) -> bool {
+    const MIN_TEXT_WIDTH: f32 = 72.0;
+    let gaps = gap * if icon > 0.0 { 2.0 } else { 1.0 };
+    available < icon + stepper + MIN_TEXT_WIDTH + gaps
+}
+
 impl Crafting {
     fn refresh_stock(&mut self) {
         let key = (
@@ -602,7 +646,7 @@ impl Crafting {
                                 );
                             }
                             if self.use_inventory && available {
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     ui.checkbox(&mut self.player_stock, "Player");
                                     ui.checkbox(&mut self.storage_stock, "Storage / Vehicles");
                                 });
@@ -620,7 +664,7 @@ impl Crafting {
                             if !self.catalog.items.values().any(|item| item.icon.is_some()) {
                                 import_icons = ui.button("Import item icons…").clicked();
                             }
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.checkbox(&mut self.show_icons, "Show Icons");
                                 let reset = ui.add_enabled(
                                     !self.plan.selected.is_empty()
@@ -904,6 +948,16 @@ mod tests {
         );
         assert!(!output.shapes.is_empty());
         assert_eq!(app.plan.selected["titanium"], 5);
+    }
+    #[test]
+    fn crafting_item_rows_stack_before_forcing_panel_wider() {
+        // Panel minimum is 180pt; after panel, scroll and row-frame
+        // insets the row sees roughly 140pt. It must stack there,
+        // while the default-width panel keeps one row.
+        assert!(crafting_item_row_stacked(140.0, 42.0, 110.0, 8.0));
+        assert!(crafting_item_row_stacked(220.0, 42.0, 110.0, 8.0));
+        assert!(!crafting_item_row_stacked(360.0, 42.0, 110.0, 8.0));
+        assert!(!crafting_item_row_stacked(260.0, 0.0, 110.0, 8.0));
     }
     #[test]
     fn hierarchy_icons_are_root_only_and_respect_show_icons() {

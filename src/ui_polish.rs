@@ -2034,6 +2034,40 @@ pub fn slider(
     response
 }
 
+/// Compact slider inside a wrapped toolbar row. Unlike `slider`,
+/// the rail stays at the toolbar width instead of expanding to fill
+/// the panel. If the whole control (rail, value and label) does not
+/// fit in the space left on the current row, it moves whole to the
+/// next row and then shrinks its rail to that row. This prevents
+/// egui placing the rail on one row while clipping the value label
+/// beyond the panel edge.
+pub fn wrapped_toolbar_slider(
+    ui: &mut egui::Ui,
+    slider: egui::Slider<'_>,
+    text: &str,
+    value_sample: &str,
+) -> egui::Response {
+    let reserved = text_width(ui, value_sample)
+        + 24.
+        + text_width(ui, text)
+        + 2. * ui.spacing().item_spacing.x;
+    let desired = SLIDER_WIDTH + reserved;
+    // `available_width` inside a wrapped row is the full row width,
+    // not the space left after earlier controls. Measure from the
+    // cursor to the row's right edge instead; using available_width
+    // was why the rail was placed and its label clipped.
+    let remaining = (ui.max_rect().right() - ui.cursor().min.x).max(0.0);
+    if remaining < desired {
+        ui.end_row();
+    }
+    let remaining = (ui.max_rect().right() - ui.cursor().min.x).max(0.0);
+    let previous = ui.spacing().slider_width;
+    ui.spacing_mut().slider_width = (remaining - reserved).clamp(SLIDER_MIN_WIDTH, SLIDER_WIDTH);
+    let response = ui.add(slider);
+    ui.spacing_mut().slider_width = previous;
+    response
+}
+
 // ----------------------------------------------------------------- combo box
 /// Full-width combo box for sidebars and forms: the closed control
 /// spans its column instead of shrinking to the selected text.
@@ -3939,6 +3973,66 @@ mod tests {
                     "buttons stacked unnecessarily at {panel_width}pt: {rects:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn wrapped_toolbar_slider_keeps_speed_label_inside_panel() {
+        for panel_width in [320.0, 420.0, 640.0] {
+            let ctx = egui::Context::default();
+            crate::apply_atlas_theme(&ctx, 18.0);
+            let mut speed = 1.0;
+            let mut slider_rect = egui::Rect::NOTHING;
+            let mut output = None;
+            for _ in 0..3 {
+                output = Some(ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(panel_width + 200.0, 500.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::SidePanel::left("test-toolbar-slider")
+                            .exact_width(panel_width)
+                            .show(ctx, |ui| {
+                                button_group(ui, |ui| {
+                                    let _ = ui.button("Reset View");
+                                    let _ = ui.selectable_label(false, "Orbit");
+                                    let _ = ui.selectable_label(true, "First Person");
+                                    slider_rect = wrapped_toolbar_slider(
+                                        ui,
+                                        egui::Slider::new(&mut speed, 1.0..=40.0)
+                                            .text("Speed")
+                                            .suffix(" m/s"),
+                                        "Speed",
+                                        "40.0 m/s",
+                                    )
+                                    .rect;
+                                    let _ = ui.button("Keybinds");
+                                });
+                            });
+                    },
+                ));
+            }
+            assert!(
+                slider_rect.right() <= panel_width + 1.0,
+                "slider {slider_rect:?} escapes {panel_width}pt panel"
+            );
+            let output = output.unwrap();
+            let speed_text = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == "Speed" => Some(text),
+                    _ => None,
+                })
+                .expect("Speed label rendered");
+            assert!(
+                speed_text.pos.x + speed_text.galley.size().x <= panel_width + 1.0,
+                "Speed label escapes {panel_width}pt panel"
+            );
         }
     }
 

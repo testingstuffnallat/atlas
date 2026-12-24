@@ -234,10 +234,13 @@ impl View {
                 self.camera.set_first_person(first);
             }
             if first {
-                ui.add(
+                crate::ui_polish::wrapped_toolbar_slider(
+                    ui,
                     egui::Slider::new(&mut self.speed, 1.0..=40.0)
                         .text("Speed")
                         .suffix(" m/s"),
+                    "Speed",
+                    "40.0 m/s",
                 );
             }
             ui.menu_button("Keybinds", |ui| {
