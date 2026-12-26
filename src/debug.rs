@@ -100,9 +100,6 @@ pub(crate) struct Options {
     /// Prefer TechType/internal names and numeric IDs over display
     /// titles in list items and entries wherever that identity exists.
     pub(crate) prefer_ids: bool,
-    /// Show the first-import setup screen even when this game
-    /// already has imported data. Back from setup turns it off.
-    pub(crate) show_setup_screen: bool,
     /// Structured runtime log (`atlas-runtime.log`). Also set by
     /// launching with `--log`; persisted either way.
     pub(crate) runtime_log: bool,
@@ -158,7 +155,6 @@ mod tests {
         assert!(!options.encyclopedia_curve_previews);
         assert!(!options.show_only_unused_enabled);
         assert!(!options.prefer_ids);
-        assert!(!options.show_setup_screen);
         assert!(!options.runtime_log);
         assert_eq!(options.depth, crate::maps::DepthParams::default());
         assert_eq!(
@@ -215,9 +211,10 @@ mod tests {
         assert!(full.encyclopedia_curve_previews);
         assert!(full.show_only_unused_enabled);
         assert!(full.prefer_ids);
-        assert!(full.show_setup_screen);
+        // A saved show_setup_screen toggle from older builds is ignored.
         assert_eq!(full.log_path(Path::new("/atlas")), Path::new("/tmp/a.log"));
         let saved = serde_json::to_string(&full).unwrap();
+        assert!(!saved.contains("show_setup_screen"));
         assert_eq!(serde_json::from_str::<Options>(&saved).unwrap(), full);
     }
 

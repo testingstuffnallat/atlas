@@ -169,6 +169,15 @@ fn button_only_rows_use_button_group() {
     }
 }
 #[test]
+fn debug_show_setup_screen_is_a_button_not_a_checkbox() {
+    let source = include_str!("app.rs");
+    assert!(source.contains("ui.button(\"Show Setup Screen\")"));
+    assert!(!source.contains("checkbox(&mut self.debug.show_setup_screen"));
+    assert!(!source.contains("debug.show_setup_screen"));
+    assert!(source.contains("fn show_setup_from_debug(&mut self)"));
+    assert!(source.contains("self.setup_screen.back_requested = false;"));
+}
+#[test]
 fn settings_appearance_and_theme_come_first() {
     let source = include_str!("app.rs");
     let appearance = source.find("\"settings-appearance\"").unwrap();

@@ -671,7 +671,7 @@ impl DistributionApp {
         // dataset. The tab underneath is the map, so Back from
         // setup and a completed first import both land there.
         let debug = debug::Options::load(&setup::app_dir());
-        let show_setup_screen = debug.show_setup_screen || !data_ready;
+        let show_setup_screen = !data_ready;
         let map_expected =
             atlas.is_some() || background_map_load && data_ready && profile_error.is_none();
         let initial_screen = if !show_setup_screen
@@ -796,6 +796,13 @@ impl DistributionApp {
         }
         self.prune_finished_imports();
         self.show_setup_screen = true;
+    }
+    fn show_setup_from_debug(&mut self) {
+        if self.setup_screen.has_activity() {
+            self.show_setup_screen = true;
+        } else {
+            self.open_setup_screen(setup::Setup::first_import(None));
+        }
     }
     /// Bound retained import state. Running/queued jobs are never
     /// pruned. Finished jobs keep only the most recent one per game
@@ -1672,21 +1679,8 @@ impl DistributionApp {
                             .checkbox(&mut self.debug.prefer_ids, "Prefer IDs")
                             .hover_text_once("Use TechType or internal IDs and names instead of titles in list items and entries where available. Numeric IDs are shown in [brackets].")
                             .changed();
-                        if ui
-                            .checkbox(&mut self.debug.show_setup_screen, "Show Setup Screen")
-                            .hover_text_once("Show the first-import setup screen even when this game already has imported data. Back from setup turns this off.")
-                            .changed()
-                        {
-                            changed = true;
-                            if self.debug.show_setup_screen {
-                                if self.setup_screen.has_activity() {
-                                    self.show_setup_screen = true;
-                                } else {
-                                    self.open_setup_screen(setup::Setup::first_import(None));
-                                }
-                            } else {
-                                self.show_setup_screen = false;
-                            }
+                        if ui.button("Show Setup Screen").clicked() {
+                            self.show_setup_from_debug();
                         }
                         if ui
                             .checkbox(
@@ -1845,7 +1839,7 @@ impl DistributionApp {
                         }
                         if ui.button("Copy Debug Summary").clicked() {
                             ui.ctx().copy_text(format!(
-                                "Atlas {}\nGame: {}\nResource Monitor: {}\nSmaller Export Sections: {}\nEncyclopedia Curve Previews: {}\nEnable Show Only Unused: {}\nPrefer IDs: {}\nShow Setup Screen: {}\nRuntime Log: {} ({})\nExport Progress View: {}\nMap Render Debug: {}\nApp folder: {}\nMap import: {}",
+                                "Atlas {}\nGame: {}\nResource Monitor: {}\nSmaller Export Sections: {}\nEncyclopedia Curve Previews: {}\nEnable Show Only Unused: {}\nPrefer IDs: {}\nRuntime Log: {} ({})\nExport Progress View: {}\nMap Render Debug: {}\nApp folder: {}\nMap import: {}",
                                 env!("CARGO_PKG_VERSION"),
                                 game_profile::active().label(),
                                 self.debug.resource_monitor,
@@ -1853,7 +1847,6 @@ impl DistributionApp {
                                 self.debug.encyclopedia_curve_previews,
                                 self.debug.show_only_unused_enabled,
                                 self.debug.prefer_ids,
-                                self.debug.show_setup_screen,
                                 self.debug.runtime_log,
                                 log_path.display(),
                                 self.debug.export_view.label(),
@@ -2371,10 +2364,6 @@ impl eframe::App for DistributionApp {
             if self.setup_screen.back_requested {
                 self.setup_screen.back_requested = false;
                 self.show_setup_screen = false;
-                if self.debug.show_setup_screen {
-                    self.debug.show_setup_screen = false;
-                    self.debug.save(&setup::app_dir());
-                }
                 ctx.request_repaint();
             }
             // A worker may finish between the update poll and drawing its setup page.
