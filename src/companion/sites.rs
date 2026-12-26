@@ -496,7 +496,6 @@ struct ScorePart {
     label: &'static str,
     value: Option<f64>,
     weight: f64,
-    detail: String,
 }
 struct SiteScore {
     total: Option<f64>,
@@ -528,19 +527,11 @@ fn site_score(
             },
             value: Some(100. * (1. - (-units / 50.).exp())),
             weight: 40.,
-            detail: format!(
-                "{} distance-weighted expected units",
-                format_expected(units)
-            ),
         },
         ScorePart {
             label: "Solar",
             value: result.solar.map(|v| (v as f64 * 100.).clamp(0., 100.)),
             weight: 20.,
-            detail: result
-                .solar
-                .map(|v| format!("{:.0}% at depth", v * 100.))
-                .unwrap_or_else(|| "Unknown".into()),
         },
         ScorePart {
             label: "Thermal",
@@ -548,23 +539,11 @@ fn site_score(
                 .nearest_heat
                 .map(|d| 100. * (-(d as f64) / 300.).exp()),
             weight: 20.,
-            detail: result
-                .nearest_heat
-                .map(|d| format!("nearest vent {d:.0} m"))
-                .unwrap_or_else(|| "No vent in imported data".into()),
         },
         ScorePart {
             label: "Safety",
             value: attack_data_known.then(|| 100. * (-result.predator_expected / 5.).exp()),
             weight: 20.,
-            detail: if attack_data_known {
-                format!(
-                    "{} hostile fauna expected",
-                    format_expected(result.predator_expected)
-                )
-            } else {
-                "No attack data imported".into()
-            },
         },
     ];
     let known_weight: f64 = parts
@@ -1161,8 +1140,9 @@ impl Dashboard {
                     let ui = col;
                     ui.horizontal(|ui| {
                         ui.strong(&result.site.name);
-                        badge(ui, &format_expected(result.expected), ACCENT())
-                            .hover_text_once("Expected objects");
+                        let [x, y, z] = result.site.position;
+                        badge(ui, &format!("{x:.0}, {y:.0}, {z:.0}"), ACCENT())
+                            .hover_text_once("Coordinates");
                     });
                     ui.add_space(crate::ui_polish::SPACE_SM);
                     let site = result.site.name.clone();
@@ -1251,7 +1231,6 @@ impl Dashboard {
                                 &maxima,
                                 &main.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(),
                             );
-                            ui.weak("Each axis scaled to the largest compared site");
                         }
                     });
                     let score = site_score(result, attack_data_known, &wanted);
@@ -1268,7 +1247,6 @@ impl Dashboard {
                             ACCENT(),
                         )),
                         |ui| {
-                            badge(ui, "Heuristic", MUTED());
                             for part in &score.parts {
                                 value_row(
                                     ui,
@@ -1278,7 +1256,6 @@ impl Dashboard {
                                         None => "Unknown".into(),
                                     },
                                 );
-                                ui.weak(format!("Weight {:.0}, {}", part.weight, part.detail));
                             }
                         },
                     );
