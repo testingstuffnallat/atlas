@@ -323,6 +323,12 @@ def extract(context, code, output, tech_data=None):
             return number(size["x"])
         return 1.0
     day_seconds = float(period[1]) if period else None
+    # Egg hatching has its own duration factor in CreatureEgg code;
+    # do not borrow the breeding growing-period factor for it.
+    egg_period = re.search(
+        r"([\d.]+)f?\s*\*\s*daysBeforeHatching", code_text(code, "CreatureEgg")
+    )
+    egg_day_seconds = float(egg_period[1]) if egg_period else None
     for tech, record in sorted(prefabs.items()):
         scalars = as_dict(record.get("scalars"))
         eat, plant, grow = (
@@ -547,7 +553,7 @@ def extract(context, code, output, tech_data=None):
             if days is not None and days < 0:
                 days = None
             hatch_seconds = (
-                days * day_seconds if days is not None and day_seconds else None
+                days * egg_day_seconds if days is not None and egg_day_seconds else None
             )
             stats = dict(
                 hatch_days=days,
@@ -596,7 +602,9 @@ def extract(context, code, output, tech_data=None):
             for tool, damage in knife_damage.items():
                 if health and damage > 0:
                     cuts[tool] = [math.ceil(h / damage) for h in health]
-            bonus = number(entry.get("harvestFinalCutBonus"))
+            # TechData's default final-cut bonus is 0, so an entry
+            # without the field proves no bonus, not an unknown one.
+            bonus = number(entry.get("harvestFinalCutBonus", 0))
             resource(
                 "harvest",
                 "Cutting with a knife drops " + title(product) + "."

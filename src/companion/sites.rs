@@ -868,13 +868,19 @@ impl Dashboard {
                             if ui
                                 .small_button("Plan at Depth")
                                 .hover_text_once(
-                                    "Open Base Planning at this depth and daylight. Existing pieces stay put.",
+                                    "Open Base Planning at this depth. Existing pieces stay put.",
                                 )
                                 .clicked()
                             {
+                                // result.solar is the depth factor,
+                                // which Base Planning applies itself
+                                // from depth; passing it as daylight
+                                // would count depth twice. Local
+                                // light and biome sunlight are not
+                                // imported, so daylight stays as set.
                                 *action = Some(Action::PlanSite {
                                     depth: (-result.site.position[1]).max(0.),
-                                    daylight: result.solar,
+                                    daylight: None,
                                 })
                             }
                         });

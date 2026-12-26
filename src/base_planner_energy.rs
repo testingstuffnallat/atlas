@@ -34,10 +34,11 @@ fn integrity_value(rules: &Value, piece: &Piece) -> Option<f32> {
     let table = &rules["integrity"];
     if !piece.cell_type.is_empty() {
         let mut value = table["cell"].get(&piece.cell_type)?.as_f64()? as f32;
-        // The game's glass flag changes the cell contribution, not the cost of
-        // separately fitted windows, hatches or other faces.
-        if piece.extra.get("glass").and_then(Value::as_bool) == Some(true) && value < 0.0 {
-            value *= 2.0;
+        // Base.GetHullStrength subtracts the glass cell value's
+        // magnitude, doubling a negative cell and cancelling a
+        // positive one; fitted faces are counted separately.
+        if piece.extra.get("glass").and_then(Value::as_bool) == Some(true) {
+            value -= value.abs();
         }
         return Some(value);
     }

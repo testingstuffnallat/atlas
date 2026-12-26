@@ -241,6 +241,10 @@ class FieldGuideTests(unittest.TestCase):
             (code / "WaterParkCreatureData.cs").write_text(
                 "public float growingPeriod => daysToGrow * 100f;", encoding="utf-8"
             )
+            (code / "CreatureEgg.cs").write_text(
+                "float GetHatchDuration() { return 90f * daysBeforeHatching; }",
+                encoding="utf-8",
+            )
             (code / "Stalker.cs").write_text(
                 "void OnShinyPickedUp(){ if(Random.value < hardness && Random.value < 0.5f) LoseTooth(); HardnessMixin.GetHardness(x); }",
                 encoding="utf-8",
@@ -282,7 +286,7 @@ class FieldGuideTests(unittest.TestCase):
             by = {(r["tech"], r["category"]): r for r in result["resources"]}
             self.assertEqual(by[("StalkerTooth", "creature-produced")]["inputs"][0]["hardness"], 0.5)
             self.assertEqual(by[("ShaleChunk", "creature-produced")]["statistics"]["chunk_yields"], ["Plant", "Seed"])
-            self.assertEqual(by[("Egg", "hatching")]["statistics"]["hatch_seconds"], 200)
+            self.assertEqual(by[("Egg", "hatching")]["statistics"]["hatch_seconds"], 180)
             self.assertEqual(by[("Fish", "hatching")]["inputs"][0]["tech"], "Egg")
             harvest = by[("Plant", "harvest")]
             self.assertEqual(harvest["statistics"]["knife_damage"], 20)

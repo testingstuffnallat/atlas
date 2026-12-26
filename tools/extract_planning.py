@@ -261,9 +261,9 @@ def extract(evidence, dump, language, output, context=None, tech_data=None):
                 r"TechType\.(\w+),\s*([-\d.]+)f", table[0] if table else ""
             )
         }
-    # Fuel item sizes from TechData: absent itemSize is the 1x1
-    # default, as TechData only records non-default properties. A
-    # fuel with no TechData entry, or conflicting entries, stays
+    # Fuel item sizes from TechData: TechData.GetItemSize returns
+    # its 1x1 default both when an entry carries no itemSize and
+    # when the tech has no entry at all. Conflicting entries stay
     # unknown rather than assumed.
     fuel_item_sizes = {}
     if tech_data is not None and Path(tech_data).is_file():
@@ -284,8 +284,11 @@ def extract(evidence, dump, language, output, context=None, tech_data=None):
                 by_tech[tech] = entry
         for table in fuels.values():
             for tech in table:
+                if tech in conflicting:
+                    continue
                 entry = by_tech.get(tech)
                 if entry is None:
+                    fuel_item_sizes[tech] = [1, 1]
                     continue
                 size = entry.get("itemSize")
                 if isinstance(size, dict):

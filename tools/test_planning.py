@@ -23,7 +23,7 @@ class PlanningExtractionTests(unittest.TestCase):
                 encoding="utf-8",
             )
             (evidence / "BaseBioReactor.cs").write_text(
-                "Dictionary<TechType, float> charge = new() { { TechType.Fuel, 123f } };\npublic const float powerPerSecond = 2f;",
+                "Dictionary<TechType, float> charge = new() { { TechType.Fuel, 123f }, { TechType.Ore, 10f } };\npublic const float powerPerSecond = 2f;",
                 encoding="utf-8",
             )
             (evidence / "DayNightCycle.cs").write_text(
@@ -121,7 +121,7 @@ class PlanningExtractionTests(unittest.TestCase):
             self.assertNotIn("TwinA", result["blueprints"])
             self.assertNotIn("TwinB", result["blueprints"])
             self.assertEqual(result["fuels"]["bioreactor"]["Fuel"], 123)
-            self.assertEqual(result["fuel_item_sizes"], {"Fuel": [2, 2]})
+            self.assertEqual(result["fuel_item_sizes"], {"Fuel": [2, 2], "Ore": [1, 1]})
             self.assertIsNone(result["day"]["sunrise"])
             self.assertEqual(result["temperature"]["biomes"], {})
             self.assertEqual(

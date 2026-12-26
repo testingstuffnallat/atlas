@@ -767,31 +767,36 @@ code.
     generation, and runtime divides loaded fuel energy (plus initial
     stored power where shown) by that drain. Fuel use pausing at a
     full storage cap is not timed.
-  - Reactor slot count, fuel item size and whether a fuel is
-    renewable are not imported. The fuel ranking is therefore energy
-    per item, which is per slot only if one item fills one slot, the
-    user enters how many items are loaded, and renewable is a user
-    tick box shown as unknown until ticked.
+  - Reactor fuel storage is imported from reactor code: a grid
+    reactor's `ItemsContainer` dimensions (fuel fit is whole items
+    tiled without rotation, matching `ItemsContainer` fixed item
+    dimensions) or an equipment reactor's named slot count (one
+    fuel item per slot whatever its inventory size, so per item is
+    per slot). Fuel item sizes come from TechData, with the game's
+    1×1 default where TechData carries no size. Whether a fuel is
+    renewable is not imported: the user enters how many items are
+    loaded, and renewable is a user tick box shown as unknown until
+    ticked.
   - One Thermal temperature and one Solar depth apply to every
     counted unit in the planner; per-plant temperatures stay on the
-    Thermal Plant tab. Both thermal sliders use the Base Planning
-    0–200 °C range.
+    Thermal Plant tab. Thermal sliders use 0–100 °C, the imported
+    generation range's top end in the checked game.
   - Charger load assumes a full set of partly discharged standard
     batteries or cells, and Moonpool/Recharge Platform load needs a
     vehicle battery capacity, imported standard or user-entered,
     matching Base Planning.
-- Why: the imported tables carry rates, capacities and day timing
-  but not local light, reactor inventories or fuel renewability, so
+- Why: the imported tables carry rates, capacities, day timing and
+  reactor fuel storage but not local light or fuel renewability, so
   those parts are either modelled with the stated shape or left
   unknown rather than filled in from outside knowledge.
-- Evidence: field audit of `tools/extract_planning.py` and
-  `tools/base_planner_rules.py` against `src/planning.rs` and
-  `src/base_planner_energy.rs`, 25 December 2026. The extractors
-  publish no slot count, item size or renewable flag for reactor
-  fuel, and reactor capacity is nullable.
-- Remove by: importing reactor inventory layout, fuel renewability
-  and a local-light/daylight curve from the game data, then ranking
-  per real slot and simulating fuel depletion inside the day cycle.
+- Evidence: decompiled `BaseBioReactor` (code-built
+  `ItemsContainer` grid), `BaseNuclearReactor` (named equipment
+  slots), `TechData.GetItemSize` (1×1 default) and
+  `DayNightCycle`/`DayNightLight` (local light is a serialized
+  light curve, not the sine profile), checked 26 December 2026.
+- Remove by: importing fuel renewability and the serialized
+  local-light/daylight curves from the game data, then simulating
+  fuel depletion inside the day cycle.
 
 ## Base site score heuristic
 

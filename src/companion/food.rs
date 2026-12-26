@@ -989,6 +989,11 @@ impl Dashboard {
                 }
                 if crop.fruit_interval.is_none() {
                     ui.weak("One harvest counted; regrowth is not assumed.");
+                } else {
+                    // FruitPlant regrows one fruit per interval up
+                    // to its capacity; the projection only holds
+                    // if ripe fruit is picked promptly.
+                    ui.weak("Heuristic – Prompt Harvest");
                 }
                 if effective.is_empty() || product.is_none() {
                     incomplete = true;

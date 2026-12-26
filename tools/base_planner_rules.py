@@ -137,6 +137,18 @@ def extract_rules(evidence_dir, prefab_data, built_components=None, base_source=
     temperatures = re.search(
         r"InverseLerp\(([-\d.]+)f,\s*([-\d.]+)f,\s*temperature\)", thermal
     )
+    # Reactor fuel storage is code, not a serialized StorageContainer:
+    # the bioreactor builds an ItemsContainer grid in its container
+    # getter, and the nuclear reactor unlocks named Equipment slots
+    # (one fuel item per slot, whatever its inventory size). Prefab
+    # StorageContainer scalars are only a fallback for a game whose
+    # reactor code does not carry the grid.
+    bio_grid = re.search(
+        r"new ItemsContainer\(\s*(\d+)\s*,\s*(\d+)\s*,", code("BaseBioReactor")
+    )
+    nuclear_slots = re.search(
+        r"slotIDs\s*=\s*new string\[(\d+)\]", code("BaseNuclearReactor")
+    )
     energy = {
         "solar": {
             "rate": numeric(multiplier[1]) if multiplier else None,
@@ -157,16 +169,25 @@ def extract_rules(evidence_dir, prefab_data, built_components=None, base_source=
         "bioreactor": {
             "rate": constant(code("BaseBioReactor"), "powerPerSecond"),
             "capacity": scalar("BaseBioReactor", "PowerSource", "maxPower"),
-            "storage_width": scalar("BaseBioReactor", "StorageContainer", "width"),
-            "storage_height": scalar("BaseBioReactor", "StorageContainer", "height"),
-            "source": "BaseBioReactor.Update; actual built module PowerSource",
+            "storage_width": int(bio_grid[1])
+            if bio_grid
+            else scalar("BaseBioReactor", "StorageContainer", "width"),
+            "storage_height": int(bio_grid[2])
+            if bio_grid
+            else scalar("BaseBioReactor", "StorageContainer", "height"),
+            "source": "BaseBioReactor.Update/container; actual built module PowerSource",
         },
         "nuclear": {
             "rate": constant(code("BaseNuclearReactor"), "powerPerSecond"),
             "capacity": scalar("BaseNuclearReactor", "PowerSource", "maxPower"),
-            "storage_width": scalar("BaseNuclearReactor", "StorageContainer", "width"),
-            "storage_height": scalar("BaseNuclearReactor", "StorageContainer", "height"),
-            "source": "BaseNuclearReactor.Update; actual built module PowerSource",
+            "storage_width": None
+            if nuclear_slots
+            else scalar("BaseNuclearReactor", "StorageContainer", "width"),
+            "storage_height": None
+            if nuclear_slots
+            else scalar("BaseNuclearReactor", "StorageContainer", "height"),
+            "equipment_slots": int(nuclear_slots[1]) if nuclear_slots else None,
+            "source": "BaseNuclearReactor.Update/equipment slots; actual built module PowerSource",
         },
         "filtration": {
             "rate": constant(code("FiltrationMachine"), "powerPerSecond"),
@@ -374,8 +395,11 @@ def apply_rules(
             else rules["integrity"]["face"].get(face)
         )
         if value is not None:
-            piece["integrity"] = value * (
-                2 if piece.get("glass") and cell and value < 0 else 1
+            # Base.GetHullStrength: glass subtracts the cell value's
+            # magnitude (num -= Abs(num)), doubling a negative cell
+            # and cancelling a positive one.
+            piece["integrity"] = (
+                value - abs(value) if piece.get("glass") and cell else value
             )
             piece["integrity_known"] = True
         else:

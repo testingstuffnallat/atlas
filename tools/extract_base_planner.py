@@ -2380,6 +2380,11 @@ def _extract(args):
             allowed = ["Room", "LargeRoom", "Corridor"]
         if face_name == "FiltrationMachine":
             allowed = ["Room", "LargeRoom"]
+        # Serialized corridor-ghost flag; the tech-name check is only
+        # a fallback for imports whose scalar capture did not carry it.
+        glass_flag = (
+            doc.get("scalars", {}).get("BaseAddCorridorGhost", {}).get("isGlass")
+        )
         piece = dict(
             **opening_meshes,
             wall_replacement=(tech == "BasePlanter" and main in model_paths),
@@ -2416,7 +2421,7 @@ def _extract(args):
             cell_type=cell,
             kind=kind,
             occupancy=occupancy,
-            glass="Glass" in tech,
+            glass=glass_flag if isinstance(glass_flag, bool) else "Glass" in tech,
             face_type=face_name,
             allowed_on=allowed,
             collision_bounds=bounds_from_document(doc),

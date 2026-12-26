@@ -2006,11 +2006,21 @@ impl Tools {
                     crate::ui_polish::bounded_list_scroll(ui, "fuel-catalog", None, |ui| {
                         if let Some(fuels) = fuels {
                             let mut items: Vec<_> = fuels.iter().collect();
+                            // Equipment-slot reactors hold one item
+                            // per slot, so per item is per slot.
+                            let equipment =
+                                data.generator_rules["energy"][&self.fuel_kind]["equipment_slots"]
+                                    .as_f64()
+                                    .is_some_and(|slots| slots >= 1.);
                             let slots = |tech: &str| {
-                                data.fuel_item_sizes
-                                    .get(tech)
-                                    .filter(|size| size[0] > 0 && size[1] > 0)
-                                    .map(|size| f64::from(size[0]) * f64::from(size[1]))
+                                if equipment {
+                                    Some(1.)
+                                } else {
+                                    data.fuel_item_sizes
+                                        .get(tech)
+                                        .filter(|size| size[0] > 0 && size[1] > 0)
+                                        .map(|size| f64::from(size[0]) * f64::from(size[1]))
+                                }
                             };
                             let per_slot = !items.is_empty()
                                 && items.iter().all(|(tech, _)| slots(tech).is_some());
@@ -2416,7 +2426,7 @@ impl Tools {
                 ui.end_row();
             }
         });
-        ui.weak("Estimate");
+        ui.weak("Heuristic");
     }
     /// Prefilled Load Planner inputs. These are an example, not
     /// read from a save or base plan, and the planner labels them
@@ -2763,12 +2773,25 @@ impl Tools {
                 .filter(|size| size[0] > 0 && size[1] > 0)
                 .map(|size| f64::from(size[0]) * f64::from(size[1]))
         };
-        let ranking_per_slot =
-            !ranking.is_empty() && ranking.iter().all(|(tech, _)| fuel_slots(tech).is_some());
+        // Equipment-slot reactors hold one fuel item per slot
+        // whatever its inventory size, so per item is per slot.
+        let equipment_slots = num(fuel_kind, "equipment_slots")
+            .filter(|slots| *slots >= 1. && slots.fract() == 0.)
+            .map(|slots| slots as u32);
+        let ranking_per_slot = !ranking.is_empty()
+            && (equipment_slots.is_some()
+                || ranking.iter().all(|(tech, _)| fuel_slots(tech).is_some()));
+        let slot_area = |tech: &str| {
+            if equipment_slots.is_some() {
+                Some(1.)
+            } else {
+                fuel_slots(tech)
+            }
+        };
         ranking.sort_by(|a, b| {
             let key = |entry: &(&String, &f64)| {
                 if ranking_per_slot {
-                    entry.1 / fuel_slots(entry.0).unwrap_or(1.)
+                    entry.1 / slot_area(entry.0).unwrap_or(1.)
                 } else {
                     *entry.1
                 }
@@ -2789,8 +2812,9 @@ impl Tools {
             .get(&self.planner_fuel)
             .copied()
             .filter(|size| size[0] > 0 && size[1] > 0);
-        let fuel_items_fit_each = match (reactor_slots, selected_fuel_size) {
-            (Some((width, height)), Some(size)) => {
+        let fuel_items_fit_each = match (equipment_slots, reactor_slots, selected_fuel_size) {
+            (Some(slots), _, _) => Some(slots),
+            (None, Some((width, height)), Some(size)) => {
                 Some((width / size[0]) * (height / size[1]))
             }
             _ => None,
@@ -2865,6 +2889,7 @@ impl Tools {
                 if self.planner_is_example() {
                     ui.weak("Example");
                 }
+                ui.weak("Heuristic");
                 if ui.button("Clear").clicked() {
                     self.planner_clear();
                 }
@@ -3257,11 +3282,13 @@ impl Tools {
                     ),
                     (
                         "Reactor Slots Each".into(),
-                        reactor_slots
-                            .map(|(width, height)| {
+                        match (equipment_slots, reactor_slots) {
+                            (Some(slots), _) => slots.to_string(),
+                            (None, Some((width, height))) => {
                                 format!("{} × {} – {}", width, height, width * height)
-                            })
-                            .unwrap_or_else(|| "Unknown – Reimport".into()),
+                            }
+                            (None, None) => "Unknown – Reimport".into(),
+                        },
                     ),
                     (
                         "Fuel Items Fit Each".into(),
@@ -3363,7 +3390,7 @@ impl Tools {
                         },
                         None => "Unknown".into(),
                     };
-                    let slots = fuel_slots(tech);
+                    let slots = slot_area(tech);
                     let hover = match slots {
                         Some(slots) => format!(
                             "{}\n{} per item, {} per slot\nOne item covers the net drain for {}",
@@ -4284,7 +4311,7 @@ impl PowerSimulation {
                 "Game days",
                 "10",
             );
-            ui.weak("Estimate");
+            ui.weak("Heuristic");
             for (name, dark, light) in networks {
                 ui.strong(name);
                 let result = forecast(

@@ -24,9 +24,13 @@ class BaseRuleExtractionTests(unittest.TestCase):
             )
             (evidence / "BaseBioReactor.cs").write_text(
                 "private const float powerPerSecond = 9f / 3f;"
+                " _container = new ItemsContainer(4, 4, root, label, null);"
             )
-            base = """enum CellType : byte { Empty, Room } enum FaceType : byte { None, Window }
-            float[] CellHullStrength = new float[2] {0f, -2f};
+            (evidence / "BaseNuclearReactor.cs").write_text(
+                'private static string[] slotIDs = new string[4] { "A", "B", "C", "D" };'
+            )
+            base = """enum CellType : byte { Empty, Room, Foundation } enum FaceType : byte { None, Window }
+            float[] CellHullStrength = new float[3] {0f, -2f, 3f};
             float[] FaceHullStrength = new float[2] {0f, -3f};
             float x = Mathf.Max(1f, 1f + (num - 10f) / 20f) * str;"""
             prefabs = {
@@ -49,11 +53,13 @@ class BaseRuleExtractionTests(unittest.TestCase):
             pieces = [
                 {"tech": "Room", "cell_type": "Room", "glass": True},
                 {"tech": "Window", "face_type": 1},
+                {"tech": "GlassFoundation", "cell_type": "Foundation", "glass": True},
                 {"tech": "SolarPanel"},
             ]
             rules = apply_rules(pieces, base, prefabs, evidence)
             self.assertEqual(pieces[0]["integrity"], -4)
             self.assertEqual(pieces[1]["integrity"], -3)
+            self.assertEqual(pieces[2]["integrity"], 0)
             self.assertEqual(rules["energy"]["solar"]["rate"], 6)
             self.assertEqual(rules["energy"]["solar"]["max_depth"], 123)
             self.assertIsNone(rules["energy"]["bioreactor"]["capacity"])
@@ -76,6 +82,7 @@ class BaseRuleExtractionTests(unittest.TestCase):
             self.assertEqual(rules["energy"]["bioreactor"]["storage_width"], 4)
             self.assertEqual(rules["energy"]["bioreactor"]["storage_height"], 4)
             self.assertIsNone(rules["energy"]["nuclear"]["storage_width"])
+            self.assertEqual(rules["energy"]["nuclear"]["equipment_slots"], 4)
 
     def test_below_zero_docking_uses_dockable_and_room_loads_are_code_gated(self):
         with tempfile.TemporaryDirectory() as d:
