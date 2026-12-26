@@ -55,6 +55,8 @@ enum SiteCategory {
     PassiveFauna,
     HostileFauna,
     Leviathans,
+    Eggs,
+    TimeCapsules,
     Fragments,
     Databoxes,
     Wrecks,
@@ -63,7 +65,7 @@ enum SiteCategory {
     Other,
 }
 impl SiteCategory {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 15] = [
         Self::Outcrops,
         Self::Materials,
         Self::Deposits,
@@ -71,6 +73,8 @@ impl SiteCategory {
         Self::PassiveFauna,
         Self::HostileFauna,
         Self::Leviathans,
+        Self::Eggs,
+        Self::TimeCapsules,
         Self::Fragments,
         Self::Databoxes,
         Self::Wrecks,
@@ -87,6 +91,8 @@ impl SiteCategory {
             Self::PassiveFauna => "Passive Fauna",
             Self::HostileFauna => "Hostile Fauna",
             Self::Leviathans => "Leviathans",
+            Self::Eggs => "Eggs",
+            Self::TimeCapsules => "Time Capsules",
             Self::Fragments => "Fragments",
             Self::Databoxes => "Databoxes",
             Self::Wrecks => "Wrecks",
@@ -177,6 +183,8 @@ fn classify(
         Kind::Fragment if fragment_blueprint || (!fragment_evidence && !tech.is_empty()) => {
             Some(SiteCategory::Fragments)
         }
+        Kind::Eggs => Some(SiteCategory::Eggs),
+        Kind::TimeCapsule => Some(SiteCategory::TimeCapsules),
         Kind::DataBox => Some(SiteCategory::Databoxes),
         Kind::Wreck | Kind::LargeWreck => Some(SiteCategory::Wrecks),
         Kind::Lifepod => Some(SiteCategory::Lifepods),
@@ -1393,10 +1401,8 @@ impl Dashboard {
                             }
                         },
                     );
-                    // Every category is its own collapsible card:
-                    // main categories default open, secondary ones
-                    // (Fragments, Databoxes, Wrecks, Lifepods, Flora,
-                    // Other) default collapsed. No outer Other card.
+                    // Every category is its own collapsible card,
+                    // all expanded by default. No outer Other card.
                     for category in &result.categories {
                         self.category_card(
                             ui,
@@ -1544,7 +1550,7 @@ fn filter_material_catalogue(
 
 /// Section filter choices under Wanted Materials: All plus each
 /// card section, in card order.
-const SITE_SECTIONS: [&str; 18] = [
+const SITE_SECTIONS: [&str; 20] = [
     "All",
     "Overview",
     "Site Score",
@@ -1557,6 +1563,8 @@ const SITE_SECTIONS: [&str; 18] = [
     "Passive Fauna",
     "Hostile Fauna",
     "Leviathans",
+    "Eggs",
+    "Time Capsules",
     "Fragments",
     "Databoxes",
     "Wrecks",
@@ -1887,7 +1895,7 @@ impl Dashboard {
             ui,
             site_name,
             &category.label,
-            category.main,
+            true,
             Some((
                 format_expected(category.total),
                 if category.main { ACCENT() } else { MUTED() },
@@ -2427,7 +2435,7 @@ mod tests {
             vec![("Biome".into(), None, None, None, None)],
         );
         let row = &result.results[0];
-        assert_eq!(row.categories[12].total, 1.);
+        assert_eq!(row.categories[14].total, 1.);
         assert_eq!(row.nearest_wreck, Some(50.));
     }
 
@@ -2483,7 +2491,7 @@ mod tests {
             BTreeMap::new(),
             vec![("Biome".into(), None, None, None, None)],
         );
-        let flora = &result.results[0].categories[11];
+        let flora = &result.results[0].categories[13];
         assert!((flora.total - 10.).abs() < 0.001, "{}", flora.total);
         assert!((flora.items[0].2 - 10.).abs() < 0.001);
         assert_eq!(SiteCategory::Outcrops.label(), "Outcrops");
@@ -2590,6 +2598,32 @@ mod tests {
                 category.label()
             );
         }
+        assert_eq!(
+            classify(
+                Kind::Eggs,
+                "PeeperEgg",
+                false,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            Some(SiteCategory::Eggs)
+        );
+        assert_eq!(
+            classify(
+                Kind::TimeCapsule,
+                "TimeCapsule",
+                false,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            Some(SiteCategory::TimeCapsules)
+        );
     }
     #[test]
     fn deposit_rows_show_material_name_only() {
