@@ -4,6 +4,7 @@
 use crate::ui_polish::{
     BAR_HEIGHT, BAR_RADIUS, STATUS_BAR_FRACTION, STATUS_BAR_MIN_WIDTH, STATUS_BAR_WIDTH, TEXT_PAD,
 };
+use crate::ui_polish::HoverTextOnce as _;
 use eframe::egui;
 pub fn row(
     ui: &mut egui::Ui,
@@ -52,7 +53,7 @@ pub fn row(
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             ui.add(egui::Label::new(status).truncate().halign(egui::Align::Min))
-                                .on_hover_text(status);
+                                .hover_text_once(status);
                         },
                     );
                     let status_text = if progress.is_finite() {

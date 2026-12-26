@@ -229,7 +229,7 @@ def run():
                 pos = w.point(obj, template["local"], objects, cache=transforms)
                 name = Path(template["prefab"]).stem.replace("_", " ")
                 if template["kind"] == "DataBox":
-                    name = "Data box · " + template["properties"].get("Blueprint", name)
+                    name = "Data Box – " + template["properties"].get("Blueprint", name)
                 sites.append(
                     dict(
                         id=f"{obj['id']}:{template['placeholder']}",

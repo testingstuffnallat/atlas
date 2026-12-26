@@ -186,7 +186,7 @@ def build(meta, info):
             continue
         for e in es:
             index = signatures.index(signature(e, info)) + 1
-            entries[e["id"]]["name"] = f"{name} · Variant {index}"
+            entries[e["id"]]["name"] = f"{name}, Variant {index}"
     report = {
         "types": len(entries),
         "categories": dict(collections.Counter(e["kind"] for e in entries.values())),

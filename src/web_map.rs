@@ -261,7 +261,7 @@ fn sites_json(
         }
         trimmed.push(serde_json::json!({
             "id": site.id,
-            "name": site.name,
+            "name": crate::overlays::site_display_name(&site.name),
             "kind": site.kind,
             "position_xyz": site.position_xyz,
             "prefab": site.prefab,

@@ -1,5 +1,6 @@
 //! Application coordination, navigation, imports and preferences.
 use super::*;
+use crate::ui_polish::HoverTextOnce as _;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// The selected top-level view. Keep screen state in its owning module when switching tabs.
 pub(crate) enum AppScreen {
@@ -51,7 +52,7 @@ fn failed_section_gate(ctx: &egui::Context, feature: &str, title: &str) -> Optio
     let mut import = false;
     egui::CentralPanel::default().show(ctx, |ui| {
         crate::ui_polish::heading(ui, &format!("{title} – Failed Import"));
-        ui.label("The last import of this section did not finish, so any older or partial data is not shown as available. Import it again to use this section.");
+        ui.label("Failed Import – import again to use this section.");
         import = ui.button("Import").clicked();
     });
     Some(import)
@@ -1011,7 +1012,7 @@ impl DistributionApp {
                     |ui| {
                         if ui
                             .button(if row.running { "Cancel" } else { "Close" })
-                            .on_hover_text(format!(
+                            .hover_text_once(format!(
                                 "{} {} import",
                                 if row.running { "Cancel" } else { "Close" },
                                 row.game.label()
@@ -1455,13 +1456,13 @@ impl DistributionApp {
                             apply_theme(ctx, self.text_size, self.theme_name, self.theme_dark);
                             self.save_preferences();
                         }
-                        if ui.checkbox(&mut self.wrap_list_entries, "Wrap List Entry Text").on_hover_text("Wrap long list entries onto more lines instead of truncating them. Taller entries help; see List Entry Size.").changed() {
+                        if ui.checkbox(&mut self.wrap_list_entries, "Wrap List Entry Text").hover_text_once("Wrap long list entries onto more lines instead of truncating them. Taller entries help; see List Entry Size.").changed() {
                             crate::ui_polish::set_list_entry_options(self.wrap_list_entries, self.list_entry_scale);
                             self.save_preferences();
                         }
                         if ui
                             .checkbox(&mut self.show_temperature, "Show Temperature in Map")
-                            .on_hover_text("Show the Temperature section under the map options. Turning this off also turns the temperature overlay off.")
+                            .hover_text_once("Show the Temperature section under the map options. Turning this off also turns the temperature overlay off.")
                             .changed()
                             && !self.show_temperature
                             && let Some(atlas) = &mut self.atlas
@@ -1562,7 +1563,7 @@ impl DistributionApp {
                         );
                         if ui
                             .checkbox(&mut self.unfinished.mesh_depth, "Enable Mesh Depth")
-                            .on_hover_text("Show Mesh Depth in Map Options and Import Data. Surface depth is shaded from an imported mesh sidecar instead of the height grid.")
+                            .hover_text_once("Show Mesh Depth in Map Options and Import Data. Surface depth is shaded from an imported mesh sidecar instead of the height grid.")
                             .changed()
                             && !self.unfinished.mesh_depth
                         {
@@ -1577,7 +1578,7 @@ impl DistributionApp {
                         }
                         if ui
                             .checkbox(&mut self.unfinished.biome_mesh, "Enable Biome Mesh")
-                            .on_hover_text("Show Biome Mesh in Map Options. Surface biome fill, borders, highlights and picking use reconstructed biome polygons instead of the raster. No reimport needed.")
+                            .hover_text_once("Show Biome Mesh in Map Options. Surface biome fill, borders, highlights and picking use reconstructed biome polygons instead of the raster. No reimport needed.")
                             .changed()
                             && !self.unfinished.biome_mesh
                         {
@@ -1628,14 +1629,14 @@ impl DistributionApp {
                         if !self.ai_control.enabled {
                             allow
                                 .clone()
-                                .on_disabled_hover_text("Enable local AI control first.");
+                                .disabled_hover_text_once("Enable local AI control first.");
                         }
                         changed |= allow.changed();
                         if changed {
                             self.ai_control.save();
                         }
                         ui.label(&self.ai_control_status);
-                        ui.weak("MCP connects to this window only. Start the MCP client with the Atlas executable and --mcp. Disabling AI control disconnects clients.");
+                        ui.weak("Client: Atlas --mcp");
                         if ui.button("Copy MCP Configuration").clicked()
                             && let Ok(exe) = std::env::current_exe()
                         {
@@ -1654,26 +1655,26 @@ impl DistributionApp {
                         let mut changed = false;
                         changed |= ui
                             .checkbox(&mut self.debug.resource_monitor, "Resource Monitor")
-                            .on_hover_text("Floating window with CPU, memory, GPU and disk usage.")
+                            .hover_text_once("Floating window with CPU, memory, GPU and disk usage.")
                             .changed();
                         changed |= ui
                             .checkbox(&mut self.debug.small_export_sections, "Smaller Export Sections")
-                            .on_hover_text("Render PNG exports in smaller sections so completed parts appear in the export preview sooner. Overlapping terrain meshes are rendered more often, so the export can take longer overall.")
+                            .hover_text_once("Render PNG exports in smaller sections so completed parts appear in the export preview sooner. Overlapping terrain meshes are rendered more often, so the export can take longer overall.")
                             .changed();
                         changed |= ui
                             .checkbox(
                                 &mut self.debug.encyclopedia_curve_previews,
                                 "Encyclopedia Curve Previews",
                             )
-                            .on_hover_text("Show debug graphs for serialized animation curves in PDA and Game Reference details.")
+                            .hover_text_once("Show debug graphs for serialized animation curves in PDA and Game Reference details.")
                             .changed();
                         changed |= ui
                             .checkbox(&mut self.debug.prefer_ids, "Prefer IDs")
-                            .on_hover_text("Use TechType or internal IDs and names instead of titles in list items and entries where available. Numeric IDs are shown in [brackets].")
+                            .hover_text_once("Use TechType or internal IDs and names instead of titles in list items and entries where available. Numeric IDs are shown in [brackets].")
                             .changed();
                         if ui
                             .checkbox(&mut self.debug.show_setup_screen, "Show Setup Screen")
-                            .on_hover_text("Show the first-import setup screen even when this game already has imported data. Back from setup turns this off.")
+                            .hover_text_once("Show the first-import setup screen even when this game already has imported data. Back from setup turns this off.")
                             .changed()
                         {
                             changed = true;
@@ -1692,7 +1693,7 @@ impl DistributionApp {
                                 &mut self.debug.show_only_unused_enabled,
                                 "Enable Show Only Unused",
                             )
-                            .on_hover_text("Show a Show Only Unused filter in Encyclopedia, Crafting, Events and Blueprints. Turning this off clears any active only-unused filter.")
+                            .hover_text_once("Show a Show Only Unused filter in Encyclopedia, Crafting, Events and Blueprints. Turning this off clears any active only-unused filter.")
                             .changed()
                         {
                             changed = true;
@@ -1713,7 +1714,7 @@ impl DistributionApp {
                         ui.horizontal_wrapped(|ui| {
                             if ui
                                 .checkbox(&mut self.debug.runtime_log, "Runtime Log")
-                                .on_hover_text("Write structured diagnostics to atlas-runtime.log. Launching with --log turns this on and keeps it on for later launches.")
+                                .hover_text_once("Write structured diagnostics to atlas-runtime.log. Launching with --log turns this on and keeps it on for later launches.")
                                 .changed()
                             {
                                 changed = true;
@@ -1769,7 +1770,7 @@ impl DistributionApp {
                         }
                         crate::ui_polish::button_group(ui, |ui| {
                             ui.label("Export Progress View")
-                                .on_hover_text("Minimal shows the current section over the live preview. Full also renders the preview at higher resolution with the section grid and coordinates; the resolution is decided when an export is queued.");
+                                .hover_text_once("Minimal shows the current section over the live preview. Full also renders the preview at higher resolution with the section grid and coordinates; the resolution is decided when an export is queued.");
                             for mode in [
                                 debug::ExportPreviewDebug::Off,
                                 debug::ExportPreviewDebug::Minimal,
@@ -1794,7 +1795,7 @@ impl DistributionApp {
                         });
                         crate::ui_polish::button_group(ui, |ui| {
                             ui.label("Web Map")
-                                .on_hover_text("Serve the 2D map in your browser from the imported map data, on this computer only. No terrain textures, object models or save data.");
+                                .hover_text_once("Serve the 2D map in your browser from the imported map data, on this computer only. No terrain textures, object models or save data.");
                             // A dead accept loop must not leave a live-looking URL behind.
                             let web_map_failure =
                                 self.web_map.as_ref().and_then(|server| server.failure());

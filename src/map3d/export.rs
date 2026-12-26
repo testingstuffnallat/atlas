@@ -1632,7 +1632,7 @@ impl Viewer {
                         ui.checkbox(&mut self.export_options.depth, "Depth Map");
                         if atlas.mesh_depth_enabled
                             && ui.checkbox(&mut self.export_options.mesh_depth, "Mesh Depth")
-                                .on_hover_text("Shade surface depth from the Mesh Depth sidecar with the frozen depth settings. Surface only; Terrain Textures cannot combine with it.")
+                                .hover_text_once("Shade surface depth from the Mesh Depth sidecar with the frozen depth settings. Surface only; Terrain Textures cannot combine with it.")
                                 .changed()
                             && self.export_options.mesh_depth
                         {
@@ -1644,7 +1644,7 @@ impl Viewer {
                             self.export_options.mesh_depth = false;
                         }
                         ui.checkbox(&mut self.export_options.trim_map_edge, "Trim Map Edge")
-                            .on_hover_text("Cut off terrain texture and mesh outside the world, crater or void edge.");
+                            .hover_text_once("Cut off terrain texture and mesh outside the world, crater or void edge.");
                         if atlas.meta.capabilities().floating_island {
                             ui.checkbox(&mut self.export_options.floating_island, "Render Floating Island");
                         }
@@ -1670,7 +1670,7 @@ impl Viewer {
                     }
                     ui.horizontal_wrapped(|ui| {
                         ui.checkbox(&mut self.export_options.grid, "Gridlines (100 m)")
-                            .on_hover_text("Fixed 100 m lines in the exported image, whatever spacing the map Grid is showing.");
+                            .hover_text_once("Fixed 100 m lines in the exported image, whatever spacing the map Grid is showing.");
                         ui.checkbox(&mut self.export_options.subgrid, "Sub-Gridlines (20 m)");
                         ui.checkbox(&mut self.export_options.borders, "Biome Borders");
                         if atlas.meta.capabilities().aurora {
@@ -1722,7 +1722,7 @@ impl Viewer {
                                         &mut self.export_options.model,
                                         "Aurora Model Textures",
                                     )
-                                    .on_hover_text("Otherwise translucent fill.");
+                                    .hover_text_once("Otherwise translucent fill.");
                                 }
                                 ui.checkbox(&mut self.export_options.wrecks, "Wrecks");
                                 ui.checkbox(&mut self.export_options.lifepods, "Lifepods");
@@ -1747,7 +1747,7 @@ impl Viewer {
                             }
                         });
                     }
-                    ui.checkbox(&mut self.export_options.fast_png, "Fast PNG Compression").on_hover_text("Faster lossless encoding, with larger files. Disable for smaller PNG files.");
+                    ui.checkbox(&mut self.export_options.fast_png, "Fast PNG Compression").hover_text_once("Faster lossless encoding, with larger files. Disable for smaller PNG files.");
                     crate::ui_polish::labelled_combo_box(
                         ui,
                         "Sampling Scale",

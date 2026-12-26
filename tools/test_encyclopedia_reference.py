@@ -143,11 +143,11 @@ class ReferenceTests(unittest.TestCase):
             )
             self.assertNotIn("Health", result["by_entity"]["spawner-id"])
             self.assertEqual(
-                result["by_entity"]["spawner-id"]["Warper actor · LiveMixin · Health"],
+                result["by_entity"]["spawner-id"]["Warper actor, LiveMixin, Health"],
                 "123",
             )
             self.assertEqual(
-                result["by_tech"]["WarperSpawner"]["Spawner · Warp pause"], "9"
+                result["by_tech"]["WarperSpawner"]["Spawner, Warp pause"], "9"
             )
 
     def test_duplicate_catalog_entries_union_dependencies(self):

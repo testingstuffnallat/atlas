@@ -1,6 +1,7 @@
 //! Inventory icons shared by food and renewal cards. Dataset revisions invalidate
 //! the bounded texture cache so a replacement import retries missing files.
 use super::*;
+use crate::ui_polish::HoverTextOnce as _;
 pub(super) fn path<'a>(data: &'a Knowledge, tech: &str) -> Option<&'a str> {
     let direct = |tech: &str| {
         data.icons
@@ -120,7 +121,7 @@ impl Dashboard {
                 Stroke::new(1.5_f32, GOLD()),
             ));
         }
-        response.on_hover_text("Category symbol – no inventory icon in the imported data");
+        response.hover_text_once("Category symbol – no inventory icon in the imported data");
     }
 }
 #[cfg(test)]

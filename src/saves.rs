@@ -4,6 +4,7 @@
 //! because a slot contains multiple binary records; the UI thread only polls for the result.
 //! Other tabs consume the shared snapshot and never open save files themselves.
 use eframe::egui;
+use crate::ui_polish::HoverTextOnce as _;
 use serde_json::Value;
 use std::{
     sync::{Arc, mpsc},
@@ -126,9 +127,9 @@ impl Saves {
                 .unwrap_or_default()
                 .to_string_lossy();
             ui.label(egui::RichText::new(format!("Save: {name}")).small())
-                .on_hover_text(folder);
+                .hover_text_once(folder);
             if coverage_partial(save) {
-                ui.colored_label(crate::ui_polish::GOLD(), "Partial read").on_hover_text("Some records or positions could not be read. Open Save details for counts.");
+                ui.colored_label(crate::ui_polish::GOLD(), "Partial read").hover_text_once("Some records or positions could not be read. Open Save details for counts.");
             }
             if self.error.is_some() {
                 ui.colored_label(crate::ui_polish::GOLD(), "Previous save – refresh failed");
@@ -149,7 +150,7 @@ impl Saves {
             if self.receiver.is_some() {
                 refresh_button
                     .clone()
-                    .on_disabled_hover_text("Already reading the save…");
+                    .disabled_hover_text_once("Already reading the save…");
             }
             refresh = refresh_button.clicked();
             manage = ui.button("Save Details").clicked();
@@ -191,7 +192,7 @@ impl Saves {
                             ctx.clone(),
                         ));
                     }
-                    let load = ui.add_enabled(!self.folder.trim().is_empty(), egui::Button::new("Load and Refresh")); if self.folder.trim().is_empty() { load.on_disabled_hover_text("Choose a save folder first."); } else if load.clicked() { self.read(ctx); }
+                    let load = ui.add_enabled(!self.folder.trim().is_empty(), egui::Button::new("Load and Refresh")); if self.folder.trim().is_empty() { load.disabled_hover_text_once("Choose a save folder first."); } else if load.clicked() { self.read(ctx); }
                     if ui.button("Unload").clicked() { self.snapshot = None; self.loaded = None; self.error = None; }
                 });
             });

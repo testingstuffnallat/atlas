@@ -234,7 +234,7 @@ impl Atlas {
                                                             size,
                                                             egui::Button::new(""),
                                                         )
-                                                        .on_hover_text("Remove");
+                                                        .hover_text_once("Remove");
                                                     let rect = remove_button
                                                         .rect
                                                         .shrink(6.0);
@@ -262,7 +262,7 @@ impl Atlas {
                                                             size,
                                                             egui::Button::new(""),
                                                         )
-                                                        .on_hover_text("Show");
+                                                        .hover_text_once("Show");
                                                     let centre = show_button.rect.center();
                                                     ui.painter().circle_stroke(
                                                         centre,
@@ -347,7 +347,7 @@ impl Atlas {
                                             for (index, name) in names.iter().enumerate() {
                                                 ui.selectable_value(&mut self.cave_step, index, *name);
                                             }
-                                        }).response.on_hover_text("Named cave outlines combine game meshes with authored cave/deep spawn tags. Boundaries outside directly tagged batches are sampled estimates.");
+                                        }).response.hover_text_once("Named cave outlines combine game meshes with authored cave/deep spawn tags. Boundaries outside directly tagged batches are sampled estimates.");
                                     }
                                     self.layer = derive_map_layer(true, self.biome_step, self.cave_step, names.len());
                                     if self.layer == MapLayer::SmallCaves
@@ -436,7 +436,7 @@ impl Atlas {
                                     if self.mesh_depth_enabled {
                                         self.refresh_mesh_depth();
                                         if ui.checkbox(&mut self.mesh_depth_use, "Mesh Depth")
-                                            .on_hover_text("Shade the surface Depth Map from the imported mesh sidecar instead of the height grid. Surface only.")
+                                            .hover_text_once("Shade the surface Depth Map from the imported mesh sidecar instead of the height grid. Surface only.")
                                             .changed()
                                         {
                                             toggles_changed = true;
@@ -445,7 +445,7 @@ impl Atlas {
                                     }
                                     if self.biome_mesh_enabled {
                                         if ui.checkbox(&mut self.biome_mesh_use, "Biome Mesh")
-                                            .on_hover_text("Reconstruct surface biomes as polygons from the imported grid, with no reimport. Fill, borders, highlights and picking use the polygons. Surface only for now; other layers, the web map, the 3D map and exports still use the raster.")
+                                            .hover_text_once("Reconstruct surface biomes as polygons from the imported grid, with no reimport. Fill, borders, highlights and picking use the polygons. Surface only for now; other layers, the web map, the 3D map and exports still use the raster.")
                                             .changed()
                                         {
                                             toggles_changed = true;
@@ -455,11 +455,11 @@ impl Atlas {
                                     let available = self.map_data_root.join("terrain-colours/index.json").is_file();
                                     let terrain = ui.add_enabled(available, egui::Checkbox::new(&mut self.terrain_colours, "Terrain Textures"));
                                     toggles_changed |= terrain.changed();
-                                    if available { terrain.on_hover_text("Show the game's ground textures in both maps."); } else { terrain.on_disabled_hover_text("Import Terrain textures in Import data."); }
+                                    if available { terrain.hover_text_once("Show the game's ground textures in both maps."); } else { terrain.disabled_hover_text_once("Import Terrain textures in Import data."); }
                                     ui.checkbox(&mut self.trim_map_edge, "Trim Map Edge")
-                                        .on_hover_text("Cut off terrain texture and mesh outside the world, crater or void edge.");
+                                        .hover_text_once("Cut off terrain texture and mesh outside the world, crater or void edge.");
                                     toggles_changed |= ui.checkbox(&mut self.terrain_lod, "Terrain LOD")
-                                        .on_hover_text("Distance-based level of detail. Turn off to load and render every tile at the selected import’s full detail in both maps. This can use substantially more memory and take longer to load.")
+                                        .hover_text_once("Distance-based level of detail. Turn off to load and render every tile at the selected import’s full detail in both maps. This can use substantially more memory and take longer to load.")
                                         .changed();
                                     if toggles_changed {
                                         crate::runtime_log::event("map.toggles", || {
@@ -488,13 +488,13 @@ impl Atlas {
                                 });
                                 crate::ui_polish::collapsing_header(ui, "Grids").show(ui, |ui| {
                                     ui.checkbox(&mut self.grids.grid, "Grid")
-                                        .on_hover_text("Adaptive 500 m, 100 m or 50 m lines as you zoom.");
+                                        .hover_text_once("Adaptive 500 m, 100 m or 50 m lines as you zoom.");
                                     ui.checkbox(&mut self.grids.batch, "Batch Grid")
-                                        .on_hover_text("160 m source batches, counted from the world origin. Labels show batch X and Z indices when zoomed in.");
+                                        .hover_text_once("160 m source batches, counted from the world origin. Labels show batch X and Z indices when zoomed in.");
                                     ui.checkbox(&mut self.grids.coordinate, "Coordinate Grid")
-                                        .on_hover_text("Fixed 500 m lines aligned to world zero, labelled with world X and Z coordinates.");
+                                        .hover_text_once("Fixed 500 m lines aligned to world zero, labelled with world X and Z coordinates.");
                                     ui.checkbox(&mut self.grids.chunk, "Chunk Grid")
-                                        .on_hover_text("128 m Mini2 chunks, counted from the imported world origin like their tile keys. Labels show chunk X and Z indices when zoomed in.");
+                                        .hover_text_once("128 m Mini2 chunks, counted from the imported world origin like their tile keys. Labels show chunk X and Z indices when zoomed in.");
                                     // Availability is decided upfront, as on
                                     // the web map: a grid this import cannot
                                     // draw is disabled with its note visible,
@@ -516,8 +516,8 @@ impl Atlas {
                                             "Import Tile Grid",
                                         ),
                                     )
-                                    .on_hover_text("Footprints of the imported detail tiles from the tile index, labelled with tile keys when zoomed in.")
-                                    .on_disabled_hover_text("No imported detail tiles in this import.");
+                                    .hover_text_once("Footprints of the imported detail tiles from the tile index, labelled with tile keys when zoomed in.")
+                                    .disabled_hover_text_once("No imported detail tiles in this import.");
                                     if !import_tiles_available {
                                         ui.weak("No imported detail tiles in this import.");
                                     }
@@ -533,8 +533,8 @@ impl Atlas {
                                             "Cave Batch Grid",
                                         ),
                                     )
-                                    .on_hover_text("Only the batches classified as caves in the imported data, labelled with their cave biome or layer when zoomed in.")
-                                    .on_disabled_hover_text("No cave-classified batches in this import.");
+                                    .hover_text_once("Only the batches classified as caves in the imported data, labelled with their cave biome or layer when zoomed in.")
+                                    .disabled_hover_text_once("No cave-classified batches in this import.");
                                     if !cave_batches_available {
                                         ui.weak("No cave-classified batches in this import.");
                                     }
@@ -554,8 +554,8 @@ impl Atlas {
                                             "Height Slice Grid",
                                         ),
                                     )
-                                    .on_hover_text("Atlas-derived 128 m cells coloured by the 100 m surface height band containing most non-void samples in each cell, labelled with that band when zoomed in.")
-                                    .on_disabled_hover_text("No usable surface heights in this import.");
+                                    .hover_text_once("Atlas-derived 128 m cells coloured by the 100 m surface height band containing most non-void samples in each cell, labelled with that band when zoomed in.")
+                                    .disabled_hover_text_once("No usable surface heights in this import.");
                                     if !height_slice_available {
                                         ui.weak("No usable surface heights in this import.");
                                     }
@@ -567,8 +567,8 @@ impl Atlas {
                                             "Scanner Coverage Grid",
                                         ),
                                     )
-                                    .on_hover_text("128 m cells outlined where placed scanners reach in map view. Fill is clipped to each scanner disc and overlaps darken. Labels show scanners reaching the cell and the percentage covered by at least one disc. Actual scanner coverage is spherical, so height still matters.")
-                                    .on_disabled_hover_text("Import the Tools section in Import data to read scanner rules.");
+                                    .hover_text_once("128 m cells outlined where placed scanners reach in map view. Fill is clipped to each scanner disc and overlaps darken. Labels show scanners reaching the cell and the percentage covered by at least one disc. Actual scanner coverage is spherical, so height still matters.")
+                                    .disabled_hover_text_once("Import the Tools section in Import data to read scanner rules.");
                                     if self.grids.scanner_coverage
                                         && scanner_circles.as_ref().is_some_and(Vec::is_empty)
                                     {
@@ -589,8 +589,8 @@ impl Atlas {
                                             "Spawn Slot Density Grid",
                                         ),
                                     )
-                                    .on_hover_text("Atlas-derived 128 m cells shaded and labelled by eligible imported spawn slot count per cell, regardless of current object filters.")
-                                    .on_disabled_hover_text("No eligible spawn slots in this import.");
+                                    .hover_text_once("Atlas-derived 128 m cells shaded and labelled by eligible imported spawn slot count per cell, regardless of current object filters.")
+                                    .disabled_hover_text_once("No eligible spawn slots in this import.");
                                     if !spawn_density_available {
                                         ui.weak("No eligible spawn slots in this import.");
                                     }
@@ -609,8 +609,8 @@ impl Atlas {
                                             "World Edge/Void Grid",
                                         ),
                                     )
-                                    .on_hover_text("Atlas-derived 128 m cells shaded by the fraction of samples with imported void or world-edge biome in each cell, labelled with that percentage when zoomed in.")
-                                    .on_disabled_hover_text("No void or world-edge cells in this import.");
+                                    .hover_text_once("Atlas-derived 128 m cells shaded by the fraction of samples with imported void or world-edge biome in each cell, labelled with that percentage when zoomed in.")
+                                    .disabled_hover_text_once("No void or world-edge cells in this import.");
                                     if !world_edge_available {
                                         ui.weak("No void or world-edge cells in this import.");
                                     }
@@ -619,7 +619,7 @@ impl Atlas {
                                     let mut biome_highlights = self.biome_highlights;
                                     if ui
                                         .checkbox(&mut biome_highlights, "Biome Highlights")
-                                        .on_hover_text("Highlight the biome under the pointer and the selected biome. Turning this off keeps biome information and selection.")
+                                        .hover_text_once("Highlight the biome under the pointer and the selected biome. Turning this off keeps biome information and selection.")
                                         .changed()
                                     {
                                         self.set_biome_highlights(ctx, biome_highlights);
@@ -696,7 +696,7 @@ impl Atlas {
                                     let all_slots =
                                         ui.checkbox(&mut self.all_slots, "Show All Object Slots");
                                     if !self.spawn {
-                                        all_slots.clone().on_disabled_hover_text(
+                                        all_slots.clone().disabled_hover_text_once(
                                             "Enable Display Object Slots first.",
                                         );
                                     }
@@ -783,7 +783,7 @@ impl Atlas {
                                 ui.checkbox(&mut self.save_storage, "Storage");
                                 ui.checkbox(&mut self.locators_across_layers, "Player and Vehicles Across Layers");
                                 ui.checkbox(&mut self.save_radiation, "Current Radiation Radius");
-                                ui.add_enabled_ui(self.save.is_some(), |ui| { let slots = ui.checkbox(&mut self.save_slots, "Show Saved Slot Locations"); if self.save.is_none() { slots.on_disabled_hover_text("Load a save in Saves first."); } });
+                                ui.add_enabled_ui(self.save.is_some(), |ui| { let slots = ui.checkbox(&mut self.save_slots, "Show Saved Slot Locations"); if self.save.is_none() { slots.disabled_hover_text_once("Load a save in Saves first."); } });
                                 crate::ui_polish::collapsing_header(ui, "Loaded Slots").show(ui, |ui| {
                                     crate::ui_polish::search_field_secondary(ui, &mut self.loaded_search, "Search loaded objects…");
                                     let query = crate::ui_polish::normalised_query(&self.loaded_search);
@@ -900,7 +900,7 @@ impl Atlas {
                         }).inner;
                         if !valid {
                             go.clone()
-                                .on_disabled_hover_text("Enter both coordinates first.");
+                                .disabled_hover_text_once("Enter both coordinates first.");
                         }
                         if (go.clicked() || (submit && valid))
                             && let [Ok(x), Ok(z)] = parsed
@@ -920,7 +920,7 @@ impl Atlas {
                             )
                         }).inner;
                         if self.goto_marker.is_none() {
-                            clear.on_disabled_hover_text("No marker is set. Use Go first.");
+                            clear.disabled_hover_text_once("No marker is set. Use Go first.");
                         } else if clear.clicked() {
                             self.goto_marker = None;
                         }

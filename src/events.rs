@@ -1,5 +1,6 @@
 //! Events and radio records extracted from the user's local game installation.
 use eframe::egui::{self, RichText};
+use crate::ui_polish::HoverTextOnce as _;
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -371,8 +372,10 @@ impl Events {
             let mut import = false;
             egui::CentralPanel::default().show(ctx, |ui| {
                 crate::ui_polish::page_header(ui, crate::game_profile::capabilities().events_title);
-                if let Some(error) = &self.error { ui.label(error); }
-                ui.label("Import event records from your selected game to view messages, story events and their triggers.");
+                if let Some(error) = &self.error {
+                    ui.label(error);
+                }
+                ui.label("Events – not imported");
                 import = ui.button("Import Events").clicked();
             });
             return import;
@@ -439,7 +442,7 @@ impl Events {
                 );
                 if show_only_unused_enabled {
                     ui.checkbox(&mut self.show_only_unused, "Show Only Unused")
-                        .on_hover_text(
+                        .hover_text_once(
                             "Show placeholder events only, instead of the full event list.",
                         );
                 }

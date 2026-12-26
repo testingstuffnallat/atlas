@@ -1,5 +1,6 @@
 //! Local, game-extracted PDA encyclopedia. No game content is embedded in the app.
 use eframe::egui::{self, RichText};
+use crate::ui_polish::HoverTextOnce as _;
 use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
@@ -311,7 +312,10 @@ impl Encyclopedia {
             egui::CentralPanel::default().show(ctx, |ui| {
                 crate::ui_polish::page_header(ui, "Encyclopedia");
                 ui.label(error);
-                ui.label(format!("Import the encyclopedia from your installed {} game to read entries and view their images.", crate::game_profile::active().label()));
+                ui.label(format!(
+                    "Encyclopedia – not imported ({})",
+                    crate::game_profile::active().label()
+                ));
                 import = ui.button("Import Encyclopedia").clicked();
             });
             return import;
@@ -386,7 +390,7 @@ impl Encyclopedia {
                         ui.checkbox(&mut self.show_unused, "Show Unused Entries");
                         if show_only_unused_enabled {
                             ui.checkbox(&mut self.show_only_unused, "Show Only Unused")
-                                .on_hover_text(
+                                .hover_text_once(
                                     "Show unused and unobtainable entries only, instead of adding them to the full list.",
                                 );
                         }
@@ -516,7 +520,7 @@ impl Encyclopedia {
                                                         .corner_radius(8.0)
                                                         .sense(egui::Sense::click()),
                                                 )
-                                                .on_hover_text("Click to enlarge")
+                                                .hover_text_once("Click to enlarge")
                                                 .clicked()
                                             {
                                                 self.enlarged = true;
@@ -1090,7 +1094,7 @@ fn matches_query(entry: &Entry, query: &str) -> bool {
 }
 fn source_label(ui: &mut egui::Ui, source: Option<&str>) {
     if let Some(source) = source.filter(|s| !s.trim().is_empty()) {
-        ui.small("Source").on_hover_text(source);
+        ui.small("Source").hover_text_once(source);
     }
 }
 fn acquisition_ui(ui: &mut egui::Ui, items: &[Acquisition], paths: bool) {
@@ -1112,7 +1116,7 @@ fn acquisition_ui(ui: &mut egui::Ui, items: &[Acquisition], paths: bool) {
                     let friendly = crate::format::friendly_script_refs(&item.description);
                     let response = ui.label(&friendly);
                     if friendly != item.description {
-                        response.on_hover_text(&item.description);
+                        response.hover_text_once(&item.description);
                     }
                 }
                 ui.add_space(crate::ui_polish::SPACE_XS);
@@ -1145,10 +1149,10 @@ fn sections_ui(
                     let friendly = crate::format::friendly_script_refs(&note.text);
                     let response = ui.label(&friendly);
                     if friendly != note.text {
-                        response.on_hover_text(&note.text);
+                        response.hover_text_once(&note.text);
                     } else if let Some(source) = note.source.as_ref().filter(|_| display.file_paths)
                     {
-                        response.on_hover_text(source);
+                        response.hover_text_once(source);
                     }
                 }
                 if display.file_paths {
@@ -1180,14 +1184,14 @@ fn detail_rows_grid(
 fn detail_row(ui: &mut egui::Ui, row: &DetailRow, show_paths: bool) {
     let response = ui.label(RichText::new(&row.label).weak());
     if let Some(source) = row.source.as_ref().filter(|_| show_paths) {
-        response.on_hover_text(source);
+        response.hover_text_once(source);
     }
     let friendly = crate::format::friendly_script_refs(&row.value);
     let response = ui.label(&friendly);
     if friendly != row.value {
-        response.on_hover_text(&row.value);
+        response.hover_text_once(&row.value);
     } else if let Some(source) = row.source.as_ref().filter(|_| show_paths) {
-        response.on_hover_text(source);
+        response.hover_text_once(source);
     }
     ui.end_row();
 }

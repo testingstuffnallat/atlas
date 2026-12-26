@@ -731,7 +731,7 @@ def add_rules(entries, mapping, prefabs, code):
             values = re.findall(r"-?[\d.]+f?", match[1])
             rows.extend(
                 (
-                    enum_name + " · " + (names[i] if i < len(names) else str(i)),
+                    enum_name + ", " + (names[i] if i < len(names) else str(i)),
                     v.rstrip("f"),
                     "Base." + name,
                 )
@@ -777,7 +777,7 @@ def warper_properties(prefabs, code_dir):
             "maxWarpInterval",
         ):
             if field in values:
-                result["Warper actor · " + component + " · " + human(field)] = str(
+                result["Warper actor, " + component + ", " + human(field)] = str(
                     values[field]
                 )
     for component, values in spawner.get("scalars", {}).items():
@@ -786,20 +786,20 @@ def warper_properties(prefabs, code_dir):
                 if not field.startswith("m_") and isinstance(
                     value, (int, float, bool, str)
                 ):
-                    result["Spawner · " + human(field)] = str(value)
+                    result["Spawner, " + human(field)] = str(value)
     for text in actor.get("documents", {}).get("WarperMeleeAttack", []):
         keys = curve(text, "attackDamage")
         if keys:
-            result["Warper actor · Melee damage source"] = (
+            result["Warper actor, Melee damage source"] = (
                 "WarperMeleeAttack.attackDamage evaluated at target infection amount"
             )
             try:
-                result["Warper actor · Infection / melee damage"] = "; ".join(
+                result["Warper actor, Infection / melee damage"] = "; ".join(
                     f"{t:g}: {evaluate(keys, t):.4g}"
                     for t in [0.0, 0.33, 0.5, 0.67, 1.0]
                 )
             except ValueError:
-                result["Warper actor · Melee curve"] = (
+                result["Warper actor, Melee curve"] = (
                     "See serialized curve keys; native Unity evaluation required"
                 )
     code = (
@@ -808,7 +808,7 @@ def warper_properties(prefabs, code_dir):
         else ""
     )
     if (v := number(code, "kAttackInfectionThreshold")) is not None:
-        result["Warper actor · Attack infection threshold"] = str(v)
+        result["Warper actor, Attack infection threshold"] = str(v)
     return result
 
 

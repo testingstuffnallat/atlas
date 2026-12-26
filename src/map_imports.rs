@@ -1,5 +1,6 @@
 //! Authored map choices and bounded manifest reads; tile trees are never scanned by the UI.
 use eframe::egui;
+use crate::ui_polish::HoverTextOnce as _;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
@@ -362,7 +363,7 @@ pub fn panel(
             .ctx()
             .data_mut(|data| data.get_temp::<bool>(background_id))
             .unwrap_or(false);
-        ui.checkbox(&mut background, "Import in Background").on_hover_text("Queue imports using the last selected game installation. Continue using any tab while they run.");
+        ui.checkbox(&mut background, "Import in Background").hover_text_once("Queue imports using the last selected game installation. Continue using any tab while they run.");
         ui.ctx()
             .data_mut(|data| data.insert_temp(background_id, background));
         let part_id = ui.id().with("map_import_global_part");
@@ -398,9 +399,9 @@ pub fn panel(
                 };
                 let response = ui.add_enabled(!busy && (core_ready || action == "delete"), button);
                 if busy {
-                    response.on_disabled_hover_text("Wait for the current import to finish.");
+                    response.disabled_hover_text_once("Wait for the current import to finish.");
                 } else if !core_ready && action != "delete" {
-                    response.on_disabled_hover_text("Import the core map data first.");
+                    response.disabled_hover_text_once("Import the core map data first.");
                 } else if response.clicked() {
                     request = Some(Request {
                         background: background && action != "delete",
@@ -480,13 +481,13 @@ pub fn panel(
                     source_width,
                     egui::RichText::new(display_label(option)),
                 )
-                .on_hover_text(&status.label);
+                .hover_text_once(&status.label);
                 crate::ui_polish::left_label(
                     ui,
                     detail_width,
                     egui::RichText::new(detail_label(option)),
                 )
-                .on_hover_text(format!(
+                .hover_text_once(format!(
                     "Mesh spacing: {}/{} m ({:.6} m). Height grid: {} m.",
                     option.detail_numerator,
                     option.detail_denominator,
@@ -528,14 +529,14 @@ pub fn panel(
                                 false,
                             );
                             if busy {
-                                import.on_disabled_hover_text(
+                                import.disabled_hover_text_once(
                                     "Wait for the current import to finish.",
                                 );
                             } else if !enabled {
-                                import.on_disabled_hover_text("Import the core map data first.");
+                                import.disabled_hover_text_once("Import the core map data first.");
                             } else {
                                 let import = if part == "textures" && !status.mesh_ready {
-                                    import.on_hover_text(
+                                    import.hover_text_once(
                                         "Imports the matching mesh first, then textures.",
                                     )
                                 } else {
@@ -566,11 +567,11 @@ pub fn panel(
                                 true,
                             );
                             if busy {
-                                delete.on_disabled_hover_text(
+                                delete.disabled_hover_text_once(
                                     "Wait for the current import to finish.",
                                 );
                             } else if !ready {
-                                delete.on_disabled_hover_text("Nothing imported to delete.");
+                                delete.disabled_hover_text_once("Nothing imported to delete.");
                             } else if delete.clicked() {
                                 request = Some(Request {
                                     background: false,
@@ -633,7 +634,7 @@ pub fn panel(
                         );
                         if busy {
                             generate
-                                .on_disabled_hover_text("Wait for the current import to finish.");
+                                .disabled_hover_text_once("Wait for the current import to finish.");
                         } else if generate.clicked() {
                             request = Some(Request {
                                 background,
@@ -649,11 +650,11 @@ pub fn panel(
                                 .wrap()
                                 .halign(egui::Align::Min),
                         )
-                        .on_hover_text(estimate);
+                        .hover_text_once(estimate);
                     }
                 })
                 .response
-                .on_hover_text(format!(
+                .hover_text_once(format!(
                     "Mesh and grids: {}, Textures: {}, Mesh Depth: {}",
                     size(status.mesh_bytes),
                     size(status.textures_bytes),

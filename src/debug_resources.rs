@@ -21,6 +21,7 @@
 // everywhere so a format change is caught on any CI runner.
 
 use eframe::egui;
+use crate::ui_polish::HoverTextOnce as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -310,7 +311,7 @@ fn sample_ui(ui: &mut egui::Ui, sample: &ResourceSample) {
         )
         .truncate(),
     )
-    .on_hover_text(sample.disk_path.display().to_string());
+    .hover_text_once(sample.disk_path.display().to_string());
     ui.separator();
     let age = sample.sampled_at.elapsed().as_secs();
     ui.small(if age == 0 {

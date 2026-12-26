@@ -2,6 +2,7 @@ fn food_label(food: &crate::companion_data::Food) -> String {
     crate::identifiers::tech_label(&food.name, &food.tech)
 }
 use super::*;
+use crate::ui_polish::HoverTextOnce as _;
 use crate::companion_model::nutrition;
 impl Dashboard {
     pub(super) fn food_ui(
@@ -385,7 +386,7 @@ impl Dashboard {
                                                                     .halign(egui::Align::Min)
                                                                     .selectable(false),
                                                             )
-                                                            .on_hover_text(food_label(food));
+                                                            .hover_text_once(food_label(food));
                                                             if self.food_mode == 0 {
                                                                 let at_age = |v| {
                                                                     nutrition(
@@ -455,7 +456,7 @@ impl Dashboard {
                                                                         .halign(egui::Align::Min)
                                                                         .selectable(false),
                                                                 )
-                                                                .on_hover_text(detail);
+                                                                .hover_text_once(detail);
                                                             }
                                                         },
                                                     );
@@ -631,7 +632,7 @@ impl Dashboard {
                                 }
                             });
                             if self.food_mode == 0 && food.decomposes.is_none() {
-                                ui.weak("Spoilage unknown – trip totals treat this item as spoiling when a decay rate is imported.");
+                                ui.weak("Spoilage Unknown");
                             }
                             if self.food_mode == 0 && food.decomposes == Some(true) {
                                 ui.add_space(crate::ui_polish::SPACE_SM);
@@ -775,7 +776,6 @@ impl Dashboard {
         if cold_known {
             summary.push(("Cold", format!("{cold:.0}")));
         }
-        ui.weak("Assumptions: every packed item starts at the Food Age at Departure, meals are spaced evenly over the trip, and need uses the imported constant consumption rate. Items with unknown spoilage are treated as spoiling when a decay rate is imported. Health and Cold totals do not spoil. Missing values flag a total incomplete instead of counting as zero.");
         metrics(ui, &summary);
         card(ui, |ui| {
             ui.strong("Trip Supplies");
@@ -785,9 +785,7 @@ impl Dashboard {
                 ui.label("Water");
                 ui.add(egui::DragValue::new(&mut self.starting_water).range(0.0..=100.));
             });
-            if self.starting_food == 100. && self.starting_water == 100. {
-                ui.weak("Starting Food and Water are assumed full – edit them, or use your player condition.");
-            }
+            if self.starting_food == 100. && self.starting_water == 100. {}
             if let Some(s) = save
                 && ui.button("Use Player Condition").clicked()
             {
@@ -881,7 +879,6 @@ impl Dashboard {
         let mut water_total = 0.;
         let mut reserved_total = 0.;
         let mut incomplete = false;
-        ui.weak("Assumptions: harvests ready within the Projection Hours are counted, later harvests yield 1 item per plant, and plants are unobstructed. The first-harvest amount is editable per crop, and wild plants are not counted.");
         card(ui, |ui| {
             ui.strong("Harvest Plan");
             let chosen = self.farm.crops.clone();

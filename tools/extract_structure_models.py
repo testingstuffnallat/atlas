@@ -35,11 +35,11 @@ def facility(path):
         and (stem.startswith("abandonedbase") or stem == "deepgrandreefabandonedbase")
     ):
         if "jelly" in stem:
-            return "degasi-jellyshroom", "degasi", "Degasi · Jellyshroom"
+            return "degasi-jellyshroom", "degasi", "Degasi, Jellyshroom"
         if "floatingisland" in stem:
-            return "degasi-island", "degasi", "Degasi · Floating Island"
+            return "degasi-island", "degasi", "Degasi, Floating Island"
         if "deepgrandreef" in stem:
-            return "degasi-deep-grand-reef", "degasi", "Degasi · Deep Grand Reef"
+            return "degasi-deep-grand-reef", "degasi", "Degasi, Deep Grand Reef"
     if not ("/precursor/" in p) or not any(
         "/" + k + "/" in p for k in ["environment", "doodads"]
     ):

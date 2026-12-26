@@ -146,7 +146,7 @@ def extract(tech_data, enum_path, craft_data, language):
     # Keep meaningful current variants, but disambiguate duplicate deprecated forms.
     for item in result:
         if counts[item["name"].casefold()] > 1 and item["legacy"]:
-            item["name"] += " (" + item["tech_type"] + " · legacy)"
+            item["name"] += " (" + item["tech_type"] + ", legacy)"
     if len({item["id"] for item in result}) != len(result):
         raise ValueError("Colliding recipe IDs")
     if any(item["output"] < 1 for item in result):

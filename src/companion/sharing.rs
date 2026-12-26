@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui_polish::HoverTextOnce as _;
 use std::io::Read;
 /// Base-layout diagram room fill (diagram categorical, muted teal).
 const DIAGRAM_ROOM_FILL: Color32 = Color32::from_rgb(38, 99, 114);
@@ -87,7 +88,7 @@ impl Dashboard {
                     if self.picker.is_some() {
                         choose
                             .clone()
-                            .on_disabled_hover_text("A file picker is already open.");
+                            .disabled_hover_text_once("A file picker is already open.");
                     }
                     if choose.clicked() {
                         self.picker_save = true;
@@ -102,7 +103,7 @@ impl Dashboard {
                     );
                     if self.picker.is_some() {
                         open.clone()
-                            .on_disabled_hover_text("A file picker is already open.");
+                            .disabled_hover_text_once("A file picker is already open.");
                     }
                     if open.clicked() {
                         self.picker_save = false;
@@ -121,7 +122,7 @@ impl Dashboard {
                     if pieces == 0 {
                         export
                             .clone()
-                            .on_disabled_hover_text("Add pieces to the base plan first.");
+                            .disabled_hover_text_once("Add pieces to the base plan first.");
                     }
                     if export.clicked() {
                         let mut plan = SharedPlan::empty(self.share_name.trim().into());

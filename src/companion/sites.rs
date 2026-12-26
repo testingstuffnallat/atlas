@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui_polish::HoverTextOnce as _;
 use atlas_core::{Kind, Placement, Slot};
 use std::collections::BTreeMap;
 #[derive(Default, serde::Serialize)]
@@ -657,7 +658,7 @@ impl Dashboard {
                 egui::Button::new("Choose site on map"),
             );
             if self.sites.len() >= 4 {
-                pick.on_disabled_hover_text(
+                pick.disabled_hover_text_once(
                     "Four sites is the comparison limit. Remove one first.",
                 );
             } else if pick.clicked() {
@@ -665,7 +666,7 @@ impl Dashboard {
             }
             let add = ui.add_enabled(self.sites.len() < 4, egui::Button::new("Add Coordinates"));
             if self.sites.len() >= 4 {
-                add.on_disabled_hover_text("Four sites is the comparison limit. Remove one first.");
+                add.disabled_hover_text_once("Four sites is the comparison limit. Remove one first.");
             } else if add.clicked() {
                 self.add_site([0., -100., 0.]);
                 changed = true
@@ -680,7 +681,7 @@ impl Dashboard {
                     egui::Button::new("Use Player Location"),
                 );
                 if self.sites.len() >= 4 {
-                    use_player.on_disabled_hover_text(
+                    use_player.disabled_hover_text_once(
                         "Four sites is the comparison limit. Remove one first.",
                     );
                 } else if use_player.clicked() {
@@ -741,11 +742,11 @@ impl Dashboard {
                 egui::Button::new("Compare Sites"),
             );
             if atlas.is_none() {
-                compare.on_disabled_hover_text("Import a map first.");
+                compare.disabled_hover_text_once("Import a map first.");
             } else if self.sites.is_empty() {
-                compare.on_disabled_hover_text("Add at least one site first.");
+                compare.disabled_hover_text_once("Add at least one site first.");
             } else if self.site_receiver.is_some() {
-                compare.on_disabled_hover_text("A comparison is already running.");
+                compare.disabled_hover_text_once("A comparison is already running.");
             } else if compare.clicked()
                 && let Some(atlas) = atlas
             {
@@ -856,7 +857,7 @@ impl Dashboard {
                             }
                             if ui
                                 .small_button("Add Marker")
-                                .on_hover_text("Drop a named marker here on the map")
+                                .hover_text_once("Drop a named marker here on the map")
                                 .clicked()
                             {
                                 *action = Some(Action::Marker {
@@ -866,7 +867,7 @@ impl Dashboard {
                             }
                             if ui
                                 .small_button("Plan at Depth")
-                                .on_hover_text(
+                                .hover_text_once(
                                     "Open Base Planning at this depth and daylight. Existing pieces stay put.",
                                 )
                                 .clicked()
@@ -887,9 +888,7 @@ impl Dashboard {
                             Some(total) => format!("Site Score – {total:.0} / 100"),
                             None => "Site Score – Unknown".into(),
                         });
-                        ui.weak(
-                            "Atlas heuristic, not a game rule: materials weight 40, Solar, Thermal and Safety weight 20 each, with saturating curves rather than linear counts. Unknown parts are excluded and the remaining weights renormalise; depth, radiation and entrances are shown but not scored.",
-                        );
+                        ui.weak("Heuristic");
                         for part in &score.parts {
                             ui.label(match part.value {
                                 Some(value) => format!(
@@ -1000,7 +999,7 @@ impl Dashboard {
                                     if drops.is_empty() {
                                         if ui
                                             .small_button(&heading)
-                                            .on_hover_text("Find on Map")
+                                            .hover_text_once("Find on Map")
                                             .clicked()
                                         {
                                             *action = Some(Action::Map {

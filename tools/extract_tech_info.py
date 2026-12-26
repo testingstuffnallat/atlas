@@ -305,7 +305,7 @@ for entity in META["types"]:
                         "Plantable",
                     )
                     or k in ("biteDamage", "biteInterval")
-                    else f"{cname} · {STATS[k]}",
+                    else f"{cname}, {STATS[k]}",
                     v,
                 )
             if values:

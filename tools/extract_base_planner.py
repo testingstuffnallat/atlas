@@ -1493,7 +1493,7 @@ def _extract(args):
                     and src == primary
                     and dump
                     and name
-                    in ("PowerSource", "BaseBioReactor", "BaseNuclearReactor")
+                    in ("PowerSource", "BaseBioReactor", "BaseNuclearReactor", "StorageContainer")
                 ):
                     text = text_file(dump)
                     components[name] = {
@@ -1602,7 +1602,7 @@ def _extract(args):
                 kind == "MonoBehaviour"
                 and src == primary
                 and dump
-                and name == "PowerSource"
+                and name in ("PowerSource", "StorageContainer")
             ):
                 text = text_file(dump)
                 components[name] = {

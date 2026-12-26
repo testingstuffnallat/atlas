@@ -3623,6 +3623,19 @@ class Importer:
             "-f",
             "assetName_pathID",
         )
+        # Fuel item sizes come from the TechData text asset, the same
+        # export field-guide uses, so the cached export is shared.
+        techdata = self.build / "work/field-guide-techdata"
+        self.asset(
+            self.game / "resources.assets",
+            techdata,
+            "-t",
+            "textAsset",
+            "--filter-by-name",
+            "EntityDistributions,TechData",
+            "-g",
+            "none",
+        )
         # extract_planning reads overlay-sites (map) and events from its
         # context; the dumps above are game-only and start early.
         self._await_dependencies("planning")
@@ -3640,6 +3653,8 @@ class Importer:
             self.build / "data"
             if (self.build / "data/events.json").is_file()
             else self.output,
+            "--tech-data",
+            techdata / "TechData.txt",
         )
 
     def field_guide(self):

@@ -1,6 +1,7 @@
 //! UI for replacing or deleting imported datasets. File ownership comes from the
 //! shared authored catalog; this module does not implement extraction itself.
 use eframe::egui;
+use crate::ui_polish::HoverTextOnce as _;
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -465,7 +466,7 @@ impl Manager {
         // parts out left to right, narrow rows stack them.
         let mut content = |ui: &mut egui::Ui| {
             crate::ui_polish::list_label(ui, label_width, egui::RichText::new(&display), &display)
-                .on_hover_text(&display);
+                .hover_text_once(&display);
             ui.vertical(|ui| {
                 ui.set_width(status_width);
                 crate::ui_polish::list_label(ui, status_width, status_text.clone(), &status);
@@ -484,11 +485,11 @@ impl Manager {
                     egui::Button::new(import_label).min_size(egui::vec2(import_width, row_height)),
                 );
                 if !missing.is_empty() {
-                    button.on_disabled_hover_text("Import the parent entries or world data first.");
+                    button.disabled_hover_text_once("Import the parent entries or world data first.");
                 } else if snapshot.is_none() {
-                    button.on_disabled_hover_text("Calculating imported sizes…");
+                    button.disabled_hover_text_once("Calculating imported sizes…");
                 } else if self.worker.is_some() {
-                    button.on_disabled_hover_text("Wait for the current deletion to finish.");
+                    button.disabled_hover_text_once("Wait for the current deletion to finish.");
                 } else if button.clicked() {
                     action = Some(Action::Import(key.into()));
                 }
@@ -498,9 +499,9 @@ impl Manager {
                         .min_size(egui::vec2(delete_width, row_height)),
                 );
                 if count == 0 {
-                    delete.on_disabled_hover_text("Nothing imported to delete.");
+                    delete.disabled_hover_text_once("Nothing imported to delete.");
                 } else if self.worker.is_some() || self.imports_busy {
-                    delete.on_disabled_hover_text(
+                    delete.disabled_hover_text_once(
                         "Wait for the current import or deletion to finish.",
                     );
                 } else if delete.clicked() {
@@ -547,7 +548,7 @@ impl Manager {
                 if self.status_receiver.is_some() {
                     refresh
                         .clone()
-                        .on_disabled_hover_text("Already refreshing…");
+                        .disabled_hover_text_once("Already refreshing…");
                 }
                 if refresh.clicked() {
                     self.invalidate();
@@ -569,7 +570,7 @@ impl Manager {
                 if self.is_busy() || self.imports_busy {
                     restart_button
                         .clone()
-                        .on_disabled_hover_text("Wait for imports and deletions to finish.");
+                        .disabled_hover_text_once("Wait for imports and deletions to finish.");
                 }
                 if restart_button.clicked() {
                     action = Some(Action::Restart);
@@ -662,7 +663,7 @@ impl Manager {
                             crate::ui_polish::danger_button("Delete Data"),
                         );
                         if self.imports_busy {
-                            delete.on_disabled_hover_text("Wait for the current import to finish.");
+                            delete.disabled_hover_text_once("Wait for the current import to finish.");
                         } else if delete.clicked() {
                             self.confirm = None;
                             action = Some(Action::Delete(key));

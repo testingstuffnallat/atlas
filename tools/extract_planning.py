@@ -22,7 +22,7 @@ def curve(text, field):
     )
 
 
-def extract(evidence, dump, language, output, context=None):
+def extract(evidence, dump, language, output, context=None, tech_data=None):
     def code(name):
         path = evidence / (name + ".cs")
         return path.read_text(encoding="utf-8-sig") if path.is_file() else ""
@@ -233,6 +233,39 @@ def extract(evidence, dump, language, output, context=None):
                 r"TechType\.(\w+),\s*([-\d.]+)f", table[0] if table else ""
             )
         }
+    # Fuel item sizes from TechData: absent itemSize is the 1x1
+    # default, as TechData only records non-default properties. A
+    # fuel with no TechData entry, or conflicting entries, stays
+    # unknown rather than assumed.
+    fuel_item_sizes = {}
+    if tech_data is not None and Path(tech_data).is_file():
+        entries = jsonc(tech_data)
+        entries = entries.get("entries", []) if isinstance(entries, dict) else []
+        by_tech = {}
+        conflicting = set()
+        for entry in entries if isinstance(entries, list) else []:
+            if not isinstance(entry, dict):
+                continue
+            tech = enum.get(entry.get("techType")) if isinstance(entry.get("techType"), int) else entry.get("techType")
+            if not isinstance(tech, str) or not tech:
+                continue
+            if tech in by_tech and by_tech[tech] != entry:
+                conflicting.add(tech)
+                by_tech.pop(tech, None)
+            elif tech not in conflicting:
+                by_tech[tech] = entry
+        for table in fuels.values():
+            for tech in table:
+                entry = by_tech.get(tech)
+                if entry is None:
+                    continue
+                size = entry.get("itemSize")
+                if isinstance(size, dict):
+                    x, y = size.get("x"), size.get("y")
+                    if isinstance(x, (int, float)) and isinstance(y, (int, float)) and x >= 1 and y >= 1:
+                        fuel_item_sizes[tech] = [int(x), int(y)]
+                elif size is None:
+                    fuel_item_sizes[tech] = [1, 1]
     biome = {}
     for block in re.split(r"\n\t{3}\[\d+\]\n", document("WaterBiomeManager")):
         name = re.search(r'string name = ("[^"\n]*")', block)
@@ -261,6 +294,7 @@ def extract(evidence, dump, language, output, context=None):
             upgrade_slots=int(slots[1]) if slots else None,
         ),
         fuels=fuels,
+        fuel_item_sizes=fuel_item_sizes,
         reactor_rates={
             kind: constant(code(name), "powerPerSecond")
             for kind, name in [
@@ -299,8 +333,9 @@ def main():
     for name in ("evidence", "dump", "language", "output"):
         p.add_argument("--" + name, type=Path, required=True)
     p.add_argument("--context", type=Path)
+    p.add_argument("--tech-data", type=Path)
     a = p.parse_args()
-    extract(a.evidence, a.dump, a.language, a.output, a.context)
+    extract(a.evidence, a.dump, a.language, a.output, a.context, a.tech_data)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 //! Merging remaps every object/base ID and offsets the incoming footprint, so
 //! attachments cannot bind to existing rooms or silently overlap the old base.
 use super::{Plan, Planner, rules};
+use crate::ui_polish::HoverTextOnce as _;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -526,10 +527,10 @@ impl Planner {
                 for path in self.library.files.clone() {
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if plan_icon(ui, true).on_hover_text("Delete Plan").clicked() {
+                            if plan_icon(ui, true).hover_text_once("Delete Plan").clicked() {
                                 self.library.delete = Some(path.clone());
                             }
-                            if plan_icon(ui, false).on_hover_text("Rename Plan").clicked() {
+                            if plan_icon(ui, false).hover_text_once("Rename Plan").clicked() {
                                 self.library.rename = Some((
                                     path.clone(),
                                     path.file_stem()
@@ -717,7 +718,7 @@ impl Planner {
                         let rename =
                             ui.add_enabled(!name.trim().is_empty(), egui::Button::new("Rename"));
                         if name.trim().is_empty() {
-                            rename.on_disabled_hover_text("Enter a name first.");
+                            rename.disabled_hover_text_once("Enter a name first.");
                         } else {
                             apply = rename.clicked();
                         }
@@ -796,7 +797,7 @@ impl Planner {
                         let save_button = ui
                             .add_enabled(!draft.name.trim().is_empty(), egui::Button::new("Save"));
                         if draft.name.trim().is_empty() {
-                            save_button.on_disabled_hover_text("Enter a name first.");
+                            save_button.disabled_hover_text_once("Enter a name first.");
                         } else {
                             save = save_button.clicked();
                         }

@@ -80,8 +80,17 @@ class PlanningExtractionTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            (root / "TechData.txt").write_text(
+                json.dumps({"entries": [{"techType": 4, "itemSize": {"x": 2, "y": 2}}]}),
+                encoding="utf-8",
+            )
             result = extract(
-                evidence, dump, root / "language.json", root / "planning.json", root
+                evidence,
+                dump,
+                root / "language.json",
+                root / "planning.json",
+                root,
+                root / "TechData.txt",
             )
             self.assertEqual(
                 result["scanner"],
@@ -112,6 +121,7 @@ class PlanningExtractionTests(unittest.TestCase):
             self.assertNotIn("TwinA", result["blueprints"])
             self.assertNotIn("TwinB", result["blueprints"])
             self.assertEqual(result["fuels"]["bioreactor"]["Fuel"], 123)
+            self.assertEqual(result["fuel_item_sizes"], {"Fuel": [2, 2]})
             self.assertIsNone(result["day"]["sunrise"])
             self.assertEqual(result["temperature"]["biomes"], {})
             self.assertEqual(

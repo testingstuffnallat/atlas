@@ -1,6 +1,7 @@
 //! Prerequisite groups remain separate: alternative triggers must never be
 //! flattened into a fictitious all-required quest chain.
 use super::*;
+use crate::ui_polish::HoverTextOnce as _;
 /// Each route is an alternative; keys inside a route are all required.
 /// Older event imports remain usable until the player refreshes their data.
 fn routes(event: &Value) -> Vec<Vec<String>> {
@@ -1378,7 +1379,7 @@ impl Dashboard {
                     ui.painter().with_clip_rect(r.shrink(4.)).galley(
                         r.min + egui::vec2(6., 5.), galley, color);
                     if ui.interact(r, ui.id().with(("progression-node", id)), egui::Sense::click())
-                        .on_hover_text(snapshot.index.title(id)).clicked() {
+                        .hover_text_once(snapshot.index.title(id)).clicked() {
                         self.selected = snapshot.index.display(id);
                     }
                 }

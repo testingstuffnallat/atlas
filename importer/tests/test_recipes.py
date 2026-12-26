@@ -65,7 +65,7 @@ class RecipesTests(unittest.TestCase):
         self.assertEqual(len(visible), len(set(visible)))
         self.assertEqual(
             next(item for item in result if item["id"] == "old")["name"],
-            "Made (Old · legacy)",
+            "Made (Old, legacy)",
         )
 
     def test_below_zero_shaped_categories_are_not_legacy(self):

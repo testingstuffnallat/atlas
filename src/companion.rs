@@ -16,6 +16,7 @@ mod sites;
 #[path = "companion/timeline.rs"]
 mod timeline;
 use crate::companion_data::{Cache, Knowledge, label, pretty};
+use crate::ui_polish::HoverTextOnce as _;
 use crate::companion_model::{Farm, SharedPlan, Site};
 use eframe::egui::{self, Color32, Pos2, RichText, Stroke};
 use serde_json::{Value, json};
@@ -914,7 +915,7 @@ impl Dashboard {
         }
         if rooms.is_none_or(|rooms| rooms == 0) {
             ui.add_enabled(false, egui::Button::new("Add to current plan"))
-                .on_disabled_hover_text(if plan.is_object() {
+                .disabled_hover_text_once(if plan.is_object() {
                     "This saved base has no rooms to import."
                 } else {
                     "Atlas could not read this saved base, so it cannot be added."

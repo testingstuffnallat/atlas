@@ -157,11 +157,15 @@ def extract_rules(evidence_dir, prefab_data, built_components=None, base_source=
         "bioreactor": {
             "rate": constant(code("BaseBioReactor"), "powerPerSecond"),
             "capacity": scalar("BaseBioReactor", "PowerSource", "maxPower"),
+            "storage_width": scalar("BaseBioReactor", "StorageContainer", "width"),
+            "storage_height": scalar("BaseBioReactor", "StorageContainer", "height"),
             "source": "BaseBioReactor.Update; actual built module PowerSource",
         },
         "nuclear": {
             "rate": constant(code("BaseNuclearReactor"), "powerPerSecond"),
             "capacity": scalar("BaseNuclearReactor", "PowerSource", "maxPower"),
+            "storage_width": scalar("BaseNuclearReactor", "StorageContainer", "width"),
+            "storage_height": scalar("BaseNuclearReactor", "StorageContainer", "height"),
             "source": "BaseNuclearReactor.Update; actual built module PowerSource",
         },
         "filtration": {

@@ -9,6 +9,7 @@ mod saves;
 #[path = "base_planner_tracked.rs"]
 mod tracked;
 use tracked::Tracked;
+use crate::ui_polish::HoverTextOnce as _;
 
 /// Small Remove button sized from its measured text so it can never
 /// wrap ("Remo / ve") beside a truncating name label.
@@ -496,7 +497,7 @@ impl Planner {
                         self.add_attachment(parent, &piece, target_slot);
                     }
                     if let Err(reason) = allowed {
-                        button.on_disabled_hover_text(reason);
+                        button.disabled_hover_text_once(reason);
                     }
                 }
             },
@@ -845,7 +846,7 @@ impl Planner {
             crate::ui_polish::danger_button("Remove All\u{2026}"),
         );
         if self.plan.placements.is_empty() {
-            remove_all.on_disabled_hover_text("The plan is already empty.");
+            remove_all.disabled_hover_text_once("The plan is already empty.");
         } else if remove_all.clicked() {
             self.confirm_remove_all = true;
         }
@@ -940,7 +941,7 @@ impl Planner {
                     if response.clicked() {
                         self.renaming_base = Some((base_id, name.clone()));
                     }
-                    response.on_hover_text("Rename Base");
+                    response.hover_text_once("Rename Base");
                     if ui
                         .add_sized(
                             [
@@ -1074,7 +1075,7 @@ impl Planner {
                     let save_button =
                         ui.add_enabled(!name.trim().is_empty(), egui::Button::new("Save"));
                     if name.trim().is_empty() {
-                        save_button.on_disabled_hover_text("Enter a name first.");
+                        save_button.disabled_hover_text_once("Enter a name first.");
                     } else {
                         save = save_button.clicked();
                     }
@@ -1212,7 +1213,7 @@ impl Planner {
         });
         let text = if checked { text.strikethrough() } else { text };
         if crate::ui_polish::checkbox_row(ui, &mut checked, text)
-            .on_hover_text(crate::format::checkoff_hover(
+            .hover_text_once(crate::format::checkoff_hover(
                 explicit,
                 total > 0 && remaining == 0,
             ))
@@ -1335,7 +1336,7 @@ impl Planner {
                             }
                         }
                         if let Some(Err(reason)) = allowed {
-                            response.on_hover_text(reason);
+                            response.hover_text_once(reason);
                         }
                     }
                 },
@@ -1572,11 +1573,11 @@ impl Planner {
                                 ui.label(&name);
                                 crate::ui_polish::slider(
                                     ui,
-                                    egui::Slider::new(&mut temperature, 0.0..=200.0)
+                                    egui::Slider::new(&mut temperature, 0.0..=100.0)
                                         .text("Temperature")
                                         .suffix(" °C"),
                                     "Temperature",
-                                    "200 °C",
+                                    "100 °C",
                                 )
                                 .changed()
                             })
@@ -1601,11 +1602,11 @@ impl Planner {
                                 ui.label(&name);
                                 crate::ui_polish::slider(
                                     ui,
-                                    egui::Slider::new(&mut temperature, 0.0..=200.0)
+                                    egui::Slider::new(&mut temperature, 0.0..=100.0)
                                         .text("Thermal plant temperature")
                                         .suffix(" °C"),
                                     "Thermal plant temperature",
-                                    "200 °C",
+                                    "100 °C",
                                 )
                                 .changed()
                             })
@@ -2206,7 +2207,7 @@ impl Planner {
                 );
                 if self.selected_ids.is_empty() {
                     remove_selected
-                        .on_disabled_hover_text("Select pieces in the plan or list first.");
+                        .disabled_hover_text_once("Select pieces in the plan or list first.");
                 } else if remove_selected.clicked() {
                     self.remove_selected();
                 }
@@ -2324,7 +2325,14 @@ impl Planner {
         }
         if self.error.is_some() {
             let mut import = false;
-            egui::CentralPanel::default().show(ctx,|ui|{crate::ui_polish::page_header(ui,"Base Planning");ui.label("Import Habitat Builder pieces, models and building rules from your installed game.");import=ui.button("Import Base Data").clicked();if self.root.join("base-planner.json").exists(){ui.weak(self.error.as_deref().unwrap_or_default());}});
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::ui_polish::page_header(ui, "Base Planning");
+                ui.label("Base Planning data not imported.");
+                import = ui.button("Import Base Data").clicked();
+                if self.root.join("base-planner.json").exists() {
+                    ui.weak(self.error.as_deref().unwrap_or_default());
+                }
+            });
             return import;
         }
         let import = self.sidebars(ctx);

@@ -4,6 +4,7 @@
 //! imported-data validation and the GUI read the same definitions;
 //! this module only owns which game is active and the switcher UI.
 use std::path::PathBuf;
+use crate::ui_polish::HoverTextOnce as _;
 use std::sync::{
     OnceLock,
     atomic::{AtomicU8, Ordering},
@@ -216,7 +217,7 @@ pub fn switch_ui(
                         egui::StrokeKind::Middle,
                     );
                 }
-                response.on_hover_text(if busy {
+                response.hover_text_once(if busy {
                     "Wait for exports, map loads or data deletions to finish before switching games. Imports keep running in the background.".to_owned()
                 } else if not_imported && !selected {
                     format!("{} – not imported, click to import", game.label())

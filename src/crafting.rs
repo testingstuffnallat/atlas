@@ -1,5 +1,6 @@
 //! Crafting screen: item selection, icon caching, and two views of one material plan.
 use crate::crafting_model::{Catalog, Checklist, Item, Node, Plan};
+use crate::ui_polish::HoverTextOnce as _;
 use eframe::egui::{self, RichText};
 use std::{path::PathBuf, sync::Arc};
 mod cache;
@@ -325,7 +326,7 @@ impl Crafting {
                 .wrap_mode(wrap_mode)
                 .halign(egui::Align::Min),
             )
-            .on_hover_text(item_label(item));
+            .hover_text_once(item_label(item));
             ui.add(
                 egui::Label::new(crate::ui_polish::wrapped_list_text(
                     ui,
@@ -370,7 +371,7 @@ impl Crafting {
             *count = count.saturating_sub(1);
         }
         ui.add(egui::DragValue::new(count).range(0..=9999).speed(0.2))
-            .on_hover_text(format!("Quantity of {} to craft", item_label(item)));
+            .hover_text_once(format!("Quantity of {} to craft", item_label(item)));
         if crate::ui_polish::icon_button(ui, "+", &format!("Add one {}", item_label(item)))
             .clicked()
         {
@@ -513,7 +514,7 @@ impl Crafting {
                 + ui.spacing().item_spacing.x * 2.0)
                 .min(ui.available_width().max(0.0));
             crate::ui_polish::centered_row(ui, width, height, |ui| {
-                if ui.checkbox(&mut checked, "").on_hover_text(hover).changed() {
+                if ui.checkbox(&mut checked, "").hover_text_once(hover).changed() {
                     changed = true;
                 }
                 self.icon(ui, item.icon.as_deref(), height);
@@ -525,7 +526,7 @@ impl Crafting {
                 let text = if checked { text.strikethrough() } else { text };
                 if ui
                     .add(egui::Label::new(text).sense(egui::Sense::click()))
-                    .on_hover_text(hover)
+                    .hover_text_once(hover)
                     .clicked()
                 {
                     checked = !checked;
@@ -541,7 +542,7 @@ impl Crafting {
                 });
                 let text = if checked { text.strikethrough() } else { text };
                 if crate::ui_polish::checkbox_row(ui, &mut checked, text)
-                    .on_hover_text(hover)
+                    .hover_text_once(hover)
                     .changed()
                 {
                     changed = true;
@@ -743,7 +744,7 @@ impl Crafting {
                                 ),
                             );
                             if !available {
-                                inventory.on_disabled_hover_text(
+                                inventory.disabled_hover_text_once(
                                     "Load a save with inventory data in Saves first.",
                                 );
                             }
@@ -774,7 +775,7 @@ impl Crafting {
                                     crate::ui_polish::danger_button("Reset All\u{2026}"),
                                 );
                                 if self.plan.selected.is_empty() && self.plan.gathered.is_empty() {
-                                    reset.on_disabled_hover_text(
+                                    reset.disabled_hover_text_once(
                                         "The crafting plan is already empty.",
                                     );
                                 } else if reset.clicked() {
@@ -794,7 +795,7 @@ impl Crafting {
                             ui.checkbox(&mut self.show_legacy, "Show Legacy Recipes");
                             if show_only_unused_enabled {
                                 ui.checkbox(&mut self.show_only_unused, "Show Only Unused")
-                                    .on_hover_text(
+                                    .hover_text_once(
                                         "Show legacy and unobtainable items only, instead of adding them to the full list.",
                                     );
                             }
@@ -1010,7 +1011,7 @@ impl Crafting {
                         crate::ui_polish::danger_button("Clear Checklist\u{2026}"),
                     );
                     if self.plan.gathered.is_empty() {
-                        clear.on_disabled_hover_text("Nothing is checked off yet.");
+                        clear.disabled_hover_text_once("Nothing is checked off yet.");
                     } else if clear.clicked() {
                         self.confirm_clear_checklist = true;
                     }

@@ -1,6 +1,7 @@
 //! Lazy 3D terrain viewer. CPU file loading runs off the UI thread; OpenGL work stays on its thread.
 //! A dedicated depth framebuffer isolates 3D depth testing from egui's 2D painter.
 use eframe::{egui, egui_glow, glow};
+use crate::ui_polish::HoverTextOnce as _;
 use glow::HasContext;
 use std::{
     path::{Path, PathBuf},
@@ -1421,7 +1422,7 @@ impl Viewer {
                     None => detail_status.to_owned(),
                 };
                 ui.add(egui::Label::new(egui::RichText::new(&status_line).weak()).truncate())
-                    .on_hover_text(status_line);
+                    .hover_text_once(status_line);
                 let (response, painter) = ui.allocate_painter(
                     egui::vec2(
                         panel_rect.width(),

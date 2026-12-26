@@ -2,6 +2,7 @@
 #[path = "setup_runner.rs"]
 mod runner;
 use eframe::egui;
+use crate::ui_polish::HoverTextOnce as _;
 /// Pin a child process's home/config/temp/cache locations inside
 /// the Atlas root (see runner::root_env). Save reading and data
 /// deletion use the same environment as imports.
@@ -934,7 +935,7 @@ impl Setup {
             ui.horizontal_wrapped(|ui| {
                 changed = ui
                     .checkbox(&mut self.mesh_depth, "Mesh Depth Map")
-                    .on_hover_text("After the map import, generate a surface depth sidecar from the imported mesh. Failure warns and leaves the map import complete.")
+                    .hover_text_once("After the map import, generate a surface depth sidecar from the imported mesh. Failure warns and leaves the map import complete.")
                     .changed();
                 let (bytes, seconds) =
                     crate::estimates::mesh_depth(self.mesh_depth_resolution);
@@ -1437,7 +1438,7 @@ impl Setup {
                             .truncate()
                             .halign(egui::Align::Max),
                     )
-                    .on_hover_text(eta);
+                    .hover_text_once(eta);
                 });
             }
         });
@@ -1497,7 +1498,7 @@ impl Setup {
             let names: Vec<_> = pending.iter().map(|(label, _, _)| label.as_str()).collect();
             let next = format!("Next: {}", names.join(", "));
             ui.add(egui::Label::new(egui::RichText::new(&next).weak()).truncate())
-                .on_hover_text(next);
+                .hover_text_once(next);
         }
     }
     /// Spinner with its own reserved square so it can never paint over text.
@@ -1614,13 +1615,13 @@ impl Setup {
             );
             if let Some(message) = self.logs.back() {
                 ui.add(egui::Label::new(message.as_str()).truncate())
-                    .on_hover_text(message.as_str());
+                    .hover_text_once(message.as_str());
             }
             let cancel = ui.add_enabled(!self.cancelling, egui::Button::new("Cancel import"));
             if self.cancelling {
                 cancel
                     .clone()
-                    .on_disabled_hover_text("Cancellation already requested\u{2026}");
+                    .disabled_hover_text_once("Cancellation already requested\u{2026}");
             }
             if cancel.clicked() {
                 self.request_cancel();
@@ -1703,7 +1704,6 @@ impl Setup {
                 if !self.mesh_depth_explicit() {
                     ui.label(format!("{} installation", self.profile.label()));
                 } else {
-                    ui.label("Generate a Mesh Depth sidecar from the already imported mesh. No game folder or reimport is needed.");
                 }
                 ui.add_enabled_ui(!self.running, |ui| {
                     if !self.mesh_depth_explicit() {
@@ -1715,7 +1715,7 @@ impl Setup {
                         if self.picking {
                             browse
                                 .clone()
-                                .on_disabled_hover_text("A folder picker is already open.");
+                                .disabled_hover_text_once("A folder picker is already open.");
                         } else if browse.clicked() {
                             self.picking=true;let tx=self.sender.clone();let ctx=ctx.clone();
                             thread::spawn(move || {let _=tx.send(Message::Folder(crate::dialogs::pick(crate::dialogs::Kind::GameFolder).ok().flatten()));ctx.request_repaint();});

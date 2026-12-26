@@ -409,7 +409,7 @@ def run(args):
             # the streamed object cache. Label this as an exit, not as a recovered arch model.
             endpoint = dict(
                 id=arch["id"] + ":exit",
-                name="Arch exit · " + arch["identifier"],
+                name="Arch Exit – " + arch["identifier"],
                 position_xyz=arch["destination_xyz"],
                 identifier=arch["identifier"],
                 endpoint_only=True,

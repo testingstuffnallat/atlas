@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui_polish::HoverTextOnce as _;
 #[derive(Clone)]
 enum Nav {
     Entry(String),
@@ -297,13 +298,12 @@ impl Dashboard {
             crate::ui_polish::BAR_HEIGHT,
             Some(ACCENT()),
         );
-        ui.weak("Counts every imported record. Some may be unused or unreachable, so 100% may not be possible.");
+        ui.weak("100% may not be possible.");
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.only_missing, "Show Remaining Only");
             if group == "Data Boxes" {
-                ui.weak("Visited checkmarks sync with the Map; an unlocked blueprint does not prove a particular box was opened.");
             } else if group == "PDAs" {
-                            }
+            }
         });
         self.search(ui, "Search progress…");
         let query = crate::ui_polish::normalised_query(&self.search);
@@ -377,11 +377,11 @@ impl Dashboard {
                                 let checkbox = ui
                                     .add_enabled(!recorded, egui::Checkbox::new(&mut checked, ""));
                                 if recorded {
-                                    checkbox.on_disabled_hover_text(
+                                    checkbox.disabled_hover_text_once(
                                         "Recorded in your save; this cannot be unchecked here.",
                                     );
                                 } else if checkbox
-                                    .on_hover_text(if row.visit_key.is_some() {
+                                    .hover_text_once(if row.visit_key.is_some() {
                                         "Mark visited, synced with the Map"
                                     } else {
                                         "Mark as done manually"
@@ -425,12 +425,12 @@ impl Dashboard {
                                     &row.display,
                                 );
                                 if recorded {
-                                    title.on_hover_text(format!(
+                                    title.hover_text_once(format!(
                                         "{}\nRecorded in your save.",
                                         row.display
                                     ));
                                 } else if title
-                                    .on_hover_text(format!(
+                                    .hover_text_once(format!(
                                         "{}\nClick to mark done manually",
                                         row.display
                                     ))
@@ -455,7 +455,7 @@ impl Dashboard {
                                         if (row.position.is_some() || row.tech.is_some())
                                             && ui
                                                 .small_button("Map")
-                                                .on_hover_text("Find on Map")
+                                                .hover_text_once("Find on Map")
                                                 .clicked()
                                         {
                                             *action = Some(Action::Map {
@@ -466,7 +466,7 @@ impl Dashboard {
                                         if let Some(nav) = &row.nav
                                             && ui
                                                 .small_button("Open")
-                                                .on_hover_text(match nav {
+                                                .hover_text_once(match nav {
                                                     Nav::Entry(_) => "Open in Encyclopedia",
                                                     Nav::Blueprint(_) => "Open in Blueprints",
                                                     Nav::Event(_) => "Open in Progression",

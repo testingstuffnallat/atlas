@@ -1,5 +1,6 @@
 //! Optional authored geometry and point overlays, independent of object selection.
 use atlas_core::{MapLayer, Metadata, Placement, classify_layer};
+use crate::ui_polish::HoverTextOnce as _;
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -159,10 +160,24 @@ pub struct Overlays {
     arches: bool,
     brine: bool,
 }
+/// Databox labels use an en dash, other joined labels a comma;
+/// older imports generated middle dots.
+pub fn site_display_name(name: &str) -> String {
+    if let Some(rest) = name
+        .strip_prefix("Data box · ")
+        .or_else(|| name.strip_prefix("Data Box · "))
+    {
+        return format!("Data Box – {rest}");
+    }
+    name.replace(" · ", ", ")
+}
 impl Overlays {
     pub fn new(ctx: &egui::Context, meta: &Metadata, batches: &BTreeMap<[i32; 3], String>) -> Self {
         let mut sites: Sites = serde_json::from_str(atlas_core::assets::text("overlay-sites.json"))
             .expect("Authored overlay sites");
+        for site in &mut sites.sites {
+            site.name = site_display_name(&site.name);
+        }
         let features: WorldFeatures = atlas_core::assets::optional_bytes("world-features.json")
             .and_then(|bytes| serde_json::from_slice(bytes).ok())
             .unwrap_or_default();
@@ -207,7 +222,7 @@ impl Overlays {
             sites.sites.push(Site {
                 id: arch.id.clone(),
                 kind: "AlienArch".into(),
-                name: arch.name.clone(),
+                name: site_display_name(&arch.name),
                 position_xyz: arch.position_xyz,
                 prefab: arch.prefab.clone(),
                 source: arch.source.clone(),
@@ -557,7 +572,7 @@ impl Overlays {
         ui.add_enabled_ui(!self.features.arches.is_empty(), |ui| {
             let arches = ui.checkbox(&mut self.arches, "Alien Arches and Links");
             if self.features.arches.is_empty() {
-                arches.on_disabled_hover_text(
+                arches.disabled_hover_text_once(
                     "Import World features in Import data to show alien arches.",
                 );
             }
@@ -567,17 +582,17 @@ impl Overlays {
         ui.add_enabled_ui(!self.features.brine_pools.is_empty(), |ui| {
             let brine = ui.checkbox(&mut self.brine, "Brine Pools");
             if self.features.brine_pools.is_empty() {
-                brine.on_disabled_hover_text(
+                brine.disabled_hover_text_once(
                     "Import World features in Import data to show brine pools.",
                 );
             } else {
-                brine.on_hover_text("Green is acidic, blue is not.");
+                brine.hover_text_once("Green is acidic, blue is not.");
             }
         });
     }
     pub fn hazard_controls(&mut self, ui: &mut egui::Ui) {
         if self.hazards_available {
-            ui.checkbox(&mut self.radiation,"Radiation Radius").on_hover_text("Horizontal reach at all depths; actual exposure varies. Does not read your save.");
+            ui.checkbox(&mut self.radiation,"Radiation Radius").hover_text_once("Horizontal reach at all depths; actual exposure varies. Does not read your save.");
             if self.radiation {
                 crate::ui_polish::slider(
                     ui,
@@ -602,7 +617,7 @@ impl Overlays {
                 });
             }
             ui.checkbox(&mut self.explosion, "Explosion Damage Radius")
-                .on_hover_text(format!(
+                .hover_text_once(format!(
                     "One-time {} m damage sphere at all depths; the {} m force wave is not drawn.",
                     self.hazards.explosion.damage_radius, self.hazards.explosion.force_radius
                 ));
@@ -611,7 +626,7 @@ impl Overlays {
     pub fn treader_controls(&mut self, ui: &mut egui::Ui) {
         if self.routes_available {
             ui.checkbox(&mut self.treaders, "Sea Treader Path")
-                .on_hover_text("Route waypoints, traversed back and forth. Surface layer.");
+                .hover_text_once("Route waypoints, traversed back and forth. Surface layer.");
             let grazing_time = self
                 .routes
                 .paths
@@ -619,7 +634,7 @@ impl Overlays {
                 .flat_map(|route| route.grazing_times.iter().copied())
                 .fold(0.0_f32, f32::max);
             ui.checkbox(&mut self.grazing, "Sea Treader Grazing Zones")
-                .on_hover_text(format!(
+                .hover_text_once(format!(
                     "Waypoint grazing leash regions, radius is the larger of the authored grazing range and the minimum leash distance. Longest authored grazing time {grazing_time:.0} s. Surface layer."
                 ));
         }
@@ -630,7 +645,7 @@ impl Overlays {
         }
         if self.build_available {
             ui.checkbox(&mut self.build_area, "Vehicle Bay Exclusion Zone")
-                .on_hover_text(
+                .hover_text_once(
                     "Red is excluded for Cyclops and rocket spawns; Seamoth and Prawn bypass this.",
                 );
             if self.build_area {

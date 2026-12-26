@@ -1,5 +1,6 @@
 //! Map state, saved-object indexes and inspection.
 use super::*;
+use crate::ui_polish::HoverTextOnce as _;
 mod interaction;
 /// Full-depth Y range (metres) the map inventory/filter covers: below the
 /// deepest authored terrain to above the surface. One definition so the
@@ -456,7 +457,7 @@ pub(crate) fn right_check(
             &format!("{label}\n{hint}"),
         );
         let checkbox =
-            crate::ui_polish::right_checkbox(ui, checked, row_height).on_hover_text(hint);
+            crate::ui_polish::right_checkbox(ui, checked, row_height).hover_text_once(hint);
         #[cfg(test)]
         if ui.clip_rect().y_range().contains(checkbox.rect.center().y) {
             assert!(
@@ -1893,7 +1894,7 @@ impl Atlas {
                         };
                         if ui
                             .checkbox(&mut checked, label)
-                            .on_hover_text(help)
+                            .hover_text_once(help)
                             .changed()
                         {
                             if checked {
@@ -2029,7 +2030,7 @@ impl Atlas {
                 }
                 let e = &self.meta.types[chosen];
                 ui.strong(self.names.label(e));
-                ui.label(format!("Pickupable: {}", self.filters.pickupable(e))).on_hover_text("The game's default for this object. Scripts, containment and inventory room can change whether pickup succeeds.");
+                ui.label(format!("Pickupable: {}", self.filters.pickupable(e))).hover_text_once("The game's default for this object. Scripts, containment and inventory room can change whether pickup succeeds.");
                 let tech = self.names.tech_name(e).unwrap_or(&e.tech);
                 if !tech.is_empty() && (self.names.show_techtype || self.names.show_techtype_id) { ui.label(format!("Internal name: {}", self.names.label(e))); }
                 let mut properties = BTreeMap::new();
@@ -2069,7 +2070,7 @@ impl Atlas {
                                 )
                             };
                             ui.label(label.replace(" · ", ", "))
-                                .on_hover_text(key.replace(" · ", ", "));
+                                .hover_text_once(key.replace(" · ", ", "));
                             if let Some(text) = value.as_str() {
                                 ui.label(text);
                             } else {
@@ -2332,7 +2333,6 @@ impl Atlas {
                     .strong()
                     .color(crate::ui_polish::GOLD()),
             );
-            ui.label(egui::RichText::new("Weights below are source weight ÷ slot density, before normalisation and player-progress restrictions. These are possibilities, not guaranteed objects.").small().weak());
             if let Some(candidates) = self.meta.candidates.get(&s.biome.to_string()) {
                 for c in candidates.iter().filter(|c| eligible(c, &s)) {
                     if ui

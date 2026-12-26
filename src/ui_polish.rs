@@ -10,6 +10,50 @@
 //! `MAP_*`/`SITE_*`, muted toward this palette.
 use eframe::egui::{self, Color32, RichText};
 
+/// The one tooltip system. egui stacks a tooltip for every
+/// `on_hover_text` call on overlapping responses, so a row and the
+/// button or label inside it showed two tooltips at once. Every
+/// hover text in Atlas goes through this trait instead: the first
+/// hovered widget to claim the frame shows its tooltip, and every
+/// later claim that frame is dropped. Inner widgets draw before
+/// their row's hover is attached, so the most specific tooltip
+/// wins.
+pub trait HoverTextOnce {
+    fn hover_text_once(self, text: impl Into<egui::WidgetText>) -> Self;
+    fn disabled_hover_text_once(self, text: impl Into<egui::WidgetText>) -> Self;
+}
+impl HoverTextOnce for egui::Response {
+    fn hover_text_once(self, text: impl Into<egui::WidgetText>) -> Self {
+        if claim_tooltip(&self) {
+            self.on_hover_text(text)
+        } else {
+            self
+        }
+    }
+    fn disabled_hover_text_once(self, text: impl Into<egui::WidgetText>) -> Self {
+        if claim_tooltip(&self) {
+            self.on_disabled_hover_text(text)
+        } else {
+            self
+        }
+    }
+}
+fn claim_tooltip(response: &egui::Response) -> bool {
+    if !response.contains_pointer() {
+        return false;
+    }
+    let frame = response.ctx.cumulative_frame_nr();
+    response.ctx.data_mut(|data| {
+        let id = egui::Id::new("atlas-tooltip-claimed-frame");
+        if data.get_temp::<u64>(id) == Some(frame) {
+            false
+        } else {
+            data.insert_temp(id, frame);
+            true
+        }
+    })
+}
+
 // ---------------------------------------------------------------- palette
 /// Selectable themes. Every theme has a dark and a light variant;
 /// Atlas dark is the default and matches the original palette exactly.
@@ -1282,7 +1326,7 @@ pub fn selectable_row_sized(
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), full_text)
     });
-    response.on_hover_text(full_text)
+    response.hover_text_once(full_text)
 }
 
 /// A selectable list row with its icon slots inside the selection
@@ -1428,7 +1472,7 @@ pub fn selectable_icon_row(
             color,
         );
     }
-    response.on_hover_text(full_text)
+    response.hover_text_once(full_text)
 }
 
 /// A full-width selectable text-only list row.
@@ -1510,7 +1554,7 @@ pub fn danger_small_button(text: &str) -> egui::Button<'_> {
 /// Icon-only button: minimum 28x28 click target, tooltip required.
 pub fn icon_button(ui: &mut egui::Ui, text: &str, tooltip: &str) -> egui::Response {
     ui.add_sized([28., 28.], egui::Button::new(text))
-        .on_hover_text(tooltip)
+        .hover_text_once(tooltip)
 }
 
 /// Shared dialog window: one place for collapsible/resizable
@@ -1844,7 +1888,7 @@ pub fn map_bottom_bar(
                 .truncate()
                 .halign(egui::Align::Center),
         )
-        .on_hover_text(counter_hover);
+        .hover_text_once(counter_hover);
     }
     let export_clicked = ui
         .scope_builder(egui::UiBuilder::new().max_rect(export_rect), |ui| {
@@ -1881,7 +1925,7 @@ pub fn expand_collapse_all_enabled(ui: &mut egui::Ui, open: &mut Option<bool>, e
                     *open = Some(value);
                 }
             } else {
-                button.on_disabled_hover_text("Clear the search to expand or collapse groups.");
+                button.disabled_hover_text_once("Clear the search to expand or collapse groups.");
             }
         }
     });
@@ -1967,7 +2011,7 @@ pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
             );
         })
         .response;
-    response.on_hover_text(text)
+    response.hover_text_once(text)
 }
 
 /// Width a `value_box` showing `text` needs, so callers can reserve
@@ -2025,7 +2069,7 @@ pub fn value_box(
         );
         ui.painter().galley(pos, galley, color);
     }
-    response.on_hover_text(tooltip)
+    response.hover_text_once(tooltip)
 }
 
 // ------------------------------------------------------------ search field
@@ -2355,7 +2399,7 @@ pub fn truncated_label(
         egui::Sense::hover(),
     );
     paint_truncated(ui, rect, text, false);
-    response.on_hover_text(full_text)
+    response.hover_text_once(full_text)
 }
 
 /// A filesystem path on one line, truncating to the column with
@@ -2388,7 +2432,7 @@ pub fn list_label(
     let galley = ui.painter().layout_job(job);
     let pos = egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0);
     ui.painter().galley(pos, galley, color);
-    response.on_hover_text(full_text)
+    response.hover_text_once(full_text)
 }
 
 /// Paint a progress bar with a visible background track.
@@ -3326,7 +3370,7 @@ pub fn collapsing_section_state<R>(
             result = Some(content(ui));
         });
     ui.separator();
-    let header = response.header_response.on_hover_text(title);
+    let header = response.header_response.hover_text_once(title);
     (result, header.clicked())
 }
 
@@ -3481,7 +3525,7 @@ pub fn resizable_section_enabled<R>(
     response
         .header_response
         .clone()
-        .on_hover_text(&full_heading);
+        .hover_text_once(&full_heading);
     // Drag divider under the section, rendered whether open or closed so
     // it can serve as the one separator line between stacked sections.
     let (rect, divider) = ui.allocate_exact_size(
@@ -3517,7 +3561,7 @@ pub fn resizable_section_enabled<R>(
     if divider.double_clicked() {
         ui.ctx().data_mut(|data| data.remove::<f32>(height_id));
     }
-    divider.on_hover_text("Drag to resize section; double-click to auto-fit");
+    divider.hover_text_once("Drag to resize section; double-click to auto-fit");
     (result, response.header_response.clicked())
 }
 
@@ -5287,6 +5331,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_one_tooltip_claims_a_frame() {
+        // Overlapping row and inner widget both hovered: the first
+        // claim wins, the second is dropped, so two tooltips can
+        // never stack.
+        let ctx = egui::Context::default();
+        crate::apply_atlas_theme(&ctx, 18.0);
+        let mut claims = (false, false);
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(420., 600.),
+                    )),
+                    events: vec![egui::Event::PointerMoved(egui::pos2(60., 28.))],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let rect = egui::Rect::from_min_size(
+                            egui::pos2(8., 8.),
+                            egui::vec2(200., 40.),
+                        );
+                        let inner = ui.interact(
+                            rect,
+                            egui::Id::new("tooltip-test-inner"),
+                            egui::Sense::click(),
+                        );
+                        claims.0 = claim_tooltip(&inner);
+                        let outer = ui.interact(
+                            rect,
+                            egui::Id::new("tooltip-test-outer"),
+                            egui::Sense::click(),
+                        );
+                        claims.1 = claim_tooltip(&outer);
+                    });
+                },
+            );
+        }
+        assert!(claims.0, "first hovered widget claims the tooltip");
+        assert!(!claims.1, "second claim in the same frame is dropped");
+    }
     #[test]
     fn centered_row_bounds_height_and_centres_children() {
         // Marker-row regression: a right-aligned button group in an

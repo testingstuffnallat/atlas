@@ -13,6 +13,7 @@
 //! folder, which is reorganised into its subfolder inside that same
 //! folder (see migrate_flat_dataset).
 use eframe::egui;
+use crate::ui_polish::HoverTextOnce as _;
 use std::{
     path::{Path, PathBuf},
     sync::OnceLock,
@@ -403,7 +404,7 @@ impl Settings {
             if self.picker.is_some() {
                 choose
                     .clone()
-                    .on_disabled_hover_text("A folder picker is already open.");
+                    .disabled_hover_text_once("A folder picker is already open.");
             }
             if choose.clicked() {
                 self.picker = Some(crate::dialogs::spawn(
@@ -415,7 +416,11 @@ impl Settings {
                 self.path = crate::setup::default_app_dir().display().to_string();
             }
         });
-        ui.label(egui::RichText::new("Everything Atlas writes goes in this folder: imported data for both games, settings, logs, tools and import work. Choose an empty folder or an existing Atlas folder. Files are not moved from the previous folder; a legacy dataset already inside the chosen folder is reorganised into its subfolder there.").small().weak());
+        ui.label(
+            egui::RichText::new("Files are not moved from the previous folder.")
+                .small()
+                .weak(),
+        );
         if busy {
             ui.label(
                 egui::RichText::new(
@@ -433,15 +438,15 @@ impl Settings {
         if busy {
             use_folder
                 .clone()
-                .on_disabled_hover_text("Wait for imports and exports to finish.");
+                .disabled_hover_text_once("Wait for imports and exports to finish.");
         } else if !changed {
             use_folder
                 .clone()
-                .on_disabled_hover_text("This is already the current folder.");
+                .disabled_hover_text_once("This is already the current folder.");
         } else if self.picker.is_some() {
             use_folder
                 .clone()
-                .on_disabled_hover_text("A folder picker is already open.");
+                .disabled_hover_text_once("A folder picker is already open.");
         }
         if use_folder.clicked() {
             match save_location(

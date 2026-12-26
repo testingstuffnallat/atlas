@@ -65,9 +65,17 @@ class BaseRuleExtractionTests(unittest.TestCase):
                 base,
                 prefabs,
                 evidence,
-                built_components={"BaseBioReactor": {"PowerSource": {"maxPower": 12}}},
+                built_components={
+                    "BaseBioReactor": {
+                        "PowerSource": {"maxPower": 12},
+                        "StorageContainer": {"width": 4, "height": 4},
+                    }
+                },
             )
             self.assertEqual(rules["energy"]["bioreactor"]["capacity"], 12)
+            self.assertEqual(rules["energy"]["bioreactor"]["storage_width"], 4)
+            self.assertEqual(rules["energy"]["bioreactor"]["storage_height"], 4)
+            self.assertIsNone(rules["energy"]["nuclear"]["storage_width"])
 
     def test_below_zero_docking_uses_dockable_and_room_loads_are_code_gated(self):
         with tempfile.TemporaryDirectory() as d:

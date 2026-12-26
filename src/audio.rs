@@ -3,6 +3,7 @@
 //! The index is the authority for available tracks. Resolve each relative path under
 //! the imported audio directory and reject traversal before opening a file.
 use eframe::egui;
+use crate::ui_polish::HoverTextOnce as _;
 use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
 use serde::Deserialize;
 use std::{
@@ -86,7 +87,7 @@ impl Player {
                     } else {
                         crate::format::track_label(&track.label)
                     };
-                    ui.label(&label).on_hover_text(format!(
+                    ui.label(&label).hover_text_once(format!(
                         "{}{}",
                         track.source_event,
                         if track.render_parameters.is_empty() {
