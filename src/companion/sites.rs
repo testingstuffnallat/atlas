@@ -1393,7 +1393,11 @@ impl Dashboard {
                             }
                         },
                     );
-                    for category in result.categories.iter().filter(|c| c.main) {
+                    // Every category is its own collapsible card:
+                    // main categories default open, secondary ones
+                    // (Fragments, Databoxes, Wrecks, Lifepods, Flora,
+                    // Other) default collapsed. No outer Other card.
+                    for category in &result.categories {
                         self.category_card(
                             ui,
                             data,
@@ -1406,39 +1410,6 @@ impl Dashboard {
                             action,
                         );
                     }
-                    let other_total: f64 = result
-                        .categories
-                        .iter()
-                        .filter(|c| !c.main)
-                        .map(|c| c.total)
-                        .sum();
-                    site_card(
-                        ui,
-                        &site,
-                        "Other",
-                        false,
-                        Some((format_expected(other_total), MUTED())),
-                        &section_filter,
-                        |ui| {
-                            for category in result.categories.iter().filter(|c| !c.main) {
-                                crate::ui_polish::collapsing_header(
-                                    ui,
-                                    &format!(
-                                        "{} – {}",
-                                        category.label,
-                                        format_expected(category.total)
-                                    ),
-                                )
-                                .default_open(false)
-                                .id_salt(("site-category", &site, &category.label))
-                                .show(ui, |ui| {
-                                    self.category_rows(
-                                        ui, data, root, category, result, &wanted, action,
-                                    );
-                                });
-                            }
-                        },
-                    );
                 }
             })
         });
@@ -1573,7 +1544,7 @@ fn filter_material_catalogue(
 
 /// Section filter choices under Wanted Materials: All plus each
 /// card section, in card order.
-const SITE_SECTIONS: [&str; 13] = [
+const SITE_SECTIONS: [&str; 18] = [
     "All",
     "Overview",
     "Site Score",
@@ -1586,6 +1557,11 @@ const SITE_SECTIONS: [&str; 13] = [
     "Passive Fauna",
     "Hostile Fauna",
     "Leviathans",
+    "Fragments",
+    "Databoxes",
+    "Wrecks",
+    "Lifepods",
+    "Flora",
     "Other",
 ];
 /// Section filter buttons spanning the full tab width: buttons
@@ -1911,8 +1887,11 @@ impl Dashboard {
             ui,
             site_name,
             &category.label,
-            true,
-            Some((format_expected(category.total), ACCENT())),
+            category.main,
+            Some((
+                format_expected(category.total),
+                if category.main { ACCENT() } else { MUTED() },
+            )),
             section_filter,
             |ui| {
                 if category.label == "Passive Fauna" && result.unknown_fauna > 0. {
@@ -2602,16 +2581,15 @@ mod tests {
         assert_eq!(row.materials[0].2, 23.);
     }
     #[test]
-    fn section_filter_lists_all_and_every_main_section() {
+    fn section_filter_lists_all_and_every_section() {
         assert_eq!(SITE_SECTIONS[0], "All");
-        for category in SiteCategory::ALL.iter().filter(|c| c.main()) {
+        for category in SiteCategory::ALL.iter() {
             assert!(
                 SITE_SECTIONS.contains(&category.label()),
                 "{}",
                 category.label()
             );
         }
-        assert!(SITE_SECTIONS.contains(&"Other"));
     }
     #[test]
     fn deposit_rows_show_material_name_only() {
