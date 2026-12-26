@@ -457,9 +457,6 @@ pub const SECTION_HEIGHT_MD: f32 = 280.0;
 pub const SECTION_HEIGHT_LG: f32 = 420.0;
 pub const SECTION_HEIGHT_XL: f32 = 560.0;
 pub const SECTION_MIN_HEIGHT: f32 = 70.0;
-/// One list/detail split for Tools sub-views (was 29% vs 32%).
-pub const LIST_SPLIT_FRACTION: f32 = 0.32;
-
 /// Sidebar width system: navigation, list and inspector panels.
 #[derive(Clone, Copy)]
 pub struct SidebarWidths {
@@ -683,9 +680,124 @@ pub fn scaled_height(ui: &egui::Ui, at_default_text: f32) -> f32 {
             .clamp(1.0, MAX_TEXT_SIZE / SCALED_HEIGHT_DESIGN_TEXT_SIZE)
 }
 
-/// Width of a list pane in a list/detail split at the current width.
-pub fn list_split_width(ui: &egui::Ui) -> f32 {
-    (ui.available_width() * LIST_SPLIT_FRACTION).clamp(200.0, 350.0)
+/// Longest measured text width, for a panel's initial auto-fit.
+/// Callers pass the full, unfiltered row set so searching cannot
+/// change the seed, and add their own icon/value/padding reserves.
+pub fn longest_text_width<'a>(ui: &egui::Ui, texts: impl IntoIterator<Item = &'a str>) -> f32 {
+    texts
+        .into_iter()
+        .map(|text| text_width(ui, text))
+        .fold(0.0_f32, f32::max)
+}
+
+/// Shared resizable list/detail split for Tools panels.
+///
+/// The left panel seeds once, in this session, from
+/// `auto_fit_width` (the caller measures the longest row), then
+/// stays at that width: later searches, selections and content
+/// changes never auto-resize it. Dragging the separator itself
+/// sets a persisted user width; double-clicking it re-seeds from
+/// the current auto-fit. The displayed width is clamped to leave
+/// a usable detail pane at narrow windows, but the stored width
+/// is preserved, so widening the window restores it instead of
+/// snapping the panel to a new size. Content is pinned to the
+/// panel width, so rows wrap or truncate inside it and no
+/// horizontal scrollbar appears.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SplitSide {
+    Left,
+    Right,
+}
+
+pub fn resizable_split_panel(
+    ui: &mut egui::Ui,
+    id: &str,
+    auto_fit_width: f32,
+    mut content: impl FnMut(&mut egui::Ui, SplitSide),
+) {
+    const SEPARATOR_WIDTH: f32 = 8.0;
+    const DETAIL_MIN_WIDTH: f32 = 240.0;
+    let total = ui.available_width().max(0.0);
+    let height = ui.available_height().max(0.0);
+    let seed_id = ui.make_persistent_id(("resizable-split-seed", id));
+    let user_id = ui.make_persistent_id(("resizable-split-user-width", id));
+    let seed = ui
+        .ctx()
+        .data_mut(|data| data.get_temp::<f32>(seed_id))
+        .filter(|width| width.is_finite() && *width > 0.0)
+        .unwrap_or_else(|| {
+            let seed = auto_fit_width.max(LIST_SIDEBAR.min);
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(seed_id, seed));
+            seed
+        });
+    let stored = ui
+        .ctx()
+        .data_mut(|data| data.get_persisted::<f32>(user_id))
+        .filter(|width| width.is_finite() && *width > 0.0)
+        .unwrap_or(seed);
+    // Leave a usable detail pane where the window allows it; at
+    // very narrow widths the list may take most of the space and
+    // the detail wraps below its minimum rather than overflowing.
+    let max_left = (total - SEPARATOR_WIDTH - DETAIL_MIN_WIDTH)
+        .max(LIST_SIDEBAR.min)
+        .min(total.max(LIST_SIDEBAR.min));
+    let left_width = stored.clamp(LIST_SIDEBAR.min.min(total.max(0.0)), max_left);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.allocate_ui_with_layout(
+            egui::vec2(left_width, height),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(left_width);
+                ui.set_max_width(left_width);
+                content(ui, SplitSide::Left);
+            },
+        );
+        let (rect, separator) = ui.allocate_exact_size(
+            egui::vec2(SEPARATOR_WIDTH, height),
+            egui::Sense::click_and_drag(),
+        );
+        let hovered = separator.hovered() || separator.dragged();
+        let stroke = ui.style().visuals.widgets.noninteractive.bg_stroke;
+        ui.painter().line_segment(
+            [
+                egui::pos2(rect.center().x, rect.top()),
+                egui::pos2(rect.center().x, rect.bottom()),
+            ],
+            if hovered {
+                egui::Stroke::new(2.5_f32, ACCENT())
+            } else {
+                stroke
+            },
+        );
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        if separator.dragged() {
+            let width = (left_width + separator.drag_delta().x)
+                .clamp(LIST_SIDEBAR.min, max_left.max(LIST_SIDEBAR.min));
+            ui.ctx()
+                .data_mut(|data| data.insert_persisted(user_id, width));
+        }
+        if separator.double_clicked() {
+            ui.ctx().data_mut(|data| {
+                data.remove::<f32>(user_id);
+                data.insert_temp(seed_id, auto_fit_width.max(LIST_SIDEBAR.min));
+            });
+        }
+        separator.hover_text_once("Drag to resize panel; double-click to auto-fit");
+        let right_width = (total - left_width - SEPARATOR_WIDTH).max(0.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(right_width, height),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(right_width);
+                ui.set_max_width(right_width);
+                content(ui, SplitSide::Right);
+            },
+        );
+    });
 }
 
 /// A heading that wraps to the panel, left-aligned. Long entry
@@ -1484,10 +1596,11 @@ pub fn selectable_icon_row_tagged(
     width: f32,
     icons: &[Option<egui::TextureHandle>],
     icon_size: f32,
+    right_text: Option<(&str, Color32)>,
     tag: Option<&str>,
 ) -> egui::Response {
     selectable_icon_row_inner(
-        ui, selected, text, full_text, width, icons, icon_size, None, tag,
+        ui, selected, text, full_text, width, icons, icon_size, right_text, tag,
     )
 }
 
@@ -1514,11 +1627,18 @@ fn selectable_icon_row_inner(
     // A long status truncates inside the row instead of painting
     // back over the name and icons: it may take at most the inner
     // width left after a minimum name slot and the gap.
-    let right_width = match (right_text, tag) {
-        (Some((text, _)), _) => text_width(ui, text).min((inner - gap - 24.0).max(0.0)),
-        (None, Some(tag)) => value_box_width(ui, tag).min((inner - gap - 24.0).max(0.0)),
-        (None, None) => 0.0,
-    };
+    let value_width = right_text
+        .map(|(text, _)| text_width(ui, text))
+        .unwrap_or(0.0);
+    let tag_width = tag.map(|tag| value_box_width(ui, tag)).unwrap_or(0.0);
+    let right_width = (value_width
+        + tag_width
+        + if value_width > 0.0 && tag_width > 0.0 {
+            gap
+        } else {
+            0.0
+        })
+    .min((inner - gap - 24.0).max(0.0));
     let name_width = (inner
         - if right_width > 0.0 {
             right_width + gap
@@ -1631,6 +1751,19 @@ fn selectable_icon_row_inner(
             galley,
             color,
         );
+    }
+    if let Some(tag) = tag.filter(|text| !text.is_empty()) {
+        // Tag sits left of the right value when both are present.
+        let offset = if right_text.is_some() {
+            value_width + gap
+        } else {
+            0.0
+        };
+        let tag_rect = egui::Rect::from_min_max(
+            rect.min,
+            egui::pos2(rect.right() - offset, rect.bottom()),
+        );
+        paint_classification_tag(ui, &painter, tag_rect, padding.x, tag);
     }
     response.hover_text_once(full_text)
 }
@@ -2704,6 +2837,33 @@ pub fn slider(
     text: &str,
     value_sample: &str,
 ) -> egui::Response {
+    // A stable id from the label, not the auto-id sequence: a
+    // conditional widget appearing or disappearing above the
+    // slider (the old Power Generation "Example" label did this
+    // mid-drag) must not change the slider's id and drop the
+    // drag. Loop callers already push_id per row, so equal
+    // labels in different rows stay distinct.
+    let salt = if text.is_empty() { value_sample } else { text };
+    if salt.is_empty() {
+        slider_inner(ui, slider, text, value_sample)
+    } else {
+        // push_id alone still mixes the parent auto-id sequence
+        // into the child unique id, so use a global scope seeded
+        // from the parent's stable id plus the label.
+        let id = ui.make_persistent_id(("atlas-slider", salt));
+        ui.scope_builder(egui::UiBuilder::new().id(id), |ui| {
+            slider_inner(ui, slider, text, value_sample)
+        })
+        .inner
+    }
+}
+
+fn slider_inner(
+    ui: &mut egui::Ui,
+    slider: egui::Slider<'_>,
+    text: &str,
+    value_sample: &str,
+) -> egui::Response {
     // Value box: measured text plus DragValue padding; label measured
     // as-is. Two item gaps separate rail, value and label.
     let reserved = if text.is_empty() && value_sample.is_empty() {
@@ -2745,6 +2905,9 @@ pub fn wrapped_toolbar_slider(
     text: &str,
     value_sample: &str,
 ) -> egui::Response {
+    // Wrap decision in the parent row, before the stable-id
+    // scope: inside the scope the cursor/max_rect no longer
+    // describe the space left on this row.
     let reserved = text_width(ui, value_sample)
         + 24.
         + text_width(ui, text)
@@ -2759,6 +2922,24 @@ pub fn wrapped_toolbar_slider(
         ui.end_row();
     }
     let remaining = (ui.max_rect().right() - ui.cursor().min.x).max(0.0);
+    let salt = if text.is_empty() { value_sample } else { text };
+    if salt.is_empty() {
+        wrapped_toolbar_slider_inner(ui, slider, reserved, remaining)
+    } else {
+        let id = ui.make_persistent_id(("atlas-slider", salt));
+        ui.scope_builder(egui::UiBuilder::new().id(id), |ui| {
+            wrapped_toolbar_slider_inner(ui, slider, reserved, remaining)
+        })
+        .inner
+    }
+}
+
+fn wrapped_toolbar_slider_inner(
+    ui: &mut egui::Ui,
+    slider: egui::Slider<'_>,
+    reserved: f32,
+    remaining: f32,
+) -> egui::Response {
     let previous = ui.spacing().slider_width;
     ui.spacing_mut().slider_width = (remaining - reserved)
         .clamp(SLIDER_MIN_WIDTH, SLIDER_WIDTH)
@@ -3451,17 +3632,29 @@ impl CollapsingCustomHeader {
                 response.surrender_focus();
             }
             let openness = self.state.openness(ui.ctx());
-            if ui.is_rect_visible(rect) {
-                let color = ui.style().interact(&response).text_color();
-                paint_collapsing_triangle(ui, rect, openness, color);
-            }
+            let color = ui.style().interact(&response).text_color();
             self.header_response = Some(response.on_hover_cursor(egui::CursorIcon::PointingHand));
-            ui.vertical(|ui| {
+            let content = ui.vertical(|ui| {
                 ui.set_width(ui.available_width().max(0.0));
                 if header(ui) && self.toggle_allowed {
                     toggle_requested = true;
                 }
             });
+            // Centre the triangle on the header content, not on
+            // the standard row height: a taller header row (the
+            // crafting hierarchy root, whose icon slot makes it
+            // taller than a child row) otherwise leaves the
+            // triangle sitting above its checkbox and name.
+            let triangle_rect = egui::Rect::from_min_size(
+                rect.min,
+                egui::vec2(
+                    COLLAPSING_INDENT,
+                    content.response.rect.height().max(height),
+                ),
+            );
+            if ui.is_rect_visible(triangle_rect) {
+                paint_collapsing_triangle(ui, triangle_rect, openness, color);
+            }
         });
         if toggle_requested {
             self.state.toggle(ui);
@@ -3986,6 +4179,67 @@ mod tests {
         );
         assert!(long_height > normal_height, "long heading did not wrap");
         assert!(right_rect.width() >= 28.0 && right_rect.height() >= 28.0);
+    }
+
+    #[test]
+    fn custom_header_triangle_centres_on_tall_header_content() {
+        // Crafting hierarchy roots are taller than child rows
+        // (icon slot at the right); their triangle must centre
+        // on that taller row, not on the standard row height.
+        let ctx = egui::Context::default();
+        crate::apply_atlas_theme(&ctx, 18.0);
+        let mut content_rect = egui::Rect::NOTHING;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(300.0, 300.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        ui.set_width(300.0);
+                        let mut header = CollapsingCustomHeader::new(ui, "tall-root", true);
+                        header.show_header(ui, |ui| {
+                            content_rect = ui
+                                .allocate_exact_size(
+                                    egui::vec2(200.0, ICON_SLOT),
+                                    egui::Sense::hover(),
+                                )
+                                .0;
+                            false
+                        });
+                    });
+            },
+        );
+        let triangle_centre_y = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Path(path) if path.points.len() == 3 => {
+                    let top = path
+                        .points
+                        .iter()
+                        .map(|point| point.y)
+                        .fold(f32::INFINITY, f32::min);
+                    let bottom = path
+                        .points
+                        .iter()
+                        .map(|point| point.y)
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    Some((top + bottom) / 2.0)
+                }
+                _ => None,
+            })
+            .expect("collapsing triangle painted");
+        assert!(
+            (triangle_centre_y - content_rect.center().y).abs() < 1.0,
+            "triangle centre {triangle_centre_y}, content centre {}",
+            content_rect.center().y
+        );
     }
 
     #[test]
@@ -5356,6 +5610,50 @@ mod tests {
                 "Speed label escapes {panel_width}pt panel"
             );
         }
+    }
+
+    #[test]
+    fn slider_id_survives_conditional_widget_above_it() {
+        // Regression: the Power Generation "Example" label
+        // appeared/disappeared above the Thermal Plant sliders as
+        // values crossed the example values, shifting auto ids
+        // and dropping the drag mid-slide.
+        let ctx = egui::Context::default();
+        crate::apply_atlas_theme(&ctx, 18.0);
+        let mut plants = 1usize;
+        let mut ids = Vec::new();
+        for show_label in [true, false, true] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 500.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if show_label {
+                            ui.weak("Conditional");
+                        }
+                        ids.push(
+                            slider(
+                                ui,
+                                egui::Slider::new(&mut plants, 1..=100).text("Plants"),
+                                "Plants",
+                                "100",
+                            )
+                            .id,
+                        );
+                    });
+                },
+            );
+        }
+        assert_eq!(ids.len(), 3);
+        assert!(
+            ids.iter().all(|id| *id == ids[0]),
+            "slider id changed when a conditional widget toggled: {ids:?}"
+        );
     }
 
     #[test]

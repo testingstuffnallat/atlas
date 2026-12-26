@@ -1680,6 +1680,10 @@ fn guardrail_06_no_explainer_text() {
         "Assumptions:",
         "Example input is prefilled",
         "Example inputs are prefilled",
+        // Power Generation prefilled inputs carry no Example label
+        // anywhere; the conditional label also shifted slider ids
+        // mid-drag.
+        "ui.weak(\"Example\")",
         "Available means",
         "Load a save for recorded progress",
         "Counts every imported record",
@@ -1984,6 +1988,30 @@ fn legacy_unused_rows_carry_classification_tags() {
 }
 
 #[test]
+fn fuel_list_has_search_ranking_toggle_and_show_unused() {
+    let planning = include_str!("planning.rs");
+    for required in [
+        "Search fuel…",
+        "\"Per Slot\"",
+        "\"Per Item\"",
+        "\"Show Unused\"",
+        "fuel_entries(",
+        "fuel_aliases",
+    ] {
+        assert!(planning.contains(required), "fuel list missing {required}");
+    }
+    assert!(
+        !planning.contains("power/slot") && !planning.contains("power/item"),
+        "fuel badge must show amount only"
+    );
+    assert!(
+        planning.contains("collapsing_header(")
+            && planning.contains("\"Fuel Ranking – Per Slot\""),
+        "fuel ranking must be collapsible"
+    );
+}
+
+#[test]
 fn guardrail_12_rotate_and_remaining_label_formats() {
     assert_eq!(crate::format::times(0), "× 0");
     assert_eq!(crate::format::times(2), "× 2");
@@ -2126,5 +2154,114 @@ fn guardrail_14_base_planning_truncation_integrity_and_full_width_row() {
     assert!(
         !texts.iter().any(|t| t == "-" || t == "2" || t == ".00"),
         "integrity wrapped vertically: {texts:?}"
+    );
+}
+
+#[test]
+fn tools_split_panels_are_resizable_and_auto_fit_once() {
+    // Every Tools list/detail split goes through the shared
+    // resizable panel; fixed-fraction widths are banned there.
+    let mut panels = 0;
+    for file in [
+        "src/companion/commands.rs",
+        "src/companion/food.rs",
+        "src/companion/timeline.rs",
+        "src/planning.rs",
+    ] {
+        let source = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file),
+        )
+        .unwrap();
+        assert!(
+            !source.contains("list_split_width") && !source.contains("food_list_width"),
+            "{file}: fixed-fraction Tools panel width remains"
+        );
+        panels += source.matches("resizable_split_panel").count();
+    }
+    // Food, Garden (one call, two ids), Blueprints, Fuel,
+    // Progression and Commands.
+    assert!(panels >= 5, "only {panels} Tools split panels wired");
+
+    // Behaviour: seeds from the auto-fit width, ignores later
+    // auto-fit changes, drags narrower and stays there.
+    let ctx = egui::Context::default();
+    apply_atlas_theme(&ctx, 18.0);
+    ctx.style_mut(|s| s.animation_time = 0.0);
+    let left_width = std::cell::Cell::new(0.0);
+    let left_right = std::cell::Cell::new(0.0);
+    let run = |ctx: &egui::Context, auto_fit: f32, events: Vec<egui::Event>| {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000., 400.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    crate::ui_polish::resizable_split_panel(
+                        ui,
+                        "guardrail-tools-split",
+                        auto_fit,
+                        |ui, side| {
+                            if side == crate::ui_polish::SplitSide::Left {
+                                left_width.set(ui.available_width());
+                                left_right.set(ui.max_rect().right());
+                                ui.label("Creepvine seed cluster");
+                            } else {
+                                ui.label("Detail");
+                            }
+                        },
+                    );
+                });
+            },
+        );
+    };
+    run(&ctx, 420.0, vec![]);
+    assert!((left_width.get() - 420.0).abs() <= 1.0, "seed {}", left_width.get());
+    run(&ctx, 240.0, vec![]);
+    assert!(
+        (left_width.get() - 420.0).abs() <= 1.0,
+        "auto-fit change resized panel: {}",
+        left_width.get()
+    );
+    // Drag the separator (at x = panel margin + 420 + 4) left.
+    let start = Pos2::new(left_right.get() + 4.0, 200.0);
+    let press = vec![
+        egui::Event::PointerMoved(start),
+        egui::Event::PointerButton {
+            pos: start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ];
+    run(&ctx, 420.0, press);
+    run(
+        &ctx,
+        420.0,
+        vec![egui::Event::PointerMoved(Pos2::new(start.x - 120.0, 200.0))],
+    );
+    run(
+        &ctx,
+        420.0,
+        vec![egui::Event::PointerButton {
+            pos: Pos2::new(start.x - 120.0, 200.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    run(&ctx, 420.0, vec![]);
+    assert!(
+        left_width.get() < 380.0 && left_width.get() >= crate::ui_polish::LIST_SIDEBAR.min,
+        "drag did not stick: {}",
+        left_width.get()
+    );
+    let dragged = left_width.get();
+    run(&ctx, 600.0, vec![]);
+    assert!(
+        (left_width.get() - dragged).abs() <= 1.0,
+        "panel snapped back after drag: {} vs {dragged}",
+        left_width.get()
     );
 }

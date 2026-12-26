@@ -231,6 +231,34 @@ impl Evidence {
                 let category = resource["category"].as_str().unwrap_or("unknown");
                 if has_source || category != "unknown" {
                     evidence.sourced_techs.insert(tech.to_owned());
+                    // A sourced production/harvest record also proves
+                    // its output items obtainable, even when the
+                    // output's own record is unknown (knife samples,
+                    // shed teeth, kicked-up chunks and similar).
+                    for output in resource["outputs"].as_array().into_iter().flatten() {
+                        if let Some(output) =
+                            output["tech"].as_str().filter(|tech| !tech.is_empty())
+                        {
+                            evidence.sourced_techs.insert(output.to_owned());
+                        }
+                    }
+                    for key in ["harvest_output_tech", "output_tech"] {
+                        if let Some(output) = resource["statistics"][key]
+                            .as_str()
+                            .filter(|tech| !tech.is_empty())
+                        {
+                            evidence.sourced_techs.insert(output.to_owned());
+                        }
+                    }
+                    for output in resource["statistics"]["chunk_yields"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .filter(|tech| !tech.is_empty())
+                    {
+                        evidence.sourced_techs.insert(output.to_owned());
+                    }
                 }
             }
             for food in field_guide["foods"].as_array().into_iter().flatten() {
@@ -392,6 +420,18 @@ impl Evidence {
                 && !self.current_recipe_techs.contains(tech)
                 && !self.has_positive_route(tech))
                 || (self.raw_recipe_techs.contains(tech) && self.resource_is_unobtainable(tech)))
+    }
+
+    /// A fuel-table entry with no positive route and no current
+    /// recipe is unused/unobtainable in normal play: cut biome eggs
+    /// and similar table leftovers have neither. Current crafted
+    /// fuels and sourced/world/ingredient fuels stay visible.
+    /// Incomplete evidence hides nothing.
+    pub(crate) fn fuel_is_unused(&self, tech: &str) -> bool {
+        self.complete
+            && !tech.is_empty()
+            && !self.has_positive_route(tech)
+            && !self.current_recipe_techs.contains(tech)
     }
 
     /// Whether the evidence snapshot is complete enough to classify
@@ -1805,5 +1845,26 @@ mod tests {
         assert!(!stale.complete);
         assert!(!stale.resource_is_unobtainable("OrphanOre"));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fuel_unused_requires_no_route_and_no_current_recipe() {
+        let mut values = valid_values();
+        // Sourced harvest output proves the sample obtainable.
+        values[3]["resources"].as_array_mut().unwrap().push(serde_json::json!({
+            "tech": "PlacedOre", "name": "Placed Ore", "category": "harvest",
+            "source": ["Knife"],
+            "outputs": [{"tech": "OrphanOre", "name": "Orphan Ore"}],
+            "statistics": {"harvest_output_tech": "DroppedOre"}
+        }));
+        values[3]["coverage"]["resources"] = serde_json::json!(3);
+        values[3]["coverage"]["resource_rules"] = serde_json::json!(2);
+        let evidence = evidence_from(&values);
+        assert!(evidence.complete);
+        assert!(!evidence.fuel_is_unused("OrphanOre"));
+        assert!(!evidence.fuel_is_unused("DroppedOre"));
+        assert!(!evidence.fuel_is_unused("CraftedOre"));
+        assert!(evidence.fuel_is_unused("CutEgg"));
+        assert!(!Evidence::default().fuel_is_unused("CutEgg"));
     }
 }

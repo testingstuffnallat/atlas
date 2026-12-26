@@ -172,13 +172,15 @@ impl Dashboard {
         {
             self.selected = self.commands[*first].name.clone();
         }
-        let list_width = crate::ui_polish::list_split_width(ui);
-        let height = ui.available_height();
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(
-                egui::vec2(list_width, height),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
+        let auto_fit = crate::ui_polish::longest_text_width(
+            ui,
+            self.commands.iter().map(|command| command.name.as_str()),
+        ) + ui.spacing().button_padding.x * 2.0
+            + crate::ui_polish::SPACE_LG
+            + crate::ui_polish::SCROLLBAR_INSET;
+        crate::ui_polish::resizable_split_panel(ui, "tools-commands", auto_fit, |ui, side| {
+            match side {
+                crate::ui_polish::SplitSide::Left => {
                     crate::ui_polish::bounded_list_scroll(ui, "commands-list", None, |ui| {
                         for index in &rows {
                             let command = &self.commands[*index];
@@ -191,13 +193,11 @@ impl Dashboard {
                             .clicked()
                             {
                                 self.selected = command.name.clone();
-                            }
+                }
                         }
                     });
-                },
-            );
-            ui.separator();
-            ui.vertical(|ui| {
+                }
+                crate::ui_polish::SplitSide::Right => {
                 crate::ui_polish::central_scroll(ui, "commands-detail", |ui| {
                     let Some(command) = self
                         .commands
@@ -273,7 +273,8 @@ impl Dashboard {
                             });
                     }
                 });
-            });
+                }
+            }
         });
     }
 }

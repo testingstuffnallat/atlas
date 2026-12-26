@@ -1035,19 +1035,21 @@ impl Dashboard {
                             for id in &next {
                                 if ui.link(index.title(id)).clicked() {
                                     self.selected = id.clone();
-                                }
+                }
                             }
                         });
                     }
                 });
         }
-        let list_width = crate::ui_polish::list_split_width(ui);
-        let height = ui.available_height();
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(
-                egui::vec2(list_width, height),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
+        let auto_fit = crate::ui_polish::longest_text_width(
+            ui,
+            index.titles.iter().map(String::as_str),
+        ) + ui.spacing().button_padding.x * 2.0
+            + crate::ui_polish::SPACE_LG
+            + crate::ui_polish::SCROLLBAR_INSET;
+        crate::ui_polish::resizable_split_panel(ui, "tools-progression", auto_fit, |ui, side| {
+            match side {
+                crate::ui_polish::SplitSide::Left => {
                     crate::ui_polish::bounded_list_scroll(ui, "timeline-list", None, |ui| {
                         for i in rows.iter() {
                             let event = &data.events[*i];
@@ -1067,13 +1069,11 @@ impl Dashboard {
                             .clicked()
                             {
                                 self.selected = id;
-                            }
+                }
                         }
                     });
-                },
-            );
-            ui.separator();
-            ui.vertical(|ui| {
+                }
+                crate::ui_polish::SplitSide::Right => {
                 crate::ui_polish::central_scroll(ui, "timeline-detail", |ui| {
                     let snapshot = self.progression.snapshot(data, &self.selected.clone());
                     let Some(event) = snapshot
@@ -1138,12 +1138,13 @@ impl Dashboard {
                                     .clicked()
                                     {
                                         self.selected = id.clone();
-                                    }
+                }
                                 }
                             });
                     }
                 });
-            });
+                }
+            }
         });
     }
     /// Plain-language synthesis for the selected event: recorded,
