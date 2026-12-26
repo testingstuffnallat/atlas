@@ -12,7 +12,7 @@ from fs_utils import ensure_dir
 
 
 # Join numeric TechTypes, recipe ingredients, crafting menus, and localized names from the same game version.
-def extract(tech_data, enum_path, craft_data, language):
+def extract(tech_data, enum_path, craft_data, language, craft_tree=None):
     enum = {
         int(n): name
         for name, n in re.findall(
@@ -76,51 +76,94 @@ def extract(tech_data, enum_path, craft_data, language):
     # map: cut recipes keep their category after they are removed from
     # every crafting menu, while current station upgrades (which often
     # have no blueprint route of their own) remain listed in their
-    # station's craft tree. Read each CraftTree.Type section of the
-    # decompiled CraftData and record which menus list each TechType.
-    # The section shape varies (switch cases, dictionary assignments,
-    # builder calls), so membership is every TechType named between one
-    # CraftTree.Type mention and the next. No menus found means the
-    # shape was not recognised: omit the field entirely so reachability
-    # treats menu evidence as unknown rather than absent.
+    # station's craft tree. The trees do not live in CraftData: they
+    # are scheme methods in the decompiled CraftTree type, and only
+    # the schemes its Initialize actually instantiates are menus the
+    # game can open (a scheme method nothing instantiates is dead
+    # code, however complete it looks). Membership is the TechTypes
+    # on TreeAction.Craft nodes in each instantiated scheme. When no
+    # instantiated scheme is recognised, fall back to CraftTree.Type
+    # sections in either source, whose shape varies (switch cases,
+    # dictionary assignments, builder calls): membership is every
+    # TechType named in the section's statement. No menus found at
+    # all means the shape was not recognised: omit the field entirely
+    # so reachability treats menu evidence as unknown, not absent.
+    tree_path = (
+        Path(craft_tree)
+        if craft_tree
+        else Path(craft_data).with_name("CraftTree.cs")
+    )
+    tree_source = (
+        tree_path.read_text(encoding="utf-8-sig") if tree_path.is_file() else ""
+    )
     menus = {}
-    # Blank strings and comments so brackets inside them cannot
-    # unbalance a section scan.
-    code_source = re.sub(r'"(?:\\.|[^"\\])*"', '""', source)
-    code_source = re.sub(r"//[^\n]*", "", code_source)
-    tree_mentions = list(re.finditer(r"CraftTree\.Type\.(\w+)", code_source))
-    for index, mention in enumerate(tree_mentions):
-        limit = (
-            tree_mentions[index + 1].start()
-            if index + 1 < len(tree_mentions)
-            else len(code_source)
-        )
-        # A menu section is one statement: a dictionary entry or a
-        # switch-case return. Stop at its closing semicolon or brace
-        # so dictionaries declared later in the file (categories,
-        # groups, blacklist) are never attributed to the last menu.
-        depth = 0
-        opened = False
-        end = limit
-        for position in range(mention.end(), limit):
-            char = code_source[position]
-            if char in "([{":
+
+    def add_menu(tech, menu):
+        if tech and tech != menu:
+            menus.setdefault(tech, [])
+            if menu not in menus[tech]:
+                menus[tech].append(menu)
+
+    # Blank comments so brackets inside them cannot unbalance a scan.
+    # Strings stay: the instantiated tree's id is a string literal.
+    tree_code = re.sub(r"//[^\n]*", "", tree_source)
+    schemes = {}
+    for match in re.finditer(
+        r"CraftNode\s+(\w+)\s*\([^)]*\)\s*\{", tree_code
+    ):
+        depth = 1
+        position = match.end()
+        while position < len(tree_code) and depth:
+            if tree_code[position] == "{":
                 depth += 1
-                opened = True
-            elif char in ")]}":
+            elif tree_code[position] == "}":
                 depth -= 1
-                if depth < 0:
+            position += 1
+        schemes[match[1]] = tree_code[match.end() : position]
+    for menu, scheme in re.findall(
+        r'new CraftTree\(\s*"([^"]+)"\s*,\s*(\w+)\s*\(\s*\)\s*\)',
+        tree_code,
+    ):
+        for tech in re.findall(
+            r"TreeAction\.Craft\s*,\s*TechType\.(\w+)",
+            schemes.get(scheme, ""),
+        ):
+            add_menu(tech, menu)
+    if not menus:
+        # Blank strings too: a section scan must not be unbalanced
+        # by brackets inside a literal.
+        code_source = re.sub(r'"(?:\\.|[^"\\])*"', '""', source + "\n" + tree_source)
+        code_source = re.sub(r"//[^\n]*", "", code_source)
+        tree_mentions = list(re.finditer(r"CraftTree\.Type\.(\w+)", code_source))
+        for index, mention in enumerate(tree_mentions):
+            limit = (
+                tree_mentions[index + 1].start()
+                if index + 1 < len(tree_mentions)
+                else len(code_source)
+            )
+            # A menu section is one statement: a dictionary entry or a
+            # switch-case return. Stop at its closing semicolon or brace
+            # so dictionaries declared later in the file (categories,
+            # groups, blacklist) are never attributed to the last menu.
+            depth = 0
+            opened = False
+            end = limit
+            for position in range(mention.end(), limit):
+                char = code_source[position]
+                if char in "([{":
+                    depth += 1
+                    opened = True
+                elif char in ")]}":
+                    depth -= 1
+                    if depth < 0:
+                        end = position
+                        break
+                elif char == ";" and opened and depth <= 0:
                     end = position
                     break
-            elif char == ";" and opened and depth <= 0:
-                end = position
-                break
-        section = code_source[mention.end() : end]
-        for tech in re.findall(r"TechType\.(\w+)", section):
-            if tech != mention[1]:
-                menus.setdefault(tech, [])
-                if mention[1] not in menus[tech]:
-                    menus[tech].append(mention[1])
+            section = code_source[mention.end() : end]
+            for tech in re.findall(r"TechType\.(\w+)", section):
+                add_menu(tech, mention[1])
     menus = {tech: sorted(names) for tech, names in menus.items() if names}
     recipes = {}
     for entry in entries:
@@ -129,25 +172,81 @@ def extract(tech_data, enum_path, craft_data, language):
             for i in entry.get("ingredients", [])
             if i.get("techType", 0) and i.get("amount", 0) > 0
         ]
-        if ingredients:
+        # TechData can outlive a TechType: an entry or ingredient
+        # naming a numeric type the enum no longer has can never be
+        # fulfilled in game, so the recipe is dropped rather than
+        # crashing the import or understating its ingredients. A
+        # linked item in that state is simply never spawned.
+        if ingredients and entry["techType"] in enum and all(
+            i["techType"] in enum for i in ingredients
+        ):
             name = enum[entry["techType"]]
             recipes[name] = dict(
                 output=entry.get("craftAmount", 1),
                 ingredients=[(enum[i["techType"]], i["amount"]) for i in ingredients],
-                linked=[enum[i] for i in entry.get("linkedItems", [])],
+                linked=[
+                    enum[i]
+                    for i in entry.get("linkedItems", [])
+                    if i in enum and enum[i] != "None"
+                ],
             )
 
     # Cyclic legacy recipes cannot be expanded into raw materials. Derive exclusions
     # from this installation's graph rather than maintaining a game-data blacklist.
-    def cycle(name, path):
-        if name in path:
-            return True
-        return any(
-            cycle(child, path | {name})
-            for child, _ in recipes.get(name, {}).get("ingredients", [])
-        )
-
-    cyclic = {name for name in recipes if cycle(name, set())}
+    # A recipe is excluded when it can reach a cycle: it is in a
+    # strongly connected component of more than one recipe, depends
+    # on itself, or (transitively) depends on such a recipe. Kosaraju
+    # keeps this linear where a per-recipe path search re-walks every
+    # shared ingredient subtree.
+    graph = {
+        name: [child for child, _ in recipe["ingredients"] if child in recipes]
+        for name, recipe in recipes.items()
+    }
+    visited = set()
+    finish_order = []
+    for root in graph:
+        if root in visited:
+            continue
+        stack = [(root, iter(graph[root]))]
+        visited.add(root)
+        while stack:
+            node, children = stack[-1]
+            child = next(children, None)
+            if child is None:
+                finish_order.append(node)
+                stack.pop()
+            elif child not in visited:
+                visited.add(child)
+                stack.append((child, iter(graph[child])))
+    reverse = {name: [] for name in graph}
+    for name, children in graph.items():
+        for child in children:
+            reverse[child].append(name)
+    cyclic = set()
+    assigned = set()
+    for root in reversed(finish_order):
+        if root in assigned:
+            continue
+        component = []
+        stack = [root]
+        assigned.add(root)
+        while stack:
+            node = stack.pop()
+            component.append(node)
+            for parent in reverse[node]:
+                if parent not in assigned:
+                    assigned.add(parent)
+                    stack.append(parent)
+        if len(component) > 1 or component[0] in graph[component[0]]:
+            cyclic.update(component)
+    # Everything that depends on a cyclic recipe reaches the cycle.
+    stack = list(cyclic)
+    while stack:
+        node = stack.pop()
+        for parent in reverse[node]:
+            if parent not in cyclic:
+                cyclic.add(parent)
+                stack.append(parent)
     recipes = {name: recipe for name, recipe in recipes.items() if name not in cyclic}
     needed = set(recipes)
     for recipe in recipes.values():
@@ -209,8 +308,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("tech-data", "enum", "craft-data", "language", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--craft-tree", type=Path)
     args = parser.parse_args()
-    result = extract(args.tech_data, args.enum, args.craft_data, args.language)
+    result = extract(
+        args.tech_data, args.enum, args.craft_data, args.language, args.craft_tree
+    )
     ensure_dir(args.output.parent, parents=True, exist_ok=True)
     args.output.write_text(
         json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"

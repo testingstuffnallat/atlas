@@ -130,3 +130,44 @@ class PlanningExtractionTests(unittest.TestCase):
                 ]["Part"],
                 "Test component",
             )
+
+
+class PlanningValidationTests(unittest.TestCase):
+    def test_records_the_game_discards_do_not_become_routes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            evidence = root / "code"
+            dump = root / "dump"
+            evidence.mkdir()
+            dump.mkdir()
+            (evidence / "TechType.cs").write_text(
+                "None = 0,\nOre = 1,\nPart = 2,\nFragment = 3,\nOther = 4,\n",
+                encoding="utf-8",
+            )
+            (dump / "PDAData.txt").write_text(
+                "\tList`1 defaultTech\n\t\tArray Array\n"
+                "\t\t\t\tSInt32 data = 0\n\t\t\t\tSInt32 data = 1\n\t\t\t\tSInt32 data = 1\n"
+                "\tList`1 scanner\n\t\tArray Array\n"
+                "\t\t\t[0]\n\t\t\t\tSInt32 key = 3\n\t\t\t\tSInt32 blueprint = 2\n\t\t\t\tSInt32 totalFragments = 99\n"
+                "\t\t\t[1]\n\t\t\t\tSInt32 key = 3\n\t\t\t\tSInt32 blueprint = 4\n\t\t\t\tSInt32 totalFragments = 1\n"
+                "\t\t\t[2]\n\t\t\t\tSInt32 key = 0\n\t\t\t\tSInt32 blueprint = 4\n"
+                "\tList`1 compoundTech\n\t\tArray Array\n"
+                "\t\t\t[0]\n\t\t\t\tSInt32 techType = 2\n\t\t\t\tList`1 dependencies\n\t\t\t\t\tArray Array\n"
+                "\t\t\t\t\t\tSInt32 data = 0\n\t\t\t\t\t\tSInt32 data = 1\n\t\t\t\t\t\tSInt32 data = 1\n"
+                "\t\t\t[1]\n\t\t\t\tSInt32 techType = 2\n\t\t\t\tList`1 dependencies\n\t\t\t\t\tArray Array\n"
+                "\t\t\t\t\t\tSInt32 data = 4\n"
+                "\t\t\t[2]\n\t\t\t\tSInt32 techType = 4\n\t\t\t\tList`1 dependencies\n\t\t\t\t\tArray Array\n"
+                "\t\t\t\t\t\tSInt32 data = 0\n",
+                encoding="utf-8",
+            )
+            (root / "language.json").write_text("{}", encoding="utf-8")
+            result = extract(
+                evidence, dump, root / "language.json", root / "planning.json"
+            )
+            self.assertEqual(result["default_blueprints"], ["Ore"])
+            self.assertEqual(
+                [(r["kind"], r.get("count")) for r in result["blueprints"]["Part"]],
+                [("scan", 30), ("compound", None)],
+            )
+            self.assertEqual(result["blueprints"]["Part"][1]["requires"], ["Ore"])
+            self.assertNotIn("Other", result["blueprints"])

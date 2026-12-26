@@ -65,9 +65,23 @@ def extract(evidence, dump, language, output, context=None, tech_data=None):
     def tech(n):
         return enum.get(int(n), "")
 
-    default = [
-        tech(n) for n in re.findall(r"SInt32 data = (\d+)", section("defaultTech"))
-    ]
+    # Mirror the game's own validation (KnownTech.Initialize,
+    # PDAScanner.Initialize, ValidateCompoundTech): None and unknown
+    # TechTypes never become routes, a duplicate scanner key or
+    # compound target keeps only its first record, fragment counts
+    # clamp to the game's 1..30, and a compound entry whose
+    # dependencies are all None is dropped. Records the game itself
+    # discards must not rescue an entry in reachability.
+    default = list(
+        dict.fromkeys(
+            name
+            for name in (
+                tech(n)
+                for n in re.findall(r"SInt32 data = (\d+)", section("defaultTech"))
+            )
+            if name and name != "None"
+        )
+    )
     routes = {}
 
     def add(target, route):
@@ -76,13 +90,18 @@ def extract(evidence, dump, language, output, context=None, tech_data=None):
             if route not in existing:
                 existing.append(route)
 
+    seen_scan_keys = set()
     for scan in scanner_records(pda):
+        key = tech(scan.get("key", 0))
+        if not key or key == "None" or key in seen_scan_keys:
+            continue
+        seen_scan_keys.add(key)
         add(
             tech(scan.get("blueprint", 0)),
             dict(
                 kind="scan",
                 tech=tech(scan.get("key", 0)),
-                count=int(scan.get("totalFragments", 1)),
+                count=min(30, max(1, int(scan.get("totalFragments", 1)))),
                 seconds=float(scan.get("scanTime", 0)),
                 is_fragment=parse_bool(scan.get("isFragment", "")),
                 locked=parse_bool(scan.get("locked", "")),
@@ -98,22 +117,29 @@ def extract(evidence, dump, language, output, context=None, tech_data=None):
         unlock = re.search(
             r"List`1 unlockTechTypes\n(.*?)(?=\n\t{4}[^\t]|\Z)", block, re.S
         )
-        if trigger and unlock:
+        if trigger and unlock and tech(trigger[1]) not in ("", "None"):
             goals = re.findall(r'string data = "([^"]+)"', block.split("storyGoals")[-1]) if "storyGoals" in block else []
             for n in re.findall(r"SInt32 data = (\d+)", unlock[1]):
                 add(tech(n), dict(kind="analysis", tech=tech(trigger[1]), story_goals=goals))
+    seen_compound = set()
     for block in re.split(r"^\t{3}\[\d+\]\n", section("compoundTech"), flags=re.M)[1:]:
         target = re.search(r"SInt32 techType = (\d+)", block)
-        if target:
-            add(
-                tech(target[1]),
-                dict(
-                    kind="compound",
-                    requires=[
-                        tech(n) for n in re.findall(r"SInt32 data = (\d+)", block)
-                    ],
-                ),
+        if not target:
+            continue
+        name = tech(target[1])
+        requires = list(
+            dict.fromkeys(
+                required
+                for required in (
+                    tech(n) for n in re.findall(r"SInt32 data = (\d+)", block)
+                )
+                if required and required != "None"
             )
+        )
+        if not name or name == "None" or name in seen_compound or not requires:
+            continue
+        seen_compound.add(name)
+        add(name, dict(kind="compound", requires=requires))
     if context:
         sites = context / "overlay-sites.json"
         if sites.is_file():

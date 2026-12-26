@@ -6,7 +6,7 @@ from pathlib import Path
 from extract_recipes import extract
 
 
-def run(craft_data):
+def run(craft_data, craft_tree=None):
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         (root / "tech.json").write_text(json.dumps({"entries": [
@@ -18,6 +18,8 @@ def run(craft_data):
             "enum TechType {\n None = 0,\n Upgrade = 1,\n Part = 2,\n CutUpgrade = 3,\n Other = 4\n}"
         )
         (root / "craft.cs").write_text(craft_data)
+        if craft_tree is not None:
+            (root / "CraftTree.cs").write_text(craft_tree)
         (root / "lang.json").write_text("{}")
         return {
             item["tech_type"]: item
@@ -64,6 +66,31 @@ CraftTree GetCraftTree(CraftTree.Type treeType) {
         self.assertEqual(items["Upgrade"]["menus"], ["Workbench"])
         self.assertEqual(items["CutUpgrade"]["menus"], [])
 
+    def test_instantiated_schemes_are_the_menus(self):
+        # The real shape: schemes in CraftTree, only the ones
+        # Initialize instantiates are openable menus. A scheme
+        # nothing instantiates is dead code and must not rescue
+        # its items; category alone does not either.
+        items = run(CATEGORIES, craft_tree="""
+public class CraftTree {
+    private static CraftNode WorkbenchScheme() {
+        return new CraftNode("Root").AddNode(
+            new CraftNode("Upgrade", TreeAction.Craft, TechType.Upgrade),
+            new CraftNode("Group", TreeAction.Expand));
+    }
+    private static CraftNode DeadScheme() {
+        return new CraftNode("Root").AddNode(
+            new CraftNode("CutUpgrade", TreeAction.Craft, TechType.CutUpgrade));
+    }
+    public static void Initialize() {
+        workbench = new CraftTree("Workbench", WorkbenchScheme());
+    }
+}
+""")
+        self.assertEqual(items["Upgrade"]["menus"], ["Workbench"])
+        self.assertEqual(items["CutUpgrade"]["menus"], [])
+        self.assertEqual(items["Other"]["menus"], [])
+
     def test_no_trees_omits_menus_field(self):
         items = run(CATEGORIES)
         self.assertNotIn("menus", items["Upgrade"])
@@ -71,3 +98,55 @@ CraftTree GetCraftTree(CraftTree.Type treeType) {
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UnknownTechTypeTests(unittest.TestCase):
+    def test_unknown_tech_types_drop_recipe_not_import(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "tech.json").write_text(json.dumps({"entries": [
+                {"techType": 1, "ingredients": [{"techType": 2, "amount": 1}],
+                 "linkedItems": [0, 99, 2]},
+                {"techType": 3, "ingredients": [{"techType": 99, "amount": 1}]},
+                {"techType": 99, "ingredients": [{"techType": 2, "amount": 1}]},
+            ]}))
+            (root / "enum.cs").write_text(
+                "enum TechType {\n None = 0,\n Upgrade = 1,\n Part = 2,\n CutUpgrade = 3\n}"
+            )
+            (root / "craft.cs").write_text(CATEGORIES)
+            (root / "lang.json").write_text("{}")
+            items = {
+                item["tech_type"]: item
+                for item in extract(
+                    root / "tech.json", root / "enum.cs",
+                    root / "craft.cs", root / "lang.json",
+                )
+            }
+            self.assertEqual(items["Upgrade"]["linked_item_ids"], ["part"])
+            self.assertNotIn("CutUpgrade", items)
+
+
+class CyclicRecipeTests(unittest.TestCase):
+    def test_cycle_dependents_drop_but_shared_ingredients_stay(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            # CutUpgrade -> Other -> CutUpgrade is a cycle, and
+            # Upgrade depends on it; Part is only a shared raw
+            # ingredient of the cycle members.
+            (root / "tech.json").write_text(json.dumps({"entries": [
+                {"techType": 1, "ingredients": [{"techType": 3, "amount": 1}]},
+                {"techType": 3, "ingredients": [{"techType": 4, "amount": 1},
+                                                {"techType": 2, "amount": 1}]},
+                {"techType": 4, "ingredients": [{"techType": 3, "amount": 1}]},
+            ]}))
+            (root / "enum.cs").write_text(
+                "enum TechType {\n None = 0,\n Upgrade = 1,\n Part = 2,\n"
+                " CutUpgrade = 3,\n Other = 4\n}"
+            )
+            (root / "craft.cs").write_text(CATEGORIES)
+            (root / "lang.json").write_text("{}")
+            items = extract(
+                root / "tech.json", root / "enum.cs",
+                root / "craft.cs", root / "lang.json",
+            )
+            self.assertEqual(items, [])

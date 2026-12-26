@@ -369,9 +369,12 @@ File.WriteAllText(Path.Combine(output,"object-component-hierarchy.json"), JsonSe
 var settings = new DecompilerSettings { ThrowOnAssemblyResolveErrors = false };
 var decompiler = new CSharpDecompiler(input, settings);
 File.WriteAllText(Path.Combine(output,"hazards-CrashedShipExploder.cs"), decompiler.DecompileTypeAsString(new FullTypeName("CrashedShipExploder")));
-var extra = new[] { "CraftData" }.Concat(args.Length == 3 ? args[2].Split(',', StringSplitOptions.RemoveEmptyEntries) : Array.Empty<string>()).Distinct();
+var extra = new[] { "CraftData", "CraftTree" }.Concat(args.Length == 3 ? args[2].Split(',', StringSplitOptions.RemoveEmptyEntries) : Array.Empty<string>()).Distinct();
 foreach (var name in extra) {
  var type = types.SingleOrDefault(t => t.FullName.Replace('/', '+') == name || t.FullName == name || t.Name == name);
+ // CraftTree carries the crafting menus; an assembly without it
+ // leaves menu evidence unknown rather than failing the import.
+ if (type == null && name == "CraftTree") continue;
  if (type == null) throw new ArgumentException("Game type not found: " + name);
  var safeName = string.Concat(name.Select(c => char.IsLetterOrDigit(c) || c == '_' || c == '.' ? c : '_'));
  File.WriteAllText(Path.Combine(output, safeName + ".cs"), decompiler.DecompileTypeAsString(new FullTypeName(type.FullName.Replace('/', '+'))));

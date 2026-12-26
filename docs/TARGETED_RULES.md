@@ -152,8 +152,10 @@ code.
   with no route besides its own recipe existing – no current
   ingredient use, field-guide source, reachable blueprint route or
   crafting-menu listing – is unused. Menu membership is read from
-  the CraftTree sections of decompiled CraftData into `menus` in
-  `recipes.json`: station upgrades are offered by their station
+  the scheme methods the decompiled CraftTree type's Initialize
+  actually instantiates (a scheme nothing instantiates is dead
+  code) into `menus` in `recipes.json`: station upgrades are
+  offered by their station
   with no blueprint route of their own, while cut recipes keep
   their category after removal from every menu, so a Workbench
   category alone never counts and an older import without `menus`

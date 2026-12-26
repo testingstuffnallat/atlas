@@ -3384,6 +3384,8 @@ class Importer:
             self.build / "evidence/TechType.cs",
             "--craft-data",
             self.build / "evidence/CraftData.cs",
+            "--craft-tree",
+            self.build / "evidence/CraftTree.cs",
             "--language",
             self.game / "StreamingAssets/SNUnmanagedData/LanguageFiles/English.json",
             "--output",
