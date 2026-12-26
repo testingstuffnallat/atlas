@@ -32,6 +32,18 @@ LISTENER_FIELD_PREFIXES = (
     "listenFor",
     "prerequisite",
 )
+# Component fields whose name looks like a trigger but whose code
+# only observes the goal (NotifyGoalComplete comparison or an
+# IsGoalComplete check, never Trigger). Verified against decompiled
+# Subnautica 26 December 2026; see docs/TARGETED_RULES.md. The same
+# field name on another component can be a real trigger
+# (EnzymeBall.onPlayerCuredGoal both listens and triggers), so the
+# override is per component, never per field name alone.
+LISTENER_FIELD_OVERRIDES = {
+    ("PrecursorDisableGunTerminal", "onPlayerCuredGoal"),
+    ("PrecursorDisableGunTerminal", "gunDeactivate"),
+    ("PrecursorGunCentralColumn", "disableGun"),
+}
 
 
 def field(text, name, kind="string", default=None):
@@ -260,17 +272,22 @@ def extract(dump, pda, language, tech_enum, code, output):
             continue
         record(key)
 
-    def serialized_placeholder_references():
+    def serialized_story_goal_references():
         """Publish authored triggers referenced by dumps already in the import.
 
         Scans the MonoBehaviour dumps handed to this extractor for
-        StoryGoal trigger fields and custom-goal string fields naming
-        a held-back placeholder. Listener fields do not count. The
-        goal tables, unlock table and Sunbeam handler are excluded
+        serialized StoryGoal fields. Each field carries its own
+        key, goalType and delay, and the effect follows the type:
+        PDA log, radio message, encyclopedia entry or plain story
+        goal. Listener fields do not count. Custom-goal string
+        fields do not count either: they complete tutorial goals
+        through GoalManager, a separate system from StoryGoal, and
+        never add a PDA, radio or encyclopedia entry. The goal
+        tables, unlock table and Sunbeam handler are excluded
         because their references are handled with real routes below.
-        Targeted story prefab bundles (terminal, teleporter,
-        story and goal stems) are dumped into prefab-scan by the
-        importer and scanned here; see docs/TARGETED_RULES.md.
+        Targeted story prefab bundles and scene components carrying
+        StoryGoal fields are dumped by the importer and scanned
+        here; see docs/TARGETED_RULES.md.
         """
         handled = (
             "PDAData",
@@ -290,35 +307,42 @@ def extract(dump, pda, language, tech_enum, code, output):
             lines = text.splitlines()
             for index, line in enumerate(lines):
                 block = re.match(r"^(\t*)StoryGoal (\w+)\s*$", line)
-                if block and not block[2].startswith(LISTENER_FIELD_PREFIXES):
-                    indent = len(block[1])
-                    for child in lines[index + 1 :]:
-                        child_indent = len(child) - len(child.lstrip("\t"))
-                        if child.strip() and child_indent <= indent:
-                            break
-                        match = re.match(
-                            r'^\t+string key = ("(?:\\.|[^"\\])*")\s*$', child
-                        )
-                        if match:
-                            references.append((json.loads(match[1]), block[2]))
-                            break
-                if component == "StoryHandTarget":
-                    hand = re.match(r'^\t+string key = ("(?:\\.|[^"\\])*")\s*$', line)
-                    if hand:
-                        references.append((json.loads(hand[1]), "key"))
-                custom = re.match(
-                    r'^\t+string (\w*[Cc]ustomGoal\w*) = ("(?:\\.|[^"\\])*")\s*$',
-                    line,
-                )
-                if custom:
-                    references.append((json.loads(custom[2]), custom[1]))
-            for key, field_name in references:
+                if not block:
+                    continue
+                field_name = block[2]
+                if field_name.startswith(LISTENER_FIELD_PREFIXES) or (
+                    component,
+                    field_name,
+                ) in LISTENER_FIELD_OVERRIDES:
+                    continue
+                indent = len(block[1])
+                values = {}
+                for child in lines[index + 1 :]:
+                    child_indent = len(child) - len(child.lstrip("\t"))
+                    if child.strip() and child_indent <= indent:
+                        break
+                    match = re.match(
+                        r"^\t+(string|SInt32|int|float) (key|goalType|delay) = (.+?)\s*$",
+                        child,
+                    )
+                    if match and match[2] not in values:
+                        values[match[2]] = match[3]
+                if "key" not in values:
+                    continue
+                try:
+                    key = json.loads(values["key"])
+                    goal_type = int(values.get("goalType", "3"))
+                    delay = float(values.get("delay", "0"))
+                except ValueError:
+                    continue
+                references.append((key, field_name, goal_type, delay))
+            for key, field_name, goal_type, delay in references:
                 # Serialized StoryGoal fields are often present but unset,
                 # especially on databoxes. An empty key is no goal at all,
                 # not an event with a blank identity.
-                if not key.strip():
+                if not isinstance(key, str) or not key.strip():
                     continue
-                event = record(key)
+                event = record(key, goal_type if goal_type in KINDS else 3)
                 condition = (
                     "Authored interaction: serialized "
                     + component
@@ -328,14 +352,37 @@ def extract(dump, pda, language, tech_enum, code, output):
                     + path.parent.name
                     + " triggers this entry."
                 )
+                if delay:
+                    condition += (
+                        f" Then schedule after {delay:g} game-time seconds."
+                    )
                 if condition not in event["conditions"]:
                     event["conditions"].append(condition)
-                effect = "Add the PDA log entry " + key + "."
+                    event.setdefault("routes", []).append(
+                        dict(
+                            required=[],
+                            condition=condition,
+                            delay_seconds=delay,
+                            guard="",
+                        )
+                    )
+                if goal_type == 1:
+                    effect = (
+                        "Radio goal: " + key + ". Playback goal: OnPlay" + key + "."
+                    )
+                elif goal_type == 0:
+                    effect = "Add the PDA log entry " + key + "."
+                elif goal_type == 2:
+                    effect = "Add encyclopedia entry " + key + "."
+                elif goal_type == 3:
+                    effect = "Complete story goal " + key + "."
+                else:
+                    effect = f"Story goal type {goal_type}: {key}."
                 if effect not in event["effects"]:
                     event["effects"].append(effect)
                 sources.setdefault(key, set()).add(path.name)
 
-    serialized_placeholder_references()
+    serialized_story_goal_references()
     for name, kind in [
         ("BiomeGoalData", "BiomeGoal"),
         ("ItemGoalData", "ItemGoal"),
@@ -356,7 +403,10 @@ def extract(dump, pda, language, tech_enum, code, output):
                 condition = f"Add {item(field(block, 'techType', 'SInt32'))} to inventory/equipment, or construct that TechType."
             elif kind == "LocationGoal":
                 xyz = [field(block, a, "float") for a in "xyz"]
-                condition = f"Enter within {field(block, 'range', 'float'):g} m of {field(block, 'location')} at ({xyz[0]:g}, {xyz[1]:g}, {xyz[2]:g}); remain for {field(block, 'minStayDuration', 'float'):g} game-time seconds."
+                # The location string is a maintenance label with
+                # no gameplay function; it can be empty.
+                place = field(block, "location").strip()
+                condition = f"Enter within {field(block, 'range', 'float'):g} m of {place + ' ' if place else ''}({xyz[0]:g}, {xyz[1]:g}, {xyz[2]:g}); remain for {field(block, 'minStayDuration', 'float'):g} game-time seconds."
             else:
                 required = [
                     value
@@ -450,13 +500,16 @@ def extract(dump, pda, language, tech_enum, code, output):
         ):
             n = field(data, "techType", "SInt32")
             unlock = field(data, "unlockType", "SInt32")
-            # UnlockBlueprintData.UnlockType: Available (0) only
-            # lists the blueprint in the PDA; it grants no fragment
-            # progress. Unlock (1) grants the blueprint itself.
+            # UnlockBlueprintData.UnlockType (decompiled
+            # Story.UnlockBlueprintData): Locked (0) adds a partial
+            # scanner entry at zero progress, revealing the blueprint
+            # as locked in the PDA; it grants neither the blueprint
+            # nor fragment progress. Available (1) calls
+            # KnownTech.Add, granting the blueprint itself.
             effect = (
                 "Unlock blueprint: "
                 if unlock == 1
-                else "Add blueprint to PDA list: "
+                else "Reveal locked blueprint in PDA: "
                 if unlock == 0
                 else f"Blueprint unlock type {unlock}: "
             ) + item(n) + "."
@@ -470,18 +523,36 @@ def extract(dump, pda, language, tech_enum, code, output):
         for data in re.findall(
             r"UnlockItemData data\n(.*?)(?=\n\t{4,6}[^\t]|\Z)", block, re.S
         ):
-            r["effects"].append(
-                f"Add {field(data, 'count', 'SInt32')} × {item(field(data, 'techType', 'SInt32'))} to inventory."
-            )
-        for label in re.findall(
-            r'string targetDescription = ("(?:\\.|[^"\\])*")', block
+            effect = f"Add {field(data, 'count', 'SInt32')} × {item(field(data, 'techType', 'SInt32'))} to inventory."
+            if effect not in r["effects"]:
+                r["effects"].append(effect)
+        # Signals carry their target position as well as the
+        # description key; the position is where the transmission
+        # origin marker is placed, so keep it structured like the
+        # Below Zero extractor does instead of dropping it.
+        for data in re.findall(
+            r"UnlockSignalData data\n(.*?)(?=\n\t{4,6}[^\t]|\Z)", block, re.S
         ):
-            v = json.loads(label)
-            if v.strip():
-                r["effects"].append("Unlock signal: " + lang.get(v, v) + ".")
+            label = field(data, "targetDescription", default="")
+            name = lang.get(label, label)
+            position = [
+                field(data, axis, "float", default=0.0) for axis in "xyz"
+            ]
+            if label.strip():
+                effect = "Unlock signal: " + name + "."
+                if effect not in r["effects"]:
+                    r["effects"].append(effect)
+            signal = dict(name=name, position=position)
+            signals = r.setdefault("signals", [])
+            if signal not in signals:
+                signals.append(signal)
         for data in re.findall(r"\b(?:SInt32|int) data = (\d+)", block):
-            r["effects"].append("Unlock achievement enum ID " + data + ".")
-        r["conditions"].append("Story goal completed: " + key + ".")
+            effect = "Unlock achievement enum ID " + data + "."
+            if effect not in r["effects"]:
+                r["effects"].append(effect)
+        condition = "Story goal completed: " + key + "."
+        if condition not in r["conditions"]:
+            r["conditions"].append(condition)
 
     # Local C# evidence is presented verbatim for runtime-dependent world events.
     def source_file(name):
@@ -523,6 +594,13 @@ def extract(dump, pda, language, tech_enum, code, output):
             r["effects"].append(
                 "Remove the player infection (InfectedMixin.RemoveInfection)."
             )
+        sick = re.search(r'Invoke\("TriggerSickAnim", ([\d.]+)f\)', body)
+        if sick:
+            r["effects"].append(
+                "Trigger the infection-reveal animation after "
+                + sick[1]
+                + " Unity-time seconds."
+            )
         telepathy = re.search(
             r"PlayTelepathy\(([\d.]+)f, showModel: (true|false)\)", body
         )
@@ -534,7 +612,7 @@ def extract(dump, pda, language, tech_enum, code, output):
                 + ("shown" if telepathy[2] == "true" else "hidden")
                 + "."
             )
-        if amount or telepathy or "RemoveInfection()" in body:
+        if amount or telepathy or sick or "RemoveInfection()" in body:
             r["code"] = (
                 "StoryGoalCustomEventHandler.NotifyGoalComplete branch: "
                 + key
@@ -577,6 +655,56 @@ def extract(dump, pda, language, tech_enum, code, output):
                     [trigger],
                     "Alien weapon is disabled",
                 )
+    # Disabling the alien weapon is handler-driven: the terminal
+    # component only observes the same key, so the serialized scan
+    # above deliberately does not publish it as a terminal trigger.
+    if "gunDeactivate.Trigger();" in handler:
+        section = re.search(
+            r"^\tStoryGoal gunDeactivate\n(.*?)(?=^\t[^\t]|\Z)",
+            custom,
+            re.M | re.S,
+        )
+        if section and field(section[1], "key").strip():
+            add(
+                field(section[1], "key"),
+                field(section[1], "goalType", "SInt32"),
+                "Use the alien weapon terminal after curing the infection.",
+                field(section[1], "delay", "float"),
+                "StoryGoalCustomEventHandler.cs",
+                [],
+                "Infection cured",
+            )
+    # Completing the disable-gun goal while the final Sunbeam
+    # message is still queued removes it from the radio queue and
+    # schedules the cancellation message at its serialized delay,
+    # separate from the per-trigger cancellation routes above.
+    if (
+        "pendingRadioMessages" in handler
+        and '"RadioSunbeam4"' in handler
+        and "sunbeamCancel.Trigger();" in handler
+    ):
+        cancel = re.search(
+            r"^\tStoryGoal sunbeamCancel\n(.*?)(?=^\t[^\t]|\Z)",
+            custom,
+            re.M | re.S,
+        )
+        gun = re.search(
+            r"^\tStoryGoal gunDeactivate\n(.*?)(?=^\t[^\t]|\Z)",
+            custom,
+            re.M | re.S,
+        )
+        if cancel and gun and field(gun[1], "key").strip():
+            add(
+                field(cancel[1], "key"),
+                field(cancel[1], "goalType", "SInt32"),
+                "All prerequisite story goals completed: "
+                + field(gun[1], "key")
+                + ".",
+                field(cancel[1], "delay", "float"),
+                "StoryGoalCustomEventHandler.cs",
+                [field(gun[1], "key")],
+                "Final Sunbeam message still pending on the radio",
+            )
     # Playback is a real state transition. Register every radio message's playback
     # node, including messages not referenced by a global compound goal.
     manager = source_file("Story.StoryGoalManager").read_text(encoding="utf-8-sig")
@@ -584,21 +712,24 @@ def extract(dump, pda, language, tech_enum, code, output):
         for key, r in list(records.items()):
             if r["category"] == "Radio":
                 played = record("OnPlay" + key)
-                played["routes"] = [
-                    dict(
-                        required=[key],
-                        condition="Listen to radio message " + key + ".",
-                        delay_seconds=0,
-                        guard="Play the message at a radio",
-                    )
-                ]
+                route = dict(
+                    required=[key],
+                    condition="Listen to radio message " + key + ".",
+                    delay_seconds=0,
+                    guard="Play the message at a radio",
+                )
+                routes = played.setdefault("routes", [])
+                if route not in routes:
+                    routes.append(route)
     landing = [field(custom, a, "float") for a in "xyz"]
     records["world:sunbeam-countdown"]["effects"].append(
         f"Landing site: ({landing[0]:g}, {landing[1]:g}, {landing[2]:g}); radius {field(custom, 'landingSiteRadius', 'float'):g} m."
     )
     for key, r in records.items():
         if key.startswith("OnPlay") and key[6:] in records:
-            r["conditions"].insert(0, "Listen to radio message " + key[6:] + ".")
+            condition = "Listen to radio message " + key[6:] + "."
+            if condition not in r["conditions"]:
+                r["conditions"].insert(0, condition)
             sources.setdefault(key, set()).add("Story.StoryGoalManager.cs")
         if key in sources:
             r["source"] = "; ".join(sorted(sources[key]))

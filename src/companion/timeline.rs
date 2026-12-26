@@ -160,11 +160,13 @@ fn blueprint_unlocks(event: &Value) -> Vec<(String, Option<i64>)> {
             .filter_map(Value::as_str)
         {
             // Legacy phrases: "Make blueprint available" was the
-            // old label for a full unlock (mode 1) and "Add scanner
-            // blueprint progress/unlockable" for PDA listing only
-            // (mode 0, no fragment progress).
+            // old label for a full unlock (mode 1, Available) and
+            // "Add scanner blueprint progress/unlockable" and "Add
+            // blueprint to PDA list" for mode 0 (Locked: revealed
+            // as locked at zero progress, no fragment progress).
             for (prefix, mode) in [
                 ("Unlock blueprint: ", 1),
+                ("Reveal locked blueprint in PDA: ", 0),
                 ("Add blueprint to PDA list: ", 0),
                 ("Make blueprint available: ", 1),
                 ("Add scanner blueprint progress/unlockable: ", 0),
@@ -182,9 +184,9 @@ fn blueprint_unlocks(event: &Value) -> Vec<(String, Option<i64>)> {
     }
     out
 }
-/// Mode 1 grants the blueprint; mode 0 only lists it in the PDA
-/// and grants no fragment progress.
-/// A PDA-listing entry (mode 0) for a blueprint with no known way
+/// Mode 1 (Available) grants the blueprint; mode 0 (Locked) only
+/// reveals it as locked in the PDA at zero fragment progress.
+/// A locked-reveal entry (mode 0) for a blueprint with no known way
 /// to obtain it is dead table data, for example a removed item
 /// still named by a log. Flag it from the imported routes rather
 /// than naming specific techs: planning routes, defaults, or a
@@ -211,7 +213,7 @@ fn blueprint_listing_is_dead(
 fn blueprint_mode_label(mode: Option<i64>) -> &'static str {
     match mode {
         Some(1) => "Unlocks blueprint:",
-        Some(0) => "Adds blueprint to PDA list:",
+        Some(0) => "Reveals locked blueprint:",
         _ => "Blueprint unlock:",
     }
 }
@@ -803,11 +805,12 @@ fn effect_name(data: &Knowledge, rules: &crate::planning::Data, text: &str) -> S
         }
     }
     for prefix in [
+        "Reveal locked blueprint in PDA: ",
         "Add blueprint to PDA list: ",
         "Add scanner blueprint progress/unlockable: ",
     ] {
         if let Some(tech) = text.strip_prefix(prefix).map(|s| s.trim_end_matches('.')) {
-            return format!("Adds blueprint to PDA list: {}", display(tech));
+            return format!("Reveals locked blueprint: {}", display(tech));
         }
     }
     text.replace("TechType", "item")
@@ -1695,19 +1698,21 @@ mod tests {
             ]
         );
         let current = serde_json::json!({"effects":[
-            "Add blueprint to PDA list: Mobile vehicle bay.",
+            "Reveal locked blueprint in PDA: Mobile vehicle bay.",
+            "Add blueprint to PDA list: Seamoth.",
             "Unlock blueprint: Ion battery."
         ]});
         assert_eq!(
             blueprint_unlocks(&current),
             vec![
                 ("Mobile vehicle bay".into(), Some(0)),
+                ("Seamoth".into(), Some(0)),
                 ("Ion battery".into(), Some(1))
             ]
         );
-        assert_eq!(blueprint_mode_label(Some(0)), "Adds blueprint to PDA list:");
+        assert_eq!(blueprint_mode_label(Some(0)), "Reveals locked blueprint:");
         assert_eq!(blueprint_mode_label(Some(1)), "Unlocks blueprint:");
-        // A PDA listing for a blueprint with no scan, databox,
+        // A locked reveal for a blueprint with no scan, databox,
         // default or granting event is dead table data; a listing
         // for a scannable blueprint, or one another event grants,
         // is not.

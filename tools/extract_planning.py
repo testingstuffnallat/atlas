@@ -118,7 +118,9 @@ def extract(evidence, dump, language, output, context=None, tech_data=None):
             r"List`1 unlockTechTypes\n(.*?)(?=\n\t{4}[^\t]|\Z)", block, re.S
         )
         if trigger and unlock and tech(trigger[1]) not in ("", "None"):
-            goals = re.findall(r'string data = "([^"]+)"', block.split("storyGoals")[-1]) if "storyGoals" in block else []
+            # Analysis story goals are serialized StoryGoal
+            # objects (string key), not string array items.
+            goals = re.findall(r'string key = "([^"]+)"', block.split("storyGoals")[-1]) if "storyGoals" in block else []
             for n in re.findall(r"SInt32 data = (\d+)", unlock[1]):
                 add(tech(n), dict(kind="analysis", tech=tech(trigger[1]), story_goals=goals))
     seen_compound = set()
@@ -216,7 +218,7 @@ def extract(evidence, dump, language, output, context=None, tech_data=None):
                     if not isinstance(effect, str):
                         continue
                     target = re.fullmatch(
-                        r"(Unlock blueprint|Add blueprint to PDA list|Make blueprint available|Add scanner blueprint progress/unlockable): (.+)\.",
+                        r"(Unlock blueprint|Reveal locked blueprint in PDA|Add blueprint to PDA list|Make blueprint available|Add scanner blueprint progress/unlockable): (.+)\.",
                         effect,
                     )
                     if not target:

@@ -932,14 +932,17 @@ fn friendly_effect(text: &str, events: &[Event]) -> String {
     {
         return format!("Completes: {}", goal_title(id, events));
     }
-    // Mode 0 only lists the blueprint in the PDA; it grants no
-    // fragment progress. The legacy phrase said otherwise.
+    // Mode 0 (Locked) only reveals the blueprint as locked in
+    // the PDA at zero progress; it grants neither the blueprint
+    // nor fragment progress. Older imports used other phrases for
+    // the same mode, including one that wrongly implied progress.
     for prefix in [
+        "Reveal locked blueprint in PDA: ",
         "Add blueprint to PDA list: ",
         "Add scanner blueprint progress/unlockable: ",
     ] {
         if let Some(name) = text.strip_prefix(prefix) {
-            return format!("Adds blueprint to PDA list: {name}");
+            return format!("Reveals locked blueprint: {name}");
         }
     }
     for prefix in ["Unlock blueprint: ", "Make blueprint available: "] {

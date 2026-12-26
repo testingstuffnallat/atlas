@@ -25,6 +25,10 @@ struct Entry {
     deprecated: bool,
     #[serde(default)]
     enabled: Option<bool>,
+    /// Serialized default availability (PDAEncyclopedia adds
+    /// unlocked entries at Initialize). Older imports omit it.
+    #[serde(default)]
+    unlocked: bool,
     #[serde(default, flatten)]
     details: EntryDetails,
 }
@@ -773,11 +777,24 @@ fn entry_is_unused(
     }
     let body = plain_text(&entry.body);
     if body.trim().trim_matches(['[', ']', '(', ')']).trim() == "STATIC"
-        && entry
-            .details
-            .acquisition
-            .iter()
-            .all(|route| route.method == "Scanning")
+        && !entry.details.acquisition.iter().any(|route| {
+            // Only a route that grants the entry itself rescues a
+            // STATIC body. Blueprint routes (scanning fragments,
+            // databox, analysis, compound, locked reveal, story
+            // blueprint) grant a TechType, not this entry, and a
+            // scanner record survives for creatures that cannot
+            // actually be scanned.
+            matches!(
+                route.method.as_str(),
+                "Default"
+                    | "Authored PDA / terminal"
+                    | "Game script"
+                    | "Story"
+                    | "Contacts"
+                    | "Radio"
+                    | "Item analysis"
+            )
+        })
     {
         return true;
     }
@@ -928,26 +945,17 @@ fn load_entry_audio(root: &Path) -> HashMap<String, Vec<crate::audio::Track>> {
 /// and Completion so both screens agree on what "obtained" means.
 pub(crate) struct SaveEntryRecords {
     encyclopedia: HashSet<String>,
-    encyclopedia_last_segments: HashSet<String>,
     tech_ids: HashSet<u64>,
     inventory_techs: HashSet<String>,
-    inventory_names: HashSet<String>,
 }
 impl SaveEntryRecords {
     pub(crate) fn build(save: &serde_json::Value) -> Self {
-        fn last_segment(value: &str) -> &str {
-            value.rsplit('/').next().unwrap_or(value)
-        }
         let encyclopedia: HashSet<String> = save["encyclopedia"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|v| v.as_str())
             .map(str::to_lowercase)
-            .collect();
-        let encyclopedia_last_segments = encyclopedia
-            .iter()
-            .map(|value| last_segment(value).to_owned())
             .collect();
         let tech_ids = ["known_tech", "scanned_tech", "analyzed_tech"]
             .iter()
@@ -966,67 +974,47 @@ impl SaveEntryRecords {
             .filter_map(|item| item["tech"].as_str())
             .map(str::to_lowercase)
             .collect();
-        let inventory_names = save["inventories"]
-            .as_object()
-            .into_iter()
-            .flat_map(|inventories| inventories.values())
-            .flat_map(|items| items.as_array().into_iter().flatten())
-            .filter_map(|v| v.as_str())
-            .map(str::to_lowercase)
-            .collect();
         Self {
             encyclopedia,
-            encyclopedia_last_segments,
             tech_ids,
             inventory_techs,
-            inventory_names,
         }
     }
-    /// Whether these records show the entry as obtained. The PDA
-    /// encyclopedia dictionary is only one record of that:
-    /// equipment entries are also acquired by unlocking the
-    /// blueprint (`known_tech`), completing its scan
-    /// (`scanned_tech`, `analyzed_tech`) or holding the item
-    /// (`inventory_items`), and the save may key the entry by a
-    /// bare name where the import carries a path-qualified id, or
-    /// by an alias TechType. All of those count, matched
-    /// case-insensitively, so an acquired Laser Cutter does not
-    /// read "Not obtained" because only one of the save's records
-    /// was checked. Equipment and pending items are listed by
-    /// localized name, matched against the entry title.
-    pub(crate) fn obtained(&self, id: &str, title: &str, techtypes: &[String]) -> bool {
-        let mut keys: Vec<&str> = vec![id];
+    /// Whether these records show the entry as obtained.
+    ///
+    /// A real PDA entry is obtained only when its exact key is in
+    /// the save's encyclopedia dictionary (matched
+    /// case-insensitively, as the game mapping is). Knowing the
+    /// blueprint, completing a fragment scan, analysing the item
+    /// or holding it does not add the encyclopedia entry: in game
+    /// code the entry is added by scanning the object itself, a
+    /// story goal, a script grant or default availability, so
+    /// counting those records marked entries obtained that the
+    /// player had never unlocked. Game Reference `tech:` rows are
+    /// Atlas records about a TechType rather than PDA entries, so
+    /// for those the tech records are the right evidence.
+    pub(crate) fn obtained(&self, id: &str, _title: &str, techtypes: &[String]) -> bool {
         if let Some(tech) = id.strip_prefix("tech:") {
-            keys.push(tech);
+            let mut keys: Vec<&str> = vec![tech];
+            keys.extend(techtypes.iter().map(String::as_str));
+            return keys
+                .iter()
+                .filter_map(|key| crate::identifiers::tech_id(key))
+                .any(|tech_id| self.tech_ids.contains(&tech_id))
+                || keys
+                    .iter()
+                    .any(|key| self.inventory_techs.contains(&key.to_lowercase()));
         }
-        keys.extend(techtypes.iter().map(String::as_str));
-        if keys.iter().any(|key| {
-            let lower = key.to_lowercase();
-            self.encyclopedia.contains(&lower)
-                || self
-                    .encyclopedia_last_segments
-                    .contains(lower.rsplit('/').next().unwrap_or(&lower))
-        }) {
-            return true;
-        }
-        if keys
-            .iter()
-            .filter_map(|key| crate::identifiers::tech_id(key))
-            .any(|tech_id| self.tech_ids.contains(&tech_id))
-        {
-            return true;
-        }
-        if keys
-            .iter()
-            .any(|key| self.inventory_techs.contains(&key.to_lowercase()))
-        {
-            return true;
-        }
-        self.inventory_names.contains(&title.to_lowercase())
+        self.encyclopedia.contains(&id.to_lowercase())
     }
 }
 fn entry_obtained(save: &serde_json::Value, entry: &Entry) -> bool {
-    SaveEntryRecords::build(save).obtained(&entry.id, &entry.title, &entry.details.techtypes)
+    entry.unlocked
+        || SaveEntryRecords::build(save).obtained(
+            &entry.id,
+            &entry.title,
+            &entry.details.techtypes,
+        )
 }
 
 fn entry_label(entry: &Entry) -> String {
@@ -2144,7 +2132,19 @@ mod tests {
             AcquisitionCoverage::default()
         ));
 
-        // A non-scanning route proves the entry is really granted.
+        // A blueprint route grants the TechType, not the entry,
+        // so it does not rescue a STATIC body either.
+        emperor.details.acquisition.push(Acquisition {
+            method: "Blueprint scanning".into(),
+            description: "Scan EmperorFragment; 3 scans required.".into(),
+            source: None,
+        });
+        assert!(entry_is_unused(
+            &emperor,
+            &evidence,
+            AcquisitionCoverage::default()
+        ));
+        // An entry-granting route proves the entry is really granted.
         emperor.details.acquisition.push(Acquisition {
             method: "Story".into(),
             description: "Granted by a story goal.".into(),
@@ -2230,46 +2230,42 @@ mod tests {
         ));
     }
     #[test]
-    fn obtained_status_checks_every_save_record_and_alias() {
+    fn obtained_status_uses_exact_encyclopedia_key_for_pda_entries() {
         crate::identifiers::register_tech_ids([("SyntheticCutter", 424_242)]);
-        let mut value = entry("Equipment/SyntheticCutter", &["Equipment"]);
+        let mut value = entry("SyntheticCutter", &[ "Equipment"]);
         value.title = "Synthetic Cutter".into();
         value.details.techtypes = vec!["SyntheticCutter".into()];
-        // Bare encyclopedia key against a path-qualified entry id.
+        // Exact encyclopedia key, matched case-insensitively as the
+        // game mapping is.
         assert!(entry_obtained(
             &serde_json::json!({"encyclopedia": ["syntheticcutter"]}),
             &value
         ));
-        // Blueprint unlocked, scan completed, item held, item equipped.
-        assert!(entry_obtained(
-            &serde_json::json!({"known_tech": [424242]}),
-            &value
-        ));
-        assert!(entry_obtained(
-            &serde_json::json!({"scanned_tech": [424242]}),
-            &value
-        ));
-        assert!(entry_obtained(
-            &serde_json::json!({"analyzed_tech": [424242]}),
-            &value
-        ));
-        assert!(entry_obtained(
-            &serde_json::json!({"inventory_items": [{"tech": "SyntheticCutter"}]}),
-            &value
-        ));
-        assert!(entry_obtained(
-            &serde_json::json!({"inventories": {"Equipment": ["Synthetic Cutter"]}}),
-            &value
-        ));
-        // Nothing in the save: not obtained.
-        assert!(!entry_obtained(
-            &serde_json::json!({"encyclopedia": ["Other"], "known_tech": [7]}),
-            &value
-        ));
-        // Game Reference tech: entries use the same records.
+        // Blueprint known, scan completed, analysis done, item held
+        // or equipped: none of these adds the encyclopedia entry in
+        // game code, so none marks it obtained.
+        for save in [
+            serde_json::json!({"known_tech": [424242]}),
+            serde_json::json!({"scanned_tech": [424242]}),
+            serde_json::json!({"analyzed_tech": [424242]}),
+            serde_json::json!({"inventory_items": [{"tech": "SyntheticCutter"}]}),
+            serde_json::json!({"inventories": {"Equipment": ["Synthetic Cutter"]}}),
+            serde_json::json!({"encyclopedia": ["Other/SyntheticCutter"]}),
+        ] {
+            assert!(!entry_obtained(&save, &value), "{save}");
+        }
+        // Default-available entries are obtained from the start.
+        value.unlocked = true;
+        assert!(entry_obtained(&serde_json::json!({}), &value));
+        // Game Reference tech: rows are TechType records, so tech
+        // evidence is the right check there.
         let reference = entry("tech:SyntheticCutter", &["Game Reference"]);
         assert!(entry_obtained(
             &serde_json::json!({"known_tech": [424242]}),
+            &reference
+        ));
+        assert!(entry_obtained(
+            &serde_json::json!({"inventory_items": [{"tech": "SyntheticCutter"}]}),
             &reference
         ));
     }
@@ -2376,6 +2372,7 @@ mod tests {
             unused: false,
             deprecated: false,
             enabled: None,
+            unlocked: false,
             details: EntryDetails::default(),
         }
     }

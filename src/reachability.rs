@@ -275,8 +275,9 @@ impl Evidence {
                 // record: a scan route naming an encyclopedia entry,
                 // and a scan route for the TechType itself. A location
                 // route is an imported databox site, which is placement
-                // evidence. An event route with mode 0 only adds the
-                // blueprint to the PDA list; it does not unlock it. A
+                // evidence. An event route with mode 0 (Locked) only
+                // reveals the blueprint as locked at zero progress; it
+                // does not unlock it. A
                 // legacy event route without a mode is unknown, so it
                 // does not rescue an entry either. Compound routes
                 // need every prerequisite reachable. Iterate because

@@ -50,7 +50,14 @@ class ReferenceTests(unittest.TestCase):
                 "List`1 encyclopedia\n\t\tint size = 2\n"
                 "\t\t\t[0]\n\t\t\t\tstring key = \"SyntheticLog\"\n\t\t\t\tstring path = \"Logs\"\n\t\t\t\tSInt32 kind = 0\n\t\t\t\tbool unlocked = False\n\t\t\t\tPPtr<Texture2D> image\n\t\t\t\t\tint m_FileID = 0\n\t\t\t\t\tSInt64 m_PathID = 0\n"
                 "\t\t\t[1]\n\t\t\t\tstring key = \"Suit\"\n\t\t\t\tstring path = \"Blueprints\"\n\t\t\t\tSInt32 kind = 0\n\t\t\t\tbool unlocked = True\n\t\t\t\tPPtr<Texture2D> image\n\t\t\t\t\tint m_FileID = 0\n\t\t\t\t\tSInt64 m_PathID = 0\n"
-                "\tList`1 scanner\n\t\tint size = 0\n"
+                "\tList`1 scanner\n\t\tint size = 2\n"
+                "\t\t\t[0]\n\t\t\t\tSInt32 key = 7\n\t\t\t\tbool locked = True\n\t\t\t\tSInt32 totalFragments = 3\n\t\t\t\tbool destroyAfterScan = False\n\t\t\t\tstring encyclopedia = \"Suit\"\n\t\t\t\tSInt32 blueprint = 7\n\t\t\t\tfloat scanTime = 2\n\t\t\t\tbool isFragment = False\n"
+                "\t\t\t[1]\n\t\t\t\tSInt32 key = 7\n\t\t\t\tSInt32 totalFragments = 1\n\t\t\t\tstring encyclopedia = \"SyntheticLog\"\n\t\t\t\tSInt32 blueprint = 7\n\t\t\t\tfloat scanTime = 9\n\t\t\t\tbool isFragment = True\n"
+                "\tList`1 analysisTech\n\t\tint size = 1\n"
+                "\t\t\t[0]\n\t\t\t\tSInt32 techType = 7\n"
+                "\t\t\t\tList`1 unlockTechTypes\n\t\t\t\t\tint size = 0\n"
+                "\t\t\t\tStoryGoal[] storyGoals\n\t\t\t\t\t[0]\n\t\t\t\t\tStoryGoal data\n"
+                "\t\t\t\t\t\tstring key = \"SyntheticLog\"\n\t\t\t\t\t\tSInt32 goalType = 2\n\t\t\t\t\t\tfloat delay = 5\n"
             )
             (root / "TechType.cs").write_text("Suit = 7\nSuitAlias = 7\n")
             (root / "tech.json").write_text('{"entries": []}')
@@ -80,8 +87,17 @@ class ReferenceTests(unittest.TestCase):
             suit_methods = [r["method"] for r in doc["entries"]["Suit"]["acquisition"]]
             self.assertIn("Authored PDA / terminal", log_methods)
             self.assertIn("Databox", suit_methods)
-            self.assertIn("PDA blueprint listing", suit_methods)
+            self.assertIn("PDA locked blueprint", suit_methods)
             self.assertIn("Default", suit_methods)
+            # First scanner record wins: entry on first scan even
+            # though the blueprint needs three, and the duplicate
+            # record naming another entry publishes nothing.
+            suit_scan = [r for r in doc["entries"]["Suit"]["acquisition"] if r["method"] == "Scanning"]
+            self.assertEqual(len(suit_scan), 1)
+            self.assertIn("entry on first scan, blueprint after 3 scans", suit_scan[0]["description"])
+            self.assertNotIn("Scanning", log_methods)
+            # Analysis story goals are an acquisition route.
+            self.assertIn("Item analysis", log_methods)
             coverage = doc["provenance"]["acquisition_coverage"]
             self.assertFalse(coverage["complete"])
             # A PDA log goal with no encyclopedia counterpart is

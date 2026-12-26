@@ -139,7 +139,7 @@ fn build(values: &[Arc<Value>], revisions: &[u64]) -> Result<Data, String> {
         )?;
         // Old imports carried localized display names as blueprint
         // targets. Those routes are often the only copy of an event
-        // PDA blueprint listing (Lifepod 17's), so remap them to
+        // locked-blueprint reveal (Lifepod 17's), so remap them to
         // the canonical tech instead of dropping them; only labels
         // that are ambiguous or unknown are dropped.
         data.remap_legacy_blueprints();
@@ -274,7 +274,7 @@ fn blueprint_route_search(data: &Data, tech: &str) -> String {
         if route.kind == "event" {
             parts.push(
                 if route.mode == Some(0) {
-                    "pda listing"
+                    "pda listing locked blueprint"
                 } else {
                     "story event unlock"
                 }
@@ -629,8 +629,9 @@ impl Data {
     }
     /// Whether imported planning data has a way to actually obtain
     /// this blueprint: default, scan, databox, analysis, compound,
-    /// or an event that grants it (mode 1). An event that only
-    /// lists it in the PDA (mode 0) does not count, and legacy
+    /// or an event that grants it (mode 1, Available). An event
+    /// that only reveals it as locked (mode 0, Locked) does not
+    /// count, and legacy
     /// event routes without a mode are unknown, so they do not
     /// count here either; callers with event data can check
     /// structured unlock modes separately.
@@ -646,7 +647,7 @@ impl Data {
     }
     /// A blueprint row is unused when its only construction recipe is
     /// legacy, or when planning data recovered no route that actually
-    /// unlocks it. A PDA listing alone is not an unlock route.
+    /// unlocks it. A locked reveal alone is not an unlock route.
     pub fn blueprint_is_unused(&self, tech: &str) -> bool {
         self.categories
             .get(tech)
@@ -3419,9 +3420,9 @@ fn scan_time_label(seconds: Option<f64>) -> String {
         None => "scan time unknown".into(),
     }
 }
-/// An event route that only lists the blueprint in the PDA
-/// (mode 0). It grants no unlock and no fragment progress, so it
-/// is shown separately from the unlock routes.
+/// An event route that only reveals the blueprint as locked in
+/// the PDA (mode 0, Locked). It grants no unlock and no fragment
+/// progress, so it is shown separately from the unlock routes.
 fn is_pda_listing(route: &BlueprintRoute) -> bool {
     route.kind == "event" && route.mode == Some(0)
 }
@@ -3460,7 +3461,7 @@ fn blueprint_method_summary(
         ),
         "analysis" => format!("Pick Up Item: {}", data.display_name(&route.tech)),
         "event" if is_pda_listing(route) => format!(
-            "PDA Listing: {} (does not unlock)",
+            "Locked in PDA: {}",
             route.name.as_deref().unwrap_or("Unknown")
         ),
         "event" => format!(
@@ -3563,8 +3564,7 @@ fn blueprint_ui(
         }
         if !listings.is_empty() {
             ui.add_space(crate::ui_polish::SPACE_SM);
-            ui.strong("PDA Listings");
-            ui.weak("Listed in the PDA only \u{2013} this does not unlock the blueprint.");
+            ui.strong("Locked in PDA");
             for route in &listings {
                 blueprint_route_card(ui, data, save, tech, route, &location_counts, seen, action);
                 ui.add_space(crate::ui_polish::SPACE_XS);
@@ -3629,7 +3629,7 @@ fn blueprint_route_card(
                 route.name.as_deref().unwrap_or("Unknown"),
                 match route.mode {
                     Some(1) => ", unlocks blueprint",
-                    // Mode 0 sits under PDA Listings, whose
+                    // Mode 0 sits under Locked in PDA, whose
                     // heading already says it does not unlock.
                     Some(0) => "",
                     Some(_) => ", blueprint unlock",

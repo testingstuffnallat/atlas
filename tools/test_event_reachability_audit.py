@@ -25,6 +25,42 @@ class ParseDumpTests(unittest.TestCase):
             [("Test_Radio1", "pda-definition")],
         )
 
+    def test_encyclopedia_catalogue_is_not_a_pda_log_definition(self):
+        rows = audit.parse_dump(
+            dump(
+                '\tList`1 log\n\t\tstring key = "Test_Radio1"\n'
+                '\tList`1 encyclopedia\n\t\tstring key = "SomeEntry"\n'
+            ),
+            "PDAData",
+            "main.unity.bundle",
+        )
+        self.assertEqual(
+            {(r["key"], r["kind"]) for r in rows},
+            {
+                ("Test_Radio1", "pda-definition"),
+                ("SomeEntry", "encyclopedia-definition"),
+            },
+        )
+        self.assertEqual(
+            audit.verdict({"encyclopedia-definition"}),
+            "encyclopedia-catalogue-only",
+        )
+
+    def test_sunbeam_trigger_string_is_required_evidence(self):
+        rows = audit.parse_dump(
+            dump(
+                "\tStoryGoal sunbeamGoal\n"
+                '\t\tstring key = "RadioSunbeam4"\n'
+                '\t\tstring trigger = "SunbeamTriggerGoal"\n'
+            ),
+            "StoryGoalCustomEventHandler",
+            "scene.bundle",
+        )
+        self.assertIn(
+            ("SunbeamTriggerGoal", "required"),
+            {(r["key"], r["kind"]) for r in rows},
+        )
+
     def test_goal_table_definition_and_required(self):
         rows = audit.parse_dump(
             dump(
@@ -90,8 +126,10 @@ class ParseDumpTests(unittest.TestCase):
         self.assertEqual(
             by_field[("Goal_Disable_Gun", "disableOnGoal.key")], "listener"
         )
+        # On the terminal this field is only checked for
+        # completion; the handler component triggers the goal.
         self.assertEqual(
-            by_field[("Goal_Disable_Gun", "gunDeactivate.key")], "trigger"
+            by_field[("Goal_Disable_Gun", "gunDeactivate.key")], "listener"
         )
         self.assertEqual(by_field[("Test_Radio1", "onUseGoal.key")], "trigger")
         self.assertEqual(
@@ -100,7 +138,7 @@ class ParseDumpTests(unittest.TestCase):
         # A serialized reference is not a definition.
         self.assertNotIn("definition", {r["kind"] for r in rows})
 
-    def test_custom_goal_fields_are_triggers_and_numeric_placeholder_ignored(self):
+    def test_custom_goal_fields_are_unclassified_and_numeric_placeholder_ignored(self):
         rows = audit.parse_dump(
             dump(
                 '\tstring customGoalText = "Break_Basalt"\n'
@@ -116,10 +154,11 @@ class ParseDumpTests(unittest.TestCase):
         self.assertEqual(
             {(r["key"], r["kind"]) for r in rows},
             {
-                ("Break_Basalt", "trigger"),
-                ("Board_EscapePod_Loot", "trigger"),
-                ("Enter_Seamoth", "trigger"),
-                ("Find_BrainCoral", "trigger"),
+                # Tutorial GoalManager keys, not Story triggers.
+                ("Break_Basalt", "unclassified"),
+                ("Board_EscapePod_Loot", "unclassified"),
+                ("Enter_Seamoth", "unclassified"),
+                ("Find_BrainCoral", "unclassified"),
                 ("SomeGoal", "listener"),
             },
         )
@@ -252,7 +291,12 @@ class ReportTests(unittest.TestCase):
     def test_assembly_literal_counts(self):
         with tempfile.TemporaryDirectory() as td:
             dll = Path(td) / "Assembly-CSharp.dll"
-            dll.write_bytes("Goal_Disable_Gun".encode("utf-16-le") + b"\0\0")
+            dll.write_bytes(
+                "Goal_Disable_Gun".encode("utf-16-le")
+                + b"\0\0"
+                + "Goal_Disable_Gun2".encode("utf-16-le")
+                + b"\0\0"
+            )
             self.assertEqual(
                 audit.assembly_literal_counts(dll, {"Goal_Disable_Gun", "Nope"}),
                 {"Goal_Disable_Gun": 1},

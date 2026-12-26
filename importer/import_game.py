@@ -63,6 +63,25 @@ REQUIRED_FILES = [
 TARGETED_STORY_PREFAB = re.compile(r"(terminal|teleporter|story|goal|pda|databox|download)", re.I)
 TARGETED_STORY_PREFAB_CAP = 512
 
+# Main-scene MonoBehaviour dump shared by the PDAData consumers
+# (encyclopedia, events, planning, scanner metadata), so one cached
+# export serves them all. Besides the goal tables and PDAData it
+# names the scene component types that carry serialized StoryGoal
+# fields: authored terminals, PDA pickups and story objects placed
+# in the scene override their goal key per instance, so the prefab
+# bundle alone does not carry the route. The type list is the
+# decompiled set of StoryGoal-field holders, documented in
+# docs/TARGETED_RULES.md; listener-only fields among them are
+# filtered by the event extractor, not here.
+MAIN_SCENE_DUMP_FILTER = (
+    "Player,GameData,PDAData,WaterBiomeManager,WaterTemperatureSimulation,"
+    "DayNightCycle,GoalData,StoryGoal,OnGoalUnlockData,"
+    "StoryHandTarget,BlueprintHandTarget,PrecursorDisableGunTerminal,"
+    "PrecursorTeleporterActivationTerminal,Incubator,EscapePod,"
+    "LaunchRocket,TimeCapsuleHandScanner,CuteFish,SeaEmperor,EnzymeBall,"
+    "LeakingRadiation,AuroraWarnings,PrecursorGunCentralColumn"
+)
+
 
 def targeted_story_prefab_bundles(bundles):
     """Prefab bundles selected for the targeted story scan."""
@@ -3315,7 +3334,7 @@ class Importer:
             # cached export serves every PDAData consumer instead of
             # a separate PDA-only export of the same bundle.
             "--filter-by-name",
-            "Player,GameData,PDAData,WaterBiomeManager,WaterTemperatureSimulation,DayNightCycle,GoalData,StoryGoal,OnGoalUnlockData",
+            MAIN_SCENE_DUMP_FILTER,
             "-g",
             "none",
             "-f",
@@ -3506,7 +3525,7 @@ class Importer:
             "-t",
             "monoBehaviour",
             "--filter-by-name",
-            "Player,GameData,PDAData,WaterBiomeManager,WaterTemperatureSimulation,DayNightCycle,GoalData,StoryGoal,OnGoalUnlockData",
+            MAIN_SCENE_DUMP_FILTER,
             "-g",
             "none",
             "-f",
@@ -3648,7 +3667,7 @@ class Importer:
                 # Union with events()' main dump; see there. The extra
                 # goal names are absent or ignored in essentials/planning.
                 "--filter-by-name",
-                "Player,GameData,PDAData,WaterBiomeManager,WaterTemperatureSimulation,DayNightCycle,GoalData,StoryGoal,OnGoalUnlockData",
+                MAIN_SCENE_DUMP_FILTER,
                 "-g",
                 "none",
                 "-f",
@@ -3790,7 +3809,7 @@ class Importer:
             # cached export serves every PDAData consumer instead of
             # a separate PDA-only export of the same bundle.
             "--filter-by-name",
-            "Player,GameData,PDAData,WaterBiomeManager,WaterTemperatureSimulation,DayNightCycle,GoalData,StoryGoal,OnGoalUnlockData",
+            MAIN_SCENE_DUMP_FILTER,
             "-g",
             "none",
             "-f",
@@ -6218,7 +6237,7 @@ class Importer:
                 # Identical to the events/planning main dump, so one
                 # cached export serves every PDAData consumer.
                 "--filter-by-name",
-                "Player,GameData,PDAData,WaterBiomeManager,WaterTemperatureSimulation,DayNightCycle,GoalData,StoryGoal,OnGoalUnlockData",
+                MAIN_SCENE_DUMP_FILTER,
                 "-g",
                 "none",
                 "-f",

@@ -94,11 +94,27 @@ class EventsTests(unittest.TestCase):
                 ("BiomeGoalData", "BiomeGoal"),
                 ("ItemGoalData", "ItemGoal"),
                 ("LocationGoalData", "LocationGoal"),
-                ("OnGoalUnlockData", "OnGoalUnlock"),
             ]:
                 (dump / (filename + ".txt")).write_text(
                     array(kind, []), encoding="utf-8"
                 )
+            (dump / "OnGoalUnlockData.txt").write_text(
+                array(
+                    "OnGoalUnlock",
+                    [
+                        '\t\t\t\tstring goal = "RealLog"\n'
+                        "\t\t\t\tUnlockSignalData[] signals\n"
+                        "\t\t\t\t\t\t[0]\n"
+                        "\t\t\t\t\t\tUnlockSignalData data\n"
+                        "\t\t\t\t\t\t\tVector3 targetPosition\n"
+                        "\t\t\t\t\t\t\t\tfloat x = 10\n"
+                        "\t\t\t\t\t\t\t\tfloat y = -20\n"
+                        "\t\t\t\t\t\t\t\tfloat z = 30\n"
+                        '\t\t\t\t\t\t\tstring targetDescription = "Signal_Example"\n'
+                    ],
+                ),
+                encoding="utf-8",
+            )
             (dump / "CompoundGoalData.txt").write_text(
                 array(
                     "CompoundGoal",
@@ -155,14 +171,32 @@ class EventsTests(unittest.TestCase):
             (prefab / "PrecursorTeleporterActivationTerminal @7.txt").write_text(
                 "\tStoryGoal onUseGoal\n"
                 '\t\tstring key = "Test_Radio1"\n'
+                "\t\tSInt32 goalType = 0\n"
+                "\t\tfloat delay = 0\n"
                 "\tStoryGoal disableOnGoal\n"
                 '\t\tstring key = "Test_Radio2"\n'
                 "\tStoryGoal triggerIfTrue\n"
                 '\t\tstring key = "Call_Test2"\n'
                 "\tStoryGoal onUseGoal\n"
                 '\t\tstring key = "RealLog"\n'
+                "\t\tSInt32 goalType = 2\n"
+                "\t\tfloat delay = 4\n"
                 "\tStoryGoal onUseGoal\n"
-                '\t\tstring key = ""\n',
+                '\t\tstring key = ""\n'
+                '\tstring customGoalText = "TutorialOnly"\n',
+                encoding="utf-8",
+            )
+            # Listener-only fields on the disable-gun terminal do not
+            # publish triggers; its denied/hint fields do.
+            terminal = dump / "prefab-scan" / "precursor_gun_disablegunterminal"
+            terminal.mkdir(parents=True)
+            (terminal / "PrecursorDisableGunTerminal @8.txt").write_text(
+                "\tStoryGoal onPlayerCuredGoal\n"
+                '\t\tstring key = "CuredGoal"\n'
+                "\tStoryGoal gunDeactivate\n"
+                '\t\tstring key = "GunOffGoal"\n'
+                "\tStoryGoal disableDeniedGoal\n"
+                '\t\tstring key = "DeniedGoal"\n',
                 encoding="utf-8",
             )
             language = root / "english.json"
@@ -220,10 +254,24 @@ class EventsTests(unittest.TestCase):
                 "PrecursorTeleporterActivationTerminal field onUseGoal",
                 events["Test_Radio1"]["conditions"][0],
             )
-            self.assertNotIn("routes", events["Test_Radio1"])
-            # Non-placeholder authored triggers publish a route too.
-            self.assertIn("Add the PDA log entry RealLog.", events["RealLog"]["effects"])
+            self.assertEqual(events["Test_Radio1"]["routes"][0]["required"], [])
+            # The serialized goalType decides the effect: an
+            # encyclopedia download is not a PDA log entry, and its
+            # delay is kept. Tutorial custom-goal strings and
+            # listener-only terminal fields publish nothing.
+            self.assertIn("Add encyclopedia entry RealLog.", events["RealLog"]["effects"])
+            self.assertNotIn("Add the PDA log entry RealLog.", events["RealLog"]["effects"])
             self.assertTrue(any("onUseGoal" in c for c in events["RealLog"]["conditions"]))
+            self.assertEqual(events["RealLog"]["routes"][0]["delay_seconds"], 4.0)
+            self.assertNotIn("TutorialOnly", events)
+            self.assertEqual(
+                events["RealLog"]["signals"],
+                [{"name": "Signal_Example", "position": [10.0, -20.0, 30.0]}],
+            )
+            self.assertIn("Unlock signal: Signal_Example.", events["RealLog"]["effects"])
+            self.assertNotIn("CuredGoal", events)
+            self.assertNotIn("GunOffGoal", events)
+            self.assertIn("DeniedGoal", events)
             self.assertNotIn("Test_Radio2", events)
             self.assertTrue(events["Deprecated_Log"]["placeholder"])
             self.assertEqual(

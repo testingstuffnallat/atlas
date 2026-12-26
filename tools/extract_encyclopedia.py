@@ -120,6 +120,11 @@ def extract(dump, textures, language, output):
             category_ids=parts,
             body=localized("EncyDesc_" + key),
             kind=record["kind"],
+            # Serialized default availability: PDAEncyclopedia
+            # adds unlocked entries at Initialize, before any scan
+            # or story trigger. Keep it on the entry itself, not
+            # only in the details join.
+            unlocked=record["unlocked"],
         )
         if record["image_id"]:
             image_source = source_name

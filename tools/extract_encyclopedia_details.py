@@ -34,6 +34,33 @@ def scanner_records(text):
     ]
 
 
+def unique_scanner_records(text):
+    """Scanner records with game Initialize semantics applied.
+
+    PDAScanner.Initialize keeps the first record per TechType key,
+    drops TechType.None, and clamps totalFragments to 1..30. A
+    later duplicate record never takes effect in game, so it must
+    not publish a second scan route here.
+    """
+    seen = set()
+    records = []
+    for scan in scanner_records(text):
+        try:
+            key = int(scan.get("key", 0))
+        except ValueError:
+            continue
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        try:
+            total = int(scan.get("totalFragments", 1))
+        except ValueError:
+            total = 1
+        scan = dict(scan, totalFragments=str(max(1, min(30, total))))
+        records.append(scan)
+    return records
+
+
 def number(text, name):
     match = re.search(r"\b" + re.escape(name) + r"\s*=\s*(-?[\d.]+)f?\s*;", text)
     return float(match[1]) if match else None
@@ -154,26 +181,42 @@ def acquisition_routes(text, enum):
             "Blueprint available at the start of the game.",
             "PDAData.defaultTech / KnownTech.Initialize",
         )
-    for scan in scanner_records(text):
+    for scan in unique_scanner_records(text):
         target = enum.get(int(scan.get("blueprint", 0)))
         trigger = enum.get(int(scan.get("key", 0)))
         if target and target != "None":
+            # The blueprint unlocks when the scan count reaches
+            # totalFragments, whether or not the target is flagged
+            # as a fragment; isFragment only marks fragment objects.
+            total = int(scan.get("totalFragments", 1))
             add(
                 target,
                 "Blueprint scanning",
                 f"Scan {trigger}; "
                 + (
-                    f"{scan.get('totalFragments')} fragments required."
-                    if scan.get("isFragment") == "True"
+                    f"{total} scans required."
+                    if total > 1
                     else "scanner unlock."
+                )
+                + (
+                    " Listed as locked in the PDA from the start."
+                    if scan.get("locked") == "True"
+                    else ""
                 ),
                 "PDAData.scanner",
             )
+    analysed = set()
     for block in re.split(r"^\t{3}\[\d+\]\n", section("analysisTech"), flags=re.M)[1:]:
         trigger = re.search(r"SInt32 techType = (\d+)", block)
         unlock = re.search(
             r"List`1 unlockTechTypes\n(.*?)(?=\n\t{4}[^\t]|\Z)", block, re.S
         )
+        # KnownTech.Analyze runs once per TechType: a second
+        # analysis record for the same trigger never fires.
+        if trigger and int(trigger[1]) in analysed:
+            continue
+        if trigger:
+            analysed.add(int(trigger[1]))
         if trigger and unlock:
             for n in re.findall(r"SInt32 data = (\d+)", unlock[1]):
                 add(
@@ -184,12 +227,20 @@ def acquisition_routes(text, enum):
                     + ".",
                     "PDAData.analysisTech / KnownTech.Analyze",
                 )
+    compounded = set()
     for block in re.split(r"^\t{3}\[\d+\]\n", section("compoundTech"), flags=re.M)[1:]:
         target = re.search(r"SInt32 techType = (\d+)", block)
-        if target:
+        # ValidateCompoundTech keeps the first record per target
+        # and drops None dependencies and empty dependency lists.
+        if target and int(target[1]) not in compounded:
+            compounded.add(int(target[1]))
             dependencies = [
-                enum.get(int(n), n) for n in re.findall(r"SInt32 data = (\d+)", block)
+                enum.get(int(n), n)
+                for n in re.findall(r"SInt32 data = (\d+)", block)
+                if int(n) and enum.get(int(n)) != "None"
             ]
+            if not dependencies:
+                continue
             add(
                 enum.get(int(target[1])),
                 "Combined blueprints",
@@ -299,21 +350,24 @@ def build(
         for name in (key, segment):
             if name in alias_names:
                 tech_to_entries[name].add(key)
-    for scan in scanner_records(pda_text):
+    for scan in unique_scanner_records(pda_text):
         raw_key = json.loads(scan.get("encyclopedia", '""'))
         key = resolve_entry(raw_key, "PDAData.scanner.encyclopedia") if raw_key else None
         tech = enum.get(int(scan["key"])) if "key" in scan else None
         if key and tech:
             tech_to_entries[tech].add(key)
             seconds = float(scan.get("scanTime", 0))
-            fragment = scan.get("isFragment") == "True"
+            total = int(scan.get("totalFragments", 1))
+            # PDAScanner.Unlock adds the encyclopedia entry on the
+            # first completed scan, even when the blueprint needs
+            # further scans to reach totalFragments.
             entries[key]["acquisition"].append(
                 {
                     "method": "Scanning",
                     "description": f"Scan {tech}; scan duration {seconds:g} seconds"
                     + (
-                        f"; fragment count {scan.get('totalFragments')}"
-                        if fragment
+                        f"; entry on first scan, blueprint after {total} scans"
+                        if total > 1
                         else ""
                     )
                     + ".",
@@ -331,6 +385,53 @@ def build(
                     "source": "PDAData.encyclopedia.unlocked",
                 }
             )
+    # AnalysisTech story goals fire when the trigger TechType is
+    # first known (KnownTech.Analyze). An encyclopedia-type goal, or
+    # a goal key naming an entry, is an acquisition route for that
+    # entry; the blueprint side is already in acquisition_routes.
+    analysis_section = re.search(
+        r"^\tList`1 analysisTech\n(.*?)(?=^\t[^\t]|\Z)", pda_text, re.M | re.S
+    )
+    analysed = set()
+    if analysis_section:
+        for block in re.split(
+            r"^\t{3}\[\d+\]\n", analysis_section[1], flags=re.M
+        )[1:]:
+            trigger = re.search(r"SInt32 techType = (\d+)", block)
+            if not trigger or int(trigger[1]) in analysed:
+                continue
+            analysed.add(int(trigger[1]))
+            goals = block.split("storyGoals", 1)[-1] if "storyGoals" in block else ""
+            for goal_key, goal_type, delay in re.findall(
+                r'string key = ("(?:\\.|[^"\\])*")\s*\n\s*SInt32 goalType = (-?\d+)\s*\n\s*float delay = (-?[\d.]+)',
+                goals,
+            ):
+                key = json.loads(goal_key)
+                if not key.strip() or (
+                    int(goal_type) not in (0, 2) and key not in entries
+                ):
+                    continue
+                entry_key = resolve_entry(
+                    key,
+                    "PDAData.analysisTech.storyGoals",
+                    pda_log=int(goal_type) == 0,
+                )
+                if entry_key:
+                    entries[entry_key]["acquisition"].append(
+                        {
+                            "method": "Item analysis",
+                            "description": "KnownTech analysis of "
+                            + enum.get(int(trigger[1]), trigger[1])
+                            + " triggers story goal "
+                            + key
+                            + (
+                                f" after {float(delay):g} game-time seconds."
+                                if float(delay)
+                                else "."
+                            ),
+                            "source": "PDAData.analysisTech / KnownTech.Analyze",
+                        }
+                    )
     extra = []
     recipe_by_tech = {r["tech_type"]: r for r in recipe_list}
     routes = acquisition_routes(pda_text, enum)
@@ -344,9 +445,14 @@ def build(
         | {s.get("properties", {}).get("TechType") for s in site_list if s.get("kind") == "DataBox"}
     )
     all_tech.discard(None)
-    # The spawner produces the mobile Warper; its controller is not an animal with its own creature statistics.
-    if "Warper" in all_tech:
-        tech_to_entries["WarperSpawner"].update(tech_to_entries["Warper"])
+    # A spawner controller produces the mobile actor named by
+    # stripping the Spawner suffix; it is not an animal with its
+    # own creature statistics, so it shares the actor's entries.
+    for tech in list(all_tech):
+        if tech.endswith("Spawner") and tech[: -len("Spawner")] in all_tech:
+            tech_to_entries[tech].update(
+                tech_to_entries[tech[: -len("Spawner")]]
+            )
     names = {r["tech_type"]: r["name"] for r in recipe_list}
     for tech in sorted(all_tech):
         if not tech_to_entries[tech]:
@@ -439,8 +545,8 @@ def build(
             tech, mode = unlock.get("tech"), unlock.get("mode")
             for key in tech_to_entries.get(tech, []):
                 entries[key]["acquisition"].append({
-                    "method": (event.get("category", "Story") + " blueprint") if mode == 1 else "PDA blueprint listing",
-                    "description": description + ("" if mode == 1 else " Lists the blueprint in the PDA; does not unlock it."),
+                    "method": (event.get("category", "Story") + " blueprint") if mode == 1 else "PDA locked blueprint",
+                    "description": description + ("" if mode == 1 else " Reveals the blueprint as locked in the PDA; does not unlock it or add fragment progress."),
                     "source": event.get("source", "events.json"),
                 })
         for effect in event.get("effects", []):

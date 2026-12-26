@@ -58,17 +58,19 @@ python3 tools/event_reachability_audit.py "/path/to/Subnautica" \
 
 For each goal key, evidence rows of these kinds:
 
-- `pda-definition`: PDA catalogue entry. On its own this says nothing
-  about how the entry unlocks; scanning, known tech and code unlock
-  most PDA entries without serialized trigger evidence.
+- `pda-definition`: PDA log catalogue entry. On its own this says
+  nothing about how the entry unlocks; scanning, known tech and code
+  unlock most PDA entries without serialized trigger evidence.
+- `encyclopedia-definition`: PDA encyclopedia catalogue entry, kept
+  separate from log definitions so catalogue-only encyclopedia
+  entries do not read as log orphans.
 - `goal-table-definition`: global goal-table entry
   (biome/item/location/compound/branching/ordered). A goal-table entry
   is also trigger evidence.
 - `trigger`: a serialized goal field (`goal`, `triggerGoal`,
-  `storyGoal`, `customGoalText`, `enterCustomGoalText`,
-  `customGoalOnEnter`, `customGoal`, and similar), a goal-table entry,
+  `storyGoal`, and similar), a goal-table entry,
   or a serialized `StoryGoal` object held in a trigger field such as
-  `goal`, `onUseGoal`, `gunDeactivate`, `triggerOn*`,
+  `goal`, `onUseGoal`, `triggerOn*`,
   `storyGoalOnOpen`, branching `triggerIfTrue`/`triggerIfFalse`, or
   `data` on an `Ordered*` component
 - `listener`: fields that only react to a goal (`disableOnGoal`,
@@ -82,8 +84,15 @@ For each goal key, evidence rows of these kinds:
   goal, including a branching entry's `trigger` and an ordered
   group's `triggerGoalKeys`
 - `unclassified`: a goal-named field whose direction the field name
-  does not establish. Purely numeric placeholder values in goal-named
-  string fields are ignored rather than reported as goal keys.
+  does not establish, including `customGoal*` tutorial-goal fields,
+  which belong to the separate tutorial goal system and never
+  complete a Story goal. Purely numeric placeholder values in
+  goal-named string fields are ignored rather than reported as goal
+  keys. A few component fields whose names look like triggers are
+  listeners in code (`PrecursorDisableGunTerminal.onPlayerCuredGoal`
+  and `.gunDeactivate`, `PrecursorGunCentralColumn.disableGun`);
+  those are explicit overrides, verified in decompiled Subnautica
+  code, with Below Zero equivalents unproven.
 - `code-literal`: the key as a string literal in decompiled story/goal
   types, with the call names on that line
 - `assembly_literal_count`: raw UTF-16 literal occurrences in
@@ -94,7 +103,8 @@ not carry the code that consumes each field. Anything the rule does not
 cover stays `unclassified` instead of being guessed.
 
 Verdicts are `trigger-evidence`, `code-literal-only`,
-`referenced-no-trigger`, `pda-catalogue-only`, `definition-only`, and
+`referenced-no-trigger`, `pda-catalogue-only`,
+`encyclopedia-catalogue-only`, `definition-only`, and
 `no-evidence`. None of the no-trigger verdicts proves a goal is
 deprecated: code can build keys dynamically, PDA entries unlock by
 scanning or known tech, and `OnPlay*` playback goals are completed by

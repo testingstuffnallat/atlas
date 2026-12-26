@@ -61,43 +61,78 @@ code.
 ## Targeted story prefab scan
 
 - Where: `importer/import_game.py`
-  (`targeted_story_prefab_bundles`), scanned by both event
-  extractors from the `prefab-scan` dump folder.
+  (`targeted_story_prefab_bundles`, `MAIN_SCENE_DUMP_FILTER`),
+  scanned by both event extractors from the `prefab-scan` dump
+  folder and the shared main-scene dump.
 - Rule: during the Events import, prefab bundles whose stem contains
-  `terminal`, `teleporter`, `story` or `goal` are dumped so
-  serialized StoryGoal trigger references inside them can publish
-  referenced placeholders. The scan is capped at 256 bundles and
-  fails loudly over the cap rather than scanning a subset. Results
-  go through the asset export cache, so repeat imports reuse them.
+  `terminal`, `teleporter`, `story`, `goal`, `pda`, `databox` or
+  `download` are dumped so serialized StoryGoal trigger references
+  inside them can publish referenced placeholders and authored
+  routes. The scan is capped at 512 bundles and fails loudly over
+  the cap rather than scanning a subset. Results go through the
+  asset export cache, so repeat imports reuse them. The shared
+  main-scene dump additionally names the scene component types
+  that carry serialized StoryGoal fields (`StoryHandTarget`,
+  `BlueprintHandTarget`, `PrecursorDisableGunTerminal`,
+  `PrecursorTeleporterActivationTerminal`, `Incubator`,
+  `EscapePod`, `LaunchRocket`, `TimeCapsuleHandScanner`,
+  `CuteFish`, `SeaEmperor`, `EnzymeBall`, `LeakingRadiation`,
+  `AuroraWarnings`, `PrecursorGunCentralColumn`), because authored
+  terminals and PDA pickups placed in the scene override their
+  goal key per instance and the prefab bundle alone does not carry
+  that route. Substring matching means `SeaEmperor` also selects
+  its babies spawner and `Incubator` its activation terminal.
 - Why: the main Events dump does not include prefab bundles, and
   dumping all several thousand bundles does not belong in a cold
   import. Terminal and teleporter prefabs are where serialized
-  story-goal triggers on usable objects live.
+  story-goal triggers on usable objects live, and scene instances
+  are where per-instance goal keys live.
 - Evidence: `precursorterminalwithteleporter` carries
   `PrecursorTeleporterActivationTerminal.onUseGoal` naming
-  `Test_Radio1`, found by the full audit dump.
-- Remove by: a catalog that maps prefabs to their component types,
-  so bundles containing StoryGoal-field components can be selected
-  by type instead of by stem name.
+  `Test_Radio1`, found by the full audit dump. Imported data
+  checked 26 December 2026 had 38 encyclopedia entries with no
+  recovered acquisition route, most of them authored terminal or
+  data-download entries whose trigger is a scene instance the
+  prefab scan cannot see; whether the main-scene component dump
+  recovers each of them needs a reimport to confirm, since the
+  interiors could live in a scene bundle other than the main one.
+- Remove by: a catalog that maps prefabs and scene objects to
+  their component types, so bundles and scenes containing
+  StoryGoal-field components can be selected by type instead of
+  by stem or type name.
 
 ## StoryGoal field direction by name
 
 - Where: `tools/event_reachability_audit.py`
   (`TRIGGER_FIELDS`, `LISTENER_FIELDS`, `LISTENER_FIELD`,
-  `TRIGGER_FIELD`, `TRIGGER_STORY_GOAL_PARENTS`), and the listener
-  prefixes in both event extractors.
+  `TRIGGER_FIELD`, `TRIGGER_STORY_GOAL_PARENTS`,
+  `LISTENER_FIELD_OVERRIDES`), `tools/extract_events.py`
+  (`LISTENER_FIELD_PREFIXES`, `LISTENER_FIELD_OVERRIDES`) and the
+  listener prefixes in the Below Zero extractor.
 - Rule: serialized dumps do not carry the code that consumes a field,
   so direction is inferred from the field name. Listener prefixes are
-  `disableOn`, `branchOn`, `listenFor`, `prerequisite` and
-  `triggerIf`. Custom-goal fields (`customGoal`, `customGoalText`,
-  `enterCustomGoalText`, `customGoalOnEnter`), `onUseGoal`, and
-  parents ending in `Goal` are triggers. Named trigger parents that
-  do not end in `Goal` are `gunDeactivate`, `disableGun`,
-  `sunbeamCancel`, `sunbeamDestroyEventInRange`,
+  `disableOn`, `branchOn`, `listenFor` and `prerequisite`;
+  `triggerIfTrue`/`triggerIfFalse` branch outcomes are triggers.
+  `onUseGoal` and parents ending in `Goal` are triggers. Named
+  trigger parents that do not end in `Goal` are `gunDeactivate`,
+  `disableGun`, `sunbeamCancel`, `sunbeamDestroyEventInRange`,
   `sunbeamDestroyEventOutOfRange` and `auroraWarning` plus a number.
-  Anything else stays unclassified.
+  Anything else stays unclassified in the audit tool and is not
+  published as a route by the extractor. Three component fields
+  override the name rule because their code only observes the
+  goal: `PrecursorDisableGunTerminal.onPlayerCuredGoal` and
+  `.gunDeactivate`, and `PrecursorGunCentralColumn.disableGun`.
+  Custom-goal string fields (`customGoal`, `customGoalText`,
+  `enterCustomGoalText`, `customGoalOnEnter`) are not story-goal
+  triggers at all: they complete tutorial goals through
+  `GoalManager`, a separate system, and never add a PDA, radio or
+  encyclopedia entry, so the Subnautica extractor ignores them and
+  the audit tool leaves them unclassified. Whether Below Zero
+  custom-goal fields behave the same is unproven (no Below Zero
+  assembly available).
 - Why: counting a listener such as `disableOnGoal` as a trigger
-  makes orphan goals look reachable.
+  makes orphan goals look reachable, and counting a tutorial
+  custom goal as a story trigger invents a PDA route.
 - Evidence: `Goal_Disable_Gun` has 83 `disableOnGoal` listeners and
   real triggers on the disable-gun terminal and handler; the audit
   must reach its verdict through the triggers. The Below Zero audit
@@ -106,7 +141,15 @@ code.
   `data.key` entries, `triggerOn*` and `storyGoalOnOpen` being
   reported as listener or unclassified even though the Below Zero
   extractor schedules branching and ordered entries from those
-  fields.
+  fields. Decompiled Subnautica checked 26 December 2026:
+  `PrecursorDisableGunTerminal` only compares
+  `onPlayerCuredGoal.key` in `NotifyGoalComplete` and checks
+  `gunDeactivate.key` with `IsGoalComplete` (the handler triggers
+  it), `PrecursorGunCentralColumn` only compares `disableGun.key`,
+  while `EnzymeBall.onPlayerCuredGoal` both listens and triggers,
+  which is why the override is per component. `GoalManager`
+  completes `GoalType.Custom` tutorial goals from custom-goal
+  strings, separate from `Story.GoalType`.
 - Remove by: decompiling every component type with a StoryGoal field
   and classifying by whether its code schedules or observes the goal.
 
@@ -145,8 +188,9 @@ code.
   categories are read from explicit TechType/TechCategory pairs in
   decompiled CraftData, not one entry per line, because that shape
   varies between games and decompiler versions. An event blueprint
-  route with mode 0 only adds the blueprint to the PDA list and does
-  not count as an unlock route; a legacy event route without a mode
+  route with mode 0 (Locked) only reveals the blueprint as locked
+  at zero progress and does not count as an unlock route; a legacy
+  event route without a mode
   is unknown and does not count either. Crafting rows use the same
   graph (`recipe_is_unused`, `src/crafting/cache.rs`): a crafted row
   with no route besides its own recipe existing – no current
@@ -186,6 +230,28 @@ code.
   row stays visible. With incomplete evidence nothing is
   classified by absence, and only the extractor legacy flag hides
   a row.
+- STATIC bodies: a PDA body that is exactly `STATIC` is placeholder
+  text. Only a route that grants the entry itself (default
+  availability, authored PDA/terminal, game script, story/contacts/
+  radio grant, item-analysis story goal) rescues it. Blueprint
+  routes grant a TechType, not the entry, so scanning fragments, a
+  databox, compound/analysis blueprint unlocks and locked reveals do
+  not rescue a STATIC body; scanner records also survive for
+  creatures that cannot actually be scanned.
+- Obtained state: a real PDA entry counts as obtained only when its
+  exact key is in the save encyclopedia dictionary (case-insensitive,
+  as the game mapping is) or the entry is default-available
+  (`unlocked` in the import). Knowing the blueprint, completing a
+  fragment scan, analysing or holding the item does not add the
+  encyclopedia entry in game code. Game Reference `tech:` rows are
+  TechType records, so tech evidence is used for those instead.
+  Below Zero save semantics are unproven.
+- Scanner semantics: the encyclopedia entry is added on the first
+  completed scan; the blueprint unlocks when the scan count reaches
+  `totalFragments` (clamped 1..30), whether or not the target is
+  flagged as a fragment. The first scanner record per TechType wins,
+  as do the first analysis record per trigger and the first compound
+  record per target; later duplicates never fire in game.
   Classification by absence, including legacy-only TechTypes and
   crafting rows, requires complete evidence: all six files present
   as bounded regular files, nested records matching the shapes their
@@ -207,8 +273,8 @@ code.
   TechTypes pointing at one entry do not duplicate its scan
   routes or item statistics in the detail view. Encyclopedia
   acquisition joins scanner, default, analysis, compound,
-  structured event blueprint unlocks (mode 0 labelled as a PDA
-  listing, never an unlock), authored PDA/terminal story-goal
+  structured event blueprint unlocks (mode 0 labelled as a locked
+  PDA reveal, never an unlock), authored PDA/terminal story-goal
   triggers from the targeted prefab scan, overlay PDA pickups
   and databox sites, and literal script grants. A PDA entry
   whose imported details record recovered no acquisition route
@@ -282,12 +348,21 @@ code.
 - Rule: Sunbeam arrival, countdown and destruction conditions are
   read from the serialized `StoryGoalCustomEventHandler` fields and
   its decompiled handler, including the `OnPlayRadioSunbeam4`
-  prerequisite when the handler code contains it.
+  prerequisite when the handler code contains it. The same handler
+  evidence adds the disable-gun route (the handler's
+  `gunDeactivate` goal, used at the alien weapon terminal after
+  curing the infection), the cancellation route when the final
+  Sunbeam message is still pending on the radio, and the
+  infection-reveal animation effect on the self-scan goal that
+  invokes it. Each is only added when the handler code contains
+  the corresponding call.
 - Why: the Sunbeam sequence is driven by that handler, not by the
-  global goal tables alone.
+  global goal tables alone, and the terminal component only
+  observes the disable-gun key rather than triggering it.
 - Evidence: serialized handler fields plus decompiled code checked
   at import; the prerequisite is only added when the code text
-  contains the key.
+  contains the key. Decompiled handler and terminal checked
+  26 December 2026.
 - Remove by: general extraction of handler-driven sequences for
   every custom event handler type.
 
@@ -311,23 +386,38 @@ code.
   `tools/extract_encyclopedia_details.py`,
   `src/companion/timeline.rs`, `src/events.rs`, `src/planning.rs`.
 - Rule: in `OnGoalUnlockData` blueprint entries, `unlockType` 0
-  (Available) only adds the blueprint to the PDA list, with no
-  fragment progress and no unlock. `unlockType` 1 (Unlock) grants
-  the blueprint. Other values are shown as unknown, never as
-  progress.
+  (Locked) reveals the blueprint as locked in the PDA at zero
+  fragment progress, with no unlock. `unlockType` 1 (Available)
+  grants the blueprint. Other values are shown as unknown, never
+  as progress. The current effect sentence for mode 0 is
+  `Reveal locked blueprint in PDA: <name>.`; parsers also accept
+  the older `Add blueprint to PDA list:` and `Add scanner
+  blueprint progress/unlockable:` sentences for the same mode, and
+  `Make blueprint available:` for mode 1, so older imports keep
+  working without a reimport.
 - Why: the serialized dump carries the number, not the enum name,
   so the mapping has to be stated in code.
-- Evidence: mode 1 entries are the known full grants (Aurora
-  repulsion cannon terminal, radiation suit on the Aurora
-  explosion, precursor ion battery and cell, Neptune platform,
-  hatching enzymes). Mode 0 entries are blueprints merely named in
-  PDA logs, such as the Lifepod 17 crew log naming the mobile
-  vehicle bay, bioreactor and propulsion cannon, and the Lifepod
-  19 log naming the unobtainable hardened blade. Checked against
-  imported data 22 December 2026; the decompiled
-  `Story.UnlockBlueprintData` enum itself has not been inspected.
+- Evidence: decompiled Subnautica `Story.UnlockBlueprintData`
+  inspected 26 December 2026: the enum is `Locked, Available`, and
+  `Trigger()` calls `PDAScanner.AddByUnlockable(techType)` for
+  Locked (a partial scanner entry at zero progress for every
+  scanner record whose blueprint is the tech, or for the tech
+  itself) and `KnownTech.Add(techType)` for Available. An earlier
+  version of this rule had the enum names backwards (Available 0,
+  Unlock 1) from imported-data inference alone; the classification
+  (mode 0 is not an unlock route, mode 1 grants) was already
+  correct, only the names and wording were wrong. Mode 0 entries
+  in imported data checked 22 December 2026 include the Lifepod
+  17 crew log naming the mobile vehicle bay, bioreactor and
+  propulsion cannon, and the Lifepod 19 log naming the
+  unobtainable hardened blade. The Below Zero
+  `UnlockBlueprintData` enum has not been inspected (no Below Zero
+  assembly available), so applying the same numbers there is
+  unproven; Below Zero imports use the same sentences so the
+  shared parsers keep working either way.
 - Remove by: reading the enum names from decompiled
-  `Story.UnlockBlueprintData` at import and mapping by name.
+  `Story.UnlockBlueprintData` at import and mapping by name, per
+  game.
 
 ## Batch and chunk grid strides
 

@@ -668,13 +668,17 @@ def extract_events(dump, pda, language, tech_enum, output):
                 tech = enum.get(
                     blueprint.get("techType"), str(blueprint.get("techType"))
                 )
-                # Available (0) lists the blueprint in the PDA
-                # without fragment progress; Unlock (1) grants it.
+                # Locked (0) reveals the blueprint as locked in
+                # the PDA at zero fragment progress; Available (1)
+                # grants it. Verified against decompiled Subnautica
+                # Story.UnlockBlueprintData; the Below Zero enum has
+                # not been inspected, so this mapping is unproven
+                # for Below Zero. See docs/TARGETED_RULES.md.
                 unlock_type = blueprint.get("unlockType")
                 prefix = (
                     "Unlock blueprint: "
                     if unlock_type == 1
-                    else "Add blueprint to PDA list: "
+                    else "Reveal locked blueprint in PDA: "
                     if unlock_type == 0
                     else f"Blueprint unlock type {unlock_type}: "
                 )

@@ -1707,8 +1707,9 @@ def _extract(args):
             )
         for event in events.get("events", []):
             for grant in event.get("blueprint_unlocks", []):
-                # Mode 0 only lists a blueprint in the PDA; only
-                # mode 1 grants it, so only that makes a builder
+                # Mode 0 (Locked) only reveals a blueprint as
+                # locked in the PDA; only mode 1 (Available) grants
+                # it, so only that makes a builder
                 # entry obtainable through the story.
                 if grant.get("mode") != 1:
                     continue

@@ -15,7 +15,7 @@ Evidence collected, per goal key:
   - goal-table-definition: a global biome/item/location/compound/
     branching/ordered goal-table entry, which is also trigger evidence.
   - serialized trigger: a goal-typed string field (goal, triggerGoal,
-    storyGoal, customGoalText, ...) or a StoryGoal held in a trigger
+    storyGoal, ...) or a StoryGoal held in a trigger
     field in any MonoBehaviour dump from any bundle/scene
   - serialized listener: fields that only react to a goal
     (disableOnGoal, branchOnStoryGoal, listenForGoal, prerequisiteGoal,
@@ -77,14 +77,17 @@ TRIGGER_STORY_GOAL_FIELDS = {"triggerIfTrue", "triggerIfFalse"}
 # Explicit field-name direction rules. Serialized dumps do not carry the
 # code that consumes a field, so direction is inferred from the field
 # name and component semantics; anything not matching a rule stays
-# unclassified rather than being guessed. Custom-goal string fields are
-# trigger fields: the component schedules that key when its action
-# happens (breaking, entering, finding), which is what the field is for.
+# unclassified rather than being guessed. Custom-goal string fields
+# (customGoal, customGoalText, enterCustomGoalText, ...) belong to the
+# separate tutorial GoalManager system, not Story goals: they never
+# complete a Story goal, so they stay unclassified evidence rather
+# than trigger evidence for a same-named story key. Below Zero's
+# custom-goal semantics are unproven.
 LISTENER_FIELD = re.compile(
     r"^(disableOn|branchOn|listenFor|prerequisite)", re.I
 )
 TRIGGER_FIELD = re.compile(
-    r"(customGoal|GoalOnEnter|enterCustomGoal|onUseGoal|"
+    r"(GoalOnEnter|onUseGoal|"
     r"^triggerOn[A-Z]|^storyGoalOnOpen$|"
     r"^(complete|schedule|trigger|story)?Goal(Key|Text)?$)",
     re.I,
@@ -93,7 +96,6 @@ TRIGGER_FIELD = re.compile(
 # rather than ending in "Goal".
 TRIGGER_STORY_GOAL_PARENTS = {
     "gunDeactivate",
-    "disableGun",
     "sunbeamCancel",
     "sunbeamDestroyEventInRange",
     "sunbeamDestroyEventOutOfRange",
@@ -101,8 +103,23 @@ TRIGGER_STORY_GOAL_PARENTS = {
 GOAL_KEY_LIKE = re.compile(r"[A-Za-z_]")
 
 
+# Component fields whose names look like triggers but whose code
+# only compares against the key or checks completion; the actual
+# trigger lives elsewhere. Verified against decompiled Subnautica
+# code; Below Zero equivalents are unproven.
+LISTENER_FIELD_OVERRIDES = {
+    ("PrecursorDisableGunTerminal", "onPlayerCuredGoal"),
+    ("PrecursorDisableGunTerminal", "gunDeactivate"),
+    ("PrecursorGunCentralColumn", "disableGun"),
+}
+
+
 def field_direction(field, component=""):
     """trigger, listener or unclassified for a goal-named field."""
+    if (component, field) in LISTENER_FIELD_OVERRIDES:
+        return "listener"
+    if "customgoal" in field.lower():
+        return "unclassified"
     if field in TRIGGER_STORY_GOAL_FIELDS:
         return "trigger"
     if component == "OnGoalUnlockData" or field in LISTENER_FIELDS:
@@ -153,6 +170,11 @@ CODE_TYPES = [
     "StoryGoalCustomEventHandler",
     "PrecursorGunStoryEvents",
     "StoryHandTarget",
+    # Code-literal goal keys also live in scanner self-scan, radio
+    # playback and blueprint databox handling.
+    "PDAScanner",
+    "Radio",
+    "BlueprintHandTarget",
 ]
 STRING_FIELD = re.compile(
     r"^(\t*)string (\w+) = (\"(?:\\.|[^\"\\])*\")\s*$", re.M
@@ -223,13 +245,32 @@ def parse_dump(text, component, source):
                 )
             elif field == "data":
                 add(value, "required", block[1] + ".preconditions")
+            elif field == "trigger":
+                # SunbeamGoal carries its prerequisite goal key in a
+                # plain `trigger` string inside the StoryGoal block.
+                add(value, "required", block[1] + ".trigger")
 
+    # PDAData holds both the log catalogue and the encyclopedia
+    # catalogue; the section header decides which definition a key
+    # is. Counting encyclopedia keys as PDA log definitions made
+    # catalogue-only encyclopedia entries read as log orphans.
+    sections = [
+        (m.start(), m[1])
+        for m in re.finditer(r"^\tList`1 (\w+)\s*$", text, re.M)
+    ]
     for match in STRING_FIELD.finditer(text):
         field, value = match[2], _loads(match[3])
         if not value:
             continue
         if component == "PDAData" and field == "key":
-            add(value, "pda-definition", "log.key")
+            section = ""
+            for start, name in sections:
+                if start < match.start():
+                    section = name
+            if section == "encyclopedia":
+                add(value, "encyclopedia-definition", "encyclopedia.key")
+            else:
+                add(value, "pda-definition", "log.key")
         elif component in GOAL_TABLE_COMPONENTS and field == "key":
             add(value, "goal-table-definition", "goals.key")
             add(value, "trigger", "goals.key")
@@ -291,7 +332,25 @@ def assembly_literal_counts(dll_path, known_keys):
     counts = {}
     for key in known_keys:
         needle = key.encode("utf-16-le")
-        count = data.count(needle)
+        count = 0
+        start = 0
+        while True:
+            index = data.find(needle, start)
+            if index < 0:
+                break
+            start = index + 2
+            # Require non-identifier neighbours so a key that is a
+            # prefix of a longer literal (Lifepod1 in Lifepod17)
+            # does not count as an occurrence of the shorter key.
+            before = data[index - 2 : index]
+            after = data[index + len(needle) : index + len(needle) + 2]
+            neighbours = b""
+            if len(before) == 2 and before[1] == 0:
+                neighbours += before[:1]
+            if len(after) == 2 and after[1] == 0:
+                neighbours += after[:1]
+            if not re.search(rb"[A-Za-z0-9_]", neighbours):
+                count += 1
         if count:
             counts[key] = count
     return counts
@@ -304,18 +363,31 @@ def verdict(kinds):
         return "code-literal-only"
     if kinds & {"listener", "required", "unclassified"}:
         return "referenced-no-trigger"
+    if kinds == {"encyclopedia-definition"}:
+        return "encyclopedia-catalogue-only"
     if kinds == {"pda-definition"}:
         # A PDA catalogue entry with no other evidence. Scanning,
         # known tech and code unlock most of these; this verdict must
         # not be read as orphaned or deprecated.
         return "pda-catalogue-only"
-    if kinds & {"pda-definition", "goal-table-definition", "definition"}:
+    if kinds & {
+        "pda-definition",
+        "encyclopedia-definition",
+        "goal-table-definition",
+        "definition",
+    }:
         return "definition-only"
     return "no-evidence"
 
 
 def goal_notes(key, goal_verdict, kinds):
     notes = []
+    if goal_verdict == "encyclopedia-catalogue-only":
+        notes.append(
+            "Encyclopedia catalogue entry only; scanning, story "
+            "goals or code may unlock it without serialized "
+            "trigger evidence."
+        )
     if goal_verdict == "pda-catalogue-only":
         notes.append(
             "PDA catalogue entry only; scanning, known tech or code "
