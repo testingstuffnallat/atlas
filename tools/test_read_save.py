@@ -39,27 +39,39 @@ class PrefabNameTests(unittest.TestCase):
             labels = reader.metadata_labels(root)
             self.assertEqual(labels["food-id"]["name"], "Nutrient block")
             self.assertEqual(labels["flare-id"]["name"], "Flare")
-            # Match the app's embedded -c invocation, with no repository imports.
+            # Match the app's embedded stdin invocation, with no repository
+            # imports. The script must never travel on the command line:
+            # Windows rejects command lines over its length limit
+            # (WinError 206), and the embedded reader exceeds it.
             save = root / "save"
             save.mkdir()
             fixture(save)
+            reader_path = Path(reader.__file__)
+            script = (
+                reader_path.with_name("save_base_plans.py").read_bytes()
+                + b"\n"
+                + reader_path.read_bytes()
+            )
+            command = [
+                sys.executable,
+                "-I",
+                "-",
+                "--save",
+                str(save),
+                "--data",
+                str(root),
+            ]
+            self.assertTrue(all(len(argument) < 32767 for argument in command))
             result = subprocess.run(
-                [
-                    sys.executable,
-                    "-I",
-                    "-c",
-                    Path(reader.__file__).read_text(),
-                    "--save",
-                    str(save),
-                    "--data",
-                    str(root),
-                ],
+                command,
                 cwd=root,
+                input=script,
                 capture_output=True,
-                text=True,
                 timeout=30,
             )
-            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                result.returncode, 0, result.stderr.decode(errors="replace")
+            )
             self.assertEqual(json.loads(result.stdout)["snapshot_version"], 2)
             (unmanaged / "prefabs.db").unlink()
             self.assertEqual(reader.metadata_labels(root), {})
