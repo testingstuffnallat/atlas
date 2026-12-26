@@ -196,6 +196,94 @@ fn settings_appearance_and_theme_come_first() {
     assert!(theme < checkbox, "Theme precedes Appearance checkboxes");
 }
 #[test]
+fn settings_menus_group_checkboxes_before_buttons_and_selectors() {
+    // Settings ordering rule: Theme first overall (above), and
+    // within each menu checkboxes are grouped together before
+    // buttons, selectors and sliders. No button may interrupt a
+    // checkbox group.
+    let source = include_str!("app.rs");
+    let settings = source
+        .split("pub(crate) fn settings(&mut self")
+        .nth(1)
+        .unwrap()
+        .split("fn go_to_screen")
+        .next()
+        .unwrap();
+    for (section, checkboxes, later) in [
+        (
+            "\"settings-appearance\"",
+            &["\"Wrap List Entry Text\"", "\"Show Temperature in Map\""][..],
+            &[
+                "\"Map Marker Size\"",
+                "\"List Entry Size\"",
+                "\"Text Size\"",
+            ][..],
+        ),
+        (
+            "\"settings-debug\"",
+            &[
+                "\"Resource Monitor\"",
+                "\"Smaller Export Sections\"",
+                "\"Encyclopedia Curve Previews\"",
+                "\"Prefer IDs\"",
+                "\"Enable Show Only Unused\"",
+                "\"Runtime Log\"",
+            ][..],
+            &[
+                "\"Show Setup Screen\"",
+                "\"Open Log Folder\"",
+                "\"Depth Map Settings\"",
+                "\"Export Progress View\"",
+                "\"Map Render Debug\"",
+                "\"Start Web Map\"",
+                "\"Copy Debug Summary\"",
+            ][..],
+        ),
+        (
+            "\"settings-mcp\"",
+            &[
+                "\"Enable Local AI Control\"",
+                "\"Allow Changes to Plans, Markers, Settings and Imports\"",
+            ][..],
+            &["\"Copy MCP Configuration\""][..],
+        ),
+    ] {
+        let body = settings.split(section).nth(1).unwrap();
+        let last_checkbox = checkboxes
+            .iter()
+            .map(|label| {
+                body.find(label)
+                    .unwrap_or_else(|| panic!("{label} in {section}"))
+            })
+            .max()
+            .unwrap();
+        for label in later {
+            let pos = body
+                .find(label)
+                .unwrap_or_else(|| panic!("{label} in {section}"));
+            assert!(
+                last_checkbox < pos,
+                "{section}: checkboxes grouped before {label}"
+            );
+        }
+    }
+    // Unfinished and Object Information are checkbox-only menus;
+    // no button or selector may appear inside them.
+    for section in ["\"settings-unfinished\"", "\"settings-object-info\""] {
+        let body = settings
+            .split(section)
+            .nth(1)
+            .unwrap()
+            .split("\"settings-")
+            .next()
+            .unwrap();
+        assert!(
+            !body.contains("ui.button(") && !body.contains("selectable_value"),
+            "{section} stays checkbox-only"
+        );
+    }
+}
+#[test]
 fn goto_second_coordinate_is_z_on_desktop_and_web() {
     // Map centre is X/Z; Y is elevation. Both Goto rows must label
     // the second field Z, matching the values they assign.

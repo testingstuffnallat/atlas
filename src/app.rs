@@ -1556,7 +1556,6 @@ impl DistributionApp {
                     false,
                     sections_open,
                     |ui| {
-                        ui.label("Base Planning: large-room partitions are currently disabled.");
                         if game_profile::capabilities().map_3d {
                             ui.checkbox(&mut self.unfinished.map_3d, "3D Map");
                         }
@@ -1608,6 +1607,7 @@ impl DistributionApp {
                             self.ai_control.allow_changes = false;
                             self.ai_control.save();
                         }
+                        ui.label("Base Planning: large-room partitions are currently disabled.");
                     },
                 );
                 // MCP settings sit in one stable place, directly
@@ -1659,6 +1659,8 @@ impl DistributionApp {
                     false,
                     sections_open,
                     |ui| {
+                        // Checkboxes grouped first, then buttons
+                        // and selectors grouped (Settings ordering).
                         let mut changed = false;
                         changed |= ui
                             .checkbox(&mut self.debug.resource_monitor, "Resource Monitor")
@@ -1679,9 +1681,6 @@ impl DistributionApp {
                             .checkbox(&mut self.debug.prefer_ids, "Prefer IDs")
                             .hover_text_once("Use TechType or internal IDs and names instead of titles in list items and entries where available. Numeric IDs are shown in [brackets].")
                             .changed();
-                        if ui.button("Show Setup Screen").clicked() {
-                            self.show_setup_from_debug();
-                        }
                         if ui
                             .checkbox(
                                 &mut self.debug.show_only_unused_enabled,
@@ -1706,40 +1705,41 @@ impl DistributionApp {
                             );
                         }
                         let log_path = self.debug.log_path(&setup::app_dir());
-                        ui.horizontal_wrapped(|ui| {
-                            if ui
-                                .checkbox(&mut self.debug.runtime_log, "Runtime Log")
-                                .hover_text_once("Write structured diagnostics to atlas-runtime.log. Launching with --log turns this on and keeps it on for later launches.")
-                                .changed()
-                            {
-                                changed = true;
-                                let on = crate::runtime_log::set_enabled(
-                                    self.debug.runtime_log,
-                                    &log_path,
-                                );
-                                self.debug_status = if self.debug.runtime_log && !on {
-                                    format!("Could not open {}", log_path.display())
-                                } else if on {
-                                    format!("Logging to {}", log_path.display())
-                                } else {
-                                    "Runtime log off.".into()
-                                };
-                                if on {
-                                    crate::runtime_log::event("debug.runtime_log", || {
-                                        serde_json::json!({"enabled": true, "source": "settings"})
-                                    });
-                                }
+                        if ui
+                            .checkbox(&mut self.debug.runtime_log, "Runtime Log")
+                            .hover_text_once("Write structured diagnostics to atlas-runtime.log. Launching with --log turns this on and keeps it on for later launches.")
+                            .changed()
+                        {
+                            changed = true;
+                            let on = crate::runtime_log::set_enabled(
+                                self.debug.runtime_log,
+                                &log_path,
+                            );
+                            self.debug_status = if self.debug.runtime_log && !on {
+                                format!("Could not open {}", log_path.display())
+                            } else if on {
+                                format!("Logging to {}", log_path.display())
+                            } else {
+                                "Runtime log off.".into()
+                            };
+                            if on {
+                                crate::runtime_log::event("debug.runtime_log", || {
+                                    serde_json::json!({"enabled": true, "source": "settings"})
+                                });
                             }
-                            if ui.button("Open Log Folder").clicked()
-                                && let Some(folder) = log_path.parent()
-                            {
-                                let _ = std::fs::create_dir_all(folder);
-                                debug::open_folder(folder);
-                            }
-                        });
+                        }
                         crate::ui_polish::path_label(ui, &log_path.display().to_string());
                         if !self.debug_status.is_empty() {
                             ui.weak(&self.debug_status);
+                        }
+                        if ui.button("Show Setup Screen").clicked() {
+                            self.show_setup_from_debug();
+                        }
+                        if ui.button("Open Log Folder").clicked()
+                            && let Some(folder) = log_path.parent()
+                        {
+                            let _ = std::fs::create_dir_all(folder);
+                            debug::open_folder(folder);
                         }
                         // Explicit measured size: this row sits between
                         // a wrapping log path and a wrapping control
