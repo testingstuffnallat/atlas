@@ -390,13 +390,16 @@ fn compare(
             })
             .collect::<Vec<_>>();
         resources.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.1.cmp(&b.1)));
-        let materials = materials
+        let mut materials = materials
             .into_iter()
             .map(|(t, c)| {
                 let n = label(&t);
                 (t, n, c)
             })
-            .collect();
+            .collect::<Vec<_>>();
+        // Expected Raw Materials reads by count, largest first,
+        // like every other expected list here.
+        materials.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.1.cmp(&b.1)));
         let mut decayed = BTreeMap::<String, f64>::new();
         for (entity, count) in decayed_counts {
             let e = &entities[entity];
@@ -1339,12 +1342,6 @@ impl Dashboard {
                                     "No known material yields here."
                                 });
                             }
-                            if !result.unknown_yields.is_empty() {
-                                ui.weak(format!(
-                                    "No yield data for {}, excluded above. Reimport Map data if this persists.",
-                                    result.unknown_yields.join(", ")
-                                ));
-                            }
                         },
                     );
                     for category in result.categories.iter().filter(|c| c.main) {
@@ -1634,12 +1631,17 @@ impl Dashboard {
         };
         let checkbox_width = if wanted.is_some() { 26. } else { 0. };
         let right_width = badge_width + warning_width + 28. + 2. * crate::ui_polish::SPACE_SM;
-        let name_width = (width
-            - checkbox_width
-            - crate::ui_polish::ICON_SLOT
-            - right_width
-            - 2. * crate::ui_polish::SPACE_SM)
-            .max(24.);
+        // No inventory icon means no placeholder symbol: the name
+        // starts at the left edge (standard padding only) and
+        // takes the icon slot's width.
+        let icon_tech = tech.strip_prefix("prefab:").unwrap_or(tech);
+        let has_icon = self.has_item_icon(ui.ctx(), data, root, icon_tech);
+        let icon_width = if has_icon {
+            crate::ui_polish::ICON_SLOT + crate::ui_polish::SPACE_SM
+        } else {
+            crate::ui_polish::SPACE_SM
+        };
+        let name_width = (width - checkbox_width - icon_width - right_width).max(24.);
         let mut x = row.left();
         if let Some(ticked) = wanted {
             let rect = egui::Rect::from_min_size(
@@ -1659,25 +1661,21 @@ impl Dashboard {
             );
             x += checkbox_width;
         }
-        let icon_rect = egui::Rect::from_min_size(
-            egui::pos2(x, row.top()),
-            egui::vec2(crate::ui_polish::ICON_SLOT, row.height()),
-        );
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(icon_rect)
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-            |ui| {
-                self.item_icon(
-                    ui,
-                    data,
-                    root,
-                    tech.strip_prefix("prefab:").unwrap_or(tech),
-                    "",
-                );
-            },
-        );
-        x += crate::ui_polish::ICON_SLOT + crate::ui_polish::SPACE_SM;
+        if has_icon {
+            let icon_rect = egui::Rect::from_min_size(
+                egui::pos2(x, row.top()),
+                egui::vec2(crate::ui_polish::ICON_SLOT, row.height()),
+            );
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(icon_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                |ui| {
+                    self.item_icon(ui, data, root, icon_tech, "");
+                },
+            );
+        }
+        x += icon_width;
         let label =
             crate::identifiers::tech_label(name, tech.strip_prefix("prefab:").unwrap_or(tech));
         let name_rect = egui::Rect::from_min_size(
@@ -1735,6 +1733,13 @@ impl Dashboard {
             ui.weak("None expected.");
         }
         for (tech, name, count, warning) in &category.items {
+            // The Deposits card already says what these are, so
+            // rows show the material name only.
+            let name = if category.label == "Deposits" {
+                deposit_display_name(name)
+            } else {
+                name
+            };
             self.expected_row(
                 ui,
                 data,
@@ -1796,15 +1801,25 @@ fn radar(ui: &mut egui::Ui, counts: &[f64], maxima: &[f64], names: &[&str]) {
             [center, edge],
             Stroke::new(1_f32, crate::ui_polish::WIDGET_STROKE()),
         );
-        crate::ui_polish::painted_label(
-            ui.painter(),
-            center + dir * (radius + 15.),
-            egui::Align2::CENTER_CENTER,
-            &format!("{}\n{}", names[i], format_expected(*n)),
-            crate::ui_polish::diagram_font(ui, 0.56),
-            MUTED(),
-            size * 0.48,
-        );
+        // Paint at the label's natural position without clamping
+        // into the painter clip rect: that clip is the scroll
+        // viewport, so clamping pulled every off-screen axis
+        // label up to the viewport edge, overlapping in one line
+        // at the bottom of the screen. The painter clips
+        // naturally while scrolling.
+        let font = crate::ui_polish::diagram_font(ui, 0.56);
+        let text = format!("{}\n{}", names[i], format_expected(*n));
+        let text = text
+            .lines()
+            .map(|line| {
+                crate::ui_polish::truncate_to_width(ui.painter(), line, &font, size * 0.42)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let galley = ui.painter().layout_no_wrap(text, font, MUTED());
+        let rect = egui::Align2::CENTER_CENTER
+            .anchor_size(center + dir * (radius + 15.), galley.size());
+        ui.painter().galley(rect.min, galley, MUTED());
         points.push(center + dir * (radius * (*n / maxima[i].max(1.)).sqrt() as f32).max(2.));
     }
     ui.painter().add(egui::Shape::convex_polygon(
@@ -1812,6 +1827,13 @@ fn radar(ui: &mut egui::Ui, counts: &[f64], maxima: &[f64], names: &[&str]) {
         ACCENT().gamma_multiply(0.16),
         Stroke::new(1.5_f32, ACCENT()),
     ));
+}
+/// Material name for a deposit row: strips the redundant
+/// "Large deposit – " prefix the Deposits card title replaces.
+fn deposit_display_name(name: &str) -> &str {
+    name.strip_prefix("Large deposit – ")
+        .or_else(|| name.strip_prefix("Large deposit - "))
+        .unwrap_or(name)
 }
 /// Expected amounts always round up for display: 0.4 expected
 /// shows as 1, never a misleading zero, and 2137.2 shows as 2138.
@@ -1930,6 +1952,12 @@ mod tests {
             };
             assert!((n - expected).abs() < 0.001, "{tech} {n}");
         }
+        // Raw materials are ordered by count, largest first.
+        assert!(
+            r.materials.windows(2).all(|pair| pair[0].2 >= pair[1].2),
+            "{:?}",
+            r.materials
+        );
     }
     #[test]
     fn density_normalization_counts_competitors_and_spawn_groups() {
@@ -2421,6 +2449,11 @@ mod tests {
         assert_eq!(row.materials.len(), 1);
         assert_eq!(row.materials[0].0, "Titanium");
         assert_eq!(row.materials[0].2, 23.);
+    }
+    #[test]
+    fn deposit_rows_show_material_name_only() {
+        assert_eq!(deposit_display_name("Large deposit – Copper ore"), "Copper ore");
+        assert_eq!(deposit_display_name("Copper ore"), "Copper ore");
     }
     #[test]
     fn fauna_categories_and_hostile_leviathan_warning() {

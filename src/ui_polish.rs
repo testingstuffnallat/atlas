@@ -2306,7 +2306,13 @@ fn card_frame<R>(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui) -> R) ->
             // Frame margins sit outside this width; leave room for them.
             ui.set_width((ui.available_width() - 2. * CARD_MARGIN).max(0.));
             ui.spacing_mut().item_spacing = egui::vec2(SPACE_SM, SPACE_SM);
-            content(ui)
+            // Cards often sit in egui columns, whose justified
+            // layout stretches wrapped label text with weird
+            // letter spacing. Card content is always left-aligned
+            // with normal spacing; rows that need the full width
+            // reserve it explicitly.
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), content)
+                .inner
         })
         .inner
 }

@@ -33,6 +33,20 @@ pub(super) fn path<'a>(data: &'a Knowledge, tech: &str) -> Option<&'a str> {
     })
 }
 impl Dashboard {
+    /// Whether a real inventory icon texture loads for this tech,
+    /// so rows can omit the placeholder symbol entirely and
+    /// left-align their name instead.
+    pub(super) fn has_item_icon(
+        &mut self,
+        ctx: &egui::Context,
+        data: &Knowledge,
+        root: &Path,
+        tech: &str,
+    ) -> bool {
+        path(data, tech)
+            .and_then(|name| self.icons.get(ctx, root, name, data.icons_revision))
+            .is_some()
+    }
     pub(super) fn item_icon(
         &mut self,
         ui: &mut egui::Ui,
