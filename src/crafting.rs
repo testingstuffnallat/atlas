@@ -75,11 +75,6 @@ pub struct Crafting {
     confirm_reset: bool,
     confirm_clear_checklist: bool,
     category_closed: std::collections::BTreeSet<String>,
-    /// Item row last clicked by name/icon. Clicking focuses and
-    /// highlights the row only; it never changes the quantity.
-    /// The stepper buttons and quantity field are the only way to
-    /// change a count, so a stray row click cannot add items.
-    focused_item: Option<String>,
 }
 fn item_label(item: &Item) -> String {
     if item.tech_type.trim().is_empty() {
@@ -166,7 +161,6 @@ impl Crafting {
             confirm_reset: false,
             confirm_clear_checklist: false,
             category_closed: Default::default(),
-            focused_item: None,
         };
         if load {
             app.reload();
@@ -309,7 +303,8 @@ impl Crafting {
                     egui::TextStyle::Body,
                 ))
                 .wrap_mode(wrap_mode)
-                .halign(egui::Align::Min),
+                .halign(egui::Align::Min)
+                .selectable(false),
             )
             .hover_text_once(item_label(item));
             if legacy {
@@ -355,17 +350,15 @@ impl Crafting {
     }
     fn item_row(&mut self, ui: &mut egui::Ui, item: &Item) {
         let mut count = self.plan.selected.get(&item.id).copied().unwrap_or(0);
-        let focused = self.focused_item.as_deref() == Some(item.id.as_str());
         let legacy = self.browse.is_legacy_group(&item.id);
-        let mut row_clicked = false;
         ui.push_id(&item.id, |ui| {
-            let (_, row_response) = crate::ui_polish::selectable_frame_clickable(
+            // Quantity steppers only: the row itself is not
+            // selectable and never highlights, even with a count.
+            crate::ui_polish::selectable_frame(
                 ui,
-                "crafting-item-row",
-                count > 0 || focused,
+                false,
                 crate::ui_polish::ROW_FILL(),
                 crate::ui_polish::SPACE_XS,
-                crate::ui_polish::ICON_SLOT + crate::ui_polish::SPACE_SM,
                 |ui| {
                     // Measure every fixed part of the row. The old
                     // text width reserved only the stepper, then
@@ -411,14 +404,7 @@ impl Crafting {
                     }
                 },
             );
-            if row_response.clicked() {
-                row_clicked = true;
-                row_response.request_focus();
-            }
         });
-        if row_clicked {
-            self.focused_item = Some(item.id.clone());
-        }
         if count == 0 {
             self.plan.selected.remove(&item.id);
         } else {
@@ -489,6 +475,11 @@ impl Crafting {
                 ui.spacing().item_spacing.x,
             );
             crate::ui_polish::centered_row(ui, width, height, |ui| {
+                // An empty-label checkbox already reserves
+                // CHECKBOX_SPACING after its box; adding the row
+                // item spacing too made the root name sit 8pt
+                // farther right than every leaf checkbox row.
+                ui.spacing_mut().item_spacing.x = 0.0;
                 if ui
                     .checkbox(&mut checked, "")
                     .hover_text_once(hover)
@@ -496,6 +487,7 @@ impl Crafting {
                 {
                     changed = true;
                 }
+                ui.spacing_mut().item_spacing.x = crate::ui_polish::ITEM_SPACING.x;
                 let text = RichText::new(label).color(if checked {
                     MUTED()
                 } else {
@@ -677,7 +669,10 @@ impl Crafting {
 /// checkbox on the left, any count/badge beside the name, and the
 /// shared icon slot at the far right.
 fn hierarchy_label_width(available: f32, checkbox: f32, trailing: f32, gap: f32) -> f32 {
-    let gaps = gap * if trailing > 0.0 { 3.0 } else { 2.0 };
+    // Checkbox width already includes checkbox-to-name spacing;
+    // remaining gaps are name-to-trailing and trailing-to-icon
+    // (or name-to-icon with no trailing content).
+    let gaps = gap * if trailing > 0.0 { 2.0 } else { 1.0 };
     (available - checkbox - trailing - crate::ui_polish::ICON_SLOT - gaps).max(0.0)
 }
 /// Whether a crafting item row must stack its quantity stepper
@@ -1198,9 +1193,129 @@ mod tests {
     }
     #[test]
     fn hierarchy_label_width_reserves_right_icon_slot() {
-        assert_eq!(hierarchy_label_width(800.0, 24.0, 0.0, 8.0), 724.0);
-        assert_eq!(hierarchy_label_width(800.0, 24.0, 120.0, 8.0), 596.0);
+        assert_eq!(hierarchy_label_width(800.0, 24.0, 0.0, 8.0), 732.0);
+        assert_eq!(hierarchy_label_width(800.0, 24.0, 120.0, 8.0), 604.0);
         assert_eq!(hierarchy_label_width(60.0, 24.0, 120.0, 8.0), 0.0);
+    }
+    #[test]
+    fn crafting_item_row_click_does_not_select_or_highlight() {
+        let root =
+            std::env::temp_dir().join(format!("atlas-crafting-row-click-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("recipes.json"),
+            r#"[{"id":"large","tech_type":"Large","name":"Large room","category":"Base Room"}]"#,
+        )
+        .unwrap();
+        let mut app = Crafting::new(root.clone(), root.join("state"));
+        let item = app.catalog.items["large"].clone();
+        let ctx = egui::Context::default();
+        crate::apply_atlas_theme(&ctx, 18.0);
+        let mut output = None;
+        for frame in 0..4 {
+            let pos = egui::pos2(90.0, 24.0);
+            let events = match frame {
+                1 => vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                2 => vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                _ => Vec::new(),
+            };
+            output = Some(ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(420.0, 120.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| app.item_row(ui, &item));
+                },
+            ));
+        }
+        assert!(!app.plan.selected.contains_key("large"));
+        let selected_fill = crate::ui_polish::SELECTED_FILL();
+        assert!(!output.unwrap().shapes.iter().any(|shape| matches!(
+            &shape.shape,
+            egui::Shape::Rect(rect) if rect.fill == selected_fill
+        )));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn hierarchy_root_checkbox_name_gap_matches_leaf_rows() {
+        let root = std::env::temp_dir().join(format!(
+            "atlas-crafting-checkbox-gap-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("recipes.json"),
+            r#"[{"id":"large","tech_type":"Large","name":"Large room","category":"Base Room"}]"#,
+        )
+        .unwrap();
+        let mut app = Crafting::new(root.clone(), root.join("state"));
+        let item = app.catalog.items["large"].clone();
+        let calculation = Arc::new(cache::Calculation {
+            nodes: Vec::new(),
+            levels: Default::default(),
+            spare_items: 0,
+        });
+        let ctx = egui::Context::default();
+        crate::apply_atlas_theme(&ctx, 18.0);
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(420.0, 120.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        app.check_item(
+                            ui,
+                            &calculation,
+                            "large",
+                            "Large room",
+                            1,
+                            1,
+                            Some(&item),
+                            0.0,
+                            |_| {},
+                        )
+                    });
+            },
+        );
+        let name_x = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Large room" => Some(text.pos.x),
+                _ => None,
+            })
+            .expect("hierarchy root name painted");
+        assert!(
+            (name_x - 24.0).abs() < 0.5,
+            "name x {name_x}, expected checkbox 18 + spacing 6"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn search_does_not_expand_the_item_panel() {
