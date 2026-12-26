@@ -1,6 +1,7 @@
 //! Pure planning calculations and compact tools using locally imported rules.
 //! Missing rules stay unknown; estimates never become live-save claims.
 use crate::ui_polish::{ACCENT, GOLD, GREEN, MUTED, RED};
+use crate::ui_polish::HoverTextOnce as _;
 /// Temperature-overlay legend endpoints (data scale, muted).
 const TEMP_COLD: Color32 = Color32::from_rgb(90, 140, 220);
 const TEMP_HOT: Color32 = Color32::from_rgb(232, 130, 90);
@@ -1543,7 +1544,7 @@ impl Tools {
                     });
                     if options.show_only_unused_enabled {
                         ui.checkbox(&mut self.show_only_unused, "Show Only Unused")
-                            .on_hover_text(
+                            .hover_text_once(
                                 "Show legacy blueprints and blueprints with no recovered unlock route only.",
                             );
                     }
@@ -1690,7 +1691,7 @@ impl Tools {
                 if data.categories.contains_key(&self.selected)
                     && ui
                         .small_button("Open in Crafting")
-                        .on_hover_text("Show this recipe in Crafting, without changing your plan")
+                        .hover_text_once("Show this recipe in Crafting, without changing your plan")
                         .clicked()
                 {
                     *action = Some(Action::Crafting(self.selected.clone()));
@@ -1868,7 +1869,7 @@ impl Tools {
                             [120., crate::ui_polish::scaled_height(ui, 30.)],
                             egui::Label::new(&variant.label).wrap(),
                         )
-                        .on_hover_text(match &variant.reason {
+                        .hover_text_once(match &variant.reason {
                             Some(reason) => format!("{}\n{reason}", variant.label),
                             None => variant.label.clone(),
                         });
@@ -1928,7 +1929,7 @@ impl Tools {
                 );
             }
         }
-        response.on_hover_text(match &variant.reason {
+        response.hover_text_once(match &variant.reason {
             Some(reason) => format!("{}\n{reason}", variant.label),
             None => "Drag to rotate".into(),
         });
@@ -2004,7 +2005,24 @@ impl Tools {
                     crate::ui_polish::bounded_list_scroll(ui, "fuel-catalog", None, |ui| {
                         if let Some(fuels) = fuels {
                             let mut items: Vec<_> = fuels.iter().collect();
-                            items.sort_by(|a, b| b.1.total_cmp(a.1));
+                            let slots = |tech: &str| {
+                                data.fuel_item_sizes
+                                    .get(tech)
+                                    .filter(|size| size[0] > 0 && size[1] > 0)
+                                    .map(|size| f64::from(size[0]) * f64::from(size[1]))
+                            };
+                            let per_slot = !items.is_empty()
+                                && items.iter().all(|(tech, _)| slots(tech).is_some());
+                            items.sort_by(|a, b| {
+                                let key = |entry: &(&String, &f64)| {
+                                    if per_slot {
+                                        entry.1 / slots(entry.0).unwrap_or(1.)
+                                    } else {
+                                        *entry.1
+                                    }
+                                };
+                                key(b).total_cmp(&key(a)).then_with(|| a.0.cmp(b.0))
+                            });
                             for (tech, energy) in items {
                                 let icon_size = crate::ui_polish::ICON_SLOT
                                     * crate::ui_polish::list_entry_scale();
@@ -2016,6 +2034,14 @@ impl Tools {
                                     format!("{}\nNo imported icon", data.display_name(tech))
                                 } else {
                                     data.display_name(tech)
+                                };
+                                let right = if per_slot {
+                                    format!(
+                                        "{:.0} power/slot",
+                                        energy / slots(tech).unwrap_or(1.)
+                                    )
+                                } else {
+                                    format!("{energy:.0} power")
                                 };
                                 if crate::ui_polish::selectable_icon_row(
                                     ui,
@@ -3821,7 +3847,7 @@ impl MapTools {
                 crate::ui_polish::danger_button("Remove Scanners\u{2026}"),
             );
             if self.scanners.is_empty() {
-                remove_all.on_disabled_hover_text("No scanners are placed.");
+                remove_all.disabled_hover_text_once("No scanners are placed.");
             } else if remove_all.clicked() {
                 self.confirm_remove_scanners = true;
             }
@@ -3964,7 +3990,7 @@ impl MapTools {
         let data = load(&crate::storage::data_dir(), ui.ctx());
         crate::ui_polish::collapsing_header(ui, "Temperature").show(ui,|ui|{
    ui.checkbox(&mut self.temperature,"Temperature Overlay")
-       .on_hover_text("Estimated water temperature at this layer's terrain height. Local heat sources and Perlin variation are excluded.");
+       .hover_text_once("Estimated water temperature at this layer's terrain height. Local heat sources and Perlin variation are excluded.");
    crate::ui_polish::slider(ui, egui::Slider::new(&mut self.hour,0.0..=24.).text("Time of day"), "Time of day", "24.00");
    crate::ui_polish::slider(ui, egui::Slider::new(&mut self.opacity,0.1..=0.9).text("Opacity"), "Opacity", "0.90");
    if let Some(a)=data.temperature["noise_amplitude"].as_f64(){ui.weak(format!("±{:.1}°C local variation",a/2.));}

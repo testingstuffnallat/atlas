@@ -25,18 +25,36 @@ pub trait HoverTextOnce {
 impl HoverTextOnce for egui::Response {
     fn hover_text_once(self, text: impl Into<egui::WidgetText>) -> Self {
         if claim_tooltip(&self) {
-            self.on_hover_text(text)
+            let text = text.into();
+            self.on_hover_ui(|ui| tooltip_label(ui, text))
         } else {
             self
         }
     }
     fn disabled_hover_text_once(self, text: impl Into<egui::WidgetText>) -> Self {
         if claim_tooltip(&self) {
-            self.on_disabled_hover_text(text)
+            let text = text.into();
+            self.on_disabled_hover_ui(|ui| tooltip_label(ui, text))
         } else {
             self
         }
     }
+}
+
+/// Tooltip text wraps inside the tooltip width, letter-breaking a
+/// single unbreakable word as a last resort. egui's own hover text
+/// only wraps at whitespace, so a long internal name painted past
+/// the tooltip (and could paint past a narrow window) instead of
+/// wrapping. Tooltips always wrap, whatever the list-entry wrap
+/// setting says: they are the recovery path for truncated names.
+fn tooltip_label(ui: &mut egui::Ui, text: egui::WidgetText) {
+    let width = ui
+        .spacing()
+        .tooltip_width
+        .min((ui.ctx().content_rect().width() - 16.0).max(24.0));
+    ui.set_max_width(width);
+    let job = wrapped_job(ui, text, width, egui::TextStyle::Body, true);
+    ui.label(egui::WidgetText::LayoutJob(std::sync::Arc::new(job)));
 }
 fn claim_tooltip(response: &egui::Response) -> bool {
     if !response.contains_pointer() {
@@ -891,6 +909,16 @@ pub(crate) fn wrapped_list_job(
     width: f32,
     style: egui::TextStyle,
 ) -> egui::text::LayoutJob {
+    wrapped_job(ui, text, width, style, list_entry_wrap())
+}
+
+fn wrapped_job(
+    ui: &egui::Ui,
+    text: egui::WidgetText,
+    width: f32,
+    style: egui::TextStyle,
+    wrap: bool,
+) -> egui::text::LayoutJob {
     let job = text.into_layout_job(
         ui.style(),
         egui::FontSelection::Style(style.clone()),
@@ -898,7 +926,7 @@ pub(crate) fn wrapped_list_job(
     );
     let mut job = (*job).clone();
     job.wrap.max_width = width.max(1.0);
-    if !list_entry_wrap() {
+    if !wrap {
         job.wrap.max_rows = 1;
         job.wrap.break_anywhere = true;
         return job;
@@ -5373,6 +5401,65 @@ mod tests {
         }
         assert!(claims.0, "first hovered widget claims the tooltip");
         assert!(!claims.1, "second claim in the same frame is dropped");
+    }
+
+    #[test]
+    fn tooltip_letter_breaks_unbreakable_text_inside_tooltip_width() {
+        // A single unbreakable name wider than the tooltip must
+        // wrap inside it, not paint past it. List-entry wrapping
+        // off must not disable tooltip wrapping.
+        let ctx = egui::Context::default();
+        crate::apply_atlas_theme(&ctx, 18.0);
+        set_list_entry_options(false, 1.0);
+        let long = "Antidisestablishmentarianism".repeat(6);
+        let mut output = None;
+        // Enough frames to pass egui's tooltip delay.
+        for frame in 0..90 {
+            output = Some(ctx.run(
+                egui::RawInput {
+                    time: Some(frame as f64),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900., 600.),
+                    )),
+                    events: if frame == 0 {
+                        vec![egui::Event::PointerMoved(egui::pos2(60., 28.))]
+                    } else {
+                        vec![]
+                    },
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let rect =
+                            egui::Rect::from_min_size(egui::pos2(8., 8.), egui::vec2(200., 40.));
+                        ui.interact(rect, egui::Id::new("tooltip-wrap"), egui::Sense::click())
+                            .hover_text_once(long.clone());
+                    });
+                },
+            ));
+        }
+        set_list_entry_options(DEFAULT_LIST_ENTRY_WRAP, 1.0);
+        let output = output.unwrap();
+        let tooltip = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text().contains("Antidis") => Some(text),
+                _ => None,
+            })
+            .next()
+            .expect("tooltip painted");
+        assert!(
+            tooltip.galley.text().contains('\n'),
+            "tooltip did not wrap: {:?}",
+            tooltip.galley.text()
+        );
+        assert!(
+            tooltip.galley.size().x <= 501.0,
+            "tooltip paints {} wide, past the 500pt tooltip width",
+            tooltip.galley.size().x
+        );
     }
     #[test]
     fn centered_row_bounds_height_and_centres_children() {

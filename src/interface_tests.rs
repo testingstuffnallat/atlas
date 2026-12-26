@@ -1259,3 +1259,791 @@ fn ui_token_guardrail_and_no_horizontal_scrollbars() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+// ---- Strict-requirement guardrails (tests 1-14; no screenshot tests) ----
+
+fn production_sources() -> Vec<(String, String)> {
+    fn visit(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                visit(&path, root, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if rel == "src/interface_tests.rs" {
+                    continue;
+                }
+                let source = std::fs::read_to_string(&path).unwrap();
+                // Benchmark harness in base_planner is not production UI.
+                let production = source
+                    .split("#[cfg(test)]")
+                    .next()
+                    .unwrap_or(&source)
+                    .split("pub fn benchmark_cpu")
+                    .next()
+                    .unwrap_or(&source)
+                    .to_owned();
+                out.push((rel, production));
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut out = Vec::new();
+    visit(&root.join("src"), root, &mut out);
+    out.sort();
+    out
+}
+
+fn panel_rect(ctx: &egui::Context, id: &str) -> Rect {
+    egui::containers::panel::PanelState::load(ctx, egui::Id::new(id))
+        .unwrap()
+        .rect
+}
+
+fn run_panel_frame(
+    ctx: &egui::Context,
+    id: &'static str,
+    widths: crate::ui_polish::SidebarWidths,
+    query: &mut String,
+    events: Vec<egui::Event>,
+) -> egui::FullOutput {
+    let mut depth = 0f32;
+    let mut checked = true;
+    ctx.run(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200., 700.))),
+            events,
+            ..Default::default()
+        },
+        |ctx| {
+            egui::SidePanel::left(id)
+                .default_width(widths.default)
+                .width_range(widths.responsive_range(1200., 0.42))
+                .resizable(true)
+                .show(ctx, |ui| {
+                    crate::ui_polish::sidebar_scroll_pill(ui, "guardrail-scroll", false, |ui| {
+                        // Nav sidebars carry short navigation buttons,
+                        // not search/list rows; rich controls belong to
+                        // list and inspector panels.
+                        let rich = !id.contains("nav");
+                        if rich {
+                            crate::ui_polish::search_field(ui, query, "Search objects…");
+                        }
+                        if rich {
+                            crate::ui_polish::slider(
+                                ui,
+                            egui::Slider::new(&mut depth, 0.0..=2000.0)
+                                .text("Base Depth")
+                                .suffix(" m"),
+                            "Base Depth",
+                            "2000 m",
+                        );
+                        crate::ui_polish::badge(
+                            ui,
+                            "A very long badge label that cannot fit",
+                            crate::ui_polish::GOLD(),
+                        );
+                        crate::ui_polish::button_group(ui, |ui| {
+                            let _ = ui.button("Expand All");
+                            let _ = ui.button("Collapse All");
+                        });
+                        let _ = crate::ui_polish::selectable_row(
+                            ui,
+                            true,
+                            "AntidisestablishmentarianismSupercalifragilistic",
+                            "AntidisestablishmentarianismSupercalifragilistic",
+                        );
+                            ui.checkbox(&mut checked, "Player and Vehicles Across Layers");
+                        }
+                    });
+                });
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.label("Centre");
+            });
+        },
+    )
+}
+
+#[test]
+fn guardrail_01_panel_width_stable_over_many_frames_at_minimum() {
+    crate::ui_polish::set_list_entry_options(true, 1.0);
+    for (id, widths) in [
+        ("guardrail-nav", crate::ui_polish::NAV_SIDEBAR),
+        ("guardrail-list", crate::ui_polish::LIST_SIDEBAR),
+        ("guardrail-inspector", crate::ui_polish::INSPECTOR_SIDEBAR),
+    ] {
+        let ctx = egui::Context::default();
+        apply_atlas_theme(&ctx, 18.0);
+        ctx.style_mut(|s| s.animation_time = 0.0);
+        let mut query = "verylongsearchquery".to_owned();
+        // Drag to the floor first, then watch 60 frames at minimum.
+        run_panel_frame(&ctx, id, widths, &mut query, vec![]);
+        run_panel_frame(&ctx, id, widths, &mut query, vec![]);
+        let start = panel_rect(&ctx, id);
+        let from = Pos2::new(start.right(), 200.);
+        let to = Pos2::new(10., 200.);
+        run_panel_frame(&ctx, id, widths, &mut query, vec![egui::Event::PointerMoved(from)]);
+        run_panel_frame(
+            &ctx,
+            id,
+            widths,
+            &mut query,
+            vec![egui::Event::PointerButton {
+                pos: from,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        run_panel_frame(&ctx, id, widths, &mut query, vec![egui::Event::PointerMoved(to)]);
+        run_panel_frame(&ctx, id, widths, &mut query, vec![]);
+        run_panel_frame(
+            &ctx,
+            id,
+            widths,
+            &mut query,
+            vec![egui::Event::PointerButton {
+                pos: to,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(
+            (panel_rect(&ctx, id).width() - widths.min).abs() <= 1.,
+            "{id} not at minimum before stability run"
+        );
+        // Park the pointer over the centre panel: the drag leaves it
+        // hovering the selectable row, whose tooltip is an overlay
+        // that legitimately paints past the panel edge. This test
+        // asserts panel content stays inside the panel; tooltip
+        // wrapping has its own test in ui_polish.
+        run_panel_frame(
+            &ctx,
+            id,
+            widths,
+            &mut query,
+            vec![egui::Event::PointerMoved(Pos2::new(600., 200.))],
+        );
+        let mut seen = Vec::new();
+        for frame in 0..60 {
+            let output = run_panel_frame(&ctx, id, widths, &mut query, vec![]);
+            seen.push(panel_rect(&ctx, id).width());
+            if frame == 59 {
+                let right = panel_rect(&ctx, id).right();
+                for shape in &output.shapes {
+                    if let egui::Shape::Text(t) = &shape.shape
+                        && t.galley.text() != "Centre"
+                    {
+                        // Painted (clipped) extent, not galley extent:
+                        // a TextEdit clips its long query inside the field.
+                        let painted_right =
+                            (t.pos.x + t.galley.size().x).min(shape.clip_rect.right());
+                        assert!(
+                            painted_right <= right + 1.,
+                            "{id}: {:?} paints to {painted_right} past panel edge {right}",
+                            t.galley.text()
+                        );
+                    }
+                }
+            }
+        }
+        let settled = seen[2];
+        assert!(
+            seen[2..].iter().all(|w| (*w - settled).abs() <= 1.),
+            "{id} width crept over frames: {seen:?}"
+        );
+    }
+}
+
+#[test]
+fn guardrail_02_drag_below_minimum_stops_at_floor_for_each_sidebar() {
+    for (id, widths) in [
+        ("drag-nav", crate::ui_polish::NAV_SIDEBAR),
+        ("drag-list", crate::ui_polish::LIST_SIDEBAR),
+        ("drag-inspector", crate::ui_polish::INSPECTOR_SIDEBAR),
+    ] {
+        let ctx = egui::Context::default();
+        apply_atlas_theme(&ctx, 18.0);
+        ctx.style_mut(|s| s.animation_time = 0.0);
+        let mut query = String::new();
+        run_panel_frame(&ctx, id, widths, &mut query, vec![]);
+        run_panel_frame(&ctx, id, widths, &mut query, vec![]);
+        let drag = |ctx: &egui::Context, query: &mut String, from: Pos2, to: Pos2| {
+            run_panel_frame(
+                ctx,
+                id,
+                widths,
+                query,
+                vec![egui::Event::PointerMoved(from)],
+            );
+            run_panel_frame(
+                ctx,
+                id,
+                widths,
+                query,
+                vec![egui::Event::PointerButton {
+                    pos: from,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            run_panel_frame(ctx, id, widths, query, vec![egui::Event::PointerMoved(to)]);
+            run_panel_frame(ctx, id, widths, query, vec![]);
+            run_panel_frame(
+                ctx,
+                id,
+                widths,
+                query,
+                vec![egui::Event::PointerButton {
+                    pos: to,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            run_panel_frame(ctx, id, widths, query, vec![]);
+            run_panel_frame(ctx, id, widths, query, vec![]);
+        };
+        let start = panel_rect(&ctx, id);
+        drag(
+            &ctx,
+            &mut query,
+            Pos2::new(start.right(), 200.),
+            Pos2::new(10., 200.),
+        );
+        let at_min = panel_rect(&ctx, id);
+        assert!(
+            (at_min.width() - widths.min).abs() <= 1.,
+            "{id} snapped to {} instead of floor {}",
+            at_min.width(),
+            widths.min
+        );
+        // Wider, then below minimum again: must return to the floor.
+        drag(
+            &ctx,
+            &mut query,
+            Pos2::new(at_min.right(), 200.),
+            Pos2::new(420., 200.),
+        );
+        assert!(
+            panel_rect(&ctx, id).width() > widths.min + 20.,
+            "{id} did not widen"
+        );
+        let wide = panel_rect(&ctx, id);
+        drag(
+            &ctx,
+            &mut query,
+            Pos2::new(wide.right(), 200.),
+            Pos2::new(10., 200.),
+        );
+        assert!(
+            (panel_rect(&ctx, id).width() - widths.min).abs() <= 1.,
+            "{id} did not return to floor"
+        );
+    }
+}
+
+#[test]
+fn guardrail_03_production_side_panels_use_shared_sidebar_tokens() {
+    let mut failures = Vec::new();
+    for (file, source) in production_sources() {
+        for (index, _) in source.match_indices("SidePanel::") {
+            let window = &source[index..source.len().min(index + 700)];
+            let show = window.find(".show").unwrap_or(window.len());
+            let chain = &window[..show];
+            if chain.contains(".exact_width(") {
+                failures.push(format!(
+                    "{file}: SidePanel exact_width bypasses shared resizing"
+                ));
+            }
+            if !chain.contains(".width_range(") || !chain.contains("_SIDEBAR") {
+                failures.push(format!(
+                    "{file}: SidePanel without shared _SIDEBAR width_range: {}",
+                    &chain[..chain.len().min(160)]
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn guardrail_04_search_field_does_not_creep_panel_width() {
+    let ctx = egui::Context::default();
+    apply_atlas_theme(&ctx, 18.0);
+    ctx.style_mut(|s| s.animation_time = 0.0);
+    let mut query = "peeper".to_owned();
+    let mut widths_seen = Vec::new();
+    for _ in 0..60 {
+        run_panel_frame(
+            &ctx,
+            "search-creep",
+            crate::ui_polish::LIST_SIDEBAR,
+            &mut query,
+            vec![],
+        );
+        widths_seen.push(panel_rect(&ctx, "search-creep").width());
+    }
+    assert!(
+        widths_seen[2..]
+            .iter()
+            .all(|w| (*w - widths_seen[2]).abs() <= 1.),
+        "search panel crept: {widths_seen:?}"
+    );
+    // Every production search row uses the shared helper.
+    for (file, source) in production_sources() {
+        if file == "src/ui_polish.rs" {
+            continue;
+        }
+        // Rename/name fields are not searches; a raw field with a
+        // Search hint bypasses the shared search helper.
+        for (index, _) in source.match_indices("TextEdit::singleline") {
+            let window = &source[index..source.len().min(index + 300)];
+            assert!(
+                !window.contains("hint_text") || !window.contains("Search"),
+                "{file}: raw search TextEdit bypasses shared search_field"
+            );
+        }
+    }
+}
+
+#[test]
+fn guardrail_05_no_horizontal_scroll_anywhere() {
+    let mut failures = Vec::new();
+    for (file, source) in production_sources() {
+        for banned in [
+            ".hscroll(true)",
+            "ScrollArea::horizontal",
+            "ScrollArea::both",
+        ] {
+            let haystack = if file == "src/ui_polish.rs" {
+                source.replace(
+                    "egui::ScrollArea::both().hscroll(false).min_scrolled_width(0.)",
+                    "",
+                )
+            } else {
+                source.clone()
+            };
+            if haystack.contains(banned) {
+                failures.push(format!("{file}: {banned}"));
+            }
+        }
+    }
+    let css = include_str!("../web-map/style.css");
+    for banned in ["overflow-x: auto", "overflow-x: scroll", "overflow: auto"] {
+        // overflow:auto on a canvas container is not horizontal panel scroll;
+        // only explicit overflow-x auto/scroll is banned.
+        if banned.starts_with("overflow-x") && css.contains(banned) {
+            failures.push(format!("web-map/style.css: {banned}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn guardrail_06_no_explainer_text() {
+    const BANNED: &[&str] = &[
+        "Assumptions:",
+        "Example input is prefilled",
+        "Example inputs are prefilled",
+        "Available means",
+        "Load a save for recorded progress",
+        "Counts every imported record",
+        "Edit it for your base",
+        "Edit them for your base",
+    ];
+    // Two lines Maddy explicitly chose to keep on 2026-12-26, after
+    // this test flagged them alongside three lines she had removed.
+    // The exemption is the exact string in the exact file only:
+    // rewording either line, or moving it, fails this test again.
+    const KEPT: &[(&str, &str)] = &[
+        (
+            "src/companion/completion.rs",
+            "Load a save for recorded progress, or mark items manually.",
+        ),
+        (
+            "src/map3d/export.rs",
+            "Estimates vary with terrain detail, PNG compression and hardware.",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (file, source) in production_sources() {
+        let mut source = source;
+        for (kept_file, kept_text) in KEPT {
+            if file == *kept_file {
+                source = source.replace(kept_text, "");
+            }
+        }
+        for banned in BANNED {
+            if source.contains(banned) {
+                failures.push(format!("{file}: explainer {banned:?}"));
+            }
+        }
+        // Long weak-text sentences are explainer paragraphs. Short
+        // warnings/labels stay legal; tooltips and errors are not weak text.
+        for (index, _) in source.match_indices("ui.weak(\"") {
+            let rest = &source[index + 9..];
+            if let Some(end) = rest.find('"') {
+                let text = &rest[..end];
+                if text.len() > 60 && text.ends_with('.') {
+                    failures.push(format!("{file}: long weak explainer {text:?}"));
+                }
+            }
+        }
+    }
+    for (name, text) in [
+        ("web-map/index.html", include_str!("../web-map/index.html")),
+        ("web-map/app.js", include_str!("../web-map/app.js")),
+    ] {
+        for banned in BANNED {
+            if text.contains(banned) {
+                failures.push(format!("{name}: explainer {banned:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn guardrail_07_no_middle_dot_or_em_dash_in_display_strings() {
+    // Parser/normalisation compatibility may mention the old forms only
+    // inside replace/strip/split/match contexts.
+    let mut failures = Vec::new();
+    for (file, source) in production_sources() {
+        for (line_no, line) in source.lines().enumerate() {
+            for ch in ['·', '—'] {
+                if line.contains(ch) {
+                    let compat = [
+                        "replace(",
+                        "strip_prefix",
+                        "split_once",
+                        "split(",
+                        "contains(",
+                        "starts_with",
+                        "match",
+                        "=>",
+                    ]
+                    .iter()
+                    .any(|k| line.contains(k));
+                    let comment = line.trim_start().starts_with("//");
+                    if !compat && !comment {
+                        failures.push(format!(
+                            "{file}:{}: display {ch:?}: {}",
+                            line_no + 1,
+                            line.trim()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for (name, text) in [
+        ("web-map/index.html", include_str!("../web-map/index.html")),
+        ("web-map/app.js", include_str!("../web-map/app.js")),
+    ] {
+        for (line_no, line) in text.lines().enumerate() {
+            for ch in ['·', '—'] {
+                if line.contains(ch) {
+                    let compat = ["replace", "split", "includes", "startsWith"]
+                        .iter()
+                        .any(|k| line.contains(k));
+                    if !compat {
+                        failures.push(format!(
+                            "{name}:{}: display {ch:?}: {}",
+                            line_no + 1,
+                            line.trim()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn guardrail_08_no_centre_aligned_text() {
+    let mut failures = Vec::new();
+    for (file, source) in production_sources() {
+        for banned in [
+            "centered_and_justified",
+            "Layout::top_down(egui::Align::Center)",
+            "Layout::top_down(Align::Center)",
+            ".halign(egui::Align::Center)",
+            ".halign(Align::Center)",
+        ] {
+            if source.contains(banned) {
+                // ui_polish value_box centres its own short value inside
+                // its box; that is not centre-aligned panel text.
+                if file == "src/ui_polish.rs" && banned.contains("halign") {
+                    continue;
+                }
+                failures.push(format!("{file}: centre-aligned text via {banned}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn guardrail_09_no_raw_tooltips_outside_shared_helper() {
+    let mut failures = Vec::new();
+    for (file, source) in production_sources() {
+        if file == "src/ui_polish.rs" {
+            continue;
+        }
+        for banned in [".on_hover_text(", ".on_disabled_hover_text("] {
+            if source.contains(banned) {
+                failures.push(format!("{file}: raw {banned}, use hover_text_once"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn guardrail_10_icon_slot_alignment_and_aspect() {
+    // Aspect fit: wide/tall/square centred, never stretched.
+    let slot = Rect::from_min_size(
+        Pos2::new(10., 20.),
+        Vec2::splat(crate::ui_polish::ICON_SLOT),
+    );
+    for source in [
+        Vec2::new(100., 25.),
+        Vec2::new(25., 100.),
+        Vec2::new(50., 50.),
+    ] {
+        let fitted = crate::ui_polish::aspect_fit_rect(source, slot);
+        assert!(
+            (fitted.center() - slot.center()).length() <= 0.01,
+            "icon not centred: {fitted:?}"
+        );
+        assert!(slot.contains_rect(fitted), "icon escapes slot: {fitted:?}");
+        let ratio = fitted.width() / fitted.height();
+        assert!(
+            (ratio - source.x / source.y).abs() < 0.01,
+            "icon stretched: {fitted:?}"
+        );
+    }
+    // Text starts at same x with wide, tall, square and missing icons.
+    let ctx = egui::Context::default();
+    apply_atlas_theme(&ctx, 18.0);
+    let textures: Vec<Option<egui::TextureHandle>> = [(64usize, 16usize), (16, 64), (32, 32)]
+        .iter()
+        .enumerate()
+        .map(|(i, (w, h))| {
+            Some(ctx.load_texture(
+                format!("guardrail-icon-{i}"),
+                egui::ColorImage::new([*w, *h], vec![Color32::WHITE; w * h]),
+                egui::TextureOptions::LINEAR,
+            ))
+        })
+        .chain([None])
+        .collect();
+    let mut text_xs = Vec::new();
+    let output = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(500., 500.))),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for (i, icon) in textures.iter().enumerate() {
+                    crate::ui_polish::selectable_icon_row(
+                        ui,
+                        false,
+                        RichText::new(format!("Row{i}")),
+                        &format!("Row{i}"),
+                        300.,
+                        std::slice::from_ref(icon),
+                        crate::ui_polish::ICON_SLOT,
+                        None,
+                    );
+                }
+            });
+        },
+    );
+    for shape in &output.shapes {
+        if let egui::Shape::Text(t) = &shape.shape
+            && t.galley.text().starts_with("Row")
+        {
+            text_xs.push(t.pos.x);
+        }
+    }
+    assert_eq!(text_xs.len(), 4, "row texts: {text_xs:?}");
+    assert!(
+        text_xs.iter().all(|x| (*x - text_xs[0]).abs() <= 1.),
+        "icon row text x shifts: {text_xs:?}"
+    );
+}
+
+#[test]
+fn guardrail_11_crafting_hierarchy_checkbox_icon_name_order() {
+    let source = include_str!("crafting.rs");
+    let check = source
+        .split("\n    fn check_item")
+        .nth(1)
+        .unwrap()
+        .split("fn tree")
+        .next()
+        .unwrap();
+    let checkbox = check.find("checkbox(&mut checked").unwrap();
+    let icon = check.find("self.icon(").unwrap();
+    let name = check.find("Label::new(text)").unwrap();
+    assert!(
+        checkbox < icon && icon < name,
+        "hierarchy order must be checkbox, icon, name"
+    );
+    assert!(
+        check.contains("centered_row"),
+        "hierarchy root must centre on one line"
+    );
+}
+
+#[test]
+fn guardrail_12_rotate_and_remaining_label_formats() {
+    assert_eq!(crate::format::times(0), "× 0");
+    assert_eq!(crate::format::times(2), "× 2");
+    let mut failures = Vec::new();
+    for (file, source) in production_sources() {
+        for banned in ["[Rotate]", "remaining of"] {
+            if source.contains(banned) {
+                failures.push(format!("{file}: banned label {banned:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    let planner = include_str!("base_planner.rs");
+    assert!(
+        planner.contains("ui.button(\"Rotate\")"),
+        "Rotate button text"
+    );
+}
+
+#[test]
+fn guardrail_13_thermal_plant_temperature_capped_at_100() {
+    let mut failures = Vec::new();
+    for (file, source) in production_sources() {
+        for (line_no, line) in source.lines().enumerate() {
+            let lower = line.to_lowercase();
+            if (lower.contains("temperature") || lower.contains("thermal"))
+                && (line.contains("..=200")
+                    || line.contains("..= 200")
+                    || line.contains(".clamp(0.0, 200"))
+            {
+                failures.push(format!(
+                    "{file}:{}: thermal above 100: {}",
+                    line_no + 1,
+                    line.trim()
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    // Positive evidence the three surfaces use 100.
+    assert!(include_str!("planning.rs").matches("0.0..=100.0").count() >= 2);
+    assert!(
+        include_str!("base_planner.rs")
+            .matches("0.0..=100.0")
+            .count()
+            >= 2
+    );
+}
+
+#[test]
+fn guardrail_14_base_planning_truncation_integrity_and_full_width_row() {
+    let ctx = egui::Context::default();
+    apply_atlas_theme(&ctx, 26.0);
+    let mut row_rect = Rect::NOTHING;
+    let mut box_rect = Rect::NOTHING;
+    let output = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(320., 300.))),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::SidePanel::left("guardrail-base")
+                .exact_width(crate::ui_polish::LIST_SIDEBAR.min)
+                .show(ctx, |ui| {
+                    let (_, response) = crate::ui_polish::selectable_frame_response(
+                        ui,
+                        true,
+                        crate::ui_polish::ROW_FILL(),
+                        crate::ui_polish::SPACE_XS,
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                let box_w = crate::ui_polish::value_box_width(ui, "-2.00");
+                                let name_w =
+                                    (ui.available_width() - box_w - ui.spacing().item_spacing.x)
+                                        .max(24.);
+                                ui.add_sized(
+                                    [name_w, crate::ui_polish::row_height(ui)],
+                                    egui::Label::new(
+                                        "Multipurpose room glass dome with a very long name",
+                                    )
+                                    .truncate(),
+                                );
+                                box_rect = crate::ui_polish::value_box(
+                                    ui,
+                                    "-2.00",
+                                    crate::ui_polish::RED(),
+                                    "Integrity",
+                                    box_w,
+                                )
+                                .rect;
+                            });
+                        },
+                    );
+                    row_rect = response.rect;
+                });
+        },
+    );
+    assert!(
+        row_rect.width() >= crate::ui_polish::LIST_SIDEBAR.min - 20.,
+        "row does not span panel: {row_rect:?}"
+    );
+    assert!(
+        box_rect.right() <= row_rect.right() + 1.,
+        "integrity escapes row: {box_rect:?} vs {row_rect:?}"
+    );
+    assert!(
+        box_rect.height() < 40.,
+        "integrity wrapped tall: {box_rect:?}"
+    );
+    let texts: Vec<String> = output
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+            _ => None,
+        })
+        .collect();
+    // egui keeps the full string in the galley; truncation is the
+    // painted width staying inside the name slot beside the box.
+    let name_shape = output
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text().starts_with("Multipurpose") => Some(t),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        name_shape.pos.x + name_shape.galley.size().x <= box_rect.left() + 1.,
+        "name paints over integrity box: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t == "-2.00"),
+        "integrity not one line: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|t| t == "-" || t == "2" || t == ".00"),
+        "integrity wrapped vertically: {texts:?}"
+    );
+}

@@ -323,7 +323,6 @@ impl Saves {
                         }
                     }
                 }
-                ui.weak("Technology lists show saved additions only, not the game's default unlocks.");
             });
           });
         });

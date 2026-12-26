@@ -666,7 +666,6 @@ impl Atlas {
                                     if self.degasi_bases {ui.checkbox(&mut self.degasi_base_textures,"Degasi Base Textures");}
                                     if (self.alien_bases||self.degasi_bases)&&!storage::data_dir().join("base-models/index.json").is_file(){ui.weak("Import Alien and Degasi base models in Import data.");}
                                     if let Some(error)=&self.base_models.error {ui.weak(error);}
-                                    if self.base_models.records().iter().any(|r| r.dataset=="base-models" && r.material_version<3) {ui.weak("Replace Alien and Degasi base models in Import data to refresh geometry and 2D projections.");}
                                     if self.meta.capabilities().aurora { ui.checkbox(&mut self.aurora_texture,"Aurora Model Textures"); }
                                     ui.checkbox(&mut self.render_wrecks, "Wrecks");
                                     ui.checkbox(&mut self.render_lifepods, "Lifepods");

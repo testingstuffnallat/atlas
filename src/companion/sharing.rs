@@ -67,7 +67,6 @@ impl Dashboard {
                         .hint_text("Base plan name")
                         .desired_width(ui.available_width()),
                 );
-                ui.weak("One file containing base designs only. No game assets or save data.");
                 metrics(ui, &[("Base Pieces", pieces.to_string())]);
             });
             card(ui, |ui| {
