@@ -205,6 +205,11 @@ for entity in META["types"]:
                 "poi-prefabs",
                 "poi-targets",
                 "capability-prefabs",
+                # Drillable --load-all dumps carry the Drillable
+                # component itself when no capability dump exists;
+                # without this, deposits (including both empty-TechType
+                # kyanite prefabs) recorded no yield at all.
+                "tech-drillables",
                 "ion-prefabs",
             )
             if ((candidate := ROOT / "work" / family / stem) / "assets.xml").exists()

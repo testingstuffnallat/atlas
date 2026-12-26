@@ -914,11 +914,18 @@ code.
   deposit, including prefabs with an empty TechType. A deposit
   is never counted as one loose pickup: with no recovered yield
   its expected yield stays unknown and it is named as an
-  unknown yield rather than contributing zero or one. A
-  whole-deposit mean is used only for a single guaranteed
-  resource (serialized chance at least 1) with a measured
-  yield range; a non-guaranteed chance is not turned into a
-  midpoint. Deposit TechTypes share localized names with their
+  unknown yield rather than contributing zero or one. Expected
+  yield is pieces × mean rolls × ordered-chance success
+  probability: entries are tested in order and stop at the
+  first success, rolls are a uniform integer range with an
+  exclusive upper bound, and duplicate entries for one resource
+  aggregate. Health per piece and chunk count are retained.
+  Both kyanite deposits (`DrillableKyanite` and
+  `DrillableKyanite_Large`, both empty TechType) stay separate
+  by entity and resolve to loose Kyanite, the large prefab
+  differing by piece count. Older imports without the expected
+  field fall back to a guaranteed whole-deposit range only.
+  Deposit TechTypes share localized names with their
   loose materials, so name resolution prefers a literal
   TechType, then a unique non-deposit title match, and refuses
   an ambiguous one.

@@ -3316,7 +3316,11 @@ class Importer:
         for entity in meta["types"]:
             stem = Path(entity["prefab"]).stem.lower()
             if (
-                not stem.startswith("drillable")
+                not (
+                    stem.startswith("drillable")
+                    or "_drillable" in stem
+                    or "/drillable/" in entity["prefab"].lower()
+                )
                 or stem in drill_jobs
                 or stem in done
             ):

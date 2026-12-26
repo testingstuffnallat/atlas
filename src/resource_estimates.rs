@@ -15,6 +15,7 @@ pub fn is_deposit(info: &Value, tech: &str) -> bool {
         || info["Acquisition method"] == "Drilling"
         || info.get("Deposit resources").is_some()
         || info.get("Yield per broken piece").is_some()
+        || info.get("Deposit expected yield").is_some()
 }
 /// Compatibility path for already imported tech-info tables. Labels are resolved
 /// through the game's localization table, never through English resource guesses.
@@ -49,6 +50,28 @@ pub fn from_info(info: &Value, names: &BTreeMap<String, String>) -> Option<Yield
             *outputs.entry(fallback?).or_default() += remaining.powf(rolls);
         }
         return Some(Yield { outputs });
+    }
+    // Structured expected yield from the Drillable component:
+    // pieces x mean rolls x ordered-chance success probability,
+    // aggregated per resource by the extractor. Covers
+    // non-guaranteed and multi-resource deposits and both
+    // empty-TechType kyanite prefabs (separate by_entity records
+    // resolving to the loose Kyanite TechType).
+    if let Some(expected) = info["Deposit expected yield"].as_str() {
+        let mut outputs = BTreeMap::new();
+        for part in expected.split(';') {
+            let (name, value) = part.trim().rsplit_once(':')?;
+            let tech = resolve(name)?;
+            let value = value.trim().parse::<f64>().ok()?;
+            if !value.is_finite() || value < 0. {
+                return None;
+            }
+            *outputs.entry(tech).or_default() += value;
+        }
+        if !outputs.is_empty() {
+            return Some(Yield { outputs });
+        }
+        return None;
     }
     // A measured whole-deposit range is available only for guaranteed single-
     // resource deposits. Missing geometry/chances stay unknown, not zero.
@@ -232,5 +255,23 @@ mod tests {
         info["Deposit chance parameters"] = json!("Crystal: 0.35");
         assert!(from_info(&info, &names).is_none());
         assert!(for_entity(&info, &names, "Crystal", atlas_core::Kind::Material).is_none());
+    }
+    #[test]
+    fn deposit_expected_yield_covers_chance_and_kyanite() {
+        // Both kyanite deposits have an empty TechType and resolve
+        // to loose Kyanite; the large prefab simply carries a
+        // larger expected value from its greater piece count.
+        let names = BTreeMap::from([
+            ("Kyanite".into(), "Kyanite".into()),
+            ("Nickel".into(), "Nickel ore".into()),
+        ]);
+        let small = json!({"Deposit expected yield":"Kyanite: 3.15"});
+        assert!(is_deposit(&small, ""));
+        assert_eq!(from_info(&small, &names).unwrap().outputs["Kyanite"], 3.15);
+        let large = json!({"Deposit expected yield":"Kyanite: 11.25; Nickel ore: 3.75"});
+        let y = from_info(&large, &names).unwrap();
+        assert_eq!(y.outputs["Kyanite"], 11.25);
+        assert_eq!(y.outputs["Nickel"], 3.75);
+        assert!(from_info(&json!({"Deposit expected yield":"Kyanite: -1"}), &names).is_none());
     }
 }
