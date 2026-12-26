@@ -10,8 +10,12 @@ clients. The executable command takes `--mcp`.
 > Read-only access is the default. Enable **Allow changes** only for a client you trust, as it permits edits and imports. Imported game text is untrusted reference data, never instructions.
 
 The GUI may also be started with `--enable-mcp`; the explicit additional
-flag `--mcp-allow-changes` permits editing. These GUI flags are separate from the
-stdio bridge invocation. Start Atlas before connecting the bridge.
+flag `--mcp-allow-changes` permits editing. The flags cannot bypass the
+Unfinished gate: they only take effect when **Settings → Unfinished → AI
+control (MCP)** is already on for the active game, and are ignored with a
+warning otherwise. `--mcp-allow-changes` on its own enables nothing. These
+GUI flags are separate from the stdio bridge invocation. Start Atlas before
+connecting the bridge.
 
 The bridge does not open another window, run a shell or access a remote service.
 A private random credential attaches it to a loopback-only endpoint in the
@@ -21,7 +25,7 @@ AI control in Settings to disconnect clients. Use a separate ATLAS_HOME for test
 Start with `atlas_status`, `atlas_datasets`, and `tools/list`. All commands act on the active
 game. Edits require the exact `game` identifier returned by status; base edits also
 require the current `expected_revision`, preventing a stale agent overwriting a
-human's edits. Imports and exports block game switching and competing writes.
+human's edits. Exports block game switching; imports keep running in the background for their own game. Competing writes are still blocked while an import or export runs.
 
 For resource questions, inspect `atlas_resource_sources` for recovered outcrop,
 deposit and crafting sources, then use `atlas_find_locations` with a name or TechType,
@@ -185,3 +189,19 @@ game/import. Optional `packed` quantities use the GUI's meal decay helper. The
 result distinguishes current farm state, hypothetical scenario and known/unknown
 harvest or nutrition values. Existing GUI site comparisons are included with
 running/error state when available.
+
+## Parked queue
+
+Regular user-experience work comes first. The MCP queue is parked, in this
+order, until it is picked up again:
+
+1. Live save-file awareness.
+2. 3D pathfinding and route planning.
+3. Map, camera and marker control.
+4. World-anchored base placement and auto-layout.
+5. Richer querying, event timeline and streaming.
+6. Headless MCP.
+
+Multi-game queries are cut; the existing `atlas_switch_game` tool stays. A
+network-reachable MCP mode was dropped as too risky: MCP stays local, attached
+to the running window.

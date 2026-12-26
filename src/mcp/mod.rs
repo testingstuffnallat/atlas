@@ -10,7 +10,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub enabled: bool,
@@ -26,6 +26,37 @@ impl Config {
     pub fn save(&self) {
         crate::persistence::save(&crate::setup::app_dir().join("ai-control.json"), self)
     }
+}
+/// Whether the active game's Settings → Unfinished → AI Control
+/// (MCP) toggle is on. Read from that game's preferences, the same
+/// file the GUI loads, so the CLI gate and the GUI gate agree.
+pub fn unfinished_enabled() -> bool {
+    std::fs::read(game_profile::state_dir().join("preferences.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .is_some_and(|p| p["unfinished"]["mcp"] == Value::Bool(true))
+}
+/// Apply the GUI launch flags `--enable-mcp` and
+/// `--mcp-allow-changes`. MCP is unfinished: the flags only take
+/// effect when the Unfinished toggle is already on, so a launch
+/// flag can never switch AI control on behind hidden settings.
+/// `--mcp-allow-changes` on its own changes nothing; it only
+/// widens an `--enable-mcp` launch. Returns the config to save,
+/// or `None` when the flags must be ignored.
+pub fn apply_cli_flags(
+    mut config: Config,
+    enable: bool,
+    allow_changes: bool,
+    unfinished: bool,
+) -> Option<Config> {
+    if !enable || !unfinished {
+        return None;
+    }
+    config.enabled = true;
+    if allow_changes {
+        config.allow_changes = true;
+    }
+    Some(config)
 }
 pub fn stdio() -> Result<(), String> {
     protocol::stdio()
@@ -132,4 +163,35 @@ pub(crate) fn point(v: &Value) -> Result<[f32; 3], String> {
             .ok_or("Invalid world coordinate")? as f32;
     }
     Ok(p)
+}
+
+#[cfg(test)]
+mod cli_gate_tests {
+    use super::*;
+    #[test]
+    fn cli_flags_cannot_bypass_unfinished_gate() {
+        let off = Config::default();
+        // Gate off: neither flag, alone or together, enables MCP.
+        assert_eq!(apply_cli_flags(off, true, false, false), None);
+        assert_eq!(apply_cli_flags(off, true, true, false), None);
+        assert_eq!(apply_cli_flags(off, false, true, false), None);
+        // Gate on: --enable-mcp enables, read-only by default.
+        assert_eq!(
+            apply_cli_flags(off, true, false, true),
+            Some(Config {
+                enabled: true,
+                allow_changes: false
+            })
+        );
+        assert_eq!(
+            apply_cli_flags(off, true, true, true),
+            Some(Config {
+                enabled: true,
+                allow_changes: true
+            })
+        );
+        // Allow-changes alone never enables, even with the gate on.
+        assert_eq!(apply_cli_flags(off, false, true, true), None);
+        assert_eq!(apply_cli_flags(off, false, false, true), None);
+    }
 }

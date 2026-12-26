@@ -1,6 +1,6 @@
 # Maintainer guide
 
-This guide describes how Atlas is divided up and the contracts that keep imported game data, personal state, and the map working together. Start with the relevant module before tracing a feature across the whole application.
+This guide describes how Atlas is divided up and the contracts that keep imported game data, personal state, and the map working together. Start with the relevant module before tracing a feature across the whole application. Specific name, field and heuristic rules that general logic cannot derive are listed in [TARGETED_RULES.md](TARGETED_RULES.md); a targeted rule that is not listed there should not be in the code.
 
 ## Application structure
 

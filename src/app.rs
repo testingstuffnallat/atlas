@@ -563,8 +563,10 @@ impl DistributionApp {
         let ai_control = crate::mcp::Config::load();
         if ai_control.enabled {
             // MCP is unfinished and its settings are hidden until enabled
-            // there, but an already enabled setup (including --enable-mcp)
-            // must never keep running with its controls hidden.
+            // there, but an already enabled setup must never keep running
+            // with its controls hidden. The --enable-mcp launch flag is
+            // gated on this toggle in main, so it cannot create that
+            // state on its own.
             unfinished.mcp = true;
         }
         // Appearance is global across games: per-game preferences made

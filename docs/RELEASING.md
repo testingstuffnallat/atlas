@@ -15,9 +15,44 @@ The two Managed folders build the Subnautica and Below Zero TerrainProbe variant
 
 Outputs include the application ZIP, source ZIP and `release-audit.json`. On macOS, ad-hoc sign the finished application and recreate its ZIP with `ditto` to preserve permissions. Public notarization requires the maintainer's own Apple credentials.
 
+## Pushing
+
+Ask in chat before triggering any push approval dialogue, for `main` or any
+branch. An earlier go-ahead for a batch is not a standing go-ahead to trigger
+each dialogue unannounced. Push related work as grouped commits, one group of
+related changes per push, with approval scoped to the group named. Keep the
+repository to the single `main` branch. After a push, report the pushed SHA
+and title, any squashed-commit note, remote-tree verification, cleanup, CI
+status, exact local pull/build/run commands, reimports needed in order,
+visual checks, and any follow-up scripts or reruns, in the same message.
+
 ## GitHub releases
 
-Update the package version in Cargo.toml and Cargo.lock, commit, and push a matching `v<version>` tag. `.github/workflows/release.yml` builds native macOS ARM64/Intel, Linux x64 and Windows x64 packages. It publishes only after every package and audit succeeds, with checksums and per-platform audit reports. The workflow can also be started manually with an existing tag. It runs the full test workflow first and publishes nothing if tests fail, and it refuses to overwrite a release that already has assets.
+1. Update the package version in Cargo.toml and Cargo.lock and commit it.
+2. Write the release notes as a finished text file and get them approved as
+   exact text. Never hand a summary to the publishing step and let it expand
+   the notes.
+3. Create an empty draft release for the `v<version>` tag, targeted at the
+   release commit, with that exact notes text as its body and no assets. Do
+   this before pushing the tag.
+4. Push the matching `v<version>` tag. `.github/workflows/release.yml` builds
+   native macOS ARM64/Intel, Linux x64 and Windows x64 packages, reuses only
+   that empty draft, and refuses to overwrite a release that already has
+   assets or is published. It publishes only after every package and audit
+   succeeds, with checksums and per-platform audit reports, and runs the full
+   test workflow first, publishing nothing if tests fail. The workflow can
+   also be started manually with an existing tag.
+5. After publishing, verify the live release: body exactly matching the
+   approved notes text, all platform ZIPs, checksums, source ZIP and audit
+   reports present, and the latest/prerelease flag correct. A successful
+   workflow run is not proof the live body is right.
+
+If the empty-draft step is missed, the workflow creates the draft with short
+fallback notes instead. That fallback is a safety net, not the release notes:
+replace it with the approved exact text and verify the live body as above.
+Release notes must carry the macOS quarantine warning from the README and
+site (`xattr -dr com.apple.quarantine "/Applications/Atlas.app"`), since Atlas
+is not notarized.
 
 `distribution/build-tools.json` pins an architecture-independent TerrainProbe adapter from an audited tools prerelease. It includes only the authored DLL and its two runtime metadata files, for each game. Source hashes prevent CI from using an outdated helper. After changing TerrainProbe, rebuild it locally against the installed games, publish a new six-file helper archive, and update the manifest's source/archive hashes and tools tag. Never upload game assemblies to a runner or release.
 

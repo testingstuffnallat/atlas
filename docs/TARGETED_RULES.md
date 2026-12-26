@@ -693,3 +693,190 @@ code.
 - Remove by: importing an authored site-quality or danger rule
   from the game data, including entrance records, and scoring
   from that instead.
+
+## English event condition parsing
+
+- Where: `src/saves.rs` (`condition_checks`), `src/events.rs`
+  (`friendly_condition`, `friendly_effect`) and
+  `src/companion/timeline.rs` (`condition_name`, `effect_name`,
+  `delay`, `assess_route`).
+- Rule: event conditions and effects are stored as the English
+  sentences the extractor emits, and the runtime recognises only
+  the exact wording it knows. Save checks parse
+  `All prerequisite story goals completed: …`,
+  `Story goal completed: …` and `Listen to radio message …`
+  (the last as the `OnPlay…` goal) against the save's completed
+  goals. Display wording also recognises the Sunbeam handler
+  prefix, `Add … to inventory…`, the blueprint add/unlock
+  prefixes, and a trailing `Then schedule after N game-time
+  seconds.` delay. Anything else is shown as written and judged
+  unknown, never as failed: dwell times, inventory actions and
+  alternate routes cannot be verified from goal records.
+- Why: older imports carry no structured predicate, only these
+  sentences. Parsing exact known wording keeps the judgement
+  honest; guessing at free text would mark conditions met or
+  unmet on no evidence.
+- Evidence: the extractor emits these exact sentences and the
+  parsers above match them literally, checked 25 December 2026.
+  `conditions_use_goal_evidence_and_preserve_unknowns` covers a
+  recognised goal list, a radio goal and an unrecognised
+  condition staying unknown.
+- Remove by: importing structured condition/effect records
+  (kind, goal, delay) from the game data and judging those
+  instead of sentences. The extractor and all three parsers
+  must change together.
+
+## Drillable deposits
+
+- Where: `tools/drillable_rules.py`, `src/resource_estimates.rs`
+  (`is_deposit`, `resolve_name`, `for_entity`),
+  `src/companion/sites.rs` and `src/mcp/reports.rs`.
+- Rule: a TechType starting with `Drillable`, an imported
+  `Acquisition method` of `Drilling`, or the presence of
+  `Deposit resources` / `Yield per broken piece` marks a
+  deposit, including prefabs with an empty TechType. A deposit
+  is never counted as one loose pickup: with no recovered yield
+  its expected yield stays unknown and it is named as an
+  unknown yield rather than contributing zero or one. A
+  whole-deposit mean is used only for a single guaranteed
+  resource (serialized chance at least 1) with a measured
+  yield range; a non-guaranteed chance is not turned into a
+  midpoint. Deposit TechTypes share localized names with their
+  loose materials, so name resolution prefers a literal
+  TechType, then a unique non-deposit title match, and refuses
+  an ambiguous one.
+- Why: counting a deposit as a pickup understates it, and
+  inventing a yield overstates it. The serialized chance,
+  per-piece rolls (upper bound exclusive) and renderer-piece
+  count only establish a mean in the guaranteed single-resource
+  case.
+- Evidence: `tools/test_drillable_rules.py` and the
+  `resource_estimates` tests, checked 25 December 2026,
+  including a 0.35 chance producing no whole-deposit yield and
+  a missing yield staying unknown.
+- Remove by: importing a structured deposit record (resource,
+  chance, rolls, pieces) for every deposit, so no name prefix
+  or English field label identifies one.
+
+## Partial import status exemptions
+
+- Where: `src/data_manager.rs` (section row status).
+- Rule: a section with some owned files missing is labelled
+  `Partial`, except that a missing file ending in `icons.json`
+  or `event-audio.json` does not by itself make the section
+  Partial. Any other missing owned file still does.
+- Why: icon and event-audio indexes are optional enrichments
+  that older imports may not have; calling the whole section
+  Partial for those alone would send users to reimport data
+  that is otherwise complete.
+- Evidence: the exemption is the literal suffix check in the
+  row status, checked 25 December 2026.
+- Remove by: recording per-file optionality in
+  `distribution/data-sections.json` and reading the exemption
+  from the catalog instead of file-name suffixes.
+
+## Import estimate fallbacks
+
+- Where: `src/estimates.rs` (`map`, `section`,
+  `section_time_range`, `mesh_depth`, `full_import`).
+- Rule: import size/time estimates are planning ranges, not
+  measurements of the user's machine. Measured centres are
+  used where a profile or section was measured. The explicit
+  fallbacks are: a map cell with no authored profile scales
+  the Full Mesh 1 m centre by a power law (Mini2 at 0.4 of
+  that); Below Zero profiles other than Full Mesh 1 m scale
+  the measured Below Zero centre by Subnautica profile ratios;
+  unmeasured model sections keep Subnautica centres; an unknown
+  section key falls back by name (`model`, `texture`,
+  `icon`/`image`, otherwise a small default) and an unknown
+  section time range is `1-2min`; Mesh Depth assumes the
+  compressed sidecar is about a third of the raw heights and
+  scales time from one measured prototype run; a full import
+  adds bootstrap, the duplicated core profile and shared-core
+  bytes once, and discounts parallel addon time instead of
+  summing it. Ranges widen centres by fixed factors (size
+  0.85–1.15, time 0.65–1.5).
+- Why: every import option needs a size and time before it
+  runs, including combinations nobody has measured. A stated
+  fallback is better than zero or a blank, as long as it is
+  labelled an estimate and replaced when measured.
+- Evidence: measured centres and their dates are recorded in
+  the `estimates.rs` comments and tests, checked
+  25 December 2026. Below Zero non-1 m profiles, some model
+  sections and the Mini2 centre are marked inferred there.
+- Remove by: measuring each profile and section per game from
+  full-import logs and deleting the scaling and name-based
+  fallbacks as centres become measured.
+
+## Food charges
+
+- Where: `src/companion_data.rs` (`Food.charges`),
+  `src/companion_model.rs` (`item_uses`) and
+  `src/companion/food.rs` (meal summary).
+- Rule: a packed food item counts as as many uses as its
+  imported Eatable charge count, but only when that count is
+  a whole number from 1 to 1000. An absent, fractional, zero,
+  negative or oversized count stays unknown: the item counts
+  as one use in the meal total and, when a charge value was
+  present but unusable, the total is flagged as unclear.
+  Nutrition values apply per use, spread evenly through the
+  trip like separate items.
+- Why: a multi-charge item is eaten charge by charge, so
+  counting it once understates it. Rounding a fractional or
+  absent count into a use count would invent uses.
+- Evidence: `multi_charge_items_count_each_use_once` covers
+  whole, absent, zero, fractional and negative counts,
+  checked 25 December 2026.
+- Remove by: importing charges as a structured whole-number
+  use count, so no validation fallback is needed.
+
+## Garden seed reserve and knife yield
+
+- Where: `src/companion_data.rs` (`garden_harvest`),
+  `src/companion_model.rs` (`garden_projection`) and
+  `tools/extract_field_guide.py` (seed and knife extraction).
+- Rule: a crop's first-harvest yield comes, in order, from its
+  imported harvest count, an imported output-link quantity, or
+  knife cuts plus the final-cut bonus when both are single
+  known whole values. Later regrowth cycles yield one item
+  per plant per interval. One harvested item per plant is
+  reserved for replanting only when an imported link proves
+  the harvest can replant the crop: the effective output is
+  the crop itself, or its imported harvest output is the crop.
+  Seed and cutting identity follows the serialized
+  `Plantable.plantTechType` link, never a name guess. Without
+  that proof no reserve is subtracted and the plan says so.
+  Knife damage and cuts are imported from the tool prefabs,
+  never assumed.
+- Why: reserving seed for a crop whose harvest cannot replant
+  it understates the plan, and not reserving where it can
+  overstates it. Only the authored links prove which case
+  applies.
+- Evidence: `garden_projection_reserves_seed_and_keeps_unknown_axes`
+  and the field-guide tests, checked 25 December 2026.
+- Remove by: importing a structured crop record (yield,
+  regrowth, replant output) so the yield order and reserve
+  proof are read directly instead of assembled from links.
+
+## Web map exclusions
+
+- Where: `web-map/README.md`, `web-map/app.js` and
+  `src/web_map.rs`.
+- Rule: the local web map mirrors the desktop Map, with these
+  deliberate exclusions: themes (Atlas Dark palette only),
+  terrain textures and their toggles (Terrain LOD and Trim Map
+  Edge), Depth Map Settings, object models and Object Renders,
+  save data, the Small Caves and Height Slice derived views,
+  brine pools, temperature, alien arches, export, and Mesh
+  Depth and Biome Mesh shading (the web map always uses the
+  height grid and biome raster). Everything else, including
+  defaults, grouping, counts and inspector behaviour, is meant
+  to match desktop; a difference outside this list is a bug,
+  not a web-only feature.
+- Why: those parts need data the local server does not serve,
+  or were excluded by request. Listing them keeps parity
+  checkable instead of approximate.
+- Evidence: the exclusion list in `web-map/README.md` and the
+  server payload tests, checked 25 December 2026.
+- Remove by: serving the excluded data to the web map and
+  deleting entries from this list as each one reaches parity.

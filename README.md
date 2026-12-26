@@ -14,35 +14,42 @@ Atlas contains a map, encyclopedia, crafting calculator, base planner and a few 
 > Below Zero works for the 2D map, encyclopedia, crafting, base planning, events and tools. Below Zero saves, the 3D map and map object renders are not enabled yet.
 
 <p align="center">
-  <img src="docs/screenshots/Map-Object.png" alt="Atlas map coloured by biome, with data box locations shown and one selected" width="100%">
+  <img src="docs/screenshots/Map-Object.png" alt="Atlas map coloured by biome, with data box locations shown and one selected" width="100%"><br>
+  <sub>Map</sub>
 </p>
 
 <table>
   <tr>
     <td width="33%" valign="top">
-      <img src="docs/screenshots/Map-Terrain.png" alt="Atlas map with terrain textures and the Aurora wreck">
+      <img src="docs/screenshots/Map-Terrain.png" alt="Atlas map with terrain textures and the Aurora wreck"><br>
+      <sub>Terrain</sub>
     </td>
     <td width="33%" valign="top">
-      <img src="docs/screenshots/Encyclopedia.png" alt="Encyclopedia entry for the Reaper Leviathan with its statistics">
+      <img src="docs/screenshots/Encyclopedia.png" alt="Encyclopedia entry for the Reaper Leviathan with its statistics"><br>
+      <sub>Encyclopedia</sub>
     </td>
     <td width="33%" valign="top">
-      <img src="docs/screenshots/Crafting.png" alt="Crafting plan for the Neptune rocket broken down into raw materials">
+      <img src="docs/screenshots/Crafting.png" alt="Crafting plan for the Neptune rocket broken down into raw materials"><br>
+      <sub>Crafting</sub>
     </td>
   </tr>
   <tr>
     <td width="33%" valign="top">
-      <img src="docs/screenshots/BasePlanning.png" alt="A base being laid out in the 3D base planner">
+      <img src="docs/screenshots/BasePlanning.png" alt="A base being laid out in the 3D base planner"><br>
+      <sub>Base Planning</sub>
     </td>
     <td width="33%" valign="top">
-      <img src="docs/screenshots/Progression.png" alt="Story progression in Tools, following the Sunbeam radio calls">
+      <img src="docs/screenshots/Progression.png" alt="Story progression in Tools, following the Sunbeam radio calls"><br>
+      <sub>Progression</sub>
     </td>
     <td width="33%" valign="top">
-      <img src="docs/screenshots/Events.png" alt="Events and radio screen showing a story event, its conditions and audio">
+      <img src="docs/screenshots/Events.png" alt="Events and radio screen showing a story event, its conditions and audio"><br>
+      <sub>Events</sub>
     </td>
   </tr>
 </table>
 
-- **Map** – Explore every layer of the map including smaller caves with a vast array of configurable options including the biome map, terrain textures, and countless overlays. You can display every location for any object, item or resource, possible object slots / spawn locations. Objects can be inspected to see any available details, such as inventory or statistics.
+- **Map** – Biome and depth layers, smaller caves, terrain textures and overlays. Show locations for objects, items and resources, including possible spawn slots, and inspect object details such as inventory or statistics.
 - **Encyclopedia** – PDA entries and images. Item, creature and object information and statistics. Unlock requirements
 - **Crafting** – Choose items and quantities, get the raw materials and crafting steps. Can account for what a loaded save already has.
 - **Base Planning** – Create a base in 3D and check materials, structural integrity and power requirements. Bases can be saved and shared. Interior placements may be a little buggy.
@@ -77,7 +84,7 @@ Atlas contains a map, encyclopedia, crafting calculator, base planner and a few 
 
 ## Using Atlas
 
-The two game icons floating at the bottom-right switch between Subnautica and Below Zero. Each game keeps its own imported data and settings, and switching waits for any running import or export to finish. A game you have not imported yet shows an import icon instead; clicking it takes you to setup for that game.
+The two game icons floating at the bottom-right switch between Subnautica and Below Zero. Each game keeps its own imported data and settings. Switching does not wait for imports: an import keeps running in the background while you use the other game. Exports, map loads and data deletions still block switching until they finish. A game you have not imported yet shows an import icon instead; clicking it takes you to setup for that game.
 
 Most screens work the same for both games, using that game's data. Some things differ because the games differ: Below Zero has no Aurora or Sea Treader overlays, its map has land/ice and deep-biome views, and its base planner knows about the Control Room for example.
 
@@ -180,7 +187,7 @@ For a release, maintainers also publish those six files as a new `Atlas-TerrainP
 
 </details>
 
-Packaging and releases: [docs/RELEASING.md](docs/RELEASING.md).
+Packaging and releases: [docs/RELEASING.md](docs/RELEASING.md). Targeted rules and explicit references: [docs/TARGETED_RULES.md](docs/TARGETED_RULES.md).
 
 ## Credits and license
 
