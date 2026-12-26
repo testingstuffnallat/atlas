@@ -832,12 +832,22 @@ impl Dashboard {
         }));
     }
 
-    fn add_materials_window(&mut self, ctx: &egui::Context, rules: &crate::planning::Data) {
+    fn add_materials_window(
+        &mut self,
+        ctx: &egui::Context,
+        rules: &crate::planning::Data,
+        root: &std::path::Path,
+    ) {
         if !self.add_materials_open {
             return;
         }
         let catalogue = filter_material_catalogue(
-            material_catalogue(rules, self.comparison.as_ref(), &self.wanted_materials),
+            material_catalogue(
+                rules,
+                self.comparison.as_ref(),
+                &self.wanted_materials,
+                &crate::reachability::Evidence::load(root),
+            ),
             &self.add_materials_search,
         );
         let wanted = self.wanted_materials.clone();
@@ -861,8 +871,13 @@ impl Dashboard {
                 );
                 ui.add_space(crate::ui_polish::SPACE_SM);
                 let searching = !self.add_materials_search.trim().is_empty();
+                // auto_shrink off: the list fills the window the
+                // user sized instead of reporting its full content
+                // height, which grew the window frame by frame
+                // until it filled the screen.
                 crate::ui_polish::vertical_scroll_area()
                     .id_salt("add-materials-list")
+                    .auto_shrink([false, false])
                     .max_height((ui.available_height() - 52.).max(120.))
                     .show(ui, |ui| {
                         if catalogue.is_empty() {
@@ -945,6 +960,7 @@ impl Dashboard {
         rules: &crate::planning::Data,
         save: Option<&Value>,
         atlas: Option<&crate::Atlas>,
+        root: &std::path::Path,
         action: &mut Option<Action>,
     ) {
         let mut changed = false;
@@ -1106,7 +1122,7 @@ impl Dashboard {
                 });
             }
         });
-        self.add_materials_window(ctx, rules);
+        self.add_materials_window(ctx, rules, root);
         if atlas.is_none() {
             Self::import_hint(ui, "Import a map to compare sites.", "map", action);
             return;
@@ -1398,6 +1414,7 @@ fn material_catalogue(
     rules: &crate::planning::Data,
     comparison: Option<&Comparison>,
     wanted: &std::collections::BTreeSet<String>,
+    evidence: &crate::reachability::Evidence,
 ) -> Vec<(String, Vec<(String, String)>)> {
     let mut by_tech: BTreeMap<String, (String, String)> = BTreeMap::new();
     let add = |tech: &str,
@@ -1415,7 +1432,16 @@ fn material_catalogue(
         }
     };
     for (tech, category) in &rules.categories {
-        if matches!(category.as_str(), "Raw Materials" | "Fabricator: Resources") {
+        // Unused/legacy materials (cut raw records with no route,
+        // crafted resources with no unlock route) are not offered.
+        // Comparison-expected and already-wanted materials below
+        // stay pickable: expected at a site is itself a route, and
+        // wanted items must remain visible. Incomplete evidence
+        // hides nothing, so sourced materials such as Cave Sulfur
+        // stay.
+        if matches!(category.as_str(), "Raw Materials" | "Fabricator: Resources")
+            && !evidence.material_is_unused(tech)
+        {
             let name = rules
                 .names
                 .get(tech)
@@ -2326,7 +2352,12 @@ mod tests {
             scanner_radii: None,
             attack_data_known: false,
         };
-        let catalogue = material_catalogue(&rules, Some(&comparison), &Default::default());
+        let catalogue = material_catalogue(
+            &rules,
+            Some(&comparison),
+            &Default::default(),
+            &crate::reachability::Evidence::default(),
+        );
         assert_eq!(
             catalogue
                 .iter()
@@ -2339,5 +2370,37 @@ mod tests {
         let filtered = filter_material_catalogue(catalogue, "copper");
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].1[0].0, "Copper");
+    }
+    #[test]
+    fn add_materials_hides_unused_legacy_but_keeps_sourced() {
+        let rules = crate::planning::Data {
+            names: BTreeMap::from([
+                ("CaveSulfur".into(), "Cave Sulfur".into()),
+                ("CartilaginousShell".into(), "Cartilaginous Shell".into()),
+                ("ChelonianStructure".into(), "Chelonian Structure".into()),
+            ]),
+            categories: BTreeMap::from([
+                ("CaveSulfur".into(), "Raw Materials".into()),
+                ("CartilaginousShell".into(), "Raw Materials".into()),
+                ("ChelonianStructure".into(), "Raw Materials".into()),
+            ]),
+            ..Default::default()
+        };
+        let evidence =
+            crate::reachability::Evidence::complete_for_test(&[], &[], &["CaveSulfur"], &[]);
+        let catalogue = material_catalogue(&rules, None, &Default::default(), &evidence);
+        let techs: Vec<&str> = catalogue
+            .iter()
+            .flat_map(|(_, items)| items.iter().map(|(tech, _)| tech.as_str()))
+            .collect();
+        assert_eq!(techs, ["CaveSulfur"]);
+        // Incomplete evidence hides nothing.
+        let catalogue = material_catalogue(
+            &rules,
+            None,
+            &Default::default(),
+            &crate::reachability::Evidence::default(),
+        );
+        assert_eq!(catalogue[0].1.len(), 3);
     }
 }

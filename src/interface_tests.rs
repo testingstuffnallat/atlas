@@ -2387,3 +2387,28 @@ fn base_model_export_is_available_for_planned_and_saved_bases() {
     assert!(include_str!("dialogs.rs").contains("SaveModel"));
     assert!(include_str!("map3d/base_export.rs").contains("write_glb"));
 }
+
+#[test]
+fn resizable_dialog_scroll_content_does_not_resize_window() {
+    // A scroll area inside a resizable dialog must fill the size
+    // the user set (auto_shrink off); reporting full content
+    // height grows the window frame by frame to the screen.
+    for (source, id) in [
+        (include_str!("companion/sites.rs"), "add-materials-list"),
+        (include_str!("app.rs"), "depth-map-settings"),
+        (include_str!("encyclopedia.rs"), "encyclopedia-image"),
+        (include_str!("debug_resources.rs"), "resource-monitor"),
+        (include_str!("map3d/export.rs"), "map-png-export"),
+        (include_str!("map3d/export.rs"), "png-export-queue-window"),
+    ] {
+        let needle = format!("id_salt(\"{id}\")");
+        let index = source
+            .find(&needle)
+            .unwrap_or_else(|| panic!("{id} scroll area"));
+        let window = &source[index..source.len().min(index + 220)];
+        assert!(
+            window.contains("auto_shrink([false, false])"),
+            "{id}: dialog scroll area without auto_shrink([false, false])"
+        );
+    }
+}

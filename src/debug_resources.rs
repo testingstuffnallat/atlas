@@ -197,7 +197,10 @@ impl ResourceMonitor {
                     });
                     return;
                 };
-                sample_ui(ui, sample);
+                crate::ui_polish::vertical_scroll_area()
+                    .id_salt("resource-monitor")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| sample_ui(ui, sample));
             },
         );
     }

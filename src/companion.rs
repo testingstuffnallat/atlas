@@ -472,9 +472,16 @@ impl Dashboard {
                     self.food_ui(ui, &data, save, root, &mut action);
                 }
                 View::Completion => self.completion_ui(ui, &data, &rules, save, atlas, &mut action),
-                View::Sites => {
-                    self.sites_ui(ui, ctx, &data, &rules, save, atlas.as_deref(), &mut action)
-                }
+                View::Sites => self.sites_ui(
+                    ui,
+                    ctx,
+                    &data,
+                    &rules,
+                    save,
+                    atlas.as_deref(),
+                    root,
+                    &mut action,
+                ),
                 View::Timeline => self.timeline_ui(ui, &data, save, &mut action),
                 View::Resources => {
                     self.resources_ui(ui, &data, root, atlas.as_deref(), &mut action)

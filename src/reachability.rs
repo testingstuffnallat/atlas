@@ -434,6 +434,28 @@ impl Evidence {
             && !self.current_recipe_techs.contains(tech)
     }
 
+    /// Whether a material offered in a picker is unused/legacy: a
+    /// legacy-only record, a raw record with no recovered route, or
+    /// a crafted resource with no route besides its own recipe
+    /// existing. Positive route evidence wins, and incomplete
+    /// evidence hides nothing.
+    pub(crate) fn material_is_unused(&self, tech: &str) -> bool {
+        if !self.complete || tech.is_empty() {
+            return false;
+        }
+        if self.legacy_recipe_techs.contains(tech)
+            && !self.current_recipe_techs.contains(tech)
+            && !self.has_positive_route(tech)
+        {
+            return true;
+        }
+        if self.current_crafted_techs.contains(tech) {
+            !self.has_route_besides_own_recipe(tech)
+        } else {
+            self.resource_is_unobtainable(tech)
+        }
+    }
+
     /// Whether the evidence snapshot is complete enough to classify
     /// by absence at all.
     pub(crate) fn is_complete(&self) -> bool {

@@ -2049,122 +2049,125 @@ impl DistributionApp {
                     });
                 });
                 ui.separator();
-                crate::ui_polish::vertical_scroll_area().show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        changed |= ui.checkbox(&mut params.hillshade, "Hillshade").changed();
-                        changed |= ui
-                            .checkbox(&mut params.local_relief, "Local Relief")
-                            .changed();
-                        changed |= ui.checkbox(&mut params.depth_tone, "Depth Tone").changed();
-                        changed |= ui
-                            .checkbox(&mut params.invert_depth, "Invert Depth")
-                            .changed();
-                        changed |= ui.checkbox(&mut params.neutral, "Neutral").changed();
-                        changed |= ui
-                            .checkbox(&mut params.void_exclusion, "Void Exclusion")
-                            .changed();
+                crate::ui_polish::vertical_scroll_area()
+                    .id_salt("depth-map-settings")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            changed |= ui.checkbox(&mut params.hillshade, "Hillshade").changed();
+                            changed |= ui
+                                .checkbox(&mut params.local_relief, "Local Relief")
+                                .changed();
+                            changed |= ui.checkbox(&mut params.depth_tone, "Depth Tone").changed();
+                            changed |= ui
+                                .checkbox(&mut params.invert_depth, "Invert Depth")
+                                .changed();
+                            changed |= ui.checkbox(&mut params.neutral, "Neutral").changed();
+                            changed |= ui
+                                .checkbox(&mut params.void_exclusion, "Void Exclusion")
+                                .changed();
+                        });
+                        ui.separator();
+                        let mut slider =
+                            |ui: &mut egui::Ui,
+                             label: &str,
+                             value: &mut f32,
+                             range: std::ops::RangeInclusive<f32>| {
+                                ui.label(label);
+                                changed |= ui.add(egui::Slider::new(value, range)).changed();
+                            };
+                        slider(
+                            ui,
+                            "Relief Strength",
+                            &mut params.relief_strength,
+                            0.0..=3.0,
+                        );
+                        slider(ui, "Ambient Fill", &mut params.ambient_fill, 0.0..=1.0);
+                        slider(
+                            ui,
+                            "Light Direction",
+                            &mut params.light_azimuth,
+                            -180.0..=180.0,
+                        );
+                        slider(ui, "Light Height", &mut params.light_height, 0.05..=0.99);
+                        slider(ui, "Fine Radius", &mut params.fine_radius, 0.5..=64.0);
+                        slider(ui, "Fine Weight", &mut params.fine_weight, 0.0..=1.0);
+                        slider(ui, "Broad Radius", &mut params.broad_radius, 0.5..=128.0);
+                        slider(ui, "Broad Weight", &mut params.broad_weight, 0.0..=1.0);
+                        slider(ui, "Local Radius", &mut params.local_radius, 0.5..=128.0);
+                        slider(ui, "Local Strength", &mut params.local_strength, 0.0..=4.0);
+                        slider(ui, "Local Minimum", &mut params.local_min, -0.5..=0.0);
+                        slider(ui, "Local Maximum", &mut params.local_max, 0.0..=0.5);
+                        slider(
+                            ui,
+                            "Occlusion Radius",
+                            &mut params.occlusion_radius,
+                            8.0..=512.0,
+                        );
+                        slider(
+                            ui,
+                            "Occlusion Strength",
+                            &mut params.occlusion_strength,
+                            0.0..=1.5,
+                        );
+                        slider(
+                            ui,
+                            "Occlusion Power",
+                            &mut params.occlusion_power,
+                            0.25..=3.0,
+                        );
+                        slider(ui, "Depth Strength", &mut params.depth_strength, 0.0..=1.0);
+                        slider(ui, "Depth Curve", &mut params.depth_curve, 1.0..=1000.0);
+                        slider(ui, "Depth Exponent", &mut params.depth_exponent, 0.2..=4.0);
+                        slider(
+                            ui,
+                            "Minimum Brightness",
+                            &mut params.min_brightness,
+                            0.0..=1.0,
+                        );
+                        slider(
+                            ui,
+                            "Maximum Brightness",
+                            &mut params.max_brightness,
+                            0.0..=1.0,
+                        );
+                        slider(ui, "Black Point", &mut params.black_point, 0.0..=0.9);
+                        slider(ui, "White Point", &mut params.white_point, 0.1..=1.0);
+                        slider(ui, "Contrast", &mut params.contrast, 0.1..=3.0);
+                        slider(ui, "Gamma", &mut params.gamma, 0.1..=3.0);
+                        slider(
+                            ui,
+                            "Highlight Rolloff",
+                            &mut params.highlight_rolloff,
+                            0.0..=2.0,
+                        );
+                        slider(
+                            ui,
+                            "Pigment Strength",
+                            &mut params.pigment_strength,
+                            0.0..=2.0,
+                        );
+                        slider(
+                            ui,
+                            "Contour Strength",
+                            &mut params.contour_strength,
+                            0.0..=1.0,
+                        );
+                        slider(
+                            ui,
+                            "Contour Interval",
+                            &mut params.contour_interval,
+                            1.0..=200.0,
+                        );
+                        slider(ui, "Edge Strength", &mut params.edge_strength, 0.0..=1.0);
+                        slider(ui, "Percentile Low", &mut params.percentile_low, 0.0..=49.0);
+                        slider(
+                            ui,
+                            "Percentile High",
+                            &mut params.percentile_high,
+                            51.0..=100.0,
+                        );
                     });
-                    ui.separator();
-                    let mut slider =
-                        |ui: &mut egui::Ui,
-                         label: &str,
-                         value: &mut f32,
-                         range: std::ops::RangeInclusive<f32>| {
-                            ui.label(label);
-                            changed |= ui.add(egui::Slider::new(value, range)).changed();
-                        };
-                    slider(
-                        ui,
-                        "Relief Strength",
-                        &mut params.relief_strength,
-                        0.0..=3.0,
-                    );
-                    slider(ui, "Ambient Fill", &mut params.ambient_fill, 0.0..=1.0);
-                    slider(
-                        ui,
-                        "Light Direction",
-                        &mut params.light_azimuth,
-                        -180.0..=180.0,
-                    );
-                    slider(ui, "Light Height", &mut params.light_height, 0.05..=0.99);
-                    slider(ui, "Fine Radius", &mut params.fine_radius, 0.5..=64.0);
-                    slider(ui, "Fine Weight", &mut params.fine_weight, 0.0..=1.0);
-                    slider(ui, "Broad Radius", &mut params.broad_radius, 0.5..=128.0);
-                    slider(ui, "Broad Weight", &mut params.broad_weight, 0.0..=1.0);
-                    slider(ui, "Local Radius", &mut params.local_radius, 0.5..=128.0);
-                    slider(ui, "Local Strength", &mut params.local_strength, 0.0..=4.0);
-                    slider(ui, "Local Minimum", &mut params.local_min, -0.5..=0.0);
-                    slider(ui, "Local Maximum", &mut params.local_max, 0.0..=0.5);
-                    slider(
-                        ui,
-                        "Occlusion Radius",
-                        &mut params.occlusion_radius,
-                        8.0..=512.0,
-                    );
-                    slider(
-                        ui,
-                        "Occlusion Strength",
-                        &mut params.occlusion_strength,
-                        0.0..=1.5,
-                    );
-                    slider(
-                        ui,
-                        "Occlusion Power",
-                        &mut params.occlusion_power,
-                        0.25..=3.0,
-                    );
-                    slider(ui, "Depth Strength", &mut params.depth_strength, 0.0..=1.0);
-                    slider(ui, "Depth Curve", &mut params.depth_curve, 1.0..=1000.0);
-                    slider(ui, "Depth Exponent", &mut params.depth_exponent, 0.2..=4.0);
-                    slider(
-                        ui,
-                        "Minimum Brightness",
-                        &mut params.min_brightness,
-                        0.0..=1.0,
-                    );
-                    slider(
-                        ui,
-                        "Maximum Brightness",
-                        &mut params.max_brightness,
-                        0.0..=1.0,
-                    );
-                    slider(ui, "Black Point", &mut params.black_point, 0.0..=0.9);
-                    slider(ui, "White Point", &mut params.white_point, 0.1..=1.0);
-                    slider(ui, "Contrast", &mut params.contrast, 0.1..=3.0);
-                    slider(ui, "Gamma", &mut params.gamma, 0.1..=3.0);
-                    slider(
-                        ui,
-                        "Highlight Rolloff",
-                        &mut params.highlight_rolloff,
-                        0.0..=2.0,
-                    );
-                    slider(
-                        ui,
-                        "Pigment Strength",
-                        &mut params.pigment_strength,
-                        0.0..=2.0,
-                    );
-                    slider(
-                        ui,
-                        "Contour Strength",
-                        &mut params.contour_strength,
-                        0.0..=1.0,
-                    );
-                    slider(
-                        ui,
-                        "Contour Interval",
-                        &mut params.contour_interval,
-                        1.0..=200.0,
-                    );
-                    slider(ui, "Edge Strength", &mut params.edge_strength, 0.0..=1.0);
-                    slider(ui, "Percentile Low", &mut params.percentile_low, 0.0..=49.0);
-                    slider(
-                        ui,
-                        "Percentile High",
-                        &mut params.percentile_high,
-                        51.0..=100.0,
-                    );
-                });
             },
         );
         self.depth_window_open = open;

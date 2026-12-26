@@ -647,9 +647,12 @@ impl Encyclopedia {
                     if size.x > max_width {
                         size *= max_width / size.x;
                     }
-                    crate::ui_polish::vertical_scroll_area().show(ui, |ui| {
-                        ui.add(egui::Image::new(texture).fit_to_exact_size(size));
-                    });
+                    crate::ui_polish::vertical_scroll_area()
+                        .id_salt("encyclopedia-image")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add(egui::Image::new(texture).fit_to_exact_size(size));
+                        });
                 },
             );
         }

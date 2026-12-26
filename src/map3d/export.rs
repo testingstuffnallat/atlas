@@ -1880,7 +1880,12 @@ impl Viewer {
                 crate::ui_polish::DialogOptions::default()
                     .resizable()
                     .default_size([620., 640.]),
-                render_ui,
+                |ui| {
+                    crate::ui_polish::vertical_scroll_area()
+                        .id_salt("map-png-export")
+                        .auto_shrink([false, false])
+                        .show(ui, render_ui);
+                },
             );
         }
         if close {
