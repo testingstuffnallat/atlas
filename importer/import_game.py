@@ -3739,27 +3739,36 @@ class Importer:
         )
         if not helper.is_file():
             helper = HERE / "SchemaProbe/bin/Release/net8.0/SchemaProbe.dll"
-        # TeleportCommandData is a serialized asset, not code: its
-        # location names are the accepted biome/goto values. The
-        # planning dumps above already filter for it in the main and
-        # essentials bundles; also try resources.assets, where
-        # scriptable objects often live. Absence is fine: the
-        # extractor then lists no values for those commands.
+        # TeleportCommandData is a serialized ScriptableObject, not
+        # code: its location names are the accepted biome/goto
+        # values. Filtering by asset name missed it (the asset's
+        # m_Name is not the script class name, and it is absent
+        # from resources.assets), so filter by dump text, which
+        # names the script class, across the main scene,
+        # essentials and resources. Absence is fine: the extractor
+        # then lists no values for those commands.
         teleport = self.build / "work/commands-teleport"
-        self.asset(
-            self.game / "resources.assets",
-            teleport,
-            "-m",
-            "dump",
-            "-t",
-            "monoBehaviour",
-            "--filter-by-name",
-            "TeleportCommandData",
-            "-g",
-            "none",
-            "-f",
-            "assetName_pathID",
-        )
+        for index, source in enumerate(
+            (
+                self.reference_main(),
+                self.bundle("essentials.unity_"),
+                self.game / "resources.assets",
+            )
+        ):
+            self.asset(
+                source,
+                teleport / str(index),
+                "-m",
+                "dump",
+                "-t",
+                "monoBehaviour",
+                "--filter-by-text",
+                "TeleportCommandData",
+                "-g",
+                "none",
+                "-f",
+                "assetName_pathID",
+            )
         evidence = self.build / "evidence/console-commands.json"
         self.run(
             [
@@ -3783,6 +3792,15 @@ class Importer:
             folder / "1",
             "--teleport-data",
             teleport,
+            "--addressables-catalog",
+            next(
+                (
+                    self.game / "StreamingAssets/aa" / name
+                    for name in ("catalog.json", "catalog.bin")
+                    if (self.game / "StreamingAssets/aa" / name).is_file()
+                ),
+                self.game / "StreamingAssets/aa/catalog.json",
+            ),
         )
 
     def field_guide(self):

@@ -152,9 +152,22 @@ pub struct Dashboard {
     placement_counts: Option<PlacementCounts>,
     progression: timeline::Cache,
     commands: Vec<commands::Command>,
-    commands_path: Option<PathBuf>,
+    /// Path, modification time and length of the loaded
+    /// commands.json, so a reimport replacing the file at the same
+    /// path reloads instead of showing the previous catalogue.
+    commands_stamp: Option<(PathBuf, Option<std::time::SystemTime>, u64)>,
     commands_error: Option<String>,
     commands_failures: usize,
+    /// Search text per command parameter value list, keyed by
+    /// command and parameter index.
+    commands_value_search: std::collections::BTreeMap<String, String>,
+    /// Commands tool filter: include commands the game never
+    /// registers (or registers with no handler). Hidden by default.
+    show_unregistered_commands: bool,
+    /// Commands tool filter, revealed only while the debug
+    /// "Enable Show Only Unused" option is on: list only those
+    /// unregistered commands.
+    show_only_unregistered_commands: bool,
 }
 /// Finite world total line for a Renewables card. Always shown:
 /// a zero placement count and an unavailable count are different
@@ -225,13 +238,19 @@ impl Default for Dashboard {
             placement_counts: None,
             progression: Default::default(),
             commands: Vec::new(),
-            commands_path: None,
+            commands_stamp: None,
             commands_error: None,
             commands_failures: 0,
+            commands_value_search: Default::default(),
+            show_unregistered_commands: false,
+            show_only_unregistered_commands: false,
         }
     }
 }
 impl Dashboard {
+    pub(crate) fn clear_show_only_unregistered(&mut self) {
+        self.show_only_unregistered_commands = false;
+    }
     pub fn invalidate(&mut self) {
         // Per-game state files: reload manual/visited checkmarks
         // from the active game's state directory, so a game switch
@@ -245,10 +264,11 @@ impl Dashboard {
         self.icons.clear();
         self.comparison = None;
         self.placement_counts = None;
-        self.commands_path = None;
+        self.commands_stamp = None;
         self.commands.clear();
         self.commands_error = None;
         self.commands_failures = 0;
+        self.commands_value_search.clear();
     }
 
     /// Open an event in Progression (blueprint cross-link). The id
@@ -382,6 +402,7 @@ impl Dashboard {
         save: Option<&Value>,
         atlas: Option<&mut crate::Atlas>,
         share: Option<ShareInput>,
+        show_only_unused_enabled: bool,
     ) -> Option<Action> {
         let data = self.cache.get(root, ctx);
         let rules_reference = crate::planning::load_state(root, ctx);
@@ -439,7 +460,9 @@ impl Dashboard {
                 }
                 View::SaveBases => self.saved_bases_ui(ui, save, &mut action),
                 View::Sharing => self.sharing_ui(ui, ctx, share, &mut action),
-                View::Commands => self.commands_ui(ui, root, &mut action),
+                View::Commands => {
+                    self.commands_ui(ui, root, &mut action, show_only_unused_enabled)
+                }
                 View::Blueprints | View::Fuel => {}
             }
         });

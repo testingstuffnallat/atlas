@@ -193,7 +193,28 @@ if(args.Length==3 && args[0]=="--console-commands") {
  var enums=allTypes.Where(t=>t.IsEnum).ToDictionary(
   t=>t.FullName.Replace('/','+'),
   t=>t.Fields.Where(f=>f.HasConstant).Select(f=>f.Name).ToArray());
- File.WriteAllText(args[2],JsonSerializer.Serialize(new {handlers=records,registrations,failures,enums}));
+ // Scene-name table: AddressablesUtility maps the bare names a
+ // player types (sub aurora, scene cyclops) to scene asset paths.
+ // It lives in the firstpass assembly beside the game assembly, so
+ // scan both; the extractor cross-checks paths against the
+ // Addressables catalog before listing a name as a working value.
+ var scenes=new List<object>();var sceneSeen=new HashSet<string>();
+ var sceneAssemblies=new List<string>{Path.GetFullPath(args[1])};
+ var assemblyFolder=Path.GetDirectoryName(Path.GetFullPath(args[1]))!;
+ sceneAssemblies.AddRange(Directory.GetFiles(assemblyFolder,"*-firstpass.dll"));
+ foreach(var sceneAssembly in sceneAssemblies) {
+  try {
+   var sceneDecompiler=new CSharpDecompiler(sceneAssembly,new DecompilerSettings {ThrowOnAssemblyResolveErrors=false});
+   foreach(var type in sceneDecompiler.TypeSystem.MainModule.TypeDefinitions) {
+    if(type.Name!="AddressablesUtility") continue;
+    var text=sceneDecompiler.DecompileTypeAsString(new FullTypeName(type.FullName));
+    foreach(System.Text.RegularExpressions.Match match in System.Text.RegularExpressions.Regex.Matches(text,"\"([^\"]+)\"\\s*,\\s*new AddressableScene\\(new AssetReference\\(\"([^\"]+\.unity)\"\)\\)")) {
+     if(sceneSeen.Add(match.Groups[1].Value)) scenes.Add(new {name=match.Groups[1].Value,path=match.Groups[2].Value});
+    }
+   }
+  } catch(Exception error) { failures.Add(new {type="AddressablesUtility",error=error.Message}); }
+ }
+ File.WriteAllText(args[2],JsonSerializer.Serialize(new {handlers=records,registrations,failures,enums,scenes}));
  Console.WriteLine($"Found {records.Length} console command handlers and {registrations.Count} registrations.");
  return;
 }

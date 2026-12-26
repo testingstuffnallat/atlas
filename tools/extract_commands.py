@@ -172,6 +172,7 @@ class _Evidence:
         self.ranges = {}
         self.enum_types = {}
         self.locations = False
+        self.scenes = False
         self.usage = None
 
     def add_type(self, index, label):
@@ -276,6 +277,10 @@ def _source_evidence(source, command, evidence):
     evidence.accessed.update(int(i) for i in access.findall(source))
     if ".locations" in source:
         evidence.locations = True
+    if "RequestScenePrefab" in source or "LoadPrefabScene" in source:
+        # The argument names a lightmapped prefab scene; the game's
+        # scene-name table (SchemaProbe evidence) lists its values.
+        evidence.scenes = True
 
     # Variable aliases of individual arguments, for names and for
     # conversion calls applied to the variable rather than the read.
@@ -529,7 +534,7 @@ def _resolve_enum(written, handler_type, enums):
     return written if written in enums else None
 
 
-def _handler_parameters(handler, enums=None, teleport_values=None):
+def _handler_parameters(handler, enums=None, teleport_values=None, scene_values=None):
     """Parameters proved by one handler and the helpers it forwards to."""
     signature = handler.get("parameters") or []
     sources = [
@@ -617,9 +622,15 @@ def _handler_parameters(handler, enums=None, teleport_values=None):
             # optional is required: omitting it throws or the
             # handler cannot proceed.
             optional = False
+        if evidence.scenes and index == 0 and name.startswith("Arg"):
+            name = "Scene"
         parameter = {"name": name, "type": type_label, "optional": bool(optional)}
         if evidence.values.get(index):
             parameter["values"] = list(evidence.values[index])
+        if evidence.scenes and scene_values and type_label == "Text" and index == 0:
+            for value in scene_values:
+                if value not in parameter.setdefault("values", []):
+                    parameter["values"].append(value)
         if evidence.locations and teleport_values and type_label == "Text" and index == 0:
             # The handler matches the argument against a serialized
             # locations table (biome/goto); its names are the values.
@@ -648,9 +659,42 @@ def _usage(command, parameters):
     return " ".join(parts)
 
 
-def extract(evidence_path, output_path, teleport_values=None):
+def extract(evidence_path, output_path, teleport_values=None, catalog_scene_keys=None):
     evidence = json.loads(Path(evidence_path).read_text(encoding="utf-8-sig"))
+    # Evidence without enum member lists or registrations came from a
+    # SchemaProbe older than the allowed-values extraction. Publishing
+    # it would silently list no values, ranges or unreachable commands
+    # (the exact stale-helper failure this guards), so fail the import
+    # instead: rebuilding SchemaProbe and reimporting Planning is the
+    # fix, and a Failed Import label says so where a blank list cannot.
+    missing = [key for key in ("registrations", "enums") if key not in evidence]
+    if missing:
+        raise ValueError(
+            "Console command evidence is missing "
+            + " and ".join(missing)
+            + "; the SchemaProbe that produced it predates allowed-value "
+            "extraction. Rebuild SchemaProbe and reimport Planning."
+        )
+    if evidence.get("handlers") and not evidence.get("enums"):
+        raise ValueError(
+            "Console command evidence has handlers but no enum member "
+            "lists; allowed values cannot be shown. Rebuild SchemaProbe "
+            "and reimport Planning."
+        )
     status("Reading console commands from game code", 0.2)
+    # Scene names come from the game's own name-to-scene table in
+    # code; when the Addressables catalog is available, a name whose
+    # scene path is absent from the catalog cannot load and is not
+    # listed as a working value.
+    scene_values = []
+    for scene in evidence.get("scenes") or []:
+        name, path = scene.get("name"), scene.get("path")
+        if not name:
+            continue
+        if catalog_scene_keys is not None and path not in catalog_scene_keys:
+            continue
+        if name not in scene_values:
+            scene_values.append(name)
     by_command = {}
     # Registration spelling is what a player types, so a handler whose
     # name differs only in case from a registered command merges into
@@ -675,7 +719,7 @@ def extract(evidence_path, output_path, teleport_values=None):
         if source not in entry["sources"]:
             entry["sources"].append(source)
         parameters = _handler_parameters(
-            handler, evidence.get("enums") or {}, teleport_values
+            handler, evidence.get("enums") or {}, teleport_values, scene_values
         )
         # Keep the richest parameter list any handler proves; merge
         # types where a later handler proves more.
@@ -790,7 +834,8 @@ def teleport_values(paths):
             if "locations" not in text:
                 continue
             for name in re.findall(
-                r'string name = "([^"]+)"\s+Vector3 position', text
+                r'string name = "([^"]+)"[^\n]*\n(?:[^\n]*\n){0,3}?\s*Vector3 position',
+                text,
             ):
                 if name not in values:
                     values.append(name)
@@ -802,8 +847,19 @@ def main():
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--teleport-data", type=Path, action="append", default=[])
+    parser.add_argument("--addressables-catalog", type=Path)
     args = parser.parse_args()
-    extract(args.evidence, args.output, teleport_values(args.teleport_data))
+    scene_keys = None
+    if args.addressables_catalog and args.addressables_catalog.is_file():
+        from addressables_catalog import load, scene_keys as catalog_scene_keys
+
+        scene_keys = set(catalog_scene_keys(load(args.addressables_catalog)))
+    extract(
+        args.evidence,
+        args.output,
+        teleport_values(args.teleport_data),
+        scene_keys,
+    )
 
 
 if __name__ == "__main__":

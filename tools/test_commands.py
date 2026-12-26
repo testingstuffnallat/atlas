@@ -10,6 +10,14 @@ from extract_commands import extract, teleport_values
 
 class CommandExtractionTests(unittest.TestCase):
     def run_extract(self, evidence):
+        # Current SchemaProbe evidence always carries registrations and
+        # enum member lists; synthetic cases only spell them out when
+        # they are the point of the test.
+        evidence = {
+            "registrations": [],
+            "enums": {"Example.Mode": ["Off", "On"]},
+            **evidence,
+        }
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             source = root / "evidence.json"
@@ -395,6 +403,64 @@ class CommandExtractionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.run_extract({"handlers": [], "registrations": []})
 
+    def test_stale_schemaprobe_evidence_fails_loudly(self):
+        # Evidence from a SchemaProbe predating allowed-value
+        # extraction has no enums/registrations keys; publishing it
+        # would silently show no values for any parameter.
+        for evidence in (
+            {"handlers": [{"command": "give"}], "failures": []},
+            {"handlers": [{"command": "give"}], "registrations": [], "enums": {}},
+        ):
+            with tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                source = root / "evidence.json"
+                source.write_text(json.dumps(evidence), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "SchemaProbe"):
+                    extract(source, root / "commands.json")
+
+
+    def test_scene_values_cross_checked_against_catalog(self):
+        evidence = {
+            "scenes": [
+                {"name": "aurora", "path": "Assets/SubmarineScenes/Aurora.unity"},
+                {"name": "rocketspace", "path": "Assets/Scenes/RocketSpace.unity"},
+            ],
+            "handlers": [
+                {
+                    "command": "sub",
+                    "type": "ExampleCommands",
+                    "method": "OnConsoleCommand_sub",
+                    "parameters": [],
+                    "source": (
+                        "OnConsoleCommand_sub(Notification n) { "
+                        "string text = (string)n.data[0]; "
+                        "LightmappedPrefabs.main.RequestScenePrefab(text, null); }"
+                    ),
+                }
+            ],
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source, output = root / "evidence.json", root / "commands.json"
+            source.write_text(
+                json.dumps(
+                    {
+                        "registrations": [],
+                        "enums": {"Example.Mode": ["Off"]},
+                        **evidence,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            result = extract(
+                source,
+                output,
+                None,
+                {"Assets/SubmarineScenes/Aurora.unity"},
+            )
+        parameter = result["commands"][0]["parameters"][0]
+        self.assertEqual(parameter["name"], "Scene")
+        self.assertEqual(parameter["values"], ["aurora"])
 
 if __name__ == "__main__":
     unittest.main()

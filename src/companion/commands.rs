@@ -49,6 +49,23 @@ struct CommandFile {
     value_domains: std::collections::BTreeMap<String, Vec<String>>,
 }
 
+/// Command descriptions verified against handler code, kept in a
+/// separate repo file. Assumed descriptions carry an "Assumed: "
+/// prefix in the file itself, so uncertainty is visible in the UI.
+fn command_description(name: &str) -> Option<&'static str> {
+    static DESCRIPTIONS: std::sync::OnceLock<
+        std::collections::BTreeMap<String, String>,
+    > = std::sync::OnceLock::new();
+    let descriptions = DESCRIPTIONS.get_or_init(|| {
+        serde_json::from_str(include_str!("../../docs/command-descriptions.json"))
+            .unwrap_or_default()
+    });
+    descriptions
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
 fn range_label(range: (Option<f64>, Option<f64>)) -> String {
     fn number(value: f64) -> String {
         if value.fract() == 0.0 {
@@ -62,6 +79,38 @@ fn range_label(range: (Option<f64>, Option<f64>)) -> String {
         (Some(low), None) => format!("≥{}", number(low)),
         (None, Some(high)) => format!("≤{}", number(high)),
         (None, None) => String::new(),
+    }
+}
+
+/// Values matching a value-list search, capped for rendering.
+/// Returns the shown values and the total matching count, so a
+/// large domain (TechType, BiomeType) never paints hundreds of
+/// rows or overflows horizontally.
+fn filtered_values<'a>(
+    values: &'a [String],
+    query: &str,
+    cap: usize,
+) -> (Vec<&'a String>, usize) {
+    let query = query.trim().to_lowercase();
+    let matching: Vec<&String> = values
+        .iter()
+        .filter(|value| query.is_empty() || value.to_lowercase().contains(&query))
+        .collect();
+    let total = matching.len();
+    (matching.into_iter().take(cap).collect(), total)
+}
+
+/// Whether a command passes the Commands tool's unregistered
+/// filters. Unregistered (unavailable) commands are hidden unless
+/// "Show Unregistered" is on; "Show Only Unregistered" lists only
+/// those commands.
+fn command_visible(unavailable: bool, show_unregistered: bool, only_unregistered: bool) -> bool {
+    if only_unregistered {
+        unavailable
+    } else if unavailable {
+        show_unregistered
+    } else {
+        true
     }
 }
 
@@ -89,10 +138,17 @@ pub fn parse_commands(bytes: &[u8]) -> Result<(Vec<Command>, usize), String> {
 impl Dashboard {
     fn load_commands(&mut self, root: &Path) {
         let path = root.join("commands.json");
-        if self.commands_path.as_deref() == Some(path.as_path()) {
+        // Keyed by path, modification time and length, not path
+        // alone: a Planning reimport replaces commands.json at the
+        // same path, and the previous catalogue (without allowed
+        // values, say) must not keep showing until a restart.
+        let stamp = std::fs::metadata(&path)
+            .map(|metadata| (path.clone(), metadata.modified().ok(), metadata.len()))
+            .unwrap_or_else(|_| (path.clone(), None, 0));
+        if self.commands_stamp.as_ref() == Some(&stamp) {
             return;
         }
-        self.commands_path = Some(path.clone());
+        self.commands_stamp = Some(stamp);
         self.commands = match std::fs::read(&path) {
             Ok(bytes) => match parse_commands(&bytes) {
                 Ok((commands, failures)) => {
@@ -120,7 +176,11 @@ impl Dashboard {
         ui: &mut egui::Ui,
         root: &Path,
         action: &mut Option<Action>,
+        show_only_unused_enabled: bool,
     ) {
+        if !show_only_unused_enabled {
+            self.clear_show_only_unregistered();
+        }
         self.load_commands(root);
         if self.commands.is_empty() {
             if let Some(error) = &self.commands_error {
@@ -135,19 +195,43 @@ impl Dashboard {
             return;
         }
         self.search(ui, "Search commands…");
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .checkbox(&mut self.show_unregistered_commands, "Show Unregistered")
+                .changed()
+                && !self.show_unregistered_commands
+            {
+                self.show_only_unregistered_commands = false;
+            }
+            if show_only_unused_enabled
+                && ui
+                    .checkbox(
+                        &mut self.show_only_unregistered_commands,
+                        "Show Only Unregistered",
+                    )
+                    .changed()
+                && self.show_only_unregistered_commands
+            {
+                self.show_unregistered_commands = true;
+            }
+        });
         let query = crate::ui_polish::normalised_query(&self.search);
         let rows: Vec<usize> = self
             .commands
             .iter()
             .enumerate()
             .filter(|(_, command)| {
-                query.is_empty()
+                command_visible(
+                    command.unavailable.is_some(),
+                    self.show_unregistered_commands,
+                    self.show_only_unregistered_commands,
+                ) && (query.is_empty()
                     || command.name.to_lowercase().contains(&query)
                     || command.usage.to_lowercase().contains(&query)
                     || command.parameters.iter().any(|p| {
                         p.name.to_lowercase().contains(&query)
                             || p.values.iter().any(|v| v.to_lowercase().contains(&query))
-                    })
+                    }))
             })
             .map(|(index, _)| index)
             .collect();
@@ -209,6 +293,9 @@ impl Dashboard {
                         return;
                     };
                     crate::ui_polish::heading(ui, &command.name);
+                    if let Some(description) = command_description(&command.name) {
+                        ui.label(description);
+                    }
                     card(ui, |ui| {
                         ui.label(RichText::new(&command.usage).color(ACCENT()));
                         if ui.button("Copy").clicked() {
@@ -236,7 +323,7 @@ impl Dashboard {
                         .id_salt("commands-parameters")
                         .default_open(true)
                         .show(ui, |ui| {
-                            for parameter in &command.parameters {
+                            for (index, parameter) in command.parameters.iter().enumerate() {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(&parameter.name);
                                     badge(ui, &parameter.kind, ACCENT());
@@ -249,17 +336,53 @@ impl Dashboard {
                                             badge(ui, &label, ACCENT());
                                         }
                                     }
-                                    for value in parameter.values.iter().take(24) {
-                                        badge(ui, value, ACCENT());
-                                    }
-                                    if parameter.values.len() > 24 {
-                                        badge(
-                                            ui,
-                                            &format!("+{} more", parameter.values.len() - 24),
-                                            ACCENT(),
-                                        );
-                                    }
                                 });
+                                if !parameter.values.is_empty() {
+                                    // Allowed values are a vertical
+                                    // collapsible list under the
+                                    // parameter, never a horizontal
+                                    // badge row: large domains such
+                                    // as TechType or BiomeType would
+                                    // overflow the panel.
+                                    let key = format!("{}:{index}", command.name);
+                                    crate::ui_polish::collapsing_header(
+                                        ui,
+                                        &format!("Values ({})", parameter.values.len()),
+                                    )
+                                    .id_salt(("commands-values", &key))
+                                    .show(ui, |ui| {
+                                        let search = self
+                                            .commands_value_search
+                                            .entry(key.clone())
+                                            .or_default();
+                                        if parameter.values.len() > 24 {
+                                            crate::ui_polish::search_field_secondary(
+                                                ui,
+                                                search,
+                                                "Search values…",
+                                            );
+                                        }
+                                        let (shown, total) =
+                                            filtered_values(&parameter.values, search, 200);
+                                        for value in &shown {
+                                            if ui
+                                                .selectable_label(false, value.as_str())
+                                                .clicked()
+                                            {
+                                                ui.ctx().copy_text((*value).clone());
+                                            }
+                                        }
+                                        if total > shown.len() {
+                                            ui.weak(format!(
+                                                "+{} more",
+                                                total - shown.len()
+                                            ));
+                                        }
+                                        if total == 0 {
+                                            ui.weak("No matching values.");
+                                        }
+                                    });
+                                }
                             }
                         });
                     }
@@ -299,5 +422,81 @@ mod tests {
         );
         assert_eq!(range_label((None, Some(10000.0))), "≤10000");
         assert_eq!(commands[0].unavailable.as_deref(), Some("not-registered"));
+    }
+
+    #[test]
+    fn command_values_filter_and_cap_without_overflow() {
+        let values: Vec<String> = (0..793).map(|i| format!("TechType{i}")).collect();
+        let (shown, total) = filtered_values(&values, "", 200);
+        assert_eq!(shown.len(), 200);
+        assert_eq!(total, 793);
+        let (shown, total) = filtered_values(&values, "techtype79", 200);
+        assert_eq!(total, 4);
+        assert_eq!(shown.len(), 4);
+        let (_, total) = filtered_values(&values, "missing", 200);
+        assert_eq!(total, 0);
+        // Guardrail: allowed values render as a collapsible
+        // vertical list, never as horizontal badges.
+        let source = include_str!("commands.rs");
+        assert!(source.contains("Values ({})"));
+        assert!(!source.contains(concat!("badge(ui, ", "value")));
+    }
+
+    #[test]
+    fn command_descriptions_cover_all_commands() {
+        let descriptions: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(include_str!("../../docs/command-descriptions.json"))
+                .unwrap();
+        assert_eq!(descriptions.len(), 248);
+        assert!(descriptions.values().all(|value| !value.trim().is_empty()));
+        assert!(command_description("biome").is_some());
+        assert!(command_description("BIOME").is_some());
+    }
+
+    #[test]
+    fn commands_reload_when_reimport_replaces_the_file() {
+        let root = std::env::temp_dir().join(format!(
+            "atlas-commands-reload-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let old = br#"{"schema_version":1,"commands":[{"name":"give","usage":"give <TechType: TechType>","parameters":[{"name":"TechType","type":"TechType","optional":false}],"sources":[]}],"failures":[]}"#;
+        std::fs::write(root.join("commands.json"), old).unwrap();
+        let mut dashboard = Dashboard::default();
+        dashboard.load_commands(&root);
+        assert!(dashboard.commands[0].parameters[0].values.is_empty());
+        // A Planning reimport replaces commands.json at the same
+        // path, now with the TechType value domain.
+        let new = br#"{"schema_version":1,"value_domains":{"TechType":["Titanium","Copper"]},"commands":[{"name":"give","usage":"give <TechType: TechType>","parameters":[{"name":"TechType","type":"TechType","optional":false,"domain":"TechType"}],"sources":[]}],"failures":[]}"#;
+        std::fs::write(root.join("commands.json"), new).unwrap();
+        dashboard.load_commands(&root);
+        assert_eq!(
+            dashboard.commands[0].parameters[0].values,
+            ["Titanium", "Copper"]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unregistered_commands_hidden_until_shown_in_tool() {
+        // Default: registered shown, unregistered hidden.
+        assert!(command_visible(false, false, false));
+        assert!(!command_visible(true, false, false));
+        // Show Unregistered: both shown.
+        assert!(command_visible(false, true, false));
+        assert!(command_visible(true, true, false));
+        // Show Only Unregistered: only unregistered shown.
+        assert!(!command_visible(false, true, true));
+        assert!(command_visible(true, true, true));
+        // Guardrail: the filters live in the Commands tool, and
+        // the only-unregistered checkbox is gated by the debug
+        // Show Only Unused option, not a Settings control.
+        let source = include_str!("commands.rs");
+        assert!(source.contains("\"Show Unregistered\""));
+        assert!(source.contains("\"Show Only Unregistered\""));
+        assert!(source.contains("if show_only_unused_enabled"));
+        let app = include_str!("../app.rs");
+        assert!(!app.contains("\"Unregistered Commands\""));
     }
 }

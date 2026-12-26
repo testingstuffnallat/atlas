@@ -208,3 +208,31 @@ def label_dependencies(catalog, label):
                 raise ValueError("Invalid Addressables dependency bucket")
             todo.extend(buckets[row[2]])
     return [ids[rows[item][0]] for item in starts], sorted(bundles)
+
+
+def _catalog_keys(catalog):
+    """All string keys in a catalog, in bucket order."""
+    keys = base64.b64decode(catalog["m_KeyDataString"])
+    reader = Reader(base64.b64decode(catalog["m_BucketDataString"]))
+    values = []
+    for _ in range(reader.count()):
+        offset = reader.count(LIMIT)
+        for _ in range(reader.count()):
+            reader.count()
+        if offset >= len(keys):
+            raise ValueError("Invalid Addressables key offset")
+        kind = keys[offset]
+        if kind not in (0, 1):
+            continue
+        key = Reader(keys[offset + 1 :])
+        values.append(
+            key.take(key.count(LIMIT)).decode(
+                "ascii" if kind == 0 else "utf-16-le"
+            )
+        )
+    return values
+
+
+def scene_keys(catalog):
+    """Catalog keys that address a Unity scene asset."""
+    return [key for key in _catalog_keys(catalog) if key.lower().endswith(".unity")]

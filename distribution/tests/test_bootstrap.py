@@ -517,6 +517,54 @@ class StaleHelperTests(unittest.TestCase):
             with self.assertRaisesRegex(b.SetupError, "republish_terrain_probe"):
                 b.ensure_terrain_probe(root, Path(t) / "cache", False, b.Reporter())
 
+    def test_stale_packaged_schema_probe_is_not_reused(self):
+        # A schema-probe/ helper left in a checkout across a pull was
+        # trusted on existence alone, so imports kept producing
+        # console-command evidence in the older format (no allowed
+        # values) after the source moved on.
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t) / "atlas"
+            (root / "importer/SchemaProbe").mkdir(parents=True)
+            (root / "importer/SchemaProbe/SchemaProbe.csproj").write_text(
+                "<Project/>"
+            )
+            packaged = root / "schema-probe/SchemaProbe.dll"
+            packaged.parent.mkdir(parents=True)
+            packaged.write_bytes(b"old helper")
+            os.utime(packaged, (1000, 1000))
+            source = root / "importer/SchemaProbe/Program.cs"
+            source.write_text("// newer source")
+            os.utime(source, (2000, 2000))
+            os.utime(
+                root / "importer/SchemaProbe/SchemaProbe.csproj", (2000, 2000)
+            )
+            asset = Path(t) / "assetstudio/AssetStudioModCLI.dll"
+            asset.parent.mkdir(parents=True)
+            asset.write_bytes(b"asset")
+            with self.assertRaisesRegex(b.SetupError, "older than its source"):
+                b.ensure_schema_probe(
+                    root,
+                    Path(t) / "cache",
+                    b.Reporter(),
+                    str(packaged),
+                    asset,
+                    "dotnet",
+                )
+            # A current packaged helper (newer than the source) and a
+            # packaged layout with no source both stay trusted.
+            os.utime(packaged, (3000, 3000))
+            self.assertEqual(
+                b.ensure_schema_probe(
+                    root,
+                    Path(t) / "cache",
+                    b.Reporter(),
+                    str(packaged),
+                    asset,
+                    "dotnet",
+                ),
+                packaged,
+            )
+
     def test_shared_helper_sets_and_platforms(self):
         self.assertEqual(len(b.TERRAIN_PROBE_FILES), 6)
         self.assertIn("below-zero/TerrainProbe.dll", b.TERRAIN_PROBE_FILES)

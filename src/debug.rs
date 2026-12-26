@@ -93,7 +93,8 @@ pub(crate) struct Options {
     /// encyclopedia details.
     pub(crate) encyclopedia_curve_previews: bool,
     /// Reveal the per-list "Show Only Unused" filter in Encyclopedia,
-    /// Crafting, Events and Blueprints. The active filters themselves are
+    /// Crafting, Events and Blueprints, and the "Show Only Unregistered"
+    /// filter in Commands. The active filters themselves are
     /// session state and are cleared whenever this is turned off, so a
     /// hidden filter can never keep narrowing a list.
     pub(crate) show_only_unused_enabled: bool,

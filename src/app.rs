@@ -1687,7 +1687,7 @@ impl DistributionApp {
                                 &mut self.debug.show_only_unused_enabled,
                                 "Enable Show Only Unused",
                             )
-                            .hover_text_once("Show a Show Only Unused filter in Encyclopedia, Crafting, Events and Blueprints. Turning this off clears any active only-unused filter.")
+                            .hover_text_once("Show a Show Only Unused filter in Encyclopedia, Crafting, Events and Blueprints, and a Show Only Unregistered filter in Commands. Turning this off clears any active only-unused or only-unregistered filter.")
                             .changed()
                         {
                             changed = true;
@@ -1696,6 +1696,7 @@ impl DistributionApp {
                                 self.crafting.clear_show_only_unused();
                                 self.events.clear_show_only_unused();
                                 self.planning_tools.clear_show_only_unused();
+                                self.companion.clear_show_only_unregistered();
                             }
                         }
                         if self.debug.small_export_sections {
@@ -2602,6 +2603,7 @@ impl eframe::App for DistributionApp {
                         self.saves.snapshot_for_active().as_deref(),
                         self.atlas.as_mut(),
                         share,
+                        self.debug.show_only_unused_enabled,
                     ) {
                         self.companion_action(action);
                     }
