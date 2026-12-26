@@ -303,9 +303,10 @@ pub const CARD_MARGIN: f32 = SPACE_MD;
 
 /// Inventory-icon slots. A slot is always allocated when icons are
 /// shown, even if the texture is missing, so row text never shifts.
-pub const ICON_SM: f32 = 36.;
-pub const ICON_MD: f32 = 42.;
-pub const ICON_LG: f32 = 48.;
+/// The one list-row icon slot, shared by Crafting, Food/Garden,
+/// Completion and the Base Planning catalogue so row text starts at
+/// the same x everywhere.
+pub const ICON_SLOT: f32 = 36.;
 
 /// Largest rect with `source` aspect ratio centred inside `box_rect`.
 /// Icons occupy an equal-size slot in every row, but the texture
@@ -427,13 +428,17 @@ impl SidebarWidths {
 pub fn window_width(ctx: &egui::Context) -> f32 {
     ctx.content_rect().width()
 }
-/// The Tools navigation sidebar is fixed-width, not resizable: its
-/// ten short entries never need a wider panel. 192 keeps the same
-/// usable text width the old 210 default had once the nested
-/// resizable-section scrollbar inset was gone, so the longest entry
-/// ("Base Locations") still fits on one line at the default text
-/// size; larger text truncates with hover recovery, as list rows do.
-pub const NAV_SIDEBAR_WIDTH: f32 = 192.0;
+/// Tools navigation sidebar: resizable, auto-fitting to its
+/// longest entry until the user drags it. The default is the
+/// measured auto-fit width clamped to this range.
+pub const NAV_SIDEBAR: SidebarWidths = SidebarWidths {
+    default: 192.0,
+    min: 160.0,
+    max: 320.0,
+};
+/// Map toolbar item spacing, one token for the import selector,
+/// save controls and the Display/Information toggles.
+pub const MAP_TOOLBAR_SPACING: egui::Vec2 = egui::vec2(10.0, 7.0);
 pub const LIST_SIDEBAR: SidebarWidths = SidebarWidths {
     default: 320.0,
     // 240 keeps the Base Planning drag-to-narrow behaviour at large text.
@@ -463,6 +468,76 @@ pub fn row_height(ui: &egui::Ui) -> f32 {
         * list_entry_scale()
 }
 
+/// Checkbox geometry, decoupled from the collapsing triangle.
+/// The box is at least 18pt and grows with the text size; the tick
+/// rect is 57% of the box (egui's own 8/14 ratio, kept at the new
+/// size); 6pt separates box and label. The theme writes these into
+/// `spacing.icon_width`/`icon_width_inner`/`icon_spacing`, which
+/// only checkboxes and radio buttons read now that collapsing
+/// headers paint their own fixed triangle.
+pub const CHECKBOX_BOX_MIN: f32 = 18.0;
+pub const CHECKBOX_TICK_FRACTION: f32 = 0.57;
+pub const CHECKBOX_SPACING: f32 = 6.0;
+/// Minimum hit target for a right-hand checkbox (map object rows):
+/// the painted box stays `CHECKBOX_BOX_MIN`+, the target does not.
+pub const RIGHT_CHECKBOX_TARGET: f32 = 28.0;
+pub fn checkbox_box_size(text_size: f32) -> f32 {
+    text_size.max(CHECKBOX_BOX_MIN)
+}
+/// Paint one checkbox box with its tick, centred in `rect`. Shared
+/// by right-hand checkboxes so they match egui's own checkbox
+/// (same box size, tick fraction, colours and corner radius)
+/// without inheriting its label layout.
+pub fn paint_checkbox(ui: &egui::Ui, rect: egui::Rect, checked: bool, response: &egui::Response) {
+    let text_size = egui::TextStyle::Body.resolve(ui.style()).size;
+    let box_size = checkbox_box_size(text_size)
+        .min(rect.width())
+        .min(rect.height());
+    let box_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(box_size, box_size));
+    let visuals = ui.style().interact(response);
+    ui.painter().rect(
+        box_rect,
+        visuals.corner_radius,
+        visuals.bg_fill,
+        visuals.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+    if checked {
+        let tick = egui::Rect::from_center_size(
+            box_rect.center(),
+            egui::vec2(
+                box_size * CHECKBOX_TICK_FRACTION,
+                box_size * CHECKBOX_TICK_FRACTION,
+            ),
+        );
+        ui.painter().add(egui::Shape::line(
+            vec![
+                egui::pos2(tick.left(), tick.center().y),
+                egui::pos2(tick.center().x, tick.bottom()),
+                egui::pos2(tick.right(), tick.top()),
+            ],
+            visuals.fg_stroke,
+        ));
+    }
+}
+/// Right-hand checkbox with a minimum 28x28 target. `height` lets
+/// the target span a taller wrapped row; the box stays centred.
+pub fn right_checkbox(ui: &mut egui::Ui, checked: &mut bool, height: f32) -> egui::Response {
+    let size = egui::vec2(RIGHT_CHECKBOX_TARGET, height.max(RIGHT_CHECKBOX_TARGET));
+    let (rect, mut response) = ui.allocate_exact_size(size, egui::Sense::click());
+    if response.clicked() {
+        *checked = !*checked;
+        response.mark_changed();
+    }
+    if ui.is_rect_visible(rect) {
+        paint_checkbox(ui, rect, *checked, &response);
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *checked, "")
+    });
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// Checklist row: the whole row toggles, not just the checkbox and
 /// its label. The click sense sits behind the checkbox, which
 /// keeps its own click and hover text.
@@ -471,11 +546,16 @@ pub fn checkbox_row(
     checked: &mut bool,
     text: impl Into<egui::WidgetText>,
 ) -> egui::Response {
-    let rect = egui::Rect::from_min_size(
-        ui.cursor().min,
-        egui::vec2(ui.available_width().max(0.0), row_height(ui)),
-    );
+    let left = ui.cursor().min.x;
+    let width = ui.available_width().max(0.0);
+    let top = ui.cursor().min.y;
     let mut response = ui.checkbox(checked, text);
+    // The whole-row target spans the full width and the checkbox's
+    // actual height, so a wrapped label's lower lines toggle too.
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(left, top),
+        egui::vec2(width, response.rect.height().max(row_height(ui))),
+    );
     // Register the whole-row sense after the checkbox, like group
     // headers: registering it first left the far-right row area
     // unclickable in egui's hit test. The checkbox itself can span
@@ -516,11 +596,48 @@ pub fn list_split_width(ui: &egui::Ui) -> f32 {
     (ui.available_width() * LIST_SPLIT_FRACTION).clamp(200.0, 350.0)
 }
 
+/// A heading that wraps to the panel, left-aligned. Long entry
+/// and section names wrap by whole words instead of painting
+/// past a narrow panel; use this instead of egui's heading.
+pub fn heading(ui: &mut egui::Ui, title: impl Into<egui::WidgetText>) -> egui::Response {
+    let title = title.into();
+    let width = ui.available_width().max(24.0);
+    let text = wrapped_list_text(ui, title, width, egui::TextStyle::Heading);
+    ui.add(
+        egui::Label::new(text)
+            .wrap_mode(egui::TextWrapMode::Extend)
+            .halign(egui::Align::Min),
+    )
+}
+
 /// The one page-header pattern: fixed top inset, heading, fixed gap.
 pub fn page_header(ui: &mut egui::Ui, title: &str) {
     ui.add_space(PAGE_TOP_INSET);
-    ui.heading(title);
+    heading(ui, title);
     ui.add_space(PAGE_TOP_INSET);
+}
+
+/// Settings Theme control: theme name combo plus Dark/Light,
+/// shared so the picker cannot drift between screens. Returns
+/// true when either changed; the caller applies and saves.
+pub fn theme_picker(ui: &mut egui::Ui, name: &mut ThemeName, dark: &mut bool) -> bool {
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Theme");
+        egui::ComboBox::from_id_salt("theme-name")
+            .selected_text(name.label())
+            .show_ui(ui, |ui| {
+                for theme in ThemeName::ALL {
+                    changed |= ui.selectable_value(name, theme, theme.label()).changed();
+                }
+            });
+        changed |= button_group(ui, |ui| {
+            let dark_changed = ui.selectable_value(dark, true, "Dark").changed();
+            let light_changed = ui.selectable_value(dark, false, "Light").changed();
+            dark_changed || light_changed
+        });
+    });
+    changed
 }
 
 /// Cap content at reading width, left-aligned (form/reading screens).
@@ -1556,75 +1673,53 @@ pub fn search_keyboard(ctx: &egui::Context, search: &mut String, response: &egui
 /// Normal height for a category/group header at `width`: the shared
 /// one-line row height, growing only when the title itself wraps.
 /// Category headers must never inherit the taller item-card height
-/// of the rows below them.
+/// of the rows below them. The count is part of the title text
+/// (`Contacts (9)`), exactly as other list headers append it, so
+/// height and painting measure the same string.
 pub fn group_header_height(ui: &egui::Ui, title: &str, count: usize, width: f32) -> f32 {
-    let count_width = text_width(ui, &format!("({count})"));
-    let title_width = (width - 14.0 - count_width - ui.spacing().item_spacing.x * 2.0).max(24.0);
-    list_label_height(ui, RichText::new(title).strong(), title_width)
+    collapsing_header_height(ui, &format!("{title} ({count})"), width)
 }
 
 /// Clickable group header for virtualised lists, where a real
-/// CollapsingHeader cannot own the rows below it. The whole row
-/// width is clickable, not just the triangle and title. Returns
-/// true when clicked; the caller owns the open/closed state.
-pub fn group_header_row(ui: &mut egui::Ui, title: &str, count: usize, open: bool) -> bool {
+/// CollapsingHeader cannot own the rows below it. Pixel-identical
+/// to `collapsing_header`: same fixed triangle slot, title at
+/// x=18, count appended to the title, animated triangle, whole
+/// row clickable, no hover background or outline. `id_salt` must
+/// be stable per group (not per row index) so the triangle
+/// animation survives rows shifting as groups open and close.
+/// Returns true when clicked; the caller owns the open state and
+/// indents the rows below by `COLLAPSING_INDENT`.
+pub fn group_header_row(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    title: &str,
+    count: usize,
+    open: bool,
+) -> bool {
     let width = ui.available_width().max(0.0);
     // Virtualised callers reserve the declared row height around
     // this; never claim more than that, and never claim the whole
     // remaining panel height in a plain layout.
     let height = group_header_height(ui, title, count, width).min(ui.available_height().max(0.0));
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(rect)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-    );
-    let (icon_rect, _) = child.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-    let centre = icon_rect.center();
-    let points = if open {
-        vec![
-            centre + egui::vec2(-5.0, -3.0),
-            centre + egui::vec2(5.0, -3.0),
-            centre + egui::vec2(0.0, 4.0),
-        ]
-    } else {
-        vec![
-            centre + egui::vec2(-3.0, -5.0),
-            centre + egui::vec2(-3.0, 5.0),
-            centre + egui::vec2(4.0, 0.0),
-        ]
-    };
-    child.painter().add(egui::Shape::convex_polygon(
-        points,
-        MUTED(),
-        egui::Stroke::NONE,
-    ));
-    let title_width =
-        (width - 14.0 - text_width(ui, &format!("({count})")) - ui.spacing().item_spacing.x * 2.0)
-            .max(24.0);
-    child.add_sized(
-        [title_width, height],
-        egui::Label::new(wrapped_list_text(
-            ui,
-            RichText::new(title).strong(),
-            title_width,
-            egui::TextStyle::Body,
-        ))
-        .wrap_mode(if list_entry_wrap() {
-            egui::TextWrapMode::Extend
-        } else {
-            egui::TextWrapMode::Truncate
-        })
-        .halign(egui::Align::Min),
-    );
-    child.weak(format!("({count})"));
-    ui.interact(
-        rect,
-        ui.id().with(("group-header", title)),
-        egui::Sense::click(),
-    )
-    .on_hover_cursor(egui::CursorIcon::PointingHand)
-    .clicked()
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+    let openness = ui
+        .ctx()
+        .animate_bool_responsive(ui.make_persistent_id(("group-header", id_salt)), open);
+    if ui.is_rect_visible(rect) {
+        let text_color = ui.style().interact(&response).text_color();
+        paint_collapsing_triangle(ui, rect, openness, text_color);
+        let title = format!("{title} ({count})");
+        let job = collapsing_title_job(ui, RichText::new(&title).strong().into(), width);
+        let galley = ui.painter().layout_job(job);
+        let pos = egui::pos2(
+            rect.left() + COLLAPSING_INDENT,
+            rect.center().y - galley.size().y / 2.0,
+        );
+        ui.painter().galley(pos, galley, text_color);
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
 }
 
 /// A row of buttons or selectable mode labels that stacks whole
@@ -2038,25 +2133,33 @@ pub fn stat_grid<R>(
     stat_grid_columns(ui, id, 2, content)
 }
 /// `stat_grid` with an explicit column count (timelines, keybinds).
+/// Cells wrap within the available width: columns are bounded from
+/// the panel width up front, so a long value wraps instead of
+/// widening the panel or painting past it, and the first frame
+/// cannot bootstrap a column at the interact-size minimum and
+/// strand labels wrapping per word inside wrap-mode scroll areas.
 pub fn stat_grid_columns<R>(
     ui: &mut egui::Ui,
     id: impl std::hash::Hash,
     columns: usize,
     content: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
+    let columns = columns.max(1);
+    let available = ui.available_width().max(48.0);
+    let spacing_total = GRID_SPACING.x * (columns - 1) as f32;
+    // A label column needs enough room for its longest word; a
+    // value column gets the rest. One shared cap for every column
+    // keeps the grid inside the panel at narrow widths.
+    let max_col = ((available - spacing_total) / columns as f32).max(48.0);
+    let min_col = (max_col * 0.75).clamp(48.0, 180.0).min(max_col);
     egui::Grid::new(id)
         .num_columns(columns)
         .striped(true)
         .spacing(GRID_SPACING)
+        .min_col_width(min_col)
+        .max_col_width(max_col)
         .show(ui, |ui| {
-            // Grid columns bootstrap from the previous frame's
-            // widths. Under the scroll areas' wrap mode a label wraps
-            // to the minimum column width on frame one and the column
-            // never grows back (the Tool locations "Pyth / on" bug).
-            // Extend lets each cell report its intrinsic width so
-            // columns size to their longest entry; the surrounding
-            // scroll area handles any genuine overflow.
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
             content(ui)
         })
         .inner
@@ -2070,6 +2173,10 @@ pub fn stat_grid_capped<R>(
     max_col_width: f32,
     content: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
+    let available = ui.available_width().max(48.0);
+    let max_col_width = max_col_width
+        .min((available - GRID_SPACING.x) / 2.0)
+        .max(48.0);
     egui::Grid::new(id)
         .num_columns(2)
         .striped(true)
@@ -2077,9 +2184,12 @@ pub fn stat_grid_capped<R>(
         // Values wrap within the cap, but the first frame must not
         // bootstrap columns at the interact-size minimum and strand
         // labels wrapping per word (see `stat_grid_columns`).
-        .min_col_width((max_col_width * 0.5).clamp(80.0, 160.0))
+        .min_col_width((max_col_width * 0.5).clamp(48.0, 160.0))
         .max_col_width(max_col_width)
-        .show(ui, content)
+        .show(ui, |ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            content(ui)
+        })
         .inner
 }
 
@@ -2751,27 +2861,79 @@ pub fn central_scroll<R>(
     .inner
 }
 
-/// Section heading truncated to the panel: egui collapsing
-/// headers lay their text out unwrapped, so a long title would
-/// paint past a narrow panel instead of wrapping.
-pub fn section_heading(ui: &egui::Ui, title: &str) -> String {
-    let font = egui::TextStyle::Button.resolve(ui.style());
-    let max_width =
-        (ui.available_width() - ui.spacing().indent - ui.spacing().button_padding.x).max(1.);
-    truncate_to_width(ui.painter(), title, &font, max_width)
+/// Section heading text, untruncated: collapsing headers wrap
+/// long titles to the panel (following the list-entry wrapping
+/// setting) instead of painting past it or ellipsising.
+pub fn section_heading(_ui: &egui::Ui, title: &str) -> String {
+    title.to_owned()
 }
 
 /// Atlas collapsing header: same state, animation and indented
 /// body as egui's, but the header always takes the full row width
-/// at the shared normal row height. Egui's own header only
-/// allocates icon-plus-title width, so clicking the empty right
-/// side of a category row did nothing.
+/// at the shared normal row height, growing when its title wraps.
+/// Egui's own header only allocates icon-plus-title width, so
+/// clicking the empty right side of a category row did nothing.
+///
 /// One collapsing style everywhere: list categories, detail
-/// sections and egui tree headers all use this triangle size and
-/// indent. Egui's tree header paints 0.75 of `spacing.icon_width`,
-/// so the theme sets that to match the 7px triangle here.
-pub const COLLAPSING_TRIANGLE_SIZE: f32 = 7.0;
+/// sections, virtualised group headers and custom tree headers
+/// all paint this triangle in this fixed slot, with the title at
+/// x=`COLLAPSING_INDENT` and the body indented by the same amount.
+/// The triangle is decoupled from `spacing.icon_width`: that now
+/// sizes checkboxes only, so enlarging the checkbox box cannot
+/// enlarge or shift the triangle.
+pub const COLLAPSING_TRIANGLE_SIZE: f32 = 10.5;
 pub const COLLAPSING_INDENT: f32 = 18.0;
+
+/// Paint the shared collapsing triangle in its fixed slot at the
+/// left of `rect`, rotated by `openness` (0 closed, 1 open). No
+/// hover background or outline is ever painted around it.
+pub fn paint_collapsing_triangle(ui: &egui::Ui, rect: egui::Rect, openness: f32, color: Color32) {
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + COLLAPSING_INDENT / 2.0, rect.center().y),
+        egui::vec2(COLLAPSING_TRIANGLE_SIZE, COLLAPSING_TRIANGLE_SIZE),
+    );
+    let mut points = vec![
+        icon_rect.left_top(),
+        icon_rect.right_top(),
+        icon_rect.center_bottom(),
+    ];
+    let rotation = egui::emath::Rot2::from_angle(egui::remap(
+        openness,
+        0.0..=1.0,
+        -std::f32::consts::TAU / 4.0..=0.0,
+    ));
+    for point in &mut points {
+        *point = icon_rect.center() + rotation * (*point - icon_rect.center());
+    }
+    ui.painter().add(egui::Shape::convex_polygon(
+        points,
+        color,
+        egui::Stroke::NONE,
+    ));
+}
+
+/// Title layout shared by collapsing and group headers: strong,
+/// left-aligned, wrapping by whole words (then capitals, then
+/// letters) within the width left of the triangle slot.
+fn collapsing_title_job(
+    ui: &egui::Ui,
+    title: egui::WidgetText,
+    width: f32,
+) -> egui::text::LayoutJob {
+    wrapped_list_job(
+        ui,
+        title,
+        (width - COLLAPSING_INDENT).max(24.0),
+        egui::TextStyle::Button,
+    )
+}
+
+/// Height of a collapsing/group header showing `title` at `width`.
+pub fn collapsing_header_height(ui: &egui::Ui, title: &str, width: f32) -> f32 {
+    let job = collapsing_title_job(ui, RichText::new(title).strong().into(), width);
+    let text_height = ui.painter().layout_job(job).size().y;
+    row_height(ui).max(text_height + 2.0)
+}
 
 pub struct CollapsingHeader {
     title: egui::WidgetText,
@@ -2824,7 +2986,9 @@ impl CollapsingHeader {
             |ui| {
                 let id = ui.make_persistent_id(self.id_salt);
                 let width = ui.available_width().max(0.0);
-                let height = row_height(ui);
+                let job = collapsing_title_job(ui, self.title.clone(), width);
+                let galley = ui.painter().layout_job(job);
+                let height = row_height(ui).max(galley.size().y + 2.0);
                 let (rect, mut header_response) =
                     ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
                 let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
@@ -2848,49 +3012,13 @@ impl CollapsingHeader {
                 let openness = state.openness(ui.ctx());
                 if ui.is_rect_visible(rect) {
                     let text_color = ui.style().interact(&header_response).text_color();
-                    // Fixed-size triangle: egui's default icon expands
-                    // on hover/focus, which made category triangles
-                    // look larger than the surrounding rows.
-                    let icon_size = COLLAPSING_TRIANGLE_SIZE;
-                    let icon_rect = egui::Rect::from_center_size(
-                        egui::pos2(rect.left() + ui.spacing().indent / 2.0, rect.center().y),
-                        egui::vec2(icon_size, icon_size),
+                    paint_collapsing_triangle(ui, rect, openness, text_color);
+                    // Title at x=18, explicitly left-aligned, never
+                    // inherited from a centred parent layout.
+                    let text_pos = egui::pos2(
+                        rect.left() + COLLAPSING_INDENT,
+                        rect.center().y - galley.size().y / 2.0,
                     );
-                    let mut points = vec![
-                        icon_rect.left_top(),
-                        icon_rect.right_top(),
-                        icon_rect.center_bottom(),
-                    ];
-                    let rotation = egui::emath::Rot2::from_angle(egui::remap(
-                        openness,
-                        0.0..=1.0,
-                        -std::f32::consts::TAU / 4.0..=0.0,
-                    ));
-                    for point in &mut points {
-                        *point = icon_rect.center() + rotation * (*point - icon_rect.center());
-                    }
-                    ui.painter().add(egui::Shape::convex_polygon(
-                        points,
-                        text_color,
-                        egui::Stroke::NONE,
-                    ));
-                    let text_pos = egui::pos2(rect.left() + ui.spacing().indent, rect.top());
-                    // Category titles are explicitly left-aligned,
-                    // never inherited from a centred parent layout.
-                    let mut job = self.title.clone().into_layout_job(
-                        ui.style(),
-                        egui::FontSelection::Style(egui::TextStyle::Button),
-                        egui::Align::Center,
-                    );
-                    let job = std::sync::Arc::make_mut(&mut job);
-                    job.halign = egui::Align::Min;
-                    job.justify = false;
-                    job.wrap = egui::text::TextWrapping::from_wrap_mode_and_width(
-                        egui::TextWrapMode::Extend,
-                        (rect.right() - text_pos.x).max(1.0),
-                    );
-                    let galley = ui.painter().layout_job(job.clone());
-                    let text_pos = egui::pos2(text_pos.x, rect.center().y - galley.size().y / 2.0);
                     ui.painter().galley(text_pos, galley, text_color);
                 }
                 header_response.widget_info(|| {
@@ -2902,6 +3030,9 @@ impl CollapsingHeader {
                 });
                 let header_response =
                     header_response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                // Body indented by the same fixed slot, whatever
+                // the surrounding spacing says.
+                ui.spacing_mut().indent = COLLAPSING_INDENT;
                 match state.show_body_indented(&header_response, ui, add_body) {
                     Some(_body) => CollapsingResponse {
                         header_response,
@@ -2920,15 +3051,128 @@ impl CollapsingHeader {
     }
 }
 
-/// Collapsing header with its title truncated to the panel, for
-/// tree/category headers that are not full sections.
+/// Stored open state for a custom collapsing header, for callers
+/// that must remember it before forcing the header open (search).
+pub fn collapsing_is_open(
+    ui: &egui::Ui,
+    id_salt: impl std::hash::Hash,
+    default_open: bool,
+) -> bool {
+    egui::collapsing_header::CollapsingState::load_with_default_open(
+        ui.ctx(),
+        ui.make_persistent_id(id_salt),
+        default_open,
+    )
+    .is_open()
+}
+
+/// Collapsing header for tree rows whose header content is itself
+/// interactive (a checklist row, a selectable name with buttons):
+/// the shared triangle in its fixed slot toggles, the content
+/// starts at x=18 and keeps its own clicks, and the body indents
+/// by the same slot. Replaces egui's native `show_header`, whose
+/// triangle size followed the checkbox `icon_width`.
+///
+/// Two steps, like egui's own header/body, so the header and body
+/// closures can each borrow the screen mutably in turn:
+/// `show_header` (returns true from its closure when the header
+/// content itself, for example a category name row, also asks to
+/// toggle), then `body`.
+pub struct CollapsingCustomHeader {
+    state: egui::collapsing_header::CollapsingState,
+    toggle_allowed: bool,
+    header_response: Option<egui::Response>,
+}
+impl CollapsingCustomHeader {
+    pub fn new(ui: &egui::Ui, id_salt: impl std::hash::Hash, default_open: bool) -> Self {
+        Self::with_open(ui, id_salt, default_open, None, true)
+    }
+    /// With a forced open state (search forcing a category open,
+    /// Expand/Collapse All, restoring the pre-search state).
+    /// While `toggle_allowed` is false, triangle and header toggle
+    /// requests are ignored so they cannot mutate the state that
+    /// will be restored.
+    pub fn with_open(
+        ui: &egui::Ui,
+        id_salt: impl std::hash::Hash,
+        default_open: bool,
+        open: Option<bool>,
+        toggle_allowed: bool,
+    ) -> Self {
+        let id = ui.make_persistent_id(id_salt);
+        let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+            ui.ctx(),
+            id,
+            default_open,
+        );
+        if let Some(open) = open
+            && open != state.is_open()
+        {
+            state.set_open(open);
+        }
+        Self {
+            state,
+            toggle_allowed,
+            header_response: None,
+        }
+    }
+    pub fn show_header(&mut self, ui: &mut egui::Ui, header: impl FnOnce(&mut egui::Ui) -> bool) {
+        let mut toggle_requested = false;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let height = row_height(ui);
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(COLLAPSING_INDENT, height), egui::Sense::click());
+            if self.toggle_allowed && response.clicked() {
+                toggle_requested = true;
+                response.surrender_focus();
+            }
+            let openness = self.state.openness(ui.ctx());
+            if ui.is_rect_visible(rect) {
+                let color = ui.style().interact(&response).text_color();
+                paint_collapsing_triangle(ui, rect, openness, color);
+            }
+            self.header_response = Some(response.on_hover_cursor(egui::CursorIcon::PointingHand));
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width().max(0.0));
+                if header(ui) && self.toggle_allowed {
+                    toggle_requested = true;
+                }
+            });
+        });
+        if toggle_requested {
+            self.state.toggle(ui);
+        }
+    }
+    pub fn body<R>(
+        mut self,
+        ui: &mut egui::Ui,
+        body: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> Option<R> {
+        let header_response = self
+            .header_response
+            .take()
+            .expect("show_header before body");
+        ui.spacing_mut().indent = COLLAPSING_INDENT;
+        self.state
+            .show_body_indented(&header_response, ui, body)
+            .map(|body| body.inner)
+    }
+}
+
+/// Collapsing header for tree/category headers that are not full
+/// sections. The title wraps to the panel.
 pub fn collapsing_header(ui: &egui::Ui, title: &str) -> CollapsingHeader {
-    CollapsingHeader::new(section_heading(ui, title))
+    CollapsingHeader::new(RichText::new(section_heading(ui, title)).strong())
 }
 
 /// `collapsing_header` with a coloured title.
 pub fn collapsing_header_rich(ui: &egui::Ui, title: &str, color: Color32) -> CollapsingHeader {
-    CollapsingHeader::new(RichText::new(section_heading(ui, title)).color(color))
+    CollapsingHeader::new(
+        RichText::new(section_heading(ui, title))
+            .strong()
+            .color(color),
+    )
 }
 
 /// Plain collapsing section for navigation groups and settings
@@ -2946,7 +3190,7 @@ pub fn collapsing_section_state<R>(
 ) -> (Option<R>, bool) {
     let mut result = None;
     let heading = section_heading(ui, title);
-    let response = CollapsingHeader::new(heading)
+    let response = CollapsingHeader::new(RichText::new(heading).strong())
         .id_salt(("resizable-section", id))
         .default_open(default_open)
         .open(open)
@@ -3069,7 +3313,7 @@ pub fn resizable_section_enabled<R>(
     let heading = section_heading(ui, &full_heading);
     let response = ui
         .add_enabled_ui(enabled, |ui| {
-            CollapsingHeader::new(heading)
+            CollapsingHeader::new(RichText::new(heading).strong())
                 .id_salt(("resizable-section", id))
                 .default_open(default_open && enabled)
                 .open(if enabled { open } else { Some(false) })
@@ -3274,7 +3518,7 @@ mod tests {
                             heights.1 = row_height(ui);
                             *spacing = ui.spacing().item_spacing.y;
                             let before = ui.cursor().top();
-                            if group_header_row(ui, "Resource", 12, true) {
+                            if group_header_row(ui, "test-resource", "Resource", 12, true) {
                                 *group_clicked = true;
                             }
                             heights.2 = ui.cursor().top() - before - ui.spacing().item_spacing.y;
@@ -3353,6 +3597,72 @@ mod tests {
         assert!(group_clicked, "group header far-right click missed");
         assert!(collapsing_open, "collapsing header far-right click missed");
         assert!(checked, "checkbox row far-right click missed");
+    }
+
+    #[test]
+    fn collapsing_triangle_and_checkbox_geometry_are_decoupled() {
+        // Fixed triangle slot and title x, whatever the checkbox
+        // box does; box max(18, text), tick 57%, spacing 6.
+        assert_eq!(COLLAPSING_TRIANGLE_SIZE, 10.5);
+        assert_eq!(COLLAPSING_INDENT, 18.0);
+        assert_eq!(checkbox_box_size(14.0), 18.0);
+        assert_eq!(checkbox_box_size(18.0), 18.0);
+        assert_eq!(checkbox_box_size(26.0), 26.0);
+        assert_eq!(CHECKBOX_TICK_FRACTION, 0.57);
+        assert_eq!(CHECKBOX_SPACING, 6.0);
+        assert_eq!(RIGHT_CHECKBOX_TARGET, 28.0);
+        let ctx = egui::Context::default();
+        crate::apply_atlas_theme(&ctx, 18.0);
+        assert_eq!(ctx.style().spacing.icon_width, 18.0);
+        assert!((ctx.style().spacing.icon_width_inner - 18.0 * 0.57).abs() < 0.01);
+        assert_eq!(ctx.style().spacing.icon_spacing, 6.0);
+        assert_eq!(ctx.style().spacing.indent, COLLAPSING_INDENT);
+        // Group header title carries its count and starts at x=18;
+        // a long collapsing title wraps taller instead of truncating.
+        set_list_entry_options(true, 1.0);
+        let mut right_rect = egui::Rect::NOTHING;
+        let mut checked = true;
+        let mut long_height = 0.0;
+        let mut normal_height = 0.0;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(300.0, 300.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        ui.set_width(300.0);
+                        group_header_row(ui, "test-contacts", "Contacts", 9, false);
+                        normal_height = row_height(ui);
+                        long_height = collapsing_header_height(
+                            ui,
+                            "A very long section heading that wraps",
+                            180.0,
+                        );
+                        right_rect = right_checkbox(ui, &mut checked, normal_height).rect;
+                    });
+            },
+        );
+        let title = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Contacts (9)" => Some(text.pos),
+                _ => None,
+            })
+            .expect("count appended to group title");
+        assert!(
+            (title.x - COLLAPSING_INDENT).abs() < 0.5,
+            "title x {}",
+            title.x
+        );
+        assert!(long_height > normal_height, "long heading did not wrap");
+        assert!(right_rect.width() >= 28.0 && right_rect.height() >= 28.0);
     }
 
     #[test]
@@ -4812,7 +5122,7 @@ mod tests {
                         "Reefback",
                         360.,
                         &[None],
-                        ICON_LG,
+                        48.,
                         Some(("840 power", GOLD())),
                     )
                     .rect
@@ -4821,7 +5131,7 @@ mod tests {
             },
         );
         assert_eq!(heights.0, heights.1, "{heights:?}");
-        assert!(heights.2 >= ICON_LG, "{heights:?}");
+        assert!(heights.2 >= 48., "{heights:?}");
         assert!(output.shapes.iter().any(|shape| matches!(
             &shape.shape,
             egui::Shape::Rect(rect)
@@ -4980,7 +5290,7 @@ mod tests {
                         "Reefback",
                         160.,
                         &[None],
-                        ICON_LG,
+                        48.,
                         Some(("123456789 power per second", GOLD())),
                     )
                     .rect;

@@ -29,7 +29,18 @@ pub fn row(
                     if running {
                         ui.add_sized([height, height], egui::Spinner::new());
                     } else {
-                        ui.add_sized([height, height], egui::Label::new("•"));
+                        // Painted, not an `add_sized` label: sized
+                        // labels centre their text in the slot,
+                        // which is what drifted group headers.
+                        let (rect, _) = ui
+                            .allocate_exact_size(egui::vec2(height, height), egui::Sense::hover());
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "•",
+                            egui::TextStyle::Body.resolve(ui.style()),
+                            ui.visuals().text_color(),
+                        );
                     }
                     // Status sized to its text and left-aligned, percentage
                     // outside the bar: fixed centred boxes left "Stopped"

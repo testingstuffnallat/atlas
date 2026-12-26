@@ -301,13 +301,6 @@ pub fn panel(
 ) -> Option<Request> {
     let mut request = None;
     {
-        ui.label(
-            "Save each source and detail separately, then select a saved map from the map toolbar.",
-        );
-        ui.weak("Sub-metre settings retain finer smoothed surfaces; source voxels are 1 m. Height grids are capped at 1 m.");
-        if crate::game_profile::capabilities().scanner_terrain {
-            ui.weak("Mini2 maps contain considerably less detail than Full Mesh maps.");
-        }
         let core_ready = [
             "metadata.json",
             "biomes.bin",
@@ -337,11 +330,11 @@ pub fn panel(
                 .selected_text(match part.as_str() {
                     "mesh" => "Mesh",
                     "textures" => "Textures",
-                    _ => "Mesh + textures",
+                    _ => "Mesh and textures",
                 })
                 .show_ui(ui, |ui| {
                     for (value, label) in [
-                        ("all", "Mesh + textures"),
+                        ("all", "Mesh and textures"),
                         ("mesh", "Mesh"),
                         ("textures", "Textures"),
                     ] {
@@ -351,7 +344,7 @@ pub fn panel(
             for (action, label) in [
                 ("import", "Import All Missing"),
                 ("reimport", "Reimport All"),
-                ("delete", "Delete all\u{2026}"),
+                ("delete", "Delete All\u{2026}"),
             ] {
                 let button = if action == "delete" {
                     crate::ui_polish::danger_button(label)
@@ -376,16 +369,7 @@ pub fn panel(
         ui.ctx().data_mut(|data| data.insert_temp(part_id, part));
         if mesh_depth_enabled {
             ui.strong("Mesh Depth");
-            ui.weak("Generate a surface Mesh Depth sidecar for an existing import without reimporting. Resolution and memory are chosen on the next screen; fresh shading uses Desktop Classic and saved depth settings are preserved.");
         }
-        ui.weak(format!(
-            "Importing all {} maps can take substantial time and disk space. Deleting a mesh also removes its textures.",
-            match options().len() {
-                6 => "six".to_owned(),
-                9 => "nine".to_owned(),
-                count => count.to_string(),
-            }
-        ));
         // A table with explicit column widths, not a grid: grid
         // columns bootstrap from the previous frame inside the
         // wrap-mode scroll areas and strand labels wrapping in a
@@ -685,7 +669,7 @@ mod tests {
         let none = Status::default();
         let (saved, estimate) = size_lines(&option, &none);
         assert_eq!(saved, None, "nothing imported shows no 0 B");
-        assert!(estimate.unwrap().contains("Estimated size"));
+        assert!(estimate.unwrap().contains("min, "));
         let mesh_only = Status {
             mesh_ready: true,
             bytes: 2048,
@@ -697,7 +681,7 @@ mod tests {
         let both_estimate = missing_estimate(&option, &none).unwrap();
         let textures_only = missing_estimate(&option, &mesh_only).unwrap();
         assert!(textures_only.0 < both_estimate.0 && textures_only.1 < both_estimate.1);
-        assert!(textures_estimate.contains("time"));
+        assert!(textures_estimate.contains("min, "));
         let done = Status {
             mesh_ready: true,
             textures_ready: true,

@@ -97,12 +97,11 @@ pub fn total_estimate(bytes: f64, seconds: f64) -> String {
     format!("{}, {}", size_range(bytes), time_range(seconds))
 }
 
+/// Compact estimate, same form beside every import option:
+/// "1-3min, 546-982MB". No verbose "Estimated size …, time …"
+/// variant in Map Imports or Mesh Depth.
 pub fn range(bytes: f64, seconds: f64) -> String {
-    format!(
-        "Estimated size {}, time {}",
-        size_range(bytes),
-        time_range(seconds)
-    )
+    option_estimate(bytes, seconds)
 }
 pub fn remaining(start: Instant, progress: f32) -> String {
     if progress < 0.005 || start.elapsed().as_secs_f64() < 2. {

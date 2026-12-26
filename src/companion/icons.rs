@@ -42,7 +42,7 @@ impl Dashboard {
     ) {
         let visible = ui.is_rect_visible(egui::Rect::from_min_size(
             ui.cursor().min,
-            egui::vec2(crate::ui_polish::ICON_MD, crate::ui_polish::ICON_MD),
+            egui::vec2(crate::ui_polish::ICON_SLOT, crate::ui_polish::ICON_SLOT),
         ));
         let texture = if visible {
             path(data, tech)
@@ -53,14 +53,14 @@ impl Dashboard {
         if let Some(texture) = texture {
             ui.image((
                 texture.id(),
-                egui::vec2(crate::ui_polish::ICON_MD, crate::ui_polish::ICON_MD),
+                egui::vec2(crate::ui_polish::ICON_SLOT, crate::ui_polish::ICON_SLOT),
             ));
             return;
         }
         // Many world-only prefabs have no inventory sprite. A static category
         // symbol keeps the list aligned without borrowing an unrelated game icon.
         let (r, response) = ui.allocate_exact_size(
-            egui::vec2(crate::ui_polish::ICON_MD, crate::ui_polish::ICON_MD),
+            egui::vec2(crate::ui_polish::ICON_SLOT, crate::ui_polish::ICON_SLOT),
             egui::Sense::hover(),
         );
         let c = r.center();

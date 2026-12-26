@@ -850,10 +850,9 @@ impl Setup {
             }
             let (bytes, seconds) = crate::estimates::mesh_depth(self.mesh_depth_resolution);
             ui.weak(format!(
-                "Surface only, stored in the chosen Atlas data folder. {} A smaller memory budget uses smaller strips and fewer workers, never lower quality. Temporary triangle bins also use disk during generation and are deleted afterwards.",
-                crate::estimates::range(bytes, seconds)
+                "{} per map",
+                crate::estimates::option_estimate(bytes, seconds)
             ));
-            ui.weak("Fresh shading uses Desktop Classic. Saved depth settings, including Reference, are preserved and shade the mesh as saved. Finite void terrain is kept; Trim Map Edge remains the opt-in mask.");
         }
     }
     pub fn start_saved(&mut self, ctx: &egui::Context) -> bool {
@@ -1170,7 +1169,7 @@ impl Setup {
                     .into_iter()
                     .find(|o| o.id == request.id)
                     .map(|o| o.label)
-                    .unwrap_or_else(|| "All map imports".into());
+                    .unwrap_or_else(|| "All Map Imports".into());
                 if request.part == "mesh-depth" {
                     format!("{name}, Mesh Depth, Generate")
                 } else {
@@ -1422,7 +1421,7 @@ impl Setup {
             ui.label("Import complete.");
         }
         if let Some(warning) = &self.warning {
-            ui.colored_label(egui::Color32::LIGHT_YELLOW, warning);
+            ui.colored_label(crate::ui_polish::GOLD(), warning);
         }
         ui.separator();
         self.overall_progress_ui(ui);
@@ -1465,7 +1464,7 @@ impl Setup {
         if let Some(error) = &self.error {
             crate::ui_polish::error_label(ui, error);
         }
-        if !self.running && ui.button("Change options / import again").clicked() {
+        if !self.running && ui.button("Change Options").clicked() {
             self.show_options = true;
         }
         ui.separator();
@@ -1534,7 +1533,6 @@ impl Setup {
               crate::ui_polish::reading_column(ui, |ui| {
                 crate::ui_polish::page_header(ui, self.mode.title());
                 ui.label(self.mode.description());
-                ui.label("Atlas builds its maps from your installed game. No game data is included in the download.");
                 ui.separator();
                 if !self.mesh_depth_explicit() {
                     ui.label(format!("{} installation", self.profile.label()));
@@ -1544,10 +1542,10 @@ impl Setup {
                 ui.add_enabled_ui(!self.running, |ui| {
                     if !self.mesh_depth_explicit() {
                     ui.horizontal(|ui| {
-                        let reserved = crate::ui_polish::button_width(ui, "Choose game folder…")
+                        let reserved = crate::ui_polish::button_width(ui, "Choose Folder…")
                             + ui.spacing().item_spacing.x;
                         crate::ui_polish::path_field(ui, &mut self.game, reserved, Some("Game installation folder or game application"));
-                        let browse = ui.add_enabled(!self.picking, egui::Button::new("Choose game folder…"));
+                        let browse = ui.add_enabled(!self.picking, egui::Button::new("Choose Folder…"));
                         if self.picking {
                             browse
                                 .clone()
@@ -1591,8 +1589,11 @@ let below_zero = self.below_zero();
                             .collect();
                         let available = ui.available_width();
                         let label_width = 180f32.min(available * 0.28);
-                        let checkbox_width =
-                            crate::ui_polish::text_width(ui, "Textures") + 28.0;
+                        let checkbox_width = crate::ui_polish::text_width(ui, "Textures")
+                            + crate::ui_polish::checkbox_box_size(
+                                egui::TextStyle::Body.resolve(ui.style()).size,
+                            )
+                            + crate::ui_polish::CHECKBOX_SPACING;
                         let mesh_width = checkbox_width
                             + ui.spacing().item_spacing.x
                             + all_estimates
@@ -1612,14 +1613,13 @@ let below_zero = self.below_zero();
                             + texture_width
                             + ui.spacing().item_spacing.x * 2.0
                             <= available;
-                        for (source, heading, description) in [
-                            ("mini2", "Mini2 – Scanner Mesh", "Lightweight scanner-room terrain. Considerably less detail than Full Mesh."),
-                            ("full", "Full Mesh – World Terrain", "Complete world terrain at the selected detail, including sub-metre options."),
+                        for (source, heading) in [
+                            ("mini2", "Mini2 – Scanner Mesh"),
+                            ("full", "Full Mesh – World Terrain"),
                         ] {
                             if source == "mini2" && !self.profile.capabilities().scanner_terrain { continue; }
                             ui.add_space(crate::ui_polish::SPACE_XS);
                             ui.label(egui::RichText::new(heading).strong().size(ui.text_style_height(&egui::TextStyle::Body) + 3.));
-                            ui.weak(description);
                             let map_options: Vec<_> = crate::map_imports::options()
                                 .into_iter()
                                 .filter(|o| o.source == source)
@@ -1778,9 +1778,6 @@ let below_zero = self.below_zero();
                                 ui.selectable_value(&mut self.terrain_resolution, 2048, "High – 2048 × 2048, 2 m");
                                 ui.selectable_value(&mut self.terrain_resolution, 4096, "Ultra – 4096 × 4096, 1 m");
                             });
-                        ui.weak("Grid detail controls map sampling; finer detail takes longer.");
-                        } else {
-                            ui.weak("Build an optimised 3D viewing mesh.");
                         }
                     }
                     if !matches!(self.mode, ImportMode::Full) {
@@ -1804,13 +1801,12 @@ let below_zero = self.below_zero();
                         crate::ui_polish::labelled_path_field(ui, "Python", label_width, &mut self.python);
                         crate::ui_polish::labelled_path_field(ui, "AssetStudio CLI DLL", label_width, &mut self.assetstudio);
                         crate::ui_polish::labelled_path_field(ui, ".NET executable", label_width, &mut self.dotnet);
-                        ui.label(egui::RichText::new("ILSpy's desktop app and MCP server are not required. The importer uses an assembly-reading helper locally.").small().weak());
                     });
                     }
                     let action = match &self.mode {
-                        ImportMode::Profile(request) if request.action == "delete" => "Delete selected map data",
+                        ImportMode::Profile(request) if request.action == "delete" => "Delete Map Data",
                         ImportMode::Profile(request) if request.part == "mesh-depth" => "Generate Mesh Depth",
-                        ImportMode::Profile(_) => "Start selected map import",
+                        ImportMode::Profile(_) => "Start Map Import",
                         ImportMode::Section(key)
                             if crate::import_failures::failed_in_state(
                                 &self.state_dir(),
@@ -1822,12 +1818,12 @@ let below_zero = self.below_zero();
                         _ => "Import Data",
                     };
                     if let ImportMode::Profile(request) = &self.mode {
-                        let label = crate::map_imports::options().into_iter().find(|o| o.id == request.id).map(|o| o.label).unwrap_or_else(|| "All map imports".into());
+                        let label = crate::map_imports::options().into_iter().find(|o| o.id == request.id).map(|o| o.label).unwrap_or_else(|| "All Map Imports".into());
                         ui.label(format!(
                             "{}, {}, {}",
                             label,
                             match request.part.as_str() {
-                                "mesh" => "3D mesh",
+                                "mesh" => "Mesh",
                                 "textures" => "Textures",
                                 "all" => "Mesh and textures",
                                 "mesh-depth" => "Mesh Depth",
@@ -1881,7 +1877,6 @@ let below_zero = self.below_zero();
                 if let Some(error)=&self.error { crate::ui_polish::error_label(ui,error); }
                 ui.separator();
                 ui.label(egui::RichText::new(format!("Imported data folder: {}",crate::storage::data_dir_for(self.profile).display())).small().weak());
-                ui.label(egui::RichText::new("Game files are read only. Imported data stays on this computer; downloads are extraction tools only.").small().weak());
                 if !self.logs.is_empty() { self.log_ui(ui); }
               });
             });
@@ -2118,7 +2113,7 @@ mod tests {
         assert!(explicit.label().contains("Mesh Depth, Generate"));
         let labels = render(&mut explicit);
         assert!(labels.iter().any(|label| label == "Generate Mesh Depth"));
-        assert!(!labels.iter().any(|label| label == "Choose game folder…"));
+        assert!(!labels.iter().any(|label| label == "Choose Folder…"));
         assert_eq!(explicit.estimate(), crate::estimates::mesh_depth(4096));
     }
     #[test]
@@ -2148,7 +2143,7 @@ mod tests {
         assert!(!setup.running);
         assert!(output.unwrap().shapes.iter().any(|shape| matches!(
             &shape.shape,
-            egui::Shape::Text(text) if text.galley.text() == "Delete selected map data"
+            egui::Shape::Text(text) if text.galley.text() == "Delete Map Data"
         )));
     }
     #[test]

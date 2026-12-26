@@ -110,7 +110,7 @@ impl Atlas {
                         crate::ui_polish::resizable_section_state(
                             ui, "map-markers", "Markers", crate::ui_polish::SECTION_HEIGHT_SM, crate::ui_polish::SECTION_MIN_HEIGHT, false, reveal_pin.map(|_| true), |ui| {
                             ui.checkbox(&mut self.show_markers, "Show Markers");
-                            if ui.toggle_value(&mut self.placing_pin, "Place marker on map").changed() && self.placing_pin { self.show_markers = true; }
+                            if ui.toggle_value(&mut self.placing_pin, "Place Marker").changed() && self.placing_pin { self.show_markers = true; }
                             let mut remove = None;
                             for (index, pin) in self.pins.iter_mut().enumerate() {
                                 let selected = selected_pin == Some(index);
@@ -123,6 +123,43 @@ impl Atlas {
                                 } else {
                                     egui::Frame::new().inner_margin(egui::Margin::same(4))
                                 };
+                                // Whole row selects the marker; the
+                                // sense sits behind the frame so the
+                                // Show/Remove buttons keep their clicks.
+                                // A wrapped long name makes the frame
+                                // taller than the buttons; size the
+                                // whole-row target to the wrapped
+                                // name so its lower lines select too.
+                                let name_width = (ui.available_width()
+                                    - 10.0
+                                    - crate::ui_polish::RIGHT_CHECKBOX_TARGET * 2.0
+                                    - ui.spacing().item_spacing.x * 3.0
+                                    - 8.0)
+                                    .max(40.0);
+                                let name_lines = (crate::ui_polish::text_width(ui, &pin.name)
+                                    / name_width)
+                                    .ceil()
+                                    .max(1.0);
+                                let row_height = (name_lines
+                                    * ui.text_style_height(&egui::TextStyle::Body)
+                                    + 8.0)
+                                    .max(crate::ui_polish::RIGHT_CHECKBOX_TARGET + 8.0);
+                                let row_rect = egui::Rect::from_min_size(
+                                    ui.cursor().min,
+                                    egui::vec2(ui.available_width().max(0.0), row_height),
+                                );
+                                let row_response = ui
+                                    .interact(
+                                        row_rect,
+                                        ui.id().with(("marker-row", index)),
+                                        egui::Sense::click(),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if row_response.clicked() {
+                                    self.pick = Some(Pick::Pin(index));
+                                    self.revealed_pin = Some(index);
+                                    self.inspect_entity = None;
+                                }
                                 let response = frame.show(ui, |ui| {
                                     ui.push_id(index, |ui| {
                                         ui.horizontal_top(|ui| {
@@ -142,7 +179,7 @@ impl Atlas {
                                             if crate::ui_polish::list_label(
                                                 ui,
                                                 (ui.available_width()
-                                                    - 22.0 * 2.0
+                                                    - crate::ui_polish::RIGHT_CHECKBOX_TARGET * 2.0
                                                     - ui.spacing().item_spacing.x * 2.0)
                                                     .max(40.0),
                                                 egui::RichText::new(&pin.name),
@@ -163,7 +200,10 @@ impl Atlas {
                                                     // in egui's bundled font and
                                                     // rendered as missing-glyph
                                                     // boxes.
-                                                    let size = egui::vec2(22.0, 22.0);
+                                                    let size = egui::vec2(
+                                                        crate::ui_polish::RIGHT_CHECKBOX_TARGET,
+                                                        crate::ui_polish::RIGHT_CHECKBOX_TARGET,
+                                                    );
                                                     let remove_button = ui
                                                         .add_sized(
                                                             size,
@@ -595,9 +635,9 @@ impl Atlas {
                                 if self.object_renders_enabled {
                                   crate::ui_polish::collapsing_header(ui, "Object Renders").show(ui, |ui| {
                                     ui.checkbox(&mut self.alien_bases,"Alien Bases");
-                                    if self.alien_bases {ui.checkbox(&mut self.alien_base_textures,"Alien base model textures");}
+                                    if self.alien_bases {ui.checkbox(&mut self.alien_base_textures,"Alien Base Textures");}
                                     ui.checkbox(&mut self.degasi_bases,"Degasi Bases");
-                                    if self.degasi_bases {ui.checkbox(&mut self.degasi_base_textures,"Degasi base model textures");}
+                                    if self.degasi_bases {ui.checkbox(&mut self.degasi_base_textures,"Degasi Base Textures");}
                                     if (self.alien_bases||self.degasi_bases)&&!storage::data_dir().join("base-models/index.json").is_file(){ui.weak("Import Alien and Degasi base models in Import data.");}
                                     if let Some(error)=&self.base_models.error {ui.weak(error);}
                                     if self.base_models.records().iter().any(|r| r.dataset=="base-models" && r.material_version<3) {ui.weak("Replace Alien and Degasi base models in Import data to refresh geometry and 2D projections.");}
@@ -628,7 +668,7 @@ impl Atlas {
                                     .changed();
                                 ui.add_enabled_ui(self.spawn, |ui| {
                                     let all_slots =
-                                        ui.checkbox(&mut self.all_slots, "Show all Object Slots");
+                                        ui.checkbox(&mut self.all_slots, "Show All Object Slots");
                                     if !self.spawn {
                                         all_slots.clone().on_disabled_hover_text(
                                             "Enable Display Object Slots first.",
@@ -715,7 +755,7 @@ impl Atlas {
                                 ui.checkbox(&mut self.save_vehicles, "Vehicles");
                                 ui.checkbox(&mut self.save_bases, "Base Parts");
                                 ui.checkbox(&mut self.save_storage, "Storage");
-                                ui.checkbox(&mut self.locators_across_layers, "Player / Vehicles Across Layers");
+                                ui.checkbox(&mut self.locators_across_layers, "Player and Vehicles Across Layers");
                                 ui.checkbox(&mut self.save_radiation, "Current Radiation Radius");
                                 ui.add_enabled_ui(self.save.is_some(), |ui| { let slots = ui.checkbox(&mut self.save_slots, "Show Saved Slot Locations"); if self.save.is_none() { slots.on_disabled_hover_text("Load a save in Saves first."); } });
                                 crate::ui_polish::collapsing_header(ui, "Loaded Slots").show(ui, |ui| {
@@ -727,17 +767,19 @@ impl Atlas {
                                             .map(|(key, value)| (key.clone(), value.clone())).collect();
                                         if rows.is_empty() { continue; }
                                         let color = Kind::ALL.iter().find(|kind|kind.label()==category).map(|kind|kind_color(*kind)).unwrap_or_else(||kind_color(Kind::Other));
-                                        let id = ui.make_persistent_id(("loaded_category", category));
-                                        let mut toggle = false;
-                                        let mut header = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
-                                            .show_header(ui, |ui| {
+                                        let mut header =
+                                            crate::ui_polish::CollapsingCustomHeader::new(
+                                                ui,
+                                                ("loaded_category", category),
+                                                false,
+                                            );
+                                        header.show_header(ui, |ui| {
                                                 let mut all = rows.keys().all(|key| self.selected_loaded_types.contains(key));
                                                 let (changed, clicked) = right_check(ui, category, &mut all, color, false, "Click name to expand or collapse; checkbox shows or hides all loaded types in this category");
-                                                toggle = clicked;
                                                 if changed { for key in rows.keys() { if all { self.selected_loaded_types.insert(key.clone()); } else { self.selected_loaded_types.remove(key); } } }
-                                            });
-                                        if toggle { header.toggle(); }
-                                        header.body(|ui| {
+                                                clicked
+                                        });
+                                        header.body(ui, |ui| {
                                             for (key, (name,count)) in &rows {
                                                 ui.push_id(key, |ui| {
                                                     let mut checked = self.selected_loaded_types.contains(key);
@@ -752,7 +794,7 @@ impl Atlas {
                                     }
                                 });
                                 if let Some(save) = &self.save { saves::coverage_ui(ui, save); }
-                                ui.weak("Loaded types start unchecked. Category controls above also apply.");
+
                             });
                             },
                         );
@@ -779,9 +821,9 @@ impl Atlas {
                         // and buttons line up.
                         ui.spacing_mut().item_spacing.x = crate::ui_polish::SPACE_SM;
                         let row_height = crate::ui_polish::row_height(ui);
-                        ui.label("Goto");
+                        ui.label("Go To");
                         let reserved = ui.painter().layout_no_wrap(
-                            "Goto".to_owned(),
+                            "Go To".to_owned(),
                             egui::TextStyle::Body.resolve(ui.style()),
                             egui::Color32::WHITE,
                         ).size().x

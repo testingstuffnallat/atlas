@@ -1678,7 +1678,7 @@ impl Tools {
                 }
                 let known = known(&self.selected);
                 let routes = data.blueprints.get(&self.selected);
-                ui.heading(data.blueprint_label(&self.selected));
+                crate::ui_polish::heading(ui, data.blueprint_label(&self.selected));
                 let source_labels = data.source_labels(&self.selected);
                 if !source_labels.is_empty() {
                     ui.weak(source_labels.join(" \u{2013} "));
@@ -1808,7 +1808,6 @@ impl Tools {
         ui.add_space(crate::ui_polish::SPACE_SM);
         ui.horizontal(|ui| {
             ui.strong("Fragment Models");
-            ui.weak("Drag a preview to rotate it.");
         });
         ui.separator();
         // Reload the fragment model index when the data root or the
@@ -1993,7 +1992,7 @@ impl Tools {
                             let mut items: Vec<_> = fuels.iter().collect();
                             items.sort_by(|a, b| b.1.total_cmp(a.1));
                             for (tech, energy) in items {
-                                let icon_size = crate::ui_polish::ICON_LG
+                                let icon_size = crate::ui_polish::ICON_SLOT
                                     * crate::ui_polish::list_entry_scale();
                                 let icon_path = data.item_icon(tech);
                                 let texture = icon_path.and_then(|path| {
@@ -2026,7 +2025,7 @@ impl Tools {
             ui.separator();
             ui.vertical(|ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Power use / s");
+                    ui.label("Power Use");
                     ui.add(
                         egui::DragValue::new(&mut self.load)
                             .range(0.0..=100000.)
@@ -2050,7 +2049,7 @@ impl Tools {
                     crate::ui_polish::empty_detail_state(ui, "Select a fuel.");
                     return;
                 };
-                ui.heading(data.display_name(&self.fuel));
+                crate::ui_polish::heading(ui, data.display_name(&self.fuel));
                 let required = self.load * self.hours * 3600.;
                 let items = fuel_required(self.load, self.hours, *energy).unwrap_or(0.);
                 let supply = items * energy;
@@ -2136,7 +2135,6 @@ impl Tools {
                     }
                 }
                 ui.add_space(crate::ui_polish::SPACE_SM);
-                ui.weak("Continuous demand; fuel use pauses when storage is full.");
             });
         });
     }
@@ -2738,9 +2736,9 @@ impl Tools {
 
         crate::ui_polish::bounded_list_scroll(ui, "power-load-planner", None, |ui| {
             crate::ui_polish::card(ui, |ui| {
-                ui.heading("Load Target");
+                crate::ui_polish::heading(ui, "Load Target");
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Power Use / s");
+                    ui.label("Power Use");
                     ui.add(
                         egui::DragValue::new(&mut self.planner_target)
                             .range(0.0..=100000.)
@@ -2788,7 +2786,7 @@ impl Tools {
             });
 
             crate::ui_polish::card(ui, |ui| {
-                ui.heading("Generators");
+                crate::ui_polish::heading(ui, "Generators");
                 planner_count_row(
                     ui,
                     "Solar Panels",
@@ -2870,7 +2868,7 @@ impl Tools {
             });
 
             crate::ui_polish::card(ui, |ui| {
-                ui.heading("Appliances");
+                crate::ui_polish::heading(ui, "Appliances");
                 let counts = [
                     &mut self.planner_filtration,
                     &mut self.planner_scanner_active,
@@ -2911,7 +2909,7 @@ impl Tools {
             });
 
             crate::ui_polish::card(ui, |ui| {
-                ui.heading("Units Needed");
+                crate::ui_polish::heading(ui, "Units Needed");
                 ui.horizontal_wrapped(|ui| {
                     crate::ui_polish::metric_card(
                         ui,
@@ -2936,7 +2934,7 @@ impl Tools {
             });
 
             crate::ui_polish::card(ui, |ui| {
-                ui.heading("Energy per Game Day");
+                crate::ui_polish::heading(ui, "Energy per Game Day");
                 let rows: Vec<(String, String)> = vec![
                     (
                         "Solar Panels".into(),
@@ -2976,7 +2974,7 @@ impl Tools {
             });
 
             crate::ui_polish::card(ui, |ui| {
-                ui.heading("Night Survival");
+                crate::ui_polish::heading(ui, "Night Survival");
                 match (&simulation, night, storage_total) {
                     (Some(result), Some(night_seconds), Some(capacity)) => {
                         let survives_night = result
@@ -3062,7 +3060,7 @@ impl Tools {
             });
 
             crate::ui_polish::card(ui, |ui| {
-                ui.heading("Fuel Accounting");
+                crate::ui_polish::heading(ui, "Fuel Accounting");
                 crate::ui_polish::button_group(ui, |ui| {
                     for (kind, label) in
                         [("bioreactor", "Bioreactor"), ("nuclear", "Nuclear Reactor")]
@@ -3206,7 +3204,7 @@ impl Tools {
                 ui.weak("Reactor slot count and item size are not imported, so this ranks energy per item. That is per slot only if one item fills one slot; use Fuel Items Loaded for a total.");
                 for (index, (tech, energy)) in ranking.iter().copied().enumerate() {
                     let icon_size =
-                        crate::ui_polish::ICON_LG * crate::ui_polish::list_entry_scale();
+                        crate::ui_polish::ICON_SLOT * crate::ui_polish::list_entry_scale();
                     let texture = data
                         .item_icon(tech)
                         .and_then(|path| self.icons.get(ui.ctx(), root, path, data.icons_revision));
@@ -3242,7 +3240,7 @@ impl Tools {
 
             if !unknowns.is_empty() {
                 crate::ui_polish::card(ui, |ui| {
-                    ui.heading("Unknowns");
+                    crate::ui_polish::heading(ui, "Unknowns");
                     for unknown in &unknowns {
                         ui.weak(unknown);
                     }
@@ -3684,7 +3682,7 @@ impl MapTools {
             }
             let remove_all = ui.add_enabled(
                 !self.scanners.is_empty(),
-                crate::ui_polish::danger_button("Remove all scanners\u{2026}"),
+                crate::ui_polish::danger_button("Remove Scanners\u{2026}"),
             );
             if self.scanners.is_empty() {
                 remove_all.on_disabled_hover_text("No scanners are placed.");
@@ -3694,12 +3692,12 @@ impl MapTools {
             if self.confirm_remove_scanners {
                 match crate::ui_polish::confirm_window(
                     ui.ctx(),
-                    "Remove all scanners?",
+                    "Remove Scanners?",
                     &format!(
                         "Remove all {} placed scanners? This cannot be undone.",
                         self.scanners.len()
                     ),
-                    "Remove all scanners",
+                    "Remove Scanners",
                 ) {
                     Some(true) => {
                         self.confirm_remove_scanners = false;

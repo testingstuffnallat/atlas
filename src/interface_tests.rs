@@ -180,7 +180,7 @@ fn settings_appearance_and_theme_come_first() {
     }
     // Theme is the first control inside Appearance, before its
     // checkboxes and sliders.
-    let theme = source[appearance..].find("ui.label(\"Theme\")").unwrap();
+    let theme = source[appearance..].find("theme_picker(").unwrap();
     let checkbox = source[appearance..]
         .find("\"Wrap List Entry Text\"")
         .unwrap();
@@ -803,7 +803,7 @@ fn real_ui_go_pin_placement_and_clear_selection() {
     let markers = text_position(&output, "Markers");
     click(&mut atlas, &ctx, markers);
     let output = frame(&mut atlas, &ctx, vec![]);
-    let place = text_position(&output, "Place marker on map");
+    let place = text_position(&output, "Place Marker");
     click(&mut atlas, &ctx, place);
     assert!(atlas.placing_pin);
     click(&mut atlas, &ctx, Pos2::new(700.0, 450.0));
@@ -1203,6 +1203,33 @@ fn ui_token_guardrail_and_no_horizontal_scrollbars() {
         }
         if file != "src/ui_polish.rs" && production.contains("Window::new") {
             failures.push(format!("{file}: raw Window::new, use dialog_window"));
+        }
+        if file != "src/ui_polish.rs" && production.contains("CollapsingState") {
+            failures.push(format!(
+                "{file}: raw CollapsingState, use CollapsingCustomHeader"
+            ));
+        }
+        for banned in ["LIGHT_YELLOW", "LIGHT_RED"] {
+            if production.contains(banned) {
+                failures.push(format!(
+                    "{file}: hard {banned}, use GOLD()/RED() theme colours"
+                ));
+            }
+        }
+        // `add_sized` centres a label in its slot, which drifted
+        // group-header titles off the shared x=18; labels are
+        // painted or allocated instead. Buttons, fields and
+        // spinners keep `add_sized`.
+        for (index, _) in production.match_indices("add_sized(") {
+            let window = &production[index..production.len().min(index + 160)];
+            if window.contains("Label::new") {
+                failures.push(format!("{file}: add_sized label, paint or allocate it"));
+            }
+        }
+        if production.contains("ui.heading(") {
+            failures.push(format!(
+                "{file}: raw ui.heading, use ui_polish::heading so long titles wrap"
+            ));
         }
         if EXEMPT.contains(&file.as_str()) {
             continue;

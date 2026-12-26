@@ -162,18 +162,18 @@ impl Saves {
             ui.label("Choose your save folder. Saves are read-only; refresh after saving in-game.");
             ui.add_enabled_ui(self.receiver.is_none() && self.picker.is_none(), |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    let reserved = crate::ui_polish::button_width(ui, "Choose save…")
-                        + crate::ui_polish::button_width(ui, "Load / Refresh")
+                    let reserved = crate::ui_polish::button_width(ui, "Choose Save…")
+                        + crate::ui_polish::button_width(ui, "Load and Refresh")
                         + crate::ui_polish::button_width(ui, "Unload")
                         + ui.spacing().item_spacing.x * 3.0;
                     crate::ui_polish::path_field(ui, &mut self.folder, reserved, None);
-                    if ui.button("Choose save…").clicked() {
+                    if ui.button("Choose Save…").clicked() {
                         self.picker = Some(crate::dialogs::spawn(
                             crate::dialogs::Kind::SaveFolder,
                             ctx.clone(),
                         ));
                     }
-                    let load = ui.add_enabled(!self.folder.trim().is_empty(), egui::Button::new("Load / Refresh")); if self.folder.trim().is_empty() { load.on_disabled_hover_text("Choose a save folder first."); } else if load.clicked() { self.read(ctx); }
+                    let load = ui.add_enabled(!self.folder.trim().is_empty(), egui::Button::new("Load and Refresh")); if self.folder.trim().is_empty() { load.on_disabled_hover_text("Choose a save folder first."); } else if load.clicked() { self.read(ctx); }
                     if ui.button("Unload").clicked() { self.snapshot = None; self.loaded = None; self.error = None; }
                 });
             });

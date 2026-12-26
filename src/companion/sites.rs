@@ -768,7 +768,6 @@ impl Dashboard {
                 self.save_sites();
             }
             if self.wanted_materials.is_empty() {
-                ui.weak("Tick Wanted beside a material to score and filter by it.");
             } else {
                 ui.weak(format!(
                     "{} wanted material{}",
@@ -792,7 +791,6 @@ impl Dashboard {
             if self.sites.is_empty() {
                 card(ui, |ui| {
                     ui.strong("Compare up to four locations");
-                    ui.weak("Choose sites on the map or use coordinates.");
                 });
             }
             return;
@@ -823,11 +821,11 @@ impl Dashboard {
                                 .unwrap_or_else(|| "–".into())
                         ));
                         ui.label(format!(
-                            "Nearest vent / geyser: {}",
+                            "Nearest Vent, Geyser: {}",
                             amount(result.nearest_heat.map(|v| v as f64), " m")
                         ));
                         ui.label(format!(
-                            "Nearest wreck / base: {}",
+                            "Nearest Wreck, Base: {}",
                             amount(result.nearest_wreck.map(|v| v as f64), " m")
                         ));
                         if result.travel.is_some() {
@@ -967,7 +965,7 @@ impl Dashboard {
                                 "Loose Materials",
                                 "Outcrops",
                                 "Fauna",
-                                "Wrecks / Bases",
+                                "Wrecks, Bases",
                             ]
                             .iter()
                             .zip(result.groups)
@@ -1089,7 +1087,7 @@ fn radar(ui: &mut egui::Ui, counts: [f64; 4], maxima: [f64; 4]) {
     let (r, _) = ui.allocate_exact_size(egui::vec2(size, size + 35.), egui::Sense::hover());
     let center = r.center() - egui::vec2(0., 12.);
     let radius = size * 0.31;
-    let names = ["Loose Materials", "Outcrops", "Fauna", "Wrecks / Bases"];
+    let names = ["Loose Materials", "Outcrops", "Fauna", "Wrecks, Bases"];
     let mut points = vec![];
     for (i, n) in counts.iter().enumerate() {
         let angle = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::FRAC_PI_2;

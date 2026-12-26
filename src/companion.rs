@@ -50,7 +50,7 @@ impl View {
             Self::Timeline => "Progression",
             Self::Resources => "Renewables",
             Self::SaveBases => "Saved Bases",
-            Self::Sharing => "Base sharing",
+            Self::Sharing => "Base Sharing",
             Self::Blueprints => "Blueprints",
             Self::Fuel => "Power Generation",
         }
@@ -230,17 +230,51 @@ impl Dashboard {
         self.status = Some(message);
     }
     pub fn sidebar(&mut self, ctx: &egui::Context) {
-        // Fixed width: `exact_width` clamps any panel width stored by
-        // older builds, so a previously dragged width is ignored
-        // rather than restored. The groups are plain collapsing
-        // headers (as in Events), not height-resizable sections with
-        // their own nested scrollbars and drag dividers; any stored
-        // section heights are simply unread.
+        // Resizable, auto-fitting until dragged: the default width
+        // is measured from the longest entry at the current text
+        // size, so entries fit on one line without a fixed panel
+        // wider than they need. The groups are plain collapsing
+        // headers (as in Events), not height-resizable sections.
+        let font = ctx.style().text_styles[&egui::TextStyle::Body].clone();
+        let longest = [
+            View::Food,
+            View::Garden,
+            View::Sites,
+            View::Blueprints,
+            View::Fuel,
+            View::Completion,
+            View::Timeline,
+            View::Resources,
+            View::SaveBases,
+            View::Sharing,
+        ]
+        .iter()
+        .map(|view| {
+            ctx.fonts_mut(|fonts| {
+                fonts
+                    .layout_no_wrap(view.title().to_owned(), font.clone(), Color32::WHITE)
+                    .size()
+                    .x
+            })
+        })
+        .fold(0.0_f32, f32::max);
+        let auto_fit = crate::ui_polish::COLLAPSING_INDENT
+            + longest
+            + ctx.style().spacing.button_padding.x * 2.0
+            + crate::ui_polish::SPACE_LG
+            + crate::ui_polish::SCROLLBAR_INSET;
+        let window = crate::ui_polish::window_width(ctx);
         egui::SidePanel::left("planning_navigation")
-            .exact_width(
-                crate::ui_polish::NAV_SIDEBAR_WIDTH.min(crate::ui_polish::window_width(ctx) * 0.34),
+            .default_width(
+                auto_fit
+                    .clamp(
+                        crate::ui_polish::NAV_SIDEBAR.min,
+                        crate::ui_polish::NAV_SIDEBAR.max,
+                    )
+                    .min(window * 0.34),
             )
-            .resizable(false)
+            .width_range(crate::ui_polish::NAV_SIDEBAR.responsive_range(window, 0.34))
+            .resizable(true)
             .show(ctx, |ui| {
                 crate::ui_polish::sidebar_scroll_pill(ui, "planning-navigation", false, |ui| {
                     for (title, id, views) in [
@@ -387,7 +421,7 @@ impl Dashboard {
     ) {
         card(ui, |ui| {
             ui.label(text);
-            if ui.button("Import data…").clicked() {
+            if ui.button("Import Data").clicked() {
                 *action = Some(Action::Import(section));
             }
         });
@@ -555,7 +589,6 @@ impl Dashboard {
             }
         });
         if counts.is_some() {
-            ui.weak("World counts are fixed placements from imported map data; spawn slots are not counted.");
         } else {
             ui.weak("Import map data to see world counts.");
         }
@@ -920,9 +953,7 @@ impl Dashboard {
                     });
                 }
                 if ui
-                    .add(crate::ui_polish::danger_button(
-                        "Replace current plan\u{2026}",
-                    ))
+                    .add(crate::ui_polish::danger_button("Replace Plan\u{2026}"))
                     .clicked()
                 {
                     self.confirm_replace_base = true;

@@ -1209,36 +1209,79 @@ impl DistributionApp {
         }
         selected
     }
+    fn map_toolbar_left(
+        &mut self,
+        ui: &mut egui::Ui,
+        selected: &mut Option<String>,
+        manage_save: &mut bool,
+    ) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = crate::ui_polish::MAP_TOOLBAR_SPACING;
+            ui.add_space(crate::ui_polish::SPACE_XS);
+            *selected = Some(self.profile_toolbar_contents(ui));
+            if self.saves.snapshot.is_some() {
+                ui.separator();
+                *manage_save = self.saves.map_toolbar_contents(ui);
+            }
+            if let Some(atlas) = &mut self.atlas
+                && atlas.placing_site
+            {
+                ui.colored_label(crate::ui_polish::GOLD(), "Choose a base site on the map");
+                if ui.button("Cancel").clicked() {
+                    atlas.placing_site = false;
+                }
+            }
+        });
+    }
     /// One toolbar row for the map screens: map-import selector and
     /// save snapshot controls together instead of stacked bars.
     pub(crate) fn map_toolbar(&mut self, ctx: &egui::Context) {
         let mut selected = None;
         let mut manage_save = false;
         egui::TopBottomPanel::top("map_toolbar").show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(10., 7.);
-                ui.add_space(crate::ui_polish::SPACE_XS);
-                selected = Some(self.profile_toolbar_contents(ui));
-                if self.saves.snapshot.is_some() {
-                    ui.separator();
-                    manage_save = self.saves.map_toolbar_contents(ui);
-                }
-                if let Some(atlas) = &mut self.atlas {
-                    if atlas.placing_site {
-                        ui.colored_label(crate::ui_polish::GOLD(), "Choose a base site on the map");
-                        if ui.button("Cancel").clicked() {
-                            atlas.placing_site = false;
-                        }
+            ui.spacing_mut().item_spacing = crate::ui_polish::MAP_TOOLBAR_SPACING;
+            // Display/Information toggles are pinned to the right
+            // edge at every width: beside the import controls when
+            // they fit, on their own right-aligned row when the
+            // window is narrow, never stranded mid-toolbar by the
+            // wrapped layout. Fit Map lives in the shared bottom
+            // bar of both map views instead.
+            let toggles_width = crate::ui_polish::button_width(ui, "Display Panel")
+                + crate::ui_polish::button_width(ui, "Information Panel")
+                + crate::ui_polish::MAP_TOOLBAR_SPACING.x;
+            let available = ui.available_width();
+            let side_by_side = self.atlas.is_none() || available >= toggles_width + 420.0;
+            let left_width = if side_by_side && self.atlas.is_some() {
+                (available - toggles_width - crate::ui_polish::MAP_TOOLBAR_SPACING.x).max(0.0)
+            } else {
+                available
+            };
+            if side_by_side {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing = crate::ui_polish::MAP_TOOLBAR_SPACING;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(left_width, ui.available_height()),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            self.map_toolbar_left(ui, &mut selected, &mut manage_save);
+                        },
+                    );
+                    if let Some(atlas) = &mut self.atlas {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.toggle_value(&mut atlas.right_open, "Information Panel");
+                            ui.toggle_value(&mut atlas.left_open, "Display Panel");
+                        });
                     }
-                    // Panel toggles pinned to the right of the second
-                    // toolbar. Fit Map lives in the shared bottom bar
-                    // of both map views instead.
+                });
+            } else {
+                self.map_toolbar_left(ui, &mut selected, &mut manage_save);
+                if let Some(atlas) = &mut self.atlas {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.toggle_value(&mut atlas.right_open, "Information Panel");
                         ui.toggle_value(&mut atlas.left_open, "Display Panel");
                     });
                 }
-            });
+            }
         });
         if manage_save {
             self.screen = AppScreen::Saves;
@@ -1381,36 +1424,14 @@ impl DistributionApp {
                     true,
                     sections_open,
                     |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("Theme");
-                            let mut changed = false;
-                            egui::ComboBox::from_id_salt("theme-name")
-                                .selected_text(self.theme_name.label())
-                                .show_ui(ui, |ui| {
-                                    for theme in crate::ui_polish::ThemeName::ALL {
-                                        changed |= ui
-                                            .selectable_value(
-                                                &mut self.theme_name,
-                                                theme,
-                                                theme.label(),
-                                            )
-                                            .changed();
-                                    }
-                                });
-                            changed |= crate::ui_polish::button_group(ui, |ui| {
-                                let dark = ui
-                                    .selectable_value(&mut self.theme_dark, true, "Dark")
-                                    .changed();
-                                let light = ui
-                                    .selectable_value(&mut self.theme_dark, false, "Light")
-                                    .changed();
-                                dark || light
-                            });
-                            if changed {
-                                apply_theme(ctx, self.text_size, self.theme_name, self.theme_dark);
-                                self.save_preferences();
-                            }
-                        });
+                        if crate::ui_polish::theme_picker(
+                            ui,
+                            &mut self.theme_name,
+                            &mut self.theme_dark,
+                        ) {
+                            apply_theme(ctx, self.text_size, self.theme_name, self.theme_dark);
+                            self.save_preferences();
+                        }
                         if ui.checkbox(&mut self.wrap_list_entries, "Wrap List Entry Text").on_hover_text("Wrap long list entries onto more lines instead of truncating them. Taller entries help; see List Entry Size.").changed() {
                             crate::ui_polish::set_list_entry_options(self.wrap_list_entries, self.list_entry_scale);
                             self.save_preferences();
@@ -1450,43 +1471,6 @@ impl DistributionApp {
                         }
                     },
                 );
-                if self.unfinished.mcp {
-                crate::ui_polish::collapsing_section_state(
-                    ui,
-                    "settings-mcp",
-                    "AI Control (MCP)",
-                    false,
-                    sections_open,
-                    |ui| {
-                        let mut changed = ui
-                            .checkbox(&mut self.ai_control.enabled, "Enable local AI control")
-                            .changed();
-                        let allow = ui.add_enabled(
-                            self.ai_control.enabled,
-                            egui::Checkbox::new(
-                                &mut self.ai_control.allow_changes,
-                                "Allow changes to plans, markers, settings and imports",
-                            ),
-                        );
-                        if !self.ai_control.enabled {
-                            allow
-                                .clone()
-                                .on_disabled_hover_text("Enable local AI control first.");
-                        }
-                        changed |= allow.changed();
-                        if changed {
-                            self.ai_control.save();
-                        }
-                        ui.label(&self.ai_control_status);
-                        ui.weak("MCP connects to this window only. Start the MCP client with the Atlas executable and --mcp. Disabling AI control disconnects clients.");
-                        if ui.button("Copy MCP client configuration").clicked()
-                            && let Ok(exe) = std::env::current_exe()
-                        {
-                            ui.ctx().copy_text(serde_json::json!({"mcpServers":{"atlas":{"command":exe,"args":["--mcp"],"env":{"ATLAS_HOME":setup::app_dir()}}}}).to_string());
-                        }
-                    },
-                );
-                }
                 crate::ui_polish::collapsing_section_state(
                     ui,
                     "settings-storage",
@@ -1507,7 +1491,7 @@ impl DistributionApp {
                         ui.checkbox(&mut self.display.tech_name, "Show Internal Name");
                         ui.checkbox(&mut self.display.tech_id, "Show Internal ID");
                         ui.checkbox(&mut self.display.prefab_info, "Show Prefab Information");
-                        ui.checkbox(&mut self.display.file_paths, "Show object file paths");
+                        ui.checkbox(&mut self.display.file_paths, "Show Object File Paths");
                     },
                 );
                 crate::ui_polish::collapsing_section_state(
@@ -1595,6 +1579,48 @@ impl DistributionApp {
                         }
                     },
                 );
+                // MCP settings sit in one stable place, directly
+                // after Unfinished where their toggle lives, and
+                // only while that toggle is on. Enabling them does
+                // not insert a section near the top and shift
+                // every section below it.
+                if self.unfinished.mcp {
+                crate::ui_polish::collapsing_section_state(
+                    ui,
+                    "settings-mcp",
+                    "AI Control (MCP)",
+                    false,
+                    sections_open,
+                    |ui| {
+                        let mut changed = ui
+                            .checkbox(&mut self.ai_control.enabled, "Enable Local AI Control")
+                            .changed();
+                        let allow = ui.add_enabled(
+                            self.ai_control.enabled,
+                            egui::Checkbox::new(
+                                &mut self.ai_control.allow_changes,
+                                "Allow Changes to Plans, Markers, Settings and Imports",
+                            ),
+                        );
+                        if !self.ai_control.enabled {
+                            allow
+                                .clone()
+                                .on_disabled_hover_text("Enable local AI control first.");
+                        }
+                        changed |= allow.changed();
+                        if changed {
+                            self.ai_control.save();
+                        }
+                        ui.label(&self.ai_control_status);
+                        ui.weak("MCP connects to this window only. Start the MCP client with the Atlas executable and --mcp. Disabling AI control disconnects clients.");
+                        if ui.button("Copy MCP Configuration").clicked()
+                            && let Ok(exe) = std::env::current_exe()
+                        {
+                            ui.ctx().copy_text(serde_json::json!({"mcpServers":{"atlas":{"command":exe,"args":["--mcp"],"env":{"ATLAS_HOME":setup::app_dir()}}}}).to_string());
+                        }
+                    },
+                );
+                }
                 crate::ui_polish::collapsing_section_state(
                     ui,
                     "settings-debug",
@@ -1656,7 +1682,7 @@ impl DistributionApp {
                         }
                         if self.debug.small_export_sections {
                             ui.colored_label(
-                                egui::Color32::LIGHT_YELLOW,
+                                crate::ui_polish::GOLD(),
                                 "Smaller sections update the preview sooner, but overlapping terrain meshes are rendered more often, so total export time can increase.",
                             );
                         }
@@ -2459,13 +2485,13 @@ impl eframe::App for DistributionApp {
                                 ui.label("Loading map data…");
                             });
                         } else if self.map_restart && self.map_error.is_none() {
-                            ui.heading("Map data imported");
+                            crate::ui_polish::heading(ui, "Map data imported");
                             ui.label("Restart Atlas to open the updated map.");
                             if ui.button("Restart Atlas").clicked() {
                                 self.restart(ctx);
                             }
                         } else {
-                            ui.heading("Map data is unavailable");
+                            crate::ui_polish::heading(ui, "Map data is unavailable");
                             if let Some(error) = &self.map_error {
                                 ui.label(error);
                             }
@@ -2715,11 +2741,15 @@ pub(crate) fn apply_atlas_theme(ctx: &egui::Context, text_size: f32) {
         style.spacing.item_spacing = crate::ui_polish::ITEM_SPACING;
         style.spacing.slider_width = crate::ui_polish::SLIDER_WIDTH;
         style.spacing.combo_width = crate::ui_polish::COMBO_WIDTH;
-        // Match egui tree/detail collapsing headers to the shared
-        // Atlas category header: same indent, and icon_width whose
-        // 0.75 painted triangle equals COLLAPSING_TRIANGLE_SIZE.
+        // Collapsing triangles paint their own fixed slot and do
+        // not read icon_width; indent matches that slot so native
+        // indented bodies line up. icon_width sizes checkboxes
+        // only: box max(18, text), tick 57% of the box, 6pt gap.
         style.spacing.indent = crate::ui_polish::COLLAPSING_INDENT;
-        style.spacing.icon_width = crate::ui_polish::COLLAPSING_TRIANGLE_SIZE / 0.75;
+        style.spacing.icon_width = crate::ui_polish::checkbox_box_size(text_size);
+        style.spacing.icon_width_inner =
+            style.spacing.icon_width * crate::ui_polish::CHECKBOX_TICK_FRACTION;
+        style.spacing.icon_spacing = crate::ui_polish::CHECKBOX_SPACING;
         for (kind, points) in [
             (egui::TextStyle::Body, text_size),
             (egui::TextStyle::Button, text_size),

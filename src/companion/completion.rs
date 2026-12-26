@@ -127,7 +127,7 @@ impl Dashboard {
                                 v.iter()
                                     .filter_map(Value::as_str)
                                     .collect::<Vec<_>>()
-                                    .join(" › ")
+                                    .join(": ")
                             })
                             .filter(|category| !category.is_empty())
                             .unwrap_or_else(|| "Other".into()),
@@ -303,8 +303,7 @@ impl Dashboard {
             if group == "Data Boxes" {
                 ui.weak("Visited checkmarks sync with the Map; an unlocked blueprint does not prove a particular box was opened.");
             } else if group == "PDAs" {
-                ui.weak("Visited checkmarks sync with the Map.");
-            }
+                            }
         });
         self.search(ui, "Search progress…");
         let query = crate::ui_polish::normalised_query(&self.search);

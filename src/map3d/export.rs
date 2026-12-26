@@ -1582,7 +1582,7 @@ impl Viewer {
         let mut close = false;
         let mut start = None;
         let render_ui = |ui: &mut egui::Ui| {
-            ui.heading("Export Map PNG");
+            crate::ui_polish::heading(ui, "Export Map PNG");
             match &mut state {
                 ExportState::Destination(path) => {
                     ui.label("Save PNG To");
@@ -1782,14 +1782,14 @@ impl Viewer {
                     ));
                     if side > MAX_EXPORT_SIDE as f64 {
                         ui.colored_label(
-                            egui::Color32::LIGHT_RED,
+                            crate::ui_polish::RED(),
                             format!(
                                 "Exceeds the supported {MAX_EXPORT_SIDE} × {MAX_EXPORT_SIDE} export size. Choose a smaller scale or coarser map."
                             ),
                         );
                     } else if let Some(warning) = scale_warning(self.export_options.sampling_scale)
                     {
-                        ui.colored_label(egui::Color32::LIGHT_YELLOW, warning);
+                        ui.colored_label(crate::ui_polish::GOLD(), warning);
                         if side > LARGE_EXPORT_SIDE as f64 {
                             ui.checkbox(
                                 &mut self.export_options.large_acknowledged,
@@ -1798,7 +1798,7 @@ impl Viewer {
                         }
                     } else if side > LARGE_EXPORT_SIDE as f64 {
                         ui.colored_label(
-                            egui::Color32::LIGHT_YELLOW,
+                            crate::ui_polish::GOLD(),
                             "Very large export: raw pixels exceed a gigabyte and rendering plus PNG encoding can take hours, with a potentially multi-gigabyte file.",
                         );
                         ui.checkbox(

@@ -226,7 +226,7 @@ impl Names {
         }
         let names: std::collections::BTreeSet<_> =
             entities.map(|e| self.label(e.borrow())).collect();
-        let mut name = names.into_iter().collect::<Vec<_>>().join(" / ");
+        let mut name = names.into_iter().collect::<Vec<_>>().join(", ");
         if let Some((_, variant)) = regular.split_once(" · Variant ") {
             name.push_str(&format!(", Variant {variant}"));
         }

@@ -310,7 +310,7 @@ impl Planner {
         }
         // Always allocate the slot, even without a usable icon, so
         // row text does not shift between pieces.
-        let size = egui::vec2(crate::ui_polish::ICON_SM, crate::ui_polish::ICON_SM);
+        let size = egui::vec2(crate::ui_polish::ICON_SLOT, crate::ui_polish::ICON_SLOT);
         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
         let path = Path::new(&piece.icon);
         if !piece.icon.is_empty()
@@ -355,7 +355,7 @@ impl Planner {
         // catalogue/interior rows carry icon + two text lines already.
         // The whole row selects, not just the name; the interior
         // Add button inside keeps its own click.
-        let estimated_height = crate::ui_polish::ICON_SM
+        let estimated_height = crate::ui_polish::ICON_SLOT
             + crate::ui_polish::SPACE_XS * 2.0
             + if interior {
                 ui.spacing().interact_size.y + ui.spacing().item_spacing.y
@@ -781,7 +781,7 @@ impl Planner {
         ui.add_space(crate::ui_polish::SPACE_XS);
         let remove_all = ui.add_enabled(
             !self.plan.placements.is_empty(),
-            crate::ui_polish::danger_button("Remove all\u{2026}"),
+            crate::ui_polish::danger_button("Remove All\u{2026}"),
         );
         if self.plan.placements.is_empty() {
             remove_all.on_disabled_hover_text("The plan is already empty.");
@@ -794,7 +794,7 @@ impl Planner {
             let pieces = self.plan.placements.len() + self.plan.attachments.len();
             match crate::ui_polish::confirm_window(
                 ui.ctx(),
-                "Remove all pieces?",
+                "Remove All Pieces?",
                 &format!(
                     "Remove all {pieces} pieces from the current plan? You can undo this with Ctrl/Cmd+Z."
                 ),
@@ -829,79 +829,79 @@ impl Planner {
                 .flat_map(|id| self.descendants(*id))
                 .collect();
             let selected = !ids.is_empty() && ids.iter().all(|id| self.selected_ids.contains(id));
-            egui::collapsing_header::CollapsingState::load_with_default_open(
-                ui.ctx(),
-                ui.make_persistent_id(("planned-base", base_id)),
-                true,
-            )
-            .show_header(ui, |ui| {
-                let icon = crate::ui_polish::row_height(ui).max(28.);
-                let reserved = icon
-                    + crate::ui_polish::small_button_width(ui, "Save")
-                    + crate::ui_polish::small_button_width(ui, "Remove")
-                    + ui.spacing().item_spacing.x * 3.0;
-                if crate::ui_polish::selectable_row_sized(
-                    ui,
-                    selected,
-                    &name,
-                    &name,
-                    (ui.available_width() - reserved).max(45.),
-                    None,
-                )
-                .clicked()
-                {
-                    self.selected_piece = None;
-                    self.inspect = true;
-                    self.toggle_list_components(
-                        ids.clone(),
-                        ui.input(|i| i.modifiers.shift),
-                        members.first().copied(),
-                    );
-                }
-                let response = ui.add_sized([icon, icon], egui::Button::new(""));
-                let center = response.rect.center();
-                let stroke = egui::Stroke::new(1.4_f32, ui.visuals().text_color());
-                let half = icon * 0.3;
-                ui.painter().line_segment(
-                    [
-                        center + egui::vec2(0., -half),
-                        center + egui::vec2(0., half),
-                    ],
-                    stroke,
-                );
-                for y in [-half, half] {
+            let mut base_header =
+                crate::ui_polish::CollapsingCustomHeader::new(ui, ("planned-base", base_id), true);
+            base_header.show_header(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    let icon = crate::ui_polish::row_height(ui).max(28.);
+                    let reserved = icon
+                        + crate::ui_polish::small_button_width(ui, "Save")
+                        + crate::ui_polish::small_button_width(ui, "Remove")
+                        + ui.spacing().item_spacing.x * 3.0;
+                    if crate::ui_polish::selectable_row_sized(
+                        ui,
+                        selected,
+                        &name,
+                        &name,
+                        (ui.available_width() - reserved).max(45.),
+                        None,
+                    )
+                    .clicked()
+                    {
+                        self.selected_piece = None;
+                        self.inspect = true;
+                        self.toggle_list_components(
+                            ids.clone(),
+                            ui.input(|i| i.modifiers.shift),
+                            members.first().copied(),
+                        );
+                    }
+                    let response = ui.add_sized([icon, icon], egui::Button::new(""));
+                    let center = response.rect.center();
+                    let stroke = egui::Stroke::new(1.4_f32, ui.visuals().text_color());
+                    let half = icon * 0.3;
                     ui.painter().line_segment(
                         [
-                            center + egui::vec2(-half / 2., y),
-                            center + egui::vec2(half / 2., y),
+                            center + egui::vec2(0., -half),
+                            center + egui::vec2(0., half),
                         ],
                         stroke,
                     );
-                }
-                if response.clicked() {
-                    self.renaming_base = Some((base_id, name.clone()));
-                }
-                response.on_hover_text("Rename Base");
-                if ui
-                    .add_sized(
-                        [
-                            crate::ui_polish::small_button_width(ui, "Save"),
-                            crate::ui_polish::row_height(ui),
-                        ],
-                        egui::Button::new("Save")
-                            .small()
-                            .wrap_mode(egui::TextWrapMode::Extend),
-                    )
-                    .clicked()
-                {
-                    let snapshot = self.snapshot(Some(&members));
-                    self.library.begin_save(name.clone(), snapshot);
-                }
-                if remove_button(ui) {
-                    remove.extend(ids.clone());
-                }
-            })
-            .body(|ui| {
+                    for y in [-half, half] {
+                        ui.painter().line_segment(
+                            [
+                                center + egui::vec2(-half / 2., y),
+                                center + egui::vec2(half / 2., y),
+                            ],
+                            stroke,
+                        );
+                    }
+                    if response.clicked() {
+                        self.renaming_base = Some((base_id, name.clone()));
+                    }
+                    response.on_hover_text("Rename Base");
+                    if ui
+                        .add_sized(
+                            [
+                                crate::ui_polish::small_button_width(ui, "Save"),
+                                crate::ui_polish::row_height(ui),
+                            ],
+                            egui::Button::new("Save")
+                                .small()
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                        )
+                        .clicked()
+                    {
+                        let snapshot = self.snapshot(Some(&members));
+                        self.library.begin_save(name.clone(), snapshot);
+                    }
+                    if remove_button(ui) {
+                        remove.extend(ids.clone());
+                    }
+                });
+                false
+            });
+            base_header.body(ui, |ui| {
                 for id in members {
                     let Some(placement) = self.plan.placements.iter().find(|p| p.id == id).cloned()
                     else {
@@ -920,38 +920,41 @@ impl Planner {
                         .map(|a| (a.id, a.tech.clone()))
                         .collect();
                     let ids = self.descendants(id);
-                    egui::collapsing_header::CollapsingState::load_with_default_open(
-                        ui.ctx(),
-                        ui.make_persistent_id(("planned-piece", id)),
+                    let mut piece_header = crate::ui_polish::CollapsingCustomHeader::new(
+                        ui,
+                        ("planned-piece", id),
                         false,
-                    )
-                    .show_header(ui, |ui| {
-                        if crate::ui_polish::selectable_row_sized(
-                            ui,
-                            self.selected_ids.contains(&id),
-                            &name,
-                            &name,
-                            (ui.available_width()
-                                - crate::ui_polish::small_button_width(ui, "Remove")
-                                - ui.spacing().item_spacing.x)
-                                .max(40.),
-                            None,
-                        )
-                        .clicked()
-                        {
-                            self.selected_piece = None;
-                            self.inspect = true;
-                            self.toggle_list_components(
-                                ids.clone(),
-                                ui.input(|i| i.modifiers.shift),
-                                Some(id),
-                            );
-                        }
-                        if remove_button(ui) {
-                            remove.extend(ids.clone());
-                        }
-                    })
-                    .body(|ui| {
+                    );
+                    piece_header.show_header(ui, |ui| {
+                        ui.horizontal_top(|ui| {
+                            if crate::ui_polish::selectable_row_sized(
+                                ui,
+                                self.selected_ids.contains(&id),
+                                &name,
+                                &name,
+                                (ui.available_width()
+                                    - crate::ui_polish::small_button_width(ui, "Remove")
+                                    - ui.spacing().item_spacing.x)
+                                    .max(40.),
+                                None,
+                            )
+                            .clicked()
+                            {
+                                self.selected_piece = None;
+                                self.inspect = true;
+                                self.toggle_list_components(
+                                    ids.clone(),
+                                    ui.input(|i| i.modifiers.shift),
+                                    Some(id),
+                                );
+                            }
+                            if remove_button(ui) {
+                                remove.extend(ids.clone());
+                            }
+                        });
+                        false
+                    });
+                    piece_header.body(ui, |ui| {
                         for (child, tech) in children {
                             let name = rules::find_piece(&self.data.pieces, &tech)
                                 .map(|p| p.display_label())
@@ -1169,27 +1172,24 @@ impl Planner {
             self.material_check(ui, calculation, plan, &node.id, remaining, node.quantity);
             return;
         }
-        let state = egui::collapsing_header::CollapsingState::load_with_default_open(
-            ui.ctx(),
-            ui.make_persistent_id(("base-material", path)),
-            true,
-        );
-        state
-            .show_header(ui, |ui| {
-                self.material_check(ui, calculation, plan, &node.id, remaining, node.quantity)
-            })
-            .body(|ui| {
-                for (i, child) in node.children.iter().enumerate() {
-                    self.material_tree(
-                        ui,
-                        calculation,
-                        plan,
-                        child,
-                        &format!("{path}/{i}"),
-                        covered,
-                    );
-                }
-            });
+        let mut header =
+            crate::ui_polish::CollapsingCustomHeader::new(ui, ("base-material", path), true);
+        header.show_header(ui, |ui| {
+            self.material_check(ui, calculation, plan, &node.id, remaining, node.quantity);
+            false
+        });
+        header.body(ui, |ui| {
+            for (i, child) in node.children.iter().enumerate() {
+                self.material_tree(
+                    ui,
+                    calculation,
+                    plan,
+                    child,
+                    &format!("{path}/{i}"),
+                    covered,
+                );
+            }
+        });
     }
     fn interior_panel(&mut self, ui: &mut egui::Ui) {
         let Some(parent) = self
@@ -2103,10 +2103,11 @@ impl Planner {
                     ui.weak(format!("{:.1} m", self.level as f32 * rules::CELL_SIZE[1]));
                 });
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Rotate").clicked() {
+                    // Rotation value outside the button: [Rotate] 90º
+                    if ui.button("[Rotate]").clicked() {
                         self.rotate_selection();
                     }
-                    ui.label(format!("{}°", self.yaw as u16 * 90));
+                    ui.label(format!("{}º", self.yaw as u16 * 90));
                 });
                 if ui.button("Deselect Catalogue Piece").clicked() {
                     self.selected_piece = None;
@@ -2121,7 +2122,7 @@ impl Planner {
                 } else if remove_selected.clicked() {
                     self.remove_selected();
                 }
-                import = ui.button("Manage planner data…").clicked();
+                import = ui.button("Manage Data").clicked();
             },
         );
         self.saved_plans_panel(ui);
@@ -2235,7 +2236,7 @@ impl Planner {
         }
         if self.error.is_some() {
             let mut import = false;
-            egui::CentralPanel::default().show(ctx,|ui|{crate::ui_polish::page_header(ui,"Base Planning");ui.label("Import Habitat Builder pieces, models and building rules from your installed game.");import=ui.button("Import base planning data…").clicked();if self.root.join("base-planner.json").exists(){ui.weak(self.error.as_deref().unwrap_or_default());}});
+            egui::CentralPanel::default().show(ctx,|ui|{crate::ui_polish::page_header(ui,"Base Planning");ui.label("Import Habitat Builder pieces, models and building rules from your installed game.");import=ui.button("Import Base Data").clicked();if self.root.join("base-planner.json").exists(){ui.weak(self.error.as_deref().unwrap_or_default());}});
             return import;
         }
         let import = self.sidebars(ctx);

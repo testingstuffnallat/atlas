@@ -335,33 +335,53 @@ impl Manager {
         // the tab empty. Here the row spans the full available
         // width: measured buttons pinned to the right edge, and the
         // remaining width split between label and status so both fit
-        // on one line at a typical window width (truncating with
-        // hover recovery only when the window is genuinely narrow).
-        // Widths derive from the available width alone, so every row
-        // in a section lines up.
-        let gap = 16.0;
-        let import_width = crate::ui_polish::button_width(ui, "Replace…");
+        // on one line at a typical window width. Below the width
+        // where label, status and both buttons can share a line,
+        // the row stacks: label, status, then buttons. Widths
+        // derive from the available width alone, so every row in a
+        // section lines up.
+        let gap = crate::ui_polish::SPACE_LG;
+        // A failed or missing section offers "Import", never
+        // "Replace": it must not look available. Ellipsis is only
+        // for the Delete confirmation dialog.
+        let import_label = if count == 0 || failed {
+            "Import"
+        } else {
+            "Replace"
+        };
+        let import_width = crate::ui_polish::button_width(ui, "Replace");
         let delete_width = crate::ui_polish::button_width(ui, "Delete…");
-        let text_width =
-            (ui.available_width() - import_width - delete_width - gap * 3.0).max(200.0);
-        let label_width = (text_width * 0.55)
-            .clamp(140.0, 560.0)
-            .min((text_width - 120.0).max(80.0));
-        let status_width = text_width - label_width;
+        let available = ui.available_width();
+        let stacked = available < import_width + delete_width + gap * 3.0 + 320.0;
+        let text_width = (available - import_width - delete_width - gap * 3.0).max(0.0);
+        let label_width = if stacked {
+            available
+        } else {
+            (text_width * 0.55)
+                .clamp(140.0, 560.0)
+                .min((text_width - 120.0).max(80.0))
+        };
+        let status_width = if stacked {
+            available
+        } else {
+            text_width - label_width
+        };
         let row_height = crate::ui_polish::row_height(ui);
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            let display = crate::identifiers::id_label(label, key);
+        let display = crate::identifiers::id_label(label, key);
+        let status_text = egui::RichText::new(&status);
+        let status_text = if failed {
+            status_text.color(crate::ui_polish::RED())
+        } else {
+            status_text.weak()
+        };
+        // One content closure for both layouts: wide rows lay the
+        // parts out left to right, narrow rows stack them.
+        let mut content = |ui: &mut egui::Ui| {
             crate::ui_polish::list_label(ui, label_width, egui::RichText::new(&display), &display)
                 .on_hover_text(&display);
             ui.vertical(|ui| {
                 ui.set_width(status_width);
-                crate::ui_polish::list_label(
-                    ui,
-                    status_width,
-                    egui::RichText::new(&status).weak(),
-                    &status,
-                );
+                crate::ui_polish::list_label(ui, status_width, status_text.clone(), &status);
                 if let Some(terrain) = &terrain {
                     crate::ui_polish::list_label(
                         ui,
@@ -371,37 +391,52 @@ impl Manager {
                     );
                 }
             });
-            let button = ui.add_enabled(
-                self.worker.is_none() && snapshot.is_some() && missing.is_empty(),
-                egui::Button::new(if count == 0 || failed {
-                    "Import…"
-                } else {
-                    "Replace…"
-                })
-                .min_size(egui::vec2(import_width, row_height)),
-            );
-            if !missing.is_empty() {
-                button.on_disabled_hover_text("Import the parent entries or world data first.");
-            } else if snapshot.is_none() {
-                button.on_disabled_hover_text("Calculating imported sizes…");
-            } else if self.worker.is_some() {
-                button.on_disabled_hover_text("Wait for the current deletion to finish.");
-            } else if button.clicked() {
-                action = Some(Action::Import(key.into()));
+            let mut buttons = |ui: &mut egui::Ui| {
+                let button = ui.add_enabled(
+                    self.worker.is_none() && snapshot.is_some() && missing.is_empty(),
+                    egui::Button::new(import_label).min_size(egui::vec2(import_width, row_height)),
+                );
+                if !missing.is_empty() {
+                    button.on_disabled_hover_text("Import the parent entries or world data first.");
+                } else if snapshot.is_none() {
+                    button.on_disabled_hover_text("Calculating imported sizes…");
+                } else if self.worker.is_some() {
+                    button.on_disabled_hover_text("Wait for the current deletion to finish.");
+                } else if button.clicked() {
+                    action = Some(Action::Import(key.into()));
+                }
+                let delete = ui.add_enabled(
+                    self.worker.is_none() && !self.imports_busy && count > 0,
+                    crate::ui_polish::danger_button("Delete…")
+                        .min_size(egui::vec2(delete_width, row_height)),
+                );
+                if count == 0 {
+                    delete.on_disabled_hover_text("Nothing imported to delete.");
+                } else if self.worker.is_some() || self.imports_busy {
+                    delete.on_disabled_hover_text(
+                        "Wait for the current import or deletion to finish.",
+                    );
+                } else if delete.clicked() {
+                    self.confirm = Some((key.into(), label.into()));
+                }
+            };
+            if stacked {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    buttons(ui);
+                });
+            } else {
+                buttons(ui);
             }
-            let delete = ui.add_enabled(
-                self.worker.is_none() && !self.imports_busy && count > 0,
-                crate::ui_polish::danger_button("Delete…")
-                    .min_size(egui::vec2(delete_width, row_height)),
-            );
-            if count == 0 {
-                delete.on_disabled_hover_text("Nothing imported to delete.");
-            } else if self.worker.is_some() || self.imports_busy {
-                delete.on_disabled_hover_text("Wait for the current import or deletion to finish.");
-            } else if delete.clicked() {
-                self.confirm = Some((key.into(), label.into()));
-            }
-        });
+        };
+        if stacked {
+            ui.vertical(|ui| content(ui));
+        } else {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                content(ui);
+            });
+        }
         action
     }
     pub fn ui(

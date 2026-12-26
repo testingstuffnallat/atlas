@@ -157,7 +157,7 @@ fn navigation_and_food_views_are_interactive() {
     assert_eq!(d.farm.hours, 2.);
     position(&out, "Base Locations");
     position(&out, "Renewables");
-    position(&out, "Base sharing");
+    position(&out, "Base Sharing");
     let p = position(&out, "Completion");
     click(&mut d, &ctx, &root, p);
     assert!(d.view == View::Completion);
@@ -175,7 +175,17 @@ fn food_groups_collapse_and_reopen_from_their_header() {
     d.food_closed.insert("0|Snacks and Rations".into());
     frame(&mut d, &ctx, &root, vec![]);
     let (out, _) = frame(&mut d, &ctx, &root, vec![]);
-    let header = position(&out, "Snacks and Rations");
+    // Group headers append the count: "Snacks and Rations (1)".
+    let header = out
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text.starts_with("Snacks and Rations (") => {
+                Some(t.pos + t.galley.size() * 0.5)
+            }
+            _ => None,
+        })
+        .expect("Missing Snacks and Rations group header");
     assert!(
         !out.shapes.iter().any(|s| matches!(
             &s.shape,
@@ -268,7 +278,7 @@ fn all_tool_views_render_and_empty_data_has_an_import_action() {
     d.cache = Default::default();
     d.view = View::Food;
     let (out, _) = frame(&mut d, &ctx, &root, vec![]);
-    let p = position(&out, "Import data…");
+    let p = position(&out, "Import Data");
     assert!(matches!(
         click(&mut d, &ctx, &root, p),
         Some(Action::Import("field-guide"))
@@ -276,7 +286,7 @@ fn all_tool_views_render_and_empty_data_has_an_import_action() {
     std::fs::remove_dir_all(root).unwrap();
 }
 #[test]
-fn tools_sidebar_is_fixed_width_and_entries_fit() {
+fn tools_sidebar_is_resizable_auto_fit_and_entries_fit() {
     fn draw(d: &mut Dashboard, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
         ctx.run(
             egui::RawInput {
@@ -331,30 +341,24 @@ fn tools_sidebar_is_fixed_width_and_entries_fit() {
         let ctx = egui::Context::default();
         ctx.style_mut(|s| s.animation_time = 0.);
         crate::apply_atlas_theme(&ctx, size);
-        // A width dragged out under the old resizable panel must be
-        // ignored, not restored.
-        ctx.data_mut(|data| {
-            data.insert_persisted(
-                egui::Id::new("planning_navigation"),
-                egui::containers::panel::PanelState {
-                    rect: egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(280., 950.)),
-                },
-            );
-        });
         let mut d = Dashboard::default();
         draw(&mut d, &ctx, vec![]);
         draw(&mut d, &ctx, vec![]);
-        assert_eq!(
-            panel_width(&ctx),
-            crate::ui_polish::NAV_SIDEBAR_WIDTH,
-            "stored width restored at {size}pt"
+        let auto_fit = panel_width(&ctx);
+        assert!(
+            (crate::ui_polish::NAV_SIDEBAR.min..=crate::ui_polish::NAV_SIDEBAR.max)
+                .contains(&auto_fit),
+            "auto-fit width {auto_fit} outside the sidebar range at {size}pt"
         );
-        // Dragging the right edge either way changes nothing.
-        let edge = Pos2::new(crate::ui_polish::NAV_SIDEBAR_WIDTH, 200.);
-        drag(&mut d, &ctx, edge, Pos2::new(280., 200.));
-        assert_eq!(panel_width(&ctx), crate::ui_polish::NAV_SIDEBAR_WIDTH);
-        drag(&mut d, &ctx, edge, Pos2::new(140., 200.));
-        assert_eq!(panel_width(&ctx), crate::ui_polish::NAV_SIDEBAR_WIDTH);
+        // The panel is resizable: dragging its right edge wider
+        // widens it, and the width then stays where it was left.
+        let edge = Pos2::new(auto_fit, 200.);
+        drag(&mut d, &ctx, edge, Pos2::new(300., 200.));
+        let dragged = panel_width(&ctx);
+        assert!(
+            dragged > auto_fit + 40.,
+            "drag did not widen the sidebar: {auto_fit} -> {dragged} at {size}pt"
+        );
         // Every group and entry is present inside the panel. Long
         // entries wrap by default instead of truncating.
         let out = draw(&mut d, &ctx, vec![]);
@@ -372,7 +376,7 @@ fn tools_sidebar_is_fixed_width_and_entries_fit() {
             "Progression",
             "Renewables",
             "Saved Bases",
-            "Base sharing",
+            "Base Sharing",
         ] {
             let (pos, galley_size, truncated) = out
                 .shapes
@@ -397,7 +401,7 @@ fn tools_sidebar_is_fixed_width_and_entries_fit() {
                 "{title} wrapped too far at {size}pt: {galley_size:?}"
             );
             assert!(
-                pos.x + galley_size.x <= crate::ui_polish::NAV_SIDEBAR_WIDTH,
+                pos.x + galley_size.x <= panel_width(&ctx),
                 "{title} escapes the panel at {size}pt"
             );
             assert!(
@@ -482,7 +486,7 @@ fn food_and_garden_lists_fill_height_and_scroll_to_last_item() {
                     egui::Shape::Rect(r)
                         if (r.fill == crate::ui_polish::CARD_FILL()
                             || r.fill == crate::ui_polish::SELECTED_FILL())
-                            && r.rect.width() > 200.0
+                            && r.rect.width() > 300.0
                             && r.rect.width() < size.x * 0.75
                             && r.rect.left() < 400.0
                             && r.rect.height() < 240.0 =>
@@ -565,7 +569,9 @@ fn food_and_garden_lists_fill_height_and_scroll_to_last_item() {
             // card sits at the bottom with no blank band below it.
             let hover = Pos2::new(cards[0].center().x, size.y * 0.6);
             let mut out = out;
-            for _ in 0..6 {
+            // Taller wrapped cards at large text need more wheel
+            // travel to reach the end of the virtualised list.
+            for _ in 0..16 {
                 out = frame_sized(
                     &mut d,
                     &ctx,
@@ -597,7 +603,18 @@ fn food_and_garden_lists_fill_height_and_scroll_to_last_item() {
                     }
                     _ => None,
                 })
-                .unwrap_or_else(|| panic!("last item {last_name} not reachable at {size:?}"));
+                .unwrap_or_else(|| {
+                    panic!(
+                        "last item {last_name} not reachable at {size:?} {text_size}pt texts: {:?}",
+                        out.shapes
+                            .iter()
+                            .filter_map(|s| match &s.shape {
+                                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                    )
+                });
             assert!(
                 last_pos.y > size.y - stride * 2.0 && last_pos.y < size.y,
                 "last item at y={} in window height {} at {size:?} {text_size}pt",

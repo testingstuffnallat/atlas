@@ -169,7 +169,7 @@ impl Dashboard {
                                 self.confirm_replace_base = false;
                             }
                             if ui
-                                .add(crate::ui_polish::danger_button("Replace current base plan"))
+                                .add(crate::ui_polish::danger_button("Replace Base Plan"))
                                 .clicked()
                             {
                                 self.confirm_replace_base = false;
@@ -181,9 +181,7 @@ impl Dashboard {
                         });
                     } else if self.replace {
                         if ui
-                            .add(crate::ui_polish::danger_button(
-                                "Replace current base plan…",
-                            ))
+                            .add(crate::ui_polish::danger_button("Replace Base Plan…"))
                             .clicked()
                         {
                             self.confirm_replace_base = true;

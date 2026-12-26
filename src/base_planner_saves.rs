@@ -874,9 +874,7 @@ impl Planner {
                                 action = Some(false);
                             }
                             if ui
-                                .add(crate::ui_polish::danger_button(
-                                    "Replace current plan\u{2026}",
-                                ))
+                                .add(crate::ui_polish::danger_button("Replace Plan\u{2026}"))
                                 .clicked()
                             {
                                 draft.confirm_replace = true;

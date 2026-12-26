@@ -312,7 +312,7 @@ impl Encyclopedia {
                 crate::ui_polish::page_header(ui, "Encyclopedia");
                 ui.label(error);
                 ui.label(format!("Import the encyclopedia from your installed {} game to read entries and view their images.", crate::game_profile::active().label()));
-                import = ui.button("Import encyclopedia…").clicked();
+                import = ui.button("Import Encyclopedia").clicked();
             });
             return import;
         }
@@ -469,7 +469,7 @@ impl Encyclopedia {
                     };
                     let entry = &self.entries[index];
                     ui.add_space(crate::ui_polish::PAGE_TOP_INSET);
-                    ui.heading(entry_label(entry));
+                    crate::ui_polish::heading(ui, entry_label(entry));
                     if let Some(save) = &self.save {
                         let obtained = entry_obtained(save, entry);
                         crate::ui_polish::badge(
@@ -483,7 +483,7 @@ impl Encyclopedia {
                         );
                     }
                     if !entry.category.is_empty() {
-                        ui.label(RichText::new(entry.category.join(" › ")).small().weak());
+                        ui.label(RichText::new(entry.category.join(": ")).small().weak());
                     }
                     ui.separator();
                     let show_pda_image = !entry.id.starts_with("tech:") && entry.image.is_some();
@@ -578,7 +578,7 @@ impl Encyclopedia {
                         if let Some(status) = &self.details_status {
                             ui.add_space(crate::ui_polish::SPACE_MD);
                             ui.weak(status);
-                            if ui.button("Import encyclopedia details…").clicked() {
+                            if ui.button("Import Details").clicked() {
                                 import = true;
                             }
                         }
@@ -1097,7 +1097,7 @@ fn acquisition_ui(ui: &mut egui::Ui, items: &[Acquisition], paths: bool) {
     if items.is_empty() {
         return;
     }
-    crate::ui_polish::collapsing_header(ui, "Acquisition & unlock")
+    crate::ui_polish::collapsing_header(ui, "Acquisition and Unlock")
         .id_salt("entry_acquisition")
         .default_open(true)
         .show(ui, |ui| {
@@ -2686,7 +2686,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         for expected in [
-            "Acquisition & unlock",
+            "Acquisition and Unlock",
             "Scan",
             "Health",
             "80",

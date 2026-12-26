@@ -1082,7 +1082,7 @@ impl Dashboard {
                         return;
                     };
                     let rules = crate::planning::load(&crate::storage::data_dir(), ui.ctx());
-                    ui.heading(snapshot.index.title(&self.selected));
+                    crate::ui_polish::heading(ui, snapshot.index.title(&self.selected));
                     if let Some(save) = save {
                         badge(
                             ui,
@@ -1109,7 +1109,6 @@ impl Dashboard {
                     }
                     card(ui, |ui| {
                         ui.strong("Trigger Routes");
-                        ui.weak("Any one route can schedule this event. Inputs on a route are all required.");
                         self.progression_tree(ui, &snapshot, &goals, &rules, action);
                     });
                     if let Some(effects) = event["effects"].as_array().filter(|v| !v.is_empty()) {

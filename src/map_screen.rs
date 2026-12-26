@@ -424,19 +424,15 @@ pub(crate) fn right_check(
 ) -> (bool, bool) {
     ui.horizontal_top(|ui| {
         let height = crate::ui_polish::row_height(ui);
-        // Checkbox sits just after a short label instead of in a
-        // far-right column. Long labels take the remaining width and
-        // wrap when enabled, rather than truncating distinguishing text.
-        let available = (ui.available_width() - height - ui.spacing().item_spacing.x).max(0.0);
-        let width = if crate::ui_polish::list_entry_wrap() {
-            available
-        } else {
-            crate::ui_polish::text_width(ui, label).min(available)
-        };
+        // Checkbox pinned to the right edge with a minimum 28x28
+        // target; the label takes the rest and wraps when enabled,
+        // rather than truncating distinguishing text.
+        let gap = ui.spacing().item_spacing.x;
+        let width = (ui.available_width() - crate::ui_polish::RIGHT_CHECKBOX_TARGET - gap).max(0.0);
         // Whole row clicks like the name, including the empty
-        // right side past a short label and its checkbox. The
-        // sense sits behind both, so the checkbox keeps its own
-        // click and the label keeps its hover text.
+        // space beside a short label. The sense sits behind both,
+        // so the checkbox keeps its own click and the label keeps
+        // its hover text.
         let row_height = height.max(crate::ui_polish::list_label_height(
             ui,
             egui::RichText::new(label),
@@ -459,12 +455,19 @@ pub(crate) fn right_check(
             }),
             &format!("{label}\n{hint}"),
         );
-        let checkbox = ui.checkbox(checked, "").on_hover_text(hint);
+        let checkbox =
+            crate::ui_polish::right_checkbox(ui, checked, row_height).on_hover_text(hint);
         #[cfg(test)]
         if ui.clip_rect().y_range().contains(checkbox.rect.center().y) {
             assert!(
                 ui.clip_rect().x_range().contains(checkbox.rect.center().x),
                 "Checkbox outside panel"
+            );
+            assert!(
+                checkbox.rect.width() >= crate::ui_polish::RIGHT_CHECKBOX_TARGET
+                    && checkbox.rect.height() >= crate::ui_polish::RIGHT_CHECKBOX_TARGET,
+                "Right checkbox target below 28x28: {:?}",
+                checkbox.rect
             );
         }
         (
@@ -1794,13 +1797,9 @@ impl Atlas {
         open: bool,
     ) {
         let mut selected = ids.iter().all(|i| self.selected.contains(i));
-        let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
-            ui.ctx(),
-            ui.make_persistent_id((scope, category)),
-            open,
-        );
         let searching =
             scope == "objects" && !crate::ui_polish::normalised_query(&self.search).is_empty();
+        let mut open_override = None;
         if scope == "objects" {
             // Search force-opens matching categories and restores the
             // pre-search state when cleared; Expand/Collapse all sets
@@ -1808,20 +1807,28 @@ impl Atlas {
             // searching so it cannot fight the restore.
             let key = category.label().to_owned();
             if searching {
+                let was_open = crate::ui_polish::collapsing_is_open(ui, (scope, category), open);
                 self.object_category_saved_open
                     .entry(key)
-                    .or_insert_with(|| state.is_open());
-                state.set_open(true);
+                    .or_insert(was_open);
+                open_override = Some(true);
             } else if let Some(expand) = self.object_categories_expand {
-                state.set_open(expand);
+                open_override = Some(expand);
                 self.object_category_saved_open.remove(&key);
             } else if let Some(previous) = self.object_category_saved_open.remove(&key) {
-                state.set_open(previous);
+                open_override = Some(previous);
             }
         }
-
-        let mut clicked = false;
-        let mut header = state.show_header(ui, |ui| {
+        let mut header = crate::ui_polish::CollapsingCustomHeader::with_open(
+            ui,
+            (scope, category),
+            open,
+            open_override,
+            // While searching the category is forced open; a header
+            // click must not toggle the state that will be restored.
+            !searching,
+        );
+        header.show_header(ui, |ui| {
             let result = right_check(
                 ui,
                 category.label(),
@@ -1830,7 +1837,6 @@ impl Atlas {
                 false,
                 "Click name to expand or collapse; checkbox shows or hides the whole category",
             );
-            clicked = result.1;
             if result.0 {
                 for i in ids {
                     if selected {
@@ -1841,13 +1847,9 @@ impl Atlas {
                 }
                 self.dirty = true;
             }
+            result.1
         });
-        // While searching the category is forced open; a header
-        // click must not toggle the state that will be restored.
-        if clicked && !searching {
-            header.toggle();
-        }
-        header.body(|ui| {
+        header.body(ui, |ui| {
             for row in rows {
                 self.list_row(ui, row);
             }
@@ -2094,7 +2096,7 @@ impl Atlas {
                 ui.label("Select a marker to inspect it.");
                 return;
             };
-            ui.heading(pin.name.clone());
+            crate::ui_polish::heading(ui, pin.name.clone());
             crate::ui_polish::badge(ui, "Marker", crate::ui_polish::MUTED());
             ui.text_edit_singleline(&mut pin.name);
             ui.horizontal(|ui| {
@@ -2130,12 +2132,12 @@ impl Atlas {
         }
         if let Some(Pick::Site(i)) = self.pick {
             let site = &self.overlays.sites[i];
-            ui.heading(self.site_name(site));
+            crate::ui_polish::heading(ui, self.site_name(site));
             let [x, y, z] = site.position_xyz;
             crate::ui_polish::coordinates(ui, [x, y, z]);
             let key = site.visit_key();
             let mut seen = self.visited.contains(&key);
-            if ui.checkbox(&mut seen, "Visited / Collected").changed() {
+            if ui.checkbox(&mut seen, "Visited and Collected").changed() {
                 if seen {
                     self.visited.insert(key);
                 } else {
@@ -2176,7 +2178,7 @@ impl Atlas {
                         raw_name.to_owned()
                     }
                 });
-            ui.heading(&title);
+            crate::ui_polish::heading(ui, &title);
             if object["category"].as_str() != Some("Loaded Slots")
                 && !object["category"]
                     .as_str()
@@ -2248,7 +2250,7 @@ impl Atlas {
                 .and_then(|v| v["slots"].as_array())
                 .and_then(|v| v.get(i))
         {
-            ui.heading("Loaded Possible Slot");
+            crate::ui_polish::heading(ui, "Loaded Possible Slot");
             ui.label(format!(
                 "Slot type {}, biome {}",
                 slot["slot_type"], slot["biome"]
@@ -2265,7 +2267,7 @@ impl Atlas {
             }
             Pick::Object(i) => {
                 let p = self.objects[i];
-                ui.heading(self.names.label(&self.meta.types[p.entity]));
+                crate::ui_polish::heading(ui, self.names.label(&self.meta.types[p.entity]));
                 crate::ui_polish::badge(ui, "Placed object", crate::ui_polish::MUTED());
                 if self.names.show_paths {
                     ui.label(
@@ -2278,7 +2280,7 @@ impl Atlas {
             }
             Pick::Slot(i) => {
                 let s = self.slots[i];
-                ui.heading("Possible Spawn Slot");
+                crate::ui_polish::heading(ui, "Possible Spawn Slot");
                 ui.label(
                     self.meta
                         .slot_biomes
@@ -2302,7 +2304,7 @@ impl Atlas {
         };
         crate::ui_polish::coordinates(ui, pos);
         let mut seen = self.visited.contains(&key);
-        if ui.checkbox(&mut seen, "Visited / Collected").changed() {
+        if ui.checkbox(&mut seen, "Visited and Collected").changed() {
             if seen {
                 self.visited.insert(key);
             } else {

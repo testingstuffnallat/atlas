@@ -1643,7 +1643,7 @@ impl Viewer {
                     self.request_export(a);
                 }
             } else {
-                ui.heading("3D Map");
+                crate::ui_polish::heading(ui, "3D Map");
                 if self.receiver.is_some() {
                     crate::ui_polish::loading_row(ui, "Loading terrain mesh…");
                     ctx.request_repaint_after(std::time::Duration::from_millis(100));

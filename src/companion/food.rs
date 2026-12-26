@@ -200,7 +200,8 @@ impl Dashboard {
             + crate::ui_polish::BADGE_HORIZONTAL_PADDING * 2.0
             + gap.x;
         let detail_line_width = crate::ui_polish::text_width(ui, "Underwater, 1 h 30 min");
-        let min_list_width = crate::ui_polish::ICON_MD
+        let min_list_width = crate::ui_polish::COLLAPSING_INDENT
+            + crate::ui_polish::ICON_SLOT
             + badges_width.max(detail_line_width)
             + count_width
             + gap.x * 2.0
@@ -208,17 +209,28 @@ impl Dashboard {
             + crate::ui_polish::SCROLLBAR_INSET;
         let list_width = food_list_width(ui.available_width(), min_list_width);
         let height = ui.available_height();
+        // Measured badge height: frame margins plus the small-text
+        // galley. `text_style_height(Small)` underestimates the
+        // rendered badge, which let wrapped-badge cards paint over
+        // the next row at large text.
+        let badge_height = (crate::ui_polish::wrapped_text_height(
+            ui,
+            "Food".into(),
+            1000.0,
+            egui::TextStyle::Small,
+        ) + 6.0)
+            .max(ui.text_style_height(&egui::TextStyle::Body));
         let row_height = food_row_height(
             ui.text_style_height(&egui::TextStyle::Body),
-            (ui.text_style_height(&egui::TextStyle::Small) + 6.0)
-                .max(ui.text_style_height(&egui::TextStyle::Body)),
+            badge_height,
             gap.y,
             ui.spacing().interact_size.y,
         ) * crate::ui_polish::list_entry_scale();
         let text_width = (list_width
+            - crate::ui_polish::COLLAPSING_INDENT
             - crate::ui_polish::SCROLLBAR_INSET
             - CARD_MARGIN * 2.0
-            - crate::ui_polish::ICON_MD
+            - crate::ui_polish::ICON_SLOT
             - count_width
             - gap.x * 2.0)
             .max(40.0);
@@ -242,8 +254,15 @@ impl Dashboard {
                         egui::TextStyle::Body,
                     );
                     let second_height = if self.food_mode == 0 {
-                        (ui.text_style_height(&egui::TextStyle::Small) + 6.0)
-                            .max(ui.text_style_height(&egui::TextStyle::Body))
+                        // At narrow widths the two badges wrap onto
+                        // two lines; the declared row height must
+                        // include the second badge line or cards
+                        // paint over the next row.
+                        if badges_width > text_width {
+                            badge_height * 2.0 + gap.y
+                        } else {
+                            badge_height
+                        }
                     } else {
                         crate::ui_polish::wrapped_text_height(
                             ui,
@@ -278,7 +297,11 @@ impl Dashboard {
                                             row_heights[i],
                                             |ui| {
                                                 crate::ui_polish::group_header_row(
-                                                    ui, group, count, open,
+                                                    ui,
+                                                    ("food", self.food_mode, group),
+                                                    group,
+                                                    count,
+                                                    open,
                                                 )
                                             },
                                         );
@@ -302,6 +325,13 @@ impl Dashboard {
                                     (group, &food.tech),
                                     row_heights[i],
                                     |ui| {
+                                      // Rows indent by the group header's
+                                      // triangle slot, like every other
+                                      // collapsing list.
+                                      ui.horizontal_top(|ui| {
+                                        ui.add_space(crate::ui_polish::COLLAPSING_INDENT);
+                                        ui.spacing_mut().item_spacing.x = 0.0;
+                                        ui.vertical(|ui| {
                                         // Whole card selects: icon, name,
                                         // detail/badges and padding, not
                                         // just the name text. Registered
@@ -330,7 +360,7 @@ impl Dashboard {
                                                 ui.set_min_height(row_heights[i] - CARD_MARGIN * 2.0);
                                                 let inner_width = ui.available_width();
                                                 let text_width = (inner_width
-                                                    - crate::ui_polish::ICON_MD
+                                                    - crate::ui_polish::ICON_SLOT
                                                     - count_width
                                                     - gap.x * 2.0)
                                                     .max(40.0);
@@ -367,7 +397,13 @@ impl Dashboard {
                                                                 };
                                                                 let f = at_age(food.food);
                                                                 let w = at_age(food.water);
-                                                                ui.horizontal(|ui| {
+                                                                // Side by side when they fit,
+                                                                // stacked when they do not:
+                                                                // a wrapped row reserves
+                                                                // interact-height rows and
+                                                                // outgrows the declared
+                                                                // card height.
+                                                                let badges = |ui: &mut egui::Ui| {
                                                                     badge(
                                                                         ui,
                                                                         &format!(
@@ -394,7 +430,19 @@ impl Dashboard {
                                                                             ACCENT()
                                                                         },
                                                                     );
-                                                                });
+                                                                };
+                                                                if badges_width > text_width {
+                                                                    ui.vertical(|ui| {
+                                                                        ui.spacing_mut()
+                                                                            .item_spacing
+                                                                            .y = gap.y;
+                                                                        badges(ui);
+                                                                    });
+                                                                } else {
+                                                                    ui.horizontal(|ui| {
+                                                                        badges(ui);
+                                                                    });
+                                                                }
                                                             } else {
                                                                 let detail = garden_detail(food);
                                                                 ui.add(
@@ -451,6 +499,8 @@ impl Dashboard {
                                         if row_response.clicked() {
                                             self.selected = food.tech.clone();
                                         }
+                                        });
+                                      });
                                     },
                                 );
                             }
@@ -1019,7 +1069,7 @@ fn food_list_width(available: f32, min_width: f32) -> f32 {
 /// so it must match what renders at every text size.
 fn food_row_height(name_line: f32, second_line: f32, spacing_y: f32, interact: f32) -> f32 {
     let content = (name_line + spacing_y + second_line)
-        .max(crate::ui_polish::ICON_MD)
+        .max(crate::ui_polish::ICON_SLOT)
         .max(interact);
     content + CARD_MARGIN * 2.0
 }
@@ -1058,8 +1108,8 @@ mod tests {
     fn row_height_matches_card_contents() {
         // Default text: two lines plus spacing beat the icon.
         assert_eq!(food_row_height(22.0, 22.0, 6.0, 24.0), 68.0);
-        // Small text: the 42px icon is the tallest content.
-        assert_eq!(food_row_height(16.0, 16.0, 6.0, 20.0), 60.0);
+        // Small text: the shared 36pt icon slot is the tallest content.
+        assert_eq!(food_row_height(16.0, 16.0, 6.0, 20.0), 56.0);
         // Large text: lines grow, height follows.
         assert_eq!(food_row_height(32.0, 32.0, 6.0, 34.0), 88.0);
     }

@@ -373,7 +373,7 @@ impl Events {
                 crate::ui_polish::page_header(ui, crate::game_profile::capabilities().events_title);
                 if let Some(error) = &self.error { ui.label(error); }
                 ui.label("Import event records from your selected game to view messages, story events and their triggers.");
-                import = ui.button("Import events…").clicked();
+                import = ui.button("Import Events").clicked();
             });
             return import;
         }
@@ -427,9 +427,9 @@ impl Events {
                 crate::ui_polish::page_header(ui, crate::game_profile::capabilities().events_title);
                 import = ui
                     .button(if document.media_version == 0 {
-                        "Import audio…"
+                        "Import Audio"
                     } else {
-                        "Refresh events…"
+                        "Refresh Events"
                     })
                     .clicked();
                 crate::ui_polish::search_field(
@@ -483,7 +483,11 @@ impl Events {
                                         open,
                                     } => {
                                         if crate::ui_polish::group_header_row(
-                                            ui, category, *count, *open,
+                                            ui,
+                                            ("events", category),
+                                            category,
+                                            *count,
+                                            *open,
                                         ) && query.is_empty()
                                         {
                                             if *open {
@@ -497,6 +501,12 @@ impl Events {
                                     ListRow::Event { index, title } => {
                                         let event = &document.events[*index];
                                         ui.horizontal_top(|ui| {
+                                            // Rows indent by the header's
+                                            // triangle slot, like every
+                                            // other collapsing list.
+                                            ui.add_space(crate::ui_polish::COLLAPSING_INDENT);
+                                            ui.spacing_mut().item_spacing.x =
+                                                crate::ui_polish::SPACE_SM;
                                             let badge =
                                                 badges.get(*index).and_then(|badge| badge.clone());
                                             let color = badge
@@ -570,7 +580,7 @@ impl Events {
                     };
                     let event = &document.events[index];
                     ui.add_space(crate::ui_polish::PAGE_TOP_INSET);
-                    ui.heading(event_label(event));
+                    crate::ui_polish::heading(ui, event_label(event));
                     if let Some(save) = &self.save {
                         let (text, color) = event_badge(save, &event.id);
                         crate::ui_polish::badge(ui, &text, color);
@@ -747,11 +757,7 @@ fn ensure_heights(
         .map(|row| match row {
             ListRow::Header {
                 category, count, ..
-            } => crate::ui_polish::list_label_height(
-                ui,
-                RichText::new(format!("{category} ({count})")).strong(),
-                (content_width - 22.0).max(24.0),
-            ),
+            } => crate::ui_polish::group_header_height(ui, category, *count, content_width),
             ListRow::Event { index, title } => {
                 let badge_width =
                     badges
@@ -767,8 +773,14 @@ fn ensure_heights(
                                 .size()
                                 .x
                         });
-                let row_width =
-                    event_row_width(content_width, badge_width, ui.spacing().item_spacing.x);
+                let row_width = event_row_width(
+                    (content_width
+                        - crate::ui_polish::COLLAPSING_INDENT
+                        - crate::ui_polish::SPACE_SM)
+                        .max(24.0),
+                    badge_width,
+                    ui.spacing().item_spacing.x,
+                );
                 crate::ui_polish::text_list_row_height(ui, title.clone(), row_width, None)
                     .max(crate::ui_polish::row_height(ui))
             }
