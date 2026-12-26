@@ -2066,7 +2066,7 @@ let below_zero = self.below_zero();
                 });
                 if let Some(error)=&self.error { crate::ui_polish::error_label(ui,error); }
                 ui.separator();
-                ui.label(egui::RichText::new(format!("Imported data folder: {}",crate::storage::data_dir_for(self.profile).display())).small().weak());
+                crate::ui_polish::path_label(ui, &format!("Imported data folder: {}", crate::storage::data_dir_for(self.profile).display()));
                 if !self.logs.is_empty() { self.log_ui(ui); }
               });
             });

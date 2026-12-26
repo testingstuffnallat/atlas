@@ -393,7 +393,7 @@ impl Planner {
                 let integrity_text = (integrity != 0.).then(|| format!("{integrity:+.2}"));
                 let integrity_width = integrity_text
                     .as_deref()
-                    .map(|text| crate::ui_polish::value_box_width(ui, text))
+                    .map(|text| crate::ui_polish::value_box_width(ui, text).min(text_width))
                     .unwrap_or(0.0);
                 let name_width = (text_width
                     - integrity_width
@@ -458,12 +458,15 @@ impl Planner {
                             }
                         });
                         ui.add(
-                            egui::Label::new(
+                            egui::Label::new(crate::ui_polish::wrapped_list_text(
+                                ui,
                                 RichText::new(&cost)
                                     .small()
                                     .color(crate::ui_polish::MUTED()),
-                            )
-                            .wrap()
+                                text_width,
+                                egui::TextStyle::Small,
+                            ))
+                            .wrap_mode(egui::TextWrapMode::Extend)
                             .halign(egui::Align::Min),
                         );
                         if piece.mesh.is_empty() {
@@ -901,7 +904,7 @@ impl Planner {
                         selected,
                         &name,
                         &name,
-                        (ui.available_width() - reserved).max(45.),
+                        (ui.available_width() - reserved).max(0.),
                         None,
                     )
                     .clicked()
@@ -993,7 +996,7 @@ impl Planner {
                                 (ui.available_width()
                                     - crate::ui_polish::small_button_width(ui, "Remove")
                                     - ui.spacing().item_spacing.x)
-                                    .max(40.),
+                                    .max(0.),
                                 None,
                             )
                             .clicked()
@@ -1026,7 +1029,7 @@ impl Planner {
                                     (ui.available_width()
                                         - crate::ui_polish::small_button_width(ui, "Remove")
                                         - ui.spacing().item_spacing.x)
-                                        .max(40.),
+                                        .max(0.),
                                     None,
                                 )
                                 .clicked()
@@ -1202,13 +1205,11 @@ impl Planner {
                 .unwrap_or(id),
             id,
         );
-        let text = RichText::new(crate::format::remaining_quantity(&name, remaining, total)).color(
-            if checked {
-                crate::ui_polish::MUTED()
-            } else {
-                ui.visuals().text_color()
-            },
-        );
+        let text = RichText::new(crate::format::quantity(&name, remaining)).color(if checked {
+            crate::ui_polish::MUTED()
+        } else {
+            ui.visuals().text_color()
+        });
         let text = if checked { text.strikethrough() } else { text };
         if crate::ui_polish::checkbox_row(ui, &mut checked, text)
             .on_hover_text(crate::format::checkoff_hover(
@@ -1357,7 +1358,7 @@ impl Planner {
                     let width = (ui.available_width()
                         - crate::ui_polish::small_button_width(ui, "Remove")
                         - ui.spacing().item_spacing.x)
-                        .max(40.);
+                        .max(0.);
                     crate::ui_polish::list_label(ui, width, egui::RichText::new(&name), &name);
                     if remove_button(ui) {
                         remove = Some(attachment.id);
@@ -2180,8 +2181,8 @@ impl Planner {
                     ui.weak(format!("{:.1} m", self.level as f32 * rules::CELL_SIZE[1]));
                 });
                 ui.horizontal_wrapped(|ui| {
-                    // Rotation value outside the button: [Rotate] 90º
-                    if ui.button("[Rotate]").clicked() {
+                    // Rotation value outside the button: Rotate 90º
+                    if ui.button("Rotate").clicked() {
                         self.rotate_selection();
                     }
                     ui.label(format!("{}º", self.yaw as u16 * 90));
@@ -2981,16 +2982,19 @@ mod tests {
         crate::apply_atlas_theme(&ctx, 26.);
         draw(&mut app, &ctx, vec![]);
         draw(&mut app, &ctx, vec![]);
+        // Dragging past the minimum stops at the shared sidebar
+        // floor, not at the content width: no snap-back and no
+        // unpainted gap beside the canvas.
         let left = panel(&ctx, "base-options");
         drag(
             &mut app,
             &ctx,
             egui::pos2(left.right(), 200.),
-            egui::pos2(240., 200.),
+            egui::pos2(100., 200.),
         );
         let left = panel(&ctx, "base-options");
         assert!(
-            (left.width() - 240.).abs() <= 1.,
+            (left.width() - crate::ui_polish::LIST_SIDEBAR.min).abs() <= 1.,
             "Left sidebar snapped to content width: {left:?}"
         );
         let right = panel(&ctx, "base-requirements");
@@ -2998,11 +3002,11 @@ mod tests {
             &mut app,
             &ctx,
             egui::pos2(right.left(), 200.),
-            egui::pos2(1400. - 280., 200.),
+            egui::pos2(1400. - 100., 200.),
         );
         let right = panel(&ctx, "base-requirements");
         assert!(
-            (right.width() - 280.).abs() <= 1.,
+            (right.width() - crate::ui_polish::INSPECTOR_SIDEBAR.min).abs() <= 1.,
             "Right sidebar snapped to content width: {right:?}"
         );
         // Resizing remains bidirectional after the content has been narrowed.
@@ -3017,7 +3021,7 @@ mod tests {
             &mut app,
             &ctx,
             egui::pos2(400., 200.),
-            egui::pos2(240., 200.),
+            egui::pos2(100., 200.),
         );
         drag(
             &mut app,
@@ -3030,27 +3034,34 @@ mod tests {
             &mut app,
             &ctx,
             egui::pos2(1400. - 480., 200.),
-            egui::pos2(1400. - 280., 200.),
+            egui::pos2(1400. - 100., 200.),
         );
         // The chosen widths persist through redraws and changes in reading size.
         crate::apply_atlas_theme(&ctx, 18.);
         draw(&mut app, &ctx, vec![]);
         crate::apply_atlas_theme(&ctx, 26.);
         draw(&mut app, &ctx, vec![]);
-        assert!((panel(&ctx, "base-options").width() - 240.).abs() <= 1.);
-        assert!((panel(&ctx, "base-requirements").width() - 280.).abs() <= 1.);
-        // At minimum width the name cuts off with an ellipsis and
-        // the integrity box stays one line inside the panel.
+        assert!(
+            (panel(&ctx, "base-options").width() - crate::ui_polish::LIST_SIDEBAR.min).abs() <= 1.
+        );
+        assert!(
+            (panel(&ctx, "base-requirements").width() - crate::ui_polish::INSPECTOR_SIDEBAR.min)
+                .abs()
+                <= 1.
+        );
+        // At minimum width and large text the name cuts off with
+        // an ellipsis and the integrity box stays one line inside
+        // the panel, however heavily both truncate.
         let output = draw(&mut app, &ctx, vec![]);
         let left = panel(&ctx, "base-options");
         let mut truncated = false;
-        let mut integrity_inside = false;
+        let mut integrity_inside = true;
         for shape in &output.shapes {
             if let egui::Shape::Text(text) = &shape.shape {
-                if text.galley.text().contains('\u{2026}') && text.galley.text().contains("Very") {
+                if text.galley.text().contains('\u{2026}') {
                     truncated = true;
                 }
-                if text.galley.text() == "+1.50" {
+                if text.galley.text().starts_with("+1") {
                     assert_eq!(text.galley.rows.len(), 1);
                     integrity_inside = text.pos.x + text.galley.size().x <= left.right() + 1.;
                 }

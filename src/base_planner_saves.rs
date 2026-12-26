@@ -519,7 +519,7 @@ impl Planner {
                         self.library.refresh();
                     }
                 });
-                ui.weak(self.library.folder.display().to_string());
+                crate::ui_polish::path_label(ui, &self.library.folder.display().to_string());
                 if self.library.files.is_empty() {
                     crate::ui_polish::empty_state(ui, "No saved base plans yet.");
                 }

@@ -1741,7 +1741,7 @@ impl DistributionApp {
                                 debug::open_folder(folder);
                             }
                         });
-                        ui.weak(log_path.display().to_string());
+                        crate::ui_polish::path_label(ui, &log_path.display().to_string());
                         if !self.debug_status.is_empty() {
                             ui.weak(&self.debug_status);
                         }

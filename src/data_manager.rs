@@ -539,7 +539,7 @@ impl Manager {
         egui::CentralPanel::default().show(ctx, |ui| {
             crate::ui_polish::page_header(ui, "Import Data");
             ui.horizontal_wrapped(|ui| {
-                ui.weak(root.display().to_string());
+                crate::ui_polish::path_label(ui, &root.display().to_string());
                 let refresh = ui.add_enabled(
                     self.status_receiver.is_none(),
                     egui::Button::new("Refresh Sizes"),

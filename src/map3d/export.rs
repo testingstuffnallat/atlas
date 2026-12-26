@@ -1254,7 +1254,10 @@ impl Queue {
                             if let Some(job) = &self.active {
                                 ui.strong("Exporting");
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label(job.destination.display().to_string());
+                                    crate::ui_polish::path_label(
+                                        ui,
+                                        &job.destination.display().to_string(),
+                                    );
                                     cancel_active = ui.button("Cancel").clicked();
                                 });
                                 crate::ui_polish::bar_row(

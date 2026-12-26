@@ -54,34 +54,6 @@ pub fn times(count: impl Count) -> String {
     format!("× {}", grouped(count))
 }
 
-/// Checklist quantity after top-down deduction: the plain total while
-/// nothing is deducted, otherwise what is left of it, e.g.
-/// `Titanium × 2 remaining of × 5` (and `× 0 remaining of × 5` struck
-/// through when a checked item above covered the whole count).
-pub fn remaining_quantity(name: &str, remaining: impl Count, total: impl Count) -> String {
-    let (remaining, total) = (remaining.as_i128(), total.as_i128());
-    if remaining == total {
-        quantity(name, total)
-    } else {
-        format!(
-            "{name} × {} remaining of × {}",
-            grouped(remaining),
-            grouped(total)
-        )
-    }
-}
-
-/// Bare form of [`remaining_quantity`] for rows that show the name
-/// separately: `× 5`, or `× 2 remaining of × 5` once deducted.
-pub fn remaining_times(remaining: impl Count, total: impl Count) -> String {
-    let (remaining, total) = (remaining.as_i128(), total.as_i128());
-    if remaining == total {
-        times(total)
-    } else {
-        format!("× {} remaining of × {}", grouped(remaining), grouped(total))
-    }
-}
-
 /// Hover text for a checklist row, explaining top-down deduction: a row
 /// at zero only because a checked item above it covered its count cannot
 /// be restored from the row itself.
@@ -420,17 +392,10 @@ mod tests {
         assert_eq!(plural(2, "file", "files"), "2 files");
         assert_eq!(quantity("Titanium", 4), "Titanium × 4");
         assert_eq!(times(1_000), "× 1,000");
-        assert_eq!(remaining_quantity("Titanium", 5, 5), "Titanium × 5");
-        assert_eq!(
-            remaining_quantity("Titanium", 2, 5),
-            "Titanium × 2 remaining of × 5"
-        );
-        assert_eq!(
-            remaining_quantity("Titanium", 0, 5),
-            "Titanium × 0 remaining of × 5"
-        );
-        assert_eq!(remaining_times(5, 5), "× 5");
-        assert_eq!(remaining_times(2, 5), "× 2 remaining of × 5");
+        // Checklist rows show the amount remaining only, never
+        // "× 0 remaining of × 1".
+        assert_eq!(quantity("Titanium", 0), "Titanium × 0");
+        assert_eq!(times(0), "× 0");
         assert!(checkoff_hover(false, true).contains("Uncheck that item"));
         assert!(checkoff_hover(true, true).contains("remove this mark"));
         assert!(checkoff_hover(false, false).contains("never checks"));

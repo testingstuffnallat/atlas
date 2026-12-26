@@ -306,19 +306,36 @@ impl Crafting {
         ui.vertical(|ui| {
             ui.set_width(width.max(24.0));
             ui.set_max_width(width.max(24.0));
+            // Bounded list wrapping: a long unbreakable name or
+            // category must break inside the row, not allocate
+            // wider than it and expand the panel after searching
+            // reveals that row.
+            let wrap_mode = if crate::ui_polish::list_entry_wrap() {
+                egui::TextWrapMode::Extend
+            } else {
+                egui::TextWrapMode::Truncate
+            };
             ui.add(
-                egui::Label::new(RichText::new(item_label(item)).strong())
-                    .wrap()
-                    .halign(egui::Align::Min),
+                egui::Label::new(crate::ui_polish::wrapped_list_text(
+                    ui,
+                    RichText::new(item_label(item)).strong(),
+                    width.max(24.0),
+                    egui::TextStyle::Body,
+                ))
+                .wrap_mode(wrap_mode)
+                .halign(egui::Align::Min),
             )
             .on_hover_text(item_label(item));
             ui.add(
-                egui::Label::new(
+                egui::Label::new(crate::ui_polish::wrapped_list_text(
+                    ui,
                     RichText::new(category_label(item, legacy_group))
                         .small()
                         .color(MUTED()),
-                )
-                .wrap()
+                    width.max(24.0),
+                    egui::TextStyle::Small,
+                ))
+                .wrap_mode(wrap_mode)
                 .halign(egui::Align::Min),
             );
         });
@@ -496,11 +513,7 @@ impl Crafting {
                 + ui.spacing().item_spacing.x * 2.0)
                 .min(ui.available_width().max(0.0));
             crate::ui_polish::centered_row(ui, width, height, |ui| {
-                if ui
-                    .checkbox(&mut checked, "")
-                    .on_hover_text(hover)
-                    .changed()
-                {
+                if ui.checkbox(&mut checked, "").on_hover_text(hover).changed() {
                     changed = true;
                 }
                 self.icon(ui, item.icon.as_deref(), height);
@@ -569,7 +582,7 @@ impl Crafting {
                     node.quantity,
                     root.then_some(&*item),
                 );
-                let count = RichText::new(crate::format::remaining_times(remaining, node.quantity))
+                let count = RichText::new(crate::format::times(remaining))
                     .color(if covered { MUTED() } else { ACCENT() })
                     .strong();
                 ui.label(if covered {
@@ -600,11 +613,7 @@ impl Crafting {
                     ui,
                     calculation,
                     &node.id,
-                    &crate::format::remaining_quantity(
-                        &item_label(&item),
-                        remaining,
-                        node.quantity,
-                    ),
+                    &crate::format::quantity(&item_label(&item), remaining),
                     remaining,
                     node.quantity,
                     root.then_some(&*item),
@@ -709,7 +718,7 @@ impl Crafting {
         egui::SidePanel::left("catalog")
             // Wider than the list token: rows carry a quantity stepper.
             .default_width(400.0_f32.min(crate::ui_polish::window_width(ctx) * 0.5))
-            .width_range(180.0..=(crate::ui_polish::window_width(ctx) * 0.55).clamp(180.0, 650.0))
+            .width_range(crate::ui_polish::LIST_SIDEBAR.min..=(crate::ui_polish::window_width(ctx) * 0.55).clamp(crate::ui_polish::LIST_SIDEBAR.min, 650.0))
             .resizable(true)
             .show(ctx, |ui| {
                 crate::ui_polish::sidebar_scroll_pill(ui, "crafting-sidebar-scroll", false, |ui| {
@@ -988,7 +997,7 @@ impl Crafting {
                                     ui,
                                     &calculation,
                                     id,
-                                    &crate::format::remaining_quantity(&name, remaining, *quantity),
+                                    &crate::format::quantity(&name, remaining),
                                     remaining,
                                     *quantity,
                                     None,
@@ -1153,6 +1162,64 @@ mod tests {
         assert!(crafting_item_row_stacked(220.0, 42.0, 110.0, 8.0));
         assert!(!crafting_item_row_stacked(360.0, 42.0, 110.0, 8.0));
         assert!(!crafting_item_row_stacked(260.0, 0.0, 110.0, 8.0));
+    }
+    #[test]
+    fn search_does_not_expand_the_item_panel() {
+        // Searching forces category groups open and reveals rows
+        // whose long unbreakable names used to allocate wider than
+        // the row, expanding the scroll content and then the
+        // stored panel width in steps as groups animated open.
+        let root = std::env::temp_dir().join(format!(
+            "atlas-crafting-search-panel-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let items: Vec<_> = (0..12)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("item{i}"),
+                    "tech_type": format!("Item{i}"),
+                    "name": format!("Verylongunbreakablecraftingitemname{i}"),
+                    "category": "Tools",
+                    "ingredients": []
+                })
+            })
+            .collect();
+        std::fs::write(
+            root.join("recipes.json"),
+            serde_json::Value::Array(items).to_string(),
+        )
+        .unwrap();
+        let mut app = Crafting::new(root.clone(), root.join("state"));
+        assert!(app.error.is_none(), "{:?}", app.error);
+        app.search = "verylong".into();
+        let ctx = egui::Context::default();
+        crate::apply_atlas_theme(&ctx, 18.0);
+        let mut widths = Vec::new();
+        for frame in 0..12 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1400., 900.),
+                    )),
+                    time: Some(frame as f64 / 60.),
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.ui(ctx, false);
+                },
+            );
+            let rect = egui::containers::panel::PanelState::load(&ctx, egui::Id::new("catalog"))
+                .unwrap()
+                .rect;
+            widths.push(rect.width());
+        }
+        assert!(
+            widths.iter().all(|width| (*width - widths[0]).abs() <= 1.),
+            "panel width changed after search: {widths:?}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn hierarchy_icons_are_root_only_and_respect_show_icons() {

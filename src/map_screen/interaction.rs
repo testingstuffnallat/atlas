@@ -87,9 +87,23 @@ impl Atlas {
                 // and vertical item spacing too: under-reserving
                 // clipped the bottom margin out of the allocated
                 // height.
+                // At the panel minimum the label, two fields and
+                // both buttons cannot share one row: the buttons
+                // stack onto a second row (see below), so reserve
+                // its height here. This row sits outside the
+                // scrolling column, so any overflow would expand
+                // the panel frame past its clipped rect and leave
+                // an unpainted gap beside the map.
+                let goto_reserved = crate::ui_polish::text_width(ui, "Go To")
+                    + crate::ui_polish::button_width(ui, "Go")
+                    + crate::ui_polish::button_width(ui, "Clear")
+                    + crate::ui_polish::SPACE_SM * 4.0;
+                let goto_stacked =
+                    ui.available_width() - crate::ui_polish::SCROLLBAR_INSET < goto_reserved + 96.0;
                 let goto_height = crate::ui_polish::row_height(ui)
+                    * if goto_stacked { 2.0 } else { 1.0 }
                     + crate::ui_polish::SPACE_SM * 3.0
-                    + ui.spacing().item_spacing.y * 4.0
+                    + ui.spacing().item_spacing.y * if goto_stacked { 5.0 } else { 4.0 }
                     + 1.0;
                 let scroll_height = (ui.available_height() - goto_height).max(0.0);
                 ui.allocate_ui(egui::vec2(ui.available_width(), scroll_height), |ui| {
@@ -825,7 +839,7 @@ impl Atlas {
                     ui.add_space(crate::ui_polish::SPACE_SM);
                     ui.separator();
                     ui.add_space(crate::ui_polish::SPACE_SM);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         // Inside padding matches every other button
                         // in the app: no button_padding override, and
                         // the fields use the same inset. Every
@@ -845,7 +859,18 @@ impl Atlas {
                         // Never let the row exceed the panel: overflow here
                         // feeds back into the stored panel width and
                         // expands it to maximum, defeating resizing.
-                        let field_width = ((goto_width - reserved) / 2.0).clamp(0.0, 240.0);
+                        // When stacked, the fields share the row with
+                        // the label only and the wrapped layout moves
+                        // Go/Clear below them.
+                        let label_width = reserved
+                            - crate::ui_polish::button_width(ui, "Go")
+                            - crate::ui_polish::button_width(ui, "Clear")
+                            - ui.spacing().item_spacing.x * 2.0;
+                        let field_width = if goto_stacked {
+                            ((goto_width - label_width) / 2.0).clamp(40.0, 240.0)
+                        } else {
+                            ((goto_width - reserved) / 2.0).clamp(0.0, 240.0)
+                        };
                         let mut submit = false;
                         // Map centre is X/Z (Y is elevation), as on
                         // the web map's goto-x/goto-z fields.

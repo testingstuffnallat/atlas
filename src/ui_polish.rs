@@ -414,13 +414,13 @@ impl SidebarWidths {
         window_width: f32,
         max_fraction: f32,
     ) -> std::ops::RangeInclusive<f32> {
-        let cap = (window_width * max_fraction).clamp(160., self.max);
+        let cap = (window_width * max_fraction).clamp(self.min, self.max);
         let min = self.min.min(cap);
         min..=cap.max(min)
     }
     pub fn responsive_default(self, window_width: f32, max_fraction: f32) -> f32 {
         self.default
-            .min((window_width * max_fraction).clamp(160., self.max))
+            .min((window_width * max_fraction).clamp(self.min, self.max))
     }
 }
 
@@ -433,7 +433,9 @@ pub fn window_width(ctx: &egui::Context) -> f32 {
 /// measured auto-fit width clamped to this range.
 pub const NAV_SIDEBAR: SidebarWidths = SidebarWidths {
     default: 192.0,
-    min: 160.0,
+    // Rows wrap/truncate, so navigation can shrink well below the
+    // longest entry instead of snapping back at 160.
+    min: 128.0,
     max: 320.0,
 };
 /// Map toolbar item spacing, one token for the import selector,
@@ -441,13 +443,19 @@ pub const NAV_SIDEBAR: SidebarWidths = SidebarWidths {
 pub const MAP_TOOLBAR_SPACING: egui::Vec2 = egui::vec2(10.0, 7.0);
 pub const LIST_SIDEBAR: SidebarWidths = SidebarWidths {
     default: 320.0,
-    // 240 keeps the Base Planning drag-to-narrow behaviour at large text.
-    min: 240.0,
+    // Sensible floor, not a content width: list rows wrap or
+    // truncate (Base Planning names cut off), search fields and
+    // sliders flex, and button groups stack, so panels shrink to
+    // here without clipping or snapping back. The old 240 floor
+    // read as the panel refusing to resize.
+    min: 176.0,
     max: 520.0,
 };
 pub const INSPECTOR_SIDEBAR: SidebarWidths = SidebarWidths {
     default: 340.0,
-    min: 270.0,
+    // Detail rows carry value boxes and Remove buttons beside
+    // names, so the inspector floor stays a little wider.
+    min: 216.0,
     max: 540.0,
 };
 
@@ -1951,7 +1959,10 @@ pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
         .corner_radius(BADGE_RADIUS)
         .show(ui, |ui| {
             ui.add(
+                // Truncate inside the column instead of forcing
+                // the panel wider; full text stays on hover.
                 egui::Label::new(RichText::new(text).small().strong().color(color))
+                    .wrap_mode(egui::TextWrapMode::Truncate)
                     .selectable(false),
             );
         })
@@ -2056,10 +2067,15 @@ fn search_field_impl(
     escape_clears: bool,
 ) -> egui::Response {
     ui.horizontal(|ui| {
+        // Reserve the clear button (28), the item gap and the
+        // field's own frame: reserving only 36 made the row 2pt
+        // wider than the column once a search showed the clear
+        // button, and that excess expanded the scroll content and
+        // the stored panel width by 2pt every frame.
         let response = ui.add(
             egui::TextEdit::singleline(query)
                 .hint_text(RichText::new(hint).color(MUTED()))
-                .desired_width((ui.available_width() - 36.).max(80.)),
+                .desired_width((ui.available_width() - 40.).max(48.)),
         );
         if focus_shortcut {
             search_keyboard(ui.ctx(), query, &response);
@@ -2342,6 +2358,19 @@ pub fn truncated_label(
     response.on_hover_text(full_text)
 }
 
+/// A filesystem path on one line, truncating to the column with
+/// the full path on hover. A plain weak label let a long
+/// unbreakable path widen the scroll content, which expanded the
+/// panel frame past the width the user dragged it to.
+pub fn path_label(ui: &mut egui::Ui, path: &str) -> egui::Response {
+    truncated_label(
+        ui,
+        ui.available_width().max(0.0),
+        RichText::new(path).weak(),
+        path,
+    )
+}
+
 /// A left-aligned label inside a list row. Unlike `truncated_label`
 /// (status bars and table cells, which must stay one line), this
 /// grows to fit wrapped text when wrapping is enabled.
@@ -2478,14 +2507,16 @@ pub fn slider(
         // below, instead of the row forcing the panel wider.
         ui.label(text);
         let value_reserved = text_width(ui, value_sample) + 24. + ui.spacing().item_spacing.x;
-        ui.spacing_mut().slider_width =
-            (ui.available_width() - value_reserved).clamp(SLIDER_MIN_WIDTH, SLIDER_MAX_WIDTH);
+        ui.spacing_mut().slider_width = (ui.available_width() - value_reserved)
+            .clamp(24.0, SLIDER_MAX_WIDTH)
+            .min((ui.available_width() - value_reserved).max(24.0));
         let response = ui.add(slider.text(""));
         ui.spacing_mut().slider_width = previous;
         return response;
     }
-    ui.spacing_mut().slider_width =
-        (ui.available_width() - reserved).clamp(SLIDER_MIN_WIDTH, SLIDER_MAX_WIDTH);
+    ui.spacing_mut().slider_width = (ui.available_width() - reserved)
+        .clamp(SLIDER_MIN_WIDTH, SLIDER_MAX_WIDTH)
+        .min((ui.available_width() - reserved).max(24.0));
     let response = ui.add(slider);
     ui.spacing_mut().slider_width = previous;
     response
@@ -2519,7 +2550,9 @@ pub fn wrapped_toolbar_slider(
     }
     let remaining = (ui.max_rect().right() - ui.cursor().min.x).max(0.0);
     let previous = ui.spacing().slider_width;
-    ui.spacing_mut().slider_width = (remaining - reserved).clamp(SLIDER_MIN_WIDTH, SLIDER_WIDTH);
+    ui.spacing_mut().slider_width = (remaining - reserved)
+        .clamp(SLIDER_MIN_WIDTH, SLIDER_WIDTH)
+        .min((remaining - reserved).max(24.0));
     let response = ui.add(slider);
     ui.spacing_mut().slider_width = previous;
     response
@@ -4211,6 +4244,83 @@ mod tests {
             )),
             "label truncated despite room"
         );
+    }
+
+    #[test]
+    fn sidebar_minimums_shrink_and_content_fits_them() {
+        // Panels used to stop at 240/270 and snap back when dragged
+        // narrower. The floors are now sensible minimums, and the
+        // shared controls wrap, stack or truncate inside them
+        // instead of painting past the panel edge.
+        assert!(NAV_SIDEBAR.min <= 128.0);
+        assert!(LIST_SIDEBAR.min <= 176.0);
+        assert!(INSPECTOR_SIDEBAR.min <= 216.0);
+        for widths in [NAV_SIDEBAR, LIST_SIDEBAR, INSPECTOR_SIDEBAR] {
+            let range = widths.responsive_range(1400., 0.42);
+            assert_eq!(*range.start(), widths.min);
+        }
+        let ctx = egui::Context::default();
+        crate::apply_atlas_theme(&ctx, 18.0);
+        let mut query = String::new();
+        let mut depth = 0f32;
+        let mut output = None;
+        for _ in 0..3 {
+            output = Some(ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900., 500.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::SidePanel::left("test-min-panel")
+                        .exact_width(LIST_SIDEBAR.min)
+                        .show(ctx, |ui| {
+                            sidebar_scroll_pill(ui, "test-min-scroll", false, |ui| {
+                                search_field(ui, &mut query, "Search objects…");
+                                slider(
+                                    ui,
+                                    egui::Slider::new(&mut depth, 0.0..=2000.0)
+                                        .text("Base Depth")
+                                        .suffix(" m"),
+                                    "Base Depth",
+                                    "2000 m",
+                                );
+                                badge(ui, "A very long badge label that cannot fit", GOLD());
+                                button_group(ui, |ui| {
+                                    let _ = ui.button("Expand All");
+                                    let _ = ui.button("Collapse All");
+                                });
+                                let _ = selectable_row(
+                                    ui,
+                                    true,
+                                    "A long list entry name",
+                                    "A long list entry name",
+                                );
+                                ui.checkbox(&mut true, "Player and Vehicles Across Layers");
+                            });
+                        });
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.label("Centre");
+                    });
+                },
+            ));
+        }
+        let output = output.unwrap();
+        for shape in &output.shapes {
+            if let egui::Shape::Text(text) = &shape.shape
+                && text.galley.text() != "Centre"
+            {
+                let right = text.pos.x + text.galley.size().x;
+                assert!(
+                    right <= LIST_SIDEBAR.min + 1.,
+                    "{:?} extends to {right} past panel {}",
+                    text.galley.text(),
+                    LIST_SIDEBAR.min
+                );
+            }
+        }
     }
 
     #[test]
