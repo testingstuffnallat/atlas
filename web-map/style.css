@@ -62,8 +62,10 @@ label:has(input:disabled) { color: var(--muted); cursor: default; }
 .note { color: var(--muted); font-size: 12px; margin: 8px 0 0; }
 .button-row { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0; }
 .mode-row button { border-color: var(--accent); }
-#layer-name { display: block; margin-top: 6px; }
-#layer-slider, #radiation-radius, #scanner-list input[type="range"] { width: 100%; }
+.layer-row { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+#layer-name { min-width: 0; overflow-wrap: anywhere; }
+#layer-slider { width: 120px; flex: 0 1 120px; min-width: 48px; }
+#radiation-radius, #scanner-list input[type="range"] { width: 100%; }
 #search, #scanner-target { width: 100%; margin: 6px 0; }
 #object-list { min-width: 0; }
 .category { margin-top: 4px; }

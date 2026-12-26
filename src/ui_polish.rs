@@ -413,6 +413,9 @@ pub const SLIDER_MAX_WIDTH: f32 = 640.;
 /// the flexing helper, and default combo width outside sidebars.
 /// Both are set in the theme spacing.
 pub const SLIDER_WIDTH: f32 = 160.;
+/// Rail width for compact layer sliders whose current value or
+/// layer name sits beside the rail instead of above it.
+pub const COMPACT_SLIDER_WIDTH: f32 = 120.;
 pub const COMBO_WIDTH: f32 = 180.;
 
 /// Minimum content width of a metric card.
@@ -2839,6 +2842,70 @@ pub fn slider(
     text: &str,
     value_sample: &str,
 ) -> egui::Response {
+    slider_with_max_width(ui, slider, text, value_sample, SLIDER_MAX_WIDTH)
+}
+
+/// Like `slider`, but the rail never grows past the compact layer
+/// width. The value and label still sit to the right of the rail.
+pub fn compact_slider(
+    ui: &mut egui::Ui,
+    slider: egui::Slider<'_>,
+    text: &str,
+    value_sample: &str,
+) -> egui::Response {
+    slider_with_max_width(ui, slider, text, value_sample, COMPACT_SLIDER_WIDTH)
+}
+
+/// Compact slider with its current label to the right of the rail,
+/// on the same row, instead of a label above a full-width rail.
+/// `widest_label_width` reserves room for the longest label the
+/// caller can show, so the rail does not resize as the label
+/// changes; in a narrow panel the rail shrinks first and the
+/// label wraps beside it rather than forcing the panel wider.
+pub fn compact_slider_with_side_label(
+    ui: &mut egui::Ui,
+    slider: egui::Slider<'_>,
+    label: &str,
+    widest_label_width: f32,
+    salt: &str,
+) -> egui::Response {
+    let id = ui.make_persistent_id(("atlas-slider", salt));
+    ui.scope_builder(egui::UiBuilder::new().id(id), |ui| {
+        ui.horizontal(|ui| {
+            let label_width = widest_label_width;
+            let previous = ui.spacing().slider_width;
+            ui.spacing_mut().slider_width = compact_side_label_rail_width(
+                ui.available_width(),
+                label_width,
+                ui.spacing().item_spacing.x,
+            );
+            let response = ui.add(slider);
+            ui.spacing_mut().slider_width = previous;
+            ui.add(egui::Label::new(RichText::new(label).strong()).wrap());
+            response
+        })
+        .inner
+    })
+    .inner
+}
+
+/// Rail width for `compact_slider_with_side_label`: capped at the
+/// compact width, shrunk to leave room for the widest label, and
+/// never below the slider minimum unless the row itself is
+/// narrower than that.
+fn compact_side_label_rail_width(available: f32, label_width: f32, spacing: f32) -> f32 {
+    (available - label_width - spacing)
+        .clamp(SLIDER_MIN_WIDTH, COMPACT_SLIDER_WIDTH)
+        .min((available - spacing).max(24.0))
+}
+
+fn slider_with_max_width(
+    ui: &mut egui::Ui,
+    slider: egui::Slider<'_>,
+    text: &str,
+    value_sample: &str,
+    max_width: f32,
+) -> egui::Response {
     // A stable id from the label, not the auto-id sequence: a
     // conditional widget appearing or disappearing above the
     // slider (the old Power Generation "Example" label did this
@@ -2847,14 +2914,14 @@ pub fn slider(
     // labels in different rows stay distinct.
     let salt = if text.is_empty() { value_sample } else { text };
     if salt.is_empty() {
-        slider_inner(ui, slider, text, value_sample)
+        slider_inner(ui, slider, text, value_sample, max_width)
     } else {
         // push_id alone still mixes the parent auto-id sequence
         // into the child unique id, so use a global scope seeded
         // from the parent's stable id plus the label.
         let id = ui.make_persistent_id(("atlas-slider", salt));
         ui.scope_builder(egui::UiBuilder::new().id(id), |ui| {
-            slider_inner(ui, slider, text, value_sample)
+            slider_inner(ui, slider, text, value_sample, max_width)
         })
         .inner
     }
@@ -2865,6 +2932,7 @@ fn slider_inner(
     slider: egui::Slider<'_>,
     text: &str,
     value_sample: &str,
+    max_width: f32,
 ) -> egui::Response {
     // Value box: measured text plus DragValue padding; label measured
     // as-is. Two item gaps separate rail, value and label.
@@ -2880,14 +2948,14 @@ fn slider_inner(
         ui.label(text);
         let value_reserved = text_width(ui, value_sample) + 24. + ui.spacing().item_spacing.x;
         ui.spacing_mut().slider_width = (ui.available_width() - value_reserved)
-            .clamp(24.0, SLIDER_MAX_WIDTH)
+            .clamp(24.0, max_width)
             .min((ui.available_width() - value_reserved).max(24.0));
         let response = ui.add(slider.text(""));
         ui.spacing_mut().slider_width = previous;
         return response;
     }
     ui.spacing_mut().slider_width = (ui.available_width() - reserved)
-        .clamp(SLIDER_MIN_WIDTH, SLIDER_MAX_WIDTH)
+        .clamp(SLIDER_MIN_WIDTH, max_width)
         .min((ui.available_width() - reserved).max(24.0));
     let response = ui.add(slider);
     ui.spacing_mut().slider_width = previous;
@@ -4580,6 +4648,89 @@ mod tests {
             );
         }
         assert!(sizes[1] > sizes[0] + 5., "sizes {sizes:?}");
+    }
+
+    #[test]
+    fn compact_layer_slider_puts_name_right_of_shrunk_rail() {
+        // Guardrail: the Map layer name sits beside a compact rail,
+        // never above a full-width rail, and the row fits the
+        // narrowest list panel by shrinking the rail and wrapping
+        // the name beside it.
+        assert_eq!(
+            compact_side_label_rail_width(320., 150., 8.),
+            COMPACT_SLIDER_WIDTH
+        );
+        assert_eq!(
+            compact_side_label_rail_width(176., 150., 8.),
+            SLIDER_MIN_WIDTH
+        );
+        for width in [320., LIST_SIDEBAR.min] {
+            let ctx = egui::Context::default();
+            crate::apply_atlas_theme(&ctx, 18.0);
+            let mut step = 1usize;
+            let mut slider_rect = egui::Rect::NOTHING;
+            let mut output = None;
+            for _ in 0..3 {
+                output = Some(ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 200.),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let widest = text_width(ui, "Inactive Lava Zone");
+                            slider_rect = compact_slider_with_side_label(
+                                ui,
+                                egui::Slider::new(&mut step, 1..=5)
+                                    .integer()
+                                    .step_by(1.0)
+                                    .show_value(false),
+                                "Surface",
+                                widest,
+                                "Map Layer",
+                            )
+                            .rect;
+                        });
+                    },
+                ));
+            }
+            assert!(
+                slider_rect.width() <= COMPACT_SLIDER_WIDTH + 1.,
+                "rail {} wider than compact cap at panel {width}",
+                slider_rect.width()
+            );
+            let output = output.unwrap();
+            let label = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == "Surface" => Some(text),
+                    _ => None,
+                })
+                .expect("layer name painted");
+            assert!(
+                label.pos.x >= slider_rect.right(),
+                "layer name at {} not right of rail ending {}",
+                label.pos.x,
+                slider_rect.right()
+            );
+            assert!(
+                (label.pos.y - slider_rect.top()).abs() < slider_rect.height(),
+                "layer name not on the slider row"
+            );
+            assert!(
+                label.pos.x + label.galley.size().x <= width + 1.,
+                "layer name overflows panel {width}"
+            );
+        }
+        // Web map mirrors the desktop row: slider first, name right.
+        let html = include_str!("../web-map/index.html");
+        let css = include_str!("../web-map/style.css");
+        assert!(html.find("layer-slider").unwrap() < html.find("layer-name").unwrap());
+        assert!(css.contains("#layer-slider { width: 120px;"));
     }
 
     #[test]

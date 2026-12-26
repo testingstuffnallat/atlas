@@ -373,17 +373,30 @@ impl Atlas {
                                     let mut step = self.biome_step.index().clamp(1, 5);
                                     self.biome_step =
                                         derive_map_layer(false, self.biome_step, self.cave_step, 0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.strong(self.meta.layer_name(self.biome_step));
-                                    });
-                                    crate::ui_polish::slider(
+                                    // Compact rail with the layer name
+                                    // to its right, reserving room for
+                                    // the longest biome layer name so
+                                    // the rail does not resize between
+                                    // layers.
+                                    let layer_name = self.meta.layer_name(self.biome_step);
+                                    let widest_layer_name = MapLayer::BIOME
+                                        .iter()
+                                        .map(|layer| {
+                                            crate::ui_polish::text_width(
+                                                ui,
+                                                &self.meta.layer_name(*layer),
+                                            )
+                                        })
+                                        .fold(0.0_f32, f32::max);
+                                    crate::ui_polish::compact_slider_with_side_label(
                                         ui,
                                         egui::Slider::new(&mut step, 1..=5)
                                             .integer()
                                             .step_by(1.0)
                                             .show_value(false),
-                                        "",
-                                        "",
+                                        &layer_name,
+                                        widest_layer_name,
+                                        "Map Layer",
                                     );
                                     self.biome_step = MapLayer::from_index(step)
                                         .unwrap_or(MapLayer::Surface);
@@ -399,7 +412,7 @@ impl Atlas {
                                     || old_cave != self.cave_step;
                                 if self.layer == MapLayer::HeightSlice {
                                     let cave_y_sample = format!("{} m", MAP_DEPTH_MIN_Y as i32);
-                                    let changed = crate::ui_polish::slider(
+                                    let changed = crate::ui_polish::compact_slider(
                                         ui,
                                         egui::Slider::new(
                                             &mut self.cave_height,
