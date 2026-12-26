@@ -2188,19 +2188,6 @@ impl Planner {
                     }
                     ui.label(format!("{}º", self.yaw as u16 * 90));
                 });
-                // Constrained to the panel width so this long label
-                // cannot hold the panel wider than the user dragged
-                // it; it wraps inside the button at narrow widths.
-                if ui
-                    .add_sized(
-                        [ui.available_width(), crate::ui_polish::row_height(ui)],
-                        egui::Button::new("Deselect Catalogue Piece")
-                            .wrap_mode(egui::TextWrapMode::Wrap),
-                    )
-                    .clicked()
-                {
-                    self.selected_piece = None;
-                }
                 let remove_selected = ui.add_enabled(
                     !self.selected_ids.is_empty(),
                     crate::ui_polish::danger_button("Remove Selected"),

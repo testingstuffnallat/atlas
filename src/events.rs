@@ -85,7 +85,7 @@ pub struct Events {
     prepared_search: Vec<String>,
     list_cache: Option<ListCache>,
     badge_save: Option<std::sync::Arc<serde_json::Value>>,
-    badges: std::sync::Arc<Vec<Option<(String, egui::Color32)>>>,
+    badges: std::sync::Arc<Vec<Vec<(String, egui::Color32)>>>,
 }
 impl Events {
     #[cfg(test)]
@@ -247,37 +247,36 @@ impl Events {
         let Some(document) = &self.document else {
             return;
         };
-        match &self.save {
-            None => {
-                if self.badge_save.is_some() || !self.badges.is_empty() {
-                    self.badge_save = None;
-                    self.badges = std::sync::Arc::new(Vec::new());
-                    if let Some(cache) = &mut self.list_cache {
-                        cache.height_key = None;
+        let save_matches = match (&self.badge_save, &self.save) {
+            (None, None) => true,
+            (Some(cached), Some(save)) => std::sync::Arc::ptr_eq(cached, save),
+            _ => false,
+        };
+        if save_matches && self.badges.len() == document.events.len() && !document.events.is_empty() {
+            return;
+        }
+        if document.events.is_empty() && self.badges.is_empty() && save_matches {
+            return;
+        }
+        self.badges = std::sync::Arc::new(
+            document
+                .events
+                .iter()
+                .map(|event| {
+                    let mut badges = Vec::new();
+                    if event_is_unused(event) {
+                        badges.push(("Unused".to_owned(), crate::ui_polish::GOLD()));
                     }
-                }
-            }
-            Some(save) => {
-                if self
-                    .badge_save
-                    .as_ref()
-                    .is_some_and(|cached| std::sync::Arc::ptr_eq(cached, save))
-                    && self.badges.len() == document.events.len()
-                {
-                    return;
-                }
-                self.badges = std::sync::Arc::new(
-                    document
-                        .events
-                        .iter()
-                        .map(|event| Some(event_badge(save, &event.id)))
-                        .collect(),
-                );
-                self.badge_save = Some(save.clone());
-                if let Some(cache) = &mut self.list_cache {
-                    cache.height_key = None;
-                }
-            }
+                    if let Some(save) = &self.save {
+                        badges.push(event_badge(save, &event.id));
+                    }
+                    badges
+                })
+                .collect(),
+        );
+        self.badge_save = self.save.clone();
+        if let Some(cache) = &mut self.list_cache {
+            cache.height_key = None;
         }
     }
 
@@ -510,27 +509,29 @@ impl Events {
                                             ui.add_space(crate::ui_polish::COLLAPSING_INDENT);
                                             ui.spacing_mut().item_spacing.x =
                                                 crate::ui_polish::SPACE_SM;
-                                            let badge =
-                                                badges.get(*index).and_then(|badge| badge.clone());
-                                            let color = badge
-                                                .as_ref()
+                                            let row_badges =
+                                                badges.get(*index).cloned().unwrap_or_default();
+                                            let color = row_badges
+                                                .last()
                                                 .map(|(_, color)| *color)
                                                 .unwrap_or(ui.visuals().text_color());
-                                            let badge_text_width =
-                                                badge.as_ref().map(|(text, _)| {
+                                            let badge_text_widths: Vec<f32> = row_badges
+                                                .iter()
+                                                .map(|(text, badge_color)| {
                                                     ui.painter()
                                                         .layout_no_wrap(
                                                             text.clone(),
                                                             egui::TextStyle::Small
                                                                 .resolve(ui.style()),
-                                                            color,
+                                                            *badge_color,
                                                         )
                                                         .size()
                                                         .x
-                                                });
+                                                })
+                                                .collect();
                                             let width = event_row_width(
                                                 ui.available_width(),
-                                                badge_text_width,
+                                                &badge_text_widths,
                                                 ui.spacing().item_spacing.x,
                                             );
                                             // One tooltip only: the complete
@@ -554,8 +555,18 @@ impl Events {
                                             if response.clicked() {
                                                 self.selected = Some(*index);
                                             }
-                                            if let Some((badge, color)) = badge {
-                                                crate::ui_polish::badge(ui, &badge, color);
+                                            for (badge, badge_color) in row_badges {
+                                                if badge == "Unused" {
+                                                    crate::ui_polish::classification_badge(
+                                                        ui, &badge,
+                                                    );
+                                                } else {
+                                                    crate::ui_polish::badge(
+                                                        ui,
+                                                        &badge,
+                                                        badge_color,
+                                                    );
+                                                }
                                             }
                                         });
                                     }
@@ -584,6 +595,9 @@ impl Events {
                     let event = &document.events[index];
                     ui.add_space(crate::ui_polish::PAGE_TOP_INSET);
                     crate::ui_polish::heading(ui, event_label(event));
+                    if event_is_unused(event) {
+                        crate::ui_polish::classification_badge(ui, "Unused");
+                    }
                     if let Some(save) = &self.save {
                         let (text, color) = event_badge(save, &event.id);
                         crate::ui_polish::badge(ui, &text, color);
@@ -735,7 +749,7 @@ impl Events {
 }
 fn ensure_heights(
     list_cache: &mut Option<ListCache>,
-    badges: &[Option<(String, egui::Color32)>],
+    badges: &[Vec<(String, egui::Color32)>],
     ui: &egui::Ui,
     width: f32,
 ) {
@@ -762,26 +776,30 @@ fn ensure_heights(
                 category, count, ..
             } => crate::ui_polish::group_header_height(ui, category, *count, content_width),
             ListRow::Event { index, title } => {
-                let badge_width =
-                    badges
-                        .get(*index)
-                        .and_then(|badge| badge.as_ref())
-                        .map(|(text, color)| {
-                            ui.painter()
-                                .layout_no_wrap(
-                                    text.clone(),
-                                    egui::TextStyle::Small.resolve(ui.style()),
-                                    *color,
-                                )
-                                .size()
-                                .x
-                        });
+                let badge_widths: Vec<f32> = badges
+                    .get(*index)
+                    .map(|row_badges| {
+                        row_badges
+                            .iter()
+                            .map(|(text, color)| {
+                                ui.painter()
+                                    .layout_no_wrap(
+                                        text.clone(),
+                                        egui::TextStyle::Small.resolve(ui.style()),
+                                        *color,
+                                    )
+                                    .size()
+                                    .x
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let row_width = event_row_width(
                     (content_width
                         - crate::ui_polish::COLLAPSING_INDENT
                         - crate::ui_polish::SPACE_SM)
                         .max(24.0),
-                    badge_width,
+                    &badge_widths,
                     ui.spacing().item_spacing.x,
                 );
                 crate::ui_polish::text_list_row_height(ui, title.clone(), row_width, None)
@@ -818,10 +836,11 @@ fn display_message(event: &Event) -> &str {
 /// sidebar scroll area expands the resizable panel frame, which egui
 /// stores and re-applies wider on the next frame until the detail panel
 /// is squeezed off-screen.
-fn event_row_width(available: f32, badge_text_width: Option<f32>, item_spacing: f32) -> f32 {
-    let reserved = badge_text_width
+fn event_row_width(available: f32, badge_text_widths: &[f32], item_spacing: f32) -> f32 {
+    let reserved: f32 = badge_text_widths
+        .iter()
         .map(|text| text + crate::ui_polish::BADGE_HORIZONTAL_PADDING + item_spacing)
-        .unwrap_or(0.0);
+        .sum();
     (available - reserved).max(32.0)
 }
 /// Keep a full-width click target while the trailing spacer anchors text left.
@@ -1060,11 +1079,16 @@ mod tests {
         // and egui stored that wider rect for the next frame, pushing the
         // detail panel off-screen (black) within a few frames.
         assert_eq!(
-            event_row_width(306.0, Some(53.2), 8.0),
+            event_row_width(306.0, &[53.2], 8.0),
             306.0 - 53.2 - 14.0 - 8.0
         );
-        assert_eq!(event_row_width(306.0, None, 8.0), 306.0);
-        assert_eq!(event_row_width(40.0, Some(100.0), 8.0), 32.0);
+        assert_eq!(event_row_width(306.0, &[], 8.0), 306.0);
+        assert_eq!(event_row_width(40.0, &[100.0], 8.0), 32.0);
+        // Unused plus a save-status badge reserve both pills.
+        assert_eq!(
+            event_row_width(306.0, &[40.0, 53.2], 8.0),
+            306.0 - 40.0 - 53.2 - 28.0 - 16.0
+        );
         let mut app = Events::new(PathBuf::from("/no-events"));
         let mut events = String::new();
         for i in 0..30 {

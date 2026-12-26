@@ -1232,10 +1232,20 @@ fn selectable_text_layout(
     width: f32,
     right_text: Option<&str>,
 ) -> (f32, std::sync::Arc<egui::Galley>, f32) {
+    selectable_text_layout_reserved(ui, text, width, right_text, 0.0)
+}
+
+fn selectable_text_layout_reserved(
+    ui: &egui::Ui,
+    text: egui::WidgetText,
+    width: f32,
+    right_text: Option<&str>,
+    extra_reserve: f32,
+) -> (f32, std::sync::Arc<egui::Galley>, f32) {
     let padding = ui.spacing().button_padding;
     let right = right_text
         .filter(|text| !text.is_empty())
-        .map(|text| text_width(ui, text) + ui.spacing().item_spacing.x)
+        .map(|text| text_width(ui, text) + ui.spacing().item_spacing.x + extra_reserve)
         .unwrap_or(0.0);
     let full_inner = (width - padding.x * 2.0).max(1.0);
     let inner = (full_inner - right).max(1.0);
@@ -1308,7 +1318,45 @@ pub fn selectable_row_sized(
     width: f32,
     right_text: Option<&str>,
 ) -> egui::Response {
-    let (height, galley, right) = selectable_text_layout(ui, text.into(), width, right_text);
+    selectable_row_sized_inner(ui, selected, text, full_text, width, right_text, None)
+}
+
+/// `selectable_row_sized` with a compact classification tag pill
+/// (Legacy/Unused) at the right edge instead of plain right text.
+pub fn selectable_row_tagged(
+    ui: &mut egui::Ui,
+    selected: bool,
+    text: impl Into<egui::WidgetText>,
+    full_text: &str,
+    width: f32,
+    tag: Option<&str>,
+) -> egui::Response {
+    selectable_row_sized_inner(ui, selected, text, full_text, width, None, tag)
+}
+
+fn selectable_row_sized_inner(
+    ui: &mut egui::Ui,
+    selected: bool,
+    text: impl Into<egui::WidgetText>,
+    full_text: &str,
+    width: f32,
+    right_text: Option<&str>,
+    tag: Option<&str>,
+) -> egui::Response {
+    // Reserve the pill width through the plain right-text slot by
+    // measuring a padded label, then paint the pill in that slot.
+    let tag_reserve = tag.map(|tag| {
+        let pill = value_box_width(ui, tag);
+        let plain = text_width(ui, tag);
+        (pill - plain).max(0.0)
+    });
+    let (height, galley, right) = selectable_text_layout_reserved(
+        ui,
+        text.into(),
+        width,
+        right_text.or(tag),
+        tag_reserve.unwrap_or(0.0),
+    );
     let padding = ui.spacing().button_padding;
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(width.max(0.0), height), egui::Sense::click());
@@ -1351,10 +1399,56 @@ pub fn selectable_row_sized(
             visuals.text_color(),
         );
     }
+    if let Some(tag) = tag.filter(|text| !text.is_empty()) {
+        paint_classification_tag(ui, &painter, rect, padding.x, tag);
+    }
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), full_text)
     });
     response.hover_text_once(full_text)
+}
+
+/// Paint the Legacy/Unused pill at the right edge of `rect`,
+/// vertically centred, matching `classification_badge`.
+fn paint_classification_tag(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    padding_x: f32,
+    tag: &str,
+) {
+    let job = egui::WidgetText::from(RichText::new(tag).small().strong().color(GOLD()))
+        .into_layout_job(
+            ui.style(),
+            egui::FontSelection::Style(egui::TextStyle::Small),
+            egui::Align::Center,
+        );
+    let galley = painter.layout_job((*job).clone());
+    let pill = egui::Rect::from_center_size(
+        egui::pos2(
+            rect.right() - padding_x - (galley.size().x + BADGE_HORIZONTAL_PADDING) / 2.0,
+            rect.center().y,
+        ),
+        egui::vec2(
+            galley.size().x + BADGE_HORIZONTAL_PADDING,
+            galley.size().y + 6.0,
+        ),
+    );
+    painter.rect(
+        pill,
+        BADGE_RADIUS,
+        GOLD().gamma_multiply(0.12),
+        egui::Stroke::NONE,
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        egui::pos2(
+            pill.center().x - galley.size().x / 2.0,
+            pill.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        GOLD(),
+    );
 }
 
 /// A selectable list row with its icon slots inside the selection
@@ -1374,6 +1468,41 @@ pub fn selectable_icon_row(
     icon_size: f32,
     right_text: Option<(&str, Color32)>,
 ) -> egui::Response {
+    selectable_icon_row_inner(
+        ui, selected, text, full_text, width, icons, icon_size, right_text, None,
+    )
+}
+
+/// `selectable_icon_row` with a compact classification tag pill
+/// (Legacy/Unused) at the right edge instead of plain right text.
+#[allow(clippy::too_many_arguments)]
+pub fn selectable_icon_row_tagged(
+    ui: &mut egui::Ui,
+    selected: bool,
+    text: RichText,
+    full_text: &str,
+    width: f32,
+    icons: &[Option<egui::TextureHandle>],
+    icon_size: f32,
+    tag: Option<&str>,
+) -> egui::Response {
+    selectable_icon_row_inner(
+        ui, selected, text, full_text, width, icons, icon_size, None, tag,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn selectable_icon_row_inner(
+    ui: &mut egui::Ui,
+    selected: bool,
+    text: RichText,
+    full_text: &str,
+    width: f32,
+    icons: &[Option<egui::TextureHandle>],
+    icon_size: f32,
+    right_text: Option<(&str, Color32)>,
+    tag: Option<&str>,
+) -> egui::Response {
     let padding = ui.spacing().button_padding;
     let gap = ui.spacing().item_spacing.x;
     let icons_width = if icons.is_empty() {
@@ -1385,9 +1514,11 @@ pub fn selectable_icon_row(
     // A long status truncates inside the row instead of painting
     // back over the name and icons: it may take at most the inner
     // width left after a minimum name slot and the gap.
-    let right_width = right_text
-        .map(|(text, _)| text_width(ui, text).min((inner - gap - 24.0).max(0.0)))
-        .unwrap_or(0.0);
+    let right_width = match (right_text, tag) {
+        (Some((text, _)), _) => text_width(ui, text).min((inner - gap - 24.0).max(0.0)),
+        (None, Some(tag)) => value_box_width(ui, tag).min((inner - gap - 24.0).max(0.0)),
+        (None, None) => 0.0,
+    };
     let name_width = (inner
         - if right_width > 0.0 {
             right_width + gap
@@ -1402,7 +1533,8 @@ pub fn selectable_icon_row(
     // names with an "Available" status into two-line rows with the
     // name stranded at the top, so there the status shares the line
     // and the name truncates beside it instead.
-    let value_below = right_width > 0.0
+    let value_below = right_text.is_some()
+        && right_width > 0.0
         && !icons.is_empty()
         && list_entry_wrap()
         && name_measured > name_width
@@ -2040,6 +2172,12 @@ pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
         })
         .response;
     response.hover_text_once(text)
+}
+
+/// Compact Legacy/Unused tag: the one classification badge style
+/// shared by Crafting, Encyclopedia, Events and Blueprints rows.
+pub fn classification_badge(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    badge(ui, text, GOLD())
 }
 
 /// Width a `value_box` showing `text` needs, so callers can reserve

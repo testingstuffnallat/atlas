@@ -437,7 +437,7 @@ def _source_evidence(source, command, evidence):
         return int(value) if value == int(value) else value
 
     def clamped(var, low, high):
-        for index in origins.get(var, ()): 
+        for index in origins.get(var, ()):
             evidence.add_range(index, low, high)
 
     for match in re.finditer(

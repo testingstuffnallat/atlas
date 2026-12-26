@@ -1912,8 +1912,12 @@ fn guardrail_10_icon_slot_alignment_and_aspect() {
 }
 
 #[test]
-fn guardrail_11_crafting_hierarchy_checkbox_icon_name_order() {
+fn guardrail_11_crafting_hierarchy_checkbox_name_right_icon_order() {
     let source = include_str!("crafting.rs");
+    assert!(
+        !source.contains("category_label"),
+        "crafting rows must not show craft origin text"
+    );
     let check = source
         .split("\n    fn check_item")
         .nth(1)
@@ -1922,15 +1926,60 @@ fn guardrail_11_crafting_hierarchy_checkbox_icon_name_order() {
         .next()
         .unwrap();
     let checkbox = check.find("checkbox(&mut checked").unwrap();
-    let icon = check.find("self.icon(").unwrap();
     let name = check.find("Label::new(text)").unwrap();
+    let icon = check.find("self.icon(").unwrap();
     assert!(
-        checkbox < icon && icon < name,
-        "hierarchy order must be checkbox, icon, name"
+        checkbox < name && name < icon,
+        "hierarchy order must be checkbox, name, right icon"
     );
     assert!(
         check.contains("centered_row"),
         "hierarchy root must centre on one line"
+    );
+    assert!(
+        check.contains("Layout::right_to_left") && check.contains("ICON_SLOT"),
+        "hierarchy icon must use the shared slot at the far right"
+    );
+}
+
+#[test]
+fn legacy_unused_rows_carry_classification_tags() {
+    // Removing craft origin text must not remove the classification:
+    // legacy crafting rows carry a Legacy tag, and unused rows on
+    // the other Show Only Unused screens carry an Unused tag.
+    let crafting = include_str!("crafting.rs");
+    assert!(
+        crafting.contains("classification_badge(ui, \"Legacy\")")
+            && crafting.contains("is_legacy_group"),
+        "crafting legacy rows must carry a Legacy tag"
+    );
+    assert!(
+        !crafting.contains("category_label"),
+        "crafting rows must not restore craft origin text"
+    );
+    let encyclopedia = include_str!("encyclopedia.rs");
+    assert!(
+        encyclopedia.contains("selectable_row_tagged")
+            && encyclopedia.contains("unused.then_some(\"Unused\")")
+            && encyclopedia.contains("classification_badge(ui, \"Unused\")"),
+        "encyclopedia unused rows and detail must carry an Unused tag"
+    );
+    let events = include_str!("events.rs");
+    assert!(
+        events.contains("\"Unused\".to_owned()") && events.contains("classification_badge"),
+        "event unused rows and detail must carry an Unused tag"
+    );
+    let planning = include_str!("planning.rs");
+    assert!(
+        planning.contains("selectable_icon_row_tagged")
+            && planning.contains("classification_badge(ui, \"Unused\")"),
+        "blueprint unused rows and detail must carry an Unused tag"
+    );
+    let polish = include_str!("ui_polish.rs");
+    assert!(
+        polish.contains("pub fn classification_badge")
+            && polish.contains("paint_classification_tag"),
+        "classification tags must use the one shared badge style"
     );
 }
 
@@ -1951,6 +2000,10 @@ fn guardrail_12_rotate_and_remaining_label_formats() {
     assert!(
         planner.contains("ui.button(\"Rotate\")"),
         "Rotate button text"
+    );
+    assert!(
+        !planner.contains("Deselect Catalogue Piece"),
+        "Escape deselects the catalogue piece, no button"
     );
 }
 

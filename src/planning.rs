@@ -1626,22 +1626,37 @@ impl Tools {
                                     } else {
                                         ui.visuals().text_color()
                                     });
-                                    if crate::ui_polish::selectable_icon_row(
-                                        ui,
-                                        self.selected == *tech,
-                                        label,
-                                        &display,
-                                        ui.available_width(),
-                                        &[],
-                                        0.,
-                                        if known {
-                                            Some(("Available", ACCENT()))
-                                        } else {
-                                            None
-                                        },
-                                    )
-                                    .clicked()
-                                    {
+                                    let unused = data.blueprint_is_unused(tech);
+                                    let clicked = if unused {
+                                        crate::ui_polish::selectable_icon_row_tagged(
+                                            ui,
+                                            self.selected == *tech,
+                                            label,
+                                            &display,
+                                            ui.available_width(),
+                                            &[],
+                                            0.,
+                                            Some("Unused"),
+                                        )
+                                        .clicked()
+                                    } else {
+                                        crate::ui_polish::selectable_icon_row(
+                                            ui,
+                                            self.selected == *tech,
+                                            label,
+                                            &display,
+                                            ui.available_width(),
+                                            &[],
+                                            0.,
+                                            if known {
+                                                Some(("Available", ACCENT()))
+                                            } else {
+                                                None
+                                            },
+                                        )
+                                        .clicked()
+                                    };
+                                    if clicked {
                                         self.selected = tech.clone();
                                     }
                                 }
@@ -1677,6 +1692,9 @@ impl Tools {
                 let known = known(&self.selected);
                 let routes = data.blueprints.get(&self.selected);
                 crate::ui_polish::heading(ui, data.blueprint_label(&self.selected));
+                if data.blueprint_is_unused(&self.selected) {
+                    crate::ui_polish::classification_badge(ui, "Unused");
+                }
                 let source_labels = data.source_labels(&self.selected);
                 if !source_labels.is_empty() {
                     ui.weak(source_labels.join(" \u{2013} "));

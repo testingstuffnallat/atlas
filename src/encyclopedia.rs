@@ -420,6 +420,8 @@ impl Encyclopedia {
                                     &mut self.open,
                                     &mut self.selected,
                                     self.save.as_deref(),
+                                    &self.reachability,
+                                    self.acquisition_coverage,
                                 );
                             },
                         );
@@ -455,6 +457,8 @@ impl Encyclopedia {
                                         &mut self.open,
                                         &mut self.selected,
                                         self.save.as_deref(),
+                                        &self.reachability,
+                                        self.acquisition_coverage,
                                     );
                                 }
                             },
@@ -478,6 +482,9 @@ impl Encyclopedia {
                     let entry = &self.entries[index];
                     ui.add_space(crate::ui_polish::PAGE_TOP_INSET);
                     crate::ui_polish::heading(ui, entry_label(entry));
+                    if entry_is_unused(entry, &self.reachability, self.acquisition_coverage) {
+                        crate::ui_polish::classification_badge(ui, "Unused");
+                    }
                     if let Some(save) = &self.save {
                         let obtained = entry_obtained(save, entry);
                         crate::ui_polish::badge(
@@ -1625,6 +1632,8 @@ fn tree_ui(
     open: &mut HashSet<usize>,
     selected: &mut Option<usize>,
     save: Option<&serde_json::Value>,
+    evidence: &crate::reachability::Evidence,
+    coverage: AcquisitionCoverage,
 ) {
     for node in nodes {
         if !visible(node, matches) {
@@ -1646,8 +1655,16 @@ fn tree_ui(
                 } else {
                     RichText::new(&display)
                 };
-                if crate::ui_polish::selectable_row(ui, *selected == Some(*index), label, &display)
-                    .clicked()
+                let unused = entry_is_unused(entry, evidence, coverage);
+                if crate::ui_polish::selectable_row_tagged(
+                    ui,
+                    *selected == Some(*index),
+                    label,
+                    &display,
+                    ui.available_width(),
+                    unused.then_some("Unused"),
+                )
+                .clicked()
                 {
                     *selected = Some(*index);
                 }
@@ -1662,7 +1679,10 @@ fn tree_ui(
                     .id_salt(("encyclopedia_category", key))
                     .open(Some(expanded))
                     .show(ui, |ui| {
-                        tree_ui(ui, children, entries, matches, open, selected, save)
+                        tree_ui(
+                            ui, children, entries, matches, open, selected, save, evidence,
+                            coverage,
+                        )
                     });
                 if response.header_response.clicked() {
                     if expanded {
@@ -2506,7 +2526,17 @@ mod tests {
             };
             let _ = ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    tree_ui(ui, &tree, &entries, &[true], &mut open, &mut selected, None)
+                    tree_ui(
+                        ui,
+                        &tree,
+                        &entries,
+                        &[true],
+                        &mut open,
+                        &mut selected,
+                        None,
+                        &crate::reachability::Evidence::default(),
+                        AcquisitionCoverage::default(),
+                    )
                 });
             });
             !open.is_empty()

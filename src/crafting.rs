@@ -45,21 +45,6 @@ fn category_path(item: &Item, legacy_group: bool) -> Vec<&str> {
         _ => vec!["Other", &item.category],
     }
 }
-/// Construction-source label shown under each item, e.g.
-/// `Fabricator: Personal`. The category tree already nests these
-/// levels, but the item rows themselves only showed the raw imported
-/// category (`Equipment`), so the hierarchy was not visible on the
-/// row. The first two path levels name the station and its group.
-fn category_label(item: &Item, legacy_group: bool) -> String {
-    if legacy_group {
-        return format!("{} (Legacy)", item.category);
-    }
-    category_path(item, false)
-        .into_iter()
-        .take(2)
-        .collect::<Vec<_>>()
-        .join(": ")
-}
 pub struct Crafting {
     pub snapshot: Option<std::sync::Arc<serde_json::Value>>,
     use_inventory: bool,
@@ -303,7 +288,7 @@ impl Crafting {
             crate::ui_polish::paint_icon_aspect(ui, &texture, rect);
         }
     }
-    fn item_text(&self, ui: &mut egui::Ui, item: &Item, width: f32, legacy_group: bool) {
+    fn item_text(&self, ui: &mut egui::Ui, item: &Item, width: f32, legacy: bool) {
         ui.vertical(|ui| {
             ui.set_width(width.max(24.0));
             ui.set_max_width(width.max(24.0));
@@ -327,38 +312,28 @@ impl Crafting {
                 .halign(egui::Align::Min),
             )
             .hover_text_once(item_label(item));
-            ui.add(
-                egui::Label::new(crate::ui_polish::wrapped_list_text(
-                    ui,
-                    RichText::new(category_label(item, legacy_group))
-                        .small()
-                        .color(MUTED()),
-                    width.max(24.0),
-                    egui::TextStyle::Small,
-                ))
-                .wrap_mode(wrap_mode)
-                .halign(egui::Align::Min),
-            );
+            if legacy {
+                crate::ui_polish::classification_badge(ui, "Legacy");
+            }
         });
     }
-    /// Height of the two-line name/category block at `width`, so the
-    /// icon slot can centre against the text instead of sitting at
-    /// the top of a taller row.
-    fn item_text_height(ui: &egui::Ui, item: &Item, width: f32, legacy_group: bool) -> f32 {
+    /// Height of the item name at `width`, so the icon slot can
+    /// centre against the text instead of sitting at the top of a
+    /// taller row.
+    fn item_text_height(ui: &egui::Ui, item: &Item, width: f32, legacy: bool) -> f32 {
         crate::ui_polish::wrapped_text_height(
             ui,
             RichText::new(item_label(item)).strong().into(),
             width.max(24.0),
             egui::TextStyle::Body,
-        ) + ui.spacing().item_spacing.y
-            + crate::ui_polish::wrapped_text_height(
-                ui,
-                RichText::new(category_label(item, legacy_group))
-                    .small()
-                    .into(),
-                width.max(24.0),
-                egui::TextStyle::Small,
-            )
+        ) + if legacy {
+            // Badge pill plus the vertical item spacing above it.
+            egui::TextStyle::Small.resolve(ui.style()).size * 1.3
+                + 6.0
+                + ui.spacing().item_spacing.y
+        } else {
+            0.0
+        }
     }
     fn item_stepper(ui: &mut egui::Ui, item: &Item, count: &mut u64) {
         if crate::ui_polish::icon_button(
@@ -379,9 +354,9 @@ impl Crafting {
         }
     }
     fn item_row(&mut self, ui: &mut egui::Ui, item: &Item) {
-        let legacy_group = self.browse.is_legacy_group(&item.id);
         let mut count = self.plan.selected.get(&item.id).copied().unwrap_or(0);
         let focused = self.focused_item.as_deref() == Some(item.id.as_str());
+        let legacy = self.browse.is_legacy_group(&item.id);
         let mut row_clicked = false;
         ui.push_id(&item.id, |ui| {
             let (_, row_response) = crate::ui_polish::selectable_frame_clickable(
@@ -412,15 +387,11 @@ impl Crafting {
                     if crafting_item_row_stacked(available, icon, stepper, gap) {
                         ui.vertical(|ui| {
                             let text_width = available - icon - if icon > 0.0 { gap } else { 0.0 };
-                            let height = icon.max(Self::item_text_height(
-                                ui,
-                                item,
-                                text_width,
-                                legacy_group,
-                            ));
+                            let height =
+                                icon.max(Self::item_text_height(ui, item, text_width, legacy));
                             crate::ui_polish::centered_row(ui, available, height, |ui| {
                                 self.icon(ui, item.icon.as_deref(), crate::ui_polish::ICON_SLOT);
-                                self.item_text(ui, item, text_width, legacy_group);
+                                self.item_text(ui, item, text_width, legacy);
                             });
                             ui.horizontal(|ui| {
                                 Self::item_stepper(ui, item, &mut count);
@@ -430,11 +401,11 @@ impl Crafting {
                         let text_width =
                             available - icon - stepper - gap * if icon > 0.0 { 2.0 } else { 1.0 };
                         let height = icon
-                            .max(Self::item_text_height(ui, item, text_width, legacy_group))
+                            .max(Self::item_text_height(ui, item, text_width, legacy))
                             .max(28.0);
                         crate::ui_polish::centered_row(ui, available, height, |ui| {
                             self.icon(ui, item.icon.as_deref(), crate::ui_polish::ICON_SLOT);
-                            self.item_text(ui, item, text_width, legacy_group);
+                            self.item_text(ui, item, text_width, legacy);
                             Self::item_stepper(ui, item, &mut count);
                         });
                     }
@@ -496,42 +467,57 @@ impl Crafting {
         remaining: u64,
         total: u64,
         icon_item: Option<&Item>,
+        trailing_width: f32,
+        trailing: impl FnOnce(&mut egui::Ui),
     ) {
         let explicit = self.plan.gathered.contains(id);
         let mut checked = total > 0 && remaining == 0;
         let hover = crate::format::checkoff_hover(explicit, total > 0 && remaining == 0);
         let mut changed = false;
         if let Some(item) = icon_item.filter(|_| self.show_icons) {
-            // Hierarchy root: checkbox, then the icon in a slot the
-            // height of the text row, then the name, all centred on
-            // the same line. The icon never sits before the checkbox
-            // or above the text baseline.
-            let height = crate::ui_polish::row_height(ui);
-            let width = (ui.spacing().icon_width
-                + crate::ui_polish::CHECKBOX_SPACING
-                + height
-                + crate::ui_polish::text_width(ui, label)
-                + ui.spacing().item_spacing.x * 2.0)
-                .min(ui.available_width().max(0.0));
+            // Hierarchy root: checkbox and name stay on the left,
+            // any count/badge follows the name, and the icon sits
+            // in the shared slot at the far right of the row.
+            let height = crate::ui_polish::row_height(ui).max(crate::ui_polish::ICON_SLOT);
+            let width = ui.available_width().max(0.0);
+            let checkbox_width = ui.spacing().icon_width + ui.spacing().icon_spacing;
+            let label_width = hierarchy_label_width(
+                width,
+                checkbox_width,
+                trailing_width,
+                ui.spacing().item_spacing.x,
+            );
             crate::ui_polish::centered_row(ui, width, height, |ui| {
                 if ui.checkbox(&mut checked, "").hover_text_once(hover).changed() {
                     changed = true;
                 }
-                self.icon(ui, item.icon.as_deref(), height);
                 let text = RichText::new(label).color(if checked {
                     MUTED()
                 } else {
                     ui.visuals().text_color()
                 });
                 let text = if checked { text.strikethrough() } else { text };
-                if ui
-                    .add(egui::Label::new(text).sense(egui::Sense::click()))
-                    .hover_text_once(hover)
-                    .clicked()
-                {
+                let label_response = ui
+                    .allocate_ui_with_layout(
+                        egui::vec2(label_width, height),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(text)
+                                    .wrap_mode(egui::TextWrapMode::Truncate)
+                                    .sense(egui::Sense::click()),
+                            )
+                        },
+                    )
+                    .inner;
+                if label_response.hover_text_once(hover).clicked() {
                     checked = !checked;
                     changed = true;
                 }
+                trailing(ui);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.icon(ui, item.icon.as_deref(), crate::ui_polish::ICON_SLOT);
+                });
             });
         } else {
             ui.horizontal(|ui| {
@@ -547,6 +533,7 @@ impl Crafting {
                 {
                     changed = true;
                 }
+                trailing(ui);
             });
         }
         if changed {
@@ -573,41 +560,60 @@ impl Crafting {
             Checklist::occurrence_covered(&node.id, &self.plan.gathered, ancestor_covered);
         let remaining = if covered { 0 } else { node.quantity };
         if node.children.is_empty() {
-            ui.horizontal(|ui| {
-                self.check_item(
-                    ui,
-                    calculation,
-                    &node.id,
-                    &item_label(&item),
-                    remaining,
-                    node.quantity,
-                    root.then_some(&*item),
-                );
-                let count = RichText::new(crate::format::times(remaining))
-                    .color(if covered { MUTED() } else { ACCENT() })
-                    .strong();
-                ui.label(if covered {
-                    count.strikethrough()
+            let badge_text = if item.ingredients.is_empty() {
+                "Raw material"
+            } else {
+                "Ready to craft"
+            };
+            let badge_color = if covered {
+                MUTED()
+            } else if item.ingredients.is_empty() {
+                GOLD()
+            } else {
+                crate::ui_polish::ACCENT()
+            };
+            let count_text = crate::format::times(remaining);
+            let legacy = self.browse.is_legacy_group(&node.id);
+            let trailing_width = crate::ui_polish::text_width(ui, &count_text)
+                + crate::ui_polish::TEXT_PAD
+                + crate::ui_polish::value_box_width(ui, badge_text)
+                + ui.spacing().item_spacing.x
+                + if legacy {
+                    crate::ui_polish::value_box_width(ui, "Legacy") + ui.spacing().item_spacing.x
                 } else {
-                    count
-                });
-                crate::ui_polish::badge(
-                    ui,
-                    if item.ingredients.is_empty() {
-                        "Raw material"
+                    0.0
+                };
+            self.check_item(
+                ui,
+                calculation,
+                &node.id,
+                &item_label(&item),
+                remaining,
+                node.quantity,
+                root.then_some(&*item),
+                trailing_width,
+                |ui| {
+                    let count = RichText::new(count_text)
+                        .color(if covered { MUTED() } else { ACCENT() })
+                        .strong();
+                    ui.label(if covered {
+                        count.strikethrough()
                     } else {
-                        "Ready to craft"
-                    },
-                    if covered {
-                        MUTED()
-                    } else if item.ingredients.is_empty() {
-                        GOLD()
-                    } else {
-                        crate::ui_polish::ACCENT()
-                    },
-                );
-            });
+                        count
+                    });
+                    crate::ui_polish::badge(ui, badge_text, badge_color);
+                    if legacy {
+                        crate::ui_polish::classification_badge(ui, "Legacy");
+                    }
+                },
+            );
         } else {
+            let legacy = self.browse.is_legacy_group(&node.id);
+            let trailing_width = if legacy {
+                crate::ui_polish::value_box_width(ui, "Legacy")
+            } else {
+                0.0
+            };
             let mut header = crate::ui_polish::CollapsingCustomHeader::new(ui, path.clone(), true);
             header.show_header(ui, |ui| {
                 self.check_item(
@@ -618,6 +624,12 @@ impl Crafting {
                     remaining,
                     node.quantity,
                     root.then_some(&*item),
+                    trailing_width,
+                    |ui| {
+                        if legacy {
+                            crate::ui_polish::classification_badge(ui, "Legacy");
+                        }
+                    },
                 );
                 false
             });
@@ -655,6 +667,13 @@ impl Crafting {
             });
         }
     }
+}
+/// Width left for a hierarchy root name after reserving the
+/// checkbox on the left, any count/badge beside the name, and the
+/// shared icon slot at the far right.
+fn hierarchy_label_width(available: f32, checkbox: f32, trailing: f32, gap: f32) -> f32 {
+    let gaps = gap * if trailing > 0.0 { 3.0 } else { 2.0 };
+    (available - checkbox - trailing - crate::ui_polish::ICON_SLOT - gaps).max(0.0)
 }
 /// Whether a crafting item row must stack its quantity stepper
 /// below the icon and text. Stacking keeps the row's minimum width
@@ -994,6 +1013,7 @@ impl Crafting {
                                     .and_then(|entries| entries.get(id))
                                     .copied()
                                     .unwrap_or(*quantity);
+                                let legacy = self.browse.is_legacy_group(id);
                                 self.check_item(
                                     ui,
                                     &calculation,
@@ -1002,6 +1022,12 @@ impl Crafting {
                                     remaining,
                                     *quantity,
                                     None,
+                                    0.0,
+                                    |ui| {
+                                        if legacy {
+                                            crate::ui_polish::classification_badge(ui, "Legacy");
+                                        }
+                                    },
                                 );
                             });
                         }
@@ -1165,6 +1191,12 @@ mod tests {
         assert!(!crafting_item_row_stacked(260.0, 0.0, 110.0, 8.0));
     }
     #[test]
+    fn hierarchy_label_width_reserves_right_icon_slot() {
+        assert_eq!(hierarchy_label_width(800.0, 24.0, 0.0, 8.0), 724.0);
+        assert_eq!(hierarchy_label_width(800.0, 24.0, 120.0, 8.0), 596.0);
+        assert_eq!(hierarchy_label_width(60.0, 24.0, 120.0, 8.0), 0.0);
+    }
+    #[test]
     fn search_does_not_expand_the_item_panel() {
         // Searching forces category groups open and reveals rows
         // whose long unbreakable names used to allocate wider than
@@ -1271,7 +1303,7 @@ mod tests {
         let ctx = egui::Context::default();
         let _ = ctx.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                app.check_item(ui, &calculation, "raw", "Raw", 1, 1, None)
+                app.check_item(ui, &calculation, "raw", "Raw", 1, 1, None, 0.0, |_| {})
             });
         });
         assert!(app.icons.is_empty());
@@ -1313,27 +1345,11 @@ mod tests {
             category_path(&item("Water", "drink"), false),
             ["Fabricator", "Water"]
         );
-        assert_eq!(
-            category_label(&item("Equipment", "suit"), false),
-            "Fabricator: Personal"
-        );
-        assert_eq!(
-            category_label(&item("Water", "drink"), false),
-            "Fabricator: Water"
-        );
-        assert_eq!(
-            category_label(&item("Raw materials", "ore"), false),
-            "Raw Materials"
-        );
         // A row classified unused groups as legacy even when the
         // extractor did not flag the recipe itself.
         assert_eq!(
             category_path(&item("Interior Module", "cut"), true),
             ["Legacy Recipes", "Interior Module"]
-        );
-        assert_eq!(
-            category_label(&item("Interior Module", "cut"), true),
-            "Interior Module (Legacy)"
         );
     }
     #[test]
