@@ -89,6 +89,19 @@ pub struct Knowledge {
     pub entry_techtypes: std::collections::BTreeMap<String, Vec<String>>,
     pub recipe_categories: std::collections::BTreeMap<String, String>,
     pub ingredient_techs: std::collections::BTreeSet<String>,
+    /// Ingredient TechTypes of Cooked Food / Cured Food recipes.
+    /// Base Locations intersects this with fauna, so salt and other
+    /// non-fauna cured ingredients never become food fauna.
+    pub food_fauna_techs: std::collections::BTreeSet<String>,
+    /// TechTypes whose encyclopedia category is Leviathans.
+    pub leviathan_techs: std::collections::BTreeSet<String>,
+    /// Fauna TechTypes with aggressive/attack behaviour components
+    /// in the encyclopedia-details import.
+    pub hostile_fauna_techs: std::collections::BTreeSet<String>,
+    /// Fauna TechTypes with any behaviour-component evidence in the
+    /// details import. Absence means behaviour is unknown, not
+    /// proven passive.
+    pub known_fauna_techs: std::collections::BTreeSet<String>,
     /// Lowercase search haystacks parallel to guide foods/resources,
     /// built once at load instead of per frame.
     pub food_search: Vec<String>,
@@ -223,6 +236,83 @@ fn assemble(values: &[Arc<Value>], revisions: &[u64]) -> Result<Knowledge, Strin
             .filter_map(|i| tech_by_id.get(i["item"].as_str()?).cloned())
             .collect()
     };
+    let food_fauna_techs = {
+        let recipes = values[7].as_array().cloned().unwrap_or_default();
+        let tech_by_id: std::collections::BTreeMap<String, String> = recipes
+            .iter()
+            .filter_map(|r| {
+                Some((
+                    r["id"].as_str()?.to_owned(),
+                    r["tech_type"].as_str()?.to_owned(),
+                ))
+            })
+            .collect();
+        recipes
+            .iter()
+            .filter(|r| {
+                matches!(r["category"].as_str(), Some("Cooked Food" | "Cured Food"))
+                    && !r["legacy"].as_bool().unwrap_or(false)
+            })
+            .flat_map(|r| r["ingredients"].as_array().cloned().unwrap_or_default())
+            .filter_map(|i| tech_by_id.get(i["item"].as_str()?).cloned())
+            .collect()
+    };
+    let leviathan_techs = entries
+        .iter()
+        .filter(|entry| {
+            entry["category"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(|part| part == "Leviathans"))
+        })
+        .flat_map(|entry| {
+            let id = entry["id"].as_str().unwrap_or_default();
+            let mut techs = entry_techtypes.get(id).cloned().unwrap_or_default();
+            if techs.is_empty() && !id.is_empty() {
+                techs.push(id.to_owned());
+            }
+            techs
+        })
+        .collect();
+    let (hostile_fauna_techs, known_fauna_techs) = {
+        let mut hostile = std::collections::BTreeSet::new();
+        let mut known = std::collections::BTreeSet::new();
+        if let Some(entries) = details["entries"].as_object() {
+            for entry in entries.values() {
+                let components: Vec<&str> = entry["sections"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|section| section["title"].as_str())
+                    .filter_map(|title| title.rsplit_once(" — "))
+                    .filter_map(|(_, rest)| rest.strip_suffix(" defaults"))
+                    .collect();
+                if components.is_empty() {
+                    continue;
+                }
+                // Aggression/attack behaviour, not merely a melee
+                // damage component: peaceful leviathans such as sea
+                // treaders carry a melee component for collisions.
+                let aggressive = components.iter().any(|component| {
+                    component.starts_with("Aggressive")
+                        || component.contains("AttackLastTarget")
+                        || *component == "AttackCyclops"
+                        || *component == "AttachAndSuck"
+                });
+                for tech in entry["techtypes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    known.insert(tech.to_owned());
+                    if aggressive {
+                        hostile.insert(tech.to_owned());
+                    }
+                }
+            }
+        }
+        (hostile, known)
+    };
     let food_search = guide
         .foods
         .iter()
@@ -277,6 +367,10 @@ fn assemble(values: &[Arc<Value>], revisions: &[u64]) -> Result<Knowledge, Strin
         entry_techtypes,
         recipe_categories,
         ingredient_techs,
+        food_fauna_techs,
+        leviathan_techs,
+        hostile_fauna_techs,
+        known_fauna_techs,
         entries,
         events,
         sites: list(3, "sites"),
@@ -554,6 +648,38 @@ mod tests {
         assert!(harvest.reserve_per_plant);
         let unlinked = garden_harvest(&guide, crop, "Other");
         assert!(!unlinked.reserve_per_plant);
+    }
+    #[test]
+    fn fauna_sets_come_from_recipes_categories_and_components() {
+        let mut values: Vec<Arc<Value>> = (0..8).map(|_| Arc::new(serde_json::json!({}))).collect();
+        values[1] = Arc::new(serde_json::json!({"entries":[
+            {"id":"ReaperLeviathan","title":"Reaper leviathan","category":["Life","Fauna","Leviathans"],"body":""},
+            {"id":"SeaTreader","title":"Sea treader","category":["Life","Fauna","Leviathans"],"body":""}
+        ]}));
+        values[6] = Arc::new(serde_json::json!({"entries":{
+            "ReaperLeviathan":{"techtypes":["ReaperLeviathan"],"sections":[
+                {"title":"ReaperLeviathan — AggressiveWhenSeeTarget defaults","rows":[]},
+                {"title":"ReaperLeviathan — ReaperMeleeAttack defaults","rows":[]}]},
+            "SeaTreader":{"techtypes":["SeaTreader"],"sections":[
+                {"title":"SeaTreader — SeaTreaderMeleeAttack defaults","rows":[]}]},
+            "Peeper":{"techtypes":["Peeper"],"sections":[
+                {"title":"Peeper — FleeWhenScared defaults","rows":[]}]}
+        }}));
+        values[7] = Arc::new(serde_json::json!([
+            {"id":"peeper","tech_type":"Peeper","category":"Raw materials","ingredients":[]},
+            {"id":"salt","tech_type":"Salt","category":"Raw materials","ingredients":[]},
+            {"id":"cooked_peeper","tech_type":"CookedPeeper","category":"Cooked Food","ingredients":[{"item":"peeper","quantity":1}]},
+            {"id":"cured_peeper","tech_type":"CuredPeeper","category":"Cured Food","ingredients":[{"item":"peeper","quantity":1},{"item":"salt","quantity":1}]},
+            {"id":"old","tech_type":"Old","category":"Cooked Food","legacy":true,"ingredients":[{"item":"salt","quantity":1}]}
+        ]));
+        let data = assemble(&values, &[0; 8]).unwrap();
+        assert!(data.food_fauna_techs.contains("Peeper"));
+        assert!(data.food_fauna_techs.contains("Salt"));
+        assert!(data.leviathan_techs.contains("ReaperLeviathan"));
+        assert!(data.leviathan_techs.contains("SeaTreader"));
+        assert!(data.hostile_fauna_techs.contains("ReaperLeviathan"));
+        assert!(!data.hostile_fauna_techs.contains("SeaTreader"));
+        assert!(data.known_fauna_techs.contains("Peeper"));
     }
     #[test]
     fn selected_local_reference_deserializes() {

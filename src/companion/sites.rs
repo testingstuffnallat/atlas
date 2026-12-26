@@ -15,7 +15,7 @@ pub(super) struct SiteResult {
     /// bite/attack/melee damage evidence. None means no such
     /// placement is in the imported data, not that the site is safe.
     nearest_predator: Option<f32>,
-    /// Expected attack-capable fauna within the search radius,
+    /// Expected hostile fauna within the search radius,
     /// fixed placements plus normalised spawn-slot expectations.
     predator_expected: f64,
     #[allow(clippy::type_complexity)] // channel payload mirrors producer result
@@ -33,12 +33,92 @@ pub(super) struct SiteResult {
     decayed_materials: Vec<(String, String, f64)>,
     travel: Option<f32>,
     expected: f64,
-    groups: [f64; 4],
+    categories: Vec<CategoryResult>,
+    /// Expected fauna with no imported behaviour evidence. They
+    /// are listed with passive fauna, never proven passive.
+    unknown_fauna: f64,
     #[allow(clippy::type_complexity)] // channel payload mirrors producer result
     resources: Vec<(String, String, f64, Vec<(String, String, f64)>)>,
+    /// Expected raw materials: chunk and deposit yields at their
+    /// expected amounts, conversions such as metal salvage to
+    /// titanium, harvest outputs and loose raw singles combined.
     #[allow(clippy::type_complexity)] // channel payload mirrors producer result
     materials: Vec<(String, String, f64)>,
     unknown_yields: Vec<String>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum SiteCategory {
+    Outcrops,
+    Materials,
+    Deposits,
+    FoodFauna,
+    PassiveFauna,
+    HostileFauna,
+    Leviathans,
+    Fragments,
+    Databoxes,
+    Wrecks,
+    Lifepods,
+    Flora,
+    Other,
+}
+impl SiteCategory {
+    const ALL: [Self; 13] = [
+        Self::Outcrops,
+        Self::Materials,
+        Self::Deposits,
+        Self::FoodFauna,
+        Self::PassiveFauna,
+        Self::HostileFauna,
+        Self::Leviathans,
+        Self::Fragments,
+        Self::Databoxes,
+        Self::Wrecks,
+        Self::Lifepods,
+        Self::Flora,
+        Self::Other,
+    ];
+    fn label(self) -> &'static str {
+        match self {
+            Self::Outcrops => "Outcrops / Chunks",
+            Self::Materials => "Materials",
+            Self::Deposits => "Deposits",
+            Self::FoodFauna => "Food Fauna",
+            Self::PassiveFauna => "Passive Fauna",
+            Self::HostileFauna => "Hostile Fauna",
+            Self::Leviathans => "Leviathans",
+            Self::Fragments => "Fragments",
+            Self::Databoxes => "Databoxes",
+            Self::Wrecks => "Wrecks",
+            Self::Lifepods => "Lifepods",
+            Self::Flora => "Flora",
+            Self::Other => "Other",
+        }
+    }
+    fn main(self) -> bool {
+        matches!(
+            self,
+            Self::Outcrops
+                | Self::Materials
+                | Self::Deposits
+                | Self::FoodFauna
+                | Self::PassiveFauna
+                | Self::HostileFauna
+                | Self::Leviathans
+        )
+    }
+}
+#[derive(Default, serde::Serialize)]
+struct CategoryResult {
+    label: String,
+    main: bool,
+    /// Expected amount: fixed placements count once, spawn slots
+    /// count slots × spawn chance × candidate count. Slot counts
+    /// themselves are never shown as amounts.
+    total: f64,
+    /// Singular expected items only; yields are not folded into
+    /// these counts. The warning flag marks hostile leviathans.
+    items: Vec<(String, String, f64, bool)>,
 }
 #[derive(serde::Serialize)]
 pub(super) struct Comparison {
@@ -60,6 +140,47 @@ struct Entity {
     /// evidence, the same evidence the MCP reports use. This is
     /// attack capability, not proof of hostility.
     attack: bool,
+    category: Option<SiteCategory>,
+    hostile_leviathan: bool,
+    fauna_unknown: bool,
+}
+#[allow(clippy::too_many_arguments)] // classification evidence inputs
+fn classify(
+    kind: Kind,
+    tech: &str,
+    deposit: bool,
+    food_fauna: bool,
+    leviathan: bool,
+    hostile: bool,
+    fragment_blueprint: bool,
+    fragment_evidence: bool,
+) -> Option<SiteCategory> {
+    if deposit {
+        return Some(SiteCategory::Deposits);
+    }
+    match kind {
+        Kind::Fauna => Some(if leviathan {
+            SiteCategory::Leviathans
+        } else if food_fauna {
+            SiteCategory::FoodFauna
+        } else if hostile {
+            SiteCategory::HostileFauna
+        } else {
+            SiteCategory::PassiveFauna
+        }),
+        Kind::Outcrop => Some(SiteCategory::Outcrops),
+        Kind::Material if !tech.is_empty() => Some(SiteCategory::Materials),
+        Kind::Fragment if fragment_blueprint || (!fragment_evidence && !tech.is_empty()) => {
+            Some(SiteCategory::Fragments)
+        }
+        Kind::DataBox => Some(SiteCategory::Databoxes),
+        Kind::Wreck | Kind::LargeWreck => Some(SiteCategory::Wrecks),
+        Kind::Lifepod => Some(SiteCategory::Lifepods),
+        Kind::Flora => Some(SiteCategory::Flora),
+        Kind::Other | Kind::Terrain if tech.is_empty() => None,
+        Kind::Fragment if tech.is_empty() => None,
+        _ => Some(SiteCategory::Other),
+    }
 }
 
 /// Distance decay for the site score: 1 at the site, 0.5 at the
@@ -101,8 +222,9 @@ fn compare(
         let mut nearest_predator: Option<f32> = None;
         let mut scanner_counts = scanner_radii.map(|_| [0.; 2]);
         let scan_limit = scanner_radii.map(|r| r[1]).unwrap_or(0.);
-        let mut groups = [0.; 4];
+        let mut category_counts = BTreeMap::<(SiteCategory, usize), f64>::new();
         let mut expected = 0.;
+        let mut unknown_fauna = 0.;
         let mut nearest_heat: Option<f32> = None;
         let mut nearest_wreck: Option<f32> = None;
         for object in &objects {
@@ -116,7 +238,7 @@ fn compare(
             if matches!(e.kind, Kind::LargeWreck | Kind::Base) {
                 nearest_wreck = Some(nearest_wreck.unwrap_or(f32::INFINITY).min(distance));
             }
-            if e.kind == Kind::Fauna && e.attack {
+            if e.category == Some(SiteCategory::HostileFauna) || e.hostile_leviathan {
                 nearest_predator = Some(nearest_predator.unwrap_or(f32::INFINITY).min(distance));
                 if distance <= radius * radius {
                     predator_expected += 1.;
@@ -142,13 +264,14 @@ fn compare(
             if distance > radius * radius {
                 continue;
             }
-            expected += 1.;
-            match e.kind {
-                Kind::Material => groups[0] += 1.,
-                Kind::Outcrop => groups[1] += 1.,
-                Kind::Fauna => groups[2] += 1.,
-                Kind::Wreck | Kind::LargeWreck | Kind::Base => groups[3] += 1.,
-                _ => {}
+            if let Some(category) = e.category {
+                expected += 1.;
+                *category_counts
+                    .entry((category, object.entity))
+                    .or_default() += 1.;
+                if e.fauna_unknown {
+                    unknown_fauna += 1.;
+                }
             }
             if is_resource(e.kind) {
                 *counts.entry(object.entity).or_default() += 1.;
@@ -180,7 +303,7 @@ fn compare(
                     if !within {
                         continue;
                     }
-                    if e.kind == Kind::Fauna && e.attack {
+                    if e.category == Some(SiteCategory::HostileFauna) || e.hostile_leviathan {
                         predator_expected += count;
                         let row = predator_species.entry(e.tech.clone()).or_insert((
                             e.name.clone(),
@@ -189,13 +312,17 @@ fn compare(
                         ));
                         row.1 += count;
                     }
-                    expected += count;
-                    match e.kind {
-                        Kind::Material => groups[0] += count,
-                        Kind::Outcrop => groups[1] += count,
-                        Kind::Fauna => groups[2] += count,
-                        Kind::Wreck | Kind::LargeWreck | Kind::Base => groups[3] += count,
-                        _ => {}
+                    // count is the expected amount for this slot:
+                    // spawn chance × candidate count. A slot never
+                    // guarantees the resource.
+                    if let Some(category) = e.category {
+                        expected += count;
+                        *category_counts
+                            .entry((category, candidate.entity))
+                            .or_default() += count;
+                        if e.fauna_unknown {
+                            unknown_fauna += count;
+                        }
                     }
                     if is_resource(e.kind) {
                         *counts.entry(candidate.entity).or_default() += count;
@@ -228,7 +355,7 @@ fn compare(
                     *row.2.entry(tech.clone()).or_default() += count * per_object;
                     *materials.entry(tech.clone()).or_default() += count * per_object;
                 }
-            } else if e.kind == Kind::Material && !e.tech.starts_with("Drillable") {
+            } else if e.category == Some(SiteCategory::Materials) {
                 row.3 = true;
                 *materials.entry(e.tech.clone()).or_default() += count;
             }
@@ -237,7 +364,7 @@ fn compare(
             }
         }
         // Resource types with no recovered yield rule are named rather
-        // than silently contributing zero to Expected Materials.
+        // than silently contributing zero to Expected Raw Materials.
         let mut unknown_yields = by_tech
             .values()
             .filter(|(_, count, drops, known)| *count > 0. && drops.is_empty() && !known)
@@ -277,10 +404,7 @@ fn compare(
                 for (tech, per_object) in &yield_rule.outputs {
                     *decayed.entry(tech.clone()).or_default() += count * per_object;
                 }
-            } else if e.kind == Kind::Material
-                && !e.tech.is_empty()
-                && !e.tech.starts_with("Drillable")
-            {
+            } else if e.category == Some(SiteCategory::Materials) {
                 *decayed.entry(e.tech.clone()).or_default() += count;
             }
         }
@@ -297,6 +421,40 @@ fn compare(
             .map(|(tech, (name, count, nearest))| (tech, name, count, nearest))
             .collect::<Vec<_>>();
         predators.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.1.cmp(&b.1)));
+        let categories = SiteCategory::ALL
+            .into_iter()
+            .map(|category| {
+                let mut items = BTreeMap::<String, (String, f64, bool)>::new();
+                for ((item_category, entity), count) in &category_counts {
+                    if *item_category != category {
+                        continue;
+                    }
+                    let e = &entities[*entity];
+                    let identity = if e.tech.is_empty() {
+                        format!("prefab:{entity}")
+                    } else {
+                        e.tech.clone()
+                    };
+                    let row =
+                        items
+                            .entry(identity)
+                            .or_insert((e.name.clone(), 0., e.hostile_leviathan));
+                    row.1 += count;
+                    row.2 |= e.hostile_leviathan;
+                }
+                let mut items = items
+                    .into_iter()
+                    .map(|(tech, (name, count, warning))| (tech, name, count, warning))
+                    .collect::<Vec<_>>();
+                items.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.1.cmp(&b.1)));
+                CategoryResult {
+                    label: category.label().into(),
+                    main: category.main(),
+                    total: items.iter().map(|item| item.2).sum(),
+                    items,
+                }
+            })
+            .collect();
         results.push(SiteResult {
             site,
             biome,
@@ -315,7 +473,8 @@ fn compare(
             expected,
             materials,
             unknown_yields,
-            groups,
+            categories,
+            unknown_fauna,
             resources,
         });
     }
@@ -323,7 +482,9 @@ fn compare(
         results,
         radius,
         scanner_radii,
-        attack_data_known: entities.iter().any(|e| e.attack),
+        attack_data_known: entities
+            .iter()
+            .any(|e| e.attack || e.category == Some(SiteCategory::HostileFauna)),
     }
 }
 
@@ -394,10 +555,7 @@ fn site_score(
             value: attack_data_known.then(|| 100. * (-result.predator_expected / 5.).exp()),
             weight: 20.,
             detail: if attack_data_known {
-                format!(
-                    "{:.1} attack-capable fauna expected",
-                    result.predator_expected
-                )
+                format!("{:.1} hostile fauna expected", result.predator_expected)
             } else {
                 "No attack data imported".into()
             },
@@ -505,26 +663,27 @@ impl Dashboard {
     ) {
         let sites = self.sites.clone();
         let radius = self.site_radius;
+        let fragment_techs: std::collections::BTreeSet<String> = rules
+            .blueprints
+            .values()
+            .flatten()
+            .filter(|route| route.is_fragment == Some(true) && !route.tech.is_empty())
+            .map(|route| route.tech.clone())
+            .collect();
         let entities = atlas
             .meta
             .types
             .iter()
-            .map(|e| Entity {
-                tech: e.tech.clone(),
-                name: if e.tech.starts_with("Drillable") {
-                    format!("Large deposit – {}", e.name)
-                } else {
-                    e.name.clone()
-                },
-                kind: atlas_core::kind(e),
-                attack: {
-                    let mut fields = atlas.tech_info["by_tech"][&e.tech]
-                        .as_object()
-                        .cloned()
-                        .unwrap_or_default();
-                    if let Some(own) = atlas.tech_info["by_entity"][&e.id].as_object() {
-                        fields.extend(own.clone());
-                    }
+            .map(|e| {
+                let mut fields = atlas.tech_info["by_tech"][&e.tech]
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(own) = atlas.tech_info["by_entity"][&e.id].as_object() {
+                    fields.extend(own.clone());
+                }
+                let info = Value::Object(fields);
+                let attack = info.as_object().is_some_and(|fields| {
                     fields.keys().any(|key| {
                         let key = key.to_lowercase();
                         key.contains("damage")
@@ -532,7 +691,40 @@ impl Dashboard {
                                 || key.contains("attack")
                                 || key.contains("melee"))
                     })
-                },
+                });
+                let kind = atlas_core::kind(e);
+                let deposit = crate::resource_estimates::is_deposit(&info, &e.tech)
+                    || e.prefab.to_lowercase().contains("/drillable/");
+                let leviathan = data.leviathan_techs.contains(&e.tech);
+                let hostile = data.hostile_fauna_techs.contains(&e.tech) || attack;
+                Entity {
+                    tech: e.tech.clone(),
+                    name: if deposit {
+                        format!("Large deposit – {}", e.name)
+                    } else {
+                        e.name.clone()
+                    },
+                    kind,
+                    attack,
+                    category: classify(
+                        kind,
+                        &e.tech,
+                        deposit,
+                        data.food_fauna_techs.contains(&e.tech),
+                        leviathan,
+                        hostile,
+                        fragment_techs.contains(&e.tech),
+                        !fragment_techs.is_empty(),
+                    ),
+                    // A melee component alone does not make a
+                    // leviathan hostile; aggression evidence does.
+                    hostile_leviathan: leviathan && data.hostile_fauna_techs.contains(&e.tech),
+                    fauna_unknown: kind == Kind::Fauna
+                        && !data.known_fauna_techs.contains(&e.tech)
+                        && !data.food_fauna_techs.contains(&e.tech)
+                        && !leviathan
+                        && !hostile,
+                }
             })
             .collect();
         let scanner_radii = rules.scan_rules(0, 0).map(|(base, _)| {
@@ -561,7 +753,7 @@ impl Dashboard {
                 // Merge the per-TechType and per-entity tables the same
                 // way the map inspector and MCP reports do. Reading only
                 // by_entity dropped every yield whose rule was recorded
-                // per TechType, leaving Expected Materials empty beside
+                // per TechType, leaving Expected Raw Materials empty beside
                 // hundreds of nearby outcrops.
                 let mut fields = atlas.tech_info["by_tech"][&e.tech]
                     .as_object()
@@ -662,14 +854,14 @@ impl Dashboard {
                 .anchor_center()
                 .id("add-materials"),
             |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.add_materials_search)
-                        .hint_text("Search materials…")
-                        .desired_width(f32::INFINITY),
+                crate::ui_polish::search_field(
+                    ui,
+                    &mut self.add_materials_search,
+                    "Search materials…",
                 );
                 ui.add_space(crate::ui_polish::SPACE_SM);
                 let searching = !self.add_materials_search.trim().is_empty();
-                egui::ScrollArea::vertical()
+                crate::ui_polish::vertical_scroll_area()
                     .id_salt("add-materials-list")
                     .max_height((ui.available_height() - 52.).max(120.))
                     .show(ui, |ui| {
@@ -1048,13 +1240,13 @@ impl Dashboard {
                         match (comparison.scanner_radii, result.scanner_counts) {
                             (Some(radii), Some(counts)) => {
                                 ui.label(format!(
-                                    "Scanner Base – {} resource objects in {:.0} m",
-                                    floor_count(counts[0]),
+                                    "Scanner Base – {} expected resource objects in {:.0} m",
+                                    format_expected(counts[0]),
                                     radii[0]
                                 ));
                                 ui.label(format!(
-                                    "Scanner Max – {} resource objects in {:.0} m",
-                                    floor_count(counts[1]),
+                                    "Scanner Max – {} expected resource objects in {:.0} m",
+                                    format_expected(counts[1]),
                                     radii[1]
                                 ));
                             }
@@ -1063,7 +1255,7 @@ impl Dashboard {
                             }
                         }
                         ui.label(format!(
-                            "Nearest Predator – {}",
+                            "Nearest Hostile Fauna – {}",
                             result
                                 .nearest_predator
                                 .map(|d| format!("{d:.0} m"))
@@ -1073,7 +1265,7 @@ impl Dashboard {
                             ui.weak(format!(
                                 "{} × {} expected{}",
                                 crate::identifiers::tech_label(name, tech),
-                                floor_count(*count),
+                                format_expected(*count),
                                 nearest
                                     .map(|d| format!(", nearest {d:.0} m"))
                                     .unwrap_or_default()
@@ -1089,41 +1281,63 @@ impl Dashboard {
                         site_section(ui, "Expected Objects", |ui| {
                         ui.label(format!(
                             "Expected objects: {}",
-                            floor_count(result.expected)
+                            format_expected(result.expected)
                         ));
-                        ui.weak("Expected objects by type");
+                        ui.weak("Expected amounts, not slot counts");
                         // Each axis scales to the largest compared site on
                         // that axis. A shared maximum let fauna counts in
-                        // the thousands crush outcrops and wrecks to the
+                        // the thousands crush outcrops and deposits to the
                         // centre even with square-root scaling; the counts
-                        // beside each label stay absolute.
-                        let mut maxima = [1_f64; 4];
+                        // beside each label stay absolute expected amounts.
+                        let main: Vec<&CategoryResult> =
+                            result.categories.iter().filter(|c| c.main).collect();
+                        let mut maxima = vec![1_f64; main.len()];
                         for other in &comparison.results {
-                            for (axis, value) in other.groups.iter().enumerate() {
-                                maxima[axis] = maxima[axis].max(*value);
+                            for (axis, category) in
+                                other.categories.iter().filter(|c| c.main).enumerate()
+                            {
+                                maxima[axis] = maxima[axis].max(category.total);
                             }
                         }
                         if comparison.results.len() > 1 {
-                            radar(ui, result.groups, maxima);
+                            radar(
+                                ui,
+                                &main.iter().map(|c| c.total).collect::<Vec<_>>(),
+                                &maxima,
+                                &main
+                                    .iter()
+                                    .map(|c| c.label.as_str())
+                                    .collect::<Vec<_>>(),
+                            );
                             ui.weak("Each axis scaled to the largest compared site");
                         } else {
-                            // A one-site radar scales every axis to
-                            // itself and always looks full, so the
-                            // counts stand alone as text.
-                            for (name, count) in [
-                                "Loose Materials",
-                                "Outcrops",
-                                "Fauna",
-                                "Wrecks, Bases",
-                            ]
-                            .iter()
-                            .zip(result.groups)
-                            {
-                                ui.label(format!("{name} – {}", floor_count(count)));
+                            for category in &main {
+                                ui.label(format!(
+                                    "{} – {} expected",
+                                    category.label,
+                                    format_expected(category.total)
+                                ));
                             }
                         }
+                        if result.unknown_fauna > 0. {
+                            ui.weak(format!(
+                                "Fauna behaviour unknown: {} expected",
+                                format_expected(result.unknown_fauna)
+                            ));
+                        }
+                        for category in result.categories.iter().filter(|c| c.main) {
+                            category_items(ui, &result.site.name, category, action, result.site.position);
+                        }
+                        crate::ui_polish::collapsing_header(ui, "More Expected Objects")
+                            .default_open(false)
+                            .id_salt(("site-more-objects", &result.site.name))
+                            .show(ui, |ui| {
+                                for category in result.categories.iter().filter(|c| !c.main) {
+                                    category_items(ui, &result.site.name, category, action, result.site.position);
+                                }
+                            });
                         });
-                        site_section(ui, "Expected Materials", |ui| {
+                        site_section(ui, "Expected Raw Materials", |ui| {
                         let mut shown = 0;
                         for (tech, name, count) in &result.materials {
                             if wanted_only
@@ -1139,9 +1353,9 @@ impl Dashboard {
                                     wanted_toggles.push(tech.clone());
                                 }
                                 ui.label(format!(
-                                    "{} × {}",
+                                    "{} × {} expected",
                                     crate::identifiers::tech_label(name, tech),
-                                    floor_count(*count)
+                                    format_expected(*count)
                                 ));
                             });
                         }
@@ -1158,69 +1372,8 @@ impl Dashboard {
                                 result.unknown_yields.join(", ")
                             ));
                         }
-                        ui.weak("Estimates, rounded down. Actual finds vary.");
+                        ui.weak("Expected amounts. Actual finds vary.");
                         });
-                        ui.add_space(crate::ui_polish::SPACE_MD);
-                        ui.separator();
-                        ui.add_space(crate::ui_polish::SPACE_SM);
-                        crate::ui_polish::collapsing_header(ui, "Nearby resources – most expected first")
-                            .default_open(true)
-                            .id_salt(("site-resources", &result.site.name))
-                            .show(ui, |ui| {
-                                for (tech, name, count, drops) in &result.resources {
-                                    if wanted_only
-                                        && !wanted.is_empty()
-                                        && !wanted.contains(tech)
-                                        && !drops.iter().any(|(drop, _, _)| wanted.contains(drop))
-                                    {
-                                        continue;
-                                    }
-                                    let heading = format!(
-                                        "{} × {}",
-                                        crate::identifiers::tech_label(
-                                            name,
-                                            tech.strip_prefix("prefab:").unwrap_or(tech),
-                                        ),
-                                        floor_count(*count)
-                                    );
-                                    if drops.is_empty() {
-                                        if ui
-                                            .small_button(&heading)
-                                            .hover_text_once("Find on Map")
-                                            .clicked()
-                                        {
-                                            *action = Some(Action::Map {
-                                                tech: Some(tech.clone()),
-                                                position: Some(result.site.position),
-                                            });
-                                        }
-                                    } else {
-                                        crate::ui_polish::collapsing_header(ui, &heading)
-                                            .id_salt(("resource-yield", &result.site.name, tech))
-                                            .default_open(true)
-                                            .show(ui, |ui| {
-                                                if ui.small_button("Find on Map").clicked() {
-                                                    *action = Some(Action::Map {
-                                                        tech: Some(tech.clone()),
-                                                        position: Some(result.site.position),
-                                                    });
-                                                }
-                                                for (tech, name, count) in drops {
-                                                    ui.colored_label(
-                                                        ACCENT(),
-                                                        format!(
-                                                            "{} × {}",
-                                                            crate::identifiers::tech_label(
-                                                                name, tech
-                                                            ),
-                                                            floor_count(*count)
-                                                        ),
-                                                    );
-                                                }
-                                            });
-                                    }
-                                }
-                            });
                     });
                 }
             })
@@ -1362,15 +1515,65 @@ fn site_section(ui: &mut egui::Ui, title: &str, content: impl FnOnce(&mut egui::
     ui.add_space(crate::ui_polish::SPACE_XS);
     content(ui);
 }
-fn radar(ui: &mut egui::Ui, counts: [f64; 4], maxima: [f64; 4]) {
+fn category_items(
+    ui: &mut egui::Ui,
+    site_name: &str,
+    category: &CategoryResult,
+    action: &mut Option<Action>,
+    position: [f32; 3],
+) {
+    crate::ui_polish::collapsing_header(
+        ui,
+        &format!(
+            "{} – {} expected",
+            category.label,
+            format_expected(category.total)
+        ),
+    )
+    .default_open(category.main)
+    .id_salt(("site-category", site_name, &category.label))
+    .show(ui, |ui| {
+        if category.items.is_empty() {
+            ui.weak("None expected.");
+        }
+        for (tech, name, count, warning) in &category.items {
+            ui.horizontal_wrapped(|ui| {
+                if *warning {
+                    badge(ui, "Warning: Hostile Leviathan", RED());
+                }
+                let label = format!(
+                    "{} × {} expected",
+                    crate::identifiers::tech_label(
+                        name,
+                        tech.strip_prefix("prefab:").unwrap_or(tech),
+                    ),
+                    format_expected(*count)
+                );
+                if tech.starts_with("prefab:") {
+                    ui.label(label);
+                } else if ui
+                    .small_button(label)
+                    .hover_text_once("Find on Map")
+                    .clicked()
+                {
+                    *action = Some(Action::Map {
+                        tech: Some(tech.clone()),
+                        position: Some(position),
+                    });
+                }
+            });
+        }
+    });
+}
+fn radar(ui: &mut egui::Ui, counts: &[f64], maxima: &[f64], names: &[&str]) {
     let size = ui.available_width().clamp(70., 190.);
     let (r, _) = ui.allocate_exact_size(egui::vec2(size, size + 35.), egui::Sense::hover());
     let center = r.center() - egui::vec2(0., 12.);
     let radius = size * 0.31;
-    let names = ["Loose Materials", "Outcrops", "Fauna", "Wrecks, Bases"];
     let mut points = vec![];
     for (i, n) in counts.iter().enumerate() {
-        let angle = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::FRAC_PI_2;
+        let angle = -std::f32::consts::FRAC_PI_2
+            + i as f32 * std::f32::consts::TAU / counts.len().max(1) as f32;
         let dir = egui::vec2(angle.cos(), angle.sin());
         let edge = center + dir * radius;
         ui.painter().line_segment(
@@ -1381,7 +1584,7 @@ fn radar(ui: &mut egui::Ui, counts: [f64; 4], maxima: [f64; 4]) {
             ui.painter(),
             center + dir * (radius + 15.),
             egui::Align2::CENTER_CENTER,
-            &format!("{}\n{}", names[i], floor_count(*n)),
+            &format!("{}\n{} expected", names[i], format_expected(*n)),
             crate::ui_polish::diagram_font(ui, 0.56),
             MUTED(),
             size * 0.48,
@@ -1394,8 +1597,20 @@ fn radar(ui: &mut egui::Ui, counts: [f64; 4], maxima: [f64; 4]) {
         Stroke::new(1.5_f32, ACCENT()),
     ));
 }
-fn floor_count(value: f64) -> u64 {
-    (value + 1e-7).floor().max(0.) as u64
+/// Expected amounts keep fractions: 100 slots at 2% is 2 expected,
+/// and 0.4 expected never floors to a misleading zero.
+fn format_expected(value: f64) -> String {
+    if !value.is_finite() || value <= 0. {
+        return "0".into();
+    }
+    let text = if value >= 100. {
+        format!("{value:.0}")
+    } else if value >= 10. {
+        format!("{value:.1}")
+    } else {
+        format!("{value:.2}")
+    };
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 #[cfg(test)]
 mod tests {
@@ -1413,12 +1628,18 @@ mod tests {
                 name: "Limestone".into(),
                 kind: Kind::Outcrop,
                 attack: false,
+                category: Some(SiteCategory::Outcrops),
+                hostile_leviathan: false,
+                fauna_unknown: false,
             },
             Entity {
                 tech: "SandstoneChunk".into(),
                 name: "Sandstone".into(),
                 kind: Kind::Outcrop,
                 attack: false,
+                category: Some(SiteCategory::Outcrops),
+                hostile_leviathan: false,
+                fauna_unknown: false,
             },
         ];
         let slot = Slot {
@@ -1476,36 +1697,28 @@ mod tests {
             vec![("Biome".into(), None, None, None, None)],
         );
         let r = &result.results[0];
-        assert_eq!(floor_count(r.groups[1]), 75);
-        assert_eq!(
-            floor_count(
-                r.resources
-                    .iter()
-                    .find(|r| r.0 == "LimestoneChunk")
-                    .unwrap()
-                    .2
-            ),
-            50
-        );
-        assert_eq!(
-            floor_count(
-                r.resources
-                    .iter()
-                    .find(|r| r.0 == "SandstoneChunk")
-                    .unwrap()
-                    .2
-            ),
-            25
-        );
+        assert!((r.categories[0].total - 75.).abs() < 0.001);
+        let limestone = r
+            .resources
+            .iter()
+            .find(|r| r.0 == "LimestoneChunk")
+            .unwrap()
+            .2;
+        assert!((limestone - 50.).abs() < 0.001);
+        let sandstone = r
+            .resources
+            .iter()
+            .find(|r| r.0 == "SandstoneChunk")
+            .unwrap()
+            .2;
+        assert!((sandstone - 25.).abs() < 0.001);
         for (tech, _, n) in &r.materials {
-            assert_eq!(
-                floor_count(*n),
-                if tech == "Titanium" || tech == "Copper" {
-                    25
-                } else {
-                    8
-                }
-            );
+            let expected = if tech == "Titanium" || tech == "Copper" {
+                25.
+            } else {
+                25. / 3.
+            };
+            assert!((n - expected).abs() < 0.001, "{tech} {n}");
         }
     }
     #[test]
@@ -1568,6 +1781,18 @@ mod tests {
                 },
                 kind: atlas_core::kind(e),
                 attack: false,
+                category: classify(
+                    atlas_core::kind(e),
+                    &e.tech,
+                    e.tech.starts_with("Drillable"),
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                ),
+                hostile_leviathan: false,
+                fauna_unknown: false,
             })
             .collect();
         let yields = meta
@@ -1603,7 +1828,7 @@ mod tests {
             vec![("Biome".into(), None, None, None, None)],
         );
         let r = &result.results[0];
-        assert!(r.groups[1] > 0.);
+        assert!(r.categories[0].total > 0.);
         assert!(
             r.materials
                 .iter()
@@ -1611,7 +1836,7 @@ mod tests {
         );
         eprintln!(
             "Actual data: expected outcrops {}, materials {:?}",
-            r.groups[1], r.materials
+            r.categories[0].total, r.materials
         );
     }
     #[test]
@@ -1622,24 +1847,36 @@ mod tests {
                 name: "Ore".into(),
                 kind: Kind::Material,
                 attack: false,
+                category: Some(SiteCategory::Materials),
+                hostile_leviathan: false,
+                fauna_unknown: false,
             },
             Entity {
                 tech: "Ore".into(),
                 name: "Ore variant".into(),
                 kind: Kind::Material,
                 attack: false,
+                category: Some(SiteCategory::Materials),
+                hostile_leviathan: false,
+                fauna_unknown: false,
             },
             Entity {
                 tech: "Vent".into(),
                 name: "Vent".into(),
                 kind: Kind::ThermalVent,
                 attack: false,
+                category: Some(SiteCategory::Other),
+                hostile_leviathan: false,
+                fauna_unknown: false,
             },
             Entity {
                 tech: "Wreck".into(),
                 name: "Wreck".into(),
                 kind: Kind::LargeWreck,
                 attack: false,
+                category: Some(SiteCategory::Wrecks),
+                hostile_leviathan: false,
+                fauna_unknown: false,
             },
         ];
         let objects = vec![
@@ -1725,12 +1962,18 @@ mod tests {
                 name: "Titanium".into(),
                 kind: Kind::Material,
                 attack: false,
+                category: Some(SiteCategory::Materials),
+                hostile_leviathan: false,
+                fauna_unknown: false,
             },
             Entity {
                 tech: "Biter".into(),
                 name: "Biter".into(),
                 kind: Kind::Fauna,
                 attack: true,
+                category: Some(SiteCategory::HostileFauna),
+                hostile_leviathan: false,
+                fauna_unknown: false,
             },
         ];
         let objects = vec![
@@ -1792,6 +2035,9 @@ mod tests {
             name: "Alterra base".into(),
             kind: Kind::Base,
             attack: false,
+            category: Some(SiteCategory::Other),
+            hostile_leviathan: false,
+            fauna_unknown: false,
         }];
         let objects = vec![Placement {
             position: [30., 0., 40.],
@@ -1814,10 +2060,240 @@ mod tests {
             vec![("Biome".into(), None, None, None, None)],
         );
         let row = &result.results[0];
-        assert_eq!(row.groups[3], 1.);
+        assert_eq!(row.categories[12].total, 1.);
         assert_eq!(row.nearest_wreck, Some(50.));
     }
 
+    fn test_entity(tech: &str, name: &str, kind: Kind, category: Option<SiteCategory>) -> Entity {
+        Entity {
+            tech: tech.into(),
+            name: name.into(),
+            kind,
+            attack: false,
+            category,
+            hostile_leviathan: false,
+            fauna_unknown: false,
+        }
+    }
+    #[test]
+    fn expected_amounts_use_spawn_chance_not_slot_counts() {
+        // 1000 acid mushroom slots at 1% spawn chance is
+        // 10 expected, never 1000.
+        let entities = vec![test_entity(
+            "AcidMushroom",
+            "Acid mushroom",
+            Kind::Flora,
+            Some(SiteCategory::Flora),
+        )];
+        let slot = Slot {
+            position: [0.; 3],
+            biome: 1,
+            mask: 1,
+            density: 1.,
+            source: 0,
+        };
+        let result = compare(
+            vec![Site {
+                name: "A".into(),
+                position: [0.; 3],
+            }],
+            100.,
+            None,
+            entities,
+            vec![],
+            vec![slot; 1000],
+            BTreeMap::from([(
+                1,
+                vec![atlas_core::Candidate {
+                    entity: 0,
+                    slot: 0,
+                    weight: 0.01,
+                    count: 1,
+                }],
+            )]),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            vec![("Biome".into(), None, None, None, None)],
+        );
+        let flora = &result.results[0].categories[11];
+        assert!((flora.total - 10.).abs() < 0.001, "{}", flora.total);
+        assert!((flora.items[0].2 - 10.).abs() < 0.001);
+        assert_eq!(format_expected(2.), "2");
+        assert_eq!(format_expected(0.4), "0.4");
+        assert_eq!(format_expected(23.), "23");
+    }
+    #[test]
+    fn raw_materials_combine_chunks_salvage_and_deposits() {
+        // 10 expected limestone at 0.5 titanium each, 2 expected
+        // metal salvage at 4 titanium each and 1 expected
+        // drillable deposit at 10 titanium: 5 + 8 + 10 = 23
+        // expected raw titanium. Category lists keep the singular
+        // expected objects separate.
+        let entities = vec![
+            test_entity(
+                "LimestoneChunk",
+                "Limestone chunk",
+                Kind::Outcrop,
+                Some(SiteCategory::Outcrops),
+            ),
+            test_entity(
+                "ScrapMetal",
+                "Metal salvage",
+                Kind::Material,
+                Some(SiteCategory::Materials),
+            ),
+            test_entity(
+                "DrillableTitanium",
+                "Large deposit – Titanium",
+                Kind::Outcrop,
+                Some(SiteCategory::Deposits),
+            ),
+        ];
+        let objects = (0..10)
+            .map(|_| Placement {
+                position: [0.; 3],
+                entity: 0,
+                source: 0,
+            })
+            .chain((0..2).map(|_| Placement {
+                position: [0.; 3],
+                entity: 1,
+                source: 0,
+            }))
+            .chain([Placement {
+                position: [0.; 3],
+                entity: 2,
+                source: 0,
+            }])
+            .collect();
+        let yields = BTreeMap::from([
+            (
+                0,
+                crate::resource_estimates::Yield {
+                    outputs: BTreeMap::from([("Titanium".into(), 0.5)]),
+                },
+            ),
+            (
+                1,
+                crate::resource_estimates::Yield {
+                    outputs: BTreeMap::from([("Titanium".into(), 4.)]),
+                },
+            ),
+            (
+                2,
+                crate::resource_estimates::Yield {
+                    outputs: BTreeMap::from([("Titanium".into(), 10.)]),
+                },
+            ),
+        ]);
+        let result = compare(
+            vec![Site {
+                name: "A".into(),
+                position: [0.; 3],
+            }],
+            100.,
+            None,
+            entities,
+            objects,
+            vec![],
+            BTreeMap::new(),
+            yields,
+            BTreeMap::new(),
+            vec![("Biome".into(), None, None, None, None)],
+        );
+        let row = &result.results[0];
+        assert_eq!(row.categories[0].total, 10.);
+        assert_eq!(row.categories[1].items[0].2, 2.);
+        assert_eq!(row.categories[2].total, 1.);
+        assert_eq!(row.materials.len(), 1);
+        assert_eq!(row.materials[0].0, "Titanium");
+        assert_eq!(row.materials[0].2, 23.);
+    }
+    #[test]
+    fn fauna_categories_and_hostile_leviathan_warning() {
+        assert_eq!(
+            classify(
+                Kind::Fauna,
+                "Peeper",
+                false,
+                true,
+                false,
+                false,
+                false,
+                false
+            ),
+            Some(SiteCategory::FoodFauna)
+        );
+        assert_eq!(
+            classify(
+                Kind::Fauna,
+                "RabbitRay",
+                false,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            Some(SiteCategory::PassiveFauna)
+        );
+        assert_eq!(
+            classify(
+                Kind::Fauna,
+                "Stalker",
+                false,
+                false,
+                false,
+                true,
+                false,
+                false
+            ),
+            Some(SiteCategory::HostileFauna)
+        );
+        assert_eq!(
+            classify(
+                Kind::Fauna,
+                "ReaperLeviathan",
+                false,
+                false,
+                true,
+                true,
+                false,
+                false
+            ),
+            Some(SiteCategory::Leviathans)
+        );
+        let mut reaper = test_entity(
+            "ReaperLeviathan",
+            "Reaper leviathan",
+            Kind::Fauna,
+            Some(SiteCategory::Leviathans),
+        );
+        reaper.hostile_leviathan = true;
+        let result = compare(
+            vec![Site {
+                name: "A".into(),
+                position: [0.; 3],
+            }],
+            100.,
+            None,
+            vec![reaper],
+            vec![Placement {
+                position: [0.; 3],
+                entity: 0,
+                source: 0,
+            }],
+            vec![],
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            vec![("Biome".into(), None, None, None, None)],
+        );
+        let row = &result.results[0];
+        assert_eq!(row.categories[6].total, 1.);
+        assert!(row.categories[6].items[0].3);
+        assert_eq!(row.predator_expected, 1.);
+    }
     #[test]
     fn add_materials_catalogue_groups_dedupes_and_filters() {
         let rules = crate::planning::Data {

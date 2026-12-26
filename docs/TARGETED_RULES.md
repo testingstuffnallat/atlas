@@ -806,10 +806,10 @@ code.
   units decay as `1 / (1 + (distance / search radius)^2)` and
   saturate as `100 * (1 - exp(-units / 50))`; thermal saturates
   over 300 m from the nearest imported vent or geyser; safety
-  saturates over five expected attack-capable fauna in the search
-  radius. Attack-capable means the imported tech info carries a
-  bite, attack or melee damage field, the same evidence the MCP
-  reports use; it is not proof of hostility. Depth, radiation and
+  saturates over five expected hostile fauna in the search
+  radius. Hostile means aggressive/attack behaviour components in
+  the encyclopedia-details import or a bite, attack or melee
+  damage field in tech info. Depth, radiation and
   entrances are shown but never scored: no imported rule says what
   depth is best, and the companion model has no entrance records,
   so nearest entrance stays unknown.
@@ -825,6 +825,38 @@ code.
 - Remove by: importing an authored site-quality or danger rule
   from the game data, including entrance records, and scoring
   from that instead.
+
+## Base Locations expected categories
+
+- Where: `src/companion/sites.rs` (`classify`, `compare`) and
+  `src/companion_data.rs` (derived fauna sets).
+- Rule: every amount is expected, never a slot count. Fixed
+  placements count once; spawn slots count slots × spawn chance ×
+  candidate count, so 1000 slots at 1% is 10 expected. Main
+  categories are Outcrops / Chunks, Materials, Deposits, Food
+  Fauna, Passive Fauna, Hostile Fauna and Leviathans; Fragments,
+  Databoxes, Wrecks, Lifepods, Flora and Other are secondary.
+  Category items are singular expected objects only. Expected Raw
+  Materials separately combines chunk and deposit yields at their
+  expected amounts, conversions such as metal salvage to titanium,
+  harvest outputs and loose raw singles. Food fauna are fauna
+  ingredients of non-legacy Cooked Food / Cured Food recipes.
+  Leviathans come from the encyclopedia Leviathans category; a
+  hostile-leviathan warning needs aggressive/attack behaviour
+  components, so a melee component alone (sea treaders) does not
+  warn. Fauna with no behaviour evidence are listed with passive
+  fauna and counted as behaviour unknown. Fragments are blueprint
+  scan-route TechTypes when planning data proves them.
+- Why: players look for deposits, food, passive and hostile fauna
+  and leviathans separately, and a slot is only a chance of a
+  spawn, so slot counts would overstate every resource.
+- Evidence: imported catalog kinds, drillable rules, recipes,
+  encyclopedia categories and details behaviour components.
+  Checked 27 December 2026 against the uploaded Subnautica
+  metadata, catalog, recipes and encyclopedia details.
+- Remove by: importing structured creature behaviour, leviathan
+  class and fragment records for every entity, so no component
+  names or recipe joins classify them.
 
 ## English event condition parsing
 
