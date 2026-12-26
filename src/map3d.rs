@@ -288,9 +288,7 @@ impl Viewer {
                                     && t.cell_metres > 0.
                                     && t.vertices <= 2_000_000
                                     && t.indices <= 9_000_000
-                                    && Path::new(&t.file)
-                                        .components()
-                                        .all(|c| matches!(c, std::path::Component::Normal(_)))
+                                    && crate::common::all_components_normal(Path::new(&t.file))
                             })
                             .collect();
                         let profile = std::fs::read(self.root.join("profile.json"))

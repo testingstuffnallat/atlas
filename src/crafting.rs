@@ -1113,23 +1113,9 @@ fn load_icon(
     {
         return Err("Invalid icon file".into());
     }
-    let mut reader = image::ImageReader::open(path)
-        .map_err(|e| e.to_string())?
-        .with_guessed_format()
-        .map_err(|e| e.to_string())?;
-    if reader.format() != Some(image::ImageFormat::Png) {
-        return Err("Expected PNG icon".into());
-    }
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(2048);
-    limits.max_image_height = Some(2048);
-    limits.max_alloc = Some(32 * 1024 * 1024);
-    reader.limits(limits);
-    let decoded = reader
-        .decode()
-        .map_err(|e| e.to_string())?
-        .thumbnail(128, 128)
-        .to_rgba8();
+    let decoded =
+        crate::common::decode_image_path(&path, 2048, 32 * 1024 * 1024, Some("Expected PNG icon"))?;
+    let decoded = decoded.thumbnail(128, 128).to_rgba8();
     let size = [decoded.width() as usize, decoded.height() as usize];
     Ok(ctx.load_texture(
         format!("crafting/{name}"),

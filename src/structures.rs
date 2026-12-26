@@ -135,7 +135,7 @@ fn read_dataset(root: &Path, dataset: &str) -> Result<Vec<Record>, String> {
         if r.name.is_empty()
             || !ids.insert(&r.id)
             || !r.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-            || Path::new(&r.mesh).components().count() != 1
+            || !crate::common::single_component(Path::new(&r.mesh))
             || r.positions.is_empty()
             || !r
                 .positions

@@ -99,7 +99,7 @@ pub fn read_projection(root: &Path, exploded: bool) -> Result<Projection, String
     read_image(&folder, info)
 }
 pub fn read_image(folder: &Path, info: &ProjectionInfo) -> Result<Projection, String> {
-    if Path::new(&info.image).components().count() != 1
+    if !crate::common::single_component(Path::new(&info.image))
         || !info.bounds.iter().all(|v| v.is_finite())
         || info.bounds[2] <= info.bounds[0]
         || info.bounds[3] <= info.bounds[1]
@@ -114,14 +114,10 @@ pub fn read_image(folder: &Path, info: &ProjectionInfo) -> Result<Projection, St
     {
         return Err("Invalid Aurora image path".into());
     }
-    let mut reader = image::ImageReader::open(path).map_err(|e| e.to_string())?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
-    limits.max_alloc = Some(300_000_000);
-    reader.limits(limits);
     Ok(Projection {
-        pixels: Arc::new(reader.decode().map_err(|e| e.to_string())?.to_rgba8()),
+        pixels: Arc::new(
+            crate::common::decode_image_path(&path, 8192, 300_000_000, None)?.to_rgba8(),
+        ),
         bounds: info.bounds,
     })
 }

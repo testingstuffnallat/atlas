@@ -133,13 +133,7 @@ impl Options {
 
 /// Reveal a folder in the OS file manager; best effort, no error surface.
 pub(crate) fn open_folder(folder: &Path) {
-    #[cfg(target_os = "macos")]
-    let program = "open";
-    #[cfg(target_os = "windows")]
-    let program = "explorer";
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let program = "xdg-open";
-    let _ = crate::process::command(program).arg(folder).spawn();
+    crate::common::open_external(folder);
 }
 
 #[cfg(test)]

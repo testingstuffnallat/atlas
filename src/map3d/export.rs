@@ -2159,9 +2159,7 @@ impl Job {
             if !t.cell_metres.is_finite()
                 || t.cell_metres <= 0.
                 || !t.bounds.iter().all(|v| v.is_finite())
-                || !Path::new(&t.file)
-                    .components()
-                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+                || !crate::common::all_components_normal(Path::new(&t.file))
             {
                 return Err("Invalid detail tile in the selected import.".into());
             }

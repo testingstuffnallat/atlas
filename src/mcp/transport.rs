@@ -110,12 +110,7 @@ impl Service {
         }
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| e.to_string())?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-        let mut random = [0u8; 32];
-        getrandom::fill(&mut random).map_err(|e| e.to_string())?;
-        let token = random
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
+        let token = crate::common::random_hex(32)?;
         let ep = Endpoint {
             port: listener.local_addr().map_err(|e| e.to_string())?.port(),
             token: token.clone(),

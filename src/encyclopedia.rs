@@ -4,7 +4,7 @@ use eframe::egui::{self, RichText};
 use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 #[derive(Deserialize)]
@@ -898,7 +898,7 @@ fn load_entry_audio(root: &Path) -> HashMap<String, Vec<crate::audio::Track>> {
         for key in targets {
             let entry = result.entry(key.into()).or_default();
             for track in &tracks {
-                if crate::audio::valid_relative(&track.path)
+                if crate::common::valid_relative(&track.path)
                     && !entry.iter().any(|t| t.path == track.path)
                 {
                     entry.push(track.clone());
@@ -918,7 +918,7 @@ fn load_entry_audio(root: &Path) -> HashMap<String, Vec<crate::audio::Track>> {
                 .source_event
                 .rsplit_once("/Ency_")
                 .map(|(_, key)| key)?;
-            if key.is_empty() || !crate::audio::valid_relative(&track.path) {
+            if key.is_empty() || !crate::common::valid_relative(&track.path) {
                 return None;
             }
             let mut voice = track.clone();
@@ -935,7 +935,7 @@ fn load_entry_audio(root: &Path) -> HashMap<String, Vec<crate::audio::Track>> {
     }
     for tracks in result.values_mut() {
         tracks.retain(|track| {
-            crate::audio::valid_relative(&track.path)
+            crate::common::valid_relative(&track.path)
                 && !matches!(
                     track.source_event.as_str(),
                     "event:/loot/new_PDA_data" | "event:/tools/scanner/new_PDA_data"
@@ -1455,7 +1455,7 @@ fn load_document(root: &Path) -> Result<Document, String> {
             return Err("The local encyclopedia contains invalid entries. Import it again.".into());
         }
         if let Some(name) = &entry.image
-            && (!relative_path(name) || !name.starts_with("encyclopedia-images/"))
+            && (!crate::common::valid_relative(name) || !name.starts_with("encyclopedia-images/"))
         {
             return Err(
                 "The local encyclopedia contains an invalid image path. Import it again.".into(),
@@ -1489,24 +1489,16 @@ fn load_details(root: &Path) -> Result<Option<DetailsDocument>, String> {
             return Err("Invalid game reference entry".into());
         }
         if let Some(image) = &entry.image
-            && (!relative_path(image) || !image.starts_with("encyclopedia-images/"))
+            && (!crate::common::valid_relative(image) || !image.starts_with("encyclopedia-images/"))
         {
             return Err("Invalid game reference image".into());
         }
     }
     Ok(Some(doc))
 }
-fn relative_path(name: &str) -> bool {
-    !name.is_empty()
-        && !name.contains('\\')
-        && !name.contains(':')
-        && Path::new(name)
-            .components()
-            .all(|c| matches!(c, Component::Normal(_)))
-}
 // Resolve imported image paths inside the dataset directory before loading them.
 fn safe_path(root: &Path, name: &str) -> Result<PathBuf, String> {
-    if !relative_path(name) {
+    if !crate::common::valid_relative(name) {
         return Err("Invalid local file path".into());
     }
     let canonical_root = root.canonicalize().map_err(|e| e.to_string())?;
@@ -1528,19 +1520,12 @@ fn load_texture(
     if std::fs::metadata(&path).map_err(|e| e.to_string())?.len() > 32 * 1024 * 1024 {
         return Err("Image is too large".into());
     }
-    let mut reader = image::ImageReader::open(path)
-        .map_err(|e| e.to_string())?
-        .with_guessed_format()
-        .map_err(|e| e.to_string())?;
-    if reader.format() != Some(image::ImageFormat::Png) {
-        return Err("Expected a PNG image".into());
-    }
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
-    limits.max_alloc = Some(256 * 1024 * 1024);
-    reader.limits(limits);
-    let decoded = reader.decode().map_err(|e| e.to_string())?;
+    let decoded = crate::common::decode_image_path(
+        &path,
+        8192,
+        256 * 1024 * 1024,
+        Some("Expected a PNG image"),
+    )?;
     let limit = ctx.input(|input| input.max_texture_side).clamp(1, 4096) as u32;
     let decoded = if decoded.width() > limit || decoded.height() > limit {
         decoded.thumbnail(limit, limit)
@@ -2434,9 +2419,11 @@ mod tests {
             "C:\\secret",
             "encyclopedia-images\\x.png",
         ] {
-            assert!(!relative_path(path), "{path}");
+            assert!(!crate::common::valid_relative(path), "{path}");
         }
-        assert!(relative_path("encyclopedia-images/fish.png"));
+        assert!(crate::common::valid_relative(
+            "encyclopedia-images/fish.png"
+        ));
     }
     #[test]
     fn missing_data_renders_import_action_without_map_data() {

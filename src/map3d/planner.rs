@@ -453,9 +453,7 @@ impl View {
             let relative = Path::new(name);
             if !relative.starts_with("base-planner-models")
                 || relative.is_absolute()
-                || relative
-                    .components()
-                    .any(|c| !matches!(c, std::path::Component::Normal(_)))
+                || !crate::common::all_components_normal(relative)
             {
                 self.failed
                     .insert(name.clone(), "Invalid model path".into());

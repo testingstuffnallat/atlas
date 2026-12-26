@@ -1,25 +1,6 @@
 //! Camera transforms and vector math.
 use super::*;
-pub(crate) type V3 = [f32; 3];
-pub(crate) fn add(a: V3, b: V3) -> V3 {
-    std::array::from_fn(|i| a[i] + b[i])
-}
-pub(crate) fn sub(a: V3, b: V3) -> V3 {
-    std::array::from_fn(|i| a[i] - b[i])
-}
-pub(crate) fn mul(a: V3, s: f32) -> V3 {
-    a.map(|v| v * s)
-}
-pub(crate) fn dot(a: V3, b: V3) -> f32 {
-    (0..3).map(|i| a[i] * b[i]).sum()
-}
-pub(crate) fn cross(a: V3, b: V3) -> V3 {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
+pub(crate) use crate::common::{V3, add, cross, dot, mul, sub};
 pub(crate) fn unit(a: V3) -> V3 {
     mul(a, 1.0 / dot(a, a).sqrt().max(1e-8))
 }

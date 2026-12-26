@@ -204,7 +204,7 @@ fn model_surface_folder_inner(
         serde_json::from_slice(&std::fs::read(&sidecar).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
     if let Some(name) = &surface.uv_file {
-        if Path::new(name).components().count() != 1 {
+        if !crate::common::single_component(Path::new(name)) {
             return Err("Invalid model UV path".into());
         }
         let path = folder.join(name);
@@ -269,7 +269,7 @@ fn model_surface_folder_inner(
             return Err("Invalid material values".into());
         }
         if let Some(name) = &m.texture {
-            if Path::new(name).components().count() != 1 || !name.ends_with(".png") {
+            if !crate::common::single_component(Path::new(name)) || !name.ends_with(".png") {
                 return Err("Invalid texture path".into());
             }
             let p = folder.join(name);
@@ -281,13 +281,8 @@ fn model_surface_folder_inner(
                 m.pixels = Some(pixels.clone());
                 continue;
             }
-            let mut reader = image::ImageReader::open(p).map_err(|e| e.to_string())?;
-            let mut limits = image::Limits::default();
-            limits.max_image_width = Some(8192);
-            limits.max_image_height = Some(8192);
-            limits.max_alloc = Some(300_000_000);
-            reader.limits(limits);
-            let pixels = Arc::new(reader.decode().map_err(|e| e.to_string())?.to_rgba8());
+            let pixels =
+                Arc::new(crate::common::decode_image_path(&p, 8192, 300_000_000, None)?.to_rgba8());
             decoded.insert(name.clone(), pixels.clone());
             m.pixels = Some(pixels);
         }

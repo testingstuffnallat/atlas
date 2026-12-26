@@ -4,29 +4,10 @@
 //! preserve that asymmetry, skip only the ray-hit mounting collider, and surface
 //! unsupported native/convex-cooking data rather than fabricate render-AABBs.
 use crate::base_planner_rules::{self as rules, Candidate, Piece, Placement};
+use crate::common::{V3 as V, add, cross, dot, mul, sub};
 use serde::Deserialize;
 use serde_json::Value;
-type V = [f32; 3];
 const EPS: f32 = 1e-5;
-fn add(a: V, b: V) -> V {
-    std::array::from_fn(|i| a[i] + b[i])
-}
-fn sub(a: V, b: V) -> V {
-    std::array::from_fn(|i| a[i] - b[i])
-}
-fn mul(a: V, s: f32) -> V {
-    a.map(|v| v * s)
-}
-fn dot(a: V, b: V) -> f32 {
-    (0..3).map(|i| a[i] * b[i]).sum()
-}
-fn cross(a: V, b: V) -> V {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
 fn length(a: V) -> f32 {
     dot(a, a).sqrt()
 }

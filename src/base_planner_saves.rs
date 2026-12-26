@@ -70,7 +70,7 @@ impl Library {
             if marker.exists() {
                 return Ok(());
             }
-            if crate::game_profile::active() != crate::game_profile::Game::Subnautica {
+            if !crate::game_profile::capabilities().example_plan {
                 std::fs::write(marker, b"1")?;
                 return Ok(());
             }

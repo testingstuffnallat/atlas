@@ -308,11 +308,6 @@ pub fn clear(state_dir: &Path, keys: impl IntoIterator<Item = String>) -> Result
     })
 }
 
-#[allow(dead_code)]
-pub fn clear_for_data(root: &Path, key: &str) -> Result<(), String> {
-    clear(&state_dir_for_data(root), [key.to_owned()])
-}
-
 /// Section keys whose failure gates a user-facing feature. A tab is
 /// gated when any key that feeds it last failed, including the
 /// catalog part keys a section import can attempt directly.
@@ -396,7 +391,7 @@ mod tests {
             root,
             "normal <state>/data layout keeps the state dir"
         );
-        clear_for_data(&root, "crafting").unwrap();
+        clear(&state_dir_for_data(&root), ["crafting".into()]).unwrap();
         assert!(!failed_for_data(&root, "crafting"));
         let _ = std::fs::remove_dir_all(root);
     }

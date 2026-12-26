@@ -1381,11 +1381,7 @@ fn read_capped(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
 /// models folder: absolute paths and `..` components are rejected.
 fn fragment_mesh_path(root: &Path, mesh: &str) -> Option<std::path::PathBuf> {
     let relative = Path::new(mesh);
-    if mesh.is_empty()
-        || !relative
-            .components()
-            .all(|c| matches!(c, std::path::Component::Normal(_)))
-    {
+    if mesh.is_empty() || !crate::common::all_components_normal(relative) {
         return None;
     }
     Some(root.join("fragment-models").join(relative))

@@ -336,9 +336,7 @@ pub fn load(root: &Path, nv: usize, ni: usize) -> Result<Data, String> {
                 continue;
             }
             if Path::new(name).is_absolute()
-                || Path::new(name)
-                    .components()
-                    .any(|c| !matches!(c, std::path::Component::Normal(_)))
+                || !crate::common::all_components_normal(Path::new(name))
             {
                 return Err("Invalid terrain texture path.".into());
             }
@@ -357,15 +355,7 @@ pub fn load(root: &Path, nv: usize, ni: usize) -> Result<Data, String> {
     // keep the imported originals untouched on disk.
     const MAX_TEXTURE_SIDE: u32 = 1024;
     let decode = |name: &String| -> Result<(String, image::RgbaImage, bool), String> {
-        let mut reader = image::ImageReader::open(dir.join(name))
-            .map_err(|e| format!("Terrain texture {name}: {e}"))?;
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(8192);
-        limits.max_image_height = Some(8192);
-        limits.max_alloc = Some(256 * 1024 * 1024);
-        reader.limits(limits);
-        let img = reader
-            .decode()
+        let img = crate::common::decode_image_path(&dir.join(name), 8192, 256 * 1024 * 1024, None)
             .map_err(|e| format!("Terrain texture {name}: {e}"))?;
         let downscaled = img.width() > MAX_TEXTURE_SIDE || img.height() > MAX_TEXTURE_SIDE;
         let img = if downscaled {
@@ -594,10 +584,7 @@ impl TileMaterials {
             return Err("Detail material geometry signature or counts do not match".into());
         }
         let name = &entry.file;
-        if Path::new(name)
-            .components()
-            .any(|c| !matches!(c, std::path::Component::Normal(_)))
-        {
+        if !crate::common::all_components_normal(Path::new(name)) {
             return Err("Invalid detail material path".into());
         }
         let dir = &self.directory;

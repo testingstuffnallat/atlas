@@ -7,7 +7,7 @@ use super::{Mesh, TileEntry, TileIndex, read_mesh};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     io::{BufReader, Read},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
@@ -319,10 +319,7 @@ fn source(root: &Path) -> Result<Option<Arc<Source>>, String> {
     let mut stride = 0.;
     for entry in index.tiles {
         if let Some((key, spacing)) = coordinate(&entry.key) {
-            if !Path::new(&entry.file)
-                .components()
-                .all(|c| matches!(c, Component::Normal(_)))
-            {
+            if !crate::common::all_components_normal(Path::new(&entry.file)) {
                 return Err("Invalid seam mesh path".into());
             }
             if stride != 0. && stride != spacing {

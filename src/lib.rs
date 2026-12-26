@@ -59,8 +59,6 @@ pub struct Capabilities {
     /// Where textures were always the default, an empty unversioned
     /// set was a deliberate choice and is respected.
     pub migrate_empty_texture_selection: bool,
-    /// TerrainProbe variant subfolder, when it is not the default build.
-    pub terrain_probe_subdir: Option<&'static str>,
     /// Default macOS Steam install path relative to the home folder.
     pub mac_steam_app: Option<&'static str>,
     /// Preferred executable names, most specific first.
@@ -89,7 +87,6 @@ impl Capabilities {
         default_map_profile: "",
         default_map_textures: false,
         migrate_empty_texture_selection: false,
-        terrain_probe_subdir: None,
         mac_steam_app: None,
         executables: ["", ""],
         exclusive_files: &[],
@@ -174,7 +171,6 @@ impl Game {
                 default_map_profile: "full-1m",
                 default_map_textures: true,
                 migrate_empty_texture_selection: false,
-                terrain_probe_subdir: None,
                 mac_steam_app: None,
                 executables: ["Subnautica.exe", "SubnauticaZero.exe"],
                 exclusive_files: &[
@@ -203,7 +199,6 @@ impl Game {
                 default_map_profile: "full-1m",
                 default_map_textures: true,
                 migrate_empty_texture_selection: true,
-                terrain_probe_subdir: Some("below-zero"),
                 mac_steam_app: Some(
                     "Library/Application Support/Steam/steamapps/common/SubnauticaZero/SubnauticaZero.app",
                 ),
@@ -1027,17 +1022,6 @@ pub struct InventoryEntry {
     pub slots: usize,
 }
 pub type Inventory = Vec<BTreeMap<Kind, BTreeMap<String, InventoryEntry>>>;
-pub fn inventory(
-    meta: &Metadata,
-    grid: &[u8],
-    objects: &[Placement],
-    slots: &[Slot],
-    min_y: f32,
-    max_y: f32,
-) -> Inventory {
-    let regions: Vec<u16> = grid.iter().map(|v| *v as u16).collect();
-    inventory_for_regions(meta, &regions, &meta.biomes, objects, slots, min_y, max_y)
-}
 fn biome_key(value: &str) -> String {
     value
         .chars()
@@ -1150,15 +1134,6 @@ pub fn inventory_for_regions_matching(
     out
 }
 
-/// AssetStudio exports the texture vertically flipped: PNG row 0 is maximum Z.
-pub fn lifepod_start_allowed(mask: &[u8], x: f32, z: f32) -> bool {
-    if !(-2048.0..2048.0).contains(&x) || !(-2048.0..2048.0).contains(&z) {
-        return false;
-    }
-    let col = ((x + 2048.0) / 8.0).floor() as usize;
-    let row = 511 - ((z + 2048.0) / 8.0).floor() as usize;
-    mask.get(row * 512 + col).is_some_and(|v| *v != 0)
-}
 #[cfg(test)]
 mod biome_tests {
     use super::*;
@@ -1272,10 +1247,13 @@ mod biome_tests {
             entity,
             source: 0,
         };
-        let rows = inventory(&m, g, &[p], &[], -50.0, 0.0);
+        let regions: Vec<u16> = g.iter().map(|v| *v as u16).collect();
+        let rows = inventory_for_regions(&m, &regions, &m.biomes, &[p], &[], -50.0, 0.0);
         let b = biome_at(&m, g, 0.0, 0.0).unwrap();
         assert_eq!(rows[b][&Kind::Fauna][&m.types[entity].name].placements, 1);
-        assert!(inventory(&m, g, &[p], &[], -10.0, 0.0)[b].is_empty());
+        assert!(
+            inventory_for_regions(&m, &regions, &m.biomes, &[p], &[], -10.0, 0.0)[b].is_empty()
+        );
     }
     #[test]
     #[cfg_attr(
@@ -1314,7 +1292,8 @@ mod biome_tests {
         };
         let grid = assets::bytes("biomes.bin");
         let b = biome_at(&m, grid, 0.0, 0.0).unwrap();
-        let rows = inventory(&m, grid, &[], &[slot], -100.0, 0.0);
+        let regions: Vec<u16> = grid.iter().map(|v| *v as u16).collect();
+        let rows = inventory_for_regions(&m, &regions, &m.biomes, &[], &[slot], -100.0, 0.0);
         let entry = &rows[b][&Kind::Fauna][&m.types[entity].name];
         assert_eq!(entry.slots, 1);
         assert_eq!(entry.placements, 0);
@@ -1412,15 +1391,10 @@ mod biome_tests {
         not(feature = "game-data-tests"),
         ignore = "requires ATLAS_TEST_DATA game data"
     )]
-    fn lifepod_mask_orientation_and_boundaries() {
+    fn lifepod_mask_cell_count() {
         if !assets::test_ready() {
             return;
         }
-        let mut mask = vec![0; 512 * 512];
-        mask[0] = 1;
-        assert!(lifepod_start_allowed(&mask, -2047.0, 2047.0));
-        assert!(!lifepod_start_allowed(&mask, -2047.0, -2047.0));
-        assert!(!lifepod_start_allowed(&mask, 2048.0, 2047.0));
         assert_eq!(
             assets::bytes("lifepod-start-mask.bin")
                 .iter()
@@ -1521,6 +1495,7 @@ mod capability_tests {
         let sn = Game::Subnautica.capabilities();
         let bz = Game::BelowZero.capabilities();
         assert!(sn.save_files && sn.map_3d && sn.object_renders && sn.scanner_terrain);
+        assert!(sn.example_plan && !bz.example_plan);
         // Fresh setup selections include textures for both games;
         // only Below Zero migrates an unversioned empty texture set,
         // because its texture default arrived after selections were
@@ -1644,7 +1619,11 @@ mod catalog_tests {
                 source: 0,
             })
             .collect();
-        let rows = inventory(&m, assets::bytes("biomes.bin"), &p, &[], -100.0, 0.0);
+        let regions: Vec<u16> = assets::bytes("biomes.bin")
+            .iter()
+            .map(|v| *v as u16)
+            .collect();
+        let rows = inventory_for_regions(&m, &regions, &m.biomes, &p, &[], -100.0, 0.0);
         let b = biome_at(&m, assets::bytes("biomes.bin"), 0.0, 0.0).unwrap();
         let row = &rows[b][&Kind::Flora][name];
         assert_eq!(row.placements, fern.len());

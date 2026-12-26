@@ -23,7 +23,7 @@
 use atlas_core::{
     CaveBatch, Kind, MapLayer, Metadata, Placement, REGION_NONE, Slot, assets, batch_at,
     classify_layer, display_name, inventory_for_regions, kind, map_index, placements,
-    slots as parse_slots, spawn_probabilities,
+    slots as parse_slots,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -73,15 +73,11 @@ struct Data {
     objects_bin: Arc<Vec<u8>>,
     sites_json: Arc<Vec<u8>>,
     overlays_json: Arc<Vec<u8>>,
-    slots: Vec<Slot>,
-    slot_layers: Vec<MapLayer>,
     all_slots_bin: Arc<Vec<u8>>,
     tech_info: serde_json::Value,
     batches: BTreeMap<[i32; 3], String>,
     layer_region_names: Vec<Vec<String>>,
     biome_inventories: Vec<[serde_json::Value; 2]>,
-    slots_cache: Mutex<BTreeMap<usize, Arc<Vec<u8>>>>,
-    slots_lock: Mutex<()>,
     images: Mutex<ImageCache>,
     bake_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
 }
@@ -1024,15 +1020,12 @@ impl Data {
             .collect();
         let meta_json = serde_json::to_vec(&serde_json::json!({
             "game": meta.game().map(|g| g.label()).unwrap_or("Atlas"),
-            "width": meta.width,
-            "height": meta.height,
             "world_size": meta.world_size,
             "origin": meta.origin,
             "biomes": meta.biomes,
             "layers": layers,
             "types": types,
             "sources": meta.sources,
-            "biome_colours": meta.biomes.iter().enumerate().map(|(i,_)| colour_hex(crate::map_screen::color(i))).collect::<Vec<_>>(),
             "groups": object_groups_json(&meta, &objects, &slots, &names),
             "categories": Kind::ALL.into_iter().map(|kind| serde_json::json!({"label": kind.label(), "colour": colour_hex(crate::map_screen::kind_color(kind))})).collect::<Vec<_>>(),
             "filters": crate::filters::TypeFilters::options().into_iter().map(|(key, label)| serde_json::json!({"key": key, "label": label})).collect::<Vec<_>>(),
@@ -1041,7 +1034,6 @@ impl Data {
             "object_total": objects.len(),
             "slot_total": slots.len(),
             "lifepod_start": meta.capabilities().lifepod_start,
-            "aurora_available": meta.capabilities().aurora,
         }))
         .map_err(|e| e.to_string())?;
         let tech_info: serde_json::Value = serde_json::from_str(asset_text("tech-info.json")?)
@@ -1069,15 +1061,11 @@ impl Data {
             objects_bin: Arc::new(objects_bin),
             sites_json: Arc::new(sites_json),
             overlays_json: Arc::new(overlays_json),
-            slots,
-            slot_layers,
             all_slots_bin: Arc::new(all_slots_bin),
             tech_info,
             batches,
             layer_region_names,
             biome_inventories,
-            slots_cache: Mutex::new(BTreeMap::new()),
-            slots_lock: Mutex::new(()),
             images: Mutex::new(ImageCache::default()),
             bake_locks: Mutex::new(BTreeMap::new()),
         })
@@ -1275,50 +1263,6 @@ impl Data {
             locks.remove(key);
         }
         result
-    }
-
-    /// Spawn slots for one entity as 20-byte records:
-    /// x, y, z, expected count, layer index. Results are cached per
-    /// entity (bounded by the catalogue size) and computed once even
-    /// under concurrent requests.
-    fn slots_for(&self, entity: usize) -> Option<Arc<Vec<u8>>> {
-        if entity >= self.meta.types.len() {
-            return None;
-        }
-        if let Some(slots) = lock(&self.slots_cache).get(&entity) {
-            return Some(slots.clone());
-        }
-        let _computing = lock(&self.slots_lock);
-        if let Some(slots) = lock(&self.slots_cache).get(&entity) {
-            return Some(slots.clone());
-        }
-        let slots = Arc::new(self.compute_slots(entity));
-        lock(&self.slots_cache).insert(entity, slots.clone());
-        Some(slots)
-    }
-
-    fn compute_slots(&self, entity: usize) -> Vec<u8> {
-        let mut out = Vec::new();
-        for (slot, layer) in self.slots.iter().zip(&self.slot_layers) {
-            let Some(candidates) = self.meta.candidates.get(&slot.biome.to_string()) else {
-                continue;
-            };
-            for (candidate, probability) in spawn_probabilities(candidates, slot) {
-                if candidate.entity != entity {
-                    continue;
-                }
-                let expected = (probability * candidate.count as f64) as f32;
-                if !expected.is_finite() {
-                    continue;
-                }
-                for value in slot.position {
-                    out.extend_from_slice(&value.to_le_bytes());
-                }
-                out.extend_from_slice(&expected.to_le_bytes());
-                out.extend_from_slice(&(layer.index() as u32).to_le_bytes());
-            }
-        }
-        out
     }
 
     fn point(
@@ -1854,13 +1798,6 @@ fn route(data: &Data, path: &str, query: &str) -> Response {
                 None => Response::not_found(),
             }
         }
-        "/api/slots" => match query_value(query, "entity")
-            .and_then(|v| v.parse().ok())
-            .and_then(|entity| data.slots_for(entity))
-        {
-            Some(slots) => Response::ok_shared("application/octet-stream", slots),
-            None => Response::not_found(),
-        },
         "/api/point" => {
             let parse = |key: &str| {
                 query_value(query, key)
@@ -2438,9 +2375,7 @@ impl Server {
     fn start_with(data: Data) -> Result<Self, String> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| e.to_string())?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-        let mut random = [0u8; 16];
-        getrandom::fill(&mut random).map_err(|e| e.to_string())?;
-        let token: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let token = crate::common::random_hex(16)?;
         let url = format!("http://127.0.0.1:{port}/{token}/");
         let shared = Arc::new(Shared::new());
         let accept_shared = shared.clone();
@@ -2530,13 +2465,7 @@ impl Server {
     }
 
     pub(crate) fn open_in_browser(&self) {
-        #[cfg(target_os = "macos")]
-        let program = "open";
-        #[cfg(target_os = "windows")]
-        let program = "explorer";
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        let program = "xdg-open";
-        let _ = crate::process::command(program).arg(&self.url).spawn();
+        crate::common::open_external(&self.url);
     }
 }
 
@@ -2591,8 +2520,6 @@ mod tests {
             objects_bin: Arc::new(Vec::new()),
             sites_json: Arc::new(b"{\"sites\":[]}".to_vec()),
             overlays_json: Arc::new(b"{}".to_vec()),
-            slots: Vec::new(),
-            slot_layers: Vec::new(),
             all_slots_bin: Arc::new(Vec::new()),
             tech_info: serde_json::json!({}),
             batches: BTreeMap::new(),
@@ -2601,8 +2528,6 @@ mod tests {
                 [serde_json::json!([[], []]), serde_json::json!([[], []])];
                 MapLayer::MAJOR.len()
             ],
-            slots_cache: Mutex::new(BTreeMap::new()),
-            slots_lock: Mutex::new(()),
             images: Mutex::new(ImageCache::default()),
             bake_locks: Mutex::new(BTreeMap::new()),
         }
@@ -3078,7 +3003,6 @@ mod tests {
         assert_eq!(route(&data, "/", "").status, "200 OK");
         assert_eq!(route(&data, "/app.js", "").status, "200 OK");
         assert_eq!(route(&data, "/api/meta.json", "").body.as_slice(), b"{}");
-        assert_eq!(route(&data, "/api/slots", "").status, "404 Not Found");
         // Only 1024 (default), 2048 and 4096 layer images exist.
         assert_eq!(
             route(&data, "/api/layer/surface/biome.png", "size=512").status,
@@ -3119,11 +3043,7 @@ mod tests {
             route(&data, "/api/mesh-depth/heights-000.bin.z", "").status,
             "404 Not Found"
         );
-        // Unknown entities and malformed point queries are 404s.
-        assert_eq!(
-            route(&data, "/api/slots", "entity=0").status,
-            "404 Not Found"
-        );
+        // Malformed point queries are 404s.
         assert_eq!(
             route(&data, "/api/point", "x=NaN&z=0").status,
             "404 Not Found"
@@ -3454,44 +3374,6 @@ mod tests {
             cave_names[cave[1] as usize],
             meta.layer_name(MapLayer::ShallowCaves)
         );
-    }
-
-    #[test]
-    fn slots_carry_their_layer() {
-        let mut data = synthetic_data();
-        data.meta.types = vec![atlas_core::Entity {
-            id: "fixture".into(),
-            name: "Fixture".into(),
-            prefab: "Fixture.prefab".into(),
-            tech: String::new(),
-        }];
-        data.meta.sources = vec!["fixture".into()];
-        data.meta.candidates.insert(
-            "0".into(),
-            vec![atlas_core::Candidate {
-                entity: 0,
-                count: 2,
-                weight: 1.0,
-                slot: 0,
-            }],
-        );
-        data.slots = vec![Slot {
-            position: [1.0, 2.0, 3.0],
-            biome: 0,
-            mask: 1,
-            density: 1.0,
-            source: 0,
-        }];
-        data.slot_layers = vec![MapLayer::Land];
-        let slots = data.slots_for(0).unwrap();
-        assert_eq!(slots.len(), 20);
-        // Cached: a second request shares the same allocation.
-        assert!(Arc::ptr_eq(&slots, &data.slots_for(0).unwrap()));
-        assert_eq!(
-            u32::from_le_bytes(slots[16..20].try_into().unwrap()),
-            MapLayer::Land.index() as u32
-        );
-        assert!(data.slots_for(1).is_none());
     }
 
     #[test]

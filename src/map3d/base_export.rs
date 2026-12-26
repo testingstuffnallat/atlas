@@ -87,9 +87,7 @@ fn load_mesh(root: &Path, name: &str) -> Result<LoadedMesh, String> {
     let relative = Path::new(name);
     if !relative.starts_with("base-planner-models")
         || relative.is_absolute()
-        || relative
-            .components()
-            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        || !crate::common::all_components_normal(relative)
     {
         return Err(format!("Invalid base model path: {name}"));
     }
@@ -146,7 +144,7 @@ fn vertex_values(mesh: &Mesh, offset: usize, reflect_z: bool) -> (Vec<u8>, [f32;
 }
 
 fn texture_bytes(root: &Path, name: &str) -> Result<Vec<u8>, String> {
-    if Path::new(name).components().count() != 1 || !name.ends_with(".png") {
+    if !crate::common::single_component(Path::new(name)) || !name.ends_with(".png") {
         return Err(format!("Invalid base texture path: {name}"));
     }
     let root = root

@@ -98,11 +98,7 @@ impl Cache {
         self.clock = self.clock.wrapping_add(1);
         self.poll(ctx);
         let path = Path::new(name);
-        if path.as_os_str().is_empty()
-            || path
-                .components()
-                .any(|c| !matches!(c, std::path::Component::Normal(_)))
-        {
+        if path.as_os_str().is_empty() || !crate::common::all_components_normal(path) {
             return None;
         }
         let key = root.join(path);
@@ -124,10 +120,7 @@ impl Cache {
 }
 fn decode(root: &Path, name: &str) -> Result<egui::ColorImage, String> {
     let relative = Path::new(name);
-    if relative
-        .components()
-        .any(|c| !matches!(c, std::path::Component::Normal(_)))
-    {
+    if !crate::common::all_components_normal(relative) {
         return Err("Invalid icon path".into());
     }
     let root = root.canonicalize().map_err(|e| e.to_string())?;
@@ -140,23 +133,9 @@ fn decode(root: &Path, name: &str) -> Result<egui::ColorImage, String> {
     {
         return Err("Invalid icon file".into());
     }
-    let mut reader = image::ImageReader::open(path)
-        .map_err(|e| e.to_string())?
-        .with_guessed_format()
-        .map_err(|e| e.to_string())?;
-    if reader.format() != Some(image::ImageFormat::Png) {
-        return Err("Expected PNG icon".into());
-    }
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(2048);
-    limits.max_image_height = Some(2048);
-    limits.max_alloc = Some(32 * 1024 * 1024);
-    reader.limits(limits);
-    let image = reader
-        .decode()
-        .map_err(|e| e.to_string())?
-        .thumbnail(128, 128)
-        .to_rgba8();
+    let decoded =
+        crate::common::decode_image_path(&path, 2048, 32 * 1024 * 1024, Some("Expected PNG icon"))?;
+    let image = decoded.thumbnail(128, 128).to_rgba8();
     Ok(egui::ColorImage::from_rgba_unmultiplied(
         [image.width() as usize, image.height() as usize],
         image.as_raw(),

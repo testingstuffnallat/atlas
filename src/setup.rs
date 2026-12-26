@@ -162,13 +162,7 @@ pub fn relocated_path(path: PathBuf) -> PathBuf {
 }
 /// Reveal a folder in the OS file manager; best effort, no error surface.
 fn open_folder(folder: &Path) {
-    #[cfg(target_os = "macos")]
-    let program = "open";
-    #[cfg(target_os = "windows")]
-    let program = "explorer";
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let program = "xdg-open";
-    let _ = crate::process::command(program).arg(folder).spawn();
+    crate::common::open_external(folder);
 }
 /// Files that must all be present before Atlas executes importer code
 /// from a resource root. Two marker scripts were too easy for an

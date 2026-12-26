@@ -6,11 +6,7 @@ use crate::ui_polish::HoverTextOnce as _;
 use eframe::egui;
 use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
 use serde::Deserialize;
-use std::{
-    fs::File,
-    path::{Component, Path},
-    time::Duration,
-};
+use std::{fs::File, path::Path, time::Duration};
 
 #[derive(Clone, Default, Deserialize)]
 pub struct Track {
@@ -170,15 +166,8 @@ fn clock(seconds: f64) -> String {
     let value = seconds.max(0.0) as u64;
     format!("{}:{:02}", value / 60, value % 60)
 }
-pub fn valid_relative(name: &str) -> bool {
-    !name.is_empty()
-        && !name.contains(['\\', ':'])
-        && Path::new(name)
-            .components()
-            .all(|p| matches!(p, Component::Normal(_)))
-}
 fn decode(root: &Path, name: &str) -> Result<Decoder<std::io::BufReader<File>>, String> {
-    if !valid_relative(name) {
+    if !crate::common::valid_relative(name) {
         return Err("Invalid imported audio path".into());
     }
     let root = root.canonicalize().map_err(|e| e.to_string())?;

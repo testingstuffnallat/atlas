@@ -346,18 +346,10 @@ fn shrink(image: image::RgbaImage) -> image::RgbaImage {
     }
 }
 fn decode_png(bytes: &[u8]) -> Option<egui::ColorImage> {
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?;
-    if reader.format() != Some(image::ImageFormat::Png) {
-        return None;
-    }
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(2048);
-    limits.max_image_height = Some(2048);
-    limits.max_alloc = Some(32 * 1024 * 1024);
-    reader.limits(limits);
-    let image = shrink(reader.decode().ok()?.to_rgba8());
+    let decoded =
+        crate::common::decode_image_bytes(bytes, 2048, 32 * 1024 * 1024, Some("Expected PNG icon"))
+            .ok()?;
+    let image = shrink(decoded.to_rgba8());
     let size = [image.width() as usize, image.height() as usize];
     Some(egui::ColorImage::from_rgba_unmultiplied(
         size,

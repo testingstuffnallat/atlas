@@ -426,10 +426,7 @@ fn mesh_files(root: &Path) -> Result<Vec<(PathBuf, Option<TileEntry>)>, String> 
             serde_json::from_slice(&bytes).map_err(|e| format!("mesh3d/index.json: {e}"))?;
         let mut files = Vec::new();
         for tile in index.tiles {
-            if !Path::new(&tile.file)
-                .components()
-                .all(|c| matches!(c, std::path::Component::Normal(_)))
-            {
+            if !crate::common::all_components_normal(Path::new(&tile.file)) {
                 return Err(format!("unsafe tile path {}", tile.file));
             }
             files.push((root.join("mesh3d").join(&tile.file), Some(tile)));
@@ -650,9 +647,7 @@ pub(crate) fn discover(root: &Path, meta: &Metadata) -> (Option<Arc<Sidecar>>, S
             .strip_rows
             .min(manifest.resolution - index * manifest.strip_rows);
         if strip.rows != expected_rows
-            || Path::new(&strip.file)
-                .components()
-                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+            || !crate::common::all_components_normal(Path::new(&strip.file))
         {
             return invalid("manifest strip table is invalid".into());
         }
