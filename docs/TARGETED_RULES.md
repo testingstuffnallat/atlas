@@ -833,7 +833,7 @@ code.
 - Rule: every amount is expected, never a slot count. Fixed
   placements count once; spawn slots count slots × spawn chance ×
   candidate count, so 1000 slots at 1% is 10 expected. Main
-  categories are Outcrops / Chunks, Materials, Deposits, Food
+  categories are Outcrops, Materials, Deposits, Food
   Fauna, Passive Fauna, Hostile Fauna and Leviathans; Fragments,
   Databoxes, Wrecks, Lifepods, Flora and Other are secondary.
   Category items are singular expected objects only. Expected Raw

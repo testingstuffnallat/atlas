@@ -80,7 +80,7 @@ impl SiteCategory {
     ];
     fn label(self) -> &'static str {
         match self {
-            Self::Outcrops => "Outcrops / Chunks",
+            Self::Outcrops => "Outcrops",
             Self::Materials => "Materials",
             Self::Deposits => "Deposits",
             Self::FoodFauna => "Food Fauna",
@@ -528,7 +528,10 @@ fn site_score(
             },
             value: Some(100. * (1. - (-units / 50.).exp())),
             weight: 40.,
-            detail: format!("{units:.1} distance-weighted expected units"),
+            detail: format!(
+                "{} distance-weighted expected units",
+                format_expected(units)
+            ),
         },
         ScorePart {
             label: "Solar",
@@ -555,7 +558,10 @@ fn site_score(
             value: attack_data_known.then(|| 100. * (-result.predator_expected / 5.).exp()),
             weight: 20.,
             detail: if attack_data_known {
-                format!("{:.1} hostile fauna expected", result.predator_expected)
+                format!(
+                    "{} hostile fauna expected",
+                    format_expected(result.predator_expected)
+                )
             } else {
                 "No attack data imported".into()
             },
@@ -1130,7 +1136,7 @@ impl Dashboard {
         let wanted = self.wanted_materials.clone();
         let wanted_only = self.wanted_only;
         let mut wanted_toggles: Vec<String> = vec![];
-        let Some(comparison) = &self.comparison else {
+        let Some(comparison) = self.comparison.take() else {
             if self.sites.is_empty() {
                 card(ui, |ui| {
                     ui.strong("Compare up to four locations");
@@ -1142,41 +1148,47 @@ impl Dashboard {
             "Within {:.0} m in all directions, expected totals, noon temperature estimate",
             comparison.radius
         ));
+        // One vertical stack of separate collapsible cards per
+        // site. Every amount shown is an expected amount, rounded
+        // up for display; the word itself appears once in card
+        // titles instead of on every row.
+        let attack_data_known = comparison.attack_data_known;
+        let scanner_radii = comparison.scanner_radii;
+        let site_count = comparison.results.len();
         crate::ui_polish::central_scroll(ui, "site-comparison", |ui| {
-            ui.columns(comparison.results.len().max(1), |cols| {
+            ui.columns(site_count.max(1), |cols| {
                 for (col, result) in cols.iter_mut().zip(&comparison.results) {
-                    card(col, |ui| {
+                    let ui = col;
+                    ui.horizontal(|ui| {
                         ui.strong(&result.site.name);
-                        site_section(ui, "Overview", |ui| {
+                        badge(ui, &format_expected(result.expected), ACCENT())
+                            .hover_text_once("Expected objects");
+                    });
+                    ui.add_space(crate::ui_polish::SPACE_SM);
+                    let site = result.site.name.clone();
+                    site_card(ui, &site, "Overview", true, None, |ui| {
                         ui.colored_label(
                             ACCENT(),
                             crate::identifiers::id_label(&pretty(&result.biome), &result.biome),
                         );
-                        ui.label(format!("Depth {:.0} m", (-result.site.position[1]).max(0.)));
-                        ui.label(format!(
-                            "Water estimate {}",
-                            amount(result.temperature.map(|v| v as f64), "°C")
-                        ));
-                        ui.label(format!(
-                            "Solar depth factor {}",
-                            result
+                        value_row(ui, "Depth", &format!("{:.0} m", (-result.site.position[1]).max(0.)));
+                        value_row(ui, "Water estimate", &amount(result.temperature.map(|v| v as f64), "°C"));
+                        value_row(
+                            ui,
+                            "Solar depth factor",
+                            &result
                                 .solar
                                 .map(|v| format!("{:.0}%", v * 100.))
-                                .unwrap_or_else(|| "–".into())
-                        ));
-                        ui.label(format!(
-                            "Nearest Vent, Geyser: {}",
-                            amount(result.nearest_heat.map(|v| v as f64), " m")
-                        ));
-                        ui.label(format!(
-                            "Nearest Wreck, Base: {}",
-                            amount(result.nearest_wreck.map(|v| v as f64), " m")
-                        ));
+                                .unwrap_or_else(|| "–".into()),
+                        );
+                        value_row(ui, "Nearest Vent, Geyser", &amount(result.nearest_heat.map(|v| v as f64), " m"));
+                        value_row(ui, "Nearest Wreck, Base", &amount(result.nearest_wreck.map(|v| v as f64), " m"));
                         if result.travel.is_some() {
-                            ui.label(format!(
-                                "From player (straight line): {}",
-                                amount(result.travel.map(|v| v as f64), " m")
-                            ));
+                            value_row(
+                                ui,
+                                "From player (straight line)",
+                                &amount(result.travel.map(|v| v as f64), " m"),
+                            );
                         }
                         badge(
                             ui,
@@ -1185,11 +1197,7 @@ impl Dashboard {
                                 Some(false) => "Outside saved radiation area",
                                 None => "Radiation: no save reading",
                             },
-                            if result.radiation == Some(true) {
-                                RED()
-                            } else {
-                                MUTED()
-                            },
+                            if result.radiation == Some(true) { RED() } else { MUTED() },
                         );
                         ui.horizontal_wrapped(|ui| {
                             if ui.small_button("Find on Map").clicked() {
@@ -1215,185 +1223,190 @@ impl Dashboard {
                                 )
                                 .clicked()
                             {
-                                // result.solar is the depth factor,
-                                // which Base Planning applies itself
-                                // from depth; passing it as daylight
-                                // would count depth twice. Local
-                                // light and biome sunlight are not
-                                // imported, so daylight stays as set.
                                 *action = Some(Action::PlanSite {
                                     depth: (-result.site.position[1]).max(0.),
                                     daylight: None,
                                 })
                             }
                         });
-                        });
-                        let score = site_score(
-                            result,
-                            comparison.attack_data_known,
-                            &wanted,
-                        );
-                        site_section(ui, "Site Score", |ui| {
-                        ui.strong(match score.total {
-                            Some(total) => format!("{total:.0} / 100"),
-                            None => "Unknown".into(),
-                        });
-                        ui.weak("Heuristic");
-                        for part in &score.parts {
-                            ui.label(match part.value {
-                                Some(value) => format!(
-                                    "{} – {value:.0} (weight {:.0}, {})",
-                                    part.label, part.weight, part.detail
-                                ),
-                                None => format!(
-                                    "{} – Unknown (weight {:.0}, {})",
-                                    part.label, part.weight, part.detail
-                                ),
-                            });
-                        }
-                        });
-                        site_section(ui, "Scanner and Safety", |ui| {
-                        match (comparison.scanner_radii, result.scanner_counts) {
-                            (Some(radii), Some(counts)) => {
-                                ui.label(format!(
-                                    "Scanner Base – {} expected resource objects in {:.0} m",
-                                    format_expected(counts[0]),
-                                    radii[0]
-                                ));
-                                ui.label(format!(
-                                    "Scanner Max – {} expected resource objects in {:.0} m",
-                                    format_expected(counts[1]),
-                                    radii[1]
-                                ));
+                        if site_count > 1 {
+                            // Each axis scales to the largest compared
+                            // site on that axis; a shared maximum let
+                            // fauna in the thousands crush outcrops
+                            // and deposits to the centre. Axis numbers
+                            // stay absolute expected amounts.
+                            let main: Vec<&CategoryResult> =
+                                result.categories.iter().filter(|c| c.main).collect();
+                            let mut maxima = vec![1_f64; main.len()];
+                            for other in &comparison.results {
+                                for (axis, category) in
+                                    other.categories.iter().filter(|c| c.main).enumerate()
+                                {
+                                    maxima[axis] = maxima[axis].max(category.total);
+                                }
                             }
-                            _ => {
-                                ui.weak("Scanner – No Imported Rules");
-                            }
-                        }
-                        ui.label(format!(
-                            "Nearest Hostile Fauna – {}",
-                            result
-                                .nearest_predator
-                                .map(|d| format!("{d:.0} m"))
-                                .unwrap_or_else(|| "None in imported placements".into())
-                        ));
-                        for (tech, name, count, nearest) in result.predators.iter().take(5) {
-                            ui.weak(format!(
-                                "{} × {} expected{}",
-                                crate::identifiers::tech_label(name, tech),
-                                format_expected(*count),
-                                nearest
-                                    .map(|d| format!(", nearest {d:.0} m"))
-                                    .unwrap_or_default()
-                            ));
-                        }
-                        ui.weak(match result.nearest_entrance {
-                            Some(d) => format!("Nearest Entrance – {d:.0} m"),
-                            None => {
-                                "Nearest Entrance – Unknown, no imported entrance data".into()
-                            }
-                        });
-                        });
-                        site_section(ui, "Expected Objects", |ui| {
-                        ui.label(format!(
-                            "Expected objects: {}",
-                            format_expected(result.expected)
-                        ));
-                        ui.weak("Expected amounts, not slot counts");
-                        // Each axis scales to the largest compared site on
-                        // that axis. A shared maximum let fauna counts in
-                        // the thousands crush outcrops and deposits to the
-                        // centre even with square-root scaling; the counts
-                        // beside each label stay absolute expected amounts.
-                        let main: Vec<&CategoryResult> =
-                            result.categories.iter().filter(|c| c.main).collect();
-                        let mut maxima = vec![1_f64; main.len()];
-                        for other in &comparison.results {
-                            for (axis, category) in
-                                other.categories.iter().filter(|c| c.main).enumerate()
-                            {
-                                maxima[axis] = maxima[axis].max(category.total);
-                            }
-                        }
-                        if comparison.results.len() > 1 {
                             radar(
                                 ui,
                                 &main.iter().map(|c| c.total).collect::<Vec<_>>(),
                                 &maxima,
-                                &main
-                                    .iter()
-                                    .map(|c| c.label.as_str())
-                                    .collect::<Vec<_>>(),
+                                &main.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(),
                             );
                             ui.weak("Each axis scaled to the largest compared site");
-                        } else {
-                            for category in &main {
-                                ui.label(format!(
-                                    "{} – {} expected",
-                                    category.label,
-                                    format_expected(category.total)
-                                ));
+                        }
+                    });
+                    let score = site_score(result, attack_data_known, &wanted);
+                    site_card(
+                        ui,
+                        &site,
+                        "Site Score",
+                        true,
+                        Some((
+                            match score.total {
+                                Some(total) => format!("{total:.0} / 100"),
+                                None => "Unknown".into(),
+                            },
+                            ACCENT(),
+                        )),
+                        |ui| {
+                            badge(ui, "Heuristic", MUTED());
+                            for part in &score.parts {
+                                value_row(
+                                    ui,
+                                    part.label,
+                                    &match part.value {
+                                        Some(value) => format!("{value:.0}"),
+                                        None => "Unknown".into(),
+                                    },
+                                );
+                                ui.weak(format!("Weight {:.0}, {}", part.weight, part.detail));
+                            }
+                        },
+                    );
+                    site_card(ui, &site, "Scanner and Safety", true, None, |ui| {
+                        match (scanner_radii, result.scanner_counts) {
+                            (Some(radii), Some(counts)) => {
+                                value_row(
+                                    ui,
+                                    &format!("Scanner Base ({:.0} m)", radii[0]),
+                                    &format_expected(counts[0]),
+                                );
+                                value_row(
+                                    ui,
+                                    &format!("Scanner Max ({:.0} m)", radii[1]),
+                                    &format_expected(counts[1]),
+                                );
+                            }
+                            _ => {
+                                value_row(ui, "Scanner", "No Imported Rules");
                             }
                         }
-                        if result.unknown_fauna > 0. {
-                            ui.weak(format!(
-                                "Fauna behaviour unknown: {} expected",
-                                format_expected(result.unknown_fauna)
-                            ));
-                        }
-                        for category in result.categories.iter().filter(|c| c.main) {
-                            category_items(ui, &result.site.name, category, action, result.site.position);
-                        }
-                        crate::ui_polish::collapsing_header(ui, "More Expected Objects")
-                            .default_open(false)
-                            .id_salt(("site-more-objects", &result.site.name))
-                            .show(ui, |ui| {
-                                for category in result.categories.iter().filter(|c| !c.main) {
-                                    category_items(ui, &result.site.name, category, action, result.site.position);
+                        value_row(
+                            ui,
+                            "Nearest Hostile Fauna",
+                            &result
+                                .nearest_predator
+                                .map(|d| format!("{d:.0} m"))
+                                .unwrap_or_else(|| "None in imported placements".into()),
+                        );
+                        for (tech, name, count, nearest) in result.predators.iter().take(5) {
+                            ui.horizontal(|ui| {
+                                ui.label(crate::identifiers::tech_label(name, tech));
+                                badge(ui, &format_expected(*count), RED());
+                                if let Some(d) = nearest {
+                                    badge(ui, &format!("{d:.0} m"), MUTED());
                                 }
                             });
-                        });
-                        site_section(ui, "Expected Raw Materials", |ui| {
-                        let mut shown = 0;
-                        for (tech, name, count) in &result.materials {
-                            if wanted_only
-                                && !wanted.is_empty()
-                                && !wanted.contains(tech)
-                            {
-                                continue;
-                            }
-                            shown += 1;
-                            ui.horizontal_wrapped(|ui| {
-                                let mut ticked = wanted.contains(tech);
-                                if ui.checkbox(&mut ticked, "Wanted").changed() {
+                        }
+                        value_row(
+                            ui,
+                            "Nearest Entrance",
+                            &match result.nearest_entrance {
+                                Some(d) => format!("{d:.0} m"),
+                                None => "Unknown".into(),
+                            },
+                        );
+                    });
+                    let raw_total: f64 = result.materials.iter().map(|(_, _, count)| count).sum();
+                    site_card(
+                        ui,
+                        &site,
+                        "Expected Raw Materials",
+                        true,
+                        Some((format_expected(raw_total), ACCENT())),
+                        |ui| {
+                            let mut shown = 0;
+                            for (tech, name, count) in &result.materials {
+                                if wanted_only && !wanted.is_empty() && !wanted.contains(tech) {
+                                    continue;
+                                }
+                                shown += 1;
+                                if self.expected_row(
+                                    ui,
+                                    data,
+                                    root,
+                                    tech,
+                                    name,
+                                    *count,
+                                    false,
+                                    Some(wanted.contains(tech)),
+                                    action,
+                                    result.site.position,
+                                ) {
                                     wanted_toggles.push(tech.clone());
                                 }
-                                ui.label(format!(
-                                    "{} × {} expected",
-                                    crate::identifiers::tech_label(name, tech),
-                                    format_expected(*count)
+                            }
+                            if shown == 0 {
+                                ui.weak(if wanted_only && !wanted.is_empty() {
+                                    "No wanted materials expected here."
+                                } else {
+                                    "No known material yields here."
+                                });
+                            }
+                            if !result.unknown_yields.is_empty() {
+                                ui.weak(format!(
+                                    "No yield data for {}, excluded above. Reimport Map data if this persists.",
+                                    result.unknown_yields.join(", ")
                                 ));
-                            });
-                        }
-                        if shown == 0 {
-                            ui.weak(if wanted_only && !wanted.is_empty() {
-                                "No wanted materials expected here."
-                            } else {
-                                "No known material yields here."
-                            });
-                        }
-                        if !result.unknown_yields.is_empty() {
-                            ui.weak(format!(
-                                "No yield data for {}, excluded above. Reimport Map data if this persists.",
-                                result.unknown_yields.join(", ")
-                            ));
-                        }
-                        ui.weak("Expected amounts. Actual finds vary.");
-                        });
-                    });
+                            }
+                        },
+                    );
+                    for category in result.categories.iter().filter(|c| c.main) {
+                        self.category_card(ui, data, root, &site, category, result, action);
+                    }
+                    let other_total: f64 = result
+                        .categories
+                        .iter()
+                        .filter(|c| !c.main)
+                        .map(|c| c.total)
+                        .sum();
+                    site_card(
+                        ui,
+                        &site,
+                        "Other",
+                        false,
+                        Some((format_expected(other_total), MUTED())),
+                        |ui| {
+                            for category in result.categories.iter().filter(|c| !c.main) {
+                                crate::ui_polish::collapsing_header(
+                                    ui,
+                                    &format!(
+                                        "{} – {}",
+                                        category.label,
+                                        format_expected(category.total)
+                                    ),
+                                )
+                                .default_open(false)
+                                .id_salt(("site-category", &site, &category.label))
+                                .show(ui, |ui| {
+                                    self.category_rows(ui, data, root, category, result, action);
+                                });
+                            }
+                        },
+                    );
                 }
             })
         });
+        self.comparison = Some(comparison);
         if !wanted_toggles.is_empty() {
             for tech in wanted_toggles {
                 if !self.wanted_materials.remove(&tech) {
@@ -1530,66 +1543,266 @@ fn filter_material_catalogue(
         .collect()
 }
 
-/// One clearly separated section inside a site card: consistent
-/// space, rule and heading, so score, safety, expected materials
-/// and nearby resources never run together as one block.
-fn site_section(ui: &mut egui::Ui, title: &str, content: impl FnOnce(&mut egui::Ui)) {
-    ui.add_space(crate::ui_polish::SPACE_MD);
-    ui.separator();
-    ui.add_space(crate::ui_polish::SPACE_SM);
-    ui.strong(title);
-    ui.add_space(crate::ui_polish::SPACE_XS);
-    content(ui);
-}
-fn category_items(
+/// One separate collapsible card in a site's vertical stack,
+/// with an optional total badge at the right of its header.
+fn site_card(
     ui: &mut egui::Ui,
     site_name: &str,
-    category: &CategoryResult,
-    action: &mut Option<Action>,
-    position: [f32; 3],
+    title: &str,
+    default_open: bool,
+    total: Option<(String, egui::Color32)>,
+    content: impl FnOnce(&mut egui::Ui),
 ) {
-    crate::ui_polish::collapsing_header(
-        ui,
-        &format!(
-            "{} – {} expected",
-            category.label,
-            format_expected(category.total)
-        ),
-    )
-    .default_open(category.main)
-    .id_salt(("site-category", site_name, &category.label))
-    .show(ui, |ui| {
+    card(ui, |ui| {
+        let mut header = crate::ui_polish::CollapsingCustomHeader::new(
+            ui,
+            ("site-card", site_name, title),
+            default_open,
+        );
+        header.show_header(ui, |ui| {
+            let mut toggle = false;
+            ui.horizontal(|ui| {
+                toggle = ui
+                    .add(
+                        egui::Label::new(egui::RichText::new(title).strong())
+                            .sense(egui::Sense::click()),
+                    )
+                    .clicked();
+                if let Some((text, color)) = &total {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        badge(ui, text, *color);
+                    });
+                }
+            });
+            toggle
+        });
+        header.body(ui, content);
+    });
+}
+
+/// Label left, value badge right, on one fixed-height row so
+/// neighbouring rows can never paint over each other.
+fn value_row(ui: &mut egui::Ui, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            badge(ui, value, ACCENT());
+        });
+    });
+}
+
+/// Square map-marker button: white pin painted over the button,
+/// right-aligned by the row layout. Disabled when the item has
+/// no map tech to find.
+fn marker_button(ui: &mut egui::Ui, enabled: bool) -> bool {
+    let response = ui.add_enabled(
+        enabled,
+        egui::Button::new("").min_size(egui::vec2(28., 28.)),
+    );
+    let rect = response.rect;
+    let color = if enabled {
+        egui::Color32::WHITE
+    } else {
+        MUTED()
+    };
+    let center = rect.center() - egui::vec2(0., 3.);
+    let painter = ui.painter();
+    painter.circle_filled(center, 6.5, color);
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            center + egui::vec2(-5., 3.),
+            center + egui::vec2(5., 3.),
+            rect.center() + egui::vec2(0., 11.),
+        ],
+        color,
+        egui::Stroke::NONE,
+    ));
+    painter.circle_filled(center, 2.6, crate::ui_polish::CARD_FILL());
+    response.hover_text_once("Find on Map").clicked()
+}
+
+impl Dashboard {
+    /// One expected-object row: optional wanted checkbox, icon,
+    /// name, expected-number badge and the square marker button
+    /// right-aligned. The row itself is not selectable; only the
+    /// checkbox and marker button act. Fixed row height reserves
+    /// the full rectangle, so rows cannot overlap the card bottom.
+    /// Returns true when the wanted checkbox toggled.
+    #[allow(clippy::too_many_arguments)] // one row's evidence
+    fn expected_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        data: &Knowledge,
+        root: &std::path::Path,
+        tech: &str,
+        name: &str,
+        count: f64,
+        warning: bool,
+        wanted: Option<bool>,
+        action: &mut Option<Action>,
+        position: [f32; 3],
+    ) -> bool {
+        let mut toggled = false;
+        let width = ui.available_width().max(0.);
+        let (row, _) = ui.allocate_exact_size(
+            egui::vec2(width, crate::ui_polish::ICON_SLOT),
+            egui::Sense::hover(),
+        );
+        let badge_text = format_expected(count);
+        let badge_width = crate::ui_polish::value_box_width(ui, &badge_text);
+        let warning_width = if warning {
+            crate::ui_polish::value_box_width(ui, "Warning") + crate::ui_polish::SPACE_SM
+        } else {
+            0.
+        };
+        let checkbox_width = if wanted.is_some() { 26. } else { 0. };
+        let right_width = badge_width + warning_width + 28. + 2. * crate::ui_polish::SPACE_SM;
+        let name_width = (width
+            - checkbox_width
+            - crate::ui_polish::ICON_SLOT
+            - right_width
+            - 2. * crate::ui_polish::SPACE_SM)
+            .max(24.);
+        let mut x = row.left();
+        if let Some(ticked) = wanted {
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(x, row.top()),
+                egui::vec2(checkbox_width, row.height()),
+            );
+            let mut value = ticked;
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                |ui| {
+                    if ui.checkbox(&mut value, "").changed() {
+                        toggled = true;
+                    }
+                },
+            );
+            x += checkbox_width;
+        }
+        let icon_rect = egui::Rect::from_min_size(
+            egui::pos2(x, row.top()),
+            egui::vec2(crate::ui_polish::ICON_SLOT, row.height()),
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(icon_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                self.item_icon(
+                    ui,
+                    data,
+                    root,
+                    tech.strip_prefix("prefab:").unwrap_or(tech),
+                    "",
+                );
+            },
+        );
+        x += crate::ui_polish::ICON_SLOT + crate::ui_polish::SPACE_SM;
+        let label =
+            crate::identifiers::tech_label(name, tech.strip_prefix("prefab:").unwrap_or(tech));
+        let name_rect = egui::Rect::from_min_size(
+            egui::pos2(x, row.top()),
+            egui::vec2(name_width, row.height()),
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(name_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                ui.add(
+                    egui::Label::new(&label)
+                        .wrap_mode(egui::TextWrapMode::Truncate)
+                        .selectable(false),
+                )
+                .hover_text_once(&label);
+            },
+        );
+        let right_rect = egui::Rect::from_min_size(
+            egui::pos2(row.right() - right_width, row.top()),
+            egui::vec2(right_width, row.height()),
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(right_rect)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = crate::ui_polish::SPACE_SM;
+                if marker_button(ui, !tech.starts_with("prefab:")) {
+                    *action = Some(Action::Map {
+                        tech: Some(tech.to_owned()),
+                        position: Some(position),
+                    });
+                }
+                badge(ui, &badge_text, ACCENT());
+                if warning {
+                    badge(ui, "Warning", RED()).hover_text_once("Warning: Hostile Leviathan");
+                }
+            },
+        );
+        toggled
+    }
+
+    fn category_rows(
+        &mut self,
+        ui: &mut egui::Ui,
+        data: &Knowledge,
+        root: &std::path::Path,
+        category: &CategoryResult,
+        result: &SiteResult,
+        action: &mut Option<Action>,
+    ) {
         if category.items.is_empty() {
             ui.weak("None expected.");
         }
         for (tech, name, count, warning) in &category.items {
-            ui.horizontal_wrapped(|ui| {
-                if *warning {
-                    badge(ui, "Warning: Hostile Leviathan", RED());
-                }
-                let label = format!(
-                    "{} × {} expected",
-                    crate::identifiers::tech_label(
-                        name,
-                        tech.strip_prefix("prefab:").unwrap_or(tech),
-                    ),
-                    format_expected(*count)
-                );
-                if tech.starts_with("prefab:") {
-                    ui.label(label);
-                } else if ui
-                    .small_button(label)
-                    .hover_text_once("Find on Map")
-                    .clicked()
-                {
-                    *action = Some(Action::Map {
-                        tech: Some(tech.clone()),
-                        position: Some(position),
+            self.expected_row(
+                ui,
+                data,
+                root,
+                tech,
+                name,
+                *count,
+                *warning,
+                None,
+                action,
+                result.site.position,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)] // one card's evidence
+    fn category_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        data: &Knowledge,
+        root: &std::path::Path,
+        site_name: &str,
+        category: &CategoryResult,
+        result: &SiteResult,
+        action: &mut Option<Action>,
+    ) {
+        site_card(
+            ui,
+            site_name,
+            &category.label,
+            true,
+            Some((format_expected(category.total), ACCENT())),
+            |ui| {
+                if category.label == "Passive Fauna" && result.unknown_fauna > 0. {
+                    ui.horizontal(|ui| {
+                        badge(ui, "Unknown behaviour", GOLD());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            badge(ui, &format_expected(result.unknown_fauna), GOLD());
+                        });
                     });
                 }
-            });
-        }
-    });
+                self.category_rows(ui, data, root, category, result, action);
+            },
+        );
+    }
 }
 fn radar(ui: &mut egui::Ui, counts: &[f64], maxima: &[f64], names: &[&str]) {
     let size = ui.available_width().clamp(70., 190.);
@@ -1610,7 +1823,7 @@ fn radar(ui: &mut egui::Ui, counts: &[f64], maxima: &[f64], names: &[&str]) {
             ui.painter(),
             center + dir * (radius + 15.),
             egui::Align2::CENTER_CENTER,
-            &format!("{}\n{} expected", names[i], format_expected(*n)),
+            &format!("{}\n{}", names[i], format_expected(*n)),
             crate::ui_polish::diagram_font(ui, 0.56),
             MUTED(),
             size * 0.48,
@@ -1623,20 +1836,14 @@ fn radar(ui: &mut egui::Ui, counts: &[f64], maxima: &[f64], names: &[&str]) {
         Stroke::new(1.5_f32, ACCENT()),
     ));
 }
-/// Expected amounts keep fractions: 100 slots at 2% is 2 expected,
-/// and 0.4 expected never floors to a misleading zero.
+/// Expected amounts always round up for display: 0.4 expected
+/// shows as 1, never a misleading zero, and 2137.2 shows as 2138.
+/// The underlying amounts stay fractional; only display rounds.
 fn format_expected(value: f64) -> String {
     if !value.is_finite() || value <= 0. {
         return "0".into();
     }
-    let text = if value >= 100. {
-        format!("{value:.0}")
-    } else if value >= 10. {
-        format!("{value:.1}")
-    } else {
-        format!("{value:.2}")
-    };
-    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+    format!("{}", value.ceil() as i64)
 }
 #[cfg(test)]
 mod tests {
@@ -2144,8 +2351,11 @@ mod tests {
         let flora = &result.results[0].categories[11];
         assert!((flora.total - 10.).abs() < 0.001, "{}", flora.total);
         assert!((flora.items[0].2 - 10.).abs() < 0.001);
+        assert_eq!(SiteCategory::Outcrops.label(), "Outcrops");
         assert_eq!(format_expected(2.), "2");
-        assert_eq!(format_expected(0.4), "0.4");
+        assert_eq!(format_expected(0.4), "1");
+        assert_eq!(format_expected(2137.2), "2138");
+        assert_eq!(format_expected(0.), "0");
         assert_eq!(format_expected(23.), "23");
     }
     #[test]
