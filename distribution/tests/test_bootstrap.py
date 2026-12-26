@@ -553,16 +553,21 @@ class StaleHelperTests(unittest.TestCase):
             # A current packaged helper (newer than the source) and a
             # packaged layout with no source both stay trusted.
             os.utime(packaged, (3000, 3000))
-            self.assertEqual(
-                b.ensure_schema_probe(
-                    root,
-                    Path(t) / "cache",
-                    b.Reporter(),
-                    str(packaged),
-                    asset,
-                    "dotnet",
-                ),
-                packaged,
+            # resolve() canonicalises path case on Windows (the temp
+            # dir may come back as RUNNER-1 for runneradmin), so
+            # compare file identity, not path spelling.
+            self.assertTrue(
+                os.path.samefile(
+                    b.ensure_schema_probe(
+                        root,
+                        Path(t) / "cache",
+                        b.Reporter(),
+                        str(packaged),
+                        asset,
+                        "dotnet",
+                    ),
+                    packaged,
+                )
             )
 
     def test_shared_helper_sets_and_platforms(self):

@@ -208,7 +208,7 @@ if(args.Length==3 && args[0]=="--console-commands") {
    foreach(var type in sceneDecompiler.TypeSystem.MainModule.TypeDefinitions) {
     if(type.Name!="AddressablesUtility") continue;
     var text=sceneDecompiler.DecompileTypeAsString(new FullTypeName(type.FullName));
-    foreach(System.Text.RegularExpressions.Match match in System.Text.RegularExpressions.Regex.Matches(text,"\"([^\"]+)\"\\s*,\\s*new AddressableScene\\(new AssetReference\\(\"([^\"]+\.unity)\"\)\\)")) {
+    foreach(System.Text.RegularExpressions.Match match in System.Text.RegularExpressions.Regex.Matches(text,"\"([^\"]+)\"\\s*,\\s*new AddressableScene\\(new AssetReference\\(\"([^\"]+\\.unity)\"\\)\\)")) {
      if(sceneSeen.Add(match.Groups[1].Value)) scenes.Add(new {name=match.Groups[1].Value,path=match.Groups[2].Value});
     }
    }

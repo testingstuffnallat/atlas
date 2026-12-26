@@ -444,7 +444,9 @@ impl Drop for LogFile {
     }
 }
 impl LogFile {
-    #[cfg(test)]
+    // Only caller is a unix-only test in setup.rs; gating wider
+    // makes this dead code in Windows test builds (Clippy -D warnings).
+    #[cfg(all(test, unix))]
     pub(super) fn open(path: &Path) -> (Self, Option<String>) {
         let opened = path
             .parent()
