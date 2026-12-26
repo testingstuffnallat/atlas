@@ -155,9 +155,9 @@ impl Planner {
                 if cut {
                     self.remove_selected();
                 }
-                self.message = None;
+                self.message.clear();
             }
-            Err(error) => self.message = Some(format!("Cannot copy components: {error}")),
+            Err(error) => self.message.set(format!("Cannot copy components: {error}")),
         }
     }
     fn paste_components(&mut self, text: &str) -> Result<(), String> {
@@ -291,8 +291,8 @@ impl Planner {
         }
         if let Some(text) = paste {
             match self.paste_components(&text) {
-                Ok(()) => self.message = None,
-                Err(error) => self.message = Some(error),
+                Ok(()) => self.message.clear(),
+                Err(error) => self.message.set(error),
             }
         }
     }

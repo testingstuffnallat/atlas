@@ -303,12 +303,15 @@ pub(crate) fn write_glb(
         );
         let normal_accessor = binary.accessor(normal_view, 0, 5126, vertex_count, "VEC3", None);
         let uv_accessor = if let Some(surface) = &loaded.surface {
+            // Surface UVs already carry each material's scale/offset
+            // and the V flip from Unity's bottom-left origin to the
+            // PNG's top-left origin. glTF UVs also use the top-left
+            // origin, so export them exactly as the planner samples
+            // them; flipping V again mirrored every texture.
             let mut uv = Vec::with_capacity(surface.uv_bytes.len());
             for pair in surface.uv_bytes.as_chunks::<8>().0 {
                 let u = f32::from_ne_bytes(pair[..4].try_into().unwrap());
-                // Rendering flips V for OpenGL; glTF UVs use the PNG's
-                // top-left origin, so flip it back for export.
-                let v = 1. - f32::from_ne_bytes(pair[4..].try_into().unwrap());
+                let v = f32::from_ne_bytes(pair[4..].try_into().unwrap());
                 uv.extend_from_slice(&u.to_le_bytes());
                 uv.extend_from_slice(&v.to_le_bytes());
             }
@@ -544,6 +547,8 @@ mod tests {
                 "materials": [
                     {
                         "texture": "glass.png",
+                        "scale": [0.5, 0.25],
+                        "offset": [0.25, 0.5],
                         "color": [0.5, 0.75, 1.0, 0.4],
                         "material_name": "Glass",
                         "shader_name": "Transparent",
@@ -658,12 +663,22 @@ mod tests {
         let uv_offset = document["bufferViews"][uv_view]["byteOffset"]
             .as_u64()
             .unwrap() as usize;
-        let first_v = f32::from_le_bytes(
-            glb[binary_at + uv_offset + 4..binary_at + uv_offset + 8]
-                .try_into()
-                .unwrap(),
-        );
-        assert_eq!(first_v, 0.);
+        // Exported UVs match the planner's sampling exactly: the
+        // material scale/offset is baked in once, and V is flipped
+        // once from Unity's bottom-left origin to the PNG/glTF
+        // top-left origin. Source UVs [0,0], [1,0], [0,1] with
+        // scale [0.5,0.25] and offset [0.25,0.5] therefore export
+        // as below; flipping V again mirrored the texture.
+        let exported_uv: Vec<[f32; 2]> = (0..3)
+            .map(|i| {
+                let at = binary_at + uv_offset + i * 8;
+                [
+                    f32::from_le_bytes(glb[at..at + 4].try_into().unwrap()),
+                    f32::from_le_bytes(glb[at + 4..at + 8].try_into().unwrap()),
+                ]
+            })
+            .collect();
+        assert_eq!(exported_uv, [[0.25, 0.5], [0.75, 0.5], [0.25, 0.25]]);
         std::fs::remove_dir_all(root).unwrap();
     }
 

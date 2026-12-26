@@ -5,6 +5,12 @@ use std::io::Read;
 const DIAGRAM_ROOM_FILL: Color32 = Color32::from_rgb(38, 99, 114);
 impl Dashboard {
     pub(super) fn begin_model_picker(&mut self, ctx: &egui::Context, name: String, plan: Value) {
+        if self.picker.is_some() {
+            // Never overwrite the snapshot waiting on the open
+            // picker; that would export the wrong base to the
+            // destination chosen for the first one.
+            return;
+        }
         self.picker_model = Some((name.clone(), plan));
         self.picker = Some(crate::dialogs::spawn(
             crate::dialogs::Kind::SaveModel(name),
@@ -36,7 +42,7 @@ impl Dashboard {
                 }
                 Err(e) => {
                     self.picker_model = None;
-                    self.status = Some(e);
+                    self.status.set(e);
                 }
             }
         }
@@ -59,11 +65,11 @@ impl Dashboard {
         match result {
             Ok(plan) => {
                 self.shared = Some(plan);
-                self.status = None;
+                self.status.clear();
             }
             Err(e) => {
                 self.shared = None;
-                self.status = Some(e)
+                self.status.set(e)
             }
         }
     }
@@ -147,7 +153,7 @@ impl Dashboard {
                     if export.clicked() {
                         let mut plan = SharedPlan::empty(self.share_name.trim().into());
                         plan.base = current_base.cloned();
-                        self.status = Some(
+                        self.status.set(
                             match write_share(Path::new(self.share_path.trim()), &plan) {
                                 Ok(()) => "Base design exported.".into(),
                                 Err(e) => e,

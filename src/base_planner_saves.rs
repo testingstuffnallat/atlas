@@ -50,7 +50,7 @@ pub(super) struct Library {
     load: Option<LoadDraft>,
     rename: Option<(PathBuf, String)>,
     delete: Option<PathBuf>,
-    status: Option<String>,
+    status: crate::ui_polish::TransientStatus,
 }
 impl Library {
     pub(super) fn new(folder: PathBuf) -> Self {
@@ -61,7 +61,7 @@ impl Library {
             load: None,
             rename: None,
             delete: None,
-            status: None,
+            status: Default::default(),
         };
         // Seed only on first use. Never replace a user's copy of the example.
         let seed = (|| -> std::io::Result<()> {
@@ -90,7 +90,9 @@ impl Library {
             std::fs::write(marker, b"1")
         })();
         if let Err(error) = seed {
-            library.status = Some(format!("Cannot prepare plan saves: {error}"));
+            library
+                .status
+                .set(format!("Cannot prepare plan saves: {error}"));
         }
         library.refresh();
         library
@@ -113,7 +115,7 @@ impl Library {
                 }
                 self.files.sort();
             }
-            Err(error) => self.status = Some(format!("Cannot list saved plans: {error}")),
+            Err(error) => self.status.set(format!("Cannot list saved plans: {error}")),
         }
     }
     pub(super) fn begin_save(&mut self, name: String, plan: Plan) {
@@ -563,15 +565,15 @@ impl Planner {
                             .clicked()
                                 && let Err(error) = self.library.open(&path)
                             {
-                                self.library.status = Some(error);
+                                self.library.status.set(error);
                             }
                         });
                     });
                 }
-                if let Some(status) = &self.library.status {
+                if let Some(status) = self.library.status.visible(ui.ctx()) {
                     ui.label(status);
                 }
-                if let Some(message) = &self.message {
+                if let Some(message) = self.message.visible(ui.ctx()) {
                     ui.label(message);
                 }
             },
@@ -738,9 +740,9 @@ impl Planner {
             );
             if apply {
                 match self.library.rename_file(&path, &name) {
-                    Ok(()) => self.library.status = Some("Renamed plan.".into()),
+                    Ok(()) => self.library.status.set("Renamed plan."),
                     Err(error) => {
-                        self.library.status = Some(error);
+                        self.library.status.set(error);
                         self.library.rename = Some((path, name));
                     }
                 }
@@ -772,12 +774,13 @@ impl Planner {
                 match std::fs::remove_file(&path) {
                     Ok(()) => {
                         self.library.load = None;
-                        self.library.status = Some("Deleted plan.".into());
+                        self.library.status.set("Deleted plan.");
                         self.library.refresh();
                     }
-                    Err(error) => {
-                        self.library.status = Some(format!("Cannot delete plan: {error}"))
-                    }
+                    Err(error) => self
+                        .library
+                        .status
+                        .set(format!("Cannot delete plan: {error}")),
                 }
             } else if open && !cancel {
                 self.library.delete = Some(path);
@@ -818,14 +821,14 @@ impl Planner {
             if save {
                 match self.library.write_save(&draft.name, &draft.plan) {
                     Ok(path) => {
-                        self.library.status = Some(format!(
+                        self.library.status.set(format!(
                             "Saved {}",
                             path.file_name().unwrap_or_default().to_string_lossy()
                         ));
                         self.library.refresh();
                     }
                     Err(error) => {
-                        self.library.status = Some(error);
+                        self.library.status.set(error);
                         self.library.save = Some(draft);
                     }
                 }
@@ -923,18 +926,13 @@ impl Planner {
                 });
                 let incoming = subset(&draft.plan, members, &self.data.pieces);
                 match self.apply_saved_plan(incoming, replace) {
-                    Ok(()) => {
-                        self.library.status = Some(
-                            if replace {
-                                "Loaded plan."
-                            } else {
-                                "Added saved bases to the plan."
-                            }
-                            .into(),
-                        )
-                    }
+                    Ok(()) => self.library.status.set(if replace {
+                        "Loaded plan."
+                    } else {
+                        "Added saved bases to the plan."
+                    }),
                     Err(error) => {
-                        self.library.status = Some(error);
+                        self.library.status.set(error);
                         self.library.load = Some(draft);
                     }
                 }

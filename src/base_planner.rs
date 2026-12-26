@@ -31,7 +31,7 @@ use eframe::{egui, glow};
 use egui::{Color32, RichText};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
     sync::Arc,
@@ -117,6 +117,17 @@ struct DerivedCache {
         )>,
     >,
 }
+/// One queued 3D export: the snapshot taken when Export 3D was
+/// clicked, plus its destination once the picker returns one.
+/// Exports queue instead of rejecting later clicks, so a second
+/// base clicked while the first picker/export is active still
+/// exports its own snapshot rather than the first base again.
+struct PreparedModel {
+    name: String,
+    instances: Vec<Instance>,
+    omitted: usize,
+    path: Option<PathBuf>,
+}
 pub struct Planner {
     power_simulation: crate::planning::PowerSimulation,
     root: PathBuf,
@@ -140,7 +151,7 @@ pub struct Planner {
     material_checklist: std::cell::RefCell<crate::crafting_model_cache::ChecklistCache>,
     slot: usize,
     auto_slot: bool,
-    message: Option<String>,
+    message: crate::ui_polish::TransientStatus,
     icons: crate::icon_cache::Cache,
     view: View,
     next_id: u64,
@@ -152,7 +163,7 @@ pub struct Planner {
     catalog_open: BTreeSet<String>,
     library: saves::Library,
     model_picker: Option<std::sync::mpsc::Receiver<Result<Option<String>, String>>>,
-    pending_model: Option<(String, Vec<Instance>, usize)>,
+    pending_models: VecDeque<PreparedModel>,
     model_export: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     history: edit::History,
     derived: std::cell::RefCell<DerivedCache>,
@@ -176,7 +187,9 @@ impl Planner {
         // must go through the same suspension (and notice) as every
         // other load path, not silently keep counting partitions.
         saves::suspend_partitions(&mut plan);
-        let message = saves::partition_notice(saves::suspended_partition_count(&plan));
+        let message = crate::ui_polish::TransientStatus::from(saves::partition_notice(
+            saves::suspended_partition_count(&plan),
+        ));
         let mut app = Self {
             power_simulation: Default::default(),
             view: View::new(root.clone()),
@@ -214,7 +227,7 @@ impl Planner {
             catalog_open: Default::default(),
             library: saves::Library::new(state_dir.join("base-plans")),
             model_picker: None,
-            pending_model: None,
+            pending_models: VecDeque::new(),
             model_export: None,
             history: edit::History::default(),
             derived: Default::default(),
@@ -516,7 +529,7 @@ impl Planner {
             self.selected_piece = Some(piece.key().into());
             self.yaw %= rules::rotation_count(&piece).max(1);
             self.inspect = false;
-            self.message = None;
+            self.message.clear();
         }
     }
     fn categories(&mut self, ui: &mut egui::Ui, branch: &Branch, path: &str, interior: bool) {
@@ -598,9 +611,9 @@ impl Planner {
                 });
                 self.select_components(std::iter::once(id).collect(), false, Some(parent));
                 self.dirty = true;
-                self.message = None;
+                self.message.clear();
             }
-            Err(e) => self.message = Some(e),
+            Err(e) => self.message.set(e),
         }
     }
     fn descendants(&self, id: u64) -> BTreeSet<u64> {
@@ -793,13 +806,11 @@ impl Planner {
         &mut self,
         name: String,
         plan: &Plan,
-    ) -> Result<(String, Vec<Instance>, usize), String> {
+        path: Option<PathBuf>,
+    ) -> Result<PreparedModel, String> {
         self.ensure_loaded();
         if self.error.is_some() {
             return Err("Import Base Planning data before exporting a model.".into());
-        }
-        if self.model_picker.is_some() || self.model_export.is_some() {
-            return Err("A 3D model export is already in progress.".into());
         }
         let mut plan = plan.clone();
         saves::suspend_partitions(&mut plan);
@@ -807,17 +818,43 @@ impl Planner {
         if instances.iter().all(|i| i.mesh.is_empty()) {
             return Err("This base has no modelled pieces to export.".into());
         }
-        Ok((name, instances, omitted))
+        Ok(PreparedModel {
+            name,
+            instances,
+            omitted,
+            path,
+        })
     }
-    fn start_model_export(
-        &mut self,
-        ctx: &egui::Context,
-        prepared: (String, Vec<Instance>, usize),
-        path: PathBuf,
-    ) {
-        let (name, instances, omitted) = prepared;
+    /// Start the picker or writer for the head of the export queue
+    /// when neither is active. Each queued snapshot keeps its own
+    /// name, instances and destination, in click order.
+    fn pump_model_exports(&mut self, ctx: &egui::Context) {
+        if self.model_picker.is_some() || self.model_export.is_some() {
+            return;
+        }
+        let Some(front) = self.pending_models.front() else {
+            return;
+        };
+        if front.path.is_none() {
+            self.model_picker = Some(crate::dialogs::spawn(
+                crate::dialogs::Kind::SaveModel(front.name.clone()),
+                ctx.clone(),
+            ));
+            return;
+        }
+        let prepared = self.pending_models.pop_front().unwrap();
+        self.start_model_export(ctx, prepared);
+    }
+    fn start_model_export(&mut self, ctx: &egui::Context, prepared: PreparedModel) {
+        let PreparedModel {
+            name,
+            instances,
+            omitted,
+            path,
+        } = prepared;
+        let path = path.expect("queued export starts only with a destination");
         let root = self.root.clone();
-        self.message = Some("Exporting 3D model…".into());
+        self.message.set_persistent("Exporting 3D model…");
         self.model_export = Some(crate::worker::spawn(ctx.clone(), move || {
             let stats = crate::map3d::base_export::write_glb(&root, &name, &instances, &path)?;
             let omitted = omitted + stats.skipped;
@@ -839,15 +876,12 @@ impl Planner {
         }));
     }
     fn begin_model_export(&mut self, ctx: &egui::Context, name: String, plan: &Plan) {
-        match self.prepare_model_export(name.clone(), plan) {
+        match self.prepare_model_export(name, plan, None) {
             Ok(prepared) => {
-                self.pending_model = Some(prepared);
-                self.model_picker = Some(crate::dialogs::spawn(
-                    crate::dialogs::Kind::SaveModel(name),
-                    ctx.clone(),
-                ));
+                self.pending_models.push_back(prepared);
+                self.pump_model_exports(ctx);
             }
-            Err(error) => self.message = Some(error),
+            Err(error) => self.message.set(error),
         }
     }
     pub fn export_shared_model(
@@ -861,24 +895,35 @@ impl Planner {
         let checked = self.check_shared(&value)?;
         let plan: Plan =
             serde_json::from_value(checked).map_err(|e| format!("Invalid base design: {e}"))?;
-        let prepared = self.prepare_model_export(name, &plan)?;
-        self.start_model_export(ctx, prepared, path);
+        let prepared = self.prepare_model_export(name, &plan, Some(path))?;
+        self.pending_models.push_back(prepared);
+        self.pump_model_exports(ctx);
         Ok(())
     }
     pub fn poll_model_export(&mut self, ctx: &egui::Context) -> Option<String> {
         if let Some(result) = crate::worker::poll(&mut self.model_picker) {
-            let prepared = self.pending_model.take();
             match result.map_err(str::to_owned).and_then(|r| r) {
                 Ok(Some(path)) => {
-                    if let Some(prepared) = prepared {
-                        self.start_model_export(ctx, prepared, PathBuf::from(path));
+                    if let Some(front) = self.pending_models.front_mut() {
+                        front.path = Some(PathBuf::from(path));
                     }
                 }
-                Ok(None) => {}
-                Err(error) => self.message = Some(error),
+                // Cancelling drops only this queued export; later
+                // queued bases still get their picker and export.
+                Ok(None) => {
+                    self.pending_models.pop_front();
+                }
+                Err(error) => {
+                    self.pending_models.pop_front();
+                    self.message.set(error);
+                }
             }
+            self.pump_model_exports(ctx);
         }
-        if self.model_picker.is_some() || self.model_export.is_some() {
+        if self.model_picker.is_some()
+            || self.model_export.is_some()
+            || !self.pending_models.is_empty()
+        {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         let result = crate::worker::poll(&mut self.model_export)?;
@@ -886,7 +931,8 @@ impl Planner {
             Ok(message) => message,
             Err(error) => error,
         };
-        self.message = Some(message.clone());
+        self.message.set(message.clone());
+        self.pump_model_exports(ctx);
         Some(message)
     }
     pub(crate) fn summary(&self) -> crate::base_planner_energy::Summary {
@@ -2236,7 +2282,7 @@ impl Planner {
             self.selected = None;
             self.selected_ids.clear();
             self.inspect = false;
-            self.message = None;
+            self.message.clear();
             self.dirty = true;
             ctx.memory_mut(|m| {
                 if let Some(id) = m.focused() {
@@ -2712,7 +2758,7 @@ impl Planner {
                             if valid.is_ok() {
                                 self.add_attachment(parent.id, &piece, slot);
                             } else {
-                                self.message = valid.err();
+                                self.message.set_option(valid.err());
                             }
                         }
                     }
@@ -2867,21 +2913,21 @@ impl Planner {
                             }
                             self.select_components(self.descendants(id), false, Some(id));
                             self.dirty = true;
-                            self.message = None;
+                            self.message.clear();
                         } else {
-                            self.message = valid.err();
+                            self.message.set_option(valid.err());
                         }
                     }
                 }
             }
             self.view
                 .paint(ui, frame.gl(), &input, instances, ghost_instances);
-            if let Some(message) = &self.message {
+            if let Some(message) = self.message.visible(ui.ctx()) {
                 crate::ui_polish::painted_label(
                     ui.painter(),
                     input.rect.left_bottom() + egui::vec2(12., -32.),
                     egui::Align2::LEFT_BOTTOM,
-                    message,
+                    &message,
                     crate::ui_polish::diagram_font(ui, 0.89),
                     crate::ui_polish::RED(),
                     (input.rect.width() - 24.).max(1.),
@@ -3949,5 +3995,119 @@ mod tests {
         assert!(power.capacity > 0.0);
         assert!(power.integrity_known);
         assert!(power.unknown.is_empty(), "{:?}", power.unknown);
+    }
+
+    #[test]
+    fn queued_model_exports_keep_each_bases_snapshot() {
+        // Regression: clicking Export 3D for a second base while
+        // the first picker/export was active used to reject the
+        // second click, so the chosen destination received the
+        // first base again. Both snapshots must queue and export.
+        let root = std::env::temp_dir().join(format!("atlas-glb-queue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let models = root.join("data/base-planner-models");
+        std::fs::create_dir_all(models.join("textures")).unwrap();
+        let mut mesh = b"ATLAS3D1".to_vec();
+        mesh.extend_from_slice(&3u32.to_le_bytes());
+        mesh.extend_from_slice(&3u32.to_le_bytes());
+        for value in [0f32, 0., 0., 1., 1., 0.] {
+            mesh.extend_from_slice(&value.to_le_bytes());
+        }
+        for vertex in [[0f32, 0., 0.], [1., 0., 0.], [0., 1., 0.]] {
+            for value in vertex.iter().chain([0., 0., 1.].iter()) {
+                mesh.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        for index in 0..3u32 {
+            mesh.extend_from_slice(&index.to_le_bytes());
+        }
+        std::fs::write(models.join("room.bin"), mesh).unwrap();
+        std::fs::write(
+            models.join("textures/room.json"),
+            serde_json::json!({
+                "uv": [[0., 0.], [1., 0.], [0., 1.]],
+                "materials": [{"texture": null, "color": [1., 1., 1., 1.]}],
+                "batches": [{"start": 0, "count": 3, "material": 0}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut app = Planner::new(root.join("data"), root.join("state"));
+        app.loaded = true;
+        app.error = None;
+        app.data.pieces = vec![Piece {
+            tech: "Room".into(),
+            name: "Room".into(),
+            kind: "base_cell".into(),
+            cell_type: "Room".into(),
+            grid_cells: vec![[0, 0, 0]],
+            mesh: "base-planner-models/room.bin".into(),
+            ..Default::default()
+        }]
+        .into();
+        let ctx = egui::Context::default();
+        // Hold the queue with a fake active export so both clicks
+        // land while an export is already in progress.
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.model_export = Some(rx);
+        let plan = |position: [f32; 3]| {
+            serde_json::to_value(Plan {
+                placements: vec![Placement {
+                    id: 1,
+                    tech: "Room".into(),
+                    position,
+                    ..Default::default()
+                }]
+                .into(),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        app.export_shared_model(
+            &ctx,
+            "Base One".into(),
+            plan([0., 0., 0.]),
+            root.join("one.glb"),
+        )
+        .unwrap();
+        app.export_shared_model(
+            &ctx,
+            "Base Two".into(),
+            plan([30., 0., 10.]),
+            root.join("two.glb"),
+        )
+        .unwrap();
+        assert_eq!(app.pending_models.len(), 2);
+        tx.send(Ok("active export done".into())).unwrap();
+        let mut messages = Vec::new();
+        for _ in 0..500 {
+            if let Some(message) = app.poll_model_export(&ctx) {
+                messages.push(message);
+                if messages.len() == 3 {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(messages.len(), 3, "{messages:?}");
+        assert!(app.pending_models.is_empty());
+        let document = |path: &Path| -> serde_json::Value {
+            let glb = std::fs::read(path).unwrap();
+            let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+            serde_json::from_slice(&glb[20..20 + json_len]).unwrap()
+        };
+        let one = document(&root.join("one.glb"));
+        let two = document(&root.join("two.glb"));
+        assert_eq!(one["nodes"][0]["name"], "Base One");
+        assert_eq!(two["nodes"][0]["name"], "Base Two");
+        assert_eq!(
+            one["nodes"][1]["translation"],
+            serde_json::json!([0., 0., 0.])
+        );
+        assert_eq!(
+            two["nodes"][1]["translation"],
+            serde_json::json!([30., 0., -10.])
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

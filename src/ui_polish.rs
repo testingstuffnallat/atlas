@@ -72,6 +72,68 @@ fn claim_tooltip(response: &egui::Response) -> bool {
     })
 }
 
+/// Transient status text: shown for about five seconds from when
+/// it first appears, then hidden. In-progress status (an export
+/// still running) is persistent until its completion message
+/// replaces it. Re-setting the same text keeps the original
+/// deadline, so per-frame validation messages do not linger.
+#[derive(Default)]
+pub struct TransientStatus {
+    text: Option<String>,
+    deadline: Option<std::time::Instant>,
+    persistent: bool,
+}
+impl TransientStatus {
+    pub const VISIBLE_FOR: std::time::Duration = std::time::Duration::from_secs(5);
+    pub fn set(&mut self, text: impl Into<String>) {
+        self.set_inner(text.into(), false);
+    }
+    pub fn set_persistent(&mut self, text: impl Into<String>) {
+        self.set_inner(text.into(), true);
+    }
+    fn set_inner(&mut self, text: String, persistent: bool) {
+        if self.text.as_deref() != Some(text.as_str()) || self.persistent != persistent {
+            self.deadline = None;
+        }
+        self.text = Some(text);
+        self.persistent = persistent;
+    }
+    pub fn set_option(&mut self, text: Option<String>) {
+        match text {
+            Some(text) => self.set(text),
+            None => self.clear(),
+        }
+    }
+    pub fn clear(&mut self) {
+        self.text = None;
+        self.deadline = None;
+        self.persistent = false;
+    }
+    pub fn visible(&mut self, ctx: &egui::Context) -> Option<String> {
+        self.visible_at(ctx, std::time::Instant::now())
+    }
+    fn visible_at(&mut self, ctx: &egui::Context, now: std::time::Instant) -> Option<String> {
+        let text = self.text.clone()?;
+        if self.persistent {
+            return Some(text);
+        }
+        let deadline = *self.deadline.get_or_insert(now + Self::VISIBLE_FOR);
+        if now >= deadline {
+            self.clear();
+            return None;
+        }
+        ctx.request_repaint_after(deadline - now);
+        Some(text)
+    }
+}
+impl From<Option<String>> for TransientStatus {
+    fn from(text: Option<String>) -> Self {
+        let mut status = Self::default();
+        status.set_option(text);
+        status
+    }
+}
+
 // ---------------------------------------------------------------- palette
 /// Selectable themes. Every theme has a dark and a light variant;
 /// Atlas dark is the default and matches the original palette exactly.
@@ -2507,9 +2569,12 @@ pub fn selectable_frame_response<R>(
 /// A selectable frame whose whole row is clickable: icon, text,
 /// badges and padding, not just a name label. The click sense is
 /// registered behind the contents, so buttons, drag values and
-/// hover text inside the row keep working. The frame height is
-/// only known after layout, so the click rect uses the height
-/// measured last frame (the caller's estimate on the first frame).
+/// hover text inside the row keep working. Labels inside are not
+/// text-selectable: a selectable cost/name label sits above the
+/// row sense and would swallow the click meant to select the row.
+/// The frame height is only known after layout, so the click rect
+/// uses the height measured last frame (the caller's estimate on
+/// the first frame).
 #[allow(clippy::too_many_arguments)]
 pub fn selectable_frame_clickable<R>(
     ui: &mut egui::Ui,
@@ -2535,7 +2600,10 @@ pub fn selectable_frame_clickable<R>(
         .interact(rect, id, egui::Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     let (inner, frame_response) =
-        selectable_frame_response(ui, selected, unselected_fill, margin, content);
+        selectable_frame_response(ui, selected, unselected_fill, margin, |ui| {
+            ui.style_mut().interaction.selectable_labels = false;
+            content(ui)
+        });
     ui.ctx()
         .data_mut(|data| data.insert_temp(height_id, frame_response.rect.height()));
     if response.has_focus() {
@@ -6118,34 +6186,82 @@ mod tests {
     }
 
     #[test]
+    fn transient_status_hides_after_five_seconds_unless_persistent() {
+        let ctx = egui::Context::default();
+        let start = std::time::Instant::now();
+        let mut status = TransientStatus::default();
+        status.set("Exported Base One.");
+        assert_eq!(
+            status.visible_at(&ctx, start).as_deref(),
+            Some("Exported Base One.")
+        );
+        // Re-setting the same text does not restart the clock.
+        status.set("Exported Base One.");
+        assert!(
+            status
+                .visible_at(&ctx, start + std::time::Duration::from_secs(5))
+                .is_none()
+        );
+        status.set_persistent("Exporting 3D model…");
+        assert!(
+            status
+                .visible_at(&ctx, start + std::time::Duration::from_secs(60))
+                .is_some()
+        );
+        status.set("Exported Base Two.");
+        assert!(
+            status
+                .visible_at(&ctx, start + std::time::Duration::from_secs(60))
+                .is_some()
+        );
+        assert!(
+            status
+                .visible_at(&ctx, start + std::time::Duration::from_secs(65))
+                .is_none()
+        );
+    }
+
+    #[test]
     fn selectable_frame_rows_span_full_width_and_click_anywhere() {
         // Base Planning catalogue regression: a short piece name
         // painted a narrower selected box than its neighbours, and
         // only the content area felt clickable. Every row box must
         // span the full available width, and a click on the empty
-        // right side of a short row must still select it.
+        // right side of a short row must still select it. A click
+        // directly on the resource-cost text must select too: a
+        // text-selectable label there swallowed the row click.
         let ctx = egui::Context::default();
         crate::apply_atlas_theme(&ctx, 18.0);
         let mut widths = (0.0, 0.0, 0.0);
         let mut clicked = false;
+        let mut cost_clicked = false;
         let mut click_pos = egui::Pos2::ZERO;
-        for frame in 0..4 {
-            let events = match frame {
-                2 => vec![
-                    egui::Event::PointerMoved(click_pos),
+        let mut cost_pos = egui::Pos2::ZERO;
+        for frame in 0..8 {
+            let press = |pos| {
+                vec![
+                    egui::Event::PointerMoved(pos),
                     egui::Event::PointerButton {
-                        pos: click_pos,
+                        pos,
                         button: egui::PointerButton::Primary,
                         pressed: true,
                         modifiers: egui::Modifiers::NONE,
                     },
-                ],
-                3 => vec![egui::Event::PointerButton {
-                    pos: click_pos,
+                ]
+            };
+            let release = |pos| {
+                vec![egui::Event::PointerButton {
+                    pos,
                     button: egui::PointerButton::Primary,
                     pressed: false,
                     modifiers: egui::Modifiers::NONE,
-                }],
+                }]
+            };
+            let events = match frame {
+                2 => press(click_pos),
+                3 => release(click_pos),
+                5 => press(cost_pos),
+                6 => release(cost_pos),
                 _ => Vec::new(),
             };
             let _ = ctx.run(
@@ -6195,6 +6311,30 @@ mod tests {
                         if row.clicked() {
                             clicked = true;
                         }
+                        let (_, cost_row) = selectable_frame_clickable(
+                            ui,
+                            "test-cost-text-row",
+                            false,
+                            Color32::TRANSPARENT,
+                            SPACE_XS,
+                            52.,
+                            |ui| {
+                                ui.vertical(|ui| {
+                                    ui.label("I compartment");
+                                    cost_pos = ui
+                                        .add(
+                                            egui::Label::new(RichText::new("2x Titanium").small())
+                                                .wrap_mode(egui::TextWrapMode::Extend)
+                                                .halign(egui::Align::Min),
+                                        )
+                                        .rect
+                                        .center();
+                                });
+                            },
+                        );
+                        if cost_row.clicked() {
+                            cost_clicked = true;
+                        }
                     });
                 },
             );
@@ -6212,6 +6352,7 @@ mod tests {
             widths.2
         );
         assert!(clicked, "click on empty right side did not select");
+        assert!(cost_clicked, "click on resource-cost text did not select");
     }
 
     #[test]

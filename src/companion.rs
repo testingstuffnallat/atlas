@@ -146,7 +146,7 @@ pub struct Dashboard {
     picker_model: Option<(String, Value)>,
     shared: Option<SharedPlan>,
     replace: bool,
-    status: Option<String>,
+    status: crate::ui_polish::TransientStatus,
     base_index: usize,
     confirm_replace_base: bool,
     completion_closed: BTreeSet<String>,
@@ -236,7 +236,7 @@ impl Default for Dashboard {
             picker_model: None,
             shared: None,
             replace: false,
-            status: None,
+            status: Default::default(),
             base_index: 0,
             confirm_replace_base: false,
             completion_closed: Default::default(),
@@ -288,7 +288,10 @@ impl Dashboard {
         self.event_filter.clear();
     }
     pub fn report(&mut self, message: String) {
-        self.status = Some(message);
+        self.status.set(message);
+    }
+    pub fn report_persistent(&mut self, message: String) {
+        self.status.set_persistent(message);
     }
     pub fn sidebar(&mut self, ctx: &egui::Context) {
         // Resizable, auto-fitting until dragged: the default width
@@ -390,7 +393,7 @@ impl Dashboard {
                                             .cloned()
                                             .unwrap_or_default();
                                         self.search.clear();
-                                        self.status = None;
+                                        self.status.clear();
                                     }
                                 }
                             });
@@ -432,7 +435,7 @@ impl Dashboard {
         self.load_sites();
         egui::CentralPanel::default().show(ctx, |ui| {
             crate::ui_polish::page_header(ui, self.view.title());
-            if let Some(status) = &self.status {
+            if let Some(status) = self.status.visible(ui.ctx()) {
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(MUTED(), status);
                 });

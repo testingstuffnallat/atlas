@@ -494,7 +494,7 @@ impl Dashboard {
                                             &self.manual,
                                         )
                                     {
-                                        self.status = Some(format!("Cannot save checkmarks: {e}"));
+                                        self.status.set(format!("Cannot save checkmarks: {e}"));
                                     }
                                     if let Some(visit_key) = &row.visit_key {
                                         visited_toggles.push((visit_key.clone(), false));
@@ -507,7 +507,7 @@ impl Dashboard {
                                         &self.manual_path,
                                         &self.manual,
                                     ) {
-                                        self.status = Some(format!("Cannot save checkmarks: {e}"));
+                                        self.status.set(format!("Cannot save checkmarks: {e}"));
                                     }
                                 }
                             }
@@ -547,7 +547,8 @@ impl Dashboard {
                         }
                     }
                     if let Err(e) = crate::persistence::write_json(&self.visited_path, fallback) {
-                        self.status = Some(format!("Cannot save visited checkmarks: {e}"));
+                        self.status
+                            .set(format!("Cannot save visited checkmarks: {e}"));
                     }
                 }
             }

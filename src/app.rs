@@ -526,7 +526,9 @@ impl DistributionApp {
             }
             companion::Action::ExportBaseModel { name, plan, path } => {
                 match self.base_planner.export_shared_model(ctx, name, plan, path) {
-                    Ok(()) => self.companion.report("Exporting 3D model…".into()),
+                    Ok(()) => self
+                        .companion
+                        .report_persistent("Exporting 3D model…".into()),
                     Err(e) => self.companion.report(e),
                 }
             }
