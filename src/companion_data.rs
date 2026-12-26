@@ -278,25 +278,51 @@ fn assemble(values: &[Arc<Value>], revisions: &[u64]) -> Result<Knowledge, Strin
         let mut known = std::collections::BTreeSet::new();
         if let Some(entries) = details["entries"].as_object() {
             for entry in entries.values() {
-                let components: Vec<&str> = entry["sections"]
+                // Structured aggression evidence from the import
+                // pipeline (tools/fauna_aggression.py) is primary.
+                // Section titles are the fallback for older imports;
+                // the extractor writes en dashes, so accept both.
+                let structured = &entry["aggression"];
+                let mut components: Vec<&str> = structured["components"]
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter_map(|section| section["title"].as_str())
-                    .filter_map(|title| title.rsplit_once(" — "))
-                    .filter_map(|(_, rest)| rest.strip_suffix(" defaults"))
+                    .filter_map(Value::as_str)
                     .collect();
                 if components.is_empty() {
+                    components = entry["sections"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|section| section["title"].as_str())
+                        .filter_map(|title| {
+                            title
+                                .rsplit_once(" – ")
+                                .or_else(|| title.rsplit_once(" — "))
+                        })
+                        .filter_map(|(_, rest)| rest.strip_suffix(" defaults"))
+                        .collect();
+                }
+                if components.is_empty() && structured.is_null() {
                     continue;
                 }
                 // Aggression/attack behaviour, not merely a melee
                 // damage component: peaceful leviathans such as sea
                 // treaders carry a melee component for collisions.
-                let aggressive = components.iter().any(|component| {
-                    component.starts_with("Aggressive")
-                        || component.contains("AttackLastTarget")
-                        || *component == "AttackCyclops"
-                        || *component == "AttachAndSuck"
+                let aggressive = structured["hostile"].as_bool().unwrap_or_else(|| {
+                    components.iter().any(|component| {
+                        component.starts_with("Aggressive")
+                            || component.contains("AttackLastTarget")
+                            || component.starts_with("DamagePlayer")
+                            || matches!(
+                                *component,
+                                "AttackCyclops"
+                                    | "AttackLargeTarget"
+                                    | "AttachAndSuck"
+                                    | "EMPAttack"
+                                    | "RangedAttack"
+                            )
+                    })
                 });
                 for tech in entry["techtypes"]
                     .as_array()
@@ -658,12 +684,13 @@ mod tests {
         ]}));
         values[6] = Arc::new(serde_json::json!({"entries":{
             "ReaperLeviathan":{"techtypes":["ReaperLeviathan"],"sections":[
-                {"title":"ReaperLeviathan — AggressiveWhenSeeTarget defaults","rows":[]},
-                {"title":"ReaperLeviathan — ReaperMeleeAttack defaults","rows":[]}]},
+                {"title":"ReaperLeviathan – AggressiveWhenSeeTarget defaults","rows":[]},
+                {"title":"ReaperLeviathan – ReaperMeleeAttack defaults","rows":[]}]},
             "SeaTreader":{"techtypes":["SeaTreader"],"sections":[
-                {"title":"SeaTreader — SeaTreaderMeleeAttack defaults","rows":[]}]},
+                {"title":"SeaTreader – SeaTreaderMeleeAttack defaults","rows":[]}]},
+            "Stalker":{"techtypes":["Stalker"],"sections":[],"aggression":{"hostile":true,"targets":["target"],"components":["AggressiveWhenSeeTarget","StalkerMeleeAttack"],"fields":{},"curves":{}}},
             "Peeper":{"techtypes":["Peeper"],"sections":[
-                {"title":"Peeper — FleeWhenScared defaults","rows":[]}]}
+                {"title":"Peeper – FleeWhenScared defaults","rows":[]}]}
         }}));
         values[7] = Arc::new(serde_json::json!([
             {"id":"peeper","tech_type":"Peeper","category":"Raw materials","ingredients":[]},
@@ -680,6 +707,7 @@ mod tests {
         assert!(data.hostile_fauna_techs.contains("ReaperLeviathan"));
         assert!(!data.hostile_fauna_techs.contains("SeaTreader"));
         assert!(data.known_fauna_techs.contains("Peeper"));
+        assert!(data.hostile_fauna_techs.contains("Stalker"));
     }
     #[test]
     fn selected_local_reference_deserializes() {

@@ -296,6 +296,7 @@ NATIVE_ALLOWLIST = {
         "extract_world.py",
         "extract_world_features.py",
         "extract_world_origin.py",
+        "fauna_aggression.py",
         "fs_utils.py",
         "game_layout.py",
         "game_profile.py",

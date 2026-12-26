@@ -844,7 +844,15 @@ code.
   Leviathans come from the encyclopedia Leviathans category; a
   hostile-leviathan warning needs aggressive/attack behaviour
   components, so a melee component alone (sea treaders) does not
-  warn. Fauna with no behaviour evidence are listed with passive
+  warn. Aggression evidence is structured on import by
+  `tools/fauna_aggression.py` from prefab components named in
+  decompiled Assembly-CSharp (AggressiveWhenSeePlayer,
+  AggressiveToPilotingVehicle, AggressiveWhenSeeTarget,
+  AggressiveOnDamage, AttackCyclops, AttackLargeTarget,
+  AttachAndSuck, EMPAttack, RangedAttack, DamagePlayer*), with
+  aggression/bite/damage fields and attack curves retained;
+  AggressiveOnDamage alone is retaliatory. Older imports fall back
+  to encyclopedia-details section titles. Fauna with no behaviour evidence are listed with passive
   fauna and counted as behaviour unknown. Fragments are blueprint
   scan-route TechTypes when planning data proves them.
 - Why: players look for deposits, food, passive and hostile fauna

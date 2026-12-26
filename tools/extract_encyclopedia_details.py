@@ -10,6 +10,7 @@ import argparse, collections, json, re, math
 from pathlib import Path
 from dump_parse import dump_scalar
 from extract_encyclopedia import jsonc, entries_from_dump
+from fauna_aggression import aggression_evidence, merge_evidence
 
 
 def scalar(text, name):
@@ -530,6 +531,13 @@ def build(
                 )
             pdata = prefabs.get("by_tech", {}).get(tech, {})
             entry["sections"].extend(pdata.get("sections", []))
+            evidence = aggression_evidence(
+                pdata.get("scalars", {}), pdata.get("documents", {})
+            )
+            if evidence:
+                entry["aggression"] = merge_evidence(
+                    [entry.get("aggression"), evidence]
+                )
     # Ambiguous localized names resolve to nothing rather than guessing.
     localized_tech, ambiguous = {}, set()
     for r in recipe_list:
