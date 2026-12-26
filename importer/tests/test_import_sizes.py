@@ -146,3 +146,16 @@ class MeasuredImportSizeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DedupeTests(unittest.TestCase):
+    def test_measure_entries_does_not_double_count_overlap(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write(root, "recipes.json", 12)
+            measured = import_sizes.measure_entries(
+                root, ["recipes.json", "recipes.json"]
+            )
+            self.assertEqual(measured["bytes"], 12)
+            self.assertEqual(measured["files"], 1)
+            self.assertEqual(measured["entries"], ["recipes.json"])

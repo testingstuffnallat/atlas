@@ -95,6 +95,16 @@ class Profiles(unittest.TestCase):
                 profiles.activate(stage, target)
         self.assertEqual((target / "mesh3d/terrain.bin").read_bytes(), b"mini2-4m")
 
+    def test_status_rejects_ready_claim_without_files(self):
+        folder = self.make("mini2-4m")
+        (folder / "mesh3d/terrain.bin").unlink()
+        (folder / "terrain-colours/index.json").write_bytes(b"")
+        status = next(
+            item for item in profiles.status(self.root) if item["id"] == "mini2-4m"
+        )
+        self.assertFalse(status["mesh_ready"])
+        self.assertFalse(status["textures_ready"])
+
     def test_status_does_not_walk(self):
         self.make("mini2-4m")
         with patch.object(Path, "rglob", side_effect=AssertionError("unexpected walk")):
@@ -122,6 +132,10 @@ class Profiles(unittest.TestCase):
             folder.mkdir()
             (folder / "index.json").write_text("{}")
             (folder / "terrain.bin").write_bytes(str(calls[-1]).encode())
+            for name in profiles.MAP_FILES:
+                target = worker.build / "data" / name
+                if not target.exists():
+                    target.write_bytes(b"terrain")
 
         worker = SimpleNamespace(
             profile=profile_for_id("subnautica"),

@@ -33,6 +33,27 @@ def selected(identity, game):
     return [BY_ID[identity]]
 
 
+def _has_content(path):
+    path = Path(path)
+    if path.is_file():
+        return path.stat().st_size > 0
+    return path.is_dir() and any(
+        item.is_file() and item.stat().st_size > 0 for item in path.rglob("*")
+    )
+
+
+def mesh_ready(folder):
+    """Profile mesh evidence on disk, not just profile.json's claim."""
+    folder = Path(folder)
+    return _has_content(folder / "mesh3d/index.json") and _has_content(
+        folder / "mesh3d/terrain.bin"
+    )
+
+
+def textures_ready(folder):
+    return _has_content(Path(folder) / "terrain-colours/index.json")
+
+
 def status(root):
     """Read bounded manifests only; never walk large tile trees for UI status."""
     root = Path(root)
@@ -67,6 +88,17 @@ def status(root):
                 item.update({k: v for k, v in saved.items() if k not in option})
         except (OSError, ValueError, TypeError):
             pass
+        # profile.json is a claim, not evidence: a deleted or
+        # truncated mesh/texture tree must not read as ready (and
+        # must not let a later import skip rebuilding it).
+        folder = root / "map-imports" / option["id"]
+        item["mesh_ready"] = bool(item.get("mesh_ready")) and mesh_ready(folder)
+        item["textures_ready"] = bool(item.get("textures_ready")) and textures_ready(
+            folder
+        )
+        item["mesh_depth_ready"] = bool(item.get("mesh_depth_ready")) and _has_content(
+            folder / "mesh-depth/manifest.json"
+        )
         result.append(item)
     return result
 
@@ -248,21 +280,25 @@ def _execute(importer, identity, part="all", action="import"):
             raise ValueError(
                 "This profile belongs to another game installation; delete it before importing from this installation."
             )
+        previous_mesh_ready = bool(previous.get("mesh_ready")) and mesh_ready(target)
+        previous_textures_ready = bool(
+            previous.get("textures_ready")
+        ) and textures_ready(target)
         want_mesh = part in ("all", "mesh") and (
-            action == "reimport" or not previous.get("mesh_ready")
+            action == "reimport" or not previous_mesh_ready
         )
         want_textures = part in ("all", "textures") and (
-            action == "reimport" or not previous.get("textures_ready") or want_mesh
+            action == "reimport" or not previous_textures_ready or want_mesh
         )
         if not want_mesh and not want_textures:
             # Already imported and not reimporting: the saved
             # profile record is the evidence for both parts.
-            if part in ("all", "mesh") and previous.get("mesh_ready"):
+            if part in ("all", "mesh") and previous_mesh_ready:
                 result_line(option, "mesh", True)
-            if part in ("all", "textures") and previous.get("textures_ready"):
+            if part in ("all", "textures") and previous_textures_ready:
                 result_line(option, "textures", True)
             continue
-        if want_textures and not want_mesh and not previous.get("mesh_ready"):
+        if want_textures and not want_mesh and not previous_mesh_ready:
             if identity == "all":
                 continue
             raise ValueError("Import this profile mesh before its textures")
@@ -322,6 +358,24 @@ def _execute(importer, identity, part="all", action="import"):
                     shutil.copytree(source, stage / name, copy_function=os.link)
                 elif source.is_file():
                     shutil.copy2(source, stage / name)
+            # A profile activates only with the parts it claims:
+            # missing terrain rasters or texture index would
+            # otherwise publish as a ready profile with holes.
+            required = []
+            if want_mesh or previous_mesh_ready:
+                required += [*MAP_FILES, "mesh3d/index.json", "mesh3d/terrain.bin"]
+            if want_textures:
+                required.append("terrain-colours/index.json")
+            missing = [
+                name for name in required if not _has_content(stage / name)
+            ]
+            if missing:
+                raise ValueError(
+                    "Map profile "
+                    + option["id"]
+                    + " did not generate "
+                    + ", ".join(missing)
+                )
             importer.finalising("Writing map profile index", 0.75)
             describe(stage, option, fingerprint)
             importer.finalising("Activating saved map", 0.85)
@@ -331,11 +385,11 @@ def _execute(importer, identity, part="all", action="import"):
             emit(event="progress", stage="Saved map profile", profile=option["id"])
             if want_mesh:
                 result_line(option, "mesh", True)
-            elif part in ("all", "mesh") and previous.get("mesh_ready"):
+            elif part in ("all", "mesh") and previous_mesh_ready:
                 result_line(option, "mesh", True)
             if want_textures:
                 result_line(option, "textures", True)
-            elif part in ("all", "textures") and previous.get("textures_ready"):
+            elif part in ("all", "textures") and previous_textures_ready:
                 result_line(option, "textures", True)
         except BaseException as error:
             if type(error).__name__ != "ImportCancelled" and not getattr(importer, "user_cancelled", lambda: False)():
@@ -345,7 +399,7 @@ def _execute(importer, identity, part="all", action="import"):
                 # part, so both wanted parts stay failed.
                 if want_mesh:
                     result_line(option, "mesh", False, error)
-                elif previous.get("mesh_ready"):
+                elif previous_mesh_ready:
                     result_line(option, "mesh", True)
                 if want_textures:
                     result_line(option, "textures", False, error)

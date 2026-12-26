@@ -433,3 +433,41 @@ class InventoryLedgerTests(unittest.TestCase):
         )
         self.assertEqual({r["id"] for r in rows}, {"ore", "player-item"})
         self.assertEqual(next(r["owner"] for r in rows if r["id"] == "ore"), "locker")
+
+
+class CoverageHonestyTests(unittest.TestCase):
+    def test_duplicate_scene_object_id_is_partial(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            fixture(folder)
+            # Append a second global record reusing the player id.
+            duplicate = record(field(1, 1)) + saved_object("player")
+            (folder / "global-objects.bin").write_bytes(
+                record(field(1, 1369164567) + field(2, 4)) + duplicate
+            )
+            value = reader.read_save(folder)
+            self.assertEqual(value["coverage"]["duplicate_records"], 1)
+            self.assertTrue(value["coverage"]["partial"])
+
+    def test_incomplete_base_plan_is_partial(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            fixture(folder)
+            reader.extract_base_plans = lambda objects, labels: [
+                {
+                    "id": "base",
+                    "name": "Base 1",
+                    "plan": None,
+                    "world_origin": None,
+                    "warnings": ["could not read"],
+                    "unsupported_count": 1,
+                }
+            ]
+            try:
+                value = reader.read_save(folder)
+            finally:
+                del reader.extract_base_plans
+            self.assertTrue(value["coverage"]["partial"])
+            self.assertTrue(
+                any("saved base" in w for w in value["coverage"]["warnings"])
+            )

@@ -417,6 +417,7 @@ class ColdSetupPrerequisites(unittest.TestCase):
 
             def field_guide():
                 worker._await_dependencies("field-guide")
+                (worker.build / "data/field-guide.json").write_text("{}")
                 calls.append(
                     (
                         "field-guide-inputs",
@@ -488,7 +489,12 @@ class ColdSetupPrerequisites(unittest.TestCase):
             worker, calls = self.worker(Path(temp))
             (worker.output / "encyclopedia-prefab-data.json").write_text("{}")
             (worker.output / "planning.json").write_text("{}")
-            worker.field_guide = lambda: calls.append(("field-guide",))
+            (worker.output / "manifest.json").write_text('{"source_assembly_sha256": "e020bdf568793dee747a220086c5e53c8b3af5abd959383a31297f303577efe6"}')
+            def warm_field_guide():
+                calls.append(("field-guide",))
+                (worker.build / "data/field-guide.json").write_text("{}")
+
+            worker.field_guide = warm_field_guide
             with patch("import_game.emit"):
                 worker.execute_addon(
                     "field-guide",
@@ -567,10 +573,20 @@ class PartialPublishTests(unittest.TestCase):
     def test_map_terrain_failure_publishes_world_catalog(self):
         with tempfile.TemporaryDirectory() as temp:
             worker, published = self.worker(Path(temp))
-            worker.map_data = lambda textures=False, sample=False: {
-                "sampled": False,
-                "failures": {"map-terrain": RuntimeError("terrain boom")},
-            }
+            def map_data(textures=False, sample=False):
+                for name in (
+                    "metadata.json", "objects.bin", "slots.bin", "biomes.bin",
+                    "cave-batches.json", "catalog.json", "tech-info.json",
+                    "object-capabilities.json", "entity-identifiers.json",
+                    "overlay-sites.json", "world-features.json",
+                ):
+                    (worker.build / "data" / name).write_text("{}")
+                return {
+                    "sampled": False,
+                    "failures": {"map-terrain": RuntimeError("terrain boom")},
+                }
+
+            worker.map_data = map_data
             with patch("import_game.emit"):
                 with self.assertRaises(import_game.PartialImport) as caught:
                     worker.execute_addon("map")
@@ -594,8 +610,19 @@ class PartialPublishTests(unittest.TestCase):
     def test_encyclopedia_details_failure_publishes_entries_and_prefabs(self):
         with tempfile.TemporaryDirectory() as temp:
             worker, published = self.worker(Path(temp))
-            worker.encyclopedia = lambda: None
-            worker._encyclopedia_prefabs = lambda: ("pda", "td")
+            def encyclopedia():
+                (worker.build / "data/encyclopedia.json").write_text("{}")
+                images = worker.build / "data/encyclopedia-images"
+                images.mkdir(exist_ok=True)
+                (images / "a.png").write_bytes(b"png")
+
+            worker.encyclopedia = encyclopedia
+
+            def prefabs():
+                (worker.build / "data/encyclopedia-prefab-data.json").write_text("{}")
+                return ("pda", "td")
+
+            worker._encyclopedia_prefabs = prefabs
 
             def details(context):
                 raise import_game.DependencyFailed("map failed")
@@ -617,7 +644,9 @@ class PartialPublishTests(unittest.TestCase):
     def test_crafting_icons_failure_publishes_recipes(self):
         with tempfile.TemporaryDirectory() as temp:
             worker, published = self.worker(Path(temp))
-            worker.recipes = lambda icons=True: None
+            worker.recipes = lambda icons=True: (
+                worker.build / "data/recipes.json"
+            ).write_text("{}")
 
             def icons():
                 raise RuntimeError("icons boom")
@@ -629,3 +658,39 @@ class PartialPublishTests(unittest.TestCase):
             self.assertEqual(caught.exception.published, ("recipes",))
             self.assertEqual(caught.exception.failed, ("icons",))
             self.assertEqual(published[0][3], ["recipes.json"])
+
+
+class SilentDropTests(unittest.TestCase):
+    def test_tool_producing_nothing_fails_part_not_sibling(self):
+        with tempfile.TemporaryDirectory() as temp:
+            worker, published = PartialPublishTests().worker(Path(temp))
+            worker.recipes = lambda icons=True: None  # exits, writes nothing
+
+            def icons():
+                folder = worker.build / "data/crafting-icons"
+                folder.mkdir(exist_ok=True)
+                (folder / "a.png").write_bytes(b"png")
+                (worker.build / "data/crafting-icons.json").write_text("{}")
+
+            worker.icons = icons
+            with patch("import_game.emit"):
+                with self.assertRaises(import_game.PartialImport) as caught:
+                    worker.execute_addon("crafting")
+            # Icons depend on recipes from this import, so both fail
+            # rather than recipes publishing as a silent success.
+            self.assertEqual(caught.exception.published, ())
+            self.assertIn("recipes", caught.exception.failed)
+            self.assertEqual(published, [])
+
+
+class ManifestIdentityTests(unittest.TestCase):
+    def test_dataset_without_manifest_identity_is_not_merged(self):
+        with tempfile.TemporaryDirectory() as temp:
+            worker, published = PartialPublishTests().worker(Path(temp))
+            (worker.output / "recipes.json").write_text("{}")
+            worker.recipes = lambda icons=True: None
+            worker.icons = lambda: None
+            with patch("import_game.emit"):
+                with self.assertRaisesRegex(ValueError, "differs from this cache"):
+                    worker.execute_addon("crafting")
+            self.assertEqual(published, [])

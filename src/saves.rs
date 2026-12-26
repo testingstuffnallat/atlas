@@ -414,6 +414,10 @@ pub fn coverage_partial(save: &Value) -> bool {
             .as_array()
             .is_some_and(|warnings| !warnings.is_empty())
         || cells_cache_coverage_note(coverage).is_some()
+        || coverage["duplicate_records"].as_u64().unwrap_or_default() > 0
+        // base_plans_available is a top-level snapshot field, not
+        // part of coverage; checking coverage alone never tripped.
+        || save["base_plans_available"].as_bool() == Some(false)
         || coverage["base_plans_available"].as_bool() == Some(false)
 }
 
@@ -518,6 +522,20 @@ mod tests {
             super::cells_cache_coverage_note(&serde_json::json!({})),
             None
         );
+    }
+    #[test]
+    fn coverage_partial_reads_top_level_base_plan_flag() {
+        assert!(super::coverage_partial(&serde_json::json!({
+            "coverage": {"partial": false},
+            "base_plans_available": false
+        })));
+        assert!(super::coverage_partial(&serde_json::json!({
+            "coverage": {"partial": false, "duplicate_records": 1}
+        })));
+        assert!(!super::coverage_partial(&serde_json::json!({
+            "coverage": {"partial": false},
+            "base_plans_available": true
+        })));
     }
     #[test]
     fn conditions_use_goal_evidence_and_preserve_unknowns() {

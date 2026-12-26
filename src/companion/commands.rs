@@ -27,12 +27,16 @@ struct CommandFile {
     schema_version: u32,
     #[serde(default)]
     commands: Vec<Command>,
+    /// Handlers SchemaProbe could not decompile. Their commands or
+    /// parameters may be missing, so the list is incomplete.
+    #[serde(default)]
+    failures: Vec<serde_json::Value>,
 }
 
-pub fn parse_commands(bytes: &[u8]) -> Result<Vec<Command>, String> {
+pub fn parse_commands(bytes: &[u8]) -> Result<(Vec<Command>, usize), String> {
     let file: CommandFile = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
     crate::reference_cache::check_schema_version("commands.json", file.schema_version, 1)?;
-    Ok(file.commands)
+    Ok((file.commands, file.failures.len()))
 }
 
 impl Dashboard {
@@ -44,13 +48,20 @@ impl Dashboard {
         self.commands_path = Some(path.clone());
         self.commands = match std::fs::read(&path) {
             Ok(bytes) => match parse_commands(&bytes) {
-                Ok(commands) => commands,
+                Ok((commands, failures)) => {
+                    self.commands_failures = failures;
+                    commands
+                }
                 Err(error) => {
                     self.commands_error = Some(error);
+                    self.commands_failures = 0;
                     Vec::new()
                 }
             },
-            Err(_) => Vec::new(),
+            Err(_) => {
+                self.commands_failures = 0;
+                Vec::new()
+            }
         };
         if self.commands_error.is_some() && !self.commands.is_empty() {
             self.commands_error = None;
@@ -98,6 +109,15 @@ impl Dashboard {
             rows.len(),
             self.commands.len()
         ));
+        if self.commands_failures > 0 {
+            ui.colored_label(
+                RED(),
+                format!(
+                    "Incomplete import: {} command handlers could not be read",
+                    self.commands_failures
+                ),
+            );
+        }
         if !rows
             .iter()
             .any(|index| self.commands[*index].name == self.selected)
@@ -190,11 +210,12 @@ mod tests {
 
     #[test]
     fn commands_parse_with_parameter_types() {
-        let commands = parse_commands(
-            br#"{"schema_version":1,"commands":[{"name":"give","usage":"give <Tech Type: Text>","parameters":[{"name":"Tech Type","type":"Text","optional":false}],"sources":["Example.OnConsoleCommand_give"]}]}"#,
+        let (commands, failures) = parse_commands(
+            br#"{"schema_version":1,"commands":[{"name":"give","usage":"give <Tech Type: Text>","parameters":[{"name":"Tech Type","type":"Text","optional":false}],"sources":["Example.OnConsoleCommand_give"]}],"failures":[{"type":"Broken"}]}"#,
         )
         .unwrap();
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].parameters[0].kind, "Text");
+        assert_eq!(failures, 1);
     }
 }

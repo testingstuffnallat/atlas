@@ -128,6 +128,9 @@ def _measure_path(path):
 
 
 def measure_entries(root, entries):
+    # Overlapping option/section definitions must not double-count
+    # a shared entry within one row.
+    entries = list(dict.fromkeys(entries))
     root = Path(root)
     total = {
         "bytes": 0,
@@ -222,6 +225,30 @@ def _map_rows(output, selected_maps, selected_textures, durations):
     try:
         import map_profiles
     except Exception:
+        # Present profiles exist but cannot be described: report
+        # them as an undercount row instead of claiming none exist.
+        folder = output / "map-imports"
+        if folder.is_dir() and any(folder.iterdir()):
+            measured = measure_entries(output, ["map-imports"])
+            measured["unreadable"] += 1
+            measured["undercount"] = True
+            return [
+                {
+                    "id": "unknown",
+                    "label": "Map profiles",
+                    "selected": False,
+                    "textures_selected": False,
+                    "mesh_ready": False,
+                    "textures_ready": False,
+                    "mesh_depth_ready": False,
+                    "mesh_depth_resolution": 0,
+                    "seconds": None,
+                    "mesh": measured,
+                    "textures": measure_entries(output, []),
+                    "mesh_depth": measure_entries(output, []),
+                    "total": measured,
+                }
+            ], ["unknown"]
         return [], []
     rows = []
     selected_order = list(selected_maps or ())

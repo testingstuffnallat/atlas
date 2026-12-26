@@ -14,6 +14,38 @@ import time
 import uuid
 from data_sections import clear_directory, ensure_dir, exclusive_lock
 
+def helper_digest(path):
+    """Digest a helper binary plus the libraries beside it.
+
+    Hashing only the main DLL/executable missed sibling upgrades
+    (AssetStudio/TerrainProbe ship as a folder of DLLs), so cached
+    terrain could be restored after the exporter/mesher changed.
+    """
+    path = Path(path)
+    folder = path if path.is_dir() else path.parent
+    if not folder.is_dir():
+        return digest(path) if path.is_file() else None
+    entries = []
+    for item in sorted(folder.rglob("*")):
+        if (
+            item.is_file()
+            and not item.is_symlink()
+            and (
+                item.parent == folder
+                or item.relative_to(folder).parts[0] == "runtimes"
+            )
+            and item.suffix.lower() in {".dll", ".json", ".exe", ".dylib", ".so"}
+        ):
+            entries.append(
+                [item.relative_to(folder).as_posix(), digest(item)]
+            )
+    if path.is_file() and all(name != path.name for name, _ in entries):
+        entries.append([path.name, digest(path)])
+    return hashlib.sha256(
+        json.dumps(entries, sort_keys=True).encode()
+    ).hexdigest()
+
+
 def digest(path):
     with Path(path).open("rb") as stream:
         value = hashlib.sha256()
@@ -106,7 +138,7 @@ class TerrainCache:
                 getattr(importer.args, "terrain_probe", None)
                 or here / "TerrainProbe/published/TerrainProbe.dll"
             )
-            inputs["mesher"] = digest(helper)
+            inputs["mesher"] = helper_digest(helper)
             inputs["game_mesher"] = digest(
                 importer.game / "Managed/Assembly-CSharp-firstpass.dll"
             )
@@ -122,7 +154,7 @@ class TerrainCache:
         else:
             sources = [importer.bundle("main-discrete_assets_worldmeshes_")]
         if kind == "mini2":
-            inputs["exporter"] = digest(importer.args.assetstudio)
+            inputs["exporter"] = helper_digest(importer.args.assetstudio)
         # Hash contents, not size+mtime: a same-size game update within
         # the filesystem's mtime resolution (coarse on Windows) must not
         # reuse stale terrain.

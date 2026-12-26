@@ -181,6 +181,7 @@ class DataManagerTests(unittest.TestCase):
                 obj.execute_addon("terrain")
             obj.output.mkdir()
             (obj.output / "metadata.json").write_text("{}")
+            (obj.output / "manifest.json").write_text('{"source_assembly_sha256": "e020bdf568793dee747a220086c5e53c8b3af5abd959383a31297f303577efe6"}')
             with self.assertRaisesRegex(ValueError, "missing mesh3d/terrain.bin"):
                 obj.execute_addon("terrain-colours")
 

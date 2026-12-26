@@ -315,17 +315,35 @@ def binary_digest(path):
         folder, main = path.parent, path
     if not folder.is_dir():
         return payload_digest([path.name, None])
+    # Recursive: native/runtime libraries ship in subdirectories
+    # (runtimes/<rid>/native/...), and upgrading one of those can
+    # change output exactly like a sibling DLL. Labels stay
+    # relative so relocating the tool does not invalidate.
     files = [
         item
-        for item in sorted(folder.iterdir())
-        if item.is_file() and item.suffix.lower() in _BINARY_SUFFIXES
+        for item in sorted(folder.rglob("*"))
+        if item.is_file()
+        and not item.is_symlink()
+        and (
+            item.parent == folder
+            or item.relative_to(folder).parts[0] == "runtimes"
+        )
+        and item.suffix.lower() in _BINARY_SUFFIXES
     ]
     if main is not None and main.is_file() and main not in files:
         files.append(main)
     if not files:
         return payload_digest([path.name, None])
     return payload_digest(
-        [[item.name, file_digest(item)] for item in sorted(files)]
+        [
+            [
+                item.relative_to(folder).as_posix()
+                if item.is_relative_to(folder)
+                else item.name,
+                file_digest(item),
+            ]
+            for item in sorted(files)
+        ]
     )
 
 

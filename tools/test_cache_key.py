@@ -86,6 +86,22 @@ class CacheKeyTests(unittest.TestCase):
                 cache_key.binary_digest(two / "Tool.dll"),
             )
             self.assertIsNone(cache_key.binary_digest(None))
+            (two / "Lib.dll").write_bytes(b"lib")
+            # Native libraries in subdirectories are part of the
+            # binary identity too.
+            for folder in (one, two):
+                native = folder / "runtimes/osx-arm64/native"
+                native.mkdir(parents=True)
+                (native / "libnative.dylib").write_bytes(b"v1")
+            self.assertEqual(
+                cache_key.binary_digest(one / "Tool.dll"),
+                cache_key.binary_digest(two / "Tool.dll"),
+            )
+            (two / "runtimes/osx-arm64/native/libnative.dylib").write_bytes(b"v2")
+            self.assertNotEqual(
+                cache_key.binary_digest(one / "Tool.dll"),
+                cache_key.binary_digest(two / "Tool.dll"),
+            )
 
     def test_stat_identity_is_relative(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -2414,7 +2414,13 @@ impl eframe::App for DistributionApp {
                     atlas.render_props = false;
                     atlas.object_textures = false;
                 }
-                if failed("map-textures") {
+                if failed("map-textures")
+                    || (self.selected_map_profile != "legacy"
+                        && crate::import_failures::failed_for_data(
+                            &data,
+                            &format!("map:{}:textures", self.selected_map_profile),
+                        ))
+                {
                     atlas.terrain_colours = false;
                 }
             }

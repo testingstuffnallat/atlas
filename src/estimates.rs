@@ -21,7 +21,7 @@
 //!   so per-option ranges below are deliberately coarse and do not sum.
 //! - Centres below target that post-optimisation behaviour. The range
 //!   is deliberately narrower than the old 0.5x-2x (which produced
-//!   "42m-2h 50m"): time 0.65x-1.5x, size 0.75x-1.35x. Slower disks,
+//!   "42m-2h 50m"): time 0.65x-1.5x, size 0.85x-1.15x. Slower disks,
 //!   fewer cores or a first-time tool download can exceed the top end;
 //!   the UI says estimates are rough and live remaining time uses
 //!   observed progress instead.
@@ -78,6 +78,9 @@ pub fn size_range(bytes: f64) -> String {
 /// "1-4min, 525-945MB". The surrounding screen labels these as
 /// estimates, so the label itself carries no symbols or prefix.
 pub fn option_estimate(bytes: f64, seconds: f64) -> String {
+    if !bytes.is_finite() || !seconds.is_finite() || bytes < 0. || seconds < 0. {
+        return "Unknown".into();
+    }
     format!("{}, {}", time_range(seconds), size_range(bytes))
 }
 
@@ -137,6 +140,9 @@ pub fn remaining(start: Instant, progress: f32) -> String {
 /// profile ratios and remain inferred until a Below Zero
 /// all-resolutions import is measured. Mini2 is not offered there.
 pub fn map(cell: f64, full: bool, textures: bool, below_zero: bool) -> (f64, f64) {
+    // A non-positive/non-finite cell is not a profile; fall back to
+    // the 1 m centre instead of producing infinite/NaN estimates.
+    let cell = if cell.is_finite() && cell > 0. { cell } else { 1. };
     // (full, cell metres, mesh bytes, texture bytes, mesh seconds,
     // texture seconds), measured Subnautica profiles.
     const SUBNAUTICA: &[(bool, f64, f64, f64, f64, f64)] = &[
@@ -536,6 +542,10 @@ mod tests {
             assert_eq!(section_known(key, false), None, "{key}");
             assert_eq!(section_estimate(key, false), "Unknown", "{key}");
         }
+        assert_eq!(option_estimate(f64::NAN, 60.), "Unknown");
+        assert_eq!(option_estimate(1024., f64::INFINITY), "Unknown");
+        assert!(map(0., true, true, false).0.is_finite());
+        assert!(map(f64::NAN, true, true, false).1.is_finite());
         assert!(section_inferred("recipes", false));
         assert!(section_inferred("base-models", true));
         assert!(!section_inferred("base-models", false));

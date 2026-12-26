@@ -401,6 +401,54 @@ class SectionCacheTests(unittest.TestCase):
             imp.cached_stage("recipes", stage, extra={"icons": False})
             self.assertEqual(len(calls), 4)
 
+    def test_cached_stage_rejects_missing_or_empty_outputs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            imp = self.importer(Path(temp))
+            with self.assertRaisesRegex(ValueError, "did not generate"):
+                imp.cached_stage(
+                    "recipes",
+                    lambda: (imp.build / "data/recipes.json").write_text("{}"),
+                    entries=["recipes.json", "crafting-icons"],
+                )
+            # Nothing was cached as a successful section.
+            self.assertFalse(
+                (imp.build / "work/section-cache/recipes").exists()
+            )
+            with self.assertRaisesRegex(ValueError, "did not generate"):
+                imp.cached_stage(
+                    "recipes",
+                    lambda: (imp.build / "data/recipes.json").write_bytes(b""),
+                    entries=["recipes.json"],
+                )
+            with self.assertRaisesRegex(ValueError, "generated no outputs"):
+                imp.cached_stage("recipes", lambda: None)
+
+    def test_cached_stage_subset_record_is_not_a_hit(self):
+        with tempfile.TemporaryDirectory() as temp:
+            imp = self.importer(Path(temp))
+            calls = []
+
+            def stage():
+                calls.append(1)
+                (imp.build / "data/recipes.json").write_text("{}")
+                icons = imp.build / "data/crafting-icons"
+                icons.mkdir(exist_ok=True)
+                (icons / "a.png").write_bytes(b"png")
+
+            imp.cached_stage(
+                "recipes", stage, entries=["recipes.json", "crafting-icons"]
+            )
+            # Simulate a record written by an older importer that
+            # cached only part of the section.
+            record = imp.build / "work/section-cache/recipes/fingerprint.json"
+            doc = json.loads(record.read_text())
+            doc["entries"] = {"recipes.json": doc["entries"]["recipes.json"]}
+            record.write_text(json.dumps(doc))
+            imp.cached_stage(
+                "recipes", stage, entries=["recipes.json", "crafting-icons"]
+            )
+            self.assertEqual(len(calls), 2)
+
     def test_cached_stage_reruns_when_cache_entry_corrupted(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

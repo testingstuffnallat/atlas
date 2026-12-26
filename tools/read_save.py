@@ -280,6 +280,11 @@ def cached_objects(folder, coverage):
                 header = fields(header)
                 if one(header, 1) not in (9, 10):
                     coverage["skipped_records"] += 1
+                    if len(coverage["warnings"]) < 8:
+                        coverage["warnings"].append(
+                            f"{entry.filename}: unsupported CellsCache "
+                            f"version {one(header, 1)}; cell skipped"
+                        )
                     continue
                 count = one(header, 2, 0)
                 if count > 100000:
@@ -331,7 +336,7 @@ def localized_json(path):
 
 
 # Supplement world-object names with localized inventory-only prefabs when the source game is still available.
-def metadata_labels(data_dir):
+def metadata_labels(data_dir, warnings=None):
     labels = {}
     if data_dir and (Path(data_dir) / "metadata.json").is_file():
         metadata = json.loads(
@@ -389,8 +394,15 @@ def metadata_labels(data_dir):
                             class_id.decode(),
                             {"name": name, "tech": tech, "prefab": prefab},
                         )
-        except (OSError, ValueError, KeyError, struct.error):
-            pass  # Imported world names still work when the source game has moved.
+        except (OSError, ValueError, KeyError, struct.error) as error:
+            # Imported world names still work when the source game
+            # has moved, but inventory-only names may be missing:
+            # that is a partial read, not a complete one.
+            if warnings is not None:
+                warnings.append(
+                    "Inventory item names could not be read from the "
+                    f"source game ({error}); some items show internal IDs."
+                )
     return labels
 
 
@@ -563,25 +575,46 @@ def read_save(folder, data_dir=None):
         raise ValueError("Unsupported player save version")
 
     def dictionary(key):
+        # Dictionary keys are unique in the game; a repeated key in
+        # the file must not inflate discovered counts.
         return sorted(
-            text(fields(pair, allow_nonfinite=True), 1) for pair in saved.get(key, [])
+            {
+                text(fields(pair, allow_nonfinite=True), 1)
+                for pair in saved.get(key, [])
+            }
         )
 
-    labels = metadata_labels(data_dir)
     coverage = {
         "records_read": 0,
         "skipped_records": 0,
+        "duplicate_records": 0,
         "unresolved_positions": 0,
         "warnings": [],
         "cells_cache_missing_batch_columns": missing_cells_cache_batch_columns(
             folder
         ),
     }
+    labels = metadata_labels(data_dir, coverage["warnings"])
     cached = cached_objects(folder, coverage)
     # Scene/global records win if the same entity appears in an inactive cache.
     # Merge sources before resolving parent chains; a container and its contents may be in different streams.
+    # A duplicate inside the scene/global streams themselves is not
+    # that overlap: one of the two records is being dropped, so the
+    # read is partial even though a record with that id survives.
     object_index = {}
-    for obj in objects + cached:
+    for obj in objects:
+        if not obj["id"]:
+            continue
+        if obj["id"] in object_index:
+            coverage["duplicate_records"] += 1
+            if len(coverage["warnings"]) < 8:
+                coverage["warnings"].append(
+                    f"Duplicate saved object id {obj['id']}; "
+                    "later record ignored."
+                )
+        else:
+            object_index[obj["id"]] = obj
+    for obj in cached:
         if obj["id"]:
             object_index.setdefault(obj["id"], obj)
     kinds = {uid: object_kind(obj, labels) for uid, obj in object_index.items()}
@@ -632,6 +665,21 @@ def read_save(folder, data_dir=None):
             base_decoder = None
     result["base_plans"] = base_decoder(object_index, labels) if base_decoder else []
     result["base_plans_available"] = base_decoder is not None
+    # A base the decoder could not fully reconstruct is a partial
+    # read even when every other record parsed: its warnings must
+    # reach coverage instead of only the planner import dialog.
+    incomplete_bases = [
+        plan
+        for plan in result["base_plans"]
+        if plan.get("plan") is None
+        or plan.get("unsupported_count")
+        or plan.get("warnings")
+    ]
+    if incomplete_bases:
+        coverage["warnings"].append(
+            f"{len(incomplete_bases)} saved base(s) could not be fully "
+            "reconstructed; see Base Planning import warnings."
+        )
     for component, condition_fields in [
         ("LiveMixin", {1: "Health"}),
         ("Survival", {2: "Food", 3: "Water"}),
@@ -646,20 +694,27 @@ def read_save(folder, data_dir=None):
         comp = obj["components"]
         for name, payload in comp.items():
             if name.endswith("StoryGoalManager"):
+                # Union across managers: a second manager record
+                # (scene plus cache, or a stale duplicate) must not
+                # erase goals the first one proved complete.
                 result["completed_goals"] = sorted(
-                    v.decode() for v in payload.get(2, [])
+                    set(result["completed_goals"])
+                    | {v.decode() for v in payload.get(2, [])}
                 )
-                result["pending_radio"] = [v.decode() for v in payload.get(4, [])]
+                for value in payload.get(4, []):
+                    goal = value.decode()
+                    if goal not in result["pending_radio"]:
+                        result["pending_radio"].append(goal)
             elif name.endswith("StoryGoalScheduler"):
                 for value in payload.get(2, []):
                     goal = fields(value, allow_nonfinite=True)
-                    result["scheduled"].append(
-                        {
-                            "goal": text(goal, 3),
-                            "time": finite_value(one(goal, 2)),
-                            "type": one(goal, 4, 0),
-                        }
-                    )
+                    entry = {
+                        "goal": text(goal, 3),
+                        "time": finite_value(one(goal, 2)),
+                        "type": one(goal, 4, 0),
+                    }
+                    if entry not in result["scheduled"]:
+                        result["scheduled"].append(entry)
             elif name == "DayNightCycle":
                 world_time = finite_value(
                     one(payload, 3), finite_value(one(payload, 2))
@@ -751,6 +806,7 @@ def read_save(folder, data_dir=None):
     # clean-looking count must not hide those gaps.
     coverage["partial"] = bool(
         coverage["skipped_records"]
+        or coverage.get("duplicate_records")
         or coverage["unresolved_positions"]
         or coverage["warnings"]
         or coverage.get("cells_cache_missing_batch_columns")

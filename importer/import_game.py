@@ -1185,6 +1185,25 @@ def _entry_signature(path):
     )
 
 
+def _entry_has_content(path):
+    """True when a stage output exists and is not an empty shell.
+
+    A zero-byte file or a directory with no non-empty file is a
+    dropped extraction, not a complete section: publishing it (or
+    caching it) would present the section as imported while its
+    records are missing.
+    """
+    path = Path(path)
+    if path.is_file():
+        return path.stat().st_size > 0
+    if path.is_dir():
+        return any(
+            item.is_file() and item.stat().st_size > 0
+            for item in path.rglob("*")
+        )
+    return False
+
+
 def _link_entry(source, destination, copy=False):
     """Hardlink (copy fallback) a file or tree; destination must not exist."""
     if source.is_dir():
@@ -1512,7 +1531,10 @@ def _stage_code_digest(name, spec, identity="subnautica"):
         {
             "imports": imports,
             "methods": sorted(segments),
-            "files": [[path.name, cache_key.file_digest(path)] for path in files],
+            "files": [
+                [path.name, cache_key.file_digest(path, use_memo=False)]
+                for path in files
+            ],
             "runtime": cache_key.runtime_identity(third_party),
         }
     )
@@ -2829,7 +2851,15 @@ class Importer:
             except (OSError, ValueError):
                 saved = {}
             saved_entries = saved.get("entries", {})
-            if saved.get("fingerprint") == fingerprint and all(
+            if not isinstance(saved_entries, dict):
+                saved_entries = {}
+            # A cache record naming only some of the stage's entries
+            # (or none) is not a hit: restoring the subset would mark
+            # the section complete with the rest missing.
+            complete_record = bool(saved_entries) and (
+                entries is None or set(saved_entries) == set(entries)
+            )
+            if complete_record and saved.get("fingerprint") == fingerprint and all(
                 (cache / "files" / entry).exists()
                 and [list(part) for part in _entry_signature(cache / "files" / entry)]
                 == signature
@@ -2878,13 +2908,30 @@ class Importer:
                         staging.replace(file)
         run()
         if entries is not None:
-            changed = [entry for entry in entries if (data / entry).exists()]
+            missing = [
+                entry for entry in entries if not _entry_has_content(data / entry)
+            ]
+            if missing:
+                raise ValueError(
+                    name
+                    + " stage did not generate "
+                    + ", ".join(missing)
+                    + "; refusing to cache or publish an incomplete section"
+                )
+            changed = list(entries)
         else:
             changed = [
                 entry.name
                 for entry in sorted(data.iterdir())
                 if before.get(entry.name) != _entry_signature(entry)
+                and _entry_has_content(entry)
             ]
+            if not changed:
+                raise ValueError(
+                    name
+                    + " stage generated no outputs; refusing to cache "
+                    "or publish an incomplete section"
+                )
         staging = cache.parent / (name + ".staging-" + uuid.uuid4().hex)
         try:
             sections.ensure_dir(staging / "files", parents=True)
@@ -4134,7 +4181,20 @@ class Importer:
         assembly = hashlib.sha256(
             (self.game / "Managed/Assembly-CSharp.dll").read_bytes()
         ).hexdigest()
-        if manifest and manifest.get("source_assembly_sha256") != assembly:
+        # A dataset with files but no manifest identity cannot be
+        # proven to belong to this game: merging a section into it
+        # could mix two games/versions and then stamp the result
+        # with this game's assembly. An empty output (cold setup)
+        # has nothing to mix and stays allowed.
+        has_dataset = self.output.is_dir() and any(
+            entry.name not in ("map-imports", "mesh-depth")
+            for entry in self.output.iterdir()
+        )
+        if has_dataset and manifest.get("source_assembly_sha256") != assembly:
+            raise ValueError(
+                "The selected game differs from this cache. Import all game data first."
+            )
+        if manifest.get("game_id") not in (None, self.profile.id):
             raise ValueError(
                 "The selected game differs from this cache. Import all game data first."
             )
@@ -4240,6 +4300,23 @@ class Importer:
                 return False
             try:
                 run()
+                # Exit success is not completeness: a tool that
+                # silently dropped its records (or wrote an empty
+                # shell) must fail this part here, while sibling
+                # parts can still publish, instead of marking the
+                # part succeeded and failing the whole publish later.
+                missing = [
+                    name
+                    for part_id in part_ids
+                    for name in catalog_files[part_id]
+                    if not _entry_has_content(self.build / "data" / name)
+                ]
+                if missing:
+                    raise ValueError(
+                        ", ".join(part_ids)
+                        + " did not generate "
+                        + ", ".join(missing)
+                    )
             except BaseException as error:  # noqa: BLE001 - recorded below
                 if self.user_cancelled():
                     raise
@@ -4365,6 +4442,18 @@ class Importer:
                     for part_id in branch_parts:
                         if part_id in failed_parts:
                             failed[part_id] = failed_parts[part_id]
+                            continue
+                        missing = [
+                            name
+                            for name in catalog_files[part_id]
+                            if not _entry_has_content(self.build / "data" / name)
+                        ]
+                        if missing:
+                            failed[part_id] = ValueError(
+                                part_id
+                                + " did not generate "
+                                + ", ".join(missing)
+                            )
                         else:
                             succeeded[part_id] = list(catalog_files[part_id])
                     if "terrain" in succeeded:
@@ -4443,6 +4532,13 @@ class Importer:
             context = None
             try:
                 context = self._encyclopedia_prefabs()
+                if not _entry_has_content(
+                    self.build / "data/encyclopedia-prefab-data.json"
+                ):
+                    raise ValueError(
+                        "encyclopedia-details did not generate "
+                        "encyclopedia-prefab-data.json"
+                    )
                 succeeded["encyclopedia-details"] = [
                     "encyclopedia-prefab-data.json"
                 ]
@@ -4459,6 +4555,13 @@ class Importer:
                 else:
                     try:
                         self._encyclopedia_details(context)
+                        if not _entry_has_content(
+                            self.build / "data/encyclopedia-details.json"
+                        ):
+                            raise ValueError(
+                                "encyclopedia-details did not generate "
+                                "encyclopedia-details.json"
+                            )
                     except BaseException as error:  # noqa: BLE001
                         if self.user_cancelled():
                             raise

@@ -110,11 +110,6 @@ impl Snapshot {
             .flat_map(|p| p.files.iter().chain(&p.requires))
             .cloned()
             .collect();
-        let present: BTreeSet<String> = paths
-            .iter()
-            .filter(|p| root.join(p).exists())
-            .cloned()
-            .collect();
         let sizes = catalog
             .iter()
             .flat_map(|p| &p.files)
@@ -125,6 +120,22 @@ impl Snapshot {
                 let value = size(&root.join(&p));
                 (p, value)
             })
+            .collect::<BTreeMap<_, _>>();
+        // Presence means content, not an empty shell: a zero-byte
+        // file or empty directory is a dropped section and must
+        // read as Partial/Not imported, never as complete.
+        let present: BTreeSet<String> = paths
+            .iter()
+            .filter(|p| {
+                sizes
+                    .get(*p)
+                    .map(|(count, bytes)| *count > 0 && *bytes > 0)
+                    .unwrap_or_else(|| {
+                        let (count, bytes) = size(&root.join(p));
+                        count > 0 && bytes > 0
+                    })
+            })
+            .cloned()
             .collect();
         #[derive(Deserialize)]
         struct Manifest {
@@ -902,6 +913,25 @@ mod tests {
             delete_right > 1300.0,
             "rightmost Delete text ends at {delete_right} in a 1450px tab"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn empty_section_shells_are_not_present() {
+        let root = std::env::temp_dir().join(format!(
+            "atlas-manager-empty-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("encyclopedia-images")).unwrap();
+        std::fs::write(root.join("encyclopedia.json"), b"").unwrap();
+        std::fs::write(root.join("recipes.json"), b"[]").unwrap();
+        let snapshot = Snapshot::read(atlas_core::Game::Subnautica, &root);
+        assert!(!snapshot.present.contains("encyclopedia.json"));
+        assert!(!snapshot.present.contains("encyclopedia-images"));
+        assert!(snapshot.present.contains("recipes.json"));
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]

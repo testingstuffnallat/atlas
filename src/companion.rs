@@ -154,6 +154,7 @@ pub struct Dashboard {
     commands: Vec<commands::Command>,
     commands_path: Option<PathBuf>,
     commands_error: Option<String>,
+    commands_failures: usize,
 }
 /// Finite world total line for a Renewables card. Always shown:
 /// a zero placement count and an unavailable count are different
@@ -226,6 +227,7 @@ impl Default for Dashboard {
             commands: Vec::new(),
             commands_path: None,
             commands_error: None,
+            commands_failures: 0,
         }
     }
 }
@@ -246,6 +248,7 @@ impl Dashboard {
         self.commands_path = None;
         self.commands.clear();
         self.commands_error = None;
+        self.commands_failures = 0;
     }
 
     /// Open an event in Progression (blueprint cross-link). The id
