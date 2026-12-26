@@ -51,10 +51,16 @@ impl Dashboard {
             None
         };
         if let Some(texture) = texture {
-            ui.image((
-                texture.id(),
+            // Same equal slot as every other list, texture fitted
+            // inside it without stretching, so text starts at the
+            // same x and the icon centres in the slot.
+            let (rect, _) = ui.allocate_exact_size(
                 egui::vec2(crate::ui_polish::ICON_SLOT, crate::ui_polish::ICON_SLOT),
-            ));
+                egui::Sense::hover(),
+            );
+            if ui.is_rect_visible(rect) {
+                crate::ui_polish::paint_icon_aspect(ui, &texture, rect);
+            }
             return;
         }
         // Many world-only prefabs have no inventory sprite. A static category

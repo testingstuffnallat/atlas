@@ -468,6 +468,28 @@ pub fn row_height(ui: &egui::Ui) -> f32 {
         * list_entry_scale()
 }
 
+/// One list row of exactly `height`, with every child vertically
+/// centred in that height and left-aligned in order. Bounding the
+/// height is the point: a plain `ui.horizontal` centres against the
+/// section's available height, so a right-aligned button group
+/// inside it stretched the marker row to fill the whole section,
+/// and an icon beside taller text stayed at the row's top instead
+/// of its middle. Callers measure their tallest child (wrapped
+/// text, icon slot, buttons) and pass that height.
+pub fn centered_row<R>(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    content: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width.max(0.0), height.max(0.0)),
+        egui::Layout::left_to_right(egui::Align::Center),
+        content,
+    )
+    .inner
+}
+
 /// Checkbox geometry, decoupled from the collapsing triangle.
 /// The box is at least 18pt and grows with the text size; the tick
 /// rect is 57% of the box (egui's own 8/14 ratio, kept at the new
@@ -5084,6 +5106,50 @@ mod tests {
                 text.galley.text()
             );
         }
+    }
+
+    #[test]
+    fn centered_row_bounds_height_and_centres_children() {
+        // Marker-row regression: a right-aligned button group in an
+        // unbounded horizontal layout stretched the row to the
+        // section height, stranding the buttons at the bottom.
+        let ctx = egui::Context::default();
+        crate::apply_atlas_theme(&ctx, 18.0);
+        set_list_entry_options(true, 1.0);
+        let mut rects = (egui::Rect::NOTHING, egui::Rect::NOTHING, 0.0);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(420., 600.),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let top = ui.cursor().min.y;
+                    centered_row(ui, 320., 36., |ui| {
+                        rects.0 = ui.label("Marker 1").rect;
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            rects.1 = ui.add_sized([28., 28.], egui::Button::new("")).rect;
+                        });
+                    });
+                    rects.2 = ui.cursor().min.y - top;
+                });
+            },
+        );
+        set_list_entry_options(DEFAULT_LIST_ENTRY_WRAP, 1.0);
+        // The row advances by its declared height plus item spacing,
+        // not by the panel height.
+        assert!(rects.2 < 60., "row advance {}", rects.2);
+        // Label and button share the row's vertical centre.
+        assert!(
+            (rects.0.center().y - rects.1.center().y).abs() < 1.0,
+            "label {:?} button {:?}",
+            rects.0,
+            rects.1
+        );
+        assert!(rects.1.right() <= 320. + 20., "button {:?}", rects.1);
     }
 
     #[test]

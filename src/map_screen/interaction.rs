@@ -136,14 +136,15 @@ impl Atlas {
                                     - ui.spacing().item_spacing.x * 3.0
                                     - 8.0)
                                     .max(40.0);
-                                let name_lines = (crate::ui_polish::text_width(ui, &pin.name)
-                                    / name_width)
-                                    .ceil()
-                                    .max(1.0);
-                                let row_height = (name_lines
-                                    * ui.text_style_height(&egui::TextStyle::Body)
-                                    + 8.0)
-                                    .max(crate::ui_polish::RIGHT_CHECKBOX_TARGET + 8.0);
+                                // Constant height for a one-line name,
+                                // growing only when the name wraps.
+                                let inner_height = crate::ui_polish::list_label_height(
+                                    ui,
+                                    egui::RichText::new(&pin.name),
+                                    name_width,
+                                )
+                                .max(crate::ui_polish::RIGHT_CHECKBOX_TARGET);
+                                let row_height = inner_height + 8.0;
                                 let row_rect = egui::Rect::from_min_size(
                                     ui.cursor().min,
                                     egui::vec2(ui.available_width().max(0.0), row_height),
@@ -162,7 +163,15 @@ impl Atlas {
                                 }
                                 let response = frame.show(ui, |ui| {
                                     ui.push_id(index, |ui| {
-                                        ui.horizontal_top(|ui| {
+                                        // Bounded centred row: the
+                                        // right-aligned buttons must
+                                        // not stretch the row to the
+                                        // section height.
+                                        crate::ui_polish::centered_row(
+                                            ui,
+                                            ui.available_width(),
+                                            inner_height,
+                                            |ui| {
                                             let (dot, _) = ui.allocate_exact_size(
                                                 egui::vec2(10.0, 10.0),
                                                 egui::Sense::hover(),
@@ -178,10 +187,7 @@ impl Atlas {
                                             // button.
                                             if crate::ui_polish::list_label(
                                                 ui,
-                                                (ui.available_width()
-                                                    - crate::ui_polish::RIGHT_CHECKBOX_TARGET * 2.0
-                                                    - ui.spacing().item_spacing.x * 2.0)
-                                                    .max(40.0),
+                                                name_width,
                                                 egui::RichText::new(&pin.name),
                                                 &pin.name,
                                             )
@@ -256,7 +262,8 @@ impl Atlas {
                                                     }
                                                 },
                                             );
-                                        });
+                                            },
+                                        );
                                     });
                                 }).response;
                                 if reveal_pin == Some(index) {

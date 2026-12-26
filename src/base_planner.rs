@@ -370,11 +370,44 @@ impl Planner {
             crate::ui_polish::SPACE_XS,
             estimated_height,
             |ui| {
-                ui.horizontal(|ui| {
+                // Icon slot centred against the measured text block,
+                // left-aligned with the same padding in every row.
+                let available = ui.available_width();
+                let icon = if self.show_icons {
+                    crate::ui_polish::ICON_SLOT
+                } else {
+                    0.0
+                };
+                let text_width = (available - icon - ui.spacing().item_spacing.x).max(40.0);
+                let cost = self.compact_cost(&piece);
+                let integrity =
+                    crate::base_planner_energy::piece_integrity(&self.data.rules, &piece);
+                let mut text_height = crate::ui_polish::wrapped_text_height(
+                    ui,
+                    RichText::new(piece.display_label()).into(),
+                    text_width,
+                    egui::TextStyle::Body,
+                ) + ui.spacing().item_spacing.y
+                    + crate::ui_polish::wrapped_text_height(
+                        ui,
+                        RichText::new(&cost).small().into(),
+                        text_width,
+                        egui::TextStyle::Small,
+                    );
+                if piece.mesh.is_empty() {
+                    text_height += ui.spacing().item_spacing.y
+                        + crate::ui_polish::wrapped_text_height(
+                            ui,
+                            RichText::new("No imported model available").small().into(),
+                            text_width,
+                            egui::TextStyle::Small,
+                        );
+                }
+                crate::ui_polish::centered_row(ui, available, icon.max(text_height), |ui| {
                     self.icon(ui, &piece);
                     ui.vertical(|ui| {
-                        let integrity =
-                            crate::base_planner_energy::piece_integrity(&self.data.rules, &piece);
+                        ui.set_width(text_width);
+                        ui.set_max_width(text_width);
                         ui.horizontal_wrapped(|ui| {
                             ui.label(if active {
                                 RichText::new(piece.display_label()).strong()
@@ -407,7 +440,7 @@ impl Planner {
                                     .on_hover_text("Integrity");
                             }
                         });
-                        ui.weak(RichText::new(self.compact_cost(&piece)).small());
+                        ui.weak(RichText::new(&cost).small());
                         if piece.mesh.is_empty() {
                             ui.weak(RichText::new("No imported model available").small());
                         }

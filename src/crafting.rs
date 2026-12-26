@@ -319,6 +319,23 @@ impl Crafting {
             );
         });
     }
+    /// Height of the two-line name/category block at `width`, so the
+    /// icon slot can centre against the text instead of sitting at
+    /// the top of a taller row.
+    fn item_text_height(ui: &egui::Ui, item: &Item, width: f32) -> f32 {
+        crate::ui_polish::wrapped_text_height(
+            ui,
+            RichText::new(item_label(item)).strong().into(),
+            width.max(24.0),
+            egui::TextStyle::Body,
+        ) + ui.spacing().item_spacing.y
+            + crate::ui_polish::wrapped_text_height(
+                ui,
+                RichText::new(category_label(item)).small().into(),
+                width.max(24.0),
+                egui::TextStyle::Small,
+            )
+    }
     fn item_stepper(ui: &mut egui::Ui, item: &Item, count: &mut u64) {
         if crate::ui_polish::icon_button(
             ui,
@@ -369,10 +386,10 @@ impl Crafting {
                     let available = ui.available_width();
                     if crafting_item_row_stacked(available, icon, stepper, gap) {
                         ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
+                            let text_width = available - icon - if icon > 0.0 { gap } else { 0.0 };
+                            let height = icon.max(Self::item_text_height(ui, item, text_width));
+                            crate::ui_polish::centered_row(ui, available, height, |ui| {
                                 self.icon(ui, item.icon.as_deref(), crate::ui_polish::ICON_SLOT);
-                                let text_width =
-                                    available - icon - if icon > 0.0 { gap } else { 0.0 };
                                 self.item_text(ui, item, text_width);
                             });
                             ui.horizontal(|ui| {
@@ -380,12 +397,13 @@ impl Crafting {
                             });
                         });
                     } else {
-                        ui.horizontal(|ui| {
+                        let text_width =
+                            available - icon - stepper - gap * if icon > 0.0 { 2.0 } else { 1.0 };
+                        let height = icon
+                            .max(Self::item_text_height(ui, item, text_width))
+                            .max(28.0);
+                        crate::ui_polish::centered_row(ui, available, height, |ui| {
                             self.icon(ui, item.icon.as_deref(), crate::ui_polish::ICON_SLOT);
-                            let text_width = available
-                                - icon
-                                - stepper
-                                - gap * if icon > 0.0 { 2.0 } else { 1.0 };
                             self.item_text(ui, item, text_width);
                             Self::item_stepper(ui, item, &mut count);
                         });
@@ -447,28 +465,69 @@ impl Crafting {
         label: &str,
         remaining: u64,
         total: u64,
+        icon_item: Option<&Item>,
     ) {
         let explicit = self.plan.gathered.contains(id);
         let mut checked = total > 0 && remaining == 0;
-        ui.horizontal(|ui| {
-            let text = RichText::new(label).color(if checked {
-                MUTED()
-            } else {
-                ui.visuals().text_color()
+        let hover = crate::format::checkoff_hover(explicit, total > 0 && remaining == 0);
+        let mut changed = false;
+        if let Some(item) = icon_item.filter(|_| self.show_icons) {
+            // Hierarchy root: checkbox, then the icon in a slot the
+            // height of the text row, then the name, all centred on
+            // the same line. The icon never sits before the checkbox
+            // or above the text baseline.
+            let height = crate::ui_polish::row_height(ui);
+            let width = (ui.spacing().icon_width
+                + crate::ui_polish::CHECKBOX_SPACING
+                + height
+                + crate::ui_polish::text_width(ui, label)
+                + ui.spacing().item_spacing.x * 2.0)
+                .min(ui.available_width().max(0.0));
+            crate::ui_polish::centered_row(ui, width, height, |ui| {
+                if ui
+                    .checkbox(&mut checked, "")
+                    .on_hover_text(hover)
+                    .changed()
+                {
+                    changed = true;
+                }
+                self.icon(ui, item.icon.as_deref(), height);
+                let text = RichText::new(label).color(if checked {
+                    MUTED()
+                } else {
+                    ui.visuals().text_color()
+                });
+                let text = if checked { text.strikethrough() } else { text };
+                if ui
+                    .add(egui::Label::new(text).sense(egui::Sense::click()))
+                    .on_hover_text(hover)
+                    .clicked()
+                {
+                    checked = !checked;
+                    changed = true;
+                }
             });
-            let text = if checked { text.strikethrough() } else { text };
-            if crate::ui_polish::checkbox_row(ui, &mut checked, text)
-                .on_hover_text(crate::format::checkoff_hover(
-                    explicit,
-                    total > 0 && remaining == 0,
-                ))
-                .changed()
-            {
-                self.plan.set_checked(id, checked);
-                self.checklist
-                    .refresh(&self.catalog, calculation, &self.plan.gathered);
-            }
-        });
+        } else {
+            ui.horizontal(|ui| {
+                let text = RichText::new(label).color(if checked {
+                    MUTED()
+                } else {
+                    ui.visuals().text_color()
+                });
+                let text = if checked { text.strikethrough() } else { text };
+                if crate::ui_polish::checkbox_row(ui, &mut checked, text)
+                    .on_hover_text(hover)
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+        }
+        if changed {
+            self.plan.set_checked(id, checked);
+            self.checklist
+                .refresh(&self.catalog, calculation, &self.plan.gathered);
+        }
     }
 
     fn tree(
@@ -489,9 +548,6 @@ impl Crafting {
         let remaining = if covered { 0 } else { node.quantity };
         if node.children.is_empty() {
             ui.horizontal(|ui| {
-                if root {
-                    self.icon(ui, item.icon.as_deref(), crate::ui_polish::ICON_SLOT);
-                }
                 self.check_item(
                     ui,
                     calculation,
@@ -499,6 +555,7 @@ impl Crafting {
                     &item_label(&item),
                     remaining,
                     node.quantity,
+                    root.then_some(&*item),
                 );
                 let count = RichText::new(crate::format::remaining_times(remaining, node.quantity))
                     .color(if covered { MUTED() } else { ACCENT() })
@@ -527,23 +584,19 @@ impl Crafting {
         } else {
             let mut header = crate::ui_polish::CollapsingCustomHeader::new(ui, path.clone(), true);
             header.show_header(ui, |ui| {
-                ui.horizontal_top(|ui| {
-                    if root {
-                        self.icon(ui, item.icon.as_deref(), crate::ui_polish::ICON_SLOT);
-                    }
-                    self.check_item(
-                        ui,
-                        calculation,
-                        &node.id,
-                        &crate::format::remaining_quantity(
-                            &item_label(&item),
-                            remaining,
-                            node.quantity,
-                        ),
+                self.check_item(
+                    ui,
+                    calculation,
+                    &node.id,
+                    &crate::format::remaining_quantity(
+                        &item_label(&item),
                         remaining,
                         node.quantity,
-                    );
-                });
+                    ),
+                    remaining,
+                    node.quantity,
+                    root.then_some(&*item),
+                );
                 false
             });
             header.body(ui, |ui| {
@@ -926,6 +979,7 @@ impl Crafting {
                                     &crate::format::remaining_quantity(&name, remaining, *quantity),
                                     remaining,
                                     *quantity,
+                                    None,
                                 );
                             });
                         }
@@ -1137,7 +1191,7 @@ mod tests {
         let ctx = egui::Context::default();
         let _ = ctx.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                app.check_item(ui, &calculation, "raw", "Raw", 1, 1)
+                app.check_item(ui, &calculation, "raw", "Raw", 1, 1, None)
             });
         });
         assert!(app.icons.is_empty());
