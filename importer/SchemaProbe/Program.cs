@@ -35,10 +35,13 @@ if(args.Length==3 && args[0]=="--console-commands") {
  // names the command, and registration calls naming a command string.
  // Handler bodies are decompiled so parameter use can be read from
  // the game's own parsing code; the assembly is never executed.
- var resolver=new DefaultAssemblyResolver();resolver.AddSearchDirectory(Path.GetDirectoryName(Path.GetFullPath(args[1])));
- using var assembly=AssemblyDefinition.ReadAssembly(args[1],new ReaderParameters {AssemblyResolver=resolver});
+ // Mode-specific names: top-level locals share one declaration space with
+ // the fallthrough mode below, so plain resolver/assembly/decompiler
+ // here would collide with its declarations (CS0136).
+ var commandResolver=new DefaultAssemblyResolver();commandResolver.AddSearchDirectory(Path.GetDirectoryName(Path.GetFullPath(args[1])));
+ using var commandAssembly=AssemblyDefinition.ReadAssembly(args[1],new ReaderParameters {AssemblyResolver=commandResolver});
  IEnumerable<TypeDefinition> AllTypes(IEnumerable<TypeDefinition> roots) {foreach(var t in roots){yield return t;foreach(var child in AllTypes(t.NestedTypes))yield return child;}}
- var allTypes=AllTypes(assembly.MainModule.Types).ToList();
+ var allTypes=AllTypes(commandAssembly.MainModule.Types).ToList();
  var handlers=new List<(string Command,TypeDefinition Type,MethodDefinition Method,string Via)>();
  var registrations=new List<object>();
  foreach(var type in allTypes) foreach(var method in type.Methods) {
@@ -64,11 +67,11 @@ if(args.Length==3 && args[0]=="--console-commands") {
    }
   }
  }
- var decompiler=new CSharpDecompiler(args[1],new DecompilerSettings {ThrowOnAssemblyResolveErrors=false});
+ var commandDecompiler=new CSharpDecompiler(args[1],new DecompilerSettings {ThrowOnAssemblyResolveErrors=false});
  var decompiled=new Dictionary<string,string>();
  var failures=new List<object>();
  foreach(var type in handlers.Select(h=>h.Type).DistinctBy(t=>t.FullName)) {
-  try { decompiled[type.FullName]=decompiler.DecompileTypeAsString(new FullTypeName(type.FullName.Replace('/','+'))); }
+  try { decompiled[type.FullName]=commandDecompiler.DecompileTypeAsString(new FullTypeName(type.FullName.Replace('/','+'))); }
   catch(Exception error) { failures.Add(new {type=type.FullName.Replace('/','+'),error=error.Message}); }
  }
  string MethodText(TypeDefinition type,MethodDefinition method) {
