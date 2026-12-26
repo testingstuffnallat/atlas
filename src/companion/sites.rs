@@ -640,6 +640,110 @@ impl Dashboard {
         }));
     }
 
+    fn add_materials_window(&mut self, ctx: &egui::Context, rules: &crate::planning::Data) {
+        if !self.add_materials_open {
+            return;
+        }
+        let catalogue = filter_material_catalogue(
+            material_catalogue(rules, self.comparison.as_ref(), &self.wanted_materials),
+            &self.add_materials_search,
+        );
+        let wanted = self.wanted_materials.clone();
+        let mut open = true;
+        let mut action: Option<bool> = None;
+        crate::ui_polish::dialog_window(
+            ctx,
+            "Add Materials",
+            Some(&mut open),
+            crate::ui_polish::DialogOptions::default()
+                .resizable()
+                .default_size([420., 520.])
+                .min_size([300., 320.])
+                .anchor_center()
+                .id("add-materials"),
+            |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.add_materials_search)
+                        .hint_text("Search materials…")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(crate::ui_polish::SPACE_SM);
+                let searching = !self.add_materials_search.trim().is_empty();
+                egui::ScrollArea::vertical()
+                    .id_salt("add-materials-list")
+                    .max_height((ui.available_height() - 52.).max(120.))
+                    .show(ui, |ui| {
+                        if catalogue.is_empty() {
+                            ui.weak("No materials found.");
+                        }
+                        for (category, items) in &catalogue {
+                            crate::ui_polish::collapsing_header(
+                                ui,
+                                &format!("{} ({})", category, items.len()),
+                            )
+                            .id_salt(("add-materials-group", category))
+                            .default_open(true)
+                            .open(searching.then_some(true))
+                            .show(ui, |ui| {
+                                for (tech, name) in items {
+                                    let already = wanted.contains(tech);
+                                    let mut ticked =
+                                        already || self.add_materials_selected.contains(tech);
+                                    let label = crate::identifiers::tech_label(name, tech);
+                                    if ui
+                                        .add_enabled(
+                                            !already,
+                                            egui::Checkbox::new(&mut ticked, label),
+                                        )
+                                        .changed()
+                                    {
+                                        if ticked {
+                                            self.add_materials_selected.insert(tech.clone());
+                                        } else {
+                                            self.add_materials_selected.remove(tech);
+                                        }
+                                    }
+                                }
+                            });
+                            ui.add_space(crate::ui_polish::SPACE_XS);
+                        }
+                    });
+                ui.add_space(crate::ui_polish::SPACE_SM);
+                ui.separator();
+                ui.add_space(crate::ui_polish::SPACE_SM);
+                ui.horizontal_wrapped(|ui| {
+                    let count = self.add_materials_selected.len();
+                    if ui
+                        .add_enabled(count > 0, egui::Button::new(format!("Add ({count})")))
+                        .clicked()
+                    {
+                        action = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        action = Some(false);
+                    }
+                });
+            },
+        );
+        match action {
+            Some(true) => {
+                self.wanted_materials
+                    .extend(std::mem::take(&mut self.add_materials_selected));
+                self.add_materials_open = false;
+                self.save_sites();
+            }
+            Some(false) => {
+                self.add_materials_selected.clear();
+                self.add_materials_open = false;
+            }
+            None if !open => {
+                self.add_materials_selected.clear();
+                self.add_materials_open = false;
+            }
+            None => {}
+        }
+    }
+
     #[allow(clippy::too_many_arguments)] // UI entry point mirroring caller state
     pub(super) fn sites_ui(
         &mut self,
@@ -652,141 +756,169 @@ impl Dashboard {
         action: &mut Option<Action>,
     ) {
         let mut changed = false;
-        crate::ui_polish::button_group(ui, |ui| {
-            let pick = ui.add_enabled(
-                self.sites.len() < 4,
-                egui::Button::new("Choose site on map"),
-            );
-            if self.sites.len() >= 4 {
-                pick.disabled_hover_text_once(
-                    "Four sites is the comparison limit. Remove one first.",
-                );
-            } else if pick.clicked() {
-                *action = Some(Action::PickSite)
-            }
-            let add = ui.add_enabled(self.sites.len() < 4, egui::Button::new("Add Coordinates"));
-            if self.sites.len() >= 4 {
-                add.disabled_hover_text_once(
-                    "Four sites is the comparison limit. Remove one first.",
-                );
-            } else if add.clicked() {
-                self.add_site([0., -100., 0.]);
-                changed = true
-            }
-            if let Some(p) = save
-                .and_then(|s| s["locations"].as_array())
-                .and_then(|v| v.iter().find(|v| v["name"] == "Player"))
-                .and_then(|v| completion::point(v, "position"))
-            {
-                let use_player = ui.add_enabled(
+        card(ui, |ui| {
+            ui.strong("Sites");
+            crate::ui_polish::button_group(ui, |ui| {
+                let pick = ui.add_enabled(
                     self.sites.len() < 4,
-                    egui::Button::new("Use Player Location"),
+                    egui::Button::new("Choose site on map"),
                 );
                 if self.sites.len() >= 4 {
-                    use_player.disabled_hover_text_once(
+                    pick.disabled_hover_text_once(
                         "Four sites is the comparison limit. Remove one first.",
                     );
-                } else if use_player.clicked() {
-                    self.add_site(p);
+                } else if pick.clicked() {
+                    *action = Some(Action::PickSite)
+                }
+                let add =
+                    ui.add_enabled(self.sites.len() < 4, egui::Button::new("Add Coordinates"));
+                if self.sites.len() >= 4 {
+                    add.disabled_hover_text_once(
+                        "Four sites is the comparison limit. Remove one first.",
+                    );
+                } else if add.clicked() {
+                    self.add_site([0., -100., 0.]);
                     changed = true
                 }
-            }
-            ui.label("Search Radius");
-            changed |= crate::ui_polish::slider(
-                ui,
-                egui::Slider::new(&mut self.site_radius, 50.0..=1000.).suffix(" m"),
-                "",
-                "1000 m",
-            )
-            .changed();
-        });
-        let mut remove = None;
-        crate::ui_polish::collapsing_header(ui, "Site coordinates")
-            .default_open(true)
-            .show(ui, |ui| {
-                for (i, site) in self.sites.iter_mut().enumerate() {
-                    ui.push_id(i, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            changed |= ui
-                                .add(egui::TextEdit::singleline(&mut site.name).desired_width(130.))
-                                .changed();
-                            for (axis, label) in ["X", "Y", "Z"].iter().enumerate() {
-                                ui.label(*label);
+                if let Some(p) = save
+                    .and_then(|s| s["locations"].as_array())
+                    .and_then(|v| v.iter().find(|v| v["name"] == "Player"))
+                    .and_then(|v| completion::point(v, "position"))
+                {
+                    let use_player = ui.add_enabled(
+                        self.sites.len() < 4,
+                        egui::Button::new("Use Player Location"),
+                    );
+                    if self.sites.len() >= 4 {
+                        use_player.disabled_hover_text_once(
+                            "Four sites is the comparison limit. Remove one first.",
+                        );
+                    } else if use_player.clicked() {
+                        self.add_site(p);
+                        changed = true
+                    }
+                }
+                ui.label("Search Radius");
+                changed |= crate::ui_polish::slider(
+                    ui,
+                    egui::Slider::new(&mut self.site_radius, 50.0..=1000.).suffix(" m"),
+                    "",
+                    "1000 m",
+                )
+                .changed();
+            });
+            let mut remove = None;
+            crate::ui_polish::collapsing_header(ui, "Site coordinates")
+                .default_open(true)
+                .show(ui, |ui| {
+                    for (i, site) in self.sites.iter_mut().enumerate() {
+                        ui.push_id(i, |ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 changed |= ui
                                     .add(
-                                        egui::DragValue::new(&mut site.position[axis])
-                                            .range(-100000.0..=100000.)
-                                            .speed(1.),
+                                        egui::TextEdit::singleline(&mut site.name)
+                                            .desired_width(130.),
                                     )
                                     .changed();
-                            }
-                            if ui
-                                .add(crate::ui_polish::danger_small_button("Remove"))
-                                .clicked()
-                            {
-                                remove = Some(i)
-                            }
+                                for (axis, label) in ["X", "Y", "Z"].iter().enumerate() {
+                                    ui.label(*label);
+                                    changed |= ui
+                                        .add(
+                                            egui::DragValue::new(&mut site.position[axis])
+                                                .range(-100000.0..=100000.)
+                                                .speed(1.),
+                                        )
+                                        .changed();
+                                }
+                                if ui
+                                    .add(crate::ui_polish::danger_small_button("Remove"))
+                                    .clicked()
+                                {
+                                    remove = Some(i)
+                                }
+                            });
                         });
-                    });
+                    }
+                });
+            if let Some(i) = remove {
+                self.sites.remove(i);
+                changed = true
+            }
+            if changed {
+                self.comparison = None;
+                self.save_sites();
+            }
+            ui.horizontal(|ui| {
+                let compare = ui.add_enabled(
+                    atlas.is_some() && !self.sites.is_empty() && self.site_receiver.is_none(),
+                    egui::Button::new("Compare Sites"),
+                );
+                if atlas.is_none() {
+                    compare.disabled_hover_text_once("Import a map first.");
+                } else if self.sites.is_empty() {
+                    compare.disabled_hover_text_once("Add at least one site first.");
+                } else if self.site_receiver.is_some() {
+                    compare.disabled_hover_text_once("A comparison is already running.");
+                } else if compare.clicked()
+                    && let Some(atlas) = atlas
+                {
+                    self.begin_compare(ctx, atlas, rules, data, save);
+                }
+                if self.site_receiver.is_some() {
+                    crate::ui_polish::loading_row(ui, "Comparing nearby resources…");
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 }
             });
-        if let Some(i) = remove {
-            self.sites.remove(i);
-            changed = true
+        });
+        if let Some(error) = &self.site_error {
+            crate::ui_polish::error_label(ui, error);
         }
-        if changed {
-            self.comparison = None;
-            self.save_sites();
-        }
-        ui.horizontal(|ui| {
-            let compare = ui.add_enabled(
-                atlas.is_some() && !self.sites.is_empty() && self.site_receiver.is_none(),
-                egui::Button::new("Compare Sites"),
-            );
-            if atlas.is_none() {
-                compare.disabled_hover_text_once("Import a map first.");
-            } else if self.sites.is_empty() {
-                compare.disabled_hover_text_once("Add at least one site first.");
-            } else if self.site_receiver.is_some() {
-                compare.disabled_hover_text_once("A comparison is already running.");
-            } else if compare.clicked()
-                && let Some(atlas) = atlas
-            {
-                self.begin_compare(ctx, atlas, rules, data, save);
-            }
-            if self.site_receiver.is_some() {
-                crate::ui_polish::loading_row(ui, "Comparing nearby resources…");
-                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        card(ui, |ui| {
+            ui.strong("Wanted Materials");
+            ui.horizontal_wrapped(|ui| {
+                if ui.checkbox(&mut self.wanted_only, "Wanted Only").changed() {
+                    self.save_sites();
+                }
+                if ui.button("Add Materials...").clicked() {
+                    self.add_materials_open = true;
+                    self.add_materials_search.clear();
+                    self.add_materials_selected.clear();
+                }
+                if self.wanted_materials.is_empty() {
+                } else {
+                    ui.weak(format!(
+                        "{} wanted material{}",
+                        self.wanted_materials.len(),
+                        if self.wanted_materials.len() == 1 {
+                            ""
+                        } else {
+                            "s"
+                        }
+                    ));
+                    if ui.small_button("Clear Wanted").clicked() {
+                        self.wanted_materials.clear();
+                        self.save_sites();
+                    }
+                }
+            });
+            if !self.wanted_materials.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    for tech in &self.wanted_materials {
+                        let name = rules
+                            .names
+                            .get(tech)
+                            .cloned()
+                            .unwrap_or_else(|| pretty(tech));
+                        badge(ui, &crate::identifiers::tech_label(&name, tech), ACCENT());
+                    }
+                });
             }
         });
+        self.add_materials_window(ctx, rules);
         if atlas.is_none() {
             Self::import_hint(ui, "Import a map to compare sites.", "map", action);
             return;
         }
-        if let Some(error) = &self.site_error {
-            crate::ui_polish::error_label(ui, error);
-        }
-        ui.horizontal_wrapped(|ui| {
-            if ui.checkbox(&mut self.wanted_only, "Wanted Only").changed() {
-                self.save_sites();
-            }
-            if self.wanted_materials.is_empty() {
-            } else {
-                ui.weak(format!(
-                    "{} wanted material{}",
-                    self.wanted_materials.len(),
-                    if self.wanted_materials.len() == 1 {
-                        ""
-                    } else {
-                        "s"
-                    }
-                ));
-                if ui.small_button("Clear Wanted").clicked() {
-                    self.wanted_materials.clear();
-                    self.save_sites();
-                }
-            }
-        });
         let wanted = self.wanted_materials.clone();
         let wanted_only = self.wanted_only;
         let mut wanted_toggles: Vec<String> = vec![];
@@ -807,6 +939,7 @@ impl Dashboard {
                 for (col, result) in cols.iter_mut().zip(&comparison.results) {
                     card(col, |ui| {
                         ui.strong(&result.site.name);
+                        site_section(ui, "Overview", |ui| {
                         ui.colored_label(
                             ACCENT(),
                             crate::identifiers::id_label(&pretty(&result.biome), &result.biome),
@@ -886,15 +1019,16 @@ impl Dashboard {
                                 })
                             }
                         });
-                        ui.separator();
+                        });
                         let score = site_score(
                             result,
                             comparison.attack_data_known,
                             &wanted,
                         );
+                        site_section(ui, "Site Score", |ui| {
                         ui.strong(match score.total {
-                            Some(total) => format!("Site Score – {total:.0} / 100"),
-                            None => "Site Score – Unknown".into(),
+                            Some(total) => format!("{total:.0} / 100"),
+                            None => "Unknown".into(),
                         });
                         ui.weak("Heuristic");
                         for part in &score.parts {
@@ -909,6 +1043,8 @@ impl Dashboard {
                                 ),
                             });
                         }
+                        });
+                        site_section(ui, "Scanner and Safety", |ui| {
                         match (comparison.scanner_radii, result.scanner_counts) {
                             (Some(radii), Some(counts)) => {
                                 ui.label(format!(
@@ -949,6 +1085,8 @@ impl Dashboard {
                                 "Nearest Entrance – Unknown, no imported entrance data".into()
                             }
                         });
+                        });
+                        site_section(ui, "Expected Objects", |ui| {
                         ui.label(format!(
                             "Expected objects: {}",
                             floor_count(result.expected)
@@ -984,6 +1122,47 @@ impl Dashboard {
                                 ui.label(format!("{name} – {}", floor_count(count)));
                             }
                         }
+                        });
+                        site_section(ui, "Expected Materials", |ui| {
+                        let mut shown = 0;
+                        for (tech, name, count) in &result.materials {
+                            if wanted_only
+                                && !wanted.is_empty()
+                                && !wanted.contains(tech)
+                            {
+                                continue;
+                            }
+                            shown += 1;
+                            ui.horizontal_wrapped(|ui| {
+                                let mut ticked = wanted.contains(tech);
+                                if ui.checkbox(&mut ticked, "Wanted").changed() {
+                                    wanted_toggles.push(tech.clone());
+                                }
+                                ui.label(format!(
+                                    "{} × {}",
+                                    crate::identifiers::tech_label(name, tech),
+                                    floor_count(*count)
+                                ));
+                            });
+                        }
+                        if shown == 0 {
+                            ui.weak(if wanted_only && !wanted.is_empty() {
+                                "No wanted materials expected here."
+                            } else {
+                                "No known material yields here."
+                            });
+                        }
+                        if !result.unknown_yields.is_empty() {
+                            ui.weak(format!(
+                                "No yield data for {}, excluded above. Reimport Map data if this persists.",
+                                result.unknown_yields.join(", ")
+                            ));
+                        }
+                        ui.weak("Estimates, rounded down. Actual finds vary.");
+                        });
+                        ui.add_space(crate::ui_polish::SPACE_MD);
+                        ui.separator();
+                        ui.add_space(crate::ui_polish::SPACE_SM);
                         crate::ui_polish::collapsing_header(ui, "Nearby resources – most expected first")
                             .default_open(true)
                             .id_salt(("site-resources", &result.site.name))
@@ -1041,43 +1220,6 @@ impl Dashboard {
                                             });
                                     }
                                 }
-                                ui.separator();
-                                ui.strong("Expected Materials");
-                                let mut shown = 0;
-                                for (tech, name, count) in &result.materials {
-                                    if wanted_only
-                                        && !wanted.is_empty()
-                                        && !wanted.contains(tech)
-                                    {
-                                        continue;
-                                    }
-                                    shown += 1;
-                                    ui.horizontal_wrapped(|ui| {
-                                        let mut ticked = wanted.contains(tech);
-                                        if ui.checkbox(&mut ticked, "Wanted").changed() {
-                                            wanted_toggles.push(tech.clone());
-                                        }
-                                        ui.label(format!(
-                                            "{} × {}",
-                                            crate::identifiers::tech_label(name, tech),
-                                            floor_count(*count)
-                                        ));
-                                    });
-                                }
-                                if shown == 0 {
-                                    ui.weak(if wanted_only && !wanted.is_empty() {
-                                        "No wanted materials expected here."
-                                    } else {
-                                        "No known material yields here."
-                                    });
-                                }
-                                if !result.unknown_yields.is_empty() {
-                                    ui.weak(format!(
-                                        "No yield data for {}, excluded above. Reimport Map data if this persists.",
-                                        result.unknown_yields.join(", ")
-                                    ));
-                                }
-                                ui.weak("Estimates, rounded down. Actual finds vary.");
                             });
                     });
                 }
@@ -1092,6 +1234,133 @@ impl Dashboard {
             self.save_sites();
         }
     }
+}
+
+/// Materials offered by the Add Materials picker, grouped by
+/// category. Sources are imported recipe categories for raw and
+/// crafted materials, plus every material the current comparison
+/// expects, so a yield with no recipe category still appears
+/// under Other Materials instead of being unpickable.
+fn material_catalogue(
+    rules: &crate::planning::Data,
+    comparison: Option<&Comparison>,
+    wanted: &std::collections::BTreeSet<String>,
+) -> Vec<(String, Vec<(String, String)>)> {
+    let mut by_tech: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let add = |tech: &str,
+               name: &str,
+               category: &str,
+               by_tech: &mut BTreeMap<String, (String, String)>| {
+        if tech.is_empty() || tech.starts_with("prefab:") {
+            return;
+        }
+        let entry = by_tech
+            .entry(tech.to_owned())
+            .or_insert_with(|| (name.to_owned(), category.to_owned()));
+        if entry.1 == "Other Materials" && category != "Other Materials" {
+            entry.1 = category.to_owned();
+        }
+    };
+    for (tech, category) in &rules.categories {
+        if matches!(category.as_str(), "Raw Materials" | "Fabricator: Resources") {
+            let name = rules
+                .names
+                .get(tech)
+                .cloned()
+                .unwrap_or_else(|| pretty(tech));
+            add(tech, &name, category, &mut by_tech);
+        }
+    }
+    if let Some(comparison) = comparison {
+        for result in &comparison.results {
+            for (tech, name, _) in result.materials.iter().chain(&result.decayed_materials) {
+                let category = rules
+                    .categories
+                    .get(tech)
+                    .map(String::as_str)
+                    .unwrap_or("Other Materials");
+                add(tech, name, category, &mut by_tech);
+            }
+            for (_, _, _, drops) in &result.resources {
+                for (tech, name, _) in drops {
+                    let category = rules
+                        .categories
+                        .get(tech)
+                        .map(String::as_str)
+                        .unwrap_or("Other Materials");
+                    add(tech, name, category, &mut by_tech);
+                }
+            }
+        }
+    }
+    for tech in wanted {
+        let name = rules
+            .names
+            .get(tech)
+            .cloned()
+            .unwrap_or_else(|| pretty(tech));
+        let category = rules
+            .categories
+            .get(tech)
+            .map(String::as_str)
+            .unwrap_or("Other Materials");
+        add(tech, &name, category, &mut by_tech);
+    }
+    let mut groups: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for (tech, (name, category)) in by_tech {
+        groups.entry(category).or_default().push((tech, name));
+    }
+    let rank = |category: &str| match category {
+        "Raw Materials" => 0,
+        "Fabricator: Resources" => 1,
+        "Other Materials" => 3,
+        _ => 2,
+    };
+    let mut groups: Vec<_> = groups.into_iter().collect();
+    for (_, items) in &mut groups {
+        items.sort_by(|a, b| {
+            a.1.to_lowercase()
+                .cmp(&b.1.to_lowercase())
+                .then(a.0.cmp(&b.0))
+        });
+    }
+    groups.sort_by(|a, b| rank(&a.0).cmp(&rank(&b.0)).then(a.0.cmp(&b.0)));
+    groups
+}
+fn filter_material_catalogue(
+    catalogue: Vec<(String, Vec<(String, String)>)>,
+    query: &str,
+) -> Vec<(String, Vec<(String, String)>)> {
+    let query = crate::ui_polish::normalised_query(query);
+    if query.is_empty() {
+        return catalogue;
+    }
+    catalogue
+        .into_iter()
+        .filter_map(|(category, items)| {
+            let items: Vec<_> = items
+                .into_iter()
+                .filter(|(tech, name)| {
+                    crate::ui_polish::normalised_query(name).contains(&query)
+                        || crate::ui_polish::normalised_query(tech).contains(&query)
+                        || crate::ui_polish::normalised_query(&category).contains(&query)
+                })
+                .collect();
+            (!items.is_empty()).then_some((category, items))
+        })
+        .collect()
+}
+
+/// One clearly separated section inside a site card: consistent
+/// space, rule and heading, so score, safety, expected materials
+/// and nearby resources never run together as one block.
+fn site_section(ui: &mut egui::Ui, title: &str, content: impl FnOnce(&mut egui::Ui)) {
+    ui.add_space(crate::ui_polish::SPACE_MD);
+    ui.separator();
+    ui.add_space(crate::ui_polish::SPACE_SM);
+    ui.strong(title);
+    ui.add_space(crate::ui_polish::SPACE_XS);
+    content(ui);
 }
 fn radar(ui: &mut egui::Ui, counts: [f64; 4], maxima: [f64; 4]) {
     let size = ui.available_width().clamp(70., 190.);
@@ -1547,5 +1816,52 @@ mod tests {
         let row = &result.results[0];
         assert_eq!(row.groups[3], 1.);
         assert_eq!(row.nearest_wreck, Some(50.));
+    }
+
+    #[test]
+    fn add_materials_catalogue_groups_dedupes_and_filters() {
+        let rules = crate::planning::Data {
+            names: BTreeMap::from([
+                ("Titanium".into(), "Titanium".into()),
+                ("Copper".into(), "Copper Ore".into()),
+                ("TitaniumIngot".into(), "Titanium Ingot".into()),
+            ]),
+            categories: BTreeMap::from([
+                ("Titanium".into(), "Raw Materials".into()),
+                ("Copper".into(), "Raw Materials".into()),
+                ("TitaniumIngot".into(), "Fabricator: Resources".into()),
+                ("Knife".into(), "Fabricator: Personal".into()),
+            ]),
+            ..Default::default()
+        };
+        let comparison = Comparison {
+            results: vec![SiteResult {
+                materials: vec![
+                    ("Titanium".into(), "Titanium".into(), 3.),
+                    (
+                        "CreepvineSeedCluster".into(),
+                        "Creepvine Seed Cluster".into(),
+                        2.,
+                    ),
+                ],
+                ..Default::default()
+            }],
+            radius: 100.,
+            scanner_radii: None,
+            attack_data_known: false,
+        };
+        let catalogue = material_catalogue(&rules, Some(&comparison), &Default::default());
+        assert_eq!(
+            catalogue
+                .iter()
+                .map(|(c, _)| c.as_str())
+                .collect::<Vec<_>>(),
+            ["Raw Materials", "Fabricator: Resources", "Other Materials"]
+        );
+        assert_eq!(catalogue[0].1.len(), 2);
+        assert_eq!(catalogue[2].1[0].0, "CreepvineSeedCluster");
+        let filtered = filter_material_catalogue(catalogue, "copper");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].1[0].0, "Copper");
     }
 }
