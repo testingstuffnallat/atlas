@@ -1011,6 +1011,7 @@ impl Crafting {
                                 if indent > 0.0 {
                                     ui.add_space(indent);
                                 }
+                                ui.spacing_mut().item_spacing = crate::ui_polish::ITEM_SPACING;
                                 let remaining = self
                                     .checklist
                                     .remaining_levels

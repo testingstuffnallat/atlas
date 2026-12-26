@@ -350,6 +350,7 @@ impl Dashboard {
                                         ui.add_space(crate::ui_polish::COLLAPSING_INDENT);
                                         ui.spacing_mut().item_spacing.x = 0.0;
                                         ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing = crate::ui_polish::ITEM_SPACING;
                                         // Whole card selects: icon, name,
                                         // detail/badges and padding, not
                                         // just the name text. Registered

@@ -1661,16 +1661,12 @@ impl Tools {
                             ("unlock", "Unlock Type"),
                             ("construction", "Construction"),
                             ("availability", "Availability"),
-                            ("az", "A\u{2013}Z"),
+                            ("none", "None"),
                         ] {
                             ui.selectable_value(&mut self.group, key.into(), label);
                         }
                     });
-                    crate::ui_polish::button_group(ui, |ui| {
-                        ui.label("Sort");
-                        ui.selectable_value(&mut self.available_first, false, "A\u{2013}Z");
-                        ui.selectable_value(&mut self.available_first, true, "Available First");
-                    });
+                    ui.checkbox(&mut self.available_first, "Available First");
                     if options.show_only_unused_enabled {
                         ui.checkbox(&mut self.show_only_unused, "Show Only Unused")
                             .hover_text_once(
@@ -1713,7 +1709,7 @@ impl Tools {
                             self.closed_groups.remove(&key);
                         }
                     }
-                    if self.group != "az" {
+                    if self.group != "none" {
                         let mut expand_all = None;
                         crate::ui_polish::expand_collapse_all_enabled(
                             ui,
@@ -1781,7 +1777,7 @@ impl Tools {
                                     }
                                 }
                             };
-                            if self.group == "az" {
+                            if self.group == "none" {
                                 show_rows(ui);
                             } else {
                                 let header = crate::ui_polish::collapsing_header(

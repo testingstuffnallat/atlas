@@ -2287,6 +2287,7 @@ fn tools_split_panels_are_resizable_and_auto_fit_once() {
     ctx.style_mut(|s| s.animation_time = 0.0);
     let left_width = std::cell::Cell::new(0.0);
     let left_right = std::cell::Cell::new(0.0);
+    let left_spacing = std::cell::Cell::new(Vec2::ZERO);
     let run = |ctx: &egui::Context, auto_fit: f32, events: Vec<egui::Event>| {
         let _ = ctx.run(
             egui::RawInput {
@@ -2304,6 +2305,7 @@ fn tools_split_panels_are_resizable_and_auto_fit_once() {
                             if side == crate::ui_polish::SplitSide::Left {
                                 left_width.set(ui.available_width());
                                 left_right.set(ui.max_rect().right());
+                                left_spacing.set(ui.spacing().item_spacing);
                                 ui.label("Creepvine seed cluster");
                             } else {
                                 ui.label("Detail");
@@ -2315,6 +2317,11 @@ fn tools_split_panels_are_resizable_and_auto_fit_once() {
         );
     };
     run(&ctx, 420.0, vec![]);
+    assert_eq!(
+        left_spacing.get(),
+        crate::ui_polish::ITEM_SPACING,
+        "split pane content lost standard toolbar spacing"
+    );
     assert!(
         (left_width.get() - 420.0).abs() <= 1.0,
         "seed {}",

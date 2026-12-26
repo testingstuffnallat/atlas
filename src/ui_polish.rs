@@ -743,11 +743,15 @@ pub fn resizable_split_panel(
         .min(total.max(LIST_SIDEBAR.min));
     let left_width = stored.clamp(LIST_SIDEBAR.min.min(total.max(0.0)), max_left);
     ui.horizontal_top(|ui| {
+        // Zero spacing only between the panes themselves; restore the
+        // standard spacing inside each pane so toolbar buttons and
+        // checkboxes keep their normal gaps.
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.allocate_ui_with_layout(
             egui::vec2(left_width, height),
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
+                ui.spacing_mut().item_spacing = ITEM_SPACING;
                 ui.set_width(left_width);
                 ui.set_max_width(left_width);
                 content(ui, SplitSide::Left);
@@ -791,6 +795,7 @@ pub fn resizable_split_panel(
             egui::vec2(right_width, height),
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
+                ui.spacing_mut().item_spacing = ITEM_SPACING;
                 ui.set_width(right_width);
                 ui.set_max_width(right_width);
                 content(ui, SplitSide::Right);
@@ -3632,6 +3637,7 @@ impl CollapsingCustomHeader {
             let color = ui.style().interact(&response).text_color();
             self.header_response = Some(response.on_hover_cursor(egui::CursorIcon::PointingHand));
             let content = ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing = ITEM_SPACING;
                 ui.set_width(ui.available_width().max(0.0));
                 if header(ui) && self.toggle_allowed {
                     toggle_requested = true;
