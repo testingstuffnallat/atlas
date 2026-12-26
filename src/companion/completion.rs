@@ -301,9 +301,6 @@ impl Dashboard {
         ui.weak("100% may not be possible.");
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.only_missing, "Show Remaining Only");
-            if group == "Data Boxes" {
-            } else if group == "PDAs" {
-            }
         });
         self.search(ui, "Search progress…");
         let query = crate::ui_polish::normalised_query(&self.search);

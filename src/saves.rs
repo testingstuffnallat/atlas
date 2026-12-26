@@ -3,8 +3,8 @@
 //! `Saves` owns the selected folder and latest in-memory snapshot. Parsing runs on a worker
 //! because a slot contains multiple binary records; the UI thread only polls for the result.
 //! Other tabs consume the shared snapshot and never open save files themselves.
-use eframe::egui;
 use crate::ui_polish::HoverTextOnce as _;
+use eframe::egui;
 use serde_json::Value;
 use std::{
     sync::{Arc, mpsc},

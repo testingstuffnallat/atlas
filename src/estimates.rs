@@ -142,7 +142,11 @@ pub fn remaining(start: Instant, progress: f32) -> String {
 pub fn map(cell: f64, full: bool, textures: bool, below_zero: bool) -> (f64, f64) {
     // A non-positive/non-finite cell is not a profile; fall back to
     // the 1 m centre instead of producing infinite/NaN estimates.
-    let cell = if cell.is_finite() && cell > 0. { cell } else { 1. };
+    let cell = if cell.is_finite() && cell > 0. {
+        cell
+    } else {
+        1.
+    };
     // (full, cell metres, mesh bytes, texture bytes, mesh seconds,
     // texture seconds), measured Subnautica profiles.
     const SUBNAUTICA: &[(bool, f64, f64, f64, f64, f64)] = &[

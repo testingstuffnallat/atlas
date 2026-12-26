@@ -2,8 +2,8 @@
 //!
 //! The index is the authority for available tracks. Resolve each relative path under
 //! the imported audio directory and reject traversal before opening a file.
-use eframe::egui;
 use crate::ui_polish::HoverTextOnce as _;
+use eframe::egui;
 use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
 use serde::Deserialize;
 use std::{

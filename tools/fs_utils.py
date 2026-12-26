@@ -82,6 +82,43 @@ def clear_directory(path):
         shutil.rmtree(path)
 
 
+def _open_lock_file(path):
+    """Open a lock file so Windows can still delete it while held.
+
+    A plain Python open denies delete sharing, so a held lock file
+    blocks cleanup of its folder (WinError 32) even though the lock
+    itself is advisory. CreateFileW with FILE_SHARE_DELETE keeps the
+    advisory lock while letting the file be removed.
+    """
+    if os.name != "nt":
+        return path.open("a+b")
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    create_file.restype = wintypes.HANDLE
+    generic_read_write = 0x80000000 | 0x40000000
+    share_all = 0x1 | 0x2 | 0x4  # READ | WRITE | DELETE
+    open_always = 4
+    handle = create_file(
+        str(path), generic_read_write, share_all, None, open_always, 0, None
+    )
+    if handle == wintypes.HANDLE(-1).value:
+        raise OSError(ctypes.get_last_error(), f"Cannot open lock file {path}")
+    return os.fdopen(msvcrt.open_osfhandle(handle, os.O_RDWR), "a+b")
+
+
 def acquire_exclusive_lock(path, blocking=False):
     """Take an OS advisory lock on ``path``; return the open handle.
 
@@ -95,7 +132,7 @@ def acquire_exclusive_lock(path, blocking=False):
     """
     path = Path(path)
     ensure_dir(path.parent, parents=True, exist_ok=True)
-    handle = path.open("a+b")
+    handle = _open_lock_file(path)
     try:
         if os.name == "nt":
             import msvcrt

@@ -1035,18 +1035,17 @@ impl Dashboard {
                             for id in &next {
                                 if ui.link(index.title(id)).clicked() {
                                     self.selected = id.clone();
-                }
+                                }
                             }
                         });
                     }
                 });
         }
-        let auto_fit = crate::ui_polish::longest_text_width(
-            ui,
-            index.titles.iter().map(String::as_str),
-        ) + ui.spacing().button_padding.x * 2.0
-            + crate::ui_polish::SPACE_LG
-            + crate::ui_polish::SCROLLBAR_INSET;
+        let auto_fit =
+            crate::ui_polish::longest_text_width(ui, index.titles.iter().map(String::as_str))
+                + ui.spacing().button_padding.x * 2.0
+                + crate::ui_polish::SPACE_LG
+                + crate::ui_polish::SCROLLBAR_INSET;
         crate::ui_polish::resizable_split_panel(ui, "tools-progression", auto_fit, |ui, side| {
             match side {
                 crate::ui_polish::SplitSide::Left => {
@@ -1069,80 +1068,81 @@ impl Dashboard {
                             .clicked()
                             {
                                 self.selected = id;
-                }
+                            }
                         }
                     });
                 }
                 crate::ui_polish::SplitSide::Right => {
-                crate::ui_polish::central_scroll(ui, "timeline-detail", |ui| {
-                    let snapshot = self.progression.snapshot(data, &self.selected.clone());
-                    let Some(event) = snapshot
-                        .index
-                        .by_id
-                        .get(&self.selected)
-                        .map(|i| &data.events[*i])
-                    else {
-                        crate::ui_polish::empty_detail_state(ui, "Select an event.");
-                        return;
-                    };
-                    let rules = crate::planning::load(&crate::storage::data_dir(), ui.ctx());
-                    crate::ui_polish::heading(ui, snapshot.index.title(&self.selected));
-                    if let Some(save) = save {
-                        badge(
-                            ui,
-                            crate::saves::event_status(save, &self.selected),
-                            if snapshot.index.done(&goals, &self.selected) {
-                                GREEN()
-                            } else {
-                                GOLD()
-                            },
-                        );
-                    }
-                    self.progression_synthesis(ui, &snapshot, &goals);
-                    self.progression_diagram(ui, &snapshot, &goals);
-                    if let Some(seconds) =
-                        save.and_then(|s| crate::saves::scheduled_remaining(s, &self.selected))
-                    {
-                        crate::ui_polish::metric_card(
-                            ui,
-                            "Remaining on the Saved Game Clock",
-                            &crate::format::duration_optional(Some(seconds)),
-                            ACCENT(),
-                        );
-                        ui.add_space(crate::ui_polish::SPACE_SM);
-                    }
-                    card(ui, |ui| {
-                        ui.strong("Trigger Routes");
-                        self.progression_tree(ui, &snapshot, &goals, &rules, action);
-                    });
-                    if let Some(effects) = event["effects"].as_array().filter(|v| !v.is_empty()) {
+                    crate::ui_polish::central_scroll(ui, "timeline-detail", |ui| {
+                        let snapshot = self.progression.snapshot(data, &self.selected.clone());
+                        let Some(event) = snapshot
+                            .index
+                            .by_id
+                            .get(&self.selected)
+                            .map(|i| &data.events[*i])
+                        else {
+                            crate::ui_polish::empty_detail_state(ui, "Select an event.");
+                            return;
+                        };
+                        let rules = crate::planning::load(&crate::storage::data_dir(), ui.ctx());
+                        crate::ui_polish::heading(ui, snapshot.index.title(&self.selected));
+                        if let Some(save) = save {
+                            badge(
+                                ui,
+                                crate::saves::event_status(save, &self.selected),
+                                if snapshot.index.done(&goals, &self.selected) {
+                                    GREEN()
+                                } else {
+                                    GOLD()
+                                },
+                            );
+                        }
+                        self.progression_synthesis(ui, &snapshot, &goals);
+                        self.progression_diagram(ui, &snapshot, &goals);
+                        if let Some(seconds) =
+                            save.and_then(|s| crate::saves::scheduled_remaining(s, &self.selected))
+                        {
+                            crate::ui_polish::metric_card(
+                                ui,
+                                "Remaining on the Saved Game Clock",
+                                &crate::format::duration_optional(Some(seconds)),
+                                ACCENT(),
+                            );
+                            ui.add_space(crate::ui_polish::SPACE_SM);
+                        }
                         card(ui, |ui| {
-                            ui.strong("What Changes");
-                            for effect in effects.iter().filter_map(Value::as_str) {
-                                ui.label(effect_name(data, &rules, effect));
-                            }
+                            ui.strong("Trigger Routes");
+                            self.progression_tree(ui, &snapshot, &goals, &rules, action);
                         });
-                    }
-                    if !snapshot.next.is_empty() {
-                        crate::ui_polish::collapsing_header(ui, "Next Events")
-                            .default_open(true)
-                            .show(ui, |ui| {
-                                for id in &snapshot.next {
-                                    let title = snapshot.index.title(id);
-                                    if crate::ui_polish::selectable_row(
-                                        ui,
-                                        self.selected == *id,
-                                        &title,
-                                        &title,
-                                    )
-                                    .clicked()
-                                    {
-                                        self.selected = id.clone();
-                }
+                        if let Some(effects) = event["effects"].as_array().filter(|v| !v.is_empty())
+                        {
+                            card(ui, |ui| {
+                                ui.strong("What Changes");
+                                for effect in effects.iter().filter_map(Value::as_str) {
+                                    ui.label(effect_name(data, &rules, effect));
                                 }
                             });
-                    }
-                });
+                        }
+                        if !snapshot.next.is_empty() {
+                            crate::ui_polish::collapsing_header(ui, "Next Events")
+                                .default_open(true)
+                                .show(ui, |ui| {
+                                    for id in &snapshot.next {
+                                        let title = snapshot.index.title(id);
+                                        if crate::ui_polish::selectable_row(
+                                            ui,
+                                            self.selected == *id,
+                                            &title,
+                                            &title,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.selected = id.clone();
+                                        }
+                                    }
+                                });
+                        }
+                    });
                 }
             }
         });

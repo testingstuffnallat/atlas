@@ -20,8 +20,8 @@
 // Some parsers are only used on other platforms; they are unit-tested
 // everywhere so a format change is caught on any CI runner.
 
-use eframe::egui;
 use crate::ui_polish::HoverTextOnce as _;
+use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;

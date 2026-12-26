@@ -1,7 +1,7 @@
 //! Pure planning calculations and compact tools using locally imported rules.
 //! Missing rules stay unknown; estimates never become live-save claims.
-use crate::ui_polish::{ACCENT, GOLD, GREEN, MUTED, RED};
 use crate::ui_polish::HoverTextOnce as _;
+use crate::ui_polish::{ACCENT, GOLD, GREEN, MUTED, RED};
 /// Temperature-overlay legend endpoints (data scale, muted).
 const TEMP_COLD: Color32 = Color32::from_rgb(90, 140, 220);
 const TEMP_HOT: Color32 = Color32::from_rgb(232, 130, 90);
@@ -941,6 +941,7 @@ struct FuelEntry {
 /// canonical TechType, preferring the canonical row's energy.
 /// Unused fuels hide unless `show_unused`; the selected fuel
 /// always stays visible. Search matches name, TechType and alias.
+#[allow(clippy::too_many_arguments)]
 fn fuel_entries(
     data: &Data,
     kind: &str,
@@ -987,14 +988,11 @@ fn fuel_entries(
             query.is_empty()
                 || data.name(&entry.tech).to_lowercase().contains(&query)
                 || entry.tech.to_lowercase().contains(&query)
-                || data
-                    .fuel_aliases
-                    .iter()
-                    .any(|(alias, canon)| {
-                        canon == &entry.tech
-                            && (alias.to_lowercase().contains(&query)
-                                || data.name(alias).to_lowercase().contains(&query))
-                    })
+                || data.fuel_aliases.iter().any(|(alias, canon)| {
+                    canon == &entry.tech
+                        && (alias.to_lowercase().contains(&query)
+                            || data.name(alias).to_lowercase().contains(&query))
+                })
         })
         .collect();
     let slots = |tech: &str| {
@@ -1696,19 +1694,10 @@ impl Tools {
                     let universe_len = all
                         .iter()
                         .filter(|tech| {
-                            blueprint_in_universe(
-                                data,
-                                self.show_only_unused,
-                                &self.selected,
-                                tech,
-                            )
+                            blueprint_in_universe(data, self.show_only_unused, &self.selected, tech)
                         })
                         .count();
-                    ui.weak(format!(
-                        "{} of {} blueprints",
-                        filtered.len(),
-                        universe_len
-                    ));
+                    ui.weak(format!("{} of {} blueprints", filtered.len(), universe_len));
                     if filtered.is_empty() {
                         ui.weak(if self.show_only_unused {
                             "No unused blueprints match."
@@ -1795,10 +1784,10 @@ impl Tools {
                             if self.group == "az" {
                                 show_rows(ui);
                             } else {
-                                let header = crate::ui_polish::collapsing_header(ui, &format!(
-                                    "{group} ({})",
-                                    techs.len()
-                                ))
+                                let header = crate::ui_polish::collapsing_header(
+                                    ui,
+                                    &format!("{group} ({})", techs.len()),
+                                )
                                 .id_salt(("blueprint-group", &self.group, group))
                                 .open(Some(open))
                                 .show(ui, show_rows);
@@ -1809,126 +1798,128 @@ impl Tools {
                                         self.closed_groups.remove(&key);
                                     }
                                 }
-                }
+                            }
                         }
                     });
                 }
                 crate::ui_polish::SplitSide::Right => {
-                if self.selected.is_empty() {
-                    crate::ui_polish::empty_detail_state(ui, "Select a blueprint.");
-                    return;
-                }
-                let known = known(&self.selected);
-                let routes = data.blueprints.get(&self.selected);
-                crate::ui_polish::heading(ui, data.blueprint_label(&self.selected));
-                if data.blueprint_is_unused(&self.selected) {
-                    crate::ui_polish::classification_badge(ui, "Unused");
-                }
-                let source_labels = data.source_labels(&self.selected);
-                if !source_labels.is_empty() {
-                    ui.weak(source_labels.join(" \u{2013} "));
-                }
-                ui.colored_label(
-                    if known { ACCENT() } else { GOLD() },
-                    if known {
-                        "Available to Craft"
-                    } else {
-                        "Unlock Plan"
-                    },
-                );
-                if data.categories.contains_key(&self.selected)
-                    && ui
-                        .small_button("Open in Crafting")
-                        .hover_text_once("Show this recipe in Crafting, without changing your plan")
-                        .clicked()
-                {
-                    *action = Some(Action::Crafting(self.selected.clone()));
-                }
-                ui.add_space(crate::ui_polish::SPACE_SM);
-                {
-                    let routes: &[BlueprintRoute] =
-                        routes.map(Vec::as_slice).unwrap_or_default();
-                    let unlock_routes: Vec<&BlueprintRoute> =
-                        routes.iter().filter(|r| !is_pda_listing(r)).collect();
-                    let location_counts: BTreeMap<String, usize> = routes
-                        .iter()
-                        .filter(|r| r.kind == "location")
-                        .fold(BTreeMap::new(), |mut map, r| {
-                            *map.entry(r.name.clone().unwrap_or_default()).or_default() += 1;
-                            map
-                        });
-                    let mut shown_summaries = BTreeSet::new();
-                    for route in &unlock_routes {
-                        if route.kind == "scan" {
-                            let source = route.tech.as_str();
-                            let required = route.count.unwrap_or(1).max(1);
-                            let done = if known {
-                                required
-                            } else {
-                                data.scanned(save, source, &self.selected).min(required)
-                            };
-                            ui.label(format!("Scan {}", data.display_name(source)));
-                            crate::ui_polish::bar_row(
-                                ui,
-                                None,
-                                Some(done as f32 / required as f32),
-                                &format!("{done} of {required} scans"),
-                                crate::ui_polish::BAR_HEIGHT,
-                            );
-                            ui.add_space(crate::ui_polish::SPACE_SM);
-                        } else {
-                            let location_count = location_counts
-                                .get(route.name.as_deref().unwrap_or_default())
-                                .copied()
-                                .unwrap_or(1);
-                            if let Some(summary) = blueprint_method_summary(
-                                data,
-                                save,
-                                known,
-                                route,
-                                location_count,
-                            ) && shown_summaries.insert(summary.clone())
-                            {
-                                ui.label(summary);
-                                ui.add_space(crate::ui_polish::SPACE_XS);
-                            }
-                        }
+                    if self.selected.is_empty() {
+                        crate::ui_polish::empty_detail_state(ui, "Select a blueprint.");
+                        return;
                     }
-                    if unlock_routes.is_empty() {
-                        if data
-                            .sources(&self.selected)
-                            .contains(&BlueprintSource::Default)
-                        {
-                            ui.label(format!(
-                                "Default (PDA) \u{2013} {}",
-                                if known {
-                                    "Unlocked"
-                                } else if save.is_none() {
-                                    "Save Not Loaded"
-                                } else {
-                                    "Not Unlocked"
-                                }
-                            ));
-                            ui.add_space(crate::ui_polish::SPACE_XS);
+                    let known = known(&self.selected);
+                    let routes = data.blueprints.get(&self.selected);
+                    crate::ui_polish::heading(ui, data.blueprint_label(&self.selected));
+                    if data.blueprint_is_unused(&self.selected) {
+                        crate::ui_polish::classification_badge(ui, "Unused");
+                    }
+                    let source_labels = data.source_labels(&self.selected);
+                    if !source_labels.is_empty() {
+                        ui.weak(source_labels.join(" \u{2013} "));
+                    }
+                    ui.colored_label(
+                        if known { ACCENT() } else { GOLD() },
+                        if known {
+                            "Available to Craft"
                         } else {
-                            for route in routes.iter().filter(|r| is_pda_listing(r)) {
-                                if let Some(summary) =
-                                    blueprint_method_summary(data, save, known, route, 1)
-                                    && shown_summaries.insert(summary.clone())
+                            "Unlock Plan"
+                        },
+                    );
+                    if data.categories.contains_key(&self.selected)
+                        && ui
+                            .small_button("Open in Crafting")
+                            .hover_text_once(
+                                "Show this recipe in Crafting, without changing your plan",
+                            )
+                            .clicked()
+                    {
+                        *action = Some(Action::Crafting(self.selected.clone()));
+                    }
+                    ui.add_space(crate::ui_polish::SPACE_SM);
+                    {
+                        let routes: &[BlueprintRoute] =
+                            routes.map(Vec::as_slice).unwrap_or_default();
+                        let unlock_routes: Vec<&BlueprintRoute> =
+                            routes.iter().filter(|r| !is_pda_listing(r)).collect();
+                        let location_counts: BTreeMap<String, usize> = routes
+                            .iter()
+                            .filter(|r| r.kind == "location")
+                            .fold(BTreeMap::new(), |mut map, r| {
+                                *map.entry(r.name.clone().unwrap_or_default()).or_default() += 1;
+                                map
+                            });
+                        let mut shown_summaries = BTreeSet::new();
+                        for route in &unlock_routes {
+                            if route.kind == "scan" {
+                                let source = route.tech.as_str();
+                                let required = route.count.unwrap_or(1).max(1);
+                                let done = if known {
+                                    required
+                                } else {
+                                    data.scanned(save, source, &self.selected).min(required)
+                                };
+                                ui.label(format!("Scan {}", data.display_name(source)));
+                                crate::ui_polish::bar_row(
+                                    ui,
+                                    None,
+                                    Some(done as f32 / required as f32),
+                                    &format!("{done} of {required} scans"),
+                                    crate::ui_polish::BAR_HEIGHT,
+                                );
+                                ui.add_space(crate::ui_polish::SPACE_SM);
+                            } else {
+                                let location_count = location_counts
+                                    .get(route.name.as_deref().unwrap_or_default())
+                                    .copied()
+                                    .unwrap_or(1);
+                                if let Some(summary) = blueprint_method_summary(
+                                    data,
+                                    save,
+                                    known,
+                                    route,
+                                    location_count,
+                                ) && shown_summaries.insert(summary.clone())
                                 {
                                     ui.label(summary);
                                     ui.add_space(crate::ui_polish::SPACE_XS);
                                 }
                             }
                         }
+                        if unlock_routes.is_empty() {
+                            if data
+                                .sources(&self.selected)
+                                .contains(&BlueprintSource::Default)
+                            {
+                                ui.label(format!(
+                                    "Default (PDA) \u{2013} {}",
+                                    if known {
+                                        "Unlocked"
+                                    } else if save.is_none() {
+                                        "Save Not Loaded"
+                                    } else {
+                                        "Not Unlocked"
+                                    }
+                                ));
+                                ui.add_space(crate::ui_polish::SPACE_XS);
+                            } else {
+                                for route in routes.iter().filter(|r| is_pda_listing(r)) {
+                                    if let Some(summary) =
+                                        blueprint_method_summary(data, save, known, route, 1)
+                                        && shown_summaries.insert(summary.clone())
+                                    {
+                                        ui.label(summary);
+                                        ui.add_space(crate::ui_polish::SPACE_XS);
+                                    }
+                                }
+                            }
+                        }
                     }
-                }
-                crate::ui_polish::central_scroll(ui, "blueprint-routes", |ui| {
-                    if options.blueprint_fragments {
-                        self.fragment_list(ui, data, root, action);
-                    }
-                    blueprint_ui(ui, data, save, &self.selected, &mut BTreeSet::new(), action);
-                });
+                    crate::ui_polish::central_scroll(ui, "blueprint-routes", |ui| {
+                        if options.blueprint_fragments {
+                            self.fragment_list(ui, data, root, action);
+                        }
+                        blueprint_ui(ui, data, save, &self.selected, &mut BTreeSet::new(), action);
+                    });
                 }
             }
         });
@@ -2145,7 +2136,10 @@ impl Tools {
         let per_slot_possible = fuels.is_some_and(|fuels| {
             !fuels.is_empty()
                 && fuels.keys().all(|tech| {
-                    let canon = data.fuel_aliases.get(tech).map_or(tech.as_str(), String::as_str);
+                    let canon = data
+                        .fuel_aliases
+                        .get(tech)
+                        .map_or(tech.as_str(), String::as_str);
                     slots(canon).is_some() || slots(tech).is_some()
                 })
         });
@@ -2161,8 +2155,7 @@ impl Tools {
             equipment,
         );
         let auto_fit = {
-            let icon_size =
-                crate::ui_polish::ICON_SLOT * crate::ui_polish::list_entry_scale();
+            let icon_size = crate::ui_polish::ICON_SLOT * crate::ui_polish::list_entry_scale();
             let longest_row = fuels
                 .map(|fuels| {
                     fuels
@@ -2170,10 +2163,7 @@ impl Tools {
                         .map(|(tech, energy)| {
                             crate::ui_polish::text_width(ui, &data.display_name(tech))
                                 + ui.spacing().item_spacing.x
-                                + crate::ui_polish::text_width(
-                                    ui,
-                                    &format!("{energy:.0}"),
-                                )
+                                + crate::ui_polish::text_width(ui, &format!("{energy:.0}"))
                         })
                         .fold(0.0_f32, f32::max)
                 })
@@ -2185,8 +2175,11 @@ impl Tools {
                 + crate::ui_polish::SPACE_LG
                 + crate::ui_polish::SCROLLBAR_INSET
         };
-        crate::ui_polish::resizable_split_panel(ui, "tools-fuel", auto_fit, |ui, side| {
-            match side {
+        crate::ui_polish::resizable_split_panel(
+            ui,
+            "tools-fuel",
+            auto_fit,
+            |ui, side| match side {
                 crate::ui_polish::SplitSide::Left => {
                     crate::ui_polish::search_field(ui, &mut self.fuel_search, "Search fuel…");
                     ui.horizontal_wrapped(|ui| {
@@ -2203,8 +2196,8 @@ impl Tools {
                         for entry in &items {
                             let tech = &entry.tech;
                             let energy = entry.energy;
-                            let icon_size = crate::ui_polish::ICON_SLOT
-                                * crate::ui_polish::list_entry_scale();
+                            let icon_size =
+                                crate::ui_polish::ICON_SLOT * crate::ui_polish::list_entry_scale();
                             let icon_path = data.item_icon(tech);
                             let texture = icon_path.and_then(|path| {
                                 self.icons.get(ui.ctx(), root, path, data.icons_revision)
@@ -2255,120 +2248,120 @@ impl Tools {
                     });
                 }
                 crate::ui_polish::SplitSide::Right => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Power Use");
-                    ui.add(
-                        egui::DragValue::new(&mut self.load)
-                            .range(0.0..=100000.)
-                            .speed(0.05),
-                    );
-                    if ui.button("Use Base Plan").clicked() {
-                        self.load = base_load as f64;
-                    }
-                    ui.label("Hours");
-                    ui.add(
-                        egui::DragValue::new(&mut self.hours)
-                            .range(0.01..=10000.)
-                            .speed(0.1),
-                    );
-                    ui.label("Reactors");
-                    ui.add(egui::DragValue::new(&mut self.reactors).range(1..=10000));
-                });
-                ui.add_space(crate::ui_polish::SPACE_MD);
-                let Some(energy) = fuels.and_then(|f| f.get(&self.fuel)).filter(|v| **v > 0.)
-                else {
-                    crate::ui_polish::empty_detail_state(ui, "Select a fuel.");
-                    return;
-                };
-                crate::ui_polish::heading(ui, data.display_name(&self.fuel));
-                let required = self.load * self.hours * 3600.;
-                let items = fuel_required(self.load, self.hours, *energy).unwrap_or(0.);
-                let supply = items * energy;
-                ui.horizontal_wrapped(|ui| {
-                    crate::ui_polish::metric_card(
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Power Use");
+                        ui.add(
+                            egui::DragValue::new(&mut self.load)
+                                .range(0.0..=100000.)
+                                .speed(0.05),
+                        );
+                        if ui.button("Use Base Plan").clicked() {
+                            self.load = base_load as f64;
+                        }
+                        ui.label("Hours");
+                        ui.add(
+                            egui::DragValue::new(&mut self.hours)
+                                .range(0.01..=10000.)
+                                .speed(0.1),
+                        );
+                        ui.label("Reactors");
+                        ui.add(egui::DragValue::new(&mut self.reactors).range(1..=10000));
+                    });
+                    ui.add_space(crate::ui_polish::SPACE_MD);
+                    let Some(energy) = fuels.and_then(|f| f.get(&self.fuel)).filter(|v| **v > 0.)
+                    else {
+                        crate::ui_polish::empty_detail_state(ui, "Select a fuel.");
+                        return;
+                    };
+                    crate::ui_polish::heading(ui, data.display_name(&self.fuel));
+                    let required = self.load * self.hours * 3600.;
+                    let items = fuel_required(self.load, self.hours, *energy).unwrap_or(0.);
+                    let supply = items * energy;
+                    ui.horizontal_wrapped(|ui| {
+                        crate::ui_polish::metric_card(
+                            ui,
+                            "Fuel needed",
+                            &crate::format::plural(items.round() as i128, "item", "items"),
+                            ACCENT(),
+                        );
+                        crate::ui_polish::metric_card(
+                            ui,
+                            "Energy required",
+                            &crate::format::power(required),
+                            GOLD(),
+                        );
+                        crate::ui_polish::metric_card(
+                            ui,
+                            "Energy remaining",
+                            &crate::format::power((supply - required).max(0.)),
+                            GREEN(),
+                        );
+                    });
+                    ui.add_space(crate::ui_polish::SPACE_MD);
+                    tool_route(
                         ui,
-                        "Fuel needed",
-                        &crate::format::plural(items.round() as i128, "item", "items"),
+                        &[
+                            (
+                                "Fuel".into(),
+                                crate::format::plural(items.round() as i128, "item", "items"),
+                            ),
+                            ("Reactors".into(), self.reactors.to_string()),
+                            ("Base".into(), crate::format::power_rate(self.load)),
+                        ],
                         ACCENT(),
                     );
-                    crate::ui_polish::metric_card(
-                        ui,
-                        "Energy required",
-                        &crate::format::power(required),
-                        GOLD(),
-                    );
-                    crate::ui_polish::metric_card(
-                        ui,
-                        "Energy remaining",
-                        &crate::format::power((supply - required).max(0.)),
-                        GREEN(),
-                    );
-                });
-                ui.add_space(crate::ui_polish::SPACE_MD);
-                tool_route(
-                    ui,
-                    &[
-                        (
-                            "Fuel".into(),
-                            crate::format::plural(items.round() as i128, "item", "items"),
-                        ),
-                        ("Reactors".into(), self.reactors.to_string()),
-                        ("Base".into(), crate::format::power_rate(self.load)),
-                    ],
-                    ACCENT(),
-                );
-                ui.add_space(crate::ui_polish::SPACE_SM);
-                crate::ui_polish::stat_grid(ui, "fuel-statistics", |ui| {
-                    for (name, value) in [
-                        ("Energy per Item", crate::format::power(*energy)),
-                        (
-                            "Duration",
-                            crate::format::duration_seconds(self.hours * 3600.),
-                        ),
-                        (
-                            "One item lasts",
-                            if self.load > 0. {
-                                crate::format::duration_seconds(energy / self.load)
+                    ui.add_space(crate::ui_polish::SPACE_SM);
+                    crate::ui_polish::stat_grid(ui, "fuel-statistics", |ui| {
+                        for (name, value) in [
+                            ("Energy per Item", crate::format::power(*energy)),
+                            (
+                                "Duration",
+                                crate::format::duration_seconds(self.hours * 3600.),
+                            ),
+                            (
+                                "One item lasts",
+                                if self.load > 0. {
+                                    crate::format::duration_seconds(energy / self.load)
+                                } else {
+                                    "No demand".into()
+                                },
+                            ),
+                        ] {
+                            ui.weak(name);
+                            ui.label(value);
+                            ui.end_row();
+                        }
+                    });
+                    if let Some(Some(rate)) = data.reactor_rates.get(&self.fuel_kind) {
+                        let max = rate * self.reactors as f64;
+                        ui.add_space(crate::ui_polish::SPACE_MD);
+                        ui.colored_label(
+                            if self.load > max { RED() } else { GREEN() },
+                            format!("Generation capacity: {}", crate::format::power_rate(max)),
+                        );
+                        crate::ui_polish::bar_row_fill(
+                            ui,
+                            None,
+                            Some(if max > 0. {
+                                (self.load / max).clamp(0., 1.) as f32
                             } else {
-                                "No demand".into()
-                            },
-                        ),
-                    ] {
-                        ui.weak(name);
-                        ui.label(value);
-                        ui.end_row();
+                                1.
+                            }),
+                            &format!(
+                                "{:.0}% load",
+                                if max > 0. { self.load / max * 100. } else { 0. }
+                            ),
+                            crate::ui_polish::BAR_HEIGHT,
+                            Some(if self.load > max { RED() } else { GREEN() }),
+                        );
+                        if self.load > max {
+                            ui.colored_label(RED(), "Add reactors or reduce power use");
+                        }
                     }
-                });
-                if let Some(Some(rate)) = data.reactor_rates.get(&self.fuel_kind) {
-                    let max = rate * self.reactors as f64;
-                    ui.add_space(crate::ui_polish::SPACE_MD);
-                    ui.colored_label(
-                        if self.load > max { RED() } else { GREEN() },
-                        format!("Generation capacity: {}", crate::format::power_rate(max)),
-                    );
-                    crate::ui_polish::bar_row_fill(
-                        ui,
-                        None,
-                        Some(if max > 0. {
-                            (self.load / max).clamp(0., 1.) as f32
-                        } else {
-                            1.
-                        }),
-                        &format!(
-                            "{:.0}% load",
-                            if max > 0. { self.load / max * 100. } else { 0. }
-                        ),
-                        crate::ui_polish::BAR_HEIGHT,
-                        Some(if self.load > max { RED() } else { GREEN() }),
-                    );
-                    if self.load > max {
-                        ui.colored_label(RED(), "Add reactors or reduce power use");
-                    }
+                    ui.add_space(crate::ui_polish::SPACE_SM);
                 }
-                ui.add_space(crate::ui_polish::SPACE_SM);
-                }
-            }
-        });
+            },
+        );
     }
 
     fn thermal(&mut self, ui: &mut egui::Ui, data: &Data) {
@@ -2933,8 +2926,10 @@ impl Tools {
             !fuels.is_empty()
                 && (equipment_slots.is_some()
                     || fuels.keys().all(|tech| {
-                        let canon =
-                            data.fuel_aliases.get(tech).map_or(tech.as_str(), String::as_str);
+                        let canon = data
+                            .fuel_aliases
+                            .get(tech)
+                            .map_or(tech.as_str(), String::as_str);
                         fuel_slots(canon).is_some() || fuel_slots(tech).is_some()
                     }))
         });
@@ -3283,84 +3278,81 @@ impl Tools {
 
             crate::ui_polish::card(ui, |ui| {
                 crate::ui_polish::heading(ui, "Night Survival");
-                match (&simulation, night, storage_total) {
-                    (Some(result), Some(night_seconds), Some(capacity)) => {
-                        let survives_night = result
-                            .first_empty
-                            .is_none_or(|empty| empty as f64 >= night_seconds);
-                        let lowest = result.stored.iter().copied().fold(f32::INFINITY, f32::min);
-                        let sunrise_index = ((night_seconds / day_seconds.unwrap_or(1.) * 240.)
-                            .round() as usize)
-                            .min(result.stored.len().saturating_sub(1));
-                        let wasted = (result.generated
-                            - (result.used - result.unmet)
-                            - (result.stored.last().copied().unwrap_or(0.) - result.stored[0]))
-                            .max(0.);
-                        ui.horizontal_wrapped(|ui| {
-                            crate::ui_polish::metric_card(
-                                ui,
-                                "Survives Night",
-                                if survives_night { "Yes" } else { "No" },
-                                if survives_night { GREEN() } else { RED() },
-                            );
-                            crate::ui_polish::metric_card(
-                                ui,
-                                "Time to Empty",
-                                &result
-                                    .first_empty
-                                    .map(|seconds| crate::format::duration_seconds(seconds as f64))
-                                    .unwrap_or_else(|| "–".into()),
-                                if result.first_empty.is_some() {
-                                    RED()
-                                } else {
-                                    GREEN()
-                                },
-                            );
-                            crate::ui_polish::metric_card(
-                                ui,
-                                "Night Length",
-                                &crate::format::duration_seconds(night_seconds),
-                                GOLD(),
-                            );
-                        });
-                        let rows: Vec<(String, String)> = vec![
-                            (
-                                "Stored at Sunset".into(),
-                                format!(
-                                    "{} of {}",
-                                    crate::format::power(result.stored[0] as f64),
-                                    crate::format::power(capacity)
-                                ),
+                if let (Some(result), Some(night_seconds), Some(capacity)) =
+                    (&simulation, night, storage_total)
+                {
+                    let survives_night = result
+                        .first_empty
+                        .is_none_or(|empty| empty as f64 >= night_seconds);
+                    let lowest = result.stored.iter().copied().fold(f32::INFINITY, f32::min);
+                    let sunrise_index = ((night_seconds / day_seconds.unwrap_or(1.) * 240.).round()
+                        as usize)
+                        .min(result.stored.len().saturating_sub(1));
+                    let wasted = (result.generated
+                        - (result.used - result.unmet)
+                        - (result.stored.last().copied().unwrap_or(0.) - result.stored[0]))
+                        .max(0.);
+                    ui.horizontal_wrapped(|ui| {
+                        crate::ui_polish::metric_card(
+                            ui,
+                            "Survives Night",
+                            if survives_night { "Yes" } else { "No" },
+                            if survives_night { GREEN() } else { RED() },
+                        );
+                        crate::ui_polish::metric_card(
+                            ui,
+                            "Time to Empty",
+                            &result
+                                .first_empty
+                                .map(|seconds| crate::format::duration_seconds(seconds as f64))
+                                .unwrap_or_else(|| "–".into()),
+                            if result.first_empty.is_some() {
+                                RED()
+                            } else {
+                                GREEN()
+                            },
+                        );
+                        crate::ui_polish::metric_card(
+                            ui,
+                            "Night Length",
+                            &crate::format::duration_seconds(night_seconds),
+                            GOLD(),
+                        );
+                    });
+                    let rows: Vec<(String, String)> = vec![
+                        (
+                            "Stored at Sunset".into(),
+                            format!(
+                                "{} of {}",
+                                crate::format::power(result.stored[0] as f64),
+                                crate::format::power(capacity)
                             ),
-                            (
-                                "Stored at Sunrise".into(),
-                                crate::format::power(result.stored[sunrise_index] as f64),
-                            ),
-                            ("Lowest Stored".into(), crate::format::power(lowest as f64)),
-                            (
-                                "Stored at Day End".into(),
-                                crate::format::power(
-                                    result.stored.last().copied().unwrap_or(0.) as f64
-                                ),
-                            ),
-                            (
-                                "Unmet Energy".into(),
-                                crate::format::power(result.unmet as f64),
-                            ),
-                            (
-                                "Wasted at Storage Cap".into(),
-                                crate::format::power(wasted as f64),
-                            ),
-                        ];
-                        crate::ui_polish::stat_grid(ui, "planner-night", |ui| {
-                            for (name, value) in &rows {
-                                ui.weak(name);
-                                ui.label(value);
-                                ui.end_row();
-                            }
-                        });
-                    }
-                    _ => {}
+                        ),
+                        (
+                            "Stored at Sunrise".into(),
+                            crate::format::power(result.stored[sunrise_index] as f64),
+                        ),
+                        ("Lowest Stored".into(), crate::format::power(lowest as f64)),
+                        (
+                            "Stored at Day End".into(),
+                            crate::format::power(result.stored.last().copied().unwrap_or(0.) as f64),
+                        ),
+                        (
+                            "Unmet Energy".into(),
+                            crate::format::power(result.unmet as f64),
+                        ),
+                        (
+                            "Wasted at Storage Cap".into(),
+                            crate::format::power(wasted as f64),
+                        ),
+                    ];
+                    crate::ui_polish::stat_grid(ui, "planner-night", |ui| {
+                        for (name, value) in &rows {
+                            ui.weak(name);
+                            ui.label(value);
+                            ui.end_row();
+                        }
+                    });
                 }
             });
 
@@ -3376,7 +3368,7 @@ impl Tools {
                         {
                             self.planner_fuel.clear();
                             self.planner_renewable = false;
-                }
+                        }
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
@@ -3780,7 +3772,7 @@ fn blueprint_ui(
             for route in &listings {
                 blueprint_route_card(ui, data, save, tech, route, &location_counts, seen, action);
                 ui.add_space(crate::ui_polish::SPACE_XS);
-                }
+            }
         }
     });
     seen.remove(tech);
@@ -5314,13 +5306,15 @@ mod tests {
     }
     #[test]
     fn fuel_entries_dedupe_aliases_hide_unused_and_rank() {
-        let mut data = Data::default();
-        data.names = BTreeMap::from([
-            ("Egg".into(), "Creature egg".into()),
-            ("EggUndiscovered".into(), "Creature egg".into()),
-            ("BiomeEgg".into(), "Biome egg".into()),
-            ("Fish".into(), "Fish".into()),
-        ]);
+        let mut data = Data {
+            names: BTreeMap::from([
+                ("Egg".into(), "Creature egg".into()),
+                ("EggUndiscovered".into(), "Creature egg".into()),
+                ("BiomeEgg".into(), "Biome egg".into()),
+                ("Fish".into(), "Fish".into()),
+            ]),
+            ..Data::default()
+        };
         data.fuels = BTreeMap::from([(
             "bioreactor".into(),
             BTreeMap::from([
@@ -5335,8 +5329,7 @@ mod tests {
             ("BiomeEgg".into(), [1, 1]),
             ("Fish".into(), [1, 1]),
         ]);
-        data.fuel_aliases =
-            BTreeMap::from([("EggUndiscovered".into(), "Egg".into())]);
+        data.fuel_aliases = BTreeMap::from([("EggUndiscovered".into(), "Egg".into())]);
         let evidence =
             crate::reachability::Evidence::complete_for_test(&[], &[], &["Egg", "Fish"], &[]);
         let hidden = fuel_entries(&data, "bioreactor", &evidence, false, "", "", true, false);
@@ -5344,7 +5337,16 @@ mod tests {
             hidden.iter().map(|e| e.tech.as_str()).collect::<Vec<_>>(),
             ["Fish", "Egg"]
         );
-        let shown = fuel_entries(&data, "bioreactor", &evidence, true, "", "egg", false, false);
+        let shown = fuel_entries(
+            &data,
+            "bioreactor",
+            &evidence,
+            true,
+            "",
+            "egg",
+            false,
+            false,
+        );
         assert_eq!(
             shown.iter().map(|e| e.tech.as_str()).collect::<Vec<_>>(),
             ["BiomeEgg", "Egg"]

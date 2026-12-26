@@ -69,5 +69,12 @@ class ExclusiveLockTests(unittest.TestCase):
             # cancellation is never blocked by its predecessor.
             with exclusive_lock(lock):
                 pass
+    def test_held_lock_file_can_be_deleted(self):
+        # Windows cleanup must not meet WinError 32 from a held lock.
+        with tempfile.TemporaryDirectory() as d:
+            lock = Path(d)/"work.lock"
+            with exclusive_lock(lock):
+                lock.unlink()
+                self.assertFalse(lock.exists())
 if __name__ == "__main__":
     unittest.main()

@@ -666,7 +666,9 @@ impl Dashboard {
             }
             let add = ui.add_enabled(self.sites.len() < 4, egui::Button::new("Add Coordinates"));
             if self.sites.len() >= 4 {
-                add.disabled_hover_text_once("Four sites is the comparison limit. Remove one first.");
+                add.disabled_hover_text_once(
+                    "Four sites is the comparison limit. Remove one first.",
+                );
             } else if add.clicked() {
                 self.add_site([0., -100., 0.]);
                 changed = true

@@ -53,9 +53,8 @@ struct CommandFile {
 /// separate repo file. Assumed descriptions carry an "Assumed: "
 /// prefix in the file itself, so uncertainty is visible in the UI.
 fn command_description(name: &str) -> Option<&'static str> {
-    static DESCRIPTIONS: std::sync::OnceLock<
-        std::collections::BTreeMap<String, String>,
-    > = std::sync::OnceLock::new();
+    static DESCRIPTIONS: std::sync::OnceLock<std::collections::BTreeMap<String, String>> =
+        std::sync::OnceLock::new();
     let descriptions = DESCRIPTIONS.get_or_init(|| {
         serde_json::from_str(include_str!("../../docs/command-descriptions.json"))
             .unwrap_or_default()
@@ -86,11 +85,7 @@ fn range_label(range: (Option<f64>, Option<f64>)) -> String {
 /// Returns the shown values and the total matching count, so a
 /// large domain (TechType, BiomeType) never paints hundreds of
 /// rows or overflows horizontally.
-fn filtered_values<'a>(
-    values: &'a [String],
-    query: &str,
-    cap: usize,
-) -> (Vec<&'a String>, usize) {
+fn filtered_values<'a>(values: &'a [String], query: &str, cap: usize) -> (Vec<&'a String>, usize) {
     let query = query.trim().to_lowercase();
     let matching: Vec<&String> = values
         .iter()
@@ -277,125 +272,122 @@ impl Dashboard {
                             .clicked()
                             {
                                 self.selected = command.name.clone();
-                }
+                            }
                         }
                     });
                 }
                 crate::ui_polish::SplitSide::Right => {
-                crate::ui_polish::central_scroll(ui, "commands-detail", |ui| {
-                    let Some(command) = self
-                        .commands
-                        .iter()
-                        .find(|command| command.name == self.selected)
-                        .cloned()
-                    else {
-                        ui.weak("No matching commands.");
-                        return;
-                    };
-                    crate::ui_polish::heading(ui, &command.name);
-                    if let Some(description) = command_description(&command.name) {
-                        ui.label(description);
-                    }
-                    card(ui, |ui| {
-                        ui.label(RichText::new(&command.usage).color(ACCENT()));
-                        if ui.button("Copy").clicked() {
-                            ui.ctx().copy_text(command.usage.clone());
+                    crate::ui_polish::central_scroll(ui, "commands-detail", |ui| {
+                        let Some(command) = self
+                            .commands
+                            .iter()
+                            .find(|command| command.name == self.selected)
+                            .cloned()
+                        else {
+                            ui.weak("No matching commands.");
+                            return;
+                        };
+                        crate::ui_polish::heading(ui, &command.name);
+                        if let Some(description) = command_description(&command.name) {
+                            ui.label(description);
                         }
-                        if let Some(reason) = &command.unavailable {
-                            badge(
-                                ui,
-                                match reason.as_str() {
-                                    "not-registered" => "Not Registered",
-                                    "no-handler" => "No Handler",
-                                    _ => "Unavailable",
-                                },
-                                GOLD(),
-                            );
-                        }
-                    });
-                    if command.parameters.is_empty() {
-                        ui.weak("No parameters.");
-                    } else {
-                        crate::ui_polish::collapsing_header(
-                            ui,
-                            &format!("Parameters ({})", command.parameters.len()),
-                        )
-                        .id_salt("commands-parameters")
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            for (index, parameter) in command.parameters.iter().enumerate() {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(&parameter.name);
-                                    badge(ui, &parameter.kind, ACCENT());
-                                    if parameter.optional {
-                                        badge(ui, "Optional", GOLD());
-                                    }
-                                    if let Some(range) = parameter.range {
-                                        let label = range_label(range);
-                                        if !label.is_empty() {
-                                            badge(ui, &label, ACCENT());
-                                        }
-                                    }
-                                });
-                                if !parameter.values.is_empty() {
-                                    // Allowed values are a vertical
-                                    // collapsible list under the
-                                    // parameter, never a horizontal
-                                    // badge row: large domains such
-                                    // as TechType or BiomeType would
-                                    // overflow the panel.
-                                    let key = format!("{}:{index}", command.name);
-                                    crate::ui_polish::collapsing_header(
-                                        ui,
-                                        &format!("Values ({})", parameter.values.len()),
-                                    )
-                                    .id_salt(("commands-values", &key))
-                                    .show(ui, |ui| {
-                                        let search = self
-                                            .commands_value_search
-                                            .entry(key.clone())
-                                            .or_default();
-                                        if parameter.values.len() > 24 {
-                                            crate::ui_polish::search_field_secondary(
-                                                ui,
-                                                search,
-                                                "Search values…",
-                                            );
-                                        }
-                                        let (shown, total) =
-                                            filtered_values(&parameter.values, search, 200);
-                                        for value in &shown {
-                                            if ui
-                                                .selectable_label(false, value.as_str())
-                                                .clicked()
-                                            {
-                                                ui.ctx().copy_text((*value).clone());
-                                            }
-                                        }
-                                        if total > shown.len() {
-                                            ui.weak(format!(
-                                                "+{} more",
-                                                total - shown.len()
-                                            ));
-                                        }
-                                        if total == 0 {
-                                            ui.weak("No matching values.");
-                                        }
-                                    });
-                                }
+                        card(ui, |ui| {
+                            ui.label(RichText::new(&command.usage).color(ACCENT()));
+                            if ui.button("Copy").clicked() {
+                                ui.ctx().copy_text(command.usage.clone());
+                            }
+                            if let Some(reason) = &command.unavailable {
+                                badge(
+                                    ui,
+                                    match reason.as_str() {
+                                        "not-registered" => "Not Registered",
+                                        "no-handler" => "No Handler",
+                                        _ => "Unavailable",
+                                    },
+                                    GOLD(),
+                                );
                             }
                         });
-                    }
-                    if !command.sources.is_empty() {
-                        crate::ui_polish::collapsing_header(ui, "Source")
-                            .id_salt("commands-source")
+                        if command.parameters.is_empty() {
+                            ui.weak("No parameters.");
+                        } else {
+                            crate::ui_polish::collapsing_header(
+                                ui,
+                                &format!("Parameters ({})", command.parameters.len()),
+                            )
+                            .id_salt("commands-parameters")
+                            .default_open(true)
                             .show(ui, |ui| {
-                                for source in &command.sources {
-                                    ui.weak(source);
+                                for (index, parameter) in command.parameters.iter().enumerate() {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(&parameter.name);
+                                        badge(ui, &parameter.kind, ACCENT());
+                                        if parameter.optional {
+                                            badge(ui, "Optional", GOLD());
+                                        }
+                                        if let Some(range) = parameter.range {
+                                            let label = range_label(range);
+                                            if !label.is_empty() {
+                                                badge(ui, &label, ACCENT());
+                                            }
+                                        }
+                                    });
+                                    if !parameter.values.is_empty() {
+                                        // Allowed values are a vertical
+                                        // collapsible list under the
+                                        // parameter, never a horizontal
+                                        // badge row: large domains such
+                                        // as TechType or BiomeType would
+                                        // overflow the panel.
+                                        let key = format!("{}:{index}", command.name);
+                                        crate::ui_polish::collapsing_header(
+                                            ui,
+                                            &format!("Values ({})", parameter.values.len()),
+                                        )
+                                        .id_salt(("commands-values", &key))
+                                        .show(ui, |ui| {
+                                            let search = self
+                                                .commands_value_search
+                                                .entry(key.clone())
+                                                .or_default();
+                                            if parameter.values.len() > 24 {
+                                                crate::ui_polish::search_field_secondary(
+                                                    ui,
+                                                    search,
+                                                    "Search values…",
+                                                );
+                                            }
+                                            let (shown, total) =
+                                                filtered_values(&parameter.values, search, 200);
+                                            for value in &shown {
+                                                if ui
+                                                    .selectable_label(false, value.as_str())
+                                                    .clicked()
+                                                {
+                                                    ui.ctx().copy_text((*value).clone());
+                                                }
+                                            }
+                                            if total > shown.len() {
+                                                ui.weak(format!("+{} more", total - shown.len()));
+                                            }
+                                            if total == 0 {
+                                                ui.weak("No matching values.");
+                                            }
+                                        });
+                                    }
                                 }
                             });
-                    }
-                });
+                        }
+                        if !command.sources.is_empty() {
+                            crate::ui_polish::collapsing_header(ui, "Source")
+                                .id_salt("commands-source")
+                                .show(ui, |ui| {
+                                    for source in &command.sources {
+                                        ui.weak(source);
+                                    }
+                                });
+                        }
+                    });
                 }
             }
         });
@@ -445,8 +437,7 @@ mod tests {
     #[test]
     fn command_descriptions_cover_all_commands() {
         let descriptions: std::collections::BTreeMap<String, String> =
-            serde_json::from_str(include_str!("../../docs/command-descriptions.json"))
-                .unwrap();
+            serde_json::from_str(include_str!("../../docs/command-descriptions.json")).unwrap();
         assert_eq!(descriptions.len(), 248);
         assert!(descriptions.values().all(|value| !value.trim().is_empty()));
         assert!(command_description("biome").is_some());
@@ -455,10 +446,8 @@ mod tests {
 
     #[test]
     fn commands_reload_when_reimport_replaces_the_file() {
-        let root = std::env::temp_dir().join(format!(
-            "atlas-commands-reload-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("atlas-commands-reload-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let old = br#"{"schema_version":1,"commands":[{"name":"give","usage":"give <TechType: TechType>","parameters":[{"name":"TechType","type":"TechType","optional":false}],"sources":[]}],"failures":[]}"#;

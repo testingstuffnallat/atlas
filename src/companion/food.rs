@@ -2,8 +2,8 @@ fn food_label(food: &crate::companion_data::Food) -> String {
     crate::identifiers::tech_label(&food.name, &food.tech)
 }
 use super::*;
-use crate::ui_polish::HoverTextOnce as _;
 use crate::companion_model::nutrition;
+use crate::ui_polish::HoverTextOnce as _;
 impl Dashboard {
     pub(super) fn food_ui(
         &mut self,
@@ -248,7 +248,7 @@ impl Dashboard {
                         ui.spacing().interact_size.y,
                     ) * crate::ui_polish::list_entry_scale();
                     let list_width = ui.available_width();
-                                let text_width = (list_width
+                    let text_width = (list_width
                         - crate::ui_polish::COLLAPSING_INDENT
                         - crate::ui_polish::SCROLLBAR_INSET
                         - CARD_MARGIN * 2.0
@@ -296,7 +296,8 @@ impl Dashboard {
                                 // Entry scale already applies to the baseline
                                 // row_height; scaling the wrapped content too
                                 // made multi-line cards several lines too tall.
-                                row_height.max(name_height + gap.y + second_height + CARD_MARGIN * 2.0)
+                                row_height
+                                    .max(name_height + gap.y + second_height + CARD_MARGIN * 2.0)
                             }
                         })
                         .collect();
@@ -342,10 +343,10 @@ impl Dashboard {
                                     (group, &food.tech),
                                     row_heights[i],
                                     |ui| {
-                                      // Rows indent by the group header's
-                                      // triangle slot, like every other
-                                      // collapsing list.
-                                      ui.horizontal_top(|ui| {
+                                        // Rows indent by the group header's
+                                        // triangle slot, like every other
+                                        // collapsing list.
+                                        ui.horizontal_top(|ui| {
                                         ui.add_space(crate::ui_polish::COLLAPSING_INDENT);
                                         ui.spacing_mut().item_spacing.x = 0.0;
                                         ui.vertical(|ui| {
@@ -525,180 +526,191 @@ impl Dashboard {
                     );
                 }
                 crate::ui_polish::SplitSide::Right => {
-                crate::ui_polish::central_scroll(ui, "food-plan-detail", |ui| {
-                    let selected = data.guide.foods.iter().find(|f| f.tech == self.selected);
-                    if let Some(food) = selected {
-                        card(ui, |ui| {
-                            ui.strong(food_label(food));
-                            crate::ui_polish::stat_grid(ui, "food-statistics", |ui| {
-                                for (label, value) in [
-                                    ("Fresh Food", amount(food.food, "")),
-                                    ("Fresh Water", amount(food.water, "")),
-                                    (
-                                        "Charges",
-                                        match (
-                                            crate::companion_model::item_uses(food.charges),
-                                            crate::companion_model::item_uses(food.max_charges),
-                                        ) {
-                                            (Some(uses), Some(max)) if max != uses => {
-                                                format!("{uses} of {max}")
+                    crate::ui_polish::central_scroll(ui, "food-plan-detail", |ui| {
+                        let selected = data.guide.foods.iter().find(|f| f.tech == self.selected);
+                        if let Some(food) = selected {
+                            card(ui, |ui| {
+                                ui.strong(food_label(food));
+                                crate::ui_polish::stat_grid(ui, "food-statistics", |ui| {
+                                    for (label, value) in [
+                                        ("Fresh Food", amount(food.food, "")),
+                                        ("Fresh Water", amount(food.water, "")),
+                                        (
+                                            "Charges",
+                                            match (
+                                                crate::companion_model::item_uses(food.charges),
+                                                crate::companion_model::item_uses(food.max_charges),
+                                            ) {
+                                                (Some(uses), Some(max)) if max != uses => {
+                                                    format!("{uses} of {max}")
+                                                }
+                                                (Some(uses), _) => uses.to_string(),
+                                                _ => "–".into(),
+                                            },
+                                        ),
+                                        ("Health", amount(food.health_value, "")),
+                                        ("Cold", amount(food.cold_meter_value, "")),
+                                        (
+                                            "Growth Time",
+                                            crate::format::duration_optional(food.growth_seconds),
+                                        ),
+                                        (
+                                            "Fruit Interval",
+                                            crate::format::duration_optional(food.fruit_interval),
+                                        ),
+                                        (
+                                            "Fruit Capacity",
+                                            food.fruit_capacity
+                                                .map(|n| n.to_string())
+                                                .unwrap_or_else(|| "Unknown".into()),
+                                        ),
+                                        (
+                                            "Items per harvest",
+                                            food.harvest_count
+                                                .map(|v| v.to_string())
+                                                .unwrap_or_else(|| "–".into()),
+                                        ),
+                                        (
+                                            "Spoilage",
+                                            if food.decomposes == Some(false) {
+                                                "Does not spoil".into()
+                                            } else if food.decomposes == Some(true) {
+                                                amount(food.decay_rate.map(|v| v * 60.), " / min")
+                                            } else {
+                                                "–".into()
+                                            },
+                                        ),
+                                        (
+                                            "Habitat",
+                                            match (food.land, food.water_crop) {
+                                                (Some(true), Some(true)) => "Land & underwater",
+                                                (Some(true), _) => "Land",
+                                                (_, Some(true)) => "Underwater",
+                                                _ => "Unknown",
                                             }
-                                            (Some(uses), _) => uses.to_string(),
-                                            _ => "–".into(),
-                                        },
-                                    ),
-                                    ("Health", amount(food.health_value, "")),
-                                    ("Cold", amount(food.cold_meter_value, "")),
-                                    ("Growth Time", crate::format::duration_optional(food.growth_seconds)),
-                                    ("Fruit Interval", crate::format::duration_optional(food.fruit_interval)),
-                                    (
-                                        "Fruit Capacity",
-                                        food.fruit_capacity
-                                            .map(|n| n.to_string())
-                                            .unwrap_or_else(|| "Unknown".into()),
-                                    ),
-                                    (
-                                        "Items per harvest",
-                                        food.harvest_count
-                                            .map(|v| v.to_string())
-                                            .unwrap_or_else(|| "–".into()),
-                                    ),
-                                    (
-                                        "Spoilage",
-                                        if food.decomposes == Some(false) {
-                                            "Does not spoil".into()
-                                        } else if food.decomposes == Some(true) {
-                                            amount(food.decay_rate.map(|v| v * 60.), " / min")
-                                        } else {
-                                            "–".into()
-                                        },
-                                    ),
-                                    (
-                                        "Habitat",
-                                        match (food.land, food.water_crop) {
-                                            (Some(true), Some(true)) => "Land & underwater",
-                                            (Some(true), _) => "Land",
-                                            (_, Some(true)) => "Underwater",
-                                            _ => "Unknown",
-                                        }
-                                        .into(),
-                                    ),
-                                    ("Stomach volume", amount(food.stomach_volume, "")),
-                                ] {
-                                    let crop = food.land.is_some()
-                                        || food.water_crop.is_some()
-                                        || food.growth_seconds.is_some();
-                                    if matches!(
-                                        label,
-                                        "Growth Time"
-                                            | "Fruit Interval"
-                                            | "Fruit Capacity"
-                                            | "Habitat"
-                                    ) && !crop
-                                    {
-                                        continue;
-                                    }
-                                    if label == "Stomach volume" {
-                                        continue;
-                                    }
-                                    // Imported extras only appear when
-                                    // known; unknown stays off the card
-                                    // instead of reading as zero.
-                                    if (label == "Charges"
-                                        && crate::companion_model::item_uses(food.charges)
-                                            .is_none())
-                                        || (label == "Health"
-                                            && food.health_value.is_none_or(|v| v == 0.))
-                                        || (label == "Cold"
-                                            && food.cold_meter_value.is_none_or(|v| v == 0.))
-                                    {
-                                        continue;
-                                    }
-                                    ui.weak(label);
-                                    ui.label(value);
-                                    ui.end_row();
-                                }
-                            });
-                            crate::ui_polish::collapsing_header(ui, "More Statistics").show(ui, |ui| {
-                                if let Some(v) = food.stomach_volume {
-                                    ui.label(format!("Stomach volume: {v:.1}"));
-                                }
-                                if let Some(remove) = food.remove_on_use {
-                                    ui.label(if remove {
-                                        "Removed on use"
-                                    } else {
-                                        "Kept after use"
-                                    });
-                                }
-                                if food.growth_variants.len() > 1 {
-                                    ui.label(format!(
-                                        "Growth variants: {}",
-                                        food.growth_variants
-                                            .iter()
-                                            .map(|v| crate::format::duration_optional(Some(*v)))
-                                            .collect::<Vec<_>>()
-                                            .join(", ")
-                                    ));
-                                }
-                            });
-                            if self.food_mode == 0 && food.decomposes.is_none() {
-                                ui.weak("Spoilage Unknown");
-                            }
-                            if self.food_mode == 0 && food.decomposes == Some(true) {
-                                ui.add_space(crate::ui_polish::SPACE_SM);
-                                ui.strong("During the trip");
-                                crate::ui_polish::stat_grid_columns(
-                                    ui,
-                                    "food-spoilage-timeline",
-                                    3,
-                                    |ui| {
-                                        ui.weak("");
-                                        ui.weak("Departure");
-                                        ui.weak("Arrival");
-                                        ui.end_row();
-                                        for (label, fresh) in
-                                            [("Food", food.food), ("Water", food.water)]
+                                            .into(),
+                                        ),
+                                        ("Stomach volume", amount(food.stomach_volume, "")),
+                                    ] {
+                                        let crop = food.land.is_some()
+                                            || food.water_crop.is_some()
+                                            || food.growth_seconds.is_some();
+                                        if matches!(
+                                            label,
+                                            "Growth Time"
+                                                | "Fruit Interval"
+                                                | "Fruit Capacity"
+                                                | "Habitat"
+                                        ) && !crop
                                         {
-                                            ui.label(label);
-                                            for seconds in [
-                                                self.age * 60.,
-                                                self.age * 60. + self.farm.hours * 3600.,
-                                            ] {
-                                                let value = nutrition(
-                                                    fresh,
-                                                    food.decay_rate,
-                                                    true,
-                                                    seconds,
-                                                    data.guide.survival.decay_floor,
-                                                );
-                                                ui.colored_label(
-                                                    if value.is_some_and(|v| v < 0.) {
-                                                        RED()
-                                                    } else {
-                                                        ACCENT()
-                                                    },
-                                                    amount(value, ""),
-                                                );
-                                            }
-                                            ui.end_row();
+                                            continue;
+                                        }
+                                        if label == "Stomach volume" {
+                                            continue;
+                                        }
+                                        // Imported extras only appear when
+                                        // known; unknown stays off the card
+                                        // instead of reading as zero.
+                                        if (label == "Charges"
+                                            && crate::companion_model::item_uses(food.charges)
+                                                .is_none())
+                                            || (label == "Health"
+                                                && food.health_value.is_none_or(|v| v == 0.))
+                                            || (label == "Cold"
+                                                && food.cold_meter_value.is_none_or(|v| v == 0.))
+                                        {
+                                            continue;
+                                        }
+                                        ui.weak(label);
+                                        ui.label(value);
+                                        ui.end_row();
+                                    }
+                                });
+                                crate::ui_polish::collapsing_header(ui, "More Statistics").show(
+                                    ui,
+                                    |ui| {
+                                        if let Some(v) = food.stomach_volume {
+                                            ui.label(format!("Stomach volume: {v:.1}"));
+                                        }
+                                        if let Some(remove) = food.remove_on_use {
+                                            ui.label(if remove {
+                                                "Removed on use"
+                                            } else {
+                                                "Kept after use"
+                                            });
+                                        }
+                                        if food.growth_variants.len() > 1 {
+                                            ui.label(format!(
+                                                "Growth variants: {}",
+                                                food.growth_variants
+                                                    .iter()
+                                                    .map(|v| crate::format::duration_optional(
+                                                        Some(*v)
+                                                    ))
+                                                    .collect::<Vec<_>>()
+                                                    .join(", ")
+                                            ));
                                         }
                                     },
                                 );
-                            }
-                            if ui.small_button("Find on Map").clicked() {
-                                *action = Some(Action::Map {
-                                    tech: Some(map_tech(food).to_owned()),
-                                    position: None,
-                                })
-                            }
-                        });
-                    }
-                    if self.food_mode == 0 {
-                        self.meal_summary(ui, data, save)
-                    } else {
-                        self.garden_summary(ui, data)
-                    }
-                });
+                                if self.food_mode == 0 && food.decomposes.is_none() {
+                                    ui.weak("Spoilage Unknown");
+                                }
+                                if self.food_mode == 0 && food.decomposes == Some(true) {
+                                    ui.add_space(crate::ui_polish::SPACE_SM);
+                                    ui.strong("During the trip");
+                                    crate::ui_polish::stat_grid_columns(
+                                        ui,
+                                        "food-spoilage-timeline",
+                                        3,
+                                        |ui| {
+                                            ui.weak("");
+                                            ui.weak("Departure");
+                                            ui.weak("Arrival");
+                                            ui.end_row();
+                                            for (label, fresh) in
+                                                [("Food", food.food), ("Water", food.water)]
+                                            {
+                                                ui.label(label);
+                                                for seconds in [
+                                                    self.age * 60.,
+                                                    self.age * 60. + self.farm.hours * 3600.,
+                                                ] {
+                                                    let value = nutrition(
+                                                        fresh,
+                                                        food.decay_rate,
+                                                        true,
+                                                        seconds,
+                                                        data.guide.survival.decay_floor,
+                                                    );
+                                                    ui.colored_label(
+                                                        if value.is_some_and(|v| v < 0.) {
+                                                            RED()
+                                                        } else {
+                                                            ACCENT()
+                                                        },
+                                                        amount(value, ""),
+                                                    );
+                                                }
+                                                ui.end_row();
+                                            }
+                                        },
+                                    );
+                                }
+                                if ui.small_button("Find on Map").clicked() {
+                                    *action = Some(Action::Map {
+                                        tech: Some(map_tech(food).to_owned()),
+                                        position: None,
+                                    })
+                                }
+                            });
+                        }
+                        if self.food_mode == 0 {
+                            self.meal_summary(ui, data, save)
+                        } else {
+                            self.garden_summary(ui, data)
+                        }
+                    });
                 }
             }
         });
@@ -790,13 +802,12 @@ impl Dashboard {
         metrics(ui, &summary);
         card(ui, |ui| {
             ui.strong("Trip Supplies");
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Starting Food");
                 ui.add(egui::DragValue::new(&mut self.starting_food).range(0.0..=200.));
                 ui.label("Water");
                 ui.add(egui::DragValue::new(&mut self.starting_water).range(0.0..=100.));
             });
-            if self.starting_food == 100. && self.starting_water == 100. {}
             if let Some(s) = save
                 && ui.button("Use Player Condition").clicked()
             {

@@ -530,7 +530,10 @@ impl Planner {
                             if plan_icon(ui, true).hover_text_once("Delete Plan").clicked() {
                                 self.library.delete = Some(path.clone());
                             }
-                            if plan_icon(ui, false).hover_text_once("Rename Plan").clicked() {
+                            if plan_icon(ui, false)
+                                .hover_text_once("Rename Plan")
+                                .clicked()
+                            {
                                 self.library.rename = Some((
                                     path.clone(),
                                     path.file_stem()

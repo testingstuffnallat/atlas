@@ -18,8 +18,8 @@ mod sites;
 #[path = "companion/timeline.rs"]
 mod timeline;
 use crate::companion_data::{Cache, Knowledge, label, pretty};
-use crate::ui_polish::HoverTextOnce as _;
 use crate::companion_model::{Farm, SharedPlan, Site};
+use crate::ui_polish::HoverTextOnce as _;
 use eframe::egui::{self, Color32, Pos2, RichText, Stroke};
 use serde_json::{Value, json};
 use std::{
@@ -347,7 +347,12 @@ impl Dashboard {
                         (
                             "Discover",
                             "tools-nav-Discover",
-                            &[View::Completion, View::Timeline, View::Resources, View::Commands][..],
+                            &[
+                                View::Completion,
+                                View::Timeline,
+                                View::Resources,
+                                View::Commands,
+                            ][..],
                         ),
                         (
                             "Library",
@@ -460,9 +465,7 @@ impl Dashboard {
                 }
                 View::SaveBases => self.saved_bases_ui(ui, save, &mut action),
                 View::Sharing => self.sharing_ui(ui, ctx, share, &mut action),
-                View::Commands => {
-                    self.commands_ui(ui, root, &mut action, show_only_unused_enabled)
-                }
+                View::Commands => self.commands_ui(ui, root, &mut action, show_only_unused_enabled),
                 View::Blueprints | View::Fuel => {}
             }
         });

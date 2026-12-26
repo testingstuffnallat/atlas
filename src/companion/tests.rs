@@ -489,8 +489,9 @@ fn food_and_garden_lists_fill_height_and_scroll_to_last_item() {
                             || r.fill == crate::ui_polish::SELECTED_FILL())
                             && r.rect.width() > 300.0
                             && r.rect.width() < size.x * 0.75
+                            && r.rect.left() > 200.0
                             && r.rect.left() < 400.0
-                            && r.rect.height() < 240.0 =>
+                            && r.rect.height() < 420.0 =>
                     {
                         Some(r.rect)
                     }

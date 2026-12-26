@@ -1,8 +1,8 @@
 //! Locate private resources and coordinate cancellable extraction worker processes.
 #[path = "setup_runner.rs"]
 mod runner;
-use eframe::egui;
 use crate::ui_polish::HoverTextOnce as _;
+use eframe::egui;
 /// Pin a child process's home/config/temp/cache locations inside
 /// the Atlas root (see runner::root_env). Save reading and data
 /// deletion use the same environment as imports.
@@ -1703,7 +1703,6 @@ impl Setup {
                 ui.separator();
                 if !self.mesh_depth_explicit() {
                     ui.label(format!("{} installation", self.profile.label()));
-                } else {
                 }
                 ui.add_enabled_ui(!self.running, |ui| {
                     if !self.mesh_depth_explicit() {

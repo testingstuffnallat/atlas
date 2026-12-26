@@ -716,7 +716,7 @@ pub fn resizable_split_panel(
     mut content: impl FnMut(&mut egui::Ui, SplitSide),
 ) {
     const SEPARATOR_WIDTH: f32 = 8.0;
-    const DETAIL_MIN_WIDTH: f32 = 240.0;
+    const DETAIL_MIN_WIDTH: f32 = 180.0;
     let total = ui.available_width().max(0.0);
     let height = ui.available_height().max(0.0);
     let seed_id = ui.make_persistent_id(("resizable-split-seed", id));
@@ -727,8 +727,7 @@ pub fn resizable_split_panel(
         .filter(|width| width.is_finite() && *width > 0.0)
         .unwrap_or_else(|| {
             let seed = auto_fit_width.max(LIST_SIDEBAR.min);
-            ui.ctx()
-                .data_mut(|data| data.insert_temp(seed_id, seed));
+            ui.ctx().data_mut(|data| data.insert_temp(seed_id, seed));
             seed
         });
     let stored = ui
@@ -1759,10 +1758,8 @@ fn selectable_icon_row_inner(
         } else {
             0.0
         };
-        let tag_rect = egui::Rect::from_min_max(
-            rect.min,
-            egui::pos2(rect.right() - offset, rect.bottom()),
-        );
+        let tag_rect =
+            egui::Rect::from_min_max(rect.min, egui::pos2(rect.right() - offset, rect.bottom()));
         paint_classification_tag(ui, &painter, tag_rect, padding.x, tag);
     }
     response.hover_text_once(full_text)
@@ -4705,9 +4702,9 @@ mod tests {
         // narrower. The floors are now sensible minimums, and the
         // shared controls wrap, stack or truncate inside them
         // instead of painting past the panel edge.
-        assert!(NAV_SIDEBAR.min <= 128.0);
-        assert!(LIST_SIDEBAR.min <= 176.0);
-        assert!(INSPECTOR_SIDEBAR.min <= 216.0);
+        const _: () = assert!(NAV_SIDEBAR.min <= 128.0);
+        const _: () = assert!(LIST_SIDEBAR.min <= 176.0);
+        const _: () = assert!(INSPECTOR_SIDEBAR.min <= 216.0);
         for widths in [NAV_SIDEBAR, LIST_SIDEBAR, INSPECTOR_SIDEBAR] {
             let range = widths.responsive_range(1400., 0.42);
             assert_eq!(*range.start(), widths.min);
@@ -5804,10 +5801,8 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        let rect = egui::Rect::from_min_size(
-                            egui::pos2(8., 8.),
-                            egui::vec2(200., 40.),
-                        );
+                        let rect =
+                            egui::Rect::from_min_size(egui::pos2(8., 8.), egui::vec2(200., 40.));
                         let inner = ui.interact(
                             rect,
                             egui::Id::new("tooltip-test-inner"),

@@ -1,6 +1,6 @@
 //! Local, game-extracted PDA encyclopedia. No game content is embedded in the app.
-use eframe::egui::{self, RichText};
 use crate::ui_polish::HoverTextOnce as _;
+use eframe::egui::{self, RichText};
 use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
@@ -1017,11 +1017,7 @@ impl SaveEntryRecords {
 }
 fn entry_obtained(save: &serde_json::Value, entry: &Entry) -> bool {
     entry.unlocked
-        || SaveEntryRecords::build(save).obtained(
-            &entry.id,
-            &entry.title,
-            &entry.details.techtypes,
-        )
+        || SaveEntryRecords::build(save).obtained(&entry.id, &entry.title, &entry.details.techtypes)
 }
 
 fn entry_label(entry: &Entry) -> String {
@@ -1624,6 +1620,7 @@ fn visible(node: &Node, matches: &[bool]) -> bool {
         Node::Category { children, .. } => children.iter().any(|n| visible(n, matches)),
     }
 }
+#[allow(clippy::too_many_arguments)]
 fn tree_ui(
     ui: &mut egui::Ui,
     nodes: &[Node],
@@ -2252,7 +2249,7 @@ mod tests {
     #[test]
     fn obtained_status_uses_exact_encyclopedia_key_for_pda_entries() {
         crate::identifiers::register_tech_ids([("SyntheticCutter", 424_242)]);
-        let mut value = entry("SyntheticCutter", &[ "Equipment"]);
+        let mut value = entry("SyntheticCutter", &["Equipment"]);
         value.title = "Synthetic Cutter".into();
         value.details.techtypes = vec!["SyntheticCutter".into()];
         // Exact encyclopedia key, matched case-insensitively as the

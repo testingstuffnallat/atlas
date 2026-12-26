@@ -1,6 +1,6 @@
 //! Events and radio records extracted from the user's local game installation.
-use eframe::egui::{self, RichText};
 use crate::ui_polish::HoverTextOnce as _;
+use eframe::egui::{self, RichText};
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -252,7 +252,8 @@ impl Events {
             (Some(cached), Some(save)) => std::sync::Arc::ptr_eq(cached, save),
             _ => false,
         };
-        if save_matches && self.badges.len() == document.events.len() && !document.events.is_empty() {
+        if save_matches && self.badges.len() == document.events.len() && !document.events.is_empty()
+        {
             return;
         }
         if document.events.is_empty() && self.badges.is_empty() && save_matches {

@@ -3,8 +3,8 @@
 //! The game type and its capability model live in `atlas_core` so
 //! imported-data validation and the GUI read the same definitions;
 //! this module only owns which game is active and the switcher UI.
-use std::path::PathBuf;
 use crate::ui_polish::HoverTextOnce as _;
+use std::path::PathBuf;
 use std::sync::{
     OnceLock,
     atomic::{AtomicU8, Ordering},

@@ -7,7 +7,7 @@ after validation; failed/cancelled imports retain the last complete dataset.
 """
 
 from __future__ import annotations
-import argparse, ast, copy, re, array, concurrent.futures, hashlib, json, math, os, shutil, signal, struct, subprocess, sys, time, uuid, threading
+import argparse, ast, copy, re, array, concurrent.futures, hashlib, json, math, os, shutil, signal, struct, subprocess, sys, time, uuid, threading, weakref
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -1570,6 +1570,34 @@ class Importer:
     _scratch_locks = {}
     _scratch_locks_guard = threading.Lock()
 
+    @staticmethod
+    def _release_scratch_lock(lock_path):
+        with Importer._scratch_locks_guard:
+            entry = Importer._scratch_locks.get(lock_path)
+            if entry is None:
+                return
+            entry[1] -= 1
+            if entry[1] <= 0:
+                del Importer._scratch_locks[lock_path]
+                entry[0].close()
+
+    def close(self):
+        """Release this importer's share of the scratch lock.
+
+        The lock is refcounted per scratch path because profile
+        proxies re-enter from the same process; the handle closes
+        when the last importer for that scratch closes, so cleanup
+        never meets a held lock file.
+        """
+        lock_path = getattr(self, "_scratch_lock_path", None)
+        if lock_path is None:
+            return
+        self._scratch_lock_path = None
+        finalizer = getattr(self, "_scratch_lock_finalizer", None)
+        if finalizer is not None:
+            finalizer.detach()
+        Importer._release_scratch_lock(lock_path)
+
     # Stage name and log file are thread-local so independent stages can run
     # concurrently without interleaving progress or log relay state.
     @property
@@ -1697,12 +1725,17 @@ class Importer:
         # concurrently; shared tools are read-only during import and
         # tool setup itself is lock-guarded in bootstrap_tools.
         lock_path = self.scratch.with_name(self.scratch.name + ".lock")
+        self._scratch_lock_path = lock_path
         with Importer._scratch_locks_guard:
-            if lock_path not in Importer._scratch_locks:
-                Importer._scratch_locks[lock_path] = (
-                    sections.acquire_exclusive_lock(lock_path)
-                )
-        self._scratch_lock = Importer._scratch_locks[lock_path]
+            entry = Importer._scratch_locks.get(lock_path)
+            if entry is None:
+                entry = [sections.acquire_exclusive_lock(lock_path), 0]
+                Importer._scratch_locks[lock_path] = entry
+            entry[1] += 1
+        self._scratch_lock = entry[0]
+        self._scratch_lock_finalizer = weakref.finalize(
+            self, Importer._release_scratch_lock, lock_path
+        )
         # Background deletion from a previous import may not have
         # finished before that process exited; sweep its trash and
         # any previous-dataset backups now, off the critical path.
@@ -7204,6 +7237,7 @@ def main(argv=None):
     finally:
         if importer is not None:
             importer.stop_monitor()
+            importer.close()
 
 
 if __name__ == "__main__":

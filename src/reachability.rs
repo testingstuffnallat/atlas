@@ -935,7 +935,11 @@ fn validate_planning(value: &Value) -> Option<BTreeSet<String>> {
     // Without overlay databox context, databox unlock routes may
     // be missing rather than absent, so the evidence cannot prove
     // a menu-listed upgrade unobtainable.
-    if planning.get("databox_sites_present").and_then(Value::as_bool) != Some(true) {
+    if planning
+        .get("databox_sites_present")
+        .and_then(Value::as_bool)
+        != Some(true)
+    {
         return None;
     }
     let blueprints = planning.get("blueprints")?.as_object()?;
@@ -1851,12 +1855,15 @@ mod tests {
     fn fuel_unused_requires_no_route_and_no_current_recipe() {
         let mut values = valid_values();
         // Sourced harvest output proves the sample obtainable.
-        values[3]["resources"].as_array_mut().unwrap().push(serde_json::json!({
-            "tech": "PlacedOre", "name": "Placed Ore", "category": "harvest",
-            "source": ["Knife"],
-            "outputs": [{"tech": "OrphanOre", "name": "Orphan Ore"}],
-            "statistics": {"harvest_output_tech": "DroppedOre"}
-        }));
+        values[3]["resources"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "tech": "PlacedOre", "name": "Placed Ore", "category": "harvest",
+                "source": ["Knife"],
+                "outputs": [{"tech": "OrphanOre", "name": "Orphan Ore"}],
+                "statistics": {"harvest_output_tech": "DroppedOre"}
+            }));
         values[3]["coverage"]["resources"] = serde_json::json!(3);
         values[3]["coverage"]["resource_rules"] = serde_json::json!(2);
         let evidence = evidence_from(&values);

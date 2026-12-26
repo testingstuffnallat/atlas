@@ -458,6 +458,7 @@ impl Crafting {
     /// and struck through only when nothing remains. Toggling records or
     /// clears this item's own explicit mark only, so a row covered by a
     /// checked item above it stays deducted until that item is unchecked.
+    #[allow(clippy::too_many_arguments)]
     fn check_item(
         &mut self,
         ui: &mut egui::Ui,
@@ -488,7 +489,11 @@ impl Crafting {
                 ui.spacing().item_spacing.x,
             );
             crate::ui_polish::centered_row(ui, width, height, |ui| {
-                if ui.checkbox(&mut checked, "").hover_text_once(hover).changed() {
+                if ui
+                    .checkbox(&mut checked, "")
+                    .hover_text_once(hover)
+                    .changed()
+                {
                     changed = true;
                 }
                 let text = RichText::new(label).color(if checked {

@@ -1364,27 +1364,27 @@ fn run_panel_frame(
                         if rich {
                             crate::ui_polish::slider(
                                 ui,
-                            egui::Slider::new(&mut depth, 0.0..=2000.0)
-                                .text("Base Depth")
-                                .suffix(" m"),
-                            "Base Depth",
-                            "2000 m",
-                        );
-                        crate::ui_polish::badge(
-                            ui,
-                            "A very long badge label that cannot fit",
-                            crate::ui_polish::GOLD(),
-                        );
-                        crate::ui_polish::button_group(ui, |ui| {
-                            let _ = ui.button("Expand All");
-                            let _ = ui.button("Collapse All");
-                        });
-                        let _ = crate::ui_polish::selectable_row(
-                            ui,
-                            true,
-                            "AntidisestablishmentarianismSupercalifragilistic",
-                            "AntidisestablishmentarianismSupercalifragilistic",
-                        );
+                                egui::Slider::new(&mut depth, 0.0..=2000.0)
+                                    .text("Base Depth")
+                                    .suffix(" m"),
+                                "Base Depth",
+                                "2000 m",
+                            );
+                            crate::ui_polish::badge(
+                                ui,
+                                "A very long badge label that cannot fit",
+                                crate::ui_polish::GOLD(),
+                            );
+                            crate::ui_polish::button_group(ui, |ui| {
+                                let _ = ui.button("Expand All");
+                                let _ = ui.button("Collapse All");
+                            });
+                            let _ = crate::ui_polish::selectable_row(
+                                ui,
+                                true,
+                                "AntidisestablishmentarianismSupercalifragilistic",
+                                "AntidisestablishmentarianismSupercalifragilistic",
+                            );
                             ui.checkbox(&mut checked, "Player and Vehicles Across Layers");
                         }
                     });
@@ -1414,7 +1414,13 @@ fn guardrail_01_panel_width_stable_over_many_frames_at_minimum() {
         let start = panel_rect(&ctx, id);
         let from = Pos2::new(start.right(), 200.);
         let to = Pos2::new(10., 200.);
-        run_panel_frame(&ctx, id, widths, &mut query, vec![egui::Event::PointerMoved(from)]);
+        run_panel_frame(
+            &ctx,
+            id,
+            widths,
+            &mut query,
+            vec![egui::Event::PointerMoved(from)],
+        );
         run_panel_frame(
             &ctx,
             id,
@@ -1427,7 +1433,13 @@ fn guardrail_01_panel_width_stable_over_many_frames_at_minimum() {
                 modifiers: egui::Modifiers::NONE,
             }],
         );
-        run_panel_frame(&ctx, id, widths, &mut query, vec![egui::Event::PointerMoved(to)]);
+        run_panel_frame(
+            &ctx,
+            id,
+            widths,
+            &mut query,
+            vec![egui::Event::PointerMoved(to)],
+        );
         run_panel_frame(&ctx, id, widths, &mut query, vec![]);
         run_panel_frame(
             &ctx,
@@ -2005,8 +2017,7 @@ fn fuel_list_has_search_ranking_toggle_and_show_unused() {
         "fuel badge must show amount only"
     );
     assert!(
-        planning.contains("collapsing_header(")
-            && planning.contains("\"Fuel Ranking – Per Slot\""),
+        planning.contains("collapsing_header(") && planning.contains("\"Fuel Ranking – Per Slot\""),
         "fuel ranking must be collapsible"
     );
 }
@@ -2168,10 +2179,9 @@ fn tools_split_panels_are_resizable_and_auto_fit_once() {
         "src/companion/timeline.rs",
         "src/planning.rs",
     ] {
-        let source = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file),
-        )
-        .unwrap();
+        let source =
+            std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file))
+                .unwrap();
         assert!(
             !source.contains("list_split_width") && !source.contains("food_list_width"),
             "{file}: fixed-fraction Tools panel width remains"
@@ -2217,7 +2227,11 @@ fn tools_split_panels_are_resizable_and_auto_fit_once() {
         );
     };
     run(&ctx, 420.0, vec![]);
-    assert!((left_width.get() - 420.0).abs() <= 1.0, "seed {}", left_width.get());
+    assert!(
+        (left_width.get() - 420.0).abs() <= 1.0,
+        "seed {}",
+        left_width.get()
+    );
     run(&ctx, 240.0, vec![]);
     assert!(
         (left_width.get() - 420.0).abs() <= 1.0,

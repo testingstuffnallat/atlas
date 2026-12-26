@@ -1,6 +1,6 @@
 //! Optional authored geometry and point overlays, independent of object selection.
-use atlas_core::{MapLayer, Metadata, Placement, classify_layer};
 use crate::ui_polish::HoverTextOnce as _;
+use atlas_core::{MapLayer, Metadata, Placement, classify_layer};
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};

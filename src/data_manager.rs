@@ -1,7 +1,7 @@
 //! UI for replacing or deleting imported datasets. File ownership comes from the
 //! shared authored catalog; this module does not implement extraction itself.
-use eframe::egui;
 use crate::ui_polish::HoverTextOnce as _;
+use eframe::egui;
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -670,7 +670,8 @@ impl Manager {
                             crate::ui_polish::danger_button("Delete Data"),
                         );
                         if self.imports_busy {
-                            delete.disabled_hover_text_once("Wait for the current import to finish.");
+                            delete
+                                .disabled_hover_text_once("Wait for the current import to finish.");
                         } else if delete.clicked() {
                             self.confirm = None;
                             action = Some(Action::Delete(key));

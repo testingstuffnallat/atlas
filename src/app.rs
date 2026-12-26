@@ -51,7 +51,7 @@ fn failed_section_gate(ctx: &egui::Context, feature: &str, title: &str) -> Optio
     }
     let mut import = false;
     egui::CentralPanel::default().show(ctx, |ui| {
-        crate::ui_polish::heading(ui, &format!("{title} – Failed Import"));
+        crate::ui_polish::heading(ui, format!("{title} – Failed Import"));
         ui.label("Failed Import – import again to use this section.");
         import = ui.button("Import").clicked();
     });

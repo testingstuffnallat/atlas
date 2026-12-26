@@ -12,8 +12,8 @@
 //! exception is a legacy flat dataset already inside the chosen
 //! folder, which is reorganised into its subfolder inside that same
 //! folder (see migrate_flat_dataset).
-use eframe::egui;
 use crate::ui_polish::HoverTextOnce as _;
+use eframe::egui;
 use std::{
     path::{Path, PathBuf},
     sync::OnceLock,

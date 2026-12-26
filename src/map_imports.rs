@@ -1,6 +1,6 @@
 //! Authored map choices and bounded manifest reads; tile trees are never scanned by the UI.
-use eframe::egui;
 use crate::ui_polish::HoverTextOnce as _;
+use eframe::egui;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 

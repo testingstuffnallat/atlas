@@ -8,8 +8,8 @@ mod mcp;
 mod saves;
 #[path = "base_planner_tracked.rs"]
 mod tracked;
-use tracked::Tracked;
 use crate::ui_polish::HoverTextOnce as _;
+use tracked::Tracked;
 
 /// Small Remove button sized from its measured text so it can never
 /// wrap ("Remo / ve") beside a truncating name label.

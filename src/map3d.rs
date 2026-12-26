@@ -1,7 +1,7 @@
 //! Lazy 3D terrain viewer. CPU file loading runs off the UI thread; OpenGL work stays on its thread.
 //! A dedicated depth framebuffer isolates 3D depth testing from egui's 2D painter.
-use eframe::{egui, egui_glow, glow};
 use crate::ui_polish::HoverTextOnce as _;
+use eframe::{egui, egui_glow, glow};
 use glow::HasContext;
 use std::{
     path::{Path, PathBuf},
