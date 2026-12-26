@@ -51,6 +51,7 @@ pub(crate) struct Evidence {
     reachable_blueprint_techs: BTreeSet<String>,
     constructor_techs: BTreeSet<String>,
     staged_techs: BTreeSet<String>,
+    menu_techs: BTreeSet<String>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -197,6 +198,12 @@ impl Evidence {
                     evidence.legacy_recipe_techs.insert(tech.to_owned());
                 } else {
                     evidence.current_recipe_techs.insert(tech.to_owned());
+                    if recipe["menus"]
+                        .as_array()
+                        .is_some_and(|menus| !menus.is_empty())
+                    {
+                        evidence.menu_techs.insert(tech.to_owned());
+                    }
                     if recipe["category"].as_str() == Some("Constructor") {
                         evidence.constructor_techs.insert(tech.to_owned());
                     }
@@ -401,7 +408,13 @@ impl Evidence {
 
     /// A route to this TechType other than its own recipe existing:
     /// use as an ingredient in a current recipe, a field-guide
-    /// source, or a reachable blueprint route. World placement alone
+    /// source, a reachable blueprint route, or listing in a current
+    /// crafting menu. Menu membership is the route station upgrades
+    /// have: they are offered by their station with no blueprint
+    /// route of their own, while cut recipes keep their category
+    /// after removal from every menu, so category alone never counts
+    /// and menu absence in an older import (no `menus` field) is
+    /// unknown, not proof. World placement alone
     /// does not count for a crafted row: cut recipes keep their
     /// CraftData category, so the extractor's legacy flag (no
     /// category, or blacklisted) misses them, and the finished object
@@ -414,6 +427,7 @@ impl Evidence {
             || self.sourced_techs.contains(tech)
             || self.reachable_blueprint_techs.contains(tech)
             || self.staged_techs.contains(tech)
+            || self.menu_techs.contains(tech)
     }
 
     /// Crafting rows carry their own legacy flag; a current raw row can
@@ -974,6 +988,7 @@ fn validate_recipes(value: &Value, tech_ids: &BTreeSet<String>) -> bool {
             || !optional_string(recipe.get("icon"))
             || !optional_string_array(recipe.get("linked_items"))
             || !optional_string_array(recipe.get("linked_item_ids"))
+            || !optional_string_array(recipe.get("menus"))
         {
             return false;
         }
@@ -1520,6 +1535,35 @@ mod tests {
         let evidence = evidence_from(&values);
         assert!(evidence.complete);
         assert!(evidence.recipe_is_unused("StageThing", false, true));
+    }
+
+    #[test]
+    fn crafting_menu_listing_routes_a_station_upgrade() {
+        // A station upgrade with no blueprint route of its own shows
+        // when its recipe is listed in a crafting menu; the same row
+        // with an empty menu list (cut from every menu, category
+        // retained) or no menu field (older import) stays unused.
+        let mut values = valid_values();
+        let crafted = values[2]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|recipe| recipe["tech_type"] == "CraftedOre")
+            .unwrap();
+        crafted["menus"] = serde_json::json!(["Workbench"]);
+        let evidence = evidence_from(&values);
+        assert!(evidence.complete);
+        assert!(!evidence.recipe_is_unused("CraftedOre", false, true));
+
+        let mut cut = values.clone();
+        cut[2]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|recipe| recipe["tech_type"] == "CraftedOre")
+            .unwrap()["menus"] = serde_json::json!([]);
+        assert!(evidence_from(&cut).recipe_is_unused("CraftedOre", false, true));
+        assert!(evidence_from(&valid_values()).recipe_is_unused("CraftedOre", false, true));
     }
 
     #[test]

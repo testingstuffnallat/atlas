@@ -72,6 +72,56 @@ def extract(tech_data, enum_path, craft_data, language):
                 categories[name] = category
     if not categories:
         raise ValueError("CraftData category metadata missing")
+    # Crafting-menu membership is separate evidence from the category
+    # map: cut recipes keep their category after they are removed from
+    # every crafting menu, while current station upgrades (which often
+    # have no blueprint route of their own) remain listed in their
+    # station's craft tree. Read each CraftTree.Type section of the
+    # decompiled CraftData and record which menus list each TechType.
+    # The section shape varies (switch cases, dictionary assignments,
+    # builder calls), so membership is every TechType named between one
+    # CraftTree.Type mention and the next. No menus found means the
+    # shape was not recognised: omit the field entirely so reachability
+    # treats menu evidence as unknown rather than absent.
+    menus = {}
+    # Blank strings and comments so brackets inside them cannot
+    # unbalance a section scan.
+    code_source = re.sub(r'"(?:\\.|[^"\\])*"', '""', source)
+    code_source = re.sub(r"//[^\n]*", "", code_source)
+    tree_mentions = list(re.finditer(r"CraftTree\.Type\.(\w+)", code_source))
+    for index, mention in enumerate(tree_mentions):
+        limit = (
+            tree_mentions[index + 1].start()
+            if index + 1 < len(tree_mentions)
+            else len(code_source)
+        )
+        # A menu section is one statement: a dictionary entry or a
+        # switch-case return. Stop at its closing semicolon or brace
+        # so dictionaries declared later in the file (categories,
+        # groups, blacklist) are never attributed to the last menu.
+        depth = 0
+        opened = False
+        end = limit
+        for position in range(mention.end(), limit):
+            char = code_source[position]
+            if char in "([{":
+                depth += 1
+                opened = True
+            elif char in ")]}":
+                depth -= 1
+                if depth < 0:
+                    end = position
+                    break
+            elif char == ";" and opened and depth <= 0:
+                end = position
+                break
+        section = code_source[mention.end() : end]
+        for tech in re.findall(r"TechType\.(\w+)", section):
+            if tech != mention[1]:
+                menus.setdefault(tech, [])
+                if mention[1] not in menus[tech]:
+                    menus[tech].append(mention[1])
+    menus = {tech: sorted(names) for tech, names in menus.items() if names}
     recipes = {}
     for entry in entries:
         ingredients = [
@@ -140,6 +190,7 @@ def extract(tech_data, enum_path, craft_data, language):
                 if recipe
                 else [],
                 legacy=bool(recipe and (name not in categories or name in blacklist)),
+                **({"menus": menus.get(name, [])} if menus else {}),
             )
         )
     counts = Counter(item["name"].casefold() for item in result)
