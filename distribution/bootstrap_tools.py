@@ -19,7 +19,6 @@ import stat
 import subprocess
 import sys
 import tarfile
-import tempfile
 import threading
 import time
 import urllib.parse
@@ -202,9 +201,10 @@ def helper_stale(helper_files, source_files, stamp_dir=None):
     hashes survive checkouts that reset mtimes). Without a stamp --
     a manual ``dotnet publish`` -- fall back to the rasterizer rule:
     source newer than the helper means stale. No source means the
-    shipped helper is trusted; packaged releases bundle the helper
-    source too, so packaging stamps the shipped helper to keep this
-    check content-based rather than mtime-based.
+    shipped helper is trusted, as in packaged releases, which ship
+    helpers without their source; packaging stamps the shipped
+    helper so a copy in a source checkout is checked by content,
+    not mtime.
     """
     helper_files = [Path(p) for p in helper_files]
     source_files = [Path(p) for p in source_files if Path(p).is_file()]
@@ -258,7 +258,12 @@ def helper_needs_build(helper, source):
         return True
     if not source.is_file():
         return False
-    return source.stat().st_mtime > helper.stat().st_mtime
+    # Shared headers beside the source are part of the helper too:
+    # editing terrain_mesh_io.h alone must not leave a stale binary.
+    sources = [source, *sorted(source.parent.glob("*.h"))]
+    return any(
+        path.stat().st_mtime > helper.stat().st_mtime for path in sources
+    )
 
 
 class Reporter:
@@ -999,7 +1004,7 @@ def _pinned_terrain_source_current(resource_root):
     return True
 
 
-def ensure_schema_probe(resource_root, cache, reporter, explicit, asset, dotnet):
+def ensure_schema_probe(resource_root, explicit=None):
     """Return the prebuilt SchemaProbe.dll; never compile during import.
 
     Packaged releases ship schema-probe/; source checkouts publish
@@ -1009,31 +1014,28 @@ def ensure_schema_probe(resource_root, cache, reporter, explicit, asset, dotnet)
     present, exactly like TerrainProbe: a packaged or explicit helper
     left in a checkout across a pull must not keep serving evidence
     in an older format (console commands without allowed values)
-    while the importer around it has moved on. Packaged releases
-    bundle that source too, but packaging stamps the shipped helper
-    with its source digest, so it stays trusted without a rebuild.
+    while the importer around it has moved on. Packaged releases ship
+    the helper without its source, stamped with its source digest,
+    so it stays trusted there without a rebuild.
     """
     resource_root = Path(resource_root)
-    cache = Path(cache)
     schema_sources = helper_source_files(resource_root / "importer/SchemaProbe")
     candidates = []
     if explicit:
         candidates.append(Path(explicit).expanduser().resolve())
     candidates.append(resource_root / "schema-probe/SchemaProbe.dll")
+    candidates.append(
+        resource_root / "importer/SchemaProbe/published/SchemaProbe.dll"
+    )
     for schema in dict.fromkeys(candidates):
         if schema.is_file() and not helper_stale(
             [schema], schema_sources, stamp_dir=schema.parent
         ):
             return schema
-    fallback = resource_root / "importer/SchemaProbe/published/SchemaProbe.dll"
-    if fallback.is_file() and not helper_stale(
-        [fallback], schema_sources, stamp_dir=fallback.parent
-    ):
-        return fallback
     # Import never compiles. Packaged releases ship SchemaProbe
     # prebuilt; source checkouts publish it explicitly with the
     # republish script after pulling helper source changes.
-    stale = fallback.is_file() or any(schema.is_file() for schema in candidates)
+    stale = any(schema.is_file() for schema in candidates)
     raise SetupError(
         (
             "SchemaProbe.dll is older than its source. "
@@ -1416,9 +1418,7 @@ def _prepare_locked(args, reporter, cache):
             "source checkout run: "
             "python3 distribution/republish_helpers.py"
         )
-    schema = ensure_schema_probe(
-        resource_root, cache, reporter, args.schema_probe, asset, dotnet
-    )
+    schema = ensure_schema_probe(resource_root, args.schema_probe)
     terrain = ensure_terrain_probe(
         resource_root,
         cache,

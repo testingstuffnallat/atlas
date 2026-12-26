@@ -17,21 +17,27 @@ Unsupported layouts fail with a diagnostic rather than importing another cache.
 
 Use `distribution/bootstrap_tools.py` to prepare the private Python environment,
 AssetStudioModCLI and .NET runtime configuration. Python dependencies are numpy,
-Pillow and shapely. Releases contain three native terrain processors and the
-published SchemaProbe helper; end users do not need a C++ compiler, .NET SDK,
-ILSpy application or ILSpy MCP server. SchemaProbe uses the ILSpy decompiler
-library and Mono.Cecil to read metadata without executing game code.
+Pillow and shapely. Releases contain four native terrain rasterizers
+(`raster_mesh_depth`, `raster_cave_intervals`, `build_small_caves` and
+`build_view_mesh`) and the published SchemaProbe and TerrainProbe helpers;
+end users do not need a C++ compiler, .NET SDK, ILSpy application or ILSpy
+MCP server. SchemaProbe uses the ILSpy decompiler library and Mono.Cecil to
+read metadata without executing game code.
 
-For a developer checkout, build the helper with the .NET 8 SDK:
+Atlas itself never compiles helpers during import: setup requires the
+prebuilt processors (packaged releases) or ones published explicitly in a
+source checkout, and stops with that instruction when they are missing or
+stale. For a developer checkout, publish SchemaProbe
+and the C++17 rasterizers explicitly with the .NET 8 SDK and a C++17 compiler,
+and rerun after pulling helper source changes:
 
 ```sh
-dotnet publish importer/SchemaProbe -c Release \
-  -p:MonoCecilPath="/path/to/AssetStudio/Mono.Cecil.dll" \
-  -o importer/SchemaProbe/published
+python3 distribution/republish_helpers.py
 ```
 
-Without packaged processors, import can compile the C++17 tools using clang++,
-g++ or c++. Windows releases should provide the prebuilt processors.
+Only this standalone importer, run directly without `--rasterizers`,
+falls back to compiling the C++17 tools using clang++, g++ or c++.
+Windows releases should provide the prebuilt processors.
 
 ## Command line
 
@@ -45,8 +51,8 @@ g++ or c++. Windows releases should provide the prebuilt processors.
 Explicit overrides are `--assetstudio DLL`, `--dotnet EXECUTABLE`,
 `--schema-probe DLL`, and `--rasterizers DIRECTORY`. Configuration keys are
 `assetstudio`, `dotnet`, `schema_probe`, and `rasterizers`; `python` identifies the
-interpreter used by the caller. `--ilspycmd` is accepted for compatibility but
-is unnecessary. Paths containing spaces must be quoted by a shell caller.
+interpreter used by the caller. Paths containing spaces must be quoted by a
+shell caller.
 
 Each stdout line is a JSON progress event. `event` is `progress`, `complete`,
 `cancelled`, or `error`; `stage` and `message` describe the current operation.
@@ -54,11 +60,17 @@ Success exits 0, cancellation exits 2, and failures exit 1. Create the file pass
 with `--cancel-file PATH` to stop active child processes safely. Detailed tool
 output is retained in the output sibling `<name>.import-work/import.log`.
 
-An incomplete cache is never activated. Import validates all 27 runtime files,
+A dataset that fails validation is never activated. A full import validates
+the selected game's required runtime files (27 for Subnautica, 21 for Below
+Zero; see `REQUIRED_FILES` and `required_files()` in `import_game.py`),
 references, binary lengths and cave intervals, writes SHA-256 hashes into
-`manifest.json`, then replaces the final cache. Failure or cancellation preserves
-the previous complete cache. Scratch exports can be reused only when the game
-fingerprint matches; Reusable model/texture caches are retained after success to speed up reimports. The two most recent terrain variants are also retained in `data.import-work/build/work/terrain-cache/`; source, quality and processor changes invalidate them. Other temporary exports are removed; `--keep-work` retains all temporary files for diagnosis. These private caches live under `<name>.import-work/build/work/encyclopedia-*` and are invalidated when the selected game fingerprint changes.
+`manifest.json`, then replaces the final cache. Partial caches are supported:
+a section import validates and replaces only its own dataset. Failure or
+cancellation preserves the previously published data. Scratch exports can be
+reused only when the game fingerprint matches; reusable model/texture caches
+are retained after success to speed up reimports. The four most recent terrain
+variants are also retained in `data.import-work/build/work/terrain-cache/`;
+source, quality and processor changes invalidate them. Other temporary exports are removed; `--keep-work` retains all temporary files for diagnosis. These private caches live under `<name>.import-work/build/work/encyclopedia-*` and are invalidated when the selected game fingerprint changes.
 No game file is modified. Generated evidence and decompiled snippets remain in
 private scratch and must not be included in a release.
 
@@ -108,6 +120,9 @@ Crafting imports also export the Items SpriteAtlas to private `crafting-icons/` 
 `--section KEY` independently replaces a dataset or section. Keys and ownership are authored in `distribution/data-sections.json`. Partial caches are supported; metadata links are repaired when recipes/entries or media are replaced. `importer/manage_data.py --data PATH --delete KEY` deletes only the selected dataset paths, updates their manifest and media links, and atomically replaces the cache. Personal state is stored outside this folder.
 
 ## Optional terrain materials
+
+Source rules, appearance, verification figures and runtime diagnostics are in
+[docs/TERRAIN_COLOURS.md](../docs/TERRAIN_COLOURS.md).
 
 `--section terrain-colours` reads the installed game's active global voxel palette,
 resolves its material and texture references, and samples material types for the

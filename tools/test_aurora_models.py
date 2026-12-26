@@ -1,6 +1,6 @@
 """Regression checks for OBJ material slots and projection depth/alpha."""
 
-import json, tempfile, unittest
+import tempfile, unittest
 from pathlib import Path
 import numpy as np
 from PIL import Image

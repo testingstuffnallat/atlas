@@ -6,7 +6,6 @@ The game's RandomStart.IsStartPointValid accepts green > 0.5.
 
 # This exported texture uses north-first rows; preserve its orientation when producing the spawn mask.
 from pathlib import Path
-from game_layout import game_root, bundle_dir, find_bundle, dotnet
 import sys
 from PIL import Image
 

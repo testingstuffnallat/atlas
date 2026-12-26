@@ -10,7 +10,6 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
-import sys
 import zipfile
 
 from bootstrap_tools import CATALOG, TERRAIN_PROBE_FILES, Reporter, download, unpack

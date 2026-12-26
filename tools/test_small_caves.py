@@ -1,6 +1,6 @@
-from test_support import data_file, evidence_file
+from test_support import data_file
 from pathlib import Path
-import json, os, shutil, subprocess, tempfile, struct, unittest, array, sys
+import json, os, shutil, subprocess, tempfile, struct, unittest, array
 from build_small_caves import group
 from game_profile import profile_for_id
 

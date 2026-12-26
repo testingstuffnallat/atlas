@@ -11,6 +11,7 @@ from pathlib import Path
 import argparse, hashlib, json, math, os, re, struct
 import xml.etree.ElementTree as ET
 from fs_utils import ensure_dir
+from transforms import rotate
 
 
 def pointer(text, field):
@@ -37,19 +38,6 @@ def vector(text, field):
     if not match:
         raise ValueError("Missing vector " + field)
     return [float(v) for v in match.groups()]
-
-
-def rotate(q, v):
-    x, y, z, w = q
-    vx, vy, vz = v
-    tx = 2 * (y * vz - z * vy)
-    ty = 2 * (z * vx - x * vz)
-    tz = 2 * (x * vy - y * vx)
-    return [
-        vx + w * tx + y * tz - z * ty,
-        vy + w * ty + z * tx - x * tz,
-        vz + w * tz + x * ty - y * tx,
-    ]
 
 
 def local_point(transforms, tid, root, value):

@@ -6,15 +6,12 @@ import base64, json, struct, sys, tempfile, unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from extract_encyclopedia_details import (
     component_rows,
-    curve,
     evaluate,
-    warper_properties,
     update_warper_info,
     event_acquisition_description,
     build as build_details,
 )
 from extract_encyclopedia_prefabs import (
-    prefab_root,
     build_model,
     dependency_index,
     prefab_dependencies,

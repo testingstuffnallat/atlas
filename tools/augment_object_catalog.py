@@ -6,7 +6,6 @@ idempotent without changing existing visit keys. No game files are written.
 """
 
 from pathlib import Path
-from game_layout import game_root, bundle_dir, find_bundle, dotnet
 import json, re, struct, hashlib
 import extract_world as w
 from extract_overlay_sites import load_dump, local_point, goid

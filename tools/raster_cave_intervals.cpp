@@ -20,14 +20,6 @@ static int W = 1024;
 // (4096 * 4096), so the upward flag rides in the top bit and a hit is 8 bytes.
 struct Hit { float h; uint32_t packed; };
 static constexpr uint32_t columnMask = 0x7fffffffu, upwardBit = 0x80000000u;
-// JSON escaping keeps acknowledgment paths exact even for unusual filenames.
-static string jsonPath(const string &value) {
- ostringstream out; out << '"'; for (unsigned char c : value) {
-  if (c == '"' || c == '\\') out << '\\' << c;
-  else if (c < 32) out << "\\u" << hex << setw(4) << setfill('0') << int(c) << dec;
-  else out << c;
- } out << '"'; return out.str();
-}
 int main(int argc, char **argv) {
  if (argc != 4 && argc != 5) { cerr << "Usage: rasterizer mesh-list.txt cave-batches.tsv output-dir [1024|2048|4096]\n"; return 2; }
  if (argc == 5) { try { size_t end; W = stoi(argv[4], &end); if (argv[4][end] != '\0') return 2; } catch (...) { return 2; } }

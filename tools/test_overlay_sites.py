@@ -1,4 +1,4 @@
-from test_support import data_file, evidence_file
+from test_support import data_file
 from pathlib import Path
 import json, math, unittest
 from extract_overlay_sites import kind, load_dump, local_point

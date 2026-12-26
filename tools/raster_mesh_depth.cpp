@@ -27,14 +27,6 @@ static uint64_t key(int x, int y, int z) {
         (uint64_t(uint32_t(y) & 0xfffff) << 20) |
         uint64_t(uint32_t(z) & 0xfffff);
 }
-// JSON escaping keeps acknowledgment paths exact even for unusual filenames.
-static string jsonPath(const string &value) {
- ostringstream out; out << '"'; for (unsigned char c : value) {
-  if (c == '"' || c == '\\') out << '\\' << c;
-  else if (c < 32) out << "\\u" << hex << setw(4) << setfill('0') << int(c) << dec;
-  else out << c;
- } out << '"'; return out.str();
-}
 int main(int argc, char **argv) {
  if (argc != 4 && argc != 5) { cerr << "Usage: rasterizer mesh-list.txt cave-batches.tsv output-dir [1024|2048|4096]\n"; return 2; }
  if (argc == 5) { try { size_t end; W = stoi(argv[4], &end); if (argv[4][end] != '\0') return 2; } catch (...) { return 2; } }

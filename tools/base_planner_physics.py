@@ -6,7 +6,7 @@ layouts and sheared OBBs remain explicit limitations, not invented boxes.
 """
 
 from __future__ import annotations
-import json, math, re
+import math, re
 from pathlib import Path
 import numpy as np
 from extract_encyclopedia_prefabs import index, json_file, matrix, text_file

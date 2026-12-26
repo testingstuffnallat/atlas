@@ -8,6 +8,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
+#include <sstream>
 #include <string>
 #include <stdexcept>
 #include <vector>
@@ -69,3 +71,11 @@ inline float terrain_height(terrain_vertex a, terrain_vertex b, terrain_vertex c
 inline double terrain_number(const char*& p){char* end=nullptr;double value=std::strtod(p,&end);if(end==p||!std::isfinite(value))throw std::runtime_error("Invalid OBJ number");p=end;return value;}
 inline int terrain_index(const char*& p){while(*p==' '||*p=='\t')p++;char* end=nullptr;long value=std::strtol(p,&end,10);if(end==p||value<=0||value>INT32_MAX)throw std::runtime_error("Invalid OBJ index");p=end;return int(value)-1;}
 inline void terrain_token_end(const char*& p){while(*p&&*p!=' '&&*p!='\t')p++;}
+// JSON escaping keeps acknowledgment paths exact even for unusual filenames.
+inline std::string jsonPath(const std::string& value) {
+ std::ostringstream out; out << '"'; for (unsigned char c : value) {
+  if (c == '"' || c == '\\') out << '\\' << c;
+  else if (c < 32) out << "\\u" << std::hex << std::setw(4) << std::setfill('0') << int(c) << std::dec;
+  else out << c;
+ } out << '"'; return out.str();
+}

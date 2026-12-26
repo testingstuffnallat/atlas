@@ -7,7 +7,7 @@ AssetStudio negates OBJ vertex X; undo that before Unity transform composition.
 """
 
 from pathlib import Path
-from game_layout import game_root, bundle_dir, find_bundle, dotnet
+from game_layout import game_root, find_bundle
 import argparse, json, hashlib
 import xml.etree.ElementTree as ET
 import numpy as np

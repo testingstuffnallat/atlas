@@ -5,7 +5,7 @@ No live save, procedural loot or external coordinates are inferred.
 """
 
 from pathlib import Path
-from game_layout import game_root, bundle_dir, find_bundle, dotnet
+from game_layout import bundle_dir
 import json, re, struct, hashlib
 import extract_world as w
 from augment_object_catalog import database, require_prefabs

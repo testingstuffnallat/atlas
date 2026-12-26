@@ -8,7 +8,7 @@ entries themselves carry no model previews.
 """
 
 from import_status import status
-import argparse, base64, concurrent.futures, hashlib, json, math, os, re, shutil, struct, subprocess, threading, xml.etree.ElementTree as ET
+import argparse, base64, concurrent.futures, json, math, os, re, shutil, struct, subprocess, threading, xml.etree.ElementTree as ET
 from pathlib import Path
 from extract_encyclopedia_details import component_rows, scalar
 from game_layout import bundle_dir

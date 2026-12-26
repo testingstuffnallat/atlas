@@ -1,4 +1,5 @@
 import importlib.util
+import re
 import os
 from pathlib import Path
 import sys
@@ -163,7 +164,25 @@ class PackagingTests(unittest.TestCase):
         )
         # Links to files that ship beside the packaged README stay relative.
         self.assertIn("](docs/BASE_BUILDING_RULES.md)", text)
+        self.assertIn("](docs/RELEASING.md)", text)
         self.assertFalse((p.ROOT / "distribution/PUBLIC_README.md").exists())
+        # Native package: maintainer docs and the distribution notices
+        # copy do not ship, so those links point at the repository and
+        # at the THIRD-PARTY copy that does ship.
+        native = p.packaged_readme(native=True)
+        self.assertIn("](docs/BASE_BUILDING_RULES.md)", native)
+        self.assertIn(
+            "](https://github.com/testingstuffnallat/atlas/blob/main/"
+            "docs/RELEASING.md)",
+            native,
+        )
+        self.assertIn(
+            "](https://github.com/testingstuffnallat/atlas/blob/main/"
+            "docs/TARGETED_RULES.md)",
+            native,
+        )
+        self.assertIn("](THIRD-PARTY/THIRD_PARTY_NOTICES.md)", native)
+        self.assertNotIn("](distribution/THIRD_PARTY_NOTICES.md)", native)
 
     def test_rejects_embedded_game_dataset(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -243,32 +262,156 @@ class PackagingTests(unittest.TestCase):
             report = p.audit_tree(Path(tmp))
             self.assertFalse(report["game_data_present"])
 
-    def test_native_package_excludes_maintainer_only_files(self):
+    def test_native_package_is_exactly_the_allowlist(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
-            for folder in ["tools", "importer", "distribution", "assets", "docs"]:
+            for folder in p.NATIVE_ALLOWLIST:
                 p.copy_sources(p.ROOT / folder, out / folder, native=True)
             files = {
                 f.relative_to(out).as_posix() for f in out.rglob("*") if f.is_file()
             }
+            expected = {
+                folder + "/" + name
+                for folder, names in p.NATIVE_ALLOWLIST.items()
+                for name in names
+            }
+            self.assertEqual(files, expected)
             for excluded in [
+                # Maintainer docs and embedded duplicates.
                 "docs/BELOW_ZERO_SUPPORT.md",
                 "docs/MAINTAINERS.md",
+                "docs/RELEASING.md",
+                "docs/TARGETED_RULES.md",
+                "docs/MCP.md",
+                "docs/command-descriptions.json",
                 "assets/base-plan-benchmark.json",
+                "assets/atlas-icon.rgba",
+                "assets/README.md",
+                "tools/read_save.py",
+                "tools/save_base_plans.py",
+                # Helper sources: packaged helpers are prebuilt.
+                "tools/raster_mesh_depth.cpp",
+                "tools/terrain_mesh_io.h",
+                "importer/SchemaProbe/Program.cs",
+                "importer/TerrainProbe/Program.cs",
+                "importer/README.md",
+                # Source-checkout / maintainer tooling.
                 "distribution/package_release.py",
+                "distribution/republish_helpers.py",
+                "distribution/republish_terrain_probe.py",
+                "distribution/THIRD_PARTY_NOTICES.md",
             ]:
                 self.assertNotIn(excluded, files)
             self.assertFalse(
                 any(f.startswith("distribution/licenses/") for f in files)
             )
+            p.audit_tree(out)
+
+    def test_every_native_folder_file_is_classified(self):
+        # A new file must be decided: ship it (NATIVE_ALLOWLIST) or
+        # name it maintainer-only here. Nothing ships by default.
+        maintainer_only = {
+            "tools": lambda rel: (
+                rel.startswith("test_")
+                or rel == "test_support.py"
+                or rel.endswith((".cpp", ".h"))
+                or rel in {"read_save.py", "save_base_plans.py"}
+            ),
+            "importer": lambda rel: (
+                rel == "README.md"
+                or rel.startswith(("SchemaProbe/", "TerrainProbe/", "tests/"))
+            ),
+            "distribution": lambda rel: (
+                rel.startswith(("licenses/", "tests/"))
+                or rel
+                in {
+                    "THIRD_PARTY_NOTICES.md",
+                    "lock_python_dependencies.py",
+                    "package_release.py",
+                    "prepare_release_ci.py",
+                    "republish_helpers.py",
+                    "republish_terrain_probe.py",
+                }
+            ),
+            "assets": lambda rel: rel
+            in {
+                "Atlas.icns",
+                "Atlas.ico",
+                "Atlas.rc",
+                "README.md",
+                "atlas-icon.rgba",
+                "base-plan-benchmark.json",
+            },
+            "docs": lambda rel: rel.startswith("screenshots/")
+            or rel
+            in {
+                ".nojekyll",
+                "ARCHITECTURE.md",
+                "BELOW_ZERO_SUPPORT.md",
+                "BIOME_MESH.md",
+                "GUI_CONSISTENCY.md",
+                "MAINTAINERS.md",
+                "MCP.md",
+                "MESH_DEPTH.md",
+                "MESH_DEPTH_PROTOTYPE.md",
+                "MODEL_RENDERING.md",
+                "RELEASING.md",
+                "SECURITY.md",
+                "TARGETED_RULES.md",
+                "TERRAIN_IMPORT.md",
+                "atlas-icon.png",
+                "command-descriptions.json",
+                "index.html",
+                "TERRAIN_COLOURS.md",
+            },
+        }
+        unclassified = []
+        for folder, allowed in p.NATIVE_ALLOWLIST.items():
+            for path in sorted((p.ROOT / folder).rglob("*")):
+                if not path.is_file():
+                    continue
+                relative = path.relative_to(p.ROOT / folder)
+                if any(part in p.EXCLUDE_PARTS for part in relative.parts):
+                    continue
+                rel = relative.as_posix()
+                if rel not in allowed and not maintainer_only[folder](rel):
+                    unclassified.append(folder + "/" + rel)
+        self.assertEqual(unclassified, [])
+    def test_source_zip_includes_embedded_files_and_tests(self):
+        # The source ZIP must build and test standalone: web-map/ is
+        # embedded by the Rust binary and was missing, and tools tests
+        # were excluded while importer/distribution tests shipped.
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            for folder in p.SOURCE_FOLDERS:
+                p.copy_sources(p.ROOT / folder, out / folder, native=False)
+            files = {
+                f.relative_to(out).as_posix() for f in out.rglob("*") if f.is_file()
+            }
             for kept in [
-                "distribution/bootstrap_tools.py",
-                "distribution/tool-catalog.json",
-                "docs/BASE_BUILDING_RULES.md",
-                "assets/atlas-icon.png",
+                "web-map/index.html",
+                "web-map/app.js",
+                "web-map/style.css",
+                "tools/test_dump_parse.py",
+                "importer/tests/test_importer.py",
+                "distribution/tests/test_packaging.py",
             ]:
                 self.assertIn(kept, files)
+            # Every file the binary embeds must be in the source ZIP.
+            for rust in (p.ROOT / "src").rglob("*.rs"):
+                for target in re.findall(
+                    r'include_(?:str|bytes)!\("([^"]+)"\)',
+                    rust.read_text(encoding="utf-8"),
+                ):
+                    embedded = (rust.parent / target).resolve()
+                    relative = embedded.relative_to(p.ROOT.resolve()).as_posix()
+                    self.assertIn(relative, files, f"{rust} embeds {target}")
+            # Screenshots stay in the repository, not the ZIP.
+            self.assertFalse(
+                any(f.startswith("docs/screenshots/") for f in files)
+            )
             p.audit_tree(out)
+
     def test_packaged_schema_probe_is_stamped_against_bundled_source(self):
         # The package bundles importer/SchemaProbe source beside the
         # prebuilt helper. Without a stamp, bootstrap compares mtimes
@@ -291,6 +434,40 @@ class PackagingTests(unittest.TestCase):
                     [target / "SchemaProbe.dll"], sources, stamp_dir=target
                 )
             )
+
+    def test_packaged_terrain_probe_is_stamped_like_schema_probe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "publish"
+            for folder in [source, source / "below-zero"]:
+                folder.mkdir(parents=True)
+                for name in p.TERRAIN_HELPER_FILES:
+                    (folder / name).write_bytes(b"helper")
+            target = root / "resources/terrain-probe"
+            p.copy_terrain_helper(source, target)
+            self.assertTrue((target / ".atlas-helper-source.json").is_file())
+            sources = p.helper_source_files(p.ROOT / "importer/TerrainProbe")
+            os.utime(target / "TerrainProbe.dll", (1000, 1000))
+            self.assertFalse(
+                p.helper_stale(
+                    [target / "TerrainProbe.dll"], sources, stamp_dir=target
+                )
+            )
+
+    def test_supplied_terrain_probe_older_than_source_is_rejected(self):
+        # An unstamped supplied helper used to skip the stale check
+        # entirely (only a stamped one was checked), so packaging
+        # could ship and stamp a helper older than the source.
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "publish"
+            for folder in [source, source / "below-zero"]:
+                folder.mkdir(parents=True)
+                for name in p.TERRAIN_HELPER_FILES:
+                    path = folder / name
+                    path.write_bytes(b"old helper")
+                    os.utime(path, (1000, 1000))
+            with self.assertRaisesRegex(p.SetupError, "older than"):
+                p.prepare_terrain(str(source), None)
 
     def test_supplied_schema_probe_older_than_source_is_rejected(self):
         # An unstamped supplied helper used to skip the stale check

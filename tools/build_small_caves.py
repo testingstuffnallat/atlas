@@ -1,8 +1,7 @@
 """Name local mesh cave spaces using authored game slot biome labels and batch tags."""
 
 from pathlib import Path
-from game_layout import game_root, bundle_dir, find_bundle, dotnet
-import json, subprocess, collections, struct, os
+import json, subprocess, collections, os
 from game_world import bz_small_group
 from game_profile import profile_from_metadata
 

@@ -2311,6 +2311,21 @@ class Importer:
         sections.ensure_dir(target.parent, parents=True, exist_ok=True)
         shutil.copy2(candidates[0], target)
 
+    def schema_probe_path(self):
+        """The one SchemaProbe location: explicit, else the published helper.
+
+        There is deliberately no build-output fallback: bootstrap
+        stale-checks the explicit/packaged/published helper against its
+        source, and a helper in the project's build folder would
+        bypass that check and could serve evidence in an older format.
+        """
+        explicit = getattr(getattr(self, "args", None), "schema_probe", None)
+        return (
+            Path(explicit)
+            if explicit
+            else HERE / "SchemaProbe/published/SchemaProbe.dll"
+        )
+
     def schema(self, events=False, reference=False, types=None):
         lock = self.__dict__.setdefault("_schema_lock", threading.Lock())
         with lock:
@@ -2376,11 +2391,7 @@ class Importer:
                 progress=None,
             )
             return
-        helper = (
-            self.args.schema_probe or HERE / "SchemaProbe/published/SchemaProbe.dll"
-        )
-        if not helper.is_file():
-            helper = HERE / "SchemaProbe/bin/Release/net8.0/SchemaProbe.dll"
+        helper = self.schema_probe_path()
         if not helper.is_file():
             raise RuntimeError(
                 "SchemaProbe.dll is missing. Use the release package or build importer/SchemaProbe with the documented release tooling."
@@ -2431,9 +2442,7 @@ class Importer:
     def world_profile(self):
         if not self.profile.pointer_reference:
             return
-        helper = (
-            self.args.schema_probe or HERE / "SchemaProbe/published/SchemaProbe.dll"
-        )
+        helper = self.schema_probe_path()
         scene = self.build / "work/world-scene-transforms.json"
         profile = self.build / "evidence/world-profile.json"
         self.run(
@@ -2743,8 +2752,7 @@ class Importer:
             return cache_key.binary_digest(getattr(args, "assetstudio", None))
         if kind == "schema_probe":
             return cache_key.binary_digest(
-                getattr(args, "schema_probe", None)
-                or HERE / "SchemaProbe/published/SchemaProbe.dll"
+                self.schema_probe_path()
             )
         if kind == "terrain_probe":
             return cache_key.binary_digest(
@@ -3085,7 +3093,7 @@ class Importer:
                 "--dotnet",
                 self.args.dotnet,
                 "--schema-probe",
-                self.args.schema_probe or HERE / "SchemaProbe/published/SchemaProbe.dll",
+                self.schema_probe_path(),
             )
             staging = materials.parent / ("terrain-colours-materials.staging-" + uuid.uuid4().hex)
             try:
@@ -3396,9 +3404,7 @@ class Importer:
             "xml",
         )
         if self.profile.pointer_reference:
-            helper = (
-                self.args.schema_probe or HERE / "SchemaProbe/published/SchemaProbe.dll"
-            )
+            helper = self.schema_probe_path()
             self.run(
                 [
                     self.args.dotnet,
@@ -3522,9 +3528,7 @@ class Importer:
                 "--export-asset-list",
                 "xml",
             )
-            helper = (
-                self.args.schema_probe or HERE / "SchemaProbe/published/SchemaProbe.dll"
-            )
+            helper = self.schema_probe_path()
             self.run(
                 [
                     self.args.dotnet,
@@ -3771,11 +3775,11 @@ class Importer:
         # Console commands come from handler methods in the game
         # assembly itself; SchemaProbe discovers and decompiles them,
         # extract_commands reads parameter types from that evidence.
-        helper = (
-            self.args.schema_probe or HERE / "SchemaProbe/published/SchemaProbe.dll"
-        )
+        helper = self.schema_probe_path()
         if not helper.is_file():
-            helper = HERE / "SchemaProbe/bin/Release/net8.0/SchemaProbe.dll"
+            raise RuntimeError(
+                "SchemaProbe.dll is missing. Use the release package or build importer/SchemaProbe with the documented release tooling."
+            )
         # TeleportCommandData is a serialized ScriptableObject, not
         # code: its location names are the accepted biome/goto
         # values. Filtering by asset name missed it (the asset's
@@ -3942,8 +3946,7 @@ class Importer:
             "--assetstudio",
             self.args.assetstudio,
             "--schema-probe",
-            self.args.schema_probe
-            or HERE / "SchemaProbe/published/SchemaProbe.dll",
+            self.schema_probe_path(),
             "--dotnet",
             self.args.dotnet,
             "--work",
@@ -5283,12 +5286,6 @@ class Importer:
         for name, _ in validators:
             if name in errors:
                 raise errors[name]
-
-    def copy_encyclopedia(self, ready):
-        shutil.copy2(self.build / "data/encyclopedia.json", ready / "encyclopedia.json")
-        shutil.copytree(
-            self.build / "data/encyclopedia-images", ready / "encyclopedia-images"
-        )
 
     # Work subdirectories whose contents are reusable caches shared with
     # the main build tree when an addon generates in isolation.
@@ -6750,8 +6747,7 @@ class Importer:
                 "--dotnet",
                 self.args.dotnet,
                 "--schema-probe",
-                self.args.schema_probe
-                or HERE / "SchemaProbe/published/SchemaProbe.dll",
+                self.schema_probe_path(),
                 *extra,
                 *(
                     [
@@ -6806,7 +6802,7 @@ class Importer:
             "--dotnet",
             self.args.dotnet,
             "--schema-probe",
-            self.args.schema_probe or HERE / "SchemaProbe/published/SchemaProbe.dll",
+            self.schema_probe_path(),
         )
 
     def object_models(self):
@@ -6828,7 +6824,7 @@ class Importer:
             "--dotnet",
             self.args.dotnet,
             "--schema-probe",
-            self.args.schema_probe or HERE / "SchemaProbe/published/SchemaProbe.dll",
+            self.schema_probe_path(),
         )
 
     def fragment_models(self):
@@ -6892,7 +6888,7 @@ class Importer:
             "--dotnet",
             self.args.dotnet,
             "--schema-probe",
-            self.args.schema_probe or HERE / "SchemaProbe/published/SchemaProbe.dll",
+            self.schema_probe_path(),
         )
         index = sections.read(
             self.build / "data/fragment-models", "index.json", {}
@@ -6931,7 +6927,7 @@ class Importer:
             "--dotnet",
             self.args.dotnet,
             "--schema-probe",
-            self.args.schema_probe or HERE / "SchemaProbe/published/SchemaProbe.dll",
+            self.schema_probe_path(),
         )
 
     def aurora(self):
@@ -7197,10 +7193,6 @@ def main(argv=None):
     p.add_argument("--assetstudio", type=Path)
     p.add_argument("--dotnet")
     p.add_argument("--schema-probe", type=Path)
-    p.add_argument(
-        "--ilspycmd",
-        help="Compatibility option; not needed because SchemaProbe embeds ILSpy engine",
-    )
     p.add_argument("--rasterizers", type=Path)
     p.add_argument("--cancel-file", type=Path)
     p.add_argument("--scratch", type=Path, help="Import work folder (inside the Atlas data directory)")

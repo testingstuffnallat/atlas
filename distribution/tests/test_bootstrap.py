@@ -465,6 +465,11 @@ class HelperStalenessTests(unittest.TestCase):
             self.assertTrue(b.helper_needs_build(helper, source))
             os.utime(helper, (3000, 3000))
             self.assertFalse(b.helper_needs_build(helper, source))
+            # A shared header newer than the helper also needs a rebuild.
+            header = root / "terrain_mesh_io.h"
+            header.write_text("// shared", encoding="utf-8")
+            os.utime(header, (4000, 4000))
+            self.assertTrue(b.helper_needs_build(helper, source))
 
 
 class StaleHelperTests(unittest.TestCase):
@@ -538,18 +543,8 @@ class StaleHelperTests(unittest.TestCase):
             os.utime(
                 root / "importer/SchemaProbe/SchemaProbe.csproj", (2000, 2000)
             )
-            asset = Path(t) / "assetstudio/AssetStudioModCLI.dll"
-            asset.parent.mkdir(parents=True)
-            asset.write_bytes(b"asset")
             with self.assertRaisesRegex(b.SetupError, "older than its source"):
-                b.ensure_schema_probe(
-                    root,
-                    Path(t) / "cache",
-                    b.Reporter(),
-                    str(packaged),
-                    asset,
-                    "dotnet",
-                )
+                b.ensure_schema_probe(root, str(packaged))
             # A current packaged helper (newer than the source) and a
             # packaged layout with no source both stay trusted.
             os.utime(packaged, (3000, 3000))
@@ -558,14 +553,7 @@ class StaleHelperTests(unittest.TestCase):
             # compare file identity, not path spelling.
             self.assertTrue(
                 os.path.samefile(
-                    b.ensure_schema_probe(
-                        root,
-                        Path(t) / "cache",
-                        b.Reporter(),
-                        str(packaged),
-                        asset,
-                        "dotnet",
-                    ),
+                    b.ensure_schema_probe(root, str(packaged)),
                     packaged,
                 )
             )
@@ -576,7 +564,7 @@ class StaleHelperTests(unittest.TestCase):
             (root / "importer/SchemaProbe").mkdir(parents=True)
             (root / "importer/SchemaProbe/SchemaProbe.csproj").write_text("<Project/>")
             with self.assertRaisesRegex(b.SetupError, "republish_helpers"):
-                b.ensure_schema_probe(root, Path(t)/"cache", b.Reporter(), None, Path(t)/"asset.dll", "dotnet")
+                b.ensure_schema_probe(root)
 
     def test_packaged_missing_terrain_probe_errors(self):
         with tempfile.TemporaryDirectory() as t:

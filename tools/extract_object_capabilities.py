@@ -6,10 +6,10 @@ root Pickupable state, not save/runtime inventory or scripted conditions.
 """
 
 from pathlib import Path
-from game_layout import game_root, bundle_dir, find_bundle, dotnet
+from game_layout import game_root
 import json, re, collections, hashlib, xml.etree.ElementTree as ET
 from build_catalog import category
-from dump_parse import dump_scalar
+from dump_parse import dump_scalar, goid
 
 BASE = Path(__file__).resolve().parents[1]
 ROOT = BASE
@@ -37,14 +37,6 @@ def ent_tech_map(text, enum):
         if tech and tech != "None":
             result[stem] = tech
     return result
-
-
-def goid(text):
-    m = re.search(
-        r"PPtr<GameObject> m_GameObject\n\t\tint m_FileID = 0\n\t\tSInt64 m_PathID = (-?\d+)",
-        text,
-    )
-    return int(m[1]) if m else None
 
 
 def dump(folder):

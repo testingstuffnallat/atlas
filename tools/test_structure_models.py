@@ -1,6 +1,6 @@
 """Placement composition and authored facility selection regressions."""
 
-import os, tempfile, unittest
+import tempfile, unittest
 from pathlib import Path
 import numpy as np
 from extract_structure_models import facility, instance_matrix, group_placements

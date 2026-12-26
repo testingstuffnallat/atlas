@@ -8,7 +8,7 @@ parser fix or a bundled-tool upgrade re-exports instead of serving
 stale dumps until someone bumps a version string.
 """
 
-import concurrent.futures, hashlib, json, os, subprocess, xml.etree.ElementTree as ET
+import concurrent.futures, json, os, subprocess, xml.etree.ElementTree as ET
 from pathlib import Path
 from fs_utils import ensure_dir, resolve_path
 import cache_key

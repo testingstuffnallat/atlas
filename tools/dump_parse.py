@@ -78,3 +78,12 @@ def dump_scalar(text, key, indent=r"\t", floats=True, json_values=False):
         return int(raw)
     except ValueError:
         return raw
+
+
+def goid(text):
+    """GameObject PathID a component dump belongs to, or None."""
+    match = re.search(
+        r"PPtr<GameObject> m_GameObject\n\t\tint m_FileID = 0\n\t\tSInt64 m_PathID = (-?\d+)",
+        text,
+    )
+    return int(match[1]) if match else None

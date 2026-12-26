@@ -133,10 +133,6 @@ class GameProfile:
                 return index
         return None
 
-    @property
-    def is_below_zero(self):
-        return self.id == "below-zero"
-
     def requires_file(self, name):
         """True unless `name` is exclusive to another game."""
         return all(

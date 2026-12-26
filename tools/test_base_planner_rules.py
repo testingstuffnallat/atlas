@@ -1,6 +1,5 @@
 """Synthetic source/prefab fixtures; no actual game content is distributed."""
 
-import json
 from pathlib import Path
 import tempfile
 import unittest

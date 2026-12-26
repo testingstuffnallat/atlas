@@ -5,7 +5,7 @@ AssetStudio procedure. No web, save simulation or game file modification.
 """
 
 from pathlib import Path
-from game_layout import game_root, bundle_dir, find_bundle, dotnet
+from game_layout import game_root, find_bundle
 import argparse, json, re, hashlib, math
 from dump_parse import numeric_scalar
 

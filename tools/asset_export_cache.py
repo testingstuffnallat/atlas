@@ -40,7 +40,6 @@ batched output tree is deleted after storing, which only unlinks.
 """
 
 import concurrent.futures
-import hashlib
 import json
 import os
 import shutil

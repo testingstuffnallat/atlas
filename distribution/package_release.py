@@ -13,7 +13,6 @@ import json
 import os
 from pathlib import Path
 import plistlib
-import re
 import shutil
 import subprocess
 import sys
@@ -226,62 +225,171 @@ def audit_tree(root, executable=None):
     }
 
 
-# Files that only maintainers need. The application package (native=True)
-# ships runtime code and user docs; the source ZIP keeps everything.
-# Notably distribution/licenses (210 files) duplicates the curated
-# THIRD-PARTY notices assembled beside it, and BELOW_ZERO_SUPPORT.md
-# carries a maintainer's local paths.
-NATIVE_EXCLUDE = {
-    "distribution": {
-        "licenses",
-        "tests",
-        "package_release.py",
-        "prepare_release_ci.py",
-        "lock_python_dependencies.py",
-        "republish_terrain_probe.py",
+# Native package contents are an explicit allowlist, not a denylist:
+# a new file in these folders does not ship until it is listed here,
+# and the packaging tests fail until every file is classified as
+# shipping or maintainer-only. The application package ships runtime
+# code and user docs only:
+# - maintainer docs (docs/RELEASING.md, TARGETED_RULES.md and the rest)
+#   stay in the repository/source ZIP; the packaged README links them
+#   there instead of shipping copies;
+# - files embedded in the binary (docs/MCP.md,
+#   docs/command-descriptions.json, tools/read_save.py,
+#   tools/save_base_plans.py, assets/base-plan-benchmark.json,
+#   assets/atlas-icon.rgba) are not duplicated beside it;
+# - C++ and C# helper sources stay out: packaged helpers are prebuilt
+#   and stamped, and bootstrap trusts a helper with no source beside
+#   it (source checkouts stale-check against the source they have);
+# - distribution/republish_helpers.py and republish_terrain_probe.py
+#   are source-checkout tools. Packaged releases ship helpers
+#   prebuilt and import never compiles, so they do not ship native;
+# - distribution/licenses/ (213 files) duplicates the curated
+#   THIRD-PARTY notices assembled beside the package, and
+#   THIRD_PARTY_NOTICES.md itself ships once, under THIRD-PARTY/;
+# - docs/BELOW_ZERO_SUPPORT.md is maintainer investigation notes,
+#   not user documentation, so it is not allowlisted either.
+NATIVE_ALLOWLIST = {
+    "tools": {
+        "addressables_catalog.py",
+        "asset_export_cache.py",
+        "augment_ion_cubes.py",
+        "augment_object_catalog.py",
+        "augment_placeholder_objects.py",
+        "base_planner_physics.py",
+        "base_planner_rules.py",
+        "base_planner_skin.py",
+        "base_planner_textures.py",
+        "below_zero_reference.py",
+        "breakable_resource.py",
+        "build_catalog.py",
+        "build_entity_identifiers.py",
+        "build_small_caves.py",
+        "cache_key.py",
+        "drillable_rules.py",
+        "dump_parse.py",
+        "event_text.py",
+        "extract_aurora_hazards.py",
+        "extract_aurora_models.py",
+        "extract_aurora_shape.py",
+        "extract_base_planner.py",
+        "extract_cave_batches.py",
+        "extract_commands.py",
+        "extract_crafting_icons.py",
+        "extract_encyclopedia.py",
+        "extract_encyclopedia_details.py",
+        "extract_encyclopedia_prefabs.py",
+        "extract_event_audio.py",
+        "extract_events.py",
+        "extract_field_guide.py",
+        "extract_fragment_models.py",
+        "extract_full_terrain.py",
+        "extract_model_textures.py",
+        "extract_object_capabilities.py",
+        "extract_overlay_sites.py",
+        "extract_planning.py",
+        "extract_recipes.py",
+        "extract_routes_placement.py",
+        "extract_startmask.py",
+        "extract_structure_models.py",
+        "extract_tech_info.py",
+        "extract_terrain_colours.py",
+        "extract_world.py",
+        "extract_world_features.py",
+        "extract_world_origin.py",
+        "fs_utils.py",
+        "game_layout.py",
+        "game_profile.py",
+        "game_world.py",
+        "import_status.py",
+        "model_bundle_cache.py",
+        "model_materials.py",
+        "placeholder_census.py",
+        "prefab_dump.py",
+        "prepare_ion_cubes.py",
+        "prepare_object_capabilities.py",
+        "prepare_overlay_sites.py",
+        "prepare_placeholder_census.py",
+        "transforms.py",
+        "vehicle_bay_mask.py",
     },
-    "docs": {
-        "MAINTAINERS.md",
-        "ARCHITECTURE.md",
-        "BELOW_ZERO_SUPPORT.md",
-        "MODEL_RENDERING.md",
-        "INVENTORY_TOOL.md",
-        "EVENT_REACHABILITY_AUDIT.md",
+    "importer": {
+        "data_sections.py",
+        "import_game.py",
+        "import_sizes.py",
+        "manage_data.py",
+        "map_profiles.py",
+        "script_progress.py",
+        "terrain_cache.py",
+        "timing.py",
+    },
+    "distribution": {
+        "bootstrap_tools.py",
+        "build-tools.json",
+        "data-sections.json",
+        "map-import-options.json",
+        "python-requirements.lock",
+        "tool-catalog.json",
     },
     "assets": {
-        # Embedded in the binary (include_str!/include_bytes!) or copied
-        # to their platform location separately.
-        "base-plan-benchmark.json",
-        "atlas-icon.rgba",
-        "Atlas.icns",
-        "Atlas.ico",
-        "Atlas.rc",
+        "atlas-icon.png",
     },
-    "tools": {
-        "generate_base_plan_benchmark.py",
-        "atlas_inventory.py",
-        "event_reachability_audit.py",
+    "docs": {
+        "BASE_BUILDING_RULES.md",
+        "BASE_PLACEMENT_RULES.md",
     },
 }
 
 
+# Source ZIP scope: everything needed to build, test and package Atlas
+# from source, including tests and the licence material packaging
+# reads. That includes web-map/, which the Rust binary embeds with
+# include_str! -- omitting it made the source ZIP unbuildable. The
+# screenshots and the GitHub Pages site under docs/ stay out (the
+# packaged README links screenshots in the repository); they remain
+# in the repository itself.
+SOURCE_FOLDERS = (
+    "src",
+    "tools",
+    "importer",
+    "distribution",
+    "assets",
+    "docs",
+    "web-map",
+    ".github",
+)
+
+
 def copy_sources(source, target, native=False):
+    if native:
+        # Explicit allowlist only: an unlisted folder or a missing
+        # listed file is a packaging error, never a silent omission
+        # or an accidental inclusion.
+        if source.name not in NATIVE_ALLOWLIST:
+            raise SetupError(
+                "No native allowlist for " + source.name
+                + "; classify its files in NATIVE_ALLOWLIST first."
+            )
+        for relative in sorted(NATIVE_ALLOWLIST[source.name]):
+            origin = source / relative
+            if not origin.is_file():
+                raise SetupError(
+                    "Allowlisted native file is missing: "
+                    + source.name + "/" + relative
+                )
+            destination = target / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(origin, destination)
+        return
     for p in source.rglob("*"):
         relative = p.relative_to(source)
         if any(part in EXCLUDE_PARTS for part in relative.parts):
             continue
         if p.name == ".DS_Store":
             continue
-        if source.name == "tools" and p.name.startswith("test_"):
-            continue
         if source.name == "docs" and (
             relative.parts[0] == "screenshots"
             or p.name in {"index.html", "atlas-icon.png", ".nojekyll"}
         ):
-            continue
-        if native and (p.name.startswith("test_") or "tests" in relative.parts):
-            continue
-        if native and relative.parts[0] in NATIVE_EXCLUDE.get(source.name, set()):
             continue
         if not p.is_file():
             continue
@@ -544,15 +652,6 @@ def prepare_terrain(
     """
     if source:
         published = Path(source)
-        if (published / ".atlas-helper-source.json").is_file() and helper_stale(
-            [published / name for name in TERRAIN_HELPER_FILES],
-            helper_source_files(ROOT / "importer/TerrainProbe"),
-            stamp_dir=published,
-        ):
-            raise SetupError(
-                "Supplied TerrainProbe is older than importer/TerrainProbe "
-                "source; republish it before packaging."
-            )
         for label, subfolder, _profile, _flag in TERRAIN_VARIANTS:
             folder = published if subfolder is None else published / subfolder
             if not _terrain_variant_complete(folder):
@@ -563,6 +662,26 @@ def prepare_terrain(
                     "below-zero/ folder), or omit it and build both variants "
                     "with --game-managed and --below-zero-managed."
                 )
+        # Like SchemaProbe, an explicitly supplied helper must match
+        # the source, by stamp when it has one and by mtime otherwise:
+        # an unstamped old helper must not be packaged and stamped as
+        # current. CI extracts the pinned archive fresh after
+        # checkout, so its files are newer than the source.
+        helper_files = [
+            published / name for name in TERRAIN_HELPER_FILES
+        ] + [
+            published / "below-zero" / name
+            for name in TERRAIN_HELPER_FILES
+        ]
+        if helper_stale(
+            helper_files,
+            helper_source_files(ROOT / "importer/TerrainProbe"),
+            stamp_dir=published,
+        ):
+            raise SetupError(
+                "Supplied TerrainProbe is older than importer/TerrainProbe "
+                "source; republish it before packaging."
+            )
         return published
     published = (
         Path(published_dir)
@@ -645,17 +764,31 @@ REPO_URL = "https://github.com/testingstuffnallat/atlas"
 REPO_RAW_URL = "https://raw.githubusercontent.com/testingstuffnallat/atlas/main"
 
 
-def packaged_readme():
+def packaged_readme(native=False):
     """Root README.md adjusted for life inside a package/source ZIP.
 
-    Relative links to files that ship beside it (docs/*.md, LICENSE,
-    assets/atlas-icon.png, distribution/THIRD_PARTY_NOTICES.md) keep
-    working; screenshot paths do not ship, so they become absolute URLs.
+    Screenshot paths do not ship in either, so they become absolute
+    URLs. In the native package the maintainer docs and the
+    distribution copy of the third-party notices do not ship either
+    (see NATIVE_ALLOWLIST): those links point at the repository and
+    at the THIRD-PARTY copy that does ship. Links to files that ship
+    beside the README keep working relatively, as they all do in the
+    source ZIP.
     """
     text = (ROOT / "README.md").read_text(encoding="utf-8")
-    return text.replace(
+    text = text.replace(
         "docs/screenshots/", REPO_RAW_URL + "/docs/screenshots/"
     )
+    if native:
+        for doc in ("docs/RELEASING.md", "docs/TARGETED_RULES.md"):
+            text = text.replace(
+                "](" + doc + ")", "](" + REPO_URL + "/blob/main/" + doc + ")"
+            )
+        text = text.replace(
+            "](distribution/THIRD_PARTY_NOTICES.md)",
+            "](THIRD-PARTY/THIRD_PARTY_NOTICES.md)",
+        )
+    return text
 
 
 def copy_schema_helper(source, target):
@@ -668,13 +801,12 @@ def copy_schema_helper(source, target):
     for required in SCHEMA_PROBE_REQUIRED:
         if not (target / required).is_file():
             raise SetupError("Incomplete SchemaProbe publish output: " + required)
-    # The package also bundles importer/SchemaProbe source, so without
-    # a stamp bootstrap stale-checks the shipped helper by mtime
-    # against that source. Extraction or copying that inverts mtimes
-    # would reject the prebuilt helper and demand a .NET SDK rebuild
-    # on an end user's machine. The stamp makes the check
-    # content-based; prepare_schema has already verified the helper
-    # matches this source before it is stamped.
+    # Stamp the shipped helper with its source digest, as
+    # prepare_schema has already verified the helper matches this
+    # source. The native package does not bundle the source, so
+    # bootstrap trusts the helper there; the stamp keeps the check
+    # content-based if the helper is ever copied into a source
+    # checkout, where mtimes alone could reject or trust it wrongly.
     write_helper_stamp(target, helper_source_files(ROOT / "importer/SchemaProbe"))
 
 
@@ -698,6 +830,13 @@ def copy_terrain_helper(source, target):
         destination.mkdir(parents=True, exist_ok=True)
         for name in TERRAIN_HELPER_FILES:
             shutil.copy2(selected / name, destination / name)
+    # Stamp the shipped helper with its source digest, like
+    # SchemaProbe: prepare_terrain has already verified it matches
+    # this source, and the stamp keeps bootstrap's check
+    # content-based if the helper is copied into a source checkout.
+    write_helper_stamp(
+        target, helper_source_files(ROOT / "importer/TerrainProbe")
+    )
 
 
 def archive(root, destination):
@@ -781,7 +920,7 @@ def build(args):
             shutil.copy2(
                 ROOT / "assets/Atlas.icns", package / "Contents/Resources/Atlas.icns"
             )
-        for folder in ["tools", "importer", "distribution", "assets", "docs"]:
+        for folder in NATIVE_ALLOWLIST:
             copy_sources(ROOT / folder, resources / folder, native=True)
         # C# helper is intentionally bundled; game DLLs are never helper inputs here.
         copy_schema_helper(schema, resources / "schema-probe")
@@ -791,7 +930,9 @@ def build(args):
             python_runtime(
                 resources / "runtime/python", platform_id, output / ".tool-downloads"
             )
-        (resources / "README.md").write_text(packaged_readme(), encoding="utf-8")
+        (resources / "README.md").write_text(
+            packaged_readme(native=True), encoding="utf-8"
+        )
         (resources / "VERSION").write_text(VERSION + "\n", encoding="utf-8")
         shutil.copy2(ROOT / "LICENSE", resources / "LICENSE")
         notices = resources / "THIRD-PARTY"
@@ -847,15 +988,7 @@ def build(args):
         # The archive name stays Atlas-source.zip for download URLs;
         # the version travels inside it.
         (source / "VERSION").write_text(VERSION + "\n", encoding="utf-8")
-        for folder in [
-            "src",
-            "tools",
-            "importer",
-            "distribution",
-            "assets",
-            "docs",
-            ".github",
-        ]:
+        for folder in SOURCE_FOLDERS:
             copy_sources(ROOT / folder, source / folder, native=False)
         audit_tree(source)
         archive(source, output / "Atlas-source.zip")

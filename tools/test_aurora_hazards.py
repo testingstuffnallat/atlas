@@ -1,4 +1,4 @@
-from test_support import data_file, evidence_file
+from test_support import data_file
 
 """Check authored hazard defaults, transforms and projection semantics offline."""
 from pathlib import Path

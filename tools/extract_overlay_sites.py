@@ -6,9 +6,10 @@ work/poi-targets/<stem>. Reads only game files; no web or save data.
 """
 
 from pathlib import Path
-from game_layout import game_root, bundle_dir, find_bundle, dotnet
+from game_layout import bundle_dir
 import json, re, struct, collections, hashlib, xml.etree.ElementTree as ET
 import extract_world as w
+from dump_parse import goid
 
 BASE = Path(__file__).resolve().parents[1]
 ROOT = BASE
@@ -26,14 +27,6 @@ def kind(path):
     if "/databoxes/" in p:
         return "DataBox"
     return None
-
-
-def goid(text):
-    m = re.search(
-        r"PPtr<GameObject> m_GameObject\n\t\tint m_FileID = 0\n\t\tSInt64 m_PathID = (-?\d+)",
-        text,
-    )
-    return int(m[1]) if m else None
 
 
 # Follow the exported transform chain to place nested prefab objects in the correct coordinate frame.

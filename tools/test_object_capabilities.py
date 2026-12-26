@@ -1,6 +1,6 @@
-from test_support import data_file, evidence_file
+from test_support import data_file
 from pathlib import Path
-import unittest, json, struct, hashlib
+import unittest, json, struct
 from extract_object_capabilities import classify, ent_tech_map
 
 BASE = Path(__file__).resolve().parents[1]

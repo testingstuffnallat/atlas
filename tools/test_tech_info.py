@@ -1,4 +1,4 @@
-from test_support import data_file, evidence_file
+from test_support import data_file
 
 """Validate extracted game statistics and links without requiring the game."""
 from pathlib import Path

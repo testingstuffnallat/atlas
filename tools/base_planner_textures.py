@@ -11,7 +11,6 @@ import concurrent.futures
 import copy
 import hashlib
 import json
-import os
 import shutil
 import struct
 import threading

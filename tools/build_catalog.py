@@ -1,7 +1,6 @@
 """Audit display categories and numbered variants from local extracted game data."""
 
 from pathlib import Path
-from game_layout import game_root, bundle_dir, find_bundle, dotnet
 import json, re, collections
 
 BASE = Path(__file__).resolve().parents[1]

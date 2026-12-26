@@ -7,7 +7,6 @@ from the selected installation and written to its optional local data cache.
 
 from import_status import status
 import argparse, hashlib, io, json, os, re, shutil, struct, subprocess
-import xml.etree.ElementTree as ET
 from pathlib import Path
 from game_layout import bundle_dir
 from fs_utils import ensure_dir
@@ -567,7 +566,7 @@ def main():
         "--schema-probe",
         type=Path,
         default=Path(__file__).resolve().parents[1]
-        / "importer/SchemaProbe/bin/Release/net8.0/SchemaProbe.dll",
+        / "importer/SchemaProbe/published/SchemaProbe.dll",
     )
     extract(p.parse_args())
 

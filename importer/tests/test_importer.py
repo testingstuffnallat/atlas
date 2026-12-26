@@ -1,6 +1,6 @@
 """Asset-free tests: fake layouts and cancellation never need copied game data."""
 
-import argparse, hashlib, importlib.util, json, re, struct, subprocess, sys, tempfile, threading, unittest
+import argparse, hashlib, importlib.util, json, struct, subprocess, sys, tempfile, threading, unittest
 from pathlib import Path
 
 MODULE = Path(__file__).resolve().parents[1] / "import_game.py"

@@ -1,7 +1,7 @@
 """Read-only full prefab export for authored ion-cube placeholder recovery."""
 
 from pathlib import Path
-from game_layout import game_root, bundle_dir, find_bundle, dotnet
+from game_layout import bundle_dir, dotnet
 from asset_export_cache import ExportCache
 from prefab_dump import dump_complete
 import argparse

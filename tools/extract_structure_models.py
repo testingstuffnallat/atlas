@@ -15,7 +15,6 @@ from extract_encyclopedia_prefabs import (
     prefab_dependencies,
     dependency_index,
     build_model,
-    matrix,
 )
 from extract_aurora_models import preview
 from model_bundle_cache import BundleCache, TextureCache

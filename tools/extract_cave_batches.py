@@ -1,6 +1,5 @@
 import sys, json, collections
 from pathlib import Path
-from game_layout import game_root, bundle_dir, find_bundle, dotnet
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import extract_world as e

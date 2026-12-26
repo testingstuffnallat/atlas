@@ -1,7 +1,7 @@
 """Read-only AssetStudio source export for extract_overlay_sites.py."""
 
 from pathlib import Path
-from game_layout import game_root, bundle_dir, find_bundle, dotnet
+from game_layout import bundle_dir, dotnet
 import argparse, json, re, struct, xml.etree.ElementTree as ET
 from asset_export_cache import ExportCache
 from extract_world import msg

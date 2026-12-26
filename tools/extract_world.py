@@ -1,12 +1,13 @@
 """Offline decoder derived from the supplied game's ILSpy-decompiled serializers."""
 
 from pathlib import Path
-from game_layout import game_root, bundle_dir, find_bundle, dotnet
+from game_layout import game_root
 from game_profile import profile_for_game_root
 from game_world import origin, world_dir
-import struct, json, re, math, collections, hashlib, os, sys, time
+import struct, json, re, math, collections, os, sys
 from dump_parse import jsonc
 from fs_utils import ensure_dir
+from transforms import rotate
 
 GAME = game_root()
 BASE = Path(__file__).resolve().parents[1]
@@ -71,19 +72,6 @@ def text(d, k):
 def vec(b, n=3, defaults=None):
     f = fields(b)
     return [one(f, i + 1, defaults[i] if defaults else 0) for i in range(n)]
-
-
-def rotate(q, v):
-    x, y, z, w = q
-    vx, vy, vz = v
-    tx = 2 * (y * vz - z * vy)
-    ty = 2 * (z * vx - x * vz)
-    tz = 2 * (x * vy - y * vx)
-    return [
-        vx + w * tx + y * tz - z * ty,
-        vy + w * ty + z * tx - x * tz,
-        vz + w * tz + x * ty - y * tx,
-    ]
 
 
 def _rotation_matrix(q):

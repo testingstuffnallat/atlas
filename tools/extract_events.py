@@ -8,30 +8,21 @@ no saves are read. Descriptions are localization text or generated from extracte
 from import_status import status
 import argparse, hashlib, json, re
 from pathlib import Path
+from event_text import (
+    LISTENER_FIELD_PREFIXES,
+    PLACEHOLDER_KEY,
+    _concise_event_title,
+    clean,
+)
 from extract_encyclopedia import jsonc
 from fs_utils import ensure_dir
 
 KINDS = {0: "PDA", 1: "Radio", 2: "Encyclopedia", 3: "Story"}
 
-# Explicit name rule for empty PDA catalogue placeholders. A placeholder
-# referenced by story data the extractor can see is published, labelled
-# as a placeholder; an unreferenced one stays hidden. Serialized
-# references inside targeted story prefab bundles are dumped by the
-# importer into prefab-scan and scanned; references outside that
-# targeted scan stay hidden, stated in the output limitations.
-# Delimited token, not only a prefix: Call_Test1 counts, Contest_Log
-# and Testament_Log do not. The empty-message check at the call site
-# is what keeps a real entry with such a name visible.
-PLACEHOLDER_KEY = re.compile(
-    r"(?i)(?:^|[_\-])(test|deprecated|unused|obsolete)(?=$|[_\-]|\d)"
-)
-# StoryGoal parent fields that listen for a goal instead of triggering it.
-LISTENER_FIELD_PREFIXES = (
-    "disableOn",
-    "branchOn",
-    "listenFor",
-    "prerequisite",
-)
+# Serialized placeholder references inside targeted story prefab
+# bundles are dumped by the importer into prefab-scan and scanned;
+# references outside that targeted scan stay hidden, stated in the
+# output limitations (see event_text.PLACEHOLDER_KEY).
 # Component fields whose name looks like a trigger but whose code
 # only observes the goal (NotifyGoalComplete comparison or an
 # IsGoalComplete check, never Trigger). Verified against decompiled
@@ -81,50 +72,6 @@ def blocks(text, kind):
     if len(result) != expected:
         raise ValueError(f"Incomplete {kind} array: {len(result)}/{expected}")
     return result
-
-
-def clean(text):
-    # Unity subtitle timing and formatting controls are not visible dialogue.
-    return re.sub(r"<[^>]*>", "", text).strip()
-
-
-def _normalised_event_text(value):
-    return " ".join(str(value).casefold().split()).strip(" .!?")
-
-
-def _event_fallback_title(key):
-    text = key.removeprefix("world:").removeprefix("Log_").replace("_", " ")
-    text = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", text)
-    return " ".join(text.split()) or key
-
-
-def _concise_event_title(key, candidates, message):
-    """Pick a title, rejecting localization values that are dialogue.
-
-    Some Below Zero ``Log_<goal>`` values contain the full call
-    transcript rather than a heading. A candidate is only a title
-    when it is one short line and does not repeat the message;
-    otherwise the goal key itself is the honest concise name. The
-    full text remains in ``message`` and therefore in search.
-    """
-    message_normalised = _normalised_event_text(message)
-    for candidate in candidates:
-        title = clean(candidate or "")
-        normalised = _normalised_event_text(title)
-        if (
-            title
-            and "\n" not in title
-            and len(title) <= 96
-            and len(title.split()) <= 14
-            and normalised != message_normalised
-            and not (
-                len(normalised) >= 24
-                and message_normalised
-                and (normalised in message_normalised or message_normalised in normalised)
-            )
-        ):
-            return title
-    return _event_fallback_title(key)
 
 
 # Retain evidence from game code separately from serialized goal fields when describing triggers.

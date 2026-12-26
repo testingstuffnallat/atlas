@@ -1,4 +1,4 @@
-from test_support import data_file, evidence_file
+from test_support import data_file
 from pathlib import Path
 import unittest, json
 from build_catalog import build, category

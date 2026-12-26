@@ -1,7 +1,6 @@
 """Resolve symbolic/numeric TechTypes from game metadata or exact prefab-root tags."""
 
 from pathlib import Path
-from game_layout import game_root, bundle_dir, find_bundle, dotnet
 import json, re, hashlib
 from extract_object_capabilities import dump, scalar, goid, ent_tech_map
 

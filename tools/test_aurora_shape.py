@@ -1,4 +1,4 @@
-from test_support import data_file, evidence_file
+from test_support import data_file
 
 """Analytic coordinate/projection tests and bundled Aurora geometry integrity."""
 from pathlib import Path

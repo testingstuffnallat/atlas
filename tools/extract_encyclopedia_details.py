@@ -6,7 +6,7 @@ runtime rules. No table in this source contains copied game values or game text.
 """
 
 from import_status import status
-import argparse, collections, hashlib, json, re, math
+import argparse, collections, json, re, math
 from pathlib import Path
 from dump_parse import dump_scalar
 from extract_encyclopedia import jsonc, entries_from_dump

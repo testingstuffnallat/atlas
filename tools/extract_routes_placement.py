@@ -5,7 +5,7 @@ No web, terrain inference or live save state is used. Requires Pillow.
 """
 
 from pathlib import Path
-from game_layout import game_root, bundle_dir, find_bundle, dotnet
+from game_layout import game_root, bundle_dir
 from game_world import origin as world_origin
 import json, re, hashlib, shutil, argparse
 

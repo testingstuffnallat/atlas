@@ -5,7 +5,6 @@ also contains a same-size coloured display texture. Export the mask separately
 and reject coloured display imagery before writing an eligibility mask.
 """
 
-import json
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path

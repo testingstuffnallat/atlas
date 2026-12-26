@@ -8,10 +8,10 @@ These are serialized prefab defaults, not live-save current statistics.
 """
 
 from pathlib import Path
-from game_layout import game_root, bundle_dir, find_bundle, dotnet
-import json, re, xml.etree.ElementTree as ET, collections, hashlib
+from game_layout import game_root, find_bundle
+import json, re, xml.etree.ElementTree as ET, hashlib
 from breakable_resource import breakable_yield_ids, parse_breakable_resource
-from dump_parse import dump_scalar, strip_json_comments
+from dump_parse import dump_scalar, goid, strip_json_comments
 
 BASE = Path(__file__).resolve().parents[1]
 ROOT = BASE
@@ -50,14 +50,6 @@ def name(v):
     return LANG.get(ENUM.get(int(v), str(v)), ENUM.get(int(v), str(v)))
 
 
-
-
-def goid(s):
-    m = re.search(
-        r"PPtr<GameObject> m_GameObject\n\t\tint m_FileID = 0\n\t\tSInt64 m_PathID = (-?\d+)",
-        s,
-    )
-    return int(m[1]) if m else None
 
 
 # Collect repeated extracted values without replacing evidence already recorded for a property.
