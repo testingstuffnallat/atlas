@@ -201,8 +201,10 @@ def helper_stale(helper_files, source_files, stamp_dir=None):
     A stamp written at build/download time is authoritative (content
     hashes survive checkouts that reset mtimes). Without a stamp --
     a manual ``dotnet publish`` -- fall back to the rasterizer rule:
-    source newer than the helper means stale. No source (packaged
-    release) means the shipped helper is trusted.
+    source newer than the helper means stale. No source means the
+    shipped helper is trusted; packaged releases bundle the helper
+    source too, so packaging stamps the shipped helper to keep this
+    check content-based rather than mtime-based.
     """
     helper_files = [Path(p) for p in helper_files]
     source_files = [Path(p) for p in source_files if Path(p).is_file()]
@@ -998,7 +1000,7 @@ def _pinned_terrain_source_current(resource_root):
 
 
 def ensure_schema_probe(resource_root, cache, reporter, explicit, asset, dotnet):
-    """Return SchemaProbe.dll, publishing it for source builds.
+    """Return the prebuilt SchemaProbe.dll; never compile during import.
 
     Packaged releases ship schema-probe/; source checkouts publish
     importer/SchemaProbe into importer/SchemaProbe/published/ using
@@ -1007,8 +1009,9 @@ def ensure_schema_probe(resource_root, cache, reporter, explicit, asset, dotnet)
     present, exactly like TerrainProbe: a packaged or explicit helper
     left in a checkout across a pull must not keep serving evidence
     in an older format (console commands without allowed values)
-    while the importer around it has moved on. With no source
-    (packaged release) the shipped helper is trusted.
+    while the importer around it has moved on. Packaged releases
+    bundle that source too, but packaging stamps the shipped helper
+    with its source digest, so it stays trusted without a rebuild.
     """
     resource_root = Path(resource_root)
     cache = Path(cache)
@@ -1027,71 +1030,21 @@ def ensure_schema_probe(resource_root, cache, reporter, explicit, asset, dotnet)
         [fallback], schema_sources, stamp_dir=fallback.parent
     ):
         return fallback
-    # Source builds have no packaged SchemaProbe; publish it from the
-    # checked-in project using Mono.Cecil from the AssetStudio tools.
-    project = resource_root / "importer/SchemaProbe/SchemaProbe.csproj"
-    cecil = next(Path(asset).parent.rglob("Mono.Cecil.dll"), None)
-    sdk = None
-    for candidate in dict.fromkeys(filter(None, [dotnet, shutil.which("dotnet")])):
-        try:
-            sdks = run(
-                [candidate, "--list-sdks"],
-                reporter,
-                cache / "logs/dotnet-sdks.log",
-                environment(candidate),
-            )
-        except Exception:
-            continue
-        if any(
-            line.split(".")[0].isdigit() and int(line.split(".")[0]) >= 8
-            for line in sdks.splitlines()
-            if line.strip()
-        ):
-            sdk = candidate
-            break
-    if not project.is_file() or cecil is None or sdk is None:
-        stale = fallback.is_file() or any(
-            schema.is_file() for schema in candidates
+    # Import never compiles. Packaged releases ship SchemaProbe
+    # prebuilt; source checkouts publish it explicitly with the
+    # republish script after pulling helper source changes.
+    stale = fallback.is_file() or any(schema.is_file() for schema in candidates)
+    raise SetupError(
+        (
+            "SchemaProbe.dll is older than its source. "
+            if stale
+            else "Missing prebuilt SchemaProbe.dll. "
         )
-        raise SetupError(
-            (
-                "SchemaProbe.dll is older than its source and cannot be "
-                "rebuilt. "
-                if stale
-                else "Missing prebuilt SchemaProbe.dll. "
-            )
-            + "Source builds need the .NET 8 SDK "
-            "(https://dotnet.microsoft.com/download/dotnet/8.0) "
-            "so Atlas can publish importer/SchemaProbe; packaged "
-            "releases include it prebuilt."
-        )
-    schema_started = time.monotonic()
-    reporter.emit("tools", "Building SchemaProbe from source")
-    run(
-        [
-            sdk,
-            "publish",
-            str(project),
-            "-c",
-            "Release",
-            "-o",
-            str(fallback.parent),
-            "-p:MonoCecilPath=" + str(cecil),
-        ],
-        reporter,
-        cache / "logs/build-schema-probe.log",
-        environment(sdk),
+        + "Atlas does not compile helpers during import. Packaged "
+        "releases include SchemaProbe prebuilt, so reinstall Atlas; "
+        "in a source checkout run: "
+        "python3 distribution/republish_helpers.py"
     )
-    reporter.emit(
-        "tools",
-        "Finished building SchemaProbe in "
-        + format_duration(time.monotonic() - schema_started),
-    )
-    if not fallback.is_file():
-        raise SetupError("Building SchemaProbe failed: " + str(fallback))
-    write_helper_stamp(fallback.parent, schema_sources)
-    return fallback
-
 
 def ensure_terrain_probe(resource_root, cache, download_tools, reporter, explicit=None):
     """Return the Subnautica TerrainProbe.dll, fetching it for source builds.
@@ -1134,9 +1087,20 @@ def ensure_terrain_probe(resource_root, cache, download_tools, reporter, explici
             stale = True
             continue
         return terrain
+    if resource_root.name == "atlas-distribution":
+        # Packaged releases ship TerrainProbe prebuilt. Missing or
+        # stale means a broken install: error clearly instead of
+        # downloading or compiling a replacement during import.
+        raise SetupError(
+            (
+                "TerrainProbe.dll is older than its source. "
+                if stale
+                else "Missing prebuilt TerrainProbe.dll. "
+            )
+            + "Atlas does not compile helpers during import. "
+            "Reinstall Atlas from a complete packaged release."
+        )
     if not (source_dir / "TerrainProbe.csproj").is_file():
-        # Older packaged release without the helper: Mini2 imports still
-        # work and the full-terrain importer reports the missing helper.
         for terrain in candidates:
             if terrain.is_file():
                 return terrain
@@ -1437,70 +1401,21 @@ def _prepare_locked(args, reporter, cache):
         else resource_root / "bin"
     )
     suffix = ".exe" if os.name == "nt" else ""
-    compiler = None
-    compiler_env = {}
     for name in RASTERIZER_NAMES:
         helper = rasterizers / (name + suffix)
-        # Source builds (cargo build) have no packaged bin/ helpers; compile
-        # them from the checked-in C++ sources when running from a checkout.
-        # A helper older than its source is rebuilt too: bin/ survives
-        # pulls, and a stale helper rejects newer importer options.
         source = resource_root / "tools" / (name + ".cpp")
         if not helper_needs_build(helper, source):
             continue
         stale = helper.is_file()
-        if compiler is None:
-            compiler, compiler_env = find_cpp_compiler()
-        if not source.is_file() or not compiler:
-            raise SetupError(
-                ("Terrain helper is out of date: " if stale
-                 else "Missing packaged terrain helper: ")
-                + str(helper)
-                + ". "
-                + compiler_hint()
-            )
-        helper_started = time.monotonic()
-        reporter.emit(
-            "tools",
-            ("Rebuilding out-of-date terrain helper " if stale
-             else "Building terrain helper ")
-            + name
-            + " from source",
+        raise SetupError(
+            ("Terrain helper is out of date: " if stale
+             else "Missing packaged terrain helper: ")
+            + str(helper)
+            + ". Atlas does not compile helpers during import. Packaged "
+            "releases include it prebuilt, so reinstall Atlas; in a "
+            "source checkout run: "
+            "python3 distribution/republish_helpers.py"
         )
-        rasterizers.mkdir(parents=True, exist_ok=True)
-        # Compile beside the final path and replace only on success:
-        # an interrupted build must not leave a partial helper with a
-        # fresh mtime that the staleness check then trusts. The .obj
-        # also stays beside the helper; the working directory may not
-        # be writable when Atlas is launched from a shortcut.
-        staging = helper.with_name(
-            helper.name + ".building-" + str(os.getpid())
-        )
-        command = compiler_command(
-            compiler, source, staging, obj=staging.with_suffix(".obj")
-        )
-        try:
-            run(
-                command,
-                reporter,
-                cache / ("logs/build-" + name + ".log"),
-                env={**os.environ, **compiler_env} if compiler_env else None,
-            )
-            if not staging.is_file():
-                raise SetupError("Building terrain helper failed: " + str(helper))
-            staging.replace(helper)
-        finally:
-            staging.unlink(missing_ok=True)
-            staging.with_suffix(".obj").unlink(missing_ok=True)
-        reporter.emit(
-            "tools",
-            "Finished building terrain helper "
-            + name
-            + " in "
-            + format_duration(time.monotonic() - helper_started),
-        )
-        if not helper.is_file():
-            raise SetupError("Building terrain helper failed: " + str(helper))
     schema = ensure_schema_probe(
         resource_root, cache, reporter, args.schema_probe, asset, dotnet
     )

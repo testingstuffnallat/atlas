@@ -570,6 +570,21 @@ class StaleHelperTests(unittest.TestCase):
                 )
             )
 
+    def test_missing_schema_probe_errors_without_compiling(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t) / "atlas"
+            (root / "importer/SchemaProbe").mkdir(parents=True)
+            (root / "importer/SchemaProbe/SchemaProbe.csproj").write_text("<Project/>")
+            with self.assertRaisesRegex(b.SetupError, "republish_helpers"):
+                b.ensure_schema_probe(root, Path(t)/"cache", b.Reporter(), None, Path(t)/"asset.dll", "dotnet")
+
+    def test_packaged_missing_terrain_probe_errors(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t) / "atlas-distribution"
+            root.mkdir()
+            with self.assertRaisesRegex(b.SetupError, "Reinstall Atlas"):
+                b.ensure_terrain_probe(root, Path(t)/"cache", True, b.Reporter())
+
     def test_shared_helper_sets_and_platforms(self):
         self.assertEqual(len(b.TERRAIN_PROBE_FILES), 6)
         self.assertIn("below-zero/TerrainProbe.dll", b.TERRAIN_PROBE_FILES)

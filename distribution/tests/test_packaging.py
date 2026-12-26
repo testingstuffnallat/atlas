@@ -1,4 +1,5 @@
 import importlib.util
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -268,6 +269,41 @@ class PackagingTests(unittest.TestCase):
             ]:
                 self.assertIn(kept, files)
             p.audit_tree(out)
+    def test_packaged_schema_probe_is_stamped_against_bundled_source(self):
+        # The package bundles importer/SchemaProbe source beside the
+        # prebuilt helper. Without a stamp, bootstrap compares mtimes
+        # and an extraction that inverts them would reject the shipped
+        # helper and demand a .NET SDK rebuild from the end user.
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "publish"
+            source.mkdir()
+            for name in p.SCHEMA_PROBE_FILES:
+                (source / name).write_bytes(b"helper")
+            target = Path(tmp) / "resources/schema-probe"
+            p.copy_schema_helper(source, target)
+            self.assertTrue((target / ".atlas-helper-source.json").is_file())
+            sources = p.helper_source_files(p.ROOT / "importer/SchemaProbe")
+            # Even with the helper older than every source file, the
+            # content stamp keeps it trusted.
+            os.utime(target / "SchemaProbe.dll", (1000, 1000))
+            self.assertFalse(
+                p.helper_stale(
+                    [target / "SchemaProbe.dll"], sources, stamp_dir=target
+                )
+            )
+
+    def test_supplied_schema_probe_older_than_source_is_rejected(self):
+        # An unstamped supplied helper used to skip the stale check
+        # entirely, so packaging could ship a helper older than the
+        # bundled source and stamp it as current.
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "publish"
+            source.mkdir()
+            dll = source / "SchemaProbe.dll"
+            dll.write_bytes(b"old helper")
+            os.utime(dll, (1000, 1000))
+            with self.assertRaisesRegex(p.SetupError, "older than"):
+                p.prepare_schema(str(source), None)
 
 
 if __name__ == "__main__":

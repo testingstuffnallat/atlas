@@ -464,9 +464,10 @@ def python_runtime(target, platform_id, cache):
 def prepare_schema(source, assetstudio):
     sources = helper_source_files(ROOT / "importer/SchemaProbe")
     if source and (Path(source) / "SchemaProbe.dll").is_file():
-        # An explicitly supplied helper with a stamp must match the
-        # source; CI builds it fresh and ships no stamp.
-        if (Path(source) / ".atlas-helper-source.json").is_file() and helper_stale(
+        # An explicitly supplied helper must match the source, by
+        # stamp when it has one and by mtime otherwise. CI builds it
+        # fresh after checkout, so it is newer than the source.
+        if helper_stale(
             [Path(source) / "SchemaProbe.dll"], sources, stamp_dir=Path(source)
         ):
             raise SetupError(
@@ -657,6 +658,26 @@ def packaged_readme():
     )
 
 
+def copy_schema_helper(source, target):
+    # Deliberate allowlist: an accidental DLL beside the publish output
+    # must not silently become part of the distributed application.
+    target.mkdir(parents=True, exist_ok=True)
+    for name in SCHEMA_PROBE_FILES:
+        if (source / name).is_file():
+            shutil.copy2(source / name, target / name)
+    for required in SCHEMA_PROBE_REQUIRED:
+        if not (target / required).is_file():
+            raise SetupError("Incomplete SchemaProbe publish output: " + required)
+    # The package also bundles importer/SchemaProbe source, so without
+    # a stamp bootstrap stale-checks the shipped helper by mtime
+    # against that source. Extraction or copying that inverts mtimes
+    # would reject the prebuilt helper and demand a .NET SDK rebuild
+    # on an end user's machine. The stamp makes the check
+    # content-based; prepare_schema has already verified the helper
+    # matches this source before it is stamped.
+    write_helper_stamp(target, helper_source_files(ROOT / "importer/SchemaProbe"))
+
+
 def copy_terrain_helper(source, target):
     # Strict allowlist: never copy dependencies from the selected game's Managed directory.
     for variant in (None, "below-zero"):
@@ -763,16 +784,7 @@ def build(args):
         for folder in ["tools", "importer", "distribution", "assets", "docs"]:
             copy_sources(ROOT / folder, resources / folder, native=True)
         # C# helper is intentionally bundled; game DLLs are never helper inputs here.
-        target = resources / "schema-probe"
-        target.mkdir()
-        # Deliberate allowlist: an accidental DLL beside the publish output
-        # must not silently become part of the distributed application.
-        for name in SCHEMA_PROBE_FILES:
-            if (schema / name).is_file():
-                shutil.copy2(schema / name, target / name)
-        for required in SCHEMA_PROBE_REQUIRED:
-            if not (target / required).is_file():
-                raise SetupError("Incomplete SchemaProbe publish output: " + required)
+        copy_schema_helper(schema, resources / "schema-probe")
         copy_terrain_helper(terrain, resources / "terrain-probe")
         compile_rasterizers(resources / "bin", args.cxx, platform_id)
         if not args.no_bundle_python:

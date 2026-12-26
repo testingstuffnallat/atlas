@@ -124,7 +124,7 @@ For map or terrain-texture problems, launch Atlas with `--log` to record structu
 
 ## Build from source
 
-You need [Rust](https://rustup.rs/) and Python 3.10–3.13. No game files are needed to compile, but a source build still needs a data import before it can show game content, and first import needs a C++17 compiler (terrain helpers) and the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) (SchemaProbe). Packaged releases include those prebuilt and bundle their own Python.
+You need [Rust](https://rustup.rs/) and Python 3.10–3.13. No game files are needed to compile, but a source build still needs a data import before it can show game content, Import never compiles helpers: before first import, publish them once with `python3 distribution/republish_helpers.py` (needs a C++17 compiler and the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)), and rerun it after pulling helper source changes. Packaged releases include those prebuilt and bundle their own Python.
 
 ```sh
 cargo build --release --locked   # binary in target/release/
