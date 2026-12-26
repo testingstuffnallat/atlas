@@ -2863,6 +2863,7 @@ fn step_label(name: &str) -> String {
         "extract_cave_batches.py" => "Caves",
         "prepare_overlay_sites.py" | "extract_overlay_sites.py" => "Overlay sites",
         "prepare_ion_cubes.py" | "augment_ion_cubes.py" => "Ion cubes",
+        "prepare_placeholder_census.py" | "augment_placeholder_objects.py" => "Nested objects",
         "augment_object_catalog.py" | "build_catalog.py" => "Object catalogue",
         "prepare_object_capabilities.py" | "extract_object_capabilities.py" => {
             "Object capabilities"

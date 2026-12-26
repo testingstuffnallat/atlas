@@ -6554,9 +6554,17 @@ class Importer:
         self.parallel_stages(
             [("catalog-scanner", scanner), ("catalog-prefabs", prefabs)]
         )
+        self.step("Reading nested prefab objects")
+        self.tool(
+            "prepare_placeholder_census.py",
+            self.game,
+            "--assetstudio",
+            self.args.assetstudio,
+        )
         self.tool("extract_overlay_sites.py", self.game)
         self._signal_ready("overlay-sites.json")
         self.tool("augment_object_catalog.py", self.game)
+        self.tool("augment_placeholder_objects.py", self.game)
         self.step("Reading prefab pickup, interaction and item properties")
         self.prepare_stats()
         self.step("Generating item statistics")
