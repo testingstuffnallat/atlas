@@ -98,6 +98,11 @@ pub struct Knowledge {
     /// Fauna TechTypes with aggressive/attack behaviour components
     /// in the encyclopedia-details import.
     pub hostile_fauna_techs: std::collections::BTreeSet<String>,
+    /// Fauna TechTypes that only retaliate when provoked
+    /// (AggressiveOnDamage with no proactive aggression). Shown
+    /// with passive fauna under a Defensive badge, never counted
+    /// as hostile for safety or nearest-hostile.
+    pub defensive_fauna_techs: std::collections::BTreeSet<String>,
     /// Fauna TechTypes with any behaviour-component evidence in the
     /// details import. Absence means behaviour is unknown, not
     /// proven passive.
@@ -273,8 +278,9 @@ fn assemble(values: &[Arc<Value>], revisions: &[u64]) -> Result<Knowledge, Strin
             techs
         })
         .collect();
-    let (hostile_fauna_techs, known_fauna_techs) = {
+    let (hostile_fauna_techs, defensive_fauna_techs, known_fauna_techs) = {
         let mut hostile = std::collections::BTreeSet::new();
+        let mut defensive = std::collections::BTreeSet::new();
         let mut known = std::collections::BTreeSet::new();
         if let Some(entries) = details["entries"].as_object() {
             for entry in entries.values() {
@@ -306,24 +312,35 @@ fn assemble(values: &[Arc<Value>], revisions: &[u64]) -> Result<Knowledge, Strin
                 if components.is_empty() && structured.is_null() {
                     continue;
                 }
-                // Aggression/attack behaviour, not merely a melee
-                // damage component: peaceful leviathans such as sea
-                // treaders carry a melee component for collisions.
-                let aggressive = structured["hostile"].as_bool().unwrap_or_else(|| {
-                    components.iter().any(|component| {
-                        component.starts_with("Aggressive")
-                            || component.contains("AttackLastTarget")
-                            || component.starts_with("DamagePlayer")
-                            || matches!(
-                                *component,
-                                "AttackCyclops"
-                                    | "AttackLargeTarget"
-                                    | "AttachAndSuck"
-                                    | "EMPAttack"
-                                    | "RangedAttack"
-                            )
-                    })
+                // Proactive aggression/attack behaviour, not merely
+                // a melee damage component: peaceful leviathans such
+                // as sea treaders carry a melee component for
+                // collisions. AggressiveOnDamage alone is defensive
+                // (retaliates only when provoked), never hostile.
+                // Older structured imports recorded retaliatory-only
+                // fauna as hostile with retaliatory_only set, so
+                // that flag overrides hostile here.
+                let proactive = components.iter().any(|component| {
+                    (component.starts_with("Aggressive") && *component != "AggressiveOnDamage")
+                        || component.contains("AttackLastTarget")
+                        || component.starts_with("DamagePlayer")
+                        || matches!(
+                            *component,
+                            "AttackCyclops"
+                                | "AttackLargeTarget"
+                                | "AttachAndSuck"
+                                | "EMPAttack"
+                                | "RangedAttack"
+                        )
                 });
+                let retaliatory = structured["defensive"].as_bool().unwrap_or(false)
+                    || structured["retaliatory_only"].as_bool().unwrap_or(false)
+                    || (structured.is_null() && components.contains(&"AggressiveOnDamage"));
+                let aggressive = structured["hostile"]
+                    .as_bool()
+                    .map(|hostile| hostile && !retaliatory)
+                    .unwrap_or(proactive);
+                let defensive_only = retaliatory && !aggressive;
                 for tech in entry["techtypes"]
                     .as_array()
                     .into_iter()
@@ -333,11 +350,13 @@ fn assemble(values: &[Arc<Value>], revisions: &[u64]) -> Result<Knowledge, Strin
                     known.insert(tech.to_owned());
                     if aggressive {
                         hostile.insert(tech.to_owned());
+                    } else if defensive_only {
+                        defensive.insert(tech.to_owned());
                     }
                 }
             }
         }
-        (hostile, known)
+        (hostile, defensive, known)
     };
     let food_search = guide
         .foods
@@ -396,6 +415,7 @@ fn assemble(values: &[Arc<Value>], revisions: &[u64]) -> Result<Knowledge, Strin
         food_fauna_techs,
         leviathan_techs,
         hostile_fauna_techs,
+        defensive_fauna_techs,
         known_fauna_techs,
         entries,
         events,
@@ -690,7 +710,11 @@ mod tests {
                 {"title":"SeaTreader – SeaTreaderMeleeAttack defaults","rows":[]}]},
             "Stalker":{"techtypes":["Stalker"],"sections":[],"aggression":{"hostile":true,"targets":["target"],"components":["AggressiveWhenSeeTarget","StalkerMeleeAttack"],"fields":{},"curves":{}}},
             "Peeper":{"techtypes":["Peeper"],"sections":[
-                {"title":"Peeper – FleeWhenScared defaults","rows":[]}]}
+                {"title":"Peeper – FleeWhenScared defaults","rows":[]}]},
+            "Shuttlebug":{"techtypes":["Shuttlebug"],"sections":[
+                {"title":"Shuttlebug – AggressiveOnDamage defaults","rows":[]},
+                {"title":"Shuttlebug – ShuttlebugMeleeAttack defaults","rows":[]}]},
+            "Gasopod":{"techtypes":["Gasopod"],"sections":[],"aggression":{"hostile":true,"retaliatory_only":true,"targets":["attacker"],"components":["AggressiveOnDamage"],"fields":{},"curves":{}}}
         }}));
         values[7] = Arc::new(serde_json::json!([
             {"id":"peeper","tech_type":"Peeper","category":"Raw materials","ingredients":[]},
@@ -708,6 +732,13 @@ mod tests {
         assert!(!data.hostile_fauna_techs.contains("SeaTreader"));
         assert!(data.known_fauna_techs.contains("Peeper"));
         assert!(data.hostile_fauna_techs.contains("Stalker"));
+        // Retaliatory-only evidence is defensive, never hostile,
+        // from both section titles and older structured imports.
+        assert!(!data.hostile_fauna_techs.contains("Shuttlebug"));
+        assert!(data.defensive_fauna_techs.contains("Shuttlebug"));
+        assert!(!data.hostile_fauna_techs.contains("Gasopod"));
+        assert!(data.defensive_fauna_techs.contains("Gasopod"));
+        assert!(!data.defensive_fauna_techs.contains("Stalker"));
     }
     #[test]
     fn selected_local_reference_deserializes() {

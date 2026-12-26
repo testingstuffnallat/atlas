@@ -117,8 +117,9 @@ struct CategoryResult {
     /// themselves are never shown as amounts.
     total: f64,
     /// Singular expected items only; yields are not folded into
-    /// these counts. The warning flag marks hostile leviathans.
-    items: Vec<(String, String, f64, bool)>,
+    /// these counts. Flags mark hostile leviathans (Warning) and
+    /// defensive retaliatory-only fauna (Defensive badge).
+    items: Vec<(String, String, f64, bool, bool)>,
 }
 #[derive(serde::Serialize)]
 pub(super) struct Comparison {
@@ -142,6 +143,9 @@ struct Entity {
     attack: bool,
     category: Option<SiteCategory>,
     hostile_leviathan: bool,
+    /// Retaliates only when provoked: listed with passive fauna
+    /// under a Defensive badge, excluded from safety/nearest.
+    defensive: bool,
     fauna_unknown: bool,
 }
 #[allow(clippy::too_many_arguments)] // classification evidence inputs
@@ -427,7 +431,7 @@ fn compare(
         let categories = SiteCategory::ALL
             .into_iter()
             .map(|category| {
-                let mut items = BTreeMap::<String, (String, f64, bool)>::new();
+                let mut items = BTreeMap::<String, (String, f64, bool, bool)>::new();
                 for ((item_category, entity), count) in &category_counts {
                     if *item_category != category {
                         continue;
@@ -438,16 +442,21 @@ fn compare(
                     } else {
                         e.tech.clone()
                     };
-                    let row =
-                        items
-                            .entry(identity)
-                            .or_insert((e.name.clone(), 0., e.hostile_leviathan));
+                    let row = items.entry(identity).or_insert((
+                        e.name.clone(),
+                        0.,
+                        e.hostile_leviathan,
+                        e.defensive,
+                    ));
                     row.1 += count;
                     row.2 |= e.hostile_leviathan;
+                    row.3 |= e.defensive;
                 }
                 let mut items = items
                     .into_iter()
-                    .map(|(tech, (name, count, warning))| (tech, name, count, warning))
+                    .map(|(tech, (name, count, warning, defensive))| {
+                        (tech, name, count, warning, defensive)
+                    })
                     .collect::<Vec<_>>();
                 items.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.1.cmp(&b.1)));
                 CategoryResult {
@@ -684,7 +693,11 @@ impl Dashboard {
                 let deposit = crate::resource_estimates::is_deposit(&info, &e.tech)
                     || e.prefab.to_lowercase().contains("/drillable/");
                 let leviathan = data.leviathan_techs.contains(&e.tech);
-                let hostile = data.hostile_fauna_techs.contains(&e.tech) || attack;
+                // Hostile is proactive aggression evidence only. Bite/
+                // attack damage fields are capability, not hostility:
+                // defensive fauna carry them too.
+                let hostile = data.hostile_fauna_techs.contains(&e.tech);
+                let defensive = !hostile && data.defensive_fauna_techs.contains(&e.tech);
                 Entity {
                     tech: e.tech.clone(),
                     name: if deposit {
@@ -706,12 +719,14 @@ impl Dashboard {
                     ),
                     // A melee component alone does not make a
                     // leviathan hostile; aggression evidence does.
-                    hostile_leviathan: leviathan && data.hostile_fauna_techs.contains(&e.tech),
+                    hostile_leviathan: leviathan && hostile,
+                    defensive,
                     fauna_unknown: kind == Kind::Fauna
                         && !data.known_fauna_techs.contains(&e.tech)
                         && !data.food_fauna_techs.contains(&e.tech)
                         && !leviathan
-                        && !hostile,
+                        && !hostile
+                        && !defensive,
                 }
             })
             .collect();
@@ -1122,7 +1137,6 @@ impl Dashboard {
         }
         let wanted = self.wanted_materials.clone();
         let wanted_only = self.wanted_only;
-        let mut wanted_toggles: Vec<String> = vec![];
         let Some(comparison) = self.comparison.take() else {
             if self.sites.is_empty() {
                 card(ui, |ui| {
@@ -1356,7 +1370,7 @@ impl Dashboard {
                                     continue;
                                 }
                                 shown += 1;
-                                if self.expected_row(
+                                self.expected_row(
                                     ui,
                                     data,
                                     root,
@@ -1364,12 +1378,11 @@ impl Dashboard {
                                     name,
                                     *count,
                                     false,
-                                    Some(wanted.contains(tech)),
+                                    false,
+                                    wanted.contains(tech),
                                     action,
                                     result.site.position,
-                                ) {
-                                    wanted_toggles.push(tech.clone());
-                                }
+                                );
                             }
                             if shown == 0 {
                                 ui.weak(if wanted_only && !wanted.is_empty() {
@@ -1389,6 +1402,7 @@ impl Dashboard {
                             category,
                             result,
                             &section_filter,
+                            &wanted,
                             action,
                         );
                     }
@@ -1418,7 +1432,9 @@ impl Dashboard {
                                 .default_open(false)
                                 .id_salt(("site-category", &site, &category.label))
                                 .show(ui, |ui| {
-                                    self.category_rows(ui, data, root, category, result, action);
+                                    self.category_rows(
+                                        ui, data, root, category, result, &wanted, action,
+                                    );
                                 });
                             }
                         },
@@ -1427,14 +1443,6 @@ impl Dashboard {
             })
         });
         self.comparison = Some(comparison);
-        if !wanted_toggles.is_empty() {
-            for tech in wanted_toggles {
-                if !self.wanted_materials.remove(&tech) {
-                    self.wanted_materials.insert(tech);
-                }
-            }
-            self.save_sites();
-        }
     }
 }
 
@@ -1729,12 +1737,14 @@ fn marker_button(ui: &mut egui::Ui, enabled: bool) -> bool {
 }
 
 impl Dashboard {
-    /// One expected-object row: optional wanted checkbox, icon,
-    /// name, expected-number badge and the square marker button
-    /// right-aligned. The row itself is not selectable; only the
-    /// checkbox and marker button act. Fixed row height reserves
-    /// the full rectangle, so rows cannot overlap the card bottom.
-    /// Returns true when the wanted checkbox toggled.
+    /// One expected-object row: icon, name, optional Warning or
+    /// Defensive badge, expected-number badge and the square
+    /// marker button right-aligned. Wanted materials are
+    /// highlighted; selection happens only in the Wanted
+    /// Materials box and Add Materials picker, never in cards.
+    /// The row itself is not selectable; only the marker button
+    /// acts. Fixed row height reserves the full rectangle, so
+    /// rows cannot overlap the card bottom.
     #[allow(clippy::too_many_arguments)] // one row's evidence
     fn expected_row(
         &mut self,
@@ -1745,11 +1755,11 @@ impl Dashboard {
         name: &str,
         count: f64,
         warning: bool,
-        wanted: Option<bool>,
+        defensive: bool,
+        highlighted: bool,
         action: &mut Option<Action>,
         position: [f32; 3],
-    ) -> bool {
-        let mut toggled = false;
+    ) {
         let width = ui.available_width().max(0.);
         let (row, _) = ui.allocate_exact_size(
             egui::vec2(width, crate::ui_polish::ICON_SLOT),
@@ -1757,13 +1767,21 @@ impl Dashboard {
         );
         let badge_text = format_expected(count);
         let badge_width = crate::ui_polish::value_box_width(ui, &badge_text);
-        let warning_width = if warning {
-            crate::ui_polish::value_box_width(ui, "Warning") + crate::ui_polish::SPACE_SM
+        let tag = if warning {
+            Some(("Warning", RED(), "Warning: Hostile Leviathan"))
+        } else if defensive {
+            Some(("Defensive", GOLD(), "Retaliates only when provoked"))
         } else {
-            0.
+            None
         };
-        let checkbox_width = if wanted.is_some() { 26. } else { 0. };
-        let right_width = badge_width + warning_width + 28. + 2. * crate::ui_polish::SPACE_SM;
+        let tag_width = tag.map_or(0., |(text, _, _)| {
+            crate::ui_polish::value_box_width(ui, text) + crate::ui_polish::SPACE_SM
+        });
+        let right_width = badge_width + tag_width + 28. + 2. * crate::ui_polish::SPACE_SM;
+        if highlighted {
+            ui.painter()
+                .rect_filled(row, 4., ACCENT().gamma_multiply(0.14));
+        }
         // No inventory icon means no placeholder symbol: the name
         // starts at the left edge (standard padding only) and
         // takes the icon slot's width.
@@ -1774,26 +1792,8 @@ impl Dashboard {
         } else {
             crate::ui_polish::SPACE_SM
         };
-        let name_width = (width - checkbox_width - icon_width - right_width).max(24.);
+        let name_width = (width - icon_width - right_width).max(24.);
         let mut x = row.left();
-        if let Some(ticked) = wanted {
-            let rect = egui::Rect::from_min_size(
-                egui::pos2(x, row.top()),
-                egui::vec2(checkbox_width, row.height()),
-            );
-            let mut value = ticked;
-            ui.scope_builder(
-                egui::UiBuilder::new()
-                    .max_rect(rect)
-                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                |ui| {
-                    if ui.checkbox(&mut value, "").changed() {
-                        toggled = true;
-                    }
-                },
-            );
-            x += checkbox_width;
-        }
         if has_icon {
             let icon_rect = egui::Rect::from_min_size(
                 egui::pos2(x, row.top()),
@@ -1821,9 +1821,13 @@ impl Dashboard {
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
             |ui| {
                 ui.add(
-                    egui::Label::new(&label)
-                        .wrap_mode(egui::TextWrapMode::Truncate)
-                        .selectable(false),
+                    egui::Label::new(if highlighted {
+                        egui::RichText::new(&label).color(ACCENT()).strong()
+                    } else {
+                        egui::RichText::new(&label)
+                    })
+                    .wrap_mode(egui::TextWrapMode::Truncate)
+                    .selectable(false),
                 )
                 .hover_text_once(&label);
             },
@@ -1845,14 +1849,14 @@ impl Dashboard {
                     });
                 }
                 badge(ui, &badge_text, ACCENT());
-                if warning {
-                    badge(ui, "Warning", RED()).hover_text_once("Warning: Hostile Leviathan");
+                if let Some((text, color, hover)) = tag {
+                    badge(ui, text, color).hover_text_once(hover);
                 }
             },
         );
-        toggled
     }
 
+    #[allow(clippy::too_many_arguments)] // one card's evidence
     fn category_rows(
         &mut self,
         ui: &mut egui::Ui,
@@ -1860,12 +1864,13 @@ impl Dashboard {
         root: &std::path::Path,
         category: &CategoryResult,
         result: &SiteResult,
+        wanted: &std::collections::BTreeSet<String>,
         action: &mut Option<Action>,
     ) {
         if category.items.is_empty() {
             ui.weak("None expected.");
         }
-        for (tech, name, count, warning) in &category.items {
+        for (tech, name, count, warning, defensive) in &category.items {
             // The Deposits card already says what these are, so
             // rows show the material name only.
             let name = if category.label == "Deposits" {
@@ -1881,7 +1886,8 @@ impl Dashboard {
                 name,
                 *count,
                 *warning,
-                None,
+                *defensive,
+                wanted.contains(tech),
                 action,
                 result.site.position,
             );
@@ -1898,6 +1904,7 @@ impl Dashboard {
         category: &CategoryResult,
         result: &SiteResult,
         section_filter: &str,
+        wanted: &std::collections::BTreeSet<String>,
         action: &mut Option<Action>,
     ) {
         site_card(
@@ -1916,7 +1923,7 @@ impl Dashboard {
                         });
                     });
                 }
-                self.category_rows(ui, data, root, category, result, action);
+                self.category_rows(ui, data, root, category, result, wanted, action);
             },
         );
     }
@@ -1995,6 +2002,7 @@ mod tests {
                 attack: false,
                 category: Some(SiteCategory::Outcrops),
                 hostile_leviathan: false,
+                defensive: false,
                 fauna_unknown: false,
             },
             Entity {
@@ -2004,6 +2012,7 @@ mod tests {
                 attack: false,
                 category: Some(SiteCategory::Outcrops),
                 hostile_leviathan: false,
+                defensive: false,
                 fauna_unknown: false,
             },
         ];
@@ -2163,6 +2172,7 @@ mod tests {
                     false,
                 ),
                 hostile_leviathan: false,
+                defensive: false,
                 fauna_unknown: false,
             })
             .collect();
@@ -2220,6 +2230,7 @@ mod tests {
                 attack: false,
                 category: Some(SiteCategory::Materials),
                 hostile_leviathan: false,
+                defensive: false,
                 fauna_unknown: false,
             },
             Entity {
@@ -2229,6 +2240,7 @@ mod tests {
                 attack: false,
                 category: Some(SiteCategory::Materials),
                 hostile_leviathan: false,
+                defensive: false,
                 fauna_unknown: false,
             },
             Entity {
@@ -2238,6 +2250,7 @@ mod tests {
                 attack: false,
                 category: Some(SiteCategory::Other),
                 hostile_leviathan: false,
+                defensive: false,
                 fauna_unknown: false,
             },
             Entity {
@@ -2247,6 +2260,7 @@ mod tests {
                 attack: false,
                 category: Some(SiteCategory::Wrecks),
                 hostile_leviathan: false,
+                defensive: false,
                 fauna_unknown: false,
             },
         ];
@@ -2335,6 +2349,7 @@ mod tests {
                 attack: false,
                 category: Some(SiteCategory::Materials),
                 hostile_leviathan: false,
+                defensive: false,
                 fauna_unknown: false,
             },
             Entity {
@@ -2344,6 +2359,7 @@ mod tests {
                 attack: true,
                 category: Some(SiteCategory::HostileFauna),
                 hostile_leviathan: false,
+                defensive: false,
                 fauna_unknown: false,
             },
         ];
@@ -2408,6 +2424,7 @@ mod tests {
             attack: false,
             category: Some(SiteCategory::Other),
             hostile_leviathan: false,
+            defensive: false,
             fauna_unknown: false,
         }];
         let objects = vec![Placement {
@@ -2443,6 +2460,7 @@ mod tests {
             attack: false,
             category,
             hostile_leviathan: false,
+            defensive: false,
             fauna_unknown: false,
         }
     }
@@ -2687,6 +2705,43 @@ mod tests {
         assert_eq!(row.categories[6].total, 1.);
         assert!(row.categories[6].items[0].3);
         assert_eq!(row.predator_expected, 1.);
+        // Defensive retaliatory-only fauna stay in Passive Fauna
+        // with the defensive flag and never count as predators
+        // for safety or nearest-hostile.
+        let mut defensive = test_entity(
+            "Shuttlebug",
+            "Shuttlebug",
+            Kind::Fauna,
+            Some(SiteCategory::PassiveFauna),
+        );
+        defensive.defensive = true;
+        defensive.attack = true;
+        let result = compare(
+            vec![Site {
+                name: "A".into(),
+                position: [0.; 3],
+            }],
+            100.,
+            None,
+            vec![defensive],
+            vec![Placement {
+                position: [0.; 3],
+                entity: 0,
+                source: 0,
+            }],
+            vec![],
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            vec![("Biome".into(), None, None, None, None)],
+        );
+        let row = &result.results[0];
+        assert_eq!(row.categories[4].total, 1.);
+        assert!(row.categories[4].items[0].4);
+        assert_eq!(row.categories[5].total, 0.);
+        assert_eq!(row.predator_expected, 0.);
+        assert!(row.nearest_predator.is_none());
+        assert!(row.predators.is_empty());
     }
     #[test]
     fn add_materials_catalogue_groups_dedupes_and_filters() {

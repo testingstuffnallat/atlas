@@ -11,8 +11,10 @@ modded/added fauna classify by the same evidence.
 
 A melee/damage component alone is not hostility: peaceful fauna carry
 melee components for collisions. Hostility needs an aggression or
-attack behaviour component. AggressiveOnDamage is retaliatory and is
-flagged separately; it still counts as hostile for site safety.
+attack behaviour component. Hostile means proactive aggression
+toward the player, a vehicle or another target. AggressiveOnDamage
+alone is defensive: the creature only retaliates when provoked, so
+it is flagged defensive/retaliatory-only and never hostile.
 """
 import re
 
@@ -95,14 +97,17 @@ def aggression_evidence(scalars, documents=None):
             # recorded so damage values stay attributable.
             components.append(name)
     hostile = any(
-        name in AGGRESSION_COMPONENTS or name.startswith(DAMAGE_PLAYER_PREFIXES)
+        (name in AGGRESSION_COMPONENTS and name != "AggressiveOnDamage")
+        or name.startswith(DAMAGE_PLAYER_PREFIXES)
         for name in components
     )
+    defensive = bool(not hostile and retaliatory and targets == {"attacker"})
     if not components and not fields:
         return None
     return {
         "hostile": hostile,
-        "retaliatory_only": bool(hostile and retaliatory and targets == {"attacker"}),
+        "defensive": defensive,
+        "retaliatory_only": defensive,
         "targets": sorted(targets),
         "components": sorted(set(components)),
         "fields": fields,
@@ -117,6 +122,7 @@ def merge_evidence(items):
         return None
     merged = {
         "hostile": any(item["hostile"] for item in items),
+        "defensive": False,
         "targets": sorted({t for item in items for t in item["targets"]}),
         "components": sorted({c for item in items for c in item["components"]}),
         "fields": {},
@@ -127,7 +133,8 @@ def merge_evidence(items):
             merged["fields"].setdefault(name, {}).update(values)
         for name, curves in item["curves"].items():
             merged["curves"].setdefault(name, {}).update(curves)
-    merged["retaliatory_only"] = bool(
-        merged["hostile"] and set(merged["targets"]) == {"attacker"}
+    merged["defensive"] = bool(
+        not merged["hostile"] and set(merged["targets"]) == {"attacker"}
     )
+    merged["retaliatory_only"] = merged["defensive"]
     return merged

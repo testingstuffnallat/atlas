@@ -807,9 +807,10 @@ code.
   saturate as `100 * (1 - exp(-units / 50))`; thermal saturates
   over 300 m from the nearest imported vent or geyser; safety
   saturates over five expected hostile fauna in the search
-  radius. Hostile means aggressive/attack behaviour components in
-  the encyclopedia-details import or a bite, attack or melee
-  damage field in tech info. Depth, radiation and
+  radius. Hostile means proactive aggressive/attack behaviour
+  components in the encyclopedia-details import; bite, attack or
+  melee damage fields are capability only, and defensive
+  retaliatory-only fauna never count toward safety. Depth, radiation and
   entrances are shown but never scored: no imported rule says what
   depth is best, and the companion model has no entrance records,
   so nearest entrance stays unknown.
@@ -851,8 +852,12 @@ code.
   AggressiveOnDamage, AttackCyclops, AttackLargeTarget,
   AttachAndSuck, EMPAttack, RangedAttack, DamagePlayer*), with
   aggression/bite/damage fields and attack curves retained;
-  AggressiveOnDamage alone is retaliatory. Older imports fall back
-  to encyclopedia-details section titles. Fauna with no behaviour evidence are listed with passive
+  AggressiveOnDamage alone is defensive: listed with passive
+  fauna under a Defensive badge and excluded from safety and
+  nearest-hostile, with no per-species overrides. Older imports
+  fall back to encyclopedia-details section titles, and older
+  structured imports that recorded retaliatory-only fauna as
+  hostile are corrected by their retaliatory flag. Fauna with no behaviour evidence are listed with passive
   fauna and counted as behaviour unknown. Fragments are blueprint
   scan-route TechTypes when planning data proves them.
 - Why: players look for deposits, food, passive and hostile fauna
