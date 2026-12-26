@@ -137,6 +137,11 @@ pub struct Dashboard {
     add_materials_open: bool,
     add_materials_search: String,
     add_materials_selected: BTreeSet<String>,
+    /// Incremented on every Add Materials opening so the window
+    /// gets a fresh identity and resets to its default size.
+    add_materials_open_count: u64,
+    /// Base Locations section filter: "All" or one section title.
+    site_section_filter: String,
     sites_loaded: bool,
     sites_path: PathBuf,
     site_receiver: Option<mpsc::Receiver<sites::Comparison>>,
@@ -230,6 +235,8 @@ impl Default for Dashboard {
             add_materials_open: false,
             add_materials_search: String::new(),
             add_materials_selected: Default::default(),
+            add_materials_open_count: 0,
+            site_section_filter: "All".into(),
             sites_loaded: false,
             sites_path: crate::game_profile::state_dir().join("base-sites.json"),
             site_receiver: None,

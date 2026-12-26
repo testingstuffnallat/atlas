@@ -1920,7 +1920,7 @@ pub fn icon_button(ui: &mut egui::Ui, text: &str, tooltip: &str) -> egui::Respon
 /// Shared dialog window: one place for collapsible/resizable
 /// defaults, sizing and open-state handling. Screens supply only
 /// title, options that differ, and body content.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub struct DialogOptions {
     pub collapsible: bool,
     pub resizable: bool,
@@ -1928,6 +1928,7 @@ pub struct DialogOptions {
     pub min_size: Option<[f32; 2]>,
     pub min_width: Option<f32>,
     pub id: Option<&'static str>,
+    pub id_owned: Option<String>,
     pub anchor_center: bool,
 }
 impl DialogOptions {
@@ -1955,6 +1956,12 @@ impl DialogOptions {
         self.id = Some(id);
         self
     }
+    /// Owned identity, for windows that reset to their default
+    /// size on every opening by taking a fresh id each time.
+    pub fn id_owned(mut self, id: String) -> Self {
+        self.id_owned = Some(id);
+        self
+    }
     pub fn anchor_center(mut self) -> Self {
         self.anchor_center = true;
         self
@@ -1971,6 +1978,9 @@ pub fn dialog_window<R>(
         .collapsible(options.collapsible)
         .resizable(options.resizable);
     if let Some(id) = options.id {
+        window = window.id(egui::Id::new(id));
+    }
+    if let Some(id) = &options.id_owned {
         window = window.id(egui::Id::new(id));
     }
     if let Some(size) = options.default_size {

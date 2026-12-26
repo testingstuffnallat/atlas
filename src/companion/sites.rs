@@ -850,7 +850,10 @@ impl Dashboard {
                 .default_size([420., 520.])
                 .min_size([300., 320.])
                 .anchor_center()
-                .id("add-materials"),
+                // Fresh identity per opening, so the window
+                // resets to its default size every time instead
+                // of remembering the last dragged size.
+                .id_owned(format!("add-materials-{}", self.add_materials_open_count)),
             |ui| {
                 crate::ui_polish::search_field(
                     ui,
@@ -1077,6 +1080,7 @@ impl Dashboard {
                 }
                 if ui.button("Add Materials...").clicked() {
                     self.add_materials_open = true;
+                    self.add_materials_open_count += 1;
                     self.add_materials_search.clear();
                     self.add_materials_selected.clear();
                 }
@@ -1110,6 +1114,7 @@ impl Dashboard {
                 });
             }
         });
+        section_filter_buttons(ui, &mut self.site_section_filter);
         self.add_materials_window(ctx, rules, root);
         if atlas.is_none() {
             Self::import_hint(ui, "Import a map to compare sites.", "map", action);
@@ -1137,6 +1142,7 @@ impl Dashboard {
         let attack_data_known = comparison.attack_data_known;
         let scanner_radii = comparison.scanner_radii;
         let site_count = comparison.results.len();
+        let section_filter = self.site_section_filter.clone();
         crate::ui_polish::central_scroll(ui, "site-comparison", |ui| {
             ui.columns(site_count.max(1), |cols| {
                 for (col, result) in cols.iter_mut().zip(&comparison.results) {
@@ -1149,13 +1155,21 @@ impl Dashboard {
                     });
                     ui.add_space(crate::ui_polish::SPACE_SM);
                     let site = result.site.name.clone();
-                    site_card(ui, &site, "Overview", true, None, |ui| {
+                    site_card(ui, &site, "Overview", true, None, &section_filter, |ui| {
                         ui.colored_label(
                             ACCENT(),
                             crate::identifiers::id_label(&pretty(&result.biome), &result.biome),
                         );
-                        value_row(ui, "Depth", &format!("{:.0} m", (-result.site.position[1]).max(0.)));
-                        value_row(ui, "Water estimate", &amount(result.temperature.map(|v| v as f64), "°C"));
+                        value_row(
+                            ui,
+                            "Depth",
+                            &format!("{:.0} m", (-result.site.position[1]).max(0.)),
+                        );
+                        value_row(
+                            ui,
+                            "Water estimate",
+                            &amount(result.temperature.map(|v| v as f64), "°C"),
+                        );
                         value_row(
                             ui,
                             "Solar depth factor",
@@ -1164,8 +1178,16 @@ impl Dashboard {
                                 .map(|v| format!("{:.0}%", v * 100.))
                                 .unwrap_or_else(|| "–".into()),
                         );
-                        value_row(ui, "Nearest Vent, Geyser", &amount(result.nearest_heat.map(|v| v as f64), " m"));
-                        value_row(ui, "Nearest Wreck, Base", &amount(result.nearest_wreck.map(|v| v as f64), " m"));
+                        value_row(
+                            ui,
+                            "Nearest Vent, Geyser",
+                            &amount(result.nearest_heat.map(|v| v as f64), " m"),
+                        );
+                        value_row(
+                            ui,
+                            "Nearest Wreck, Base",
+                            &amount(result.nearest_wreck.map(|v| v as f64), " m"),
+                        );
                         if result.travel.is_some() {
                             value_row(
                                 ui,
@@ -1180,7 +1202,11 @@ impl Dashboard {
                                 Some(false) => "Outside saved radiation area",
                                 None => "Radiation: no save reading",
                             },
-                            if result.radiation == Some(true) { RED() } else { MUTED() },
+                            if result.radiation == Some(true) {
+                                RED()
+                            } else {
+                                MUTED()
+                            },
                         );
                         ui.horizontal_wrapped(|ui| {
                             if ui.small_button("Find on Map").clicked() {
@@ -1249,6 +1275,7 @@ impl Dashboard {
                             },
                             ACCENT(),
                         )),
+                        &section_filter,
                         |ui| {
                             for part in &score.parts {
                                 value_row(
@@ -1262,50 +1289,58 @@ impl Dashboard {
                             }
                         },
                     );
-                    site_card(ui, &site, "Scanner and Safety", true, None, |ui| {
-                        match (scanner_radii, result.scanner_counts) {
-                            (Some(radii), Some(counts)) => {
-                                value_row(
-                                    ui,
-                                    &format!("Scanner Base ({:.0} m)", radii[0]),
-                                    &format_expected(counts[0]),
-                                );
-                                value_row(
-                                    ui,
-                                    &format!("Scanner Max ({:.0} m)", radii[1]),
-                                    &format_expected(counts[1]),
-                                );
-                            }
-                            _ => {
-                                value_row(ui, "Scanner", "No Imported Rules");
-                            }
-                        }
-                        value_row(
-                            ui,
-                            "Nearest Hostile Fauna",
-                            &result
-                                .nearest_predator
-                                .map(|d| format!("{d:.0} m"))
-                                .unwrap_or_else(|| "None in imported placements".into()),
-                        );
-                        for (tech, name, count, nearest) in result.predators.iter().take(5) {
-                            ui.horizontal(|ui| {
-                                ui.label(crate::identifiers::tech_label(name, tech));
-                                badge(ui, &format_expected(*count), RED());
-                                if let Some(d) = nearest {
-                                    badge(ui, &format!("{d:.0} m"), MUTED());
+                    site_card(
+                        ui,
+                        &site,
+                        "Scanner and Safety",
+                        true,
+                        None,
+                        &section_filter,
+                        |ui| {
+                            match (scanner_radii, result.scanner_counts) {
+                                (Some(radii), Some(counts)) => {
+                                    value_row(
+                                        ui,
+                                        &format!("Scanner Base ({:.0} m)", radii[0]),
+                                        &format_expected(counts[0]),
+                                    );
+                                    value_row(
+                                        ui,
+                                        &format!("Scanner Max ({:.0} m)", radii[1]),
+                                        &format_expected(counts[1]),
+                                    );
                                 }
-                            });
-                        }
-                        value_row(
-                            ui,
-                            "Nearest Entrance",
-                            &match result.nearest_entrance {
-                                Some(d) => format!("{d:.0} m"),
-                                None => "Unknown".into(),
-                            },
-                        );
-                    });
+                                _ => {
+                                    value_row(ui, "Scanner", "No Imported Rules");
+                                }
+                            }
+                            value_row(
+                                ui,
+                                "Nearest Hostile Fauna",
+                                &result
+                                    .nearest_predator
+                                    .map(|d| format!("{d:.0} m"))
+                                    .unwrap_or_else(|| "None in imported placements".into()),
+                            );
+                            for (tech, name, count, nearest) in result.predators.iter().take(5) {
+                                ui.horizontal(|ui| {
+                                    ui.label(crate::identifiers::tech_label(name, tech));
+                                    badge(ui, &format_expected(*count), RED());
+                                    if let Some(d) = nearest {
+                                        badge(ui, &format!("{d:.0} m"), MUTED());
+                                    }
+                                });
+                            }
+                            value_row(
+                                ui,
+                                "Nearest Entrance",
+                                &match result.nearest_entrance {
+                                    Some(d) => format!("{d:.0} m"),
+                                    None => "Unknown".into(),
+                                },
+                            );
+                        },
+                    );
                     let raw_total: f64 = result.materials.iter().map(|(_, _, count)| count).sum();
                     site_card(
                         ui,
@@ -1313,6 +1348,7 @@ impl Dashboard {
                         "Expected Raw Materials",
                         true,
                         Some((format_expected(raw_total), ACCENT())),
+                        &section_filter,
                         |ui| {
                             let mut shown = 0;
                             for (tech, name, count) in &result.materials {
@@ -1345,7 +1381,16 @@ impl Dashboard {
                         },
                     );
                     for category in result.categories.iter().filter(|c| c.main) {
-                        self.category_card(ui, data, root, &site, category, result, action);
+                        self.category_card(
+                            ui,
+                            data,
+                            root,
+                            &site,
+                            category,
+                            result,
+                            &section_filter,
+                            action,
+                        );
                     }
                     let other_total: f64 = result
                         .categories
@@ -1359,6 +1404,7 @@ impl Dashboard {
                         "Other",
                         false,
                         Some((format_expected(other_total), MUTED())),
+                        &section_filter,
                         |ui| {
                             for category in result.categories.iter().filter(|c| !c.main) {
                                 crate::ui_polish::collapsing_header(
@@ -1517,6 +1563,87 @@ fn filter_material_catalogue(
         .collect()
 }
 
+/// Section filter choices under Wanted Materials: All plus each
+/// card section, in card order.
+const SITE_SECTIONS: [&str; 13] = [
+    "All",
+    "Overview",
+    "Site Score",
+    "Scanner and Safety",
+    "Expected Raw Materials",
+    "Outcrops",
+    "Materials",
+    "Deposits",
+    "Food Fauna",
+    "Passive Fauna",
+    "Hostile Fauna",
+    "Leviathans",
+    "Other",
+];
+/// Section filter buttons spanning the full tab width: buttons
+/// pack into rows by their natural label width, wrapping only
+/// when the screen is too narrow, and each row distributes its
+/// leftover width evenly so the row always reaches both edges.
+fn section_filter_buttons(ui: &mut egui::Ui, selected: &mut String) {
+    let available = ui.available_width().max(0.);
+    let spacing = crate::ui_polish::SPACE_SM;
+    let natural: Vec<f32> = SITE_SECTIONS
+        .iter()
+        .map(|label| {
+            ui.painter()
+                .layout_no_wrap(
+                    label.to_string(),
+                    egui::TextStyle::Button.resolve(ui.style()),
+                    egui::Color32::WHITE,
+                )
+                .size()
+                .x
+                + 24.
+        })
+        .collect();
+    let mut rows: Vec<Vec<usize>> = vec![vec![]];
+    let mut row_width = 0.;
+    for (index, width) in natural.iter().enumerate() {
+        let needed = if rows.last().is_some_and(|row| row.is_empty()) {
+            *width
+        } else {
+            spacing + width
+        };
+        if row_width + needed > available && rows.last().is_some_and(|row| !row.is_empty()) {
+            rows.push(vec![]);
+            row_width = 0.;
+        }
+        row_width += if rows.last().is_some_and(|row| row.is_empty()) {
+            *width
+        } else {
+            spacing + width
+        };
+        rows.last_mut().expect("row").push(index);
+    }
+    for row in rows {
+        let gaps = spacing * row.len().saturating_sub(1) as f32;
+        let natural_total: f32 = row.iter().map(|index| natural[*index]).sum();
+        let extra = ((available - gaps - natural_total) / row.len() as f32).max(0.);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = spacing;
+            for index in row {
+                let label = SITE_SECTIONS[index];
+                let width = natural[index] + extra;
+                if ui
+                    .add_sized(
+                        [width, 28.],
+                        egui::Button::new(label).selected(selected == label),
+                    )
+                    .clicked()
+                {
+                    *selected = label.to_owned();
+                }
+            }
+        });
+        ui.add_space(crate::ui_polish::SPACE_XS);
+    }
+}
+
 /// One separate collapsible card in a site's vertical stack,
 /// with an optional total badge at the right of its header.
 fn site_card(
@@ -1525,8 +1652,14 @@ fn site_card(
     title: &str,
     default_open: bool,
     total: Option<(String, egui::Color32)>,
+    section_filter: &str,
     content: impl FnOnce(&mut egui::Ui),
 ) {
+    // Section filter buttons show All sections or only the
+    // selected one, across every compared site.
+    if section_filter != "All" && section_filter != title {
+        return;
+    }
     card(ui, |ui| {
         let mut header = crate::ui_polish::CollapsingCustomHeader::new(
             ui,
@@ -1764,6 +1897,7 @@ impl Dashboard {
         site_name: &str,
         category: &CategoryResult,
         result: &SiteResult,
+        section_filter: &str,
         action: &mut Option<Action>,
     ) {
         site_card(
@@ -1772,6 +1906,7 @@ impl Dashboard {
             &category.label,
             true,
             Some((format_expected(category.total), ACCENT())),
+            section_filter,
             |ui| {
                 if category.label == "Passive Fauna" && result.unknown_fauna > 0. {
                     ui.horizontal(|ui| {
@@ -1811,14 +1946,12 @@ fn radar(ui: &mut egui::Ui, counts: &[f64], maxima: &[f64], names: &[&str]) {
         let text = format!("{}\n{}", names[i], format_expected(*n));
         let text = text
             .lines()
-            .map(|line| {
-                crate::ui_polish::truncate_to_width(ui.painter(), line, &font, size * 0.42)
-            })
+            .map(|line| crate::ui_polish::truncate_to_width(ui.painter(), line, &font, size * 0.42))
             .collect::<Vec<_>>()
             .join("\n");
         let galley = ui.painter().layout_no_wrap(text, font, MUTED());
-        let rect = egui::Align2::CENTER_CENTER
-            .anchor_size(center + dir * (radius + 15.), galley.size());
+        let rect =
+            egui::Align2::CENTER_CENTER.anchor_size(center + dir * (radius + 15.), galley.size());
         ui.painter().galley(rect.min, galley, MUTED());
         points.push(center + dir * (radius * (*n / maxima[i].max(1.)).sqrt() as f32).max(2.));
     }
@@ -2451,8 +2584,23 @@ mod tests {
         assert_eq!(row.materials[0].2, 23.);
     }
     #[test]
+    fn section_filter_lists_all_and_every_main_section() {
+        assert_eq!(SITE_SECTIONS[0], "All");
+        for category in SiteCategory::ALL.iter().filter(|c| c.main()) {
+            assert!(
+                SITE_SECTIONS.contains(&category.label()),
+                "{}",
+                category.label()
+            );
+        }
+        assert!(SITE_SECTIONS.contains(&"Other"));
+    }
+    #[test]
     fn deposit_rows_show_material_name_only() {
-        assert_eq!(deposit_display_name("Large deposit – Copper ore"), "Copper ore");
+        assert_eq!(
+            deposit_display_name("Large deposit – Copper ore"),
+            "Copper ore"
+        );
         assert_eq!(deposit_display_name("Copper ore"), "Copper ore");
     }
     #[test]
