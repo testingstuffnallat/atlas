@@ -138,7 +138,8 @@
     ],
     "requires": [
       "metadata.json",
-      "objects.bin"
+      "objects.bin",
+      "catalog.json"
     ],
     "games": [
       "subnautica"

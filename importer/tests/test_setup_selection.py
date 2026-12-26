@@ -112,12 +112,15 @@ class SetupSelection(unittest.TestCase):
                 worker.execute_setup("mini2-2m", "event-entries,audio", "")
             self.assertEqual(calls, [])
 
-    def test_texture_without_its_mesh_is_rejected_before_extraction(self):
+    def test_texture_without_its_mesh_auto_includes_the_mesh(self):
+        # A checkbox enabled alone completes alone: textures pull
+        # in their matching mesh instead of failing the selection.
         with tempfile.TemporaryDirectory() as temp:
             worker, calls = self.worker(Path(temp))
-            with self.assertRaisesRegex(ValueError, "matching mesh"):
+            with patch("import_game.emit"):
                 worker.execute_setup("mini2-2m", "", "full-quarter")
-            self.assertEqual(calls, [])
+            self.assertIn(("map", True), calls)
+            self.assertIn(("profile", "full-quarter", True), calls)
 
 
 class SetupSchemaUnion(unittest.TestCase):
@@ -233,6 +236,52 @@ class SetupDagDependencies(unittest.TestCase):
             for dep in ("encyclopedia", "events", "crafting"):
                 self.assertLess(order["end:" + dep], order["join:base-planner"])
 
+    def test_file_join_releases_before_producer_node_ends(self):
+        # A consumer joining on a generated file must not wait for
+        # the producer's unrelated tail (terrain/publish): the
+        # 573s log had base-planner idle ~312s for an optional file
+        # ready at 221s while its producer node ended at 518s.
+        with tempfile.TemporaryDirectory() as temp:
+            worker, calls = SetupSelection().worker(Path(temp))
+            release_producer = threading.Event()
+            order = []
+
+            def producer(wait):
+                data = worker.build / "data"
+                (data / "encyclopedia-prefab-data.json").write_text("{}")
+                worker._signal_ready("encyclopedia-prefab-data.json")
+                order.append("signalled")
+                release_producer.wait(timeout=10)
+                order.append("producer-end")
+
+            def consumer(wait):
+                wait("base-planner")
+                order.append("consumer-join")
+                release_producer.set()
+
+            nodes = [
+                ("encyclopedia", [], {}, producer),
+                (
+                    "base-planner",
+                    [],
+                    {
+                        "base-planner": [
+                            (
+                                "encyclopedia",
+                                ("encyclopedia-prefab-data.json",),
+                                "files-optional",
+                            )
+                        ]
+                    },
+                    consumer,
+                ),
+            ]
+            with patch("import_game.emit"):
+                worker._parallel_dag(nodes)
+            self.assertLess(
+                order.index("consumer-join"), order.index("producer-end")
+            )
+
     def test_dag_failure_does_not_abort_independent_or_optional_sections(self):
         # Regression: a crafting failure used to abort every sibling
         # through a shared event, so sections that had run for minutes
@@ -259,7 +308,7 @@ class SetupDagDependencies(unittest.TestCase):
             self.assertIn("base-planner", ended)
             self.assertIn("map", ended)
 
-    def test_dag_required_dependency_failure_fails_only_the_dependent(self):
+    def test_dag_optional_dependency_failure_degrades_planning(self):
         with tempfile.TemporaryDirectory() as temp:
             worker, calls = SetupSelection().worker(Path(temp))
             ended = []
@@ -284,14 +333,12 @@ class SetupDagDependencies(unittest.TestCase):
                         "mini2-2m", "crafting,planning", "mini2-2m"
                     )
             # Crafting is independent of the map and still completes;
-            # planning genuinely needs overlay-sites from the map.
+            # planning's overlay-sites input is optional in its tool,
+            # so a map failure degrades databox routes instead of
+            # losing planning entirely.
             self.assertIn("crafting", ended)
-            self.assertNotIn("planning", ended)
-            self.assertEqual(len(join_errors), 1)
-            self.assertIsInstance(
-                join_errors[0], import_game.DependencyFailed
-            )
-            self.assertIn("overlay-sites.json", str(join_errors[0]))
+            self.assertIn("planning", ended)
+            self.assertEqual(join_errors, [])
 
     def test_dag_partial_publish_satisfies_required_join(self):
         # A map that published its catalog before terrain failed still
@@ -320,6 +367,59 @@ class SetupDagDependencies(unittest.TestCase):
                 with self.assertRaises(import_game.PartialImport):
                     worker.execute_setup("mini2-2m", "planning", "mini2-2m")
             self.assertIn("planning", ended)
+
+
+class StandalonePrerequisiteTests(unittest.TestCase):
+    """A checkbox enabled alone completes alone on a cold dataset."""
+
+    def prepared(self, key, present=()):
+        with tempfile.TemporaryDirectory() as temp:
+            worker, _calls = SetupSelection().worker(Path(temp))
+            for name in present:
+                path = worker.output / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("{}")
+            producers = []
+            worker.execute_addon = lambda producer, **kw: producers.append(
+                producer
+            )
+            with patch("import_game.emit"):
+                worker._prepare_prerequisites(key)
+            return producers
+
+    def test_cold_sections_auto_import_prerequisites(self):
+        self.assertEqual(self.prepared("terrain"), ["world"])
+        self.assertEqual(
+            self.prepared("terrain-colours"), ["world", "terrain"]
+        )
+        self.assertEqual(self.prepared("fragment-models"), ["world"])
+        self.assertEqual(self.prepared("base-models"), ["world"])
+        self.assertEqual(self.prepared("object-models"), ["world"])
+        self.assertEqual(self.prepared("world_features"), ["world"])
+        self.assertEqual(self.prepared("icons"), ["recipes"])
+        self.assertEqual(self.prepared("audio"), ["event-entries"])
+        self.assertEqual(self.prepared("planning"), ["sites"])
+        self.assertEqual(
+            self.prepared("encyclopedia"),
+            ["world", "item-data", "sites", "recipes", "event-entries"],
+        )
+        self.assertEqual(
+            self.prepared("field-guide"), ["encyclopedia", "planning"]
+        )
+
+    def test_warm_dataset_prepares_nothing(self):
+        self.assertEqual(
+            self.prepared(
+                "terrain",
+                present=("metadata.json", "slots.bin", "cave-batches.json"),
+            ),
+            [],
+        )
+        self.assertEqual(
+            self.prepared("planning", present=("overlay-sites.json",)), []
+        )
+        self.assertEqual(self.prepared("crafting"), [])
+        self.assertEqual(self.prepared("base-planner"), [])
 
 
 class ProfileIsolationTests(unittest.TestCase):
@@ -531,8 +631,8 @@ class ColdSetupPrerequisites(unittest.TestCase):
                 node[2],
                 {
                     "fragment-models": [
-                        ("map", ("metadata.json", "catalog.json")),
-                        ("planning", ()),
+                        ("map", ("metadata.json", "catalog.json"), "files"),
+                        ("planning", ("planning.json",), "files-optional"),
                     ]
                 },
             )
@@ -541,7 +641,7 @@ class ColdSetupPrerequisites(unittest.TestCase):
             self.assertEqual(node[1], [])
             self.assertEqual(
                 node[2],
-                {"fragment-models": [("map", ("metadata.json", "catalog.json"))]},
+                {"fragment-models": [("map", ("metadata.json", "catalog.json"), "files")]},
             )
 
 

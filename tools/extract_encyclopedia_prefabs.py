@@ -1586,7 +1586,9 @@ def extract(
 
     result = {"schema_version": 1, "extraction_version": 10, "by_tech": {}}
     all_diagnostics = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=cache_key.capped_workers(4)
+    ) as pool:
         for completed, (tech, data, diagnostics) in enumerate(
             pool.map(export, sorted(mapping.items())), 1
         ):

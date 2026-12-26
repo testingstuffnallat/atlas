@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import asset_export_cache
 from asset_export_cache import (
     ExportCache,
     _manifest,
@@ -410,6 +411,186 @@ class LoadAllKeyTests(unittest.TestCase):
             before = managed_fingerprint(managed)
             (managed / "FMODUnity.dll").write_bytes(b"b-updated")
             self.assertNotEqual(managed_fingerprint(managed), before)
+
+
+class LoadAllMemoTests(unittest.TestCase):
+    """The sibling scan behind --load-all keying runs once per folder.
+
+    Regression: cache_key() rescanned (stat + sampled hash) every
+    sibling bundle for every job, so a stage with hundreds of
+    load-all jobs in one bundle folder paid the full folder scan
+    hundreds of times.
+    """
+
+    def test_dependency_loader_once_per_folder_and_keys_unchanged(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            calls = []
+            bundles, cache = ExportCacheTests().make(root, calls)
+            jobs = ExportCacheTests().jobs(root, bundles)
+            # Unmemoised keys, computed the old way, are the oracle:
+            # memoising must not change any cache key.
+            expected = {
+                job["stem"]: cache_key(
+                    job["source"], job["options"], cache.extra
+                )
+                for job in jobs
+            }
+            with mock.patch.object(
+                asset_export_cache,
+                "_load_all_dependencies",
+                wraps=asset_export_cache._load_all_dependencies,
+            ) as loader:
+                cache.export_many(jobs)
+                cache.export_many(jobs)
+                # Per-bundle option variants in the same folder share
+                # the scan too: raw exports each carry their own
+                # --filter-by-pathid list, and -r / --max-export-tasks
+                # do not affect dependencies.
+                for index, job in enumerate(jobs):
+                    cache.export(
+                        job["source"],
+                        root / f"raw-{index}",
+                        [
+                            "-m",
+                            "exportRaw",
+                            "--load-all",
+                            "--filter-by-pathid",
+                            str(index + 1),
+                            "-r",
+                            "--max-export-tasks",
+                            "2",
+                        ],
+                    )
+                self.assertEqual(loader.call_count, 1)
+                for job in jobs:
+                    key, entry = cache._entry_for(
+                        job["source"], job["options"]
+                    )
+                    self.assertEqual(key, expected[job["stem"]])
+                    self.assertIsNotNone(entry)
+                # A different folder is a different scan, and dropping
+                # --load-all is a different dependency identity.
+                other = root / "other-bundles"
+                other.mkdir()
+                (other / "delta.prefab_abc.bundle").write_bytes(b"delta")
+                cache.export(
+                    other / "delta.prefab_abc.bundle",
+                    root / "delta",
+                    ["-m", "dump", "--load-all"],
+                )
+                self.assertEqual(loader.call_count, 2)
+                cache.export(
+                    jobs[0]["source"], root / "plain", ["-m", "dump"]
+                )
+                self.assertEqual(loader.call_count, 3)
+
+    def test_concurrent_first_access_scans_once(self):
+        import time
+
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            calls = []
+            bundles, cache = ExportCacheTests().make(root, calls)
+            jobs = ExportCacheTests().jobs(root, bundles)
+            expected = {
+                job["stem"]: cache_key(
+                    job["source"], job["options"], cache.extra
+                )
+                for job in jobs
+            }
+            real = asset_export_cache._load_all_dependencies
+
+            def slow_loader(source, options):
+                # Widen the race: without the per-folder lock every
+                # worker would start its own scan here.
+                time.sleep(0.05)
+                return real(source, options)
+
+            keys = {}
+            barrier = threading.Barrier(len(jobs) * 4)
+
+            def probe(index):
+                job = jobs[index % len(jobs)]
+                barrier.wait(timeout=10)
+                keys[index] = cache._entry_for(
+                    job["source"], job["options"]
+                )[0]
+
+            with mock.patch.object(
+                asset_export_cache,
+                "_load_all_dependencies",
+                side_effect=slow_loader,
+            ) as loader:
+                threads = [
+                    threading.Thread(target=probe, args=(index,))
+                    for index in range(len(jobs) * 4)
+                ]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(timeout=10)
+            self.assertEqual(loader.call_count, 1)
+            for index, key in keys.items():
+                self.assertEqual(
+                    key, expected[jobs[index % len(jobs)]["stem"]]
+                )
+
+    def test_memo_is_scoped_to_the_cache_instance(self):
+        # A sibling changing mid-import does not rekey jobs already
+        # keyed by this ExportCache, but the next stage's fresh
+        # ExportCache rescans and rekeys.
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            calls = []
+            bundles, cache = ExportCacheTests().make(root, calls)
+            source = bundles / "alpha.prefab_abc.bundle"
+            options = ["-m", "dump", "--load-all"]
+            before = cache._entry_for(source, options)[0]
+            (bundles / "beta.prefab_abc.bundle").write_bytes(
+                b"beta-updated, different size"
+            )
+            self.assertEqual(cache._entry_for(source, options)[0], before)
+            fresh = ExportCache(
+                root / "cache",
+                "dotnet",
+                root / "AssetStudioModCLI.dll",
+                root / "game/Managed",
+                runner=fake_assetstudio([]),
+                logger=lambda message: None,
+            )
+            self.assertNotEqual(
+                fresh._entry_for(source, options)[0], before
+            )
+            self.assertEqual(
+                fresh._entry_for(source, options)[0],
+                cache_key(source, options, fresh.extra),
+            )
+
+    def test_batch_fallback_reuses_the_computed_key(self):
+        # The per-bundle fallback must not fingerprint the source (or
+        # rescan siblings) a second time: export_many already keyed
+        # every job.
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            calls = []
+            bundles, cache = ExportCacheTests().make(
+                root, calls, ambiguous=True
+            )
+            jobs = ExportCacheTests().jobs(root, bundles)
+            with mock.patch.object(
+                asset_export_cache,
+                "_load_all_dependencies",
+                wraps=asset_export_cache._load_all_dependencies,
+            ) as loader, mock.patch.object(
+                asset_export_cache,
+                "_stat_fingerprint",
+                wraps=asset_export_cache._stat_fingerprint,
+            ) as fingerprint:
+                cache.export_many(jobs)
+            self.assertEqual(len(calls), 4)  # batch + 3 fallbacks
+            self.assertEqual(loader.call_count, 1)
+            self.assertEqual(fingerprint.call_count, len(jobs))
 
 
 if __name__ == "__main__":

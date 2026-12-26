@@ -833,7 +833,7 @@ def validate_reference_data(data):
         raise ValueError("Invalid encyclopedia details format")
 
 
-def validate_fragment_models(data):
+def validate_fragment_models(data, check_provenance=True):
     """Validate fragment index/mesh/sidecar integrity and provenance.
 
     A retained fragment dataset whose planning/metadata/catalog
@@ -916,7 +916,7 @@ def validate_fragment_models(data):
             raise ValueError("Fragment UVs do not match geometry " + mesh_name)
     provenance = doc.get("provenance")
     inputs = provenance.get("inputs") if isinstance(provenance, dict) else None
-    if isinstance(inputs, dict):
+    if check_provenance and isinstance(inputs, dict):
         for name in ("planning.json", "metadata.json", "catalog.json"):
             expected = inputs.get(name)
             if expected is None:
@@ -3417,6 +3417,7 @@ class Importer:
             "--output",
             self.build / "data/recipes.json",
         )
+        self._signal_ready("recipes.json")
         if icons:
             self.icons()
 
@@ -3445,6 +3446,7 @@ class Importer:
             self.build / "work/crafting-icons",
         )
         # The extractor writes the complete Items atlas index, not only craftable recipes.
+        self._signal_ready("crafting-icons.json", "crafting-icons")
 
     def targeted_story_prefab_scan(self, folder):
         """Dump targeted story prefab bundles beside the main dump."""
@@ -3556,6 +3558,7 @@ class Importer:
             "--output",
             self.build / "data",
         )
+        self._signal_ready("events.json")
         if audio:
             self.event_audio()
 
@@ -3731,6 +3734,7 @@ class Importer:
             "--tech-data",
             techdata / "TechData.txt",
         )
+        self._signal_ready("planning.json")
         # Console commands come from handler methods in the game
         # assembly itself; SchemaProbe discovers and decompiles them,
         # extract_commands reads parameter types from that evidence.
@@ -3924,6 +3928,7 @@ class Importer:
                 for argument in ("--existing", self.build / "work" / family)
             ),
         )
+        self._signal_ready("encyclopedia-prefab-data.json")
         return pda, td
 
     def _encyclopedia_details(self, context):
@@ -4013,6 +4018,26 @@ class Importer:
         "fragment-models": ("metadata.json", "catalog.json"),
     }
 
+    def _signal_ready(self, *names):
+        """Mark generated files ready for file-level joins.
+
+        Producers call this once a file is fully written in their
+        build tree. Consumers joining on that file then seed from
+        the producer's build tree immediately instead of waiting
+        for the whole producer node (terrain, publish, unrelated
+        subparts) to finish. No-op outside the setup DAG.
+        """
+        local = self.__dict__.setdefault("_local", threading.local())
+        node = getattr(local, "node", None)
+        registry = self.__dict__.get("_ready_files")
+        if node is None or registry is None:
+            return
+        events, sources, lock = registry
+        with lock:
+            for name in names:
+                sources[(node, name)] = self.build / "data" / name
+                events.setdefault((node, name), threading.Event()).set()
+
     def _await_dependencies(self, join):
         """Block at a generation join until scheduled dependencies publish.
 
@@ -4029,9 +4054,10 @@ class Importer:
         if wait is None:
             return
         wait(join)
+        ready_sources = getattr(local, "ready_sources", {})
         with self.__dict__.setdefault("_publish_lock", threading.Lock()):
             for name in self._JOIN_SEEDS.get(join, ()):
-                source = self.output / name
+                source = ready_sources.get(name, self.output / name)
                 if source.is_dir():
                     shutil.copytree(
                         source, self.build / "data" / name, dirs_exist_ok=True
@@ -4202,6 +4228,115 @@ class Importer:
                     )
         return result
 
+    # Producer section for each prerequisite file a standalone
+    # checkbox may need. A section enabled on its own must complete
+    # on its own: missing prerequisites are imported first instead
+    # of failing with "Import the parent dataset first".
+    _PREREQUISITE_PRODUCERS = {
+        "metadata.json": "world",
+        "objects.bin": "world",
+        "slots.bin": "world",
+        "biomes.bin": "world",
+        "cave-batches.json": "world",
+        "catalog.json": "world",
+        "mesh3d/terrain.bin": "terrain",
+        "encyclopedia.json": "encyclopedia",
+        "encyclopedia-prefab-data.json": "encyclopedia",
+        "recipes.json": "recipes",
+        "events.json": "event-entries",
+        "planning.json": "planning",
+        "overlay-sites.json": "sites",
+        "tech-info.json": "item-data",
+    }
+
+    def _prepare_prerequisites(self, key):
+        """Auto-import missing prerequisites for a standalone section.
+
+        Covers catalog ``requires`` plus implicit tool inputs that
+        are not catalogued (planning reads overlay-sites;
+        encyclopedia details read metadata/tech-info/overlay/
+        recipes/events). Only missing files trigger a producer, so
+        a warm dataset pays nothing. Recursion is guarded: a
+        producer preparing its own prerequisites (terrain -> world)
+        is fine, a cycle is not.
+        """
+        local = self.__dict__.setdefault("_local", threading.local())
+        preparing = getattr(local, "preparing", None)
+        if preparing is None:
+            preparing = local.preparing = set()
+        if key in preparing:
+            return
+        preparing.add(key)
+        try:
+            parts = sections.selected(key, self.profile)
+            owned = {name for part in parts for name in part["files"]}
+            ids = {part["key"] for part in parts}
+            needed = []
+            for part in parts:
+                needed.extend(part.get("requires", []))
+            if "planning" in ids:
+                needed.append("overlay-sites.json")
+            if "encyclopedia-details" in ids:
+                needed.extend(
+                    (
+                        "metadata.json",
+                        "tech-info.json",
+                        "overlay-sites.json",
+                        "recipes.json",
+                        "events.json",
+                    )
+                )
+            # (file, producer) pairs, rechecked before each run:
+            # world/sites/item-data share one generation, so the
+            # first producer satisfies the rest.
+            wanted = []
+            for name in needed:
+                if name in owned or (self.output / name).exists():
+                    continue
+                producer = self._PREREQUISITE_PRODUCERS.get(name)
+                if producer and producer != key:
+                    wanted.append((name, producer))
+            if not wanted:
+                return
+            keep = self.args.keep_work
+            self.args.keep_work = True
+            try:
+                done = set()
+                for name, producer in wanted:
+                    if producer in done or (self.output / name).exists():
+                        continue
+                    done.add(producer)
+                    emit(
+                        stage=key,
+                        message=(
+                            f"Importing {producer} first: "
+                            f"{key} needs it and it is not imported yet"
+                        ),
+                        progress=None,
+                    )
+                    try:
+                        self.execute_addon(producer)
+                    except BaseException as error:  # noqa: BLE001
+                        if self.user_cancelled():
+                            raise
+                        # A failed prerequisite must not discard the
+                        # parts of this section that can publish
+                        # without it (encyclopedia entries when the
+                        # map fails); the dependent part fails on
+                        # its own missing input below.
+                        emit(
+                            stage=key,
+                            message=(
+                                f"Prerequisite {producer} failed ({error}); "
+                                f"continuing {key} without it"
+                            ),
+                            progress=None,
+                        )
+            finally:
+                self.args.keep_work = keep
+        finally:
+            preparing.discard(key)
+
     def _execute_addon(
         self,
         key,
@@ -4241,6 +4376,8 @@ class Importer:
                     self.execute_addon("planning")
             finally:
                 self.args.keep_work = keep
+        if not scheduled and key not in ("map", "all"):
+            self._prepare_prerequisites(key)
         parts = sections.selected(key, self.profile)
         if key == "map":
             parts = [
@@ -5010,8 +5147,16 @@ class Importer:
             or any(p["group"] == "Map" for p in job["parts"])
             for job in jobs
         ):
+            # Provenance only gates a job that imports fragment
+            # models itself; a planning/map publish must not fail
+            # wholesale because a retained, unselected fragment
+            # dataset went stale. Integrity still always checks.
+            fresh = any("fragment-models" in job["ids"] for job in jobs)
             validators.append(
-                ("fragment models", lambda: validate_fragment_models(ready))
+                (
+                    "fragment models",
+                    lambda: validate_fragment_models(ready, check_provenance=fresh),
+                )
             )
         if len(validators) <= 1:
             for _, validate in validators:
@@ -5321,10 +5466,47 @@ class Importer:
         done = {name: threading.Event() for name in names}
         errors = {}
         build = self.build
+        # File-level readiness: producers signal generated files via
+        # _signal_ready; a join entry (dep, files, "files") releases
+        # as soon as those files exist in the producer's build tree,
+        # and (dep, files, "files-optional") does the same but a
+        # producer failure degrades instead of failing the consumer.
+        # Plain (dep, files) entries keep node-level semantics.
+        ready_events = {}
+        ready_sources = {}
+        ready_lock = threading.Lock()
+        self.__dict__["_ready_files"] = (ready_events, ready_sources, ready_lock)
 
         def wait_for(joins):
             def wait(join):
-                for dep, required in joins.get(join, ()):
+                local = self.__dict__.setdefault("_local", threading.local())
+                seeded = getattr(local, "ready_sources", None)
+                if seeded is None:
+                    seeded = local.ready_sources = {}
+                for spec in joins.get(join, ()):
+                    dep, required = spec[0], spec[1]
+                    mode = spec[2] if len(spec) > 2 else "node"
+                    if mode.startswith("files") and required:
+                        # Wait for each file signal or producer end,
+                        # whichever comes first per file.
+                        for name in required:
+                            while True:
+                                with ready_lock:
+                                    event = ready_events.setdefault(
+                                        (dep, name), threading.Event()
+                                    )
+                                    source = ready_sources.get((dep, name))
+                                if event.is_set() and source is not None:
+                                    seeded[name] = source
+                                    break
+                                if done[dep].is_set():
+                                    break
+                                self.check_cancel()
+                                event.wait(timeout=0.5)
+                        if all(name in seeded for name in required):
+                            continue
+                        if mode == "files-optional":
+                            continue
                     while not done[dep].wait(timeout=0.5):
                         self.check_cancel()
                     if dep in errors:
@@ -5358,6 +5540,9 @@ class Importer:
             self.log = self.scratch / ("import-" + name + ".log")
             self.stage = name
             self.build = build
+            local = self.__dict__.setdefault("_local", threading.local())
+            local.node = name
+            local.ready_sources = {}
             # Fresh abort stack: sibling section failures must not
             # cancel this section's subprocesses. Nested parallel
             # groups inside the section push their own scoped events.
@@ -5374,7 +5559,11 @@ class Importer:
         pending = list(nodes)
         running = {}
         with concurrent.futures.ThreadPoolExecutor(
-            max_workers=cache_key.capped_workers(min(6, len(nodes)))
+            # Every node gets a slot: blocked join waiters must not
+            # starve later sections (base/object/fragment models)
+            # behind idle waits. Sections are subprocess-bound; the
+            # CPU budget cap still applies when set.
+            max_workers=cache_key.capped_workers(len(nodes))
         ) as pool:
             while pending or running:
                 for node in list(pending):
@@ -5472,9 +5661,13 @@ class Importer:
             return [key for key in keys if key in present]
 
         def join(*specs):
-            # (producer, required fresh files); empty files = optional.
+            # (producer, files[, mode]); empty files = optional node
+            # join, "files" = release when the files are generated,
+            # "files-optional" = same but producer failure degrades.
             return [
-                (key, tuple(files)) for key, files in specs if key in present
+                (spec[0], tuple(spec[1]), *spec[2:])
+                for spec in specs
+                if spec[0] in present
             ]
 
         def addon(key, supplied_by=()):
@@ -5532,9 +5725,10 @@ class Importer:
                                     "tech-info.json",
                                     "overlay-sites.json",
                                 ),
+                                "files-optional",
                             ),
-                            ("crafting", ("recipes.json",)),
-                            (events_key, ("events.json",)),
+                            ("crafting", ("recipes.json",), "files-optional"),
+                            (events_key, ("events.json",), "files-optional"),
                         )
                     },
                     addon(
@@ -5552,14 +5746,23 @@ class Importer:
                     [],
                     {
                         "base-planner": join(
-                            ("encyclopedia", ()),
+                            (
+                                "encyclopedia",
+                                ("encyclopedia-prefab-data.json",),
+                                "files-optional",
+                            ),
                             (
                                 events_key,
-                                ("events.json",)
+                                ("events.json",),
+                                "files"
                                 if self.profile.events_before_planning
-                                else (),
+                                else "files-optional",
                             ),
-                            ("crafting", ()),
+                            (
+                                "crafting",
+                                ("crafting-icons.json", "crafting-icons"),
+                                "files-optional",
+                            ),
                         )
                     },
                     addon(
@@ -5579,8 +5782,8 @@ class Importer:
                     [],
                     {
                         "planning": join(
-                            ("map", ("overlay-sites.json",)),
-                            (events_key, ()),
+                            ("map", ("overlay-sites.json",), "files-optional"),
+                            (events_key, ("events.json",), "files-optional"),
                         )
                     },
                     addon(
@@ -5598,10 +5801,11 @@ class Importer:
                             (
                                 "encyclopedia",
                                 ("encyclopedia-prefab-data.json",),
+                                "files",
                             ),
-                            ("planning", ("planning.json",)),
-                            ("crafting", ()),
-                            ("map", ()),
+                            ("planning", ("planning.json",), "files"),
+                            ("crafting", ("recipes.json",), "files-optional"),
+                            ("map", ("metadata.json",), "files-optional"),
                         )
                     },
                     addon(
@@ -5626,8 +5830,12 @@ class Importer:
                     [],
                     {
                         "fragment-models": join(
-                            ("map", ("metadata.json", "catalog.json")),
-                            ("planning", ()),
+                            (
+                                "map",
+                                ("metadata.json", "catalog.json"),
+                                "files",
+                            ),
+                            ("planning", ("planning.json",), "files-optional"),
                         )
                     },
                     addon(
@@ -5652,8 +5860,9 @@ class Importer:
         textured = (
             requested if textures is None else set(filter(None, textures.split(",")))
         )
-        if textured - requested:
-            raise ValueError("Textures require a selected matching mesh")
+        # Textures alone still complete alone: their matching mesh
+        # is auto-included instead of failing the selection.
+        requested |= textured
         if not self.profile.scanner_terrain and any(
             map_profiles.BY_ID[name]["source"] != "full" for name in requested
         ):
@@ -5672,6 +5881,8 @@ class Importer:
             )
         if "field-guide" in extra:
             extra.update(("encyclopedia", "planning"))
+        if "audio" in extra:
+            extra.add("event-entries")
         if extra - {
             "encyclopedia",
             "crafting",
@@ -5871,11 +6082,15 @@ class Importer:
         build = self.build
         errors = {}
         errors_lock = threading.Lock()
+        parent_local = self.__dict__.setdefault("_local", threading.local())
+        parent_node = getattr(parent_local, "node", None)
 
         def worker(name, run):
             self.log = self.scratch / ("import-" + name + ".log")
             self.stage = name
             self.build = build
+            local = self.__dict__.setdefault("_local", threading.local())
+            local.node = parent_node
             self._set_abort_stack(
                 parent_stack if collect_errors else (*parent_stack, abort)
             )
@@ -6307,14 +6522,21 @@ class Importer:
             [("catalog-scanner", scanner), ("catalog-prefabs", prefabs)]
         )
         self.tool("extract_overlay_sites.py", self.game)
+        self._signal_ready("overlay-sites.json")
         self.tool("augment_object_catalog.py", self.game)
         self.step("Reading prefab pickup, interaction and item properties")
         self.prepare_stats()
         self.step("Generating item statistics")
         self.tool("extract_tech_info.py")
+        self._signal_ready("tech-info.json")
         if self.profile.ion_cube_augmentation:
             self.step("Recovering nested ion cubes")
             self.tool("augment_ion_cubes.py", self.game)
+            # Ion augment may add a metadata type and rewrites
+            # tech-info; re-signal both so file joins seed finals.
+            self._signal_ready("tech-info.json", "metadata.json")
+        else:
+            self._signal_ready("metadata.json")
 
         def capabilities():
             self.step("Generating shared capability filters")
@@ -6332,6 +6554,7 @@ class Importer:
             tail.append(("catalog-world-features", self.world_features))
         self.parallel_stages(tail)
         self.tool("build_catalog.py")
+        self._signal_ready("catalog.json", "metadata.json")
 
     def spawn_area(self):
         self.step("Reading starting-position mask")
@@ -6375,6 +6598,8 @@ class Importer:
                 local.build = build
                 local.log = log
                 local.stage = "base-planner"
+                local.node = "base-planner"
+                local.ready_sources = {}
                 local.wait_for = wait
                 local.abort_stack = ()
                 try:
@@ -6439,6 +6664,17 @@ class Importer:
         if wait_error:
             raise wait_error[0]
 
+    def _structure_data(self):
+        # In an `all` import the map catalog is still in the build
+        # tree, unpublished; reading the output would use a stale
+        # world or fail cold. Prefer the in-job catalog.
+        build_data = self.build / "data"
+        if (build_data / "catalog.json").is_file() and (
+            build_data / "metadata.json"
+        ).is_file():
+            return build_data
+        return self.output
+
     def base_models(self):
         self.step("Importing placed Alien and Degasi base models")
         self.tool(
@@ -6446,7 +6682,7 @@ class Importer:
             "--game",
             self.game,
             "--data",
-            self.output,
+            self._structure_data(),
             "--output",
             self.build / "data/base-models",
             "--work",
@@ -6466,7 +6702,7 @@ class Importer:
             "--game",
             self.game,
             "--data",
-            self.output,
+            self._structure_data(),
             "--output",
             self.build / "data/object-models",
             "--work",

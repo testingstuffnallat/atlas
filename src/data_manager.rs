@@ -349,7 +349,7 @@ impl Manager {
         root: &Path,
         key: &str,
         label: &str,
-        requires: &[String],
+        _requires: &[String],
     ) -> Option<Action> {
         let snapshot = self
             .snapshot
@@ -422,10 +422,6 @@ impl Manager {
         let terrain = (key == "terrain" && count > 0)
             .then(|| snapshot.and_then(|s| s.terrain.clone()))
             .flatten();
-        let missing: Vec<_> = requires
-            .iter()
-            .filter(|n| snapshot.is_none_or(|s| !s.present.contains(*n)))
-            .collect();
         // Deliberately not an `egui::Grid`: a grid bootstraps column
         // widths from the previous frame, so inside the wrap-mode
         // scroll areas labels and statuses wrapped to the minimum
@@ -491,13 +487,13 @@ impl Manager {
                 }
             });
             let mut buttons = |ui: &mut egui::Ui| {
+                // Missing prerequisites are auto-imported first by
+                // the importer, so the button stays enabled alone.
                 let button = ui.add_enabled(
-                    self.worker.is_none() && snapshot.is_some() && missing.is_empty(),
+                    self.worker.is_none() && snapshot.is_some(),
                     egui::Button::new(import_label).min_size(egui::vec2(import_width, row_height)),
                 );
-                if !missing.is_empty() {
-                    button.disabled_hover_text_once("Import the parent entries or world data first.");
-                } else if snapshot.is_none() {
+                if snapshot.is_none() {
                     button.disabled_hover_text_once("Calculating imported sizes…");
                 } else if self.worker.is_some() {
                     button.disabled_hover_text_once("Wait for the current deletion to finish.");

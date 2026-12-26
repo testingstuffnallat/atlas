@@ -55,14 +55,18 @@ import cache_key as _cache_key
 # Producer identity for cache keys and the persisted
 # batching-disabled marker: this module's code closure (split logic
 # included), so a fix re-enables batching and re-exports instead of
-# waiting for a manual version bump.  Computed once per process.
+# waiting for a manual version bump.  Computed once per process;
+# parallel export workers may race the first computation.
 _CODE_DIGEST = None
+_CODE_DIGEST_LOCK = threading.Lock()
 
 
 def _code_digest():
     global _CODE_DIGEST
     if _CODE_DIGEST is None:
-        _CODE_DIGEST = _cache_key.code_digest([Path(__file__)])
+        with _CODE_DIGEST_LOCK:
+            if _CODE_DIGEST is None:
+                _CODE_DIGEST = _cache_key.code_digest([Path(__file__)])
     return _CODE_DIGEST
 
 
@@ -241,14 +245,26 @@ def _key_options(options):
     return result
 
 
-def cache_key(source, options, extra=()):
+_LOAD_ALL_UNSET = object()
+
+
+def cache_key(source, options, extra=(), load_all=_LOAD_ALL_UNSET):
+    """Cache key for one export request.
+
+    ``load_all`` lets ExportCache pass its memoised
+    ``_load_all_dependencies`` result instead of rescanning every
+    sibling bundle per job; the payload (and therefore the key) is
+    exactly what an unmemoised call computes.
+    """
     options = [str(o) for o in options]
+    if load_all is _LOAD_ALL_UNSET:
+        load_all = _load_all_dependencies(source, options)
     payload = {
         "code": _code_digest(),
         "source": _stat_fingerprint(source),
         "options": _key_options(options),
         "extra": list(extra),
-        "load_all": _load_all_dependencies(source, options),
+        "load_all": load_all,
     }
     return _cache_key.payload_digest(payload)[:32]
 
@@ -455,6 +471,16 @@ class ExportCache:
         # cache and exporting the same bundle concurrently.
         self._key_locks = {}
         self._key_locks_guard = threading.Lock()
+        # Load-all dependency identities memoised per folder (see
+        # _load_all): one sibling scan per ExportCache instead of
+        # statting and sample-hashing every sibling bundle for every
+        # job.  Game files do not change during an import, and each
+        # stage process builds a fresh ExportCache, so a game update
+        # between imports still rekeys.  Values are shared between
+        # jobs and must be treated as immutable.
+        self._load_all_memo = {}
+        self._load_all_locks = {}
+        self._load_all_guard = threading.Lock()
         self.spawns = 0
         self.stats = {
             "hits": 0,
@@ -469,6 +495,36 @@ class ExportCache:
     def _key_lock(self, key):
         with self._key_locks_guard:
             return self._key_locks.setdefault(key, threading.Lock())
+
+    def _load_all(self, source, options):
+        """Memoised ``_load_all_dependencies`` for this cache.
+
+        The dependency identity is a function of the source folder
+        and whether ``--load-all`` is set -- nothing else in the
+        options can change it -- so that pair is the memo key.
+        Keying on the full options would defeat the memo for jobs
+        whose options differ per bundle (world-features raw exports
+        each carry their own ``--filter-by-pathid`` list) and rescan
+        every sibling bundle per job.  A per-folder lock makes
+        parallel workers share the first scan instead of racing it;
+        a failed scan is not memoised.
+        """
+        source = Path(source)
+        folder = source if source.is_dir() else source.parent
+        memo_key = (os.path.abspath(folder), "--load-all" in options)
+        with self._load_all_guard:
+            lock = self._load_all_locks.setdefault(memo_key, threading.Lock())
+        with lock:
+            if memo_key not in self._load_all_memo:
+                self._load_all_memo[memo_key] = _load_all_dependencies(
+                    source, options
+                )
+            return self._load_all_memo[memo_key]
+
+    def _cache_key(self, source, options):
+        return cache_key(
+            source, options, self.extra, load_all=self._load_all(source, options)
+        )
 
     def _record_materialise(self, result):
         with self._lock:
@@ -584,25 +640,31 @@ class ExportCache:
         return _valid_entry(entry)
 
     def _entry_for(self, source, options):
-        key = cache_key(source, options, self.extra)
+        key = self._cache_key(source, options)
         entry = self.root / key
         return key, entry if self._valid(entry) else None
 
     def cached(self, source, options):
         return self._entry_for(Path(source), [str(o) for o in options])[1] is not None
 
-    def export(self, source, destination, options, log=None, stats=None):
+    def export(
+        self, source, destination, options, log=None, stats=None, _key=None
+    ):
         """Export one source, reusing the cache when the request repeats.
 
         Identical concurrent requests serialise on the cache key: the
         first exports, the rest hit the stored entry. ``stats``, when
         given, receives hit/spawn/materialisation details so callers
         do not need a separate cache probe (which re-walked the entry).
+        ``_key`` is the key export_many already computed for this job,
+        passed by the per-bundle fallback so it does not fingerprint
+        the source a second time; the fallback's ``--max-export-tasks``
+        cap is excluded from keying, so the key still matches.
         """
         source, destination = Path(source), Path(destination)
         options = [str(o) for o in options]
         ensure_dir(self.root, parents=True, exist_ok=True)
-        key = cache_key(source, options, self.extra)
+        key = _key if _key is not None else self._cache_key(source, options)
         spawns_before = self.spawns
         with self._key_lock(key):
             entry = self.root / key
@@ -796,7 +858,11 @@ class ExportCache:
             if self.workers > 1:
                 options = [*options, "--max-export-tasks", "2"]
             self.export(
-                job["source"], job["destination"], options, log=job.get("log")
+                job["source"],
+                job["destination"],
+                options,
+                log=job.get("log"),
+                _key=job.get("key"),
             )
             return job["destination"], _single_source(job["destination"])
 
