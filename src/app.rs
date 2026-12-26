@@ -50,7 +50,7 @@ fn failed_section_gate(ctx: &egui::Context, feature: &str, title: &str) -> Optio
     }
     let mut import = false;
     egui::CentralPanel::default().show(ctx, |ui| {
-        ui.heading(format!("{title} — Failed Import"));
+        crate::ui_polish::heading(ui, &format!("{title} – Failed Import"));
         ui.label("The last import of this section did not finish, so any older or partial data is not shown as available. Import it again to use this section.");
         import = ui.button("Import").clicked();
     });

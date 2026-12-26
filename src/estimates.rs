@@ -259,10 +259,9 @@ pub fn section_known(key: &str, below_zero: bool) -> Option<(f64, f64)> {
         // split itself was not measured, so these are inferred
         // upper bounds, not centres (see section_inferred).
         ("recipes" | "icons", _) => return section_known("crafting", below_zero),
-        (
-            "encyclopedia-entries" | "encyclopedia-images" | "encyclopedia-details",
-            _,
-        ) => return section_known("encyclopedia", below_zero),
+        ("encyclopedia-entries" | "encyclopedia-images" | "encyclopedia-details", _) => {
+            return section_known("encyclopedia", below_zero);
+        }
         // Group keys from the data catalog: size sums, time is the
         // slowest member because group members import in parallel
         // dependency groups, not serially.
@@ -278,11 +277,12 @@ pub fn section_known(key: &str, below_zero: bool) -> Option<(f64, f64)> {
 pub fn section_inferred(key: &str, below_zero: bool) -> bool {
     match key {
         // Below Zero model sections retain Subnautica centres.
-        "fragment-models" | "aurora-models" | "base-models" | "object-models" => {
-            below_zero
-        }
+        "fragment-models" | "aurora-models" | "base-models" | "object-models" => below_zero,
         // Subpart splits bounded by composite totals.
-        "recipes" | "icons" | "encyclopedia-entries" | "encyclopedia-images"
+        "recipes"
+        | "icons"
+        | "encyclopedia-entries"
+        | "encyclopedia-images"
         | "encyclopedia-details" => true,
         _ => false,
     }
@@ -519,7 +519,20 @@ mod tests {
 
     #[test]
     fn unknown_sections_are_unknown_not_invented() {
-        for key in ["world", "terrain", "mesh3d", "item-data", "sites", "lifepod", "aurora", "sea-treader", "vehicle-bay", "some-model-thing", "all", "map"] {
+        for key in [
+            "world",
+            "terrain",
+            "mesh3d",
+            "item-data",
+            "sites",
+            "lifepod",
+            "aurora",
+            "sea-treader",
+            "vehicle-bay",
+            "some-model-thing",
+            "all",
+            "map",
+        ] {
             assert_eq!(section_known(key, false), None, "{key}");
             assert_eq!(section_estimate(key, false), "Unknown", "{key}");
         }

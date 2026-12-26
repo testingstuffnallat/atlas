@@ -145,7 +145,7 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool(
             "atlas_switch_game",
-            "Switch the existing window in place. Rejects a switch while imports/exports are active.",
+            "Switch the existing window in place. Background imports keep running; rejects a switch while exports, map loads or data deletions are active.",
             json!({"game":game()}),
             &["game"],
             false,

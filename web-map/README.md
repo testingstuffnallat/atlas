@@ -1,12 +1,12 @@
 # Atlas web map
 
 A local, browser version of the Atlas 2D map: biome and depth layers,
-placed objects, spawn slots, authored sites, custom markers and Goto.
+placed objects, spawn slots, authored sites, custom markers and Go To.
 
 Layout mirrors the desktop Map: Display Panel and Information
 Panel toggles at the right of the toolbar, Display Panel (Markers,
 Map with Options, Grids, Overlays and Scanner Room Coverage
-subsections, Object Filters, Objects, and Goto pinned below the
+subsections, Object Filters, Objects, and Go To pinned below the
 scrolling sections), centre map with a one-row footer (Fit Map at
 the left, placed/slot counter centred, no Export Map PNG because
 export is desktop-only), and Information Panel (Object Data, Biome,

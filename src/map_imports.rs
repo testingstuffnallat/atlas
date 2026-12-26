@@ -128,10 +128,7 @@ pub fn available_for(game: crate::game_profile::Game, root: &Path) -> Vec<Status
                     );
             }
             s.mesh_ready
-                && !crate::import_failures::failed_for_data(
-                    root,
-                    &format!("map:{}:mesh", s.id),
-                )
+                && !crate::import_failures::failed_for_data(root, &format!("map:{}:mesh", s.id))
         })
         .collect()
 }
@@ -202,7 +199,11 @@ fn detail_label(option: &OptionRecord) -> String {
 /// when both mesh and textures are already imported: an estimate
 /// beside a finished import is noise, and a partial import only
 /// needs the missing part estimated.
-fn missing_estimate(game: crate::game_profile::Game, option: &OptionRecord, status: &Status) -> Option<(f64, f64)> {
+fn missing_estimate(
+    game: crate::game_profile::Game,
+    option: &OptionRecord,
+    status: &Status,
+) -> Option<(f64, f64)> {
     let full = option.source == "full";
     match (status.mesh_ready, status.textures_ready) {
         (true, true) => None,
@@ -238,7 +239,11 @@ fn missing_estimate(game: crate::game_profile::Game, option: &OptionRecord, stat
 /// Size column lines: the saved size once anything is imported,
 /// and the missing parts' estimate while anything is missing.
 /// Nothing imported shows only the estimate, never "0 B".
-fn size_lines(game: crate::game_profile::Game, option: &OptionRecord, status: &Status) -> (Option<String>, Option<String>) {
+fn size_lines(
+    game: crate::game_profile::Game,
+    option: &OptionRecord,
+    status: &Status,
+) -> (Option<String>, Option<String>) {
     let saved = (status.mesh_ready || status.textures_ready || status.bytes > 0)
         .then(|| size(status.bytes));
     let estimate = missing_estimate(game, option, status)
@@ -585,10 +590,8 @@ pub fn panel(
                 // A failed part is missing for estimate purposes,
                 // even when stale files from an earlier import remain.
                 let mut estimate_status = status.clone();
-                if crate::import_failures::failed_for_data(
-                    root,
-                    &format!("map:{}:mesh", status.id),
-                ) {
+                if crate::import_failures::failed_for_data(root, &format!("map:{}:mesh", status.id))
+                {
                     estimate_status.mesh_ready = false;
                 }
                 if crate::import_failures::failed_for_data(
@@ -751,11 +754,14 @@ mod tests {
             bytes: 2048,
             ..Default::default()
         };
-        let (saved, estimate) = size_lines(crate::game_profile::Game::Subnautica, &option, &mesh_only);
+        let (saved, estimate) =
+            size_lines(crate::game_profile::Game::Subnautica, &option, &mesh_only);
         assert_eq!(saved.as_deref(), Some("2.0 KB"));
         let textures_estimate = estimate.unwrap();
-        let both_estimate = missing_estimate(crate::game_profile::Game::Subnautica, &option, &none).unwrap();
-        let textures_only = missing_estimate(crate::game_profile::Game::Subnautica, &option, &mesh_only).unwrap();
+        let both_estimate =
+            missing_estimate(crate::game_profile::Game::Subnautica, &option, &none).unwrap();
+        let textures_only =
+            missing_estimate(crate::game_profile::Game::Subnautica, &option, &mesh_only).unwrap();
         assert!(textures_only.0 < both_estimate.0 && textures_only.1 < both_estimate.1);
         assert!(textures_estimate.contains("min, "));
         let done = Status {

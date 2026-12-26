@@ -196,10 +196,12 @@ fn goto_second_coordinate_is_z_on_desktop_and_web() {
     assert!(desktop.contains("self.goto = [x, z];"));
     let web = include_str!("../web-map/index.html");
     assert!(
-        web.contains("id=\"goto-z\" inputmode=\"decimal\" placeholder=\"Z\" aria-label=\"Goto Z\""),
-        "web Goto Z field"
+        web.contains(
+            "id=\"goto-z\" inputmode=\"decimal\" placeholder=\"Z\" aria-label=\"Go To Z\""
+        ),
+        "web Go To Z field"
     );
-    assert!(!web.contains("Goto Y"));
+    assert!(!web.contains("Go To Y"));
     let script = include_str!("../web-map/app.js");
     assert!(script.contains("state.center = [x, z];"));
     assert!(script.contains("state.gotoMarker = [x, z];"));

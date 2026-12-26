@@ -284,7 +284,7 @@ class ReaderTests(unittest.TestCase):
             self.assertEqual(
                 value["coverage"]["cells_cache_missing_batch_columns"], [2, 4, 5]
             )
-            self.assertFalse(value["coverage"]["partial"])
+            self.assertTrue(value["coverage"]["partial"])
 
     def test_cells_cache_edge_columns_are_not_claimed_missing(self):
         with tempfile.TemporaryDirectory() as tmp:

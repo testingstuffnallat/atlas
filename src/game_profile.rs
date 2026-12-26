@@ -217,7 +217,7 @@ pub fn switch_ui(
                     );
                 }
                 response.on_hover_text(if busy {
-                    "Wait for imports and exports to finish before switching games.".to_owned()
+                    "Wait for exports, map loads or data deletions to finish before switching games. Imports keep running in the background.".to_owned()
                 } else if not_imported && !selected {
                     format!("{} – not imported, click to import", game.label())
                 } else if not_imported {

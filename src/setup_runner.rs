@@ -1303,11 +1303,10 @@ fn update_import_failures(
     cancelled: bool,
 ) {
     if deleting {
-        if result.is_ok() {
-            if let Err(error) = crate::import_failures::clear(state_dir, attempted.iter().cloned())
-            {
-                crate::persistence::notice(error);
-            }
+        if result.is_ok()
+            && let Err(error) = crate::import_failures::clear(state_dir, attempted.iter().cloned())
+        {
+            crate::persistence::notice(error);
         }
         return;
     }
