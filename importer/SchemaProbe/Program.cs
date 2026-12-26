@@ -33,8 +33,14 @@ if(args.Length==3 && args[0]=="--console-commands") {
  // bundled list: handler methods named OnConsoleCommand_<command>,
  // methods carrying a console-command attribute whose first argument
  // names the command, and registration calls naming a command string.
- // Handler bodies are decompiled so parameter use can be read from
- // the game's own parsing code; the assembly is never executed.
+ // A registration may pass a callback delegate instead of relying on
+ // the naming convention; that target is a handler too, whatever it
+ // is called. Handler bodies are decompiled so parameter use can be
+ // read from the game's own parsing code; the assembly is never
+ // executed. Many handlers only forward the notification object to a
+ // helper (a staged-construction coroutine, a shared goto routine),
+ // so evidence follows intra-assembly calls whose callee takes a
+ // Notification parameter, bounded in depth and count.
  // Mode-specific names: top-level locals share one declaration space with
  // the fallthrough mode below, so plain resolver/assembly/decompiler
  // here would collide with its declarations (CS0136).
@@ -54,29 +60,103 @@ if(args.Length==3 && args[0]=="--console-commands") {
    handlers.Add((named ?? method.Name,type,method,"attribute"));
   }
   if(!method.HasBody) continue;
+  // Registration calls are recognised at the call site, looking back
+  // over the argument loads: a command string literal and, for the
+  // callback overload, an ldftn naming the handler method. Scanning
+  // forward from the literal instead stops at that ldftn, which is
+  // also a method reference, and misses every callback registration.
   var il=method.Body.Instructions;
   for(int i=0;i<il.Count;i++) {
-   if(il[i].OpCode.Code!=Mono.Cecil.Cil.Code.Ldstr || il[i].Operand is not string literal || literal.Length==0 || literal.Any(char.IsWhiteSpace)) continue;
-   for(int j=i+1;j<Math.Min(i+8,il.Count);j++) {
-    if(il[j].Operand is MethodReference call) {
-     if((call.Name.Contains("RegisterConsoleCommand") || call.Name.Contains("AddConsoleCommand") || call.Name=="RegisterCommand") && call.DeclaringType.Name.Contains("Console"))
-      registrations.Add(new {command=literal,type=type.FullName.Replace('/','+'),method=method.Name,via="registration"});
-     break;
-    }
+   if(il[i].Operand is not MethodReference call) continue;
+   if(!(call.Name.Contains("RegisterConsoleCommand") || call.Name.Contains("AddConsoleCommand") || call.Name=="RegisterCommand")) continue;
+   if(!call.DeclaringType.Name.Contains("Console")) continue;
+   string? commandLiteral=null;MethodReference? callbackReference=null;
+   for(int j=i-1;j>=Math.Max(0,i-10);j--) {
+    // Only argument loads belong to this call. Any other call ends
+    // the window, so an ldftn from a preceding event subscription
+    // is not mistaken for this registration's callback.
+    if(il[j].OpCode.Code is Mono.Cecil.Cil.Code.Call or Mono.Cecil.Cil.Code.Callvirt or Mono.Cecil.Cil.Code.Calli) break;
     if(il[j].OpCode.FlowControl is Mono.Cecil.Cil.FlowControl.Branch or Mono.Cecil.Cil.FlowControl.Cond_Branch or Mono.Cecil.Cil.FlowControl.Return) break;
+    if(callbackReference==null && il[j].OpCode.Code is Mono.Cecil.Cil.Code.Ldftn or Mono.Cecil.Cil.Code.Ldvirtftn && il[j].Operand is MethodReference target)
+     callbackReference=target;
+    if(commandLiteral==null && il[j].OpCode.Code==Mono.Cecil.Cil.Code.Ldstr && il[j].Operand is string literal && literal.Length>0 && !literal.Any(char.IsWhiteSpace))
+     commandLiteral=literal;
    }
+   if(commandLiteral==null) continue;
+   MethodDefinition? callbackMethod=null;
+   if(callbackReference!=null) {
+    try { callbackMethod=callbackReference.Resolve(); } catch { callbackMethod=null; }
+    if(callbackMethod!=null && callbackMethod.DeclaringType.Module!=commandAssembly.MainModule) callbackMethod=null;
+   }
+   registrations.Add(new {command=commandLiteral,type=type.FullName.Replace('/','+'),method=method.Name,via="registration",
+    callback_type=callbackMethod?.DeclaringType.FullName.Replace('/','+'),callback_method=callbackMethod?.Name});
+   if(callbackMethod!=null && !handlers.Any(h=>h.Command==commandLiteral && h.Type.FullName==callbackMethod.DeclaringType.FullName && h.Method.Name==callbackMethod.Name && h.Method.Parameters.Count==callbackMethod.Parameters.Count))
+    handlers.Add((commandLiteral,callbackMethod.DeclaringType,callbackMethod,"callback"));
   }
  }
+ // A callback registration can be scanned before its handler method
+ // is reached in the type walk, so the same method can be recorded
+ // twice for one command; keep the first record per method.
+ handlers=handlers.DistinctBy(h=>h.Command+"|"+h.Type.FullName+"::"+h.Method.Name+"/"+h.Method.Parameters.Count).ToList();
+ // Evidence methods per handler: the handler plus helpers it forwards
+ // the notification to. Parser helpers taking (notification, index)
+ // are followed too; their bodies index the argument table by a
+ // variable, so they add no literal parameter evidence of their own.
+ string CommandMethodKey(MethodDefinition m)=>m.DeclaringType.FullName+"::"+m.Name+"/"+m.Parameters.Count;
+ List<MethodDefinition> CommandEvidenceMethods(MethodDefinition root) {
+  var found=new List<MethodDefinition>();var seen=new HashSet<string>();
+  var queue=new Queue<(MethodDefinition Method,int Depth)>();
+  queue.Enqueue((root,0));
+  while(queue.Count>0 && found.Count<16) {
+   var (current,depth)=queue.Dequeue();
+   if(!seen.Add(CommandMethodKey(current))) continue;
+   found.Add(current);
+   if(depth>=4 || !current.HasBody) continue;
+   foreach(var instruction in current.Body.Instructions) {
+    if(instruction.Operand is not MethodReference reference) continue;
+    if(instruction.OpCode.Code is not (Mono.Cecil.Cil.Code.Call or Mono.Cecil.Cil.Code.Callvirt)) continue;
+    MethodDefinition? callee=null;
+    try { callee=reference.Resolve(); } catch { callee=null; }
+    if(callee==null || callee.DeclaringType.Module!=commandAssembly.MainModule) continue;
+    if(!callee.Parameters.Any(p=>p.ParameterType.Name=="Notification")) continue;
+    if(!seen.Contains(CommandMethodKey(callee))) queue.Enqueue((callee,depth+1));
+   }
+  }
+  return found;
+ }
+ var commandEvidence=handlers.Select(h=>CommandEvidenceMethods(h.Method)).ToList();
  var commandDecompiler=new CSharpDecompiler(args[1],new DecompilerSettings {ThrowOnAssemblyResolveErrors=false});
  var decompiled=new Dictionary<string,string>();
  var failures=new List<object>();
- foreach(var type in handlers.Select(h=>h.Type).DistinctBy(t=>t.FullName)) {
+ foreach(var type in commandEvidence.SelectMany(e=>e).Select(m=>m.DeclaringType).DistinctBy(t=>t.FullName)) {
   try { decompiled[type.FullName]=commandDecompiler.DecompileTypeAsString(new FullTypeName(type.FullName.Replace('/','+'))); }
   catch(Exception error) { failures.Add(new {type=type.FullName.Replace('/','+'),error=error.Message}); }
  }
  string MethodText(TypeDefinition type,MethodDefinition method) {
   if(!decompiled.TryGetValue(type.FullName,out var text)) return "";
-  var at=text.IndexOf(method.Name+"(",StringComparison.Ordinal);
+  // The first "Name(" in a type is often a call site, not the
+  // declaration: a handler calling its own ParseFloat helper looks
+  // declaration-shaped to a naive scan. Declarations sit at the
+  // shallowest indent of any occurrence, their line prefix is only
+  // modifiers and a return type (no '(', '=', or control keyword),
+  // and a body brace follows before any semicolon.
+  var needle=method.Name+"(";var at=-1;var bestIndent=int.MaxValue;var searchFrom=0;
+  while(searchFrom<text.Length) {
+   var candidate=text.IndexOf(needle,searchFrom,StringComparison.Ordinal);
+   if(candidate<0) break;
+   searchFrom=candidate+needle.Length;
+   if(candidate>0 && text[candidate-1]=='.') continue;
+   var lineStart=text.LastIndexOf('\n',candidate)+1;
+   var linePrefix=text[lineStart..candidate];
+   var indent=linePrefix.TakeWhile(c=>c=='\t' || c==' ').Count();
+   var prefix=linePrefix.Trim();
+   if(prefix.Length==0 || prefix.Contains('(') || prefix.Contains('=') || prefix.Contains('?')) continue;
+   if(prefix.StartsWith("if") || prefix.StartsWith("while") || prefix.StartsWith("return") || prefix.StartsWith("else")) continue;
+   var brace=text.IndexOf('{',candidate);var semicolon=text.IndexOf(';',candidate);
+   if(brace<0 || (semicolon>=0 && semicolon<brace)) continue;
+   if(indent<bestIndent){bestIndent=indent;at=candidate;}
+  }
+  if(at<0) at=text.IndexOf(needle,StringComparison.Ordinal);
   if(at<0) return "";
   var open=text.IndexOf('{',at);if(open<0) return text[at..];
   var depth=0;var inString=false;var inChar=false;var escaped=false;
@@ -92,13 +172,18 @@ if(args.Length==3 && args[0]=="--console-commands") {
   }
   return text[at..];
  }
- var records=handlers.Select(h=>new {
+ var records=handlers.Select((h,index)=>new {
   command=h.Command,
   type=h.Type.FullName.Replace('/','+'),
   method=h.Method.Name,
   via=h.Via,
   parameters=h.Method.Parameters.Select(p=>new {name=p.Name,type=p.ParameterType.FullName.Replace('/','+'),optional=p.IsOptional}).ToArray(),
   source=MethodText(h.Type,h.Method),
+  sources=commandEvidence[index].Select(m=>new {
+   type=m.DeclaringType.FullName.Replace('/','+'),
+   method=m.Name,
+   source=MethodText(m.DeclaringType,m),
+  }).ToArray(),
  }).ToArray();
  Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(args[2]))!);
  File.WriteAllText(args[2],JsonSerializer.Serialize(new {handlers=records,registrations,failures}));

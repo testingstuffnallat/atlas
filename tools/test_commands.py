@@ -60,7 +60,9 @@ class CommandExtractionTests(unittest.TestCase):
             [
                 ("Tech Type", "Text", False),
                 ("Arg2", "Integer", True),
-                ("Arg3", "Number", True),
+                # Read with no count guard: omitting it throws, so
+                # the evidence proves it required, not optional.
+                ("Arg3", "Number", False),
             ],
         )
         self.assertEqual(
@@ -69,6 +71,147 @@ class CommandExtractionTests(unittest.TestCase):
         )
         self.assertEqual(by_name["registered"]["parameters"], [])
         self.assertIn("<Tech Type: Text>", by_name["give"]["usage"])
+
+    def test_alias_parser_helper_and_usage_string(self):
+        # The shapes real handlers use: a local alias of the argument
+        # table, a parser helper taking (notification, index), and an
+        # authored usage string naming the parameters.
+        result = self.run_extract(
+            {
+                "handlers": [
+                    {
+                        "command": "ency",
+                        "type": "ExampleCommands",
+                        "method": "OnConsoleCommand_ency",
+                        "parameters": [
+                            {"name": "n", "type": "NotificationCenter.Notification"}
+                        ],
+                        "source": (
+                            "OnConsoleCommand_ency(NotificationCenter.Notification n) { "
+                            "Hashtable data = n.data; "
+                            "if (data != null && data.Count > 0) { "
+                            "string text = (string)data[0]; "
+                            "bool verbose = data.Count > 1 && "
+                            "string.Equals((string)data[1], \"verbose\"); } "
+                            "else { ErrorMessage.AddDebug(\"Usage: ency id/all [verbose]\"); } }"
+                        ),
+                    },
+                    {
+                        "command": "speed",
+                        "type": "ExampleCommands",
+                        "method": "OnConsoleCommand_speed",
+                        "parameters": [
+                            {"name": "n", "type": "NotificationCenter.Notification"}
+                        ],
+                        "source": (
+                            "OnConsoleCommand_speed(NotificationCenter.Notification n) { "
+                            "if (DevConsole.ParseFloat(n, 0, out var value)) { Apply(value); } "
+                            "else { ErrorMessage.AddDebug(\"Must specify speed.\"); } }"
+                        ),
+                    },
+                    {
+                        "command": "damage",
+                        "type": "ExampleCommands",
+                        "method": "OnConsoleCommand_damage",
+                        "parameters": [
+                            {"name": "n", "type": "NotificationCenter.Notification"}
+                        ],
+                        "source": (
+                            "OnConsoleCommand_damage(NotificationCenter.Notification n) { "
+                            "DevConsole.ParseFloat(n, 0, out DamageSystem.multiplier, 1f); }"
+                        ),
+                    },
+                ],
+                "registrations": [],
+                "failures": [],
+            }
+        )
+        by_name = {c["name"]: c for c in result["commands"]}
+        self.assertEqual(
+            [(p["name"], p["type"], p["optional"]) for p in by_name["ency"]["parameters"]],
+            [("Id/All", "Text", False), ("Verbose", "Text", True)],
+        )
+        self.assertEqual(
+            [(p["type"], p["optional"]) for p in by_name["speed"]["parameters"]],
+            [("Number", False)],
+        )
+        # An explicit parser default proves the parameter optional.
+        self.assertEqual(
+            [(p["name"], p["type"], p["optional"]) for p in by_name["damage"]["parameters"]],
+            [("Multiplier", "Number", True)],
+        )
+
+    def test_helper_sources_flags_and_enum_conversion(self):
+        # A handler that only forwards the notification: parameters
+        # live in the helper sources SchemaProbe followed into.
+        result = self.run_extract(
+            {
+                "handlers": [
+                    {
+                        "command": "spawn",
+                        "type": "ExampleCommands",
+                        "method": "OnConsoleCommand_spawn",
+                        "parameters": [
+                            {"name": "n", "type": "NotificationCenter.Notification"}
+                        ],
+                        "source": "OnConsoleCommand_spawn(NotificationCenter.Notification n) { StartCoroutine(SpawnAsync(n)); }",
+                        "sources": [
+                            {
+                                "type": "ExampleCommands",
+                                "method": "OnConsoleCommand_spawn",
+                                "source": "OnConsoleCommand_spawn(NotificationCenter.Notification n) { if (n.data.Count > 0) { StartCoroutine(SpawnAsync(n)); } }",
+                            },
+                            {
+                                "type": "ExampleCommands",
+                                "method": "SpawnAsync",
+                                "source": (
+                                    "SpawnAsync(NotificationCenter.Notification n) { "
+                                    "string text = (string)n.data[0]; "
+                                    "if (Utils.TryParseEnum<TechType>(text, ref techType)) { "
+                                    "int count = 1; "
+                                    "if (n.data.Count > 1) { int.TryParse((string)n.data[1], out count); } "
+                                    "float maxDist = float.Parse((string)n.data[2]); } }"
+                                ),
+                            },
+                        ],
+                    },
+                    {
+                        "command": "tour",
+                        "type": "ExampleCommands",
+                        "method": "OnConsoleCommand_tour",
+                        "parameters": [
+                            {"name": "n", "type": "NotificationCenter.Notification"}
+                        ],
+                        "source": (
+                            "OnConsoleCommand_tour(NotificationCenter.Notification n) { "
+                            "string text = TryGetNotificationString(n, 0); "
+                            "int runs = TryGetNotificationInt(n, 1); "
+                            "bool heap = TryFindNotificationFlag(n, \"heap\"); }"
+                        ),
+                    },
+                ],
+                "registrations": [
+                    {"command": "Spawn", "type": "Example", "method": "Awake"}
+                ],
+                "failures": [],
+            }
+        )
+        by_name = {c["name"]: c for c in result["commands"]}
+        # Registration spelling wins over handler spelling.
+        self.assertNotIn("spawn", by_name)
+        self.assertEqual(
+            [(p["type"], p["optional"]) for p in by_name["Spawn"]["parameters"]],
+            [("TechType", False), ("Integer", True), ("Number", False)],
+        )
+        self.assertEqual(
+            [(p["name"], p["type"], p["optional"]) for p in by_name["tour"]["parameters"]],
+            [
+                ("Arg1", "Text", True),
+                ("Arg2", "Integer", True),
+                ("heap", "Flag", True),
+            ],
+        )
+
 
     def test_typed_signature_parameters(self):
         result = self.run_extract(

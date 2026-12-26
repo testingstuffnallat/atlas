@@ -923,16 +923,27 @@ code.
   `tools/extract_commands.py` and `src/companion/commands.rs`.
 - Rule: commands are discovered from handler methods, command
   attributes and registration calls in the selected game's
-  assembly; no command list is bundled. Parameter types are read
-  from handler signatures and conversion calls in decompiled
-  handler bodies. A parameter with no conversion evidence is
-  Text only when the handler reads it as a string, otherwise
-  Unknown; optionality comes from argument-count guards.
+  assembly, including callback delegates passed to a registration;
+  no command list is bundled. Evidence follows the notification
+  object into helper methods a handler forwards it to, bounded in
+  depth and count. Parameter names, types and optionality are read
+  from authored usage strings, argument-count guards, parser-helper
+  calls that take the notification and an index, direct reads of
+  the argument table or a local alias of it, and conversion calls
+  applied to those reads. A parameter the handler converts in more
+  than one way stays Text; literal flag arguments scanned for by
+  name are listed as Flag. Registration spelling wins over handler
+  spelling where they differ only in case.
 - Why: the game registers commands in code, not in a data table
   Atlas can read directly, so parameter meaning only exists in
-  each handler's parsing code.
-- Evidence: `tools/test_commands.py` synthetic handler bodies,
-  checked 26 December 2026. Real-game coverage is unproven until
-  a Planning reimport runs the scan on an actual installation.
+  each handler's parsing code. Most handlers do not read the
+  argument table directly: they alias it, call a parser helper, or
+  forward the notification to a coroutine or shared routine, and
+  reading only direct table accesses missed most parameters.
+- Evidence: `tools/test_commands.py` synthetic handler bodies, and
+  a local run of SchemaProbe plus the extractor against a real
+  Subnautica Assembly-CSharp.dll on 26 December 2026: 248 commands,
+  67 with parameters, up from 41 before this rule. Below Zero
+  coverage is unproven until a Planning reimport runs there.
 - Remove by: importing a structured command table if a game
   version ever ships one.
