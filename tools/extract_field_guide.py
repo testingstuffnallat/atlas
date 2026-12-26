@@ -11,6 +11,11 @@ import math
 import re
 from collections import defaultdict
 from pathlib import Path
+from breakable_resource import (
+    breakable_signature,
+    breakable_yield_ids,
+    parse_breakable_resource,
+)
 from fs_utils import ensure_dir
 
 
@@ -763,10 +768,48 @@ def extract(context, code, output, tech_data=None):
         defaults = scalar("SeaTreader", "SeaTreaderSounds")
         # The spawned chunk is a child breakable resource; the tech whose
         # own breakable-resource defaults match it is the output identity.
+        # Parse the full document: flattened scalars keep only the first
+        # prefabList entry plus the default, dropping later entries.
         child = scalar("SeaTreader", "BreakableResource")
+
+        def breakable_documents(tech):
+            documents = as_dict(as_dict(prefabs.get(tech)).get("documents")).get(
+                "BreakableResource", []
+            )
+            parsed = [
+                parse_breakable_resource(document)
+                for document in documents
+                if isinstance(document, str)
+            ]
+            return [entry for entry in parsed if entry]
+
+        child_documents = breakable_documents("SeaTreader")
+        # One child chunk is expected; distinct documents would be
+        # ambiguous evidence, so only a unique signature is trusted.
+        child_signatures = {
+            breakable_signature(entry) for entry in child_documents
+        }
+        child_parsed = (
+            child_documents[0] if len(child_signatures) == 1 else None
+        )
         chunk = None
+        if child_parsed:
+            matches = [
+                tech
+                for tech in sorted(prefabs)
+                if tech != "SeaTreader"
+                and breakable_signature(child_parsed)
+                in {
+                    breakable_signature(entry)
+                    for entry in breakable_documents(tech)
+                }
+            ]
+            if len(matches) == 1:
+                chunk = matches[0]
         chunk_keys = ("prefabTechType", "chance", "defaultPrefabTechType", "hitsToBreak")
-        if child and all(child.get(k) not in (None, 0) for k in chunk_keys):
+        if chunk is None and child and all(
+            child.get(k) not in (None, 0) for k in chunk_keys
+        ):
             matches = [
                 tech
                 for tech, record in sorted(prefabs.items())
@@ -780,10 +823,24 @@ def extract(context, code, output, tech_data=None):
             if len(matches) == 1:
                 chunk = matches[0]
         yields = []
-        if child:
+        if child_parsed:
+            chances = dict(child_parsed["drops"])
+            for yield_id in breakable_yield_ids(child_parsed):
+                yielded = tech_id(yield_id)
+                if yielded:
+                    yields.append(
+                        dict(
+                            tech=yielded,
+                            name=title(yielded),
+                            chance=number(chances.get(yield_id)),
+                        )
+                    )
+        elif child:
+            # Older prefab data without documents: first list entry and
+            # default only, which is all the flattened scalars retain.
             for key, chance_key in (("prefabTechType", "chance"), ("defaultPrefabTechType", None)):
                 yielded = tech_id(child.get(key))
-                if yielded:
+                if yielded and yielded not in [y["tech"] for y in yields]:
                     yields.append(
                         dict(
                             tech=yielded,
@@ -800,7 +857,16 @@ def extract(context, code, output, tech_data=None):
                 maximum_chunks=number(defaults.get("maxChunksNum")),
                 output_tech=chunk,
                 chunk_yields=[y["tech"] for y in yields],
-                hits_to_break=number(child.get("hitsToBreak")),
+                drop_rolls=number(
+                    child_parsed.get("num_chances")
+                    if child_parsed
+                    else child.get("numChances")
+                ),
+                hits_to_break=number(
+                    child_parsed.get("hits_to_break")
+                    if child_parsed
+                    else child.get("hitsToBreak")
+                ),
             ),
             ["SeaTreaderSounds", "BreakableResource"],
             [],

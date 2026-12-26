@@ -262,6 +262,17 @@ class FieldGuideTests(unittest.TestCase):
                 "defaultPrefabTechType": 2,
                 "hitsToBreak": 3,
             }
+            # Full document: two ordered list entries plus the default.
+            # Flattened scalars above retain only Plant and Seed, so Fish
+            # proves later prefabList entries are not dropped.
+            breakable_document = (
+                "\tList`1 prefabList\n"
+                "\t\t[0]\n\t\t\tSInt32 prefabTechType = 1\n\t\t\t\tfloat chance = 0.3\n"
+                "\t\t[1]\n\t\t\tSInt32 prefabTechType = 3\n\t\t\t\tfloat chance = 0.5\n"
+                "\tSInt32 defaultPrefabTechType = 2\n"
+                "\tSInt32 numChances = 1\n"
+                "\tSInt32 hitsToBreak = 3\n"
+            )
             data = {
                 "by_tech": {
                     "Seed": {"scalars": {"Eatable": {"foodValue": 5}, "Plantable": {"plantTechType": 1}, "GrowingPlant": {"plantTechType": 1, "growthDuration": 60}}},
@@ -275,8 +286,8 @@ class FieldGuideTests(unittest.TestCase):
                     },
                     "StalkerTooth": {"scalars": {"Pickupable": {"m_PathID": 99}}},
                     "ScrapMetal": {"scalars": {"HardnessMixin": {"hardness": 0.5}}},
-                    "SeaTreader": {"scalars": {"SeaTreaderSounds": {"minChunksNum": 0, "maxChunksNum": 1}, "BreakableResource": breakable}},
-                    "ShaleChunk": {"scalars": {"BreakableResource": dict(breakable)}},
+                    "SeaTreader": {"scalars": {"SeaTreaderSounds": {"minChunksNum": 0, "maxChunksNum": 1}, "BreakableResource": breakable}, "documents": {"BreakableResource": [breakable_document]}},
+                    "ShaleChunk": {"scalars": {"BreakableResource": dict(breakable)}, "documents": {"BreakableResource": [breakable_document]}},
                 }
             }
             (root / "encyclopedia-prefab-data.json").write_text(json.dumps(data), encoding="utf-8")
@@ -285,7 +296,8 @@ class FieldGuideTests(unittest.TestCase):
             result = extract(root, code, root / "output.json", tech)
             by = {(r["tech"], r["category"]): r for r in result["resources"]}
             self.assertEqual(by[("StalkerTooth", "creature-produced")]["inputs"][0]["hardness"], 0.5)
-            self.assertEqual(by[("ShaleChunk", "creature-produced")]["statistics"]["chunk_yields"], ["Plant", "Seed"])
+            self.assertEqual(by[("ShaleChunk", "creature-produced")]["statistics"]["chunk_yields"], ["Plant", "Fish", "Seed"])
+            self.assertEqual(by[("ShaleChunk", "creature-produced")]["statistics"]["drop_rolls"], 1)
             self.assertEqual(by[("Egg", "hatching")]["statistics"]["hatch_seconds"], 180)
             self.assertEqual(by[("Fish", "hatching")]["inputs"][0]["tech"], "Egg")
             harvest = by[("Plant", "harvest")]

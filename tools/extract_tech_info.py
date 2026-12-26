@@ -10,6 +10,7 @@ These are serialized prefab defaults, not live-save current statistics.
 from pathlib import Path
 from game_layout import game_root, bundle_dir, find_bundle, dotnet
 import json, re, xml.etree.ElementTree as ET, collections, hashlib
+from breakable_resource import breakable_yield_ids, parse_breakable_resource
 from dump_parse import dump_scalar, strip_json_comments
 
 BASE = Path(__file__).resolve().parents[1]
@@ -314,38 +315,38 @@ for entity in META["types"]:
         if cname == "CreatureEgg" and scalar(s, "creatureType") is not None:
             add(info, "Hatches into", name(scalar(s, "creatureType")))
         if cname == "BreakableResource":
-            drops = re.findall(
-                r"SInt32 prefabTechType = (\d+)\n\t{4}float chance = ([\d.eE-]+)", s
-            )
-            add(
-                info,
-                "Possible drops",
-                ", ".join(
-                    dict.fromkeys(
-                        [name(t) for t, c in drops]
-                        + [name(scalar(s, "defaultPrefabTechType"))]
+            # Full prefabList plus default; flattened scalars would
+            # keep only the first entry and lose later yields.
+            parsed = parse_breakable_resource(s)
+            if parsed:
+                drops = parsed["drops"]
+                add(
+                    info,
+                    "Possible drops",
+                    ", ".join(name(t) for t in breakable_yield_ids(parsed)),
+                )
+                parameters = "; ".join(
+                    f"{name(t)}: {c:g}" for t, c in drops if c is not None
+                )
+                if parsed["default"]:
+                    parameters += (
+                        ("; " if parameters else "")
+                        + "fallback: "
+                        + name(parsed["default"])
                     )
-                ),
-            )
-            add(
-                info,
-                "Drop chance parameters",
-                "; ".join(f"{name(t)}: {float(c):g}" for t, c in drops)
-                + "; fallback: "
-                + name(scalar(s, "defaultPrefabTechType")),
-            )
-            add(
-                info,
-                "Drop rule",
-                "Ordered PlayerEntropy chance tests; fallback if none succeeds",
-            )
-            add(info, "Drop rolls", scalar(s, "numChances"))
-            add(info, "Hits to break", scalar(s, "hitsToBreak"))
-            used.add(p)
-            raw[p.name] = {
-                "drops": drops,
-                "fallback": scalar(s, "defaultPrefabTechType"),
-            }
+                add(info, "Drop chance parameters", parameters)
+                add(
+                    info,
+                    "Drop rule",
+                    "Ordered PlayerEntropy chance tests; fallback if none succeeds",
+                )
+                add(info, "Drop rolls", parsed["num_chances"])
+                add(info, "Hits to break", parsed["hits_to_break"])
+                used.add(p)
+                raw[p.name] = {
+                    "drops": drops,
+                    "fallback": parsed["default"],
+                }
         if cname == "Drillable":
             from drillable_rules import drillable_fields
 
