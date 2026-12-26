@@ -39,6 +39,28 @@ The adapter uses 32-metre work chunks with the game's overlap rules; the game ma
 
 Game-derived investigation outputs and geometry belong outside the distribution source tree and are never package inputs.
 
+### Manual raster diagnostic
+
+TerrainProbe has a `--validate-raster` mode that no import path calls. It is
+kept as a manual diagnostic for the voxel rasterizer, not deleted, because
+deleting it would change the hash-pinned TerrainProbe source and force a
+helper republish for no behaviour change. Run it by hand against an installed
+game when rasterized type/density values are suspect:
+
+```sh
+dotnet importer/TerrainProbe/published/TerrainProbe.dll \
+  "<game Data folder>" "<output folder>" "<metadata.json>" \
+  --validate-raster <batch-x,batch-y,batch-z>
+```
+
+The batch coordinates are `compiled-batch-x-y-z` coordinates. For each of the
+batch's 125 roots it rasterizes the root with its three-voxel halo and
+compares every type and density value against direct octree lookup, throwing
+on the first mismatch and otherwise printing `{"validated_voxels": N}`. Like
+full-terrain import it loads game assemblies, so only run it against an
+installation you trust. The output folder is created but nothing is written
+to it in this mode.
+
 ## Interactive 3D cache
 
 `tools/build_view_mesh.cpp` consumes the same world-space triangle batches as the 2D rasterizers, or original Mini2 OBJ exports with their documented coordinate conversion. It clusters vertices into 8m cells, averages positions/normals, removes collapsed and duplicate faces across all source meshes, corrects winding after cell positions settle, and writes a compact indexed `mesh3d/terrain.bin` plus `index.json`. Storage and triangle budgets fail explicitly. This is an optimized viewing mesh, not the unsimplified source export.
@@ -63,7 +85,9 @@ stages for attribution.
 
 Completed terrain results are retained under
 `data.import-work/build/work/terrain-cache/`, with at most four variants. Cache keys
-include source files and timestamps, processor contents, exporter/mesher identity,
+include source file contents (hashed, not size and modification time, so a
+same-size game update cannot reuse stale terrain), processor contents,
+exporter/mesher identity,
 quality, geometry origin, cave slots and labels. Every restored file is checked
 against its size and SHA-256 before being copied into staging. Quality/source or
 input changes invalidate reuse. Cached and active files do not share writable

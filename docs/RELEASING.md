@@ -56,6 +56,9 @@ is not notarized.
 
 `distribution/build-tools.json` pins an architecture-independent TerrainProbe adapter from an audited tools prerelease. It includes only the authored DLL and its two runtime metadata files, for each game. Source hashes prevent CI from using an outdated helper. After changing TerrainProbe, rebuild it locally against the installed games, publish a new six-file helper archive, and update the manifest's source/archive hashes and tools tag. Never upload game assemblies to a runner or release.
 
+Packaging and dependency controls for downloaded tools, archive extraction
+and pinned Python dependencies are in [SECURITY.md](SECURITY.md).
+
 ## Redistribution checks
 
 > [!CAUTION]

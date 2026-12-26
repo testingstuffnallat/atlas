@@ -2,9 +2,29 @@
 
 This guide describes how Atlas is divided up and the contracts that keep imported game data, personal state, and the map working together. Start with the relevant module before tracing a feature across the whole application. Specific name, field and heuristic rules that general logic cannot derive are listed in [TARGETED_RULES.md](TARGETED_RULES.md); a targeted rule that is not listed there should not be in the code.
 
+[ARCHITECTURE.md](ARCHITECTURE.md) covers the structural contracts that cut across features: background jobs and dialogs, persistence, validation and performance caches. This guide covers the feature and data contracts. The two overlap in the application-structure summary below; merging them is a separate decision, not done here, so keep a fact in one place and link to it from the other.
+
+## Documentation map
+
+- [ARCHITECTURE.md](ARCHITECTURE.md) – source layout, background jobs, persistence, performance caches.
+- [BASE_BUILDING_RULES.md](BASE_BUILDING_RULES.md) and [BASE_PLACEMENT_RULES.md](BASE_PLACEMENT_RULES.md) – base planner integrity, power and placement evidence and limits.
+- [BELOW_ZERO_SUPPORT.md](BELOW_ZERO_SUPPORT.md) – historical Below Zero investigation and design evidence.
+- [BIOME_MESH.md](BIOME_MESH.md) – unfinished Biome Mesh behaviour, limits and authored-volume evidence.
+- [GUI_CONSISTENCY.md](GUI_CONSISTENCY.md) – shared chrome, layout rules and on-touch conventions.
+- [MCP.md](MCP.md) – AI Control (MCP) tools, limits and safety rules.
+- [MESH_DEPTH.md](MESH_DEPTH.md) and [MESH_DEPTH_PROTOTYPE.md](MESH_DEPTH_PROTOTYPE.md) – Mesh Depth feature and its prototype CLI.
+- [MODEL_RENDERING.md](MODEL_RENDERING.md) – static world model extraction and rendering.
+- [RELEASING.md](RELEASING.md) – building, packaging, pushing and publishing releases.
+- [SECURITY.md](SECURITY.md) – packaging and dependency controls for downloaded tools.
+- [TARGETED_RULES.md](TARGETED_RULES.md) – targeted rules and explicit references general logic cannot derive.
+- [TERRAIN_COLOURS.md](TERRAIN_COLOURS.md) – optional terrain material import, appearance and diagnostics.
+- [TERRAIN_IMPORT.md](TERRAIN_IMPORT.md) – terrain sources, full-terrain pipeline, validation and reuse.
+- [`../importer/README.md`](../importer/README.md) – importer dependencies, command line and dataset behaviour.
+- [`../web-map/README.md`](../web-map/README.md) – local web map layout, exclusions and how it runs.
+
 ## Application structure
 
-- `src/main.rs` declares modules and selects the entry point. `src/app.rs` (`DistributionApp`) coordinates navigation, imports and preferences and owns each tab. `src/map_screen.rs` (`Atlas`) owns map state and temporary UI state such as the selected objects, map center, zoom, and custom pins; its `interaction` module draws the map panels and handles picking. This matches `docs/ARCHITECTURE.md`.
+- `src/main.rs` declares modules and selects the entry point. `src/app.rs` (`DistributionApp`) coordinates navigation, imports and preferences and owns each tab. `src/map_screen.rs` (`Atlas`) owns map state and temporary UI state such as the selected objects, map center, zoom, and custom pins; its `interaction` module draws the map panels and handles picking. Structural contracts for jobs, dialogs, persistence and caches are in [ARCHITECTURE.md](ARCHITECTURE.md).
 - `src/maps.rs`, `src/overlays.rs`, `src/identifiers.rs`, and `src/filters.rs` provide map geometry and the map's extracted object data. `src/lib.rs` and `src/assets.rs` validate and load the imported map cache. Map data is cached globally for a session; replacing it requires the restart flow in Import data.
 - `src/encyclopedia.rs`, `src/crafting.rs`, `src/events.rs`, and `src/saves.rs` each own one non-map screen. Keep screen-specific selection and search state inside that screen. Shared save state is passed as an `Arc<serde_json::Value>` snapshot; screens must not independently reread the save folder.
 - `src/crafting_model.rs` builds the recipe graph and material plan. It is intentionally separate from egui rendering so recipe expansion, quantity arithmetic, and checklist completion can be reasoned about independently.
@@ -13,6 +33,21 @@ This guide describes how Atlas is divided up and the contracts that keep importe
 - `src/setup.rs` starts imports and locates app resources and the local Python runtime. Import the user's game into the application data directory; do not treat a working-tree fixture as an installed cache.
 - `importer/import_game.py` coordinates extraction, validation, and publication. Its extractors under `tools/` read local game files and write generated datasets. Publication is staged so a failed import does not replace the last valid data.
 - `distribution/package_release.py` bundles the application and authored tools, then audits the package for game assets. `distribution/tests/` tests the packaging rules.
+
+### SchemaProbe structure
+
+`importer/SchemaProbe/Program.cs` is one top-level-statements file holding
+every mode: `--scene-transforms`, `--console-commands`, `--decompile-types`,
+`--decompile-type`, the AssetStudio reflection modes (`--asset-references`,
+`--model-render-state`, `--model-physics-state`, `--model-skin-state`), and
+the fallthrough evidence mode. Top-level locals share one declaration space
+across all of them, so a mode block redeclaring a fallthrough local is CS0136;
+`importer/tests/test_schemaprobe_source.py` scans for that collision class
+because the Python tests have no .NET SDK. Splitting the modes into separate
+files or classes is a worthwhile refactor, but it is deferred as isolated
+work: it touches every mode at once, changes the helper source stamp, and
+needs a republish plus a real import per mode to prove nothing moved. Do not
+fold it into an unrelated batch.
 
 ## Save reader
 
@@ -29,7 +64,7 @@ When extending save coverage, first confirm the field definitions and serializat
 
 ## Imported data and personal state
 
-Imported game-derived files live under the user's application data directory (`data/`). Personal settings and crafting selections live alongside that directory, not inside an imported dataset. The Import data manager removes or replaces only files owned by the selected catalog section. If a new generated file is added, update all of these places:
+Imported game-derived files live under each game's `data/` folder inside the chosen Atlas root (the platform default folder, or the custom folder named by the pointer file; see `src/storage.rs`). Personal settings and crafting selections live alongside that directory, not inside an imported dataset. The Import data manager removes or replaces only files owned by the selected catalog section. If a new generated file is added, update all of these places:
 
 1. the relevant extractor and its validation;
 2. `distribution/data-sections.json` and `importer/data_sections.py` ownership;
@@ -117,7 +152,7 @@ share `tools/terrain_mesh_io.h` for bounded binary reads and OBJ numeric parsing
 
 ## Base planning
 
-`src/base_planner.rs` owns the new tab and the user plan (`base-plan.json` in the application support folder). `src/base_planner_rules.rs` keeps grid, socket, face and interior-slot validation separate from rendering. `src/base_planner_collision.rs` evaluates imported query volumes against physical colliders and supplies mounting-surface raycasts. `src/base_planner_energy.rs` calculates integrity and operating estimates from imported rule data. `src/map3d/planner.rs` reuses the map camera and mesh decoder while owning an isolated water-blue viewport with shared material/texture caching, opaque and sorted transparent passes, and optional white-model display.
+`src/base_planner.rs` owns the Base Planning tab and the user plan (`planner-workspace.json` in the per-game state folder inside the chosen Atlas root; a legacy `base-plan.json` beside the saved-plan library is still listed, never rewritten automatically). `src/base_planner_rules.rs` keeps grid, socket, face and interior-slot validation separate from rendering. `src/base_planner_collision.rs` evaluates imported query volumes against physical colliders and supplies mounting-surface raycasts. `src/base_planner_energy.rs` calculates integrity and operating estimates from imported rule data. `src/map3d/planner.rs` reuses the map camera and mesh decoder while owning an isolated water-blue viewport with shared material/texture caching, opaque and sorted transparent passes, and optional white-model display.
 
 `tools/extract_base_planner.py` assembles the actual Habitat Builder catalog and model parts from the selected game. `tools/base_planner_physics.py` imports version-checked colliders and assembles convex hulls without using render bounds as physical volumes. `tools/base_planner_rules.py` extracts numeric rules from local code evidence and serialized fields. The independent `base-planner` section owns `base-planner.json` and `base-planner-models/`; it neither requires nor replaces map/encyclopedia datasets. Keep generated files and decompiled evidence out of source control. The packager rejects both planner data and model folders. The finding ledgers in BASE_BUILDING_RULES.md and BASE_PLACEMENT_RULES.md distinguish observed static rules, planning assumptions, and remaining limitations.
 
@@ -230,7 +265,7 @@ Save decoding emits a unique pickupable `inventory_items` ledger with nearest-co
 
 `tools/save_base_plans.py` decodes the ordered Base cell, face, link, mask and glass arrays. Packed repeated values must retain their order and duplicates, and repeated link/mask byte chunks count in order the same way; `read_save.numbers()` is only for sets of technology IDs. Grid origins, occupied cells, corridor connections and rotated multi-cell rooms use the confirmed saved schema. The declared grid shape is authoritative if an array retains trailing capacity: only its prefix is decoded, the remainder is counted in bounded chunks without expanding or copying it, and one trailing policy applies at every size. Discarded entries proven non-empty are reported rather than silently imported, multi-byte encodings of an empty value still count as empty, and discarded data that is incomplete or invalid, or beyond the per-array classification scan budget, is reported as entries Atlas could not tell were empty rather than guessed either way; malformed data inside the declared prefix still rejects that base. Unsupported positions/furniture are reported rather than guessed. The helper is embedded before the read-only save reader and sent over stdin, avoiding Windows command-length limits. The example save contains no player Base records; synthetic grid fixtures cover conversion instead.
 
-`companion_model.rs` defines version 1 of the single-file `atlas-plan` format (`.atlasplan`). New exports contain only base designs. Legacy crafting, food, marker and site sections are accepted for compatibility but discarded before preview/apply. Imports are size/count bounded, reject unknown envelope fields and validate matching base pieces before applying. Food and Garden are separate pages with independent duration settings. Base loading uses existing merge/ID remapping and undo history. Reading a file is a preview, never an automatic apply/save. `plan_dialog.rs` performs file picking on a worker; typed paths remain available without desktop dialog dependencies.
+`companion_model.rs` defines version 1 of the single-file `atlas-plan` format (`.atlasplan`). New exports contain only base designs. Legacy crafting, food, marker and site sections are accepted for compatibility but discarded before preview/apply. Imports are size/count bounded, reject unknown envelope fields and validate matching base pieces before applying. Food and Garden are separate pages with independent duration settings. Base loading uses existing merge/ID remapping and undo history. Reading a file is a preview, never an automatic apply/save. `src/dialogs.rs` performs file picking on a worker (`dialogs::spawn`); typed paths remain available without desktop dialog dependencies.
 
 Progression keeps prerequisite groups and alternative trigger routes distinct. A queued radio message is not treated as played. Completion checkmarks are scoped to the selected save and remain separate from recorded progress. The diagram review harness is compiled only in debug builds with the `game-data-tests` feature and an explicit `ATLAS_REVIEW_STATE` path; it is excluded from release builds.
 

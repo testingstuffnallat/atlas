@@ -2,6 +2,8 @@
 
 Atlas is a Rust/egui desktop application with local Python and managed import helpers. Game files are inputs only; generated content belongs outside the source tree.
 
+This document covers structural contracts that cut across features. Feature and data contracts are in [MAINTAINERS.md](MAINTAINERS.md), which also indexes the rest of `docs/`. The two overlap in their application-structure summaries; merging them is a separate decision, not done here.
+
 ## Application and maps
 
 - `src/main.rs` declares modules and selects the normal app, benchmark or export-worker entry point.

@@ -103,12 +103,11 @@ code.
 
 ## StoryGoal field direction by name
 
-- Where: `tools/event_reachability_audit.py`
-  (`TRIGGER_FIELDS`, `LISTENER_FIELDS`, `LISTENER_FIELD`,
-  `TRIGGER_FIELD`, `TRIGGER_STORY_GOAL_PARENTS`,
-  `LISTENER_FIELD_OVERRIDES`), `tools/extract_events.py`
-  (`LISTENER_FIELD_PREFIXES`, `LISTENER_FIELD_OVERRIDES`) and the
-  listener prefixes in the Below Zero extractor.
+- Where: `tools/extract_events.py`
+  (`LISTENER_FIELD_PREFIXES`, `LISTENER_FIELD_OVERRIDES`), the
+  listener prefixes in the Below Zero extractor, and the standalone
+  event reachability audit research script (kept outside the
+  repository, in the atlas-research folder).
 - Rule: serialized dumps do not carry the code that consumes a field,
   so direction is inferred from the field name. Listener prefixes are
   `disableOn`, `branchOn`, `listenFor` and `prerequisite`;
@@ -117,7 +116,7 @@ code.
   trigger parents that do not end in `Goal` are `gunDeactivate`,
   `disableGun`, `sunbeamCancel`, `sunbeamDestroyEventInRange`,
   `sunbeamDestroyEventOutOfRange` and `auroraWarning` plus a number.
-  Anything else stays unclassified in the audit tool and is not
+  Anything else stays unclassified in the standalone audit script and is not
   published as a route by the extractor. Three component fields
   override the name rule because their code only observes the
   goal: `PrecursorDisableGunTerminal.onPlayerCuredGoal` and
@@ -127,7 +126,7 @@ code.
   triggers at all: they complete tutorial goals through
   `GoalManager`, a separate system, and never add a PDA, radio or
   encyclopedia entry, so the Subnautica extractor ignores them and
-  the audit tool leaves them unclassified. Whether Below Zero
+  the standalone audit script leaves them unclassified. Whether Below Zero
   custom-goal fields behave the same is unproven (no Below Zero
   assembly available).
 - Why: counting a listener such as `disableOnGoal` as a trigger
@@ -155,8 +154,7 @@ code.
 
 ## OnPlay playback goals
 
-- Where: `tools/event_reachability_audit.py` note,
-  `tools/extract_events.py`, `src/companion/timeline.rs`,
+- Where: `tools/extract_events.py`, `src/companion/timeline.rs`,
   `src/events.rs`.
 - Rule: a goal key starting with `OnPlay` is the playback-completion
   goal for the radio message named by the rest of the key.
