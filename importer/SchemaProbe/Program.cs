@@ -28,6 +28,80 @@ if(args.Length>=4 && args[0]=="--scene-transforms") {
  }
  File.WriteAllText(args[2],JsonSerializer.Serialize(result));managerType.GetMethod("Clear")!.Invoke(manager,null);return;
 }
+if(args.Length==3 && args[0]=="--console-commands") {
+ // Console commands are discovered from the assembly itself, never a
+ // bundled list: handler methods named OnConsoleCommand_<command>,
+ // methods carrying a console-command attribute whose first argument
+ // names the command, and registration calls naming a command string.
+ // Handler bodies are decompiled so parameter use can be read from
+ // the game's own parsing code; the assembly is never executed.
+ var resolver=new DefaultAssemblyResolver();resolver.AddSearchDirectory(Path.GetDirectoryName(Path.GetFullPath(args[1])));
+ using var assembly=AssemblyDefinition.ReadAssembly(args[1],new ReaderParameters {AssemblyResolver=resolver});
+ IEnumerable<TypeDefinition> AllTypes(IEnumerable<TypeDefinition> roots) {foreach(var t in roots){yield return t;foreach(var child in AllTypes(t.NestedTypes))yield return child;}}
+ var allTypes=AllTypes(assembly.MainModule.Types).ToList();
+ var handlers=new List<(string Command,TypeDefinition Type,MethodDefinition Method,string Via)>();
+ var registrations=new List<object>();
+ foreach(var type in allTypes) foreach(var method in type.Methods) {
+  if(method.Name.StartsWith("OnConsoleCommand_") && method.Name.Length>"OnConsoleCommand_".Length)
+   handlers.Add((method.Name["OnConsoleCommand_".Length..],type,method,"handler"));
+  foreach(var attribute in method.CustomAttributes) {
+   var attributeName=attribute.AttributeType.Name;
+   if(!attributeName.Contains("ConsoleCommand") && !attributeName.Contains("CheatCommand")) continue;
+   var named=attribute.ConstructorArguments.Select(a=>a.Value as string).FirstOrDefault(s=>!string.IsNullOrWhiteSpace(s));
+   handlers.Add((named ?? method.Name,type,method,"attribute"));
+  }
+  if(!method.HasBody) continue;
+  var il=method.Body.Instructions;
+  for(int i=0;i<il.Count;i++) {
+   if(il[i].OpCode.Code!=Mono.Cecil.Cil.Code.Ldstr || il[i].Operand is not string literal || literal.Length==0 || literal.Any(char.IsWhiteSpace)) continue;
+   for(int j=i+1;j<Math.Min(i+8,il.Count);j++) {
+    if(il[j].Operand is MethodReference call) {
+     if((call.Name.Contains("RegisterConsoleCommand") || call.Name.Contains("AddConsoleCommand") || call.Name=="RegisterCommand") && call.DeclaringType.Name.Contains("Console"))
+      registrations.Add(new {command=literal,type=type.FullName.Replace('/','+'),method=method.Name,via="registration"});
+     break;
+    }
+    if(il[j].OpCode.FlowControl is Mono.Cecil.Cil.FlowControl.Branch or Mono.Cecil.Cil.FlowControl.Cond_Branch or Mono.Cecil.Cil.FlowControl.Return) break;
+   }
+  }
+ }
+ var decompiler=new CSharpDecompiler(args[1],new DecompilerSettings {ThrowOnAssemblyResolveErrors=false});
+ var decompiled=new Dictionary<string,string>();
+ var failures=new List<object>();
+ foreach(var type in handlers.Select(h=>h.Type).DistinctBy(t=>t.FullName)) {
+  try { decompiled[type.FullName]=decompiler.DecompileTypeAsString(new FullTypeName(type.FullName.Replace('/','+'))); }
+  catch(Exception error) { failures.Add(new {type=type.FullName.Replace('/','+'),error=error.Message}); }
+ }
+ string MethodText(TypeDefinition type,MethodDefinition method) {
+  if(!decompiled.TryGetValue(type.FullName,out var text)) return "";
+  var at=text.IndexOf(method.Name+"(",StringComparison.Ordinal);
+  if(at<0) return "";
+  var open=text.IndexOf('{',at);if(open<0) return text[at..];
+  var depth=0;var inString=false;var inChar=false;var escaped=false;
+  for(int i=open;i<text.Length;i++) {
+   var c=text[i];
+   if(escaped){escaped=false;continue;}
+   if(c=='\\' && (inString||inChar)){escaped=true;continue;}
+   if(inString){if(c=='"')inString=false;continue;}
+   if(inChar){if(c=='\'')inChar=false;continue;}
+   if(c=='"')inString=true;else if(c=='\'')inChar=true;
+   else if(c=='{')depth++;
+   else if(c=='}' && --depth==0) return text[at..(i+1)];
+  }
+  return text[at..];
+ }
+ var records=handlers.Select(h=>new {
+  command=h.Command,
+  type=h.Type.FullName.Replace('/','+'),
+  method=h.Method.Name,
+  via=h.Via,
+  parameters=h.Method.Parameters.Select(p=>new {name=p.Name,type=p.ParameterType.FullName.Replace('/','+'),optional=p.IsOptional}).ToArray(),
+  source=MethodText(h.Type,h.Method),
+ }).ToArray();
+ Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(args[2]))!);
+ File.WriteAllText(args[2],JsonSerializer.Serialize(new {handlers=records,registrations,failures}));
+ Console.WriteLine($"Found {records.Length} console command handlers and {registrations.Count} registrations.");
+ return;
+}
 if(args.Length==4 && args[0]=="--decompile-types") {
  // Batch mode: one process and one decompiler for every requested type.
  // The base planner previously spawned a process (and rebuilt the ILSpy

@@ -3656,6 +3656,32 @@ class Importer:
             "--tech-data",
             techdata / "TechData.txt",
         )
+        # Console commands come from handler methods in the game
+        # assembly itself; SchemaProbe discovers and decompiles them,
+        # extract_commands reads parameter types from that evidence.
+        helper = (
+            self.args.schema_probe or HERE / "SchemaProbe/published/SchemaProbe.dll"
+        )
+        if not helper.is_file():
+            helper = HERE / "SchemaProbe/bin/Release/net8.0/SchemaProbe.dll"
+        evidence = self.build / "evidence/console-commands.json"
+        self.run(
+            [
+                self.args.dotnet,
+                helper,
+                "--console-commands",
+                self.game / "Managed/Assembly-CSharp.dll",
+                evidence,
+            ],
+            label="Reading console commands",
+        )
+        self.tool(
+            "extract_commands.py",
+            "--evidence",
+            evidence,
+            "--output",
+            self.build / "data/commands.json",
+        )
 
     def field_guide(self):
         self.step("Reading food, crop growth and resource renewal rules")
@@ -5836,7 +5862,7 @@ class Importer:
                 (
                     "planning",
                     lambda: self.cached_stage(
-                        "planning", self.planning, entries=["planning.json"]
+                        "planning", self.planning, entries=["planning.json", "commands.json"]
                     ),
                 ),
             ]
@@ -6511,6 +6537,7 @@ class Importer:
             "recipes.json",
             "events.json",
             "planning.json",
+            "commands.json",
             "field-guide.json",
             "base-planner.json",
             "base-planner-models",

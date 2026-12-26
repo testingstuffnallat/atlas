@@ -7,6 +7,7 @@ pub const DATASETS: &[(&str, &str)] = &[
     ("recipes", "recipes.json"),
     ("events", "events.json"),
     ("planning", "planning.json"),
+    ("commands", "commands.json"),
     ("field-guide", "field-guide.json"),
     ("base-planner", "base-planner.json"),
     ("world-features", "world-features.json"),

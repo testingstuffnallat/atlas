@@ -97,7 +97,7 @@ def plan(args, profile):
                     + ["extract_world_features.py"]
                 )
         if "planning" in ids:
-            result += ["extract_planning.py"]
+            result += ["extract_planning.py", "extract_commands.py"]
         if "fragment-models" in ids:
             result += ["extract_fragment_models.py"]
         if "base-planner" in ids:

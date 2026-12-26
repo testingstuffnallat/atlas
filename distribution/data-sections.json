@@ -272,9 +272,10 @@
   {
     "key": "planning",
     "group": "Planning",
-    "label": "Blueprint, scanner, temperature and fuel rules",
+    "label": "Blueprint, scanner, temperature, fuel and command rules",
     "files": [
-      "planning.json"
+      "planning.json",
+      "commands.json"
     ],
     "requires": []
   },

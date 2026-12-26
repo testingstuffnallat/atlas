@@ -2877,6 +2877,7 @@ fn step_label(name: &str) -> String {
         "extract_aurora_shape.py" | "extract_aurora_hazards.py" => "Aurora",
         "extract_routes_placement.py" => "Routes and placement",
         "extract_planning.py" => "Tools rules",
+        "extract_commands.py" => "Console commands",
         "extract_fragment_models.py" => "Fragment models",
         "extract_base_planner.py" => "Base Planning catalogue",
         "extract_aurora_models.py" => "Aurora models",

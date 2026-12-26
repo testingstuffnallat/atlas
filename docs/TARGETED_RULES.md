@@ -891,3 +891,23 @@ code.
   server payload tests, checked 25 December 2026.
 - Remove by: serving the excluded data to the web map and
   deleting entries from this list as each one reaches parity.
+
+## Console command parameters
+
+- Where: `importer/SchemaProbe/Program.cs`,
+  `tools/extract_commands.py` and `src/companion/commands.rs`.
+- Rule: commands are discovered from handler methods, command
+  attributes and registration calls in the selected game's
+  assembly; no command list is bundled. Parameter types are read
+  from handler signatures and conversion calls in decompiled
+  handler bodies. A parameter with no conversion evidence is
+  Text only when the handler reads it as a string, otherwise
+  Unknown; optionality comes from argument-count guards.
+- Why: the game registers commands in code, not in a data table
+  Atlas can read directly, so parameter meaning only exists in
+  each handler's parsing code.
+- Evidence: `tools/test_commands.py` synthetic handler bodies,
+  checked 26 December 2026. Real-game coverage is unproven until
+  a Planning reimport runs the scan on an actual installation.
+- Remove by: importing a structured command table if a game
+  version ever ships one.

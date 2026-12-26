@@ -1,5 +1,7 @@
 //! Player-facing planning workspace. Views share imported data and use the same
 //! panel vocabulary; expensive spatial comparisons run on a background worker.
+#[path = "companion/commands.rs"]
+mod commands;
 #[path = "companion/completion.rs"]
 mod completion;
 #[path = "companion/food.rs"]
@@ -40,6 +42,7 @@ pub enum View {
     Sharing,
     Blueprints,
     Fuel,
+    Commands,
 }
 impl View {
     fn title(self) -> &'static str {
@@ -54,6 +57,7 @@ impl View {
             Self::Sharing => "Base Sharing",
             Self::Blueprints => "Blueprints",
             Self::Fuel => "Power Generation",
+            Self::Commands => "Commands",
         }
     }
 }
@@ -147,6 +151,9 @@ pub struct Dashboard {
     /// game switch recomputes instead of showing stale totals.
     placement_counts: Option<PlacementCounts>,
     progression: timeline::Cache,
+    commands: Vec<commands::Command>,
+    commands_path: Option<PathBuf>,
+    commands_error: Option<String>,
 }
 /// Finite world total line for a Renewables card. Always shown:
 /// a zero placement count and an unavailable count are different
@@ -216,6 +223,9 @@ impl Default for Dashboard {
             resource_closed: Default::default(),
             placement_counts: None,
             progression: Default::default(),
+            commands: Vec::new(),
+            commands_path: None,
+            commands_error: None,
         }
     }
 }
@@ -233,6 +243,9 @@ impl Dashboard {
         self.icons.clear();
         self.comparison = None;
         self.placement_counts = None;
+        self.commands_path = None;
+        self.commands.clear();
+        self.commands_error = None;
     }
 
     /// Open an event in Progression (blueprint cross-link). The id
@@ -265,6 +278,7 @@ impl Dashboard {
             View::Resources,
             View::SaveBases,
             View::Sharing,
+            View::Commands,
         ]
         .iter()
         .map(|view| {
@@ -310,7 +324,7 @@ impl Dashboard {
                         (
                             "Discover",
                             "tools-nav-Discover",
-                            &[View::Completion, View::Timeline, View::Resources][..],
+                            &[View::Completion, View::Timeline, View::Resources, View::Commands][..],
                         ),
                         (
                             "Library",
@@ -422,6 +436,7 @@ impl Dashboard {
                 }
                 View::SaveBases => self.saved_bases_ui(ui, save, &mut action),
                 View::Sharing => self.sharing_ui(ui, ctx, share, &mut action),
+                View::Commands => self.commands_ui(ui, root, &mut action),
                 View::Blueprints | View::Fuel => {}
             }
         });
@@ -999,6 +1014,7 @@ impl Dashboard {
                 "garden" => View::Garden,
                 "completion" => View::Completion,
                 "sites" => View::Sites,
+                "commands" => View::Commands,
                 "timeline" => View::Timeline,
                 "resources" => View::Resources,
                 "save-bases" => View::SaveBases,

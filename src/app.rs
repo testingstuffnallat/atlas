@@ -2579,10 +2579,10 @@ impl eframe::App for DistributionApp {
                         failed_section_gate(ctx, "field-guide", "Field Guide")
                             .map(|import| (import, "field-guide"))
                     }
-                    companion::View::Blueprints | companion::View::Fuel => {
-                        failed_section_gate(ctx, "planning", "Planning")
-                            .map(|import| (import, "planning"))
-                    }
+                    companion::View::Blueprints
+                    | companion::View::Fuel
+                    | companion::View::Commands => failed_section_gate(ctx, "planning", "Planning")
+                        .map(|import| (import, "planning")),
                     _ => None,
                 };
                 if let Some((import, key)) = gate {
