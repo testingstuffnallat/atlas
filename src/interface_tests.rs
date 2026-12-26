@@ -219,6 +219,25 @@ fn object_data_sits_above_biome_on_desktop_and_web() {
     assert!(object_data < biome, "web Object Data above Biome");
 }
 #[test]
+fn marker_object_data_shows_coordinate_inputs_without_duplicate_labels() {
+    // The editable DragValue fields already carry their X/Y/Z
+    // prefixes; a read-only coordinate label row underneath only
+    // repeats the same values.
+    let source = include_str!("map_screen.rs");
+    let marker = source
+        .split("if let Some(Pick::Pin(i)) = self.pick")
+        .nth(1)
+        .unwrap()
+        .split("if let Some(Pick::Site(i)) = self.pick")
+        .next()
+        .unwrap();
+    assert!(marker.contains("DragValue::new(&mut pin.position[0]).prefix(\"X \")"));
+    assert!(marker.contains("DragValue::new(y).prefix(\"Y \")"));
+    assert!(marker.contains("DragValue::new(&mut pin.position[1]).prefix(\"Z \")"));
+    assert!(!marker.contains("coordinates_xz"));
+    assert!(!include_str!("ui_polish.rs").contains("pub fn coordinates_xz"));
+}
+#[test]
 fn loaded_search_matches_names_categories_and_identifiers() {
     assert!(loaded_matches("peeper", "Fauna", "Peeper:uuid", "Peeper"));
     assert!(loaded_matches("fauna", "Fauna", "Peeper:uuid", "Peeper"));
