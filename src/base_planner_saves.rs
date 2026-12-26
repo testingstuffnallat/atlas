@@ -516,6 +516,11 @@ impl Planner {
                         self.library
                             .begin_save("My Base Plan".into(), self.snapshot(None));
                     }
+                    if ui.button("Export 3D").clicked() {
+                        let plan = self.snapshot(None);
+                        let ctx = ui.ctx().clone();
+                        self.begin_model_export(&ctx, "My Base Plan".into(), &plan);
+                    }
                     if ui.button("Refresh").clicked() {
                         self.library.refresh();
                     }
@@ -565,6 +570,9 @@ impl Planner {
                 }
                 if let Some(status) = &self.library.status {
                     ui.label(status);
+                }
+                if let Some(message) = &self.message {
+                    ui.label(message);
                 }
             },
         );
@@ -828,6 +836,7 @@ impl Planner {
         if let Some(mut draft) = self.library.load.take() {
             let mut open = true;
             let mut action = None;
+            let mut export = false;
             let mut cancel = false;
             crate::ui_polish::dialog_window(
                 ctx,
@@ -877,6 +886,9 @@ impl Planner {
                             if ui.button("Add to current plan").clicked() {
                                 action = Some(false);
                             }
+                            if ui.button("Export 3D").clicked() {
+                                export = true;
+                            }
                             if ui
                                 .add(crate::ui_polish::danger_button("Replace Plan\u{2026}"))
                                 .clicked()
@@ -887,7 +899,21 @@ impl Planner {
                     }
                 },
             );
-            if let Some(replace) = action {
+            if export {
+                let groups = groups(&draft.plan, &self.data.pieces);
+                let members = draft.base.and_then(|id| {
+                    groups
+                        .iter()
+                        .find(|(b, _)| *b == id)
+                        .map(|(_, ids)| ids.as_slice())
+                });
+                let incoming = subset(&draft.plan, members, &self.data.pieces);
+                let name = draft
+                    .base
+                    .and_then(|id| draft.plan.base_names.get(&id).cloned())
+                    .unwrap_or_else(|| draft.name.clone());
+                self.begin_model_export(ctx, name, &incoming);
+            } else if let Some(replace) = action {
                 let groups = groups(&draft.plan, &self.data.pieces);
                 let members = draft.base.and_then(|id| {
                     groups

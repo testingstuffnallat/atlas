@@ -151,6 +151,9 @@ pub struct Planner {
     confirm_remove_all: bool,
     catalog_open: BTreeSet<String>,
     library: saves::Library,
+    model_picker: Option<std::sync::mpsc::Receiver<Result<Option<String>, String>>>,
+    pending_model: Option<(String, Vec<Instance>, usize)>,
+    model_export: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     history: edit::History,
     derived: std::cell::RefCell<DerivedCache>,
     loaded: bool,
@@ -210,6 +213,9 @@ impl Planner {
             confirm_remove_all: false,
             catalog_open: Default::default(),
             library: saves::Library::new(state_dir.join("base-plans")),
+            model_picker: None,
+            pending_model: None,
+            model_export: None,
             history: edit::History::default(),
             derived: Default::default(),
             loaded: false,
@@ -760,6 +766,129 @@ impl Planner {
         self.record_edit(before);
         Ok(())
     }
+    fn instances_for_plan(&mut self, plan: &Plan) -> (Vec<Instance>, usize) {
+        let current = std::mem::replace(&mut self.plan, plan.clone());
+        let instances = self.build_instances();
+        self.plan = current;
+        let represented: BTreeSet<u64> = instances.iter().map(|i| i.id).collect();
+        let omitted = plan
+            .placements
+            .iter()
+            .map(|p| p.id)
+            .chain(
+                plan.attachments
+                    .iter()
+                    .filter(|a| {
+                        !(matches!(a.tech.as_str(), "BasePartition" | "BasePartitionDoor")
+                            && represented.contains(&a.parent_id))
+                    })
+                    .map(|a| a.id),
+            )
+            .filter(|id| !represented.contains(id))
+            .count()
+            + plan.disabled_partitions.len();
+        (instances, omitted)
+    }
+    fn prepare_model_export(
+        &mut self,
+        name: String,
+        plan: &Plan,
+    ) -> Result<(String, Vec<Instance>, usize), String> {
+        self.ensure_loaded();
+        if self.error.is_some() {
+            return Err("Import Base Planning data before exporting a model.".into());
+        }
+        if self.model_picker.is_some() || self.model_export.is_some() {
+            return Err("A 3D model export is already in progress.".into());
+        }
+        let mut plan = plan.clone();
+        saves::suspend_partitions(&mut plan);
+        let (instances, omitted) = self.instances_for_plan(&plan);
+        if instances.iter().all(|i| i.mesh.is_empty()) {
+            return Err("This base has no modelled pieces to export.".into());
+        }
+        Ok((name, instances, omitted))
+    }
+    fn start_model_export(
+        &mut self,
+        ctx: &egui::Context,
+        prepared: (String, Vec<Instance>, usize),
+        path: PathBuf,
+    ) {
+        let (name, instances, omitted) = prepared;
+        let root = self.root.clone();
+        self.message = Some("Exporting 3D model…".into());
+        self.model_export = Some(crate::worker::spawn(ctx.clone(), move || {
+            let stats = crate::map3d::base_export::write_glb(&root, &name, &instances, &path)?;
+            let omitted = omitted + stats.skipped;
+            let mut message = format!(
+                "Exported {} pieces ({} meshes, {} textures) to {}.",
+                stats.pieces,
+                stats.meshes,
+                stats.textures,
+                stats.path.file_name().unwrap_or_default().to_string_lossy()
+            );
+            if omitted > 0 {
+                message.push_str(&format!(
+                    " {omitted} piece{} had no modelled position and {} omitted.",
+                    if omitted == 1 { "" } else { "s" },
+                    if omitted == 1 { "was" } else { "were" }
+                ));
+            }
+            Ok(message)
+        }));
+    }
+    fn begin_model_export(&mut self, ctx: &egui::Context, name: String, plan: &Plan) {
+        match self.prepare_model_export(name.clone(), plan) {
+            Ok(prepared) => {
+                self.pending_model = Some(prepared);
+                self.model_picker = Some(crate::dialogs::spawn(
+                    crate::dialogs::Kind::SaveModel(name),
+                    ctx.clone(),
+                ));
+            }
+            Err(error) => self.message = Some(error),
+        }
+    }
+    pub fn export_shared_model(
+        &mut self,
+        ctx: &egui::Context,
+        name: String,
+        value: serde_json::Value,
+        path: PathBuf,
+    ) -> Result<(), String> {
+        self.ensure_loaded();
+        let checked = self.check_shared(&value)?;
+        let plan: Plan =
+            serde_json::from_value(checked).map_err(|e| format!("Invalid base design: {e}"))?;
+        let prepared = self.prepare_model_export(name, &plan)?;
+        self.start_model_export(ctx, prepared, path);
+        Ok(())
+    }
+    pub fn poll_model_export(&mut self, ctx: &egui::Context) -> Option<String> {
+        if let Some(result) = crate::worker::poll(&mut self.model_picker) {
+            let prepared = self.pending_model.take();
+            match result.map_err(str::to_owned).and_then(|r| r) {
+                Ok(Some(path)) => {
+                    if let Some(prepared) = prepared {
+                        self.start_model_export(ctx, prepared, PathBuf::from(path));
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => self.message = Some(error),
+            }
+        }
+        if self.model_picker.is_some() || self.model_export.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        let result = crate::worker::poll(&mut self.model_export)?;
+        let message = match result.map_err(str::to_owned).and_then(|r| r) {
+            Ok(message) => message,
+            Err(error) => error,
+        };
+        self.message = Some(message.clone());
+        Some(message)
+    }
     pub(crate) fn summary(&self) -> crate::base_planner_energy::Summary {
         self.sync_derived();
         if let Some(summary) = &self.derived.borrow().summary {
@@ -898,8 +1027,9 @@ impl Planner {
                     let icon = crate::ui_polish::row_height(ui).max(28.);
                     let reserved = icon
                         + crate::ui_polish::small_button_width(ui, "Save")
+                        + crate::ui_polish::small_button_width(ui, "Export 3D")
                         + crate::ui_polish::small_button_width(ui, "Remove")
-                        + ui.spacing().item_spacing.x * 3.0;
+                        + ui.spacing().item_spacing.x * 4.0;
                     if crate::ui_polish::selectable_row_sized(
                         ui,
                         selected,
@@ -956,6 +1086,22 @@ impl Planner {
                     {
                         let snapshot = self.snapshot(Some(&members));
                         self.library.begin_save(name.clone(), snapshot);
+                    }
+                    if ui
+                        .add_sized(
+                            [
+                                crate::ui_polish::small_button_width(ui, "Export 3D"),
+                                crate::ui_polish::row_height(ui),
+                            ],
+                            egui::Button::new("Export 3D")
+                                .small()
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                        )
+                        .clicked()
+                    {
+                        let snapshot = self.snapshot(Some(&members));
+                        let ctx = ui.ctx().clone();
+                        self.begin_model_export(&ctx, name.clone(), &snapshot);
                     }
                     if remove_button(ui) {
                         remove.extend(ids.clone());
@@ -1963,6 +2109,7 @@ impl Planner {
             for mesh in meshes.into_iter().filter(|m| !m.is_empty()) {
                 result.push(Instance {
                     id: p.id,
+                    name: piece.display_label(),
                     mesh: mesh.into(),
                     position: p.position,
                     yaw: render_yaw,
@@ -2003,6 +2150,9 @@ impl Planner {
                 if let Some(mesh) = self.partition_mesh(&visual.piece_key) {
                     result.push(Instance {
                         id,
+                        name: rules::find_piece(&self.data.pieces, &visual.piece_key)
+                            .map(|piece| piece.display_label())
+                            .unwrap_or_else(|| visual.piece_key.clone()),
                         mesh: mesh.into(),
                         position: visual.position,
                         yaw: visual.yaw,
@@ -2023,6 +2173,9 @@ impl Planner {
                         .unwrap_or(id);
                     result.push(Instance {
                         id,
+                        name: rules::find_piece(&self.data.pieces, "BasePartitionDoor")
+                            .map(|piece| piece.display_label())
+                            .unwrap_or_else(|| "PartitionDoor".into()),
                         mesh: mesh.into(),
                         position: visual.door_position,
                         yaw: visual.door_yaw,
@@ -2058,6 +2211,7 @@ impl Planner {
             if let Some((position, yaw)) = transform {
                 result.push(Instance {
                     id: a.id,
+                    name: piece.display_label(),
                     mesh: Self::attachment_mesh(
                         piece,
                         rules::find_piece(&self.data.pieces, &parent.tech),
@@ -2300,6 +2454,7 @@ impl Planner {
         import
     }
     pub fn ui(&mut self, ctx: &egui::Context, frame: &eframe::Frame) -> bool {
+        self.poll_model_export(ctx);
         self.ensure_loaded();
         // Undo runs before taking the frame snapshot, so it never records itself.
         self.history_shortcuts(ctx);
@@ -2541,6 +2696,7 @@ impl Planner {
                             }
                             ghost_instances.push(Instance {
                                 id: 0,
+                                name: piece.display_label(),
                                 mesh: ghost_mesh,
                                 position,
                                 yaw,
@@ -2679,6 +2835,7 @@ impl Planner {
                         for mesh in preview_meshes {
                             ghost_instances.push(Instance {
                                 id: 0,
+                                name: piece.display_label(),
                                 mesh: mesh.to_owned(),
                                 position: candidate.position,
                                 yaw: candidate.yaw as f32 * 90.,

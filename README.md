@@ -52,7 +52,7 @@ Atlas contains a map, encyclopedia, crafting calculator, base planner and a few 
 - **Map** – Biome and depth layers, smaller caves, terrain textures and overlays. Show locations for objects, items and resources, including possible spawn slots, and inspect object details such as inventory or statistics.
 - **Encyclopedia** – PDA entries and images. Item, creature and object information and statistics. Unlock requirements
 - **Crafting** – Choose items and quantities, get the raw materials and crafting steps. Can account for what a loaded save already has.
-- **Base Planning** – Create a base in 3D and check materials, structural integrity and power requirements. Bases can be saved and shared. Interior placements may be a little buggy.
+- **Base Planning** – Create a base in 3D and check materials, structural integrity and power requirements. Bases can be saved, shared and exported as textured `.glb` 3D models. Interior placements may be a little buggy.
 - **Events** – View what triggers radio messages, story events, and game audio. Might be missing some audio connections.
 - **Tools** – Food and garden planning, completion tracking, base location comparison, story progression, renewables, reactor fuel.
 - **Saves** – Load a save to see progress, inventories and objects, or bring a saved base into the planner.
@@ -88,7 +88,7 @@ The two game icons floating at the bottom-right switch between Subnautica and Be
 
 Most screens work the same for both games, using that game's data. Some things differ because the games differ: Below Zero has no Aurora or Sea Treader overlays, its map has land/ice and deep-biome views, and its base planner knows about the Control Room for example.
 
-**Base Planning:** left-click places a piece, right-click removes, **R** rotates, **↑/↓** change layer, **Esc** deselects. Undo/redo and copy/cut/paste use Cmd on macOS, Ctrl elsewhere. Plans only save when you save them, as a whole workspace or one base at a time, and can be shared as a single `.atlasplan` file. The planner ignores terrain and does not reproduce every placement or power rule. Details and known limits: [docs/BASE_BUILDING_RULES.md](docs/BASE_BUILDING_RULES.md), [docs/BASE_PLACEMENT_RULES.md](docs/BASE_PLACEMENT_RULES.md).
+**Base Planning:** left-click places a piece, right-click removes, **R** rotates, **↑/↓** change layer, **Esc** deselects. Undo/redo and copy/cut/paste use Cmd on macOS, Ctrl elsewhere. Plans only save when you save them, as a whole workspace or one base at a time, and can be shared as a single `.atlasplan` file or exported as a textured `.glb` 3D model. The planner ignores terrain and does not reproduce every placement or power rule. Details and known limits: [docs/BASE_BUILDING_RULES.md](docs/BASE_BUILDING_RULES.md), [docs/BASE_PLACEMENT_RULES.md](docs/BASE_PLACEMENT_RULES.md).
 
 **Import data** imports, replaces or deletes individual sections (entries, images, recipes, icons, audio, map detail), so you only redo what changed. Keep imported data and saves to yourself.
 

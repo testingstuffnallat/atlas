@@ -84,6 +84,11 @@ pub enum Action {
         plan: Value,
         replace: bool,
     },
+    ExportBaseModel {
+        name: String,
+        plan: Value,
+        path: PathBuf,
+    },
     Blueprint(String),
     /// Open a PDA entry in Encyclopedia (Completion row link).
     Entry(String),
@@ -138,6 +143,7 @@ pub struct Dashboard {
     share_name: String,
     picker: Option<mpsc::Receiver<Result<Option<String>, String>>>,
     picker_save: bool,
+    picker_model: Option<(String, Value)>,
     shared: Option<SharedPlan>,
     replace: bool,
     status: Option<String>,
@@ -227,6 +233,7 @@ impl Default for Dashboard {
             share_name: "My Atlas Plan".into(),
             picker: None,
             picker_save: false,
+            picker_model: None,
             shared: None,
             replace: false,
             status: None,
@@ -420,7 +427,7 @@ impl Dashboard {
                 .unwrap_or_default();
             self.manual_loaded = true;
         }
-        self.poll_picker();
+        self.poll_picker(&mut action);
         self.poll_sites();
         self.load_sites();
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -463,7 +470,7 @@ impl Dashboard {
                 View::Resources => {
                     self.resources_ui(ui, &data, root, atlas.as_deref(), &mut action)
                 }
-                View::SaveBases => self.saved_bases_ui(ui, save, &mut action),
+                View::SaveBases => self.saved_bases_ui(ui, ctx, save, &mut action),
                 View::Sharing => self.sharing_ui(ui, ctx, share, &mut action),
                 View::Commands => self.commands_ui(ui, root, &mut action, show_only_unused_enabled),
                 View::Blueprints | View::Fuel => {}
@@ -917,6 +924,7 @@ impl Dashboard {
     fn saved_bases_ui(
         &mut self,
         ui: &mut egui::Ui,
+        ctx: &egui::Context,
         save: Option<&Value>,
         action: &mut Option<Action>,
     ) {
@@ -998,7 +1006,26 @@ impl Dashboard {
                 {
                     self.confirm_replace_base = true;
                 }
+                let export = ui.add_enabled(self.picker.is_none(), egui::Button::new("Export 3D"));
+                if self.picker.is_some() {
+                    export
+                        .clone()
+                        .disabled_hover_text_once("A file picker is already open.");
+                }
+                if export.clicked() {
+                    let name = label(base, "name");
+                    let name = if name.is_empty() {
+                        "Saved Base".into()
+                    } else {
+                        name
+                    };
+                    self.begin_model_picker(ctx, name, plan.clone());
+                }
             });
+            if self.picker.is_some() {
+                ui.spinner();
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
         }
     }
 }

@@ -8,6 +8,7 @@ const VIEWPORT_FILL: egui::Color32 = egui::Color32::from_rgb(12, 70, 104);
 #[derive(Clone)]
 pub(crate) struct Instance {
     pub id: u64,
+    pub name: String,
     pub mesh: String,
     pub position: V3,
     pub yaw: f32,
@@ -642,7 +643,11 @@ fn hit_box(origin: V3, direction: V3, instance: &Instance) -> Option<f32> {
 /// compact viewer does not reproduce. Preview the actual imported tint/texture
 /// with ordinary alpha blending, while preserving opaque frames and decals.
 /// This also upgrades older local sidecars that stored only the source policy.
-fn planner_material_policy(name: &str, shader: &str, mut policy: MaterialPolicy) -> MaterialPolicy {
+pub(crate) fn planner_material_policy(
+    name: &str,
+    shader: &str,
+    mut policy: MaterialPolicy,
+) -> MaterialPolicy {
     let name = name.to_ascii_lowercase();
     let shader = shader.to_ascii_lowercase();
     // Older BZ sidecars can lack shader names. These are animated flood/fog
@@ -1356,6 +1361,7 @@ mod native_tests {
             ];
             let base = Instance {
                 id: 1,
+                name: "Square".into(),
                 mesh: "square".into(),
                 position: [0.; 3],
                 yaw: 0.,
@@ -1766,6 +1772,7 @@ mod ghost_preview_tests {
     fn instance(id: u64, mesh: &str) -> Instance {
         Instance {
             id,
+            name: String::new(),
             mesh: mesh.into(),
             position: [0.; 3],
             yaw: 0.,

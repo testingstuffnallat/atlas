@@ -367,7 +367,7 @@ fn load_initial_map(
     })
 }
 impl DistributionApp {
-    pub(crate) fn companion_action(&mut self, action: companion::Action) {
+    pub(crate) fn companion_action(&mut self, ctx: &egui::Context, action: companion::Action) {
         match action {
             companion::Action::Import(section) => {
                 self.open_setup_screen(setup::Setup::section_import(section.into()))
@@ -521,6 +521,12 @@ impl DistributionApp {
             companion::Action::Base { plan, replace } => {
                 match self.base_planner.load_shared(plan, replace) {
                     Ok(()) => self.screen = AppScreen::BasePlanning,
+                    Err(e) => self.companion.report(e),
+                }
+            }
+            companion::Action::ExportBaseModel { name, plan, path } => {
+                match self.base_planner.export_shared_model(ctx, name, plan, path) {
+                    Ok(()) => self.companion.report("Exporting 3D model…".into()),
                     Err(e) => self.companion.report(e),
                 }
             }
@@ -2258,6 +2264,9 @@ impl eframe::App for DistributionApp {
         {
             apply_theme(ctx, self.text_size, self.theme_name, self.theme_dark);
         }
+        if let Some(message) = self.base_planner.poll_model_export(ctx) {
+            self.companion.report(message);
+        }
         #[cfg(all(debug_assertions, feature = "game-data-tests"))]
         if let Some(path) = std::env::var_os("ATLAS_REVIEW_STATE") {
             if let Ok(bytes) = std::fs::read(path) {
@@ -2605,7 +2614,7 @@ impl eframe::App for DistributionApp {
                         share,
                         self.debug.show_only_unused_enabled,
                     ) {
-                        self.companion_action(action);
+                        self.companion_action(ctx, action);
                     }
                 } else {
                     self.base_planner.ensure_loaded();

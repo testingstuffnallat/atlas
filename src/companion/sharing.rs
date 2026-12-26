@@ -4,20 +4,40 @@ use std::io::Read;
 /// Base-layout diagram room fill (diagram categorical, muted teal).
 const DIAGRAM_ROOM_FILL: Color32 = Color32::from_rgb(38, 99, 114);
 impl Dashboard {
-    pub(super) fn poll_picker(&mut self) {
+    pub(super) fn begin_model_picker(&mut self, ctx: &egui::Context, name: String, plan: Value) {
+        self.picker_model = Some((name.clone(), plan));
+        self.picker = Some(crate::dialogs::spawn(
+            crate::dialogs::Kind::SaveModel(name),
+            ctx.clone(),
+        ));
+    }
+    pub(super) fn poll_picker(&mut self, action: &mut Option<Action>) {
         let result = crate::worker::poll(&mut self.picker)
             .map(|result| result.map_err(str::to_owned).and_then(|r| r));
         if let Some(result) = result {
             self.picker = None;
             match result {
                 Ok(Some(path)) => {
-                    self.share_path = path;
-                    if !self.picker_save {
-                        self.read_shared();
+                    if let Some((name, plan)) = self.picker_model.take() {
+                        *action = Some(Action::ExportBaseModel {
+                            name,
+                            plan,
+                            path: PathBuf::from(path),
+                        });
+                    } else {
+                        self.share_path = path;
+                        if !self.picker_save {
+                            self.read_shared();
+                        }
                     }
                 }
-                Ok(None) => {}
-                Err(e) => self.status = Some(e),
+                Ok(None) => {
+                    self.picker_model = None;
+                }
+                Err(e) => {
+                    self.picker_model = None;
+                    self.status = Some(e);
+                }
             }
         }
     }
@@ -116,6 +136,7 @@ impl Dashboard {
                     ui.spinner();
                     ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 }
+                let current_base = input.as_ref().map(|i| &i.base);
                 crate::ui_polish::button_group(ui, |ui| {
                     let export = ui.add_enabled(pieces > 0, egui::Button::new("Export Base Plan"));
                     if pieces == 0 {
@@ -125,13 +146,36 @@ impl Dashboard {
                     }
                     if export.clicked() {
                         let mut plan = SharedPlan::empty(self.share_name.trim().into());
-                        plan.base = input.map(|i| i.base);
+                        plan.base = current_base.cloned();
                         self.status = Some(
                             match write_share(Path::new(self.share_path.trim()), &plan) {
                                 Ok(()) => "Base design exported.".into(),
                                 Err(e) => e,
                             },
                         );
+                    }
+                    let model = ui.add_enabled(
+                        pieces > 0 && self.picker.is_none(),
+                        egui::Button::new("Export 3D"),
+                    );
+                    if pieces == 0 {
+                        model
+                            .clone()
+                            .disabled_hover_text_once("Add pieces to the base plan first.");
+                    } else if self.picker.is_some() {
+                        model
+                            .clone()
+                            .disabled_hover_text_once("A file picker is already open.");
+                    }
+                    if model.clicked()
+                        && let Some(base) = current_base.cloned()
+                    {
+                        let name = if self.share_name.trim().is_empty() {
+                            "My Base".into()
+                        } else {
+                            self.share_name.trim().to_owned()
+                        };
+                        self.begin_model_picker(ctx, name, base);
                     }
                     if ui.button("Load Plan File").clicked() {
                         self.read_shared();
@@ -141,6 +185,7 @@ impl Dashboard {
             if let Some(plan) = &self.shared
                 && let Some(base) = &plan.base
             {
+                let mut export_model = false;
                 card(ui, |ui| {
                     ui.strong(format!("Ready to load: {}", plan.name));
                     let count = |key| base[key].as_array().map(Vec::len).unwrap_or(0).to_string();
@@ -192,8 +237,21 @@ impl Dashboard {
                             replace: false,
                         });
                     }
+                    let model =
+                        ui.add_enabled(self.picker.is_none(), egui::Button::new("Export 3D"));
+                    if self.picker.is_some() {
+                        model
+                            .clone()
+                            .disabled_hover_text_once("A file picker is already open.");
+                    }
+                    if model.clicked() {
+                        export_model = true;
+                    }
                     ui.weak("Base changes remain unsaved until you save them.");
                 });
+                if export_model {
+                    self.begin_model_picker(ctx, plan.name.clone(), base.clone());
+                }
             }
         });
     }

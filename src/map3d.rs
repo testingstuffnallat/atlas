@@ -16,6 +16,7 @@ use crate::{debug, terrain_colours};
 mod clipping;
 mod export;
 use clipping::*;
+pub(crate) mod base_export;
 pub(crate) mod planner;
 pub(crate) mod seams;
 pub use export::run_export_worker;

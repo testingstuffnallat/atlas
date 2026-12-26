@@ -2374,3 +2374,16 @@ fn tools_split_panels_are_resizable_and_auto_fit_once() {
         left_width.get()
     );
 }
+#[test]
+fn base_model_export_is_available_for_planned_and_saved_bases() {
+    let planner = include_str!("base_planner.rs");
+    let saves = include_str!("base_planner_saves.rs");
+    let companion = include_str!("companion.rs");
+    let sharing = include_str!("companion/sharing.rs");
+    assert!(planner.matches("\"Export 3D\"").count() >= 2);
+    assert!(saves.matches("\"Export 3D\"").count() >= 2);
+    assert!(companion.contains("\"Export 3D\""));
+    assert!(sharing.matches("\"Export 3D\"").count() >= 2);
+    assert!(include_str!("dialogs.rs").contains("SaveModel"));
+    assert!(include_str!("map3d/base_export.rs").contains("write_glb"));
+}

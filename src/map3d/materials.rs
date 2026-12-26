@@ -152,8 +152,29 @@ pub(crate) fn model_surface_folder_known(
     path: &Path,
     root: &Path,
     folder: &Path,
+    mesh: Mesh,
+    known: Option<&std::collections::HashSet<String>>,
+) -> Result<(Mesh, Option<ModelSurface>), String> {
+    model_surface_folder_inner(path, root, folder, mesh, known, true)
+}
+/// Export embeds the imported PNG files directly, so decoding every
+/// texture into pixels would only waste memory. Paths, UVs, material
+/// ranges and render state are validated exactly as for rendering.
+pub(crate) fn model_surface_folder_export(
+    path: &Path,
+    root: &Path,
+    folder: &Path,
+    mesh: Mesh,
+) -> Result<(Mesh, Option<ModelSurface>), String> {
+    model_surface_folder_inner(path, root, folder, mesh, None, false)
+}
+fn model_surface_folder_inner(
+    path: &Path,
+    root: &Path,
+    folder: &Path,
     mut mesh: Mesh,
     known: Option<&std::collections::HashSet<String>>,
+    decode_textures: bool,
 ) -> Result<(Mesh, Option<ModelSurface>), String> {
     let sidecar = folder
         .join(path.file_stem().ok_or("Invalid model name")?)
@@ -253,7 +274,7 @@ pub(crate) fn model_surface_folder_known(
             }
             let p = folder.join(name);
             safe(&p)?;
-            if known.is_some_and(|names| names.contains(name)) {
+            if !decode_textures || known.is_some_and(|names| names.contains(name)) {
                 continue;
             }
             if let Some(pixels) = decoded.get(name) {

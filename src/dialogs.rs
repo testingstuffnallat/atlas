@@ -1,13 +1,14 @@
 //! Native dialogs share platform dispatch, cancellation handling and background jobs.
 use eframe::egui;
 use std::{io, process::Output, sync::mpsc::Receiver};
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum Kind {
     GameFolder,
     SaveFolder,
     DataFolder,
     OpenPlan,
     SavePlan,
+    SaveModel(String),
 }
 pub fn spawn(kind: Kind, ctx: egui::Context) -> Receiver<Result<Option<String>, String>> {
     crate::worker::spawn(ctx, move || pick(kind))
@@ -19,6 +20,7 @@ pub fn pick(kind: Kind) -> Result<Option<String>, String> {
         Kind::DataFolder => pick_directory(2),
         Kind::OpenPlan => pick_plan(false),
         Kind::SavePlan => pick_plan(true),
+        Kind::SaveModel(name) => pick_model(&name),
     }
 }
 fn decode_output(output: io::Result<Output>) -> Result<Option<String>, String> {
@@ -51,6 +53,62 @@ fn pick_plan(save: bool) -> Result<Option<String>, String> {
         }
         c.output()
     };
+    decode_output(output)
+}
+pub(crate) fn default_model_filename(name: &str) -> String {
+    let stem: String = name
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .take(100)
+        .collect();
+    let stem = stem.trim().trim_matches('.');
+    format!("{}.glb", if stem.is_empty() { "Atlas Base" } else { stem })
+}
+fn pick_model(name: &str) -> Result<Option<String>, String> {
+    let filename = default_model_filename(name);
+    #[cfg(target_os = "macos")]
+    let output = {
+        let escaped = filename.replace('\\', "\\\\").replace('"', "\\\"");
+        crate::process::command("osascript")
+            .args([
+                "-e",
+                &format!(
+                    "POSIX path of (choose file name with prompt \"Export 3D Model\" default name \"{escaped}\")"
+                ),
+            ])
+            .output()
+    };
+    #[cfg(target_os = "windows")]
+    let output = {
+        let escaped = filename.replace('\'', "''");
+        crate::process::command("powershell")
+            .args([
+                "-NoProfile",
+                "-STA",
+                "-Command",
+                &format!(
+                    "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.SaveFileDialog; $d.Filter='glTF Binary (*.glb)|*.glb'; $d.FileName='{escaped}'; if($d.ShowDialog() -eq 'OK'){{[Console]::WriteLine($d.FileName)}}"
+                ),
+            ])
+            .output()
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let output = crate::process::command("zenity")
+        .args([
+            "--file-selection",
+            "--title=Export 3D Model",
+            "--save",
+            "--confirm-overwrite",
+            &format!("--filename={filename}"),
+        ])
+        .output();
     decode_output(output)
 }
 fn pick_directory(purpose: u8) -> Result<Option<String>, String> {
@@ -112,6 +170,11 @@ pub fn show_error(message: &str) {
 mod tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt;
+    #[test]
+    fn model_filename_is_safe_and_glb() {
+        assert_eq!(default_model_filename("Home/Base"), "Home_Base.glb");
+        assert_eq!(default_model_filename("  "), "Atlas Base.glb");
+    }
     #[test]
     fn selected_cancelled_and_unavailable_dialogs_are_distinct() {
         let output = |code, bytes: &[u8]| Output {
