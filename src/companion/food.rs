@@ -22,7 +22,11 @@ impl Dashboard {
             return;
         }
         ui.horizontal(|ui| {
-            ui.label("Hours");
+            ui.label(if self.food_mode == 0 {
+                "Trip Hours"
+            } else {
+                "Projection Hours"
+            });
             ui.add(
                 egui::DragValue::new(if self.food_mode == 0 {
                     &mut self.farm.hours
@@ -36,7 +40,7 @@ impl Dashboard {
         self.farm.people = 1; // Preserve old share-file schema while planning for one player.
         if self.food_mode == 0 {
             ui.horizontal(|ui| {
-                ui.label("Food Age");
+                ui.label("Food Age at Departure");
                 crate::ui_polish::slider(
                     ui,
                     egui::Slider::new(&mut self.age, 0.0..=120.).suffix(" min"),
@@ -626,6 +630,9 @@ impl Dashboard {
                                     ));
                                 }
                             });
+                            if self.food_mode == 0 && food.decomposes.is_none() {
+                                ui.weak("Spoilage unknown – trip totals treat this item as spoiling when a decay rate is imported.");
+                            }
                             if self.food_mode == 0 && food.decomposes == Some(true) {
                                 ui.add_space(crate::ui_polish::SPACE_SM);
                                 ui.strong("During the trip");
@@ -768,6 +775,7 @@ impl Dashboard {
         if cold_known {
             summary.push(("Cold", format!("{cold:.0}")));
         }
+        ui.weak("Assumptions: every packed item starts at the Food Age at Departure, meals are spaced evenly over the trip, and need uses the imported constant consumption rate. Items with unknown spoilage are treated as spoiling when a decay rate is imported. Health and Cold totals do not spoil. Missing values flag a total incomplete instead of counting as zero.");
         metrics(ui, &summary);
         card(ui, |ui| {
             ui.strong("Trip Supplies");
@@ -777,6 +785,9 @@ impl Dashboard {
                 ui.label("Water");
                 ui.add(egui::DragValue::new(&mut self.starting_water).range(0.0..=100.));
             });
+            if self.starting_food == 100. && self.starting_water == 100. {
+                ui.weak("Starting Food and Water are assumed full – edit them, or use your player condition.");
+            }
             if let Some(s) = save
                 && ui.button("Use Player Condition").clicked()
             {
@@ -870,6 +881,7 @@ impl Dashboard {
         let mut water_total = 0.;
         let mut reserved_total = 0.;
         let mut incomplete = false;
+        ui.weak("Assumptions: harvests ready within the Projection Hours are counted, later harvests yield 1 item per plant, and plants are unobstructed. The first-harvest amount is editable per crop, and wild plants are not counted.");
         card(ui, |ui| {
             ui.strong("Harvest Plan");
             let chosen = self.farm.crops.clone();
@@ -1042,7 +1054,6 @@ impl Dashboard {
                     "Estimate incomplete: check the flagged crops above.",
                 );
             }
-            ui.weak("Assumes unobstructed plants.");
         }
     }
 }

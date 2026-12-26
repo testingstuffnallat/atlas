@@ -543,6 +543,16 @@ impl Overlays {
     pub fn disable_arches(&mut self) {
         self.arches = false;
     }
+    /// Marker Colours legend entries for overlays: only overlays
+    /// that are enabled and have imported data to draw. Brine
+    /// splits by acidity actually present in the import.
+    pub(crate) fn legend_entries(&self) -> (bool, bool, bool) {
+        (
+            self.arches && !self.features.arches.is_empty(),
+            self.brine && self.features.brine_pools.iter().any(|pool| pool.acidic),
+            self.brine && self.features.brine_pools.iter().any(|pool| !pool.acidic),
+        )
+    }
     pub fn arch_controls(&mut self, ui: &mut egui::Ui) {
         ui.add_enabled_ui(!self.features.arches.is_empty(), |ui| {
             let arches = ui.checkbox(&mut self.arches, "Alien Arches and Links");

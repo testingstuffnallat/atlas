@@ -694,3 +694,19 @@ fn unreadable_saved_base_shows_unavailable_metrics_not_zeroes() {
     );
     assert!(action.is_none());
 }
+#[test]
+fn renewables_finite_totals_are_visible_by_default() {
+    assert!(Dashboard::default().resource_filter.is_empty());
+    assert_eq!(
+        finite_total_label(false, true, Some(12)),
+        "12 in world, does not respawn"
+    );
+    assert_eq!(
+        finite_total_label(true, false, Some(0)),
+        "No fixed placements in imported map data, renewable routes listed below"
+    );
+    assert_eq!(
+        finite_total_label(false, false, None),
+        "World count unavailable, renewal unknown"
+    );
+}

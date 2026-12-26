@@ -1105,6 +1105,18 @@ impl Planner {
                 self.material_tree(ui, &calculation, &mut plan, node, &i.to_string(), false);
             }
         }
+        // Same spare total as Crafting, at the bottom of both the
+        // Hierarchy and Steps views: batch-recipe output left over
+        // after every piece is accounted for.
+        if !nodes.is_empty() {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} Spare Items",
+                    crate::format::grouped(calculation.spare_items)
+                ))
+                .color(crate::ui_polish::MUTED()),
+            );
+        }
         if *self.plan.gathered != plan.gathered {
             self.plan.gathered = plan.gathered.into();
             self.dirty = true;

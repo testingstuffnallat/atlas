@@ -366,7 +366,7 @@ fn site_score(
             },
             value: Some(100. * (1. - (-units / 50.).exp())),
             weight: 40.,
-            detail: format!("{units:.1} decayed units"),
+            detail: format!("{units:.1} distance-weighted expected units"),
         },
         ScorePart {
             label: "Solar",
@@ -888,14 +888,18 @@ impl Dashboard {
                             None => "Site Score – Unknown".into(),
                         });
                         ui.weak(
-                            "Atlas heuristic, not a game rule. Unknown parts are excluded, depth and entrances are not scored.",
+                            "Atlas heuristic, not a game rule: materials weight 40, Solar, Thermal and Safety weight 20 each, with saturating curves rather than linear counts. Unknown parts are excluded and the remaining weights renormalise; depth, radiation and entrances are shown but not scored.",
                         );
                         for part in &score.parts {
                             ui.label(match part.value {
-                                Some(value) => {
-                                    format!("{} – {value:.0} ({})", part.label, part.detail)
-                                }
-                                None => format!("{} – Unknown ({})", part.label, part.detail),
+                                Some(value) => format!(
+                                    "{} – {value:.0} (weight {:.0}, {})",
+                                    part.label, part.weight, part.detail
+                                ),
+                                None => format!(
+                                    "{} – Unknown (weight {:.0}, {})",
+                                    part.label, part.weight, part.detail
+                                ),
                             });
                         }
                         match (comparison.scanner_radii, result.scanner_counts) {

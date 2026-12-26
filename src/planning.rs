@@ -1520,6 +1520,7 @@ impl Tools {
                 ui.weak("Load a save for your unlock progress");
             }
         });
+        ui.weak("Available means known by default or recorded in your save; it does not mean crafted or placed. Unlock Type grouping can list a blueprint under each of its unlock sources.");
         ui.add_space(crate::ui_polish::SPACE_MD);
         let left = crate::ui_polish::list_split_width(ui);
         ui.horizontal_top(|ui| {
@@ -1965,6 +1966,24 @@ impl Tools {
             }
         });
         ui.add_space(crate::ui_polish::SPACE_SM);
+        // Prefilled inputs on these tabs are examples, labelled
+        // while they still hold the example values.
+        match self.fuel_kind.as_str() {
+            "bioreactor" | "nuclear"
+                if self.load == 1. && self.hours == 1. && self.reactors == 1 =>
+            {
+                ui.weak("Example inputs are prefilled – 1 / s for 1 hour in 1 reactor. Edit them for your base.");
+            }
+            "thermal" if self.thermal_temperatures == [75.] => {
+                ui.weak("Example input is prefilled – 1 plant at 75 °C. Edit it for your base.");
+            }
+            "solar"
+                if self.solar_depth == 0. && self.solar_time == 12. && self.solar_count == 1 =>
+            {
+                ui.weak("Example inputs are prefilled – 1 panel at the surface at midday. Edit them for your base.");
+            }
+            _ => {}
+        }
         match self.fuel_kind.as_str() {
             "thermal" => {
                 self.thermal(ui, data);
@@ -2270,7 +2289,7 @@ impl Tools {
                 ui.end_row();
             }
         });
-        ui.weak("Temperatures are the chosen operating temperature at each plant. Local heat sources can change them in game.");
+        ui.weak("Temperatures are the chosen operating temperature at each plant. Local heat sources can change them in game. Fill from Empty assumes no power use.");
     }
     fn solar(&mut self, ui: &mut egui::Ui, data: &Data) {
         let (Some(rise), Some(set)) = (
@@ -2390,7 +2409,86 @@ impl Tools {
                 ui.end_row();
             }
         });
-        ui.weak("Estimate only, using a smooth sunrise-to-sunset daylight profile. Biome sunlight, caves, clouds and local light can lower the daylight factor in game.");
+        ui.weak("Estimate only, using a smooth sunrise-to-sunset daylight profile. Biome sunlight, caves, clouds and local light can lower the daylight factor in game. Fill from Empty assumes no power use and the chosen time of day held constant.");
+    }
+    /// Prefilled Load Planner inputs. These are an example, not
+    /// read from a save or base plan, and the planner labels them
+    /// as such until they are edited or cleared.
+    fn planner_example(&mut self) {
+        self.planner_target = 1.;
+        self.planner_solar = 1;
+        self.planner_solar_depth = 0.;
+        self.planner_thermal = 1;
+        self.planner_thermal_temperature = 75.;
+        self.planner_bioreactors = 1;
+        self.planner_nuclear = 0;
+        self.planner_initial_percent = 100.;
+        self.planner_filtration = 0;
+        self.planner_scanner_active = 0;
+        self.planner_scanner_idle = 0;
+        self.planner_spotlights = 0;
+        self.planner_floodlights = 0;
+        self.planner_battery_chargers = 0;
+        self.planner_power_cell_chargers = 0;
+        self.planner_moonpools = 0;
+        self.planner_recharge_platforms = 0;
+        self.planner_vehicle_capacity = 0.;
+        self.planner_crafts_per_day = 0;
+        self.planner_fuel_kind = "bioreactor".into();
+        self.planner_fuel.clear();
+        self.planner_fuel_items = 1;
+        self.planner_renewable = false;
+    }
+    fn planner_is_example(&self) -> bool {
+        let mut example = Tools::default();
+        example.planner_example();
+        self.planner_target == example.planner_target
+            && self.planner_solar == example.planner_solar
+            && self.planner_solar_depth == example.planner_solar_depth
+            && self.planner_thermal == example.planner_thermal
+            && self.planner_thermal_temperature == example.planner_thermal_temperature
+            && self.planner_bioreactors == example.planner_bioreactors
+            && self.planner_nuclear == example.planner_nuclear
+            && self.planner_initial_percent == example.planner_initial_percent
+            && self.planner_filtration == example.planner_filtration
+            && self.planner_scanner_active == example.planner_scanner_active
+            && self.planner_scanner_idle == example.planner_scanner_idle
+            && self.planner_spotlights == example.planner_spotlights
+            && self.planner_floodlights == example.planner_floodlights
+            && self.planner_battery_chargers == example.planner_battery_chargers
+            && self.planner_power_cell_chargers == example.planner_power_cell_chargers
+            && self.planner_moonpools == example.planner_moonpools
+            && self.planner_recharge_platforms == example.planner_recharge_platforms
+            && self.planner_vehicle_capacity == example.planner_vehicle_capacity
+            && self.planner_crafts_per_day == example.planner_crafts_per_day
+            && self.planner_fuel_kind == example.planner_fuel_kind
+            && self.planner_fuel == example.planner_fuel
+            && self.planner_fuel_items == example.planner_fuel_items
+            && self.planner_renewable == example.planner_renewable
+    }
+    /// Zero every Load Planner input. Temperature and depth keep
+    /// their values: they only apply once a generator is counted.
+    fn planner_clear(&mut self) {
+        self.planner_target = 0.;
+        self.planner_solar = 0;
+        self.planner_thermal = 0;
+        self.planner_bioreactors = 0;
+        self.planner_nuclear = 0;
+        self.planner_initial_percent = 0.;
+        self.planner_filtration = 0;
+        self.planner_scanner_active = 0;
+        self.planner_scanner_idle = 0;
+        self.planner_spotlights = 0;
+        self.planner_floodlights = 0;
+        self.planner_battery_chargers = 0;
+        self.planner_power_cell_chargers = 0;
+        self.planner_moonpools = 0;
+        self.planner_recharge_platforms = 0;
+        self.planner_vehicle_capacity = 0.;
+        self.planner_crafts_per_day = 0;
+        self.planner_fuel.clear();
+        self.planner_fuel_items = 0;
+        self.planner_renewable = false;
     }
     /// Power Load Planner: generators and appliance loads against a
     /// load target, with per-game-day energy, night survival over the
@@ -2403,14 +2501,7 @@ impl Tools {
     fn load_planner(&mut self, ui: &mut egui::Ui, data: &Data, root: &Path, base_load: f32) {
         if !self.planner_init {
             self.planner_init = true;
-            self.planner_target = 1.;
-            self.planner_solar = 1;
-            self.planner_thermal = 1;
-            self.planner_thermal_temperature = 75.;
-            self.planner_bioreactors = 1;
-            self.planner_initial_percent = 100.;
-            self.planner_fuel_kind = "bioreactor".into();
-            self.planner_fuel_items = 1;
+            self.planner_example();
         }
         let energy = &data.generator_rules["energy"];
         let num = |kind: &str, field: &str| {
@@ -2735,6 +2826,14 @@ impl Tools {
         };
 
         crate::ui_polish::bounded_list_scroll(ui, "power-load-planner", None, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if self.planner_is_example() {
+                    ui.weak("Example inputs are prefilled – a 1 / s load target, 1 Solar Panel, 1 Thermal Plant at 75 °C, 1 Bioreactor, full storage and 1 fuel item. They are not read from your save or base plan; edit them for your base, or clear them.");
+                }
+                if ui.button("Clear").clicked() {
+                    self.planner_clear();
+                }
+            });
             crate::ui_polish::card(ui, |ui| {
                 crate::ui_polish::heading(ui, "Load Target");
                 ui.horizontal_wrapped(|ui| {
@@ -4847,6 +4946,21 @@ mod tests {
         assert_eq!(fuel_items_per_day(0., 100., 30.), Some(0.));
         assert_eq!(fuel_items_per_day(-2., 100., 30.), Some(0.));
         assert_eq!(fuel_items_per_day(2., 100., 0.), None);
+    }
+    #[test]
+    fn load_planner_example_inputs_are_labelled_and_clearable() {
+        let mut tools = Tools::default();
+        tools.planner_example();
+        assert!(tools.planner_is_example());
+        tools.planner_solar = 2;
+        assert!(!tools.planner_is_example());
+        tools.planner_clear();
+        assert!(!tools.planner_is_example());
+        assert_eq!(tools.planner_target, 0.);
+        assert_eq!(tools.planner_solar + tools.planner_thermal, 0);
+        assert_eq!(tools.planner_bioreactors + tools.planner_nuclear, 0);
+        assert_eq!(tools.planner_fuel_items, 0);
+        assert!(tools.planner_fuel.is_empty());
     }
     #[test]
     fn fuel_rounds_up_and_rejects_unknown_capacity() {

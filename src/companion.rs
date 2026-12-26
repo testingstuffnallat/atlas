@@ -147,6 +147,23 @@ pub struct Dashboard {
     placement_counts: Option<PlacementCounts>,
     progression: timeline::Cache,
 }
+/// Finite world total line for a Renewables card. Always shown:
+/// a zero placement count and an unavailable count are different
+/// states, and neither hides the renewal state.
+fn finite_total_label(renewable: bool, consumed: bool, placed: Option<usize>) -> String {
+    let state = if renewable {
+        "renewable routes listed below"
+    } else if consumed {
+        "does not respawn"
+    } else {
+        "renewal unknown"
+    };
+    match placed {
+        Some(0) => format!("No fixed placements in imported map data, {state}"),
+        Some(n) => format!("{} in world, {state}", crate::format::grouped(n)),
+        None => format!("World count unavailable, {state}"),
+    }
+}
 impl Default for Dashboard {
     fn default() -> Self {
         Self {
@@ -167,7 +184,7 @@ impl Default for Dashboard {
             age: 0.,
             starting_food: 100.,
             starting_water: 100.,
-            resource_filter: "supported".into(),
+            resource_filter: String::new(),
             completion_group: "PDA Entries".into(),
             only_missing: false,
             manual: Default::default(),
@@ -483,9 +500,9 @@ impl Dashboard {
         });
         self.search(ui, "Search resources…");
         let query = crate::ui_polish::normalised_query(&self.search);
-        // Known Methods means a renewable route is known. Consumed
-        // and Unknown are separate states, not methods, so they
-        // stay out of the default view.
+        // Known Methods means a renewable route is known. The
+        // default All view also shows Consumed and Unknown items,
+        // so finite world totals are visible without filtering.
         let category_matches = |category: &str| {
             self.resource_filter.is_empty()
                 || (self.resource_filter == "supported"
@@ -657,34 +674,12 @@ impl Dashboard {
                                 .iter()
                                 .any(|c| !matches!(*c, "unknown" | "consumed"));
                             let consumed = categories.contains(&"consumed");
-                            let placed = counts
-                                .as_ref()
-                                .and_then(|counts| counts.get(item.tech).copied());
-                            let finite = match (renewable, consumed, placed) {
-                                (false, true, Some(n)) if n > 0 => Some(format!(
-                                    "{} in world, does not respawn",
-                                    crate::format::grouped(n)
-                                )),
-                                (false, true, Some(_)) => Some(
-                                    "No fixed placements in imported map data, does not respawn"
-                                        .into(),
-                                ),
-                                (false, true, None) => {
-                                    Some("Does not respawn; world count unavailable".into())
-                                }
-                                (true, _, Some(n)) if n > 0 => Some(format!(
-                                    "{} in world, renewable routes listed below",
-                                    crate::format::grouped(n)
-                                )),
-                                (false, false, Some(n)) if n > 0 => Some(format!(
-                                    "{} in world, renewal unknown",
-                                    crate::format::grouped(n)
-                                )),
-                                _ => None,
-                            };
-                            if let Some(finite) = finite {
-                                ui.label(finite);
-                            }
+                            // A missing tech in available counts is a
+                            // real zero, not an unavailable count.
+                            let placed = counts.as_ref().map(|counts| {
+                                counts.get(item.tech).copied().unwrap_or(0)
+                            });
+                            ui.label(finite_total_label(renewable, consumed, placed));
                             for (_, r) in item.records.iter() {
                                 if item.records.len() > 1 {
                                     ui.separator();

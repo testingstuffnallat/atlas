@@ -8,6 +8,14 @@
 //! repository. Terrain textures, object models and save data are
 //! never read here.
 //!
+//! Web parity exclusions (desktop-only, by design): themes,
+//! terrain textures/models and Object Renders, save data, Small
+//! Caves and Height Slice, brine pools, temperature, alien
+//! arches, export, Mesh Depth, Biome Mesh and Depth Map Settings
+//! controls (the shared applied depth state still renders here).
+//! Trim Map Edge and Terrain LOD are not exclusions: both mirror
+//! the desktop controls and defaults (Trim off, LOD on).
+//!
 //! The server binds loopback only on an ephemeral port and requires
 //! a random token in the URL path, so other local processes and web
 //! pages cannot casually read the imported map data.
@@ -1081,6 +1089,7 @@ impl Data {
         mode: &str,
         side: usize,
         island: bool,
+        trim: bool,
     ) -> Result<Arc<Vec<u8>>, String> {
         if !matches!(mode, "biome" | "depth" | "neutral") || !IMAGE_SIDES.contains(&side) {
             return Err("Unknown layer image mode".into());
@@ -1090,17 +1099,18 @@ impl Data {
             island || layer != MapLayer::Surface || !self.meta.capabilities().floating_island;
         let params = crate::maps::depth_params();
         let version = crate::maps::depth_version();
-        // Mesh Depth is desktop-only for now. The web map always
-        // shades from the height grid, even when desktop Mesh Depth
-        // is enabled or a sidecar exists for this profile.
+        // Mesh Depth and Biome Mesh are desktop-only exclusions.
+        // The web map always shades from the height grid and draws
+        // the biome raster, even when those desktop features are
+        // enabled for this profile.
         let key = if matches!(mode, "depth" | "neutral") {
             format!(
-                "{}/{mode}/{side}/{island}/{version}/{}",
+                "{}/{mode}/{side}/{island}/{trim}/{version}/{}",
                 layer.id(),
                 params.cache_key()
             )
         } else {
-            format!("{}/{mode}/{side}/{island}", layer.id())
+            format!("{}/{mode}/{side}/{island}/{trim}", layer.id())
         };
         self.cached_image(&key, || {
             let depth_owned = raster_bytes(&self.root, self.profile, file)?;
@@ -1139,6 +1149,7 @@ impl Data {
                 depth,
                 heights,
                 params,
+                trim,
             )
         })
     }
@@ -1506,6 +1517,7 @@ fn bake_png(
         depth,
         heights,
         crate::maps::DepthParams::default(),
+        false,
     )
 }
 fn encode_png_rgba(width: usize, height: usize, rgba: &[u8]) -> Result<Vec<u8>, String> {
@@ -1534,6 +1546,7 @@ fn bake_png_with(
     depth: &[u8],
     heights: Option<&[f32]>,
     params: crate::maps::DepthParams,
+    trim: bool,
 ) -> Result<Vec<u8>, String> {
     let params = params.sanitized();
     if meta.width == 0
@@ -1604,6 +1617,7 @@ fn bake_png_with(
     // mode "neutral" is Depth Map with Biome Map off and stays grey.
     let tint_params = crate::maps::biome_tinted_params(params, mode == "depth");
     let shader = crate::maps::ReliefShader::new(meta, relief_range, tint_params);
+    let trim_inside = crate::maps::trim_inside(meta, biomes);
     let bake_row = |out_y: usize| -> Vec<u8> {
         let mut row = vec![0u8; out_w * 4];
         // Flip vertically: raster row 0 is the southern edge.
@@ -1612,6 +1626,13 @@ fn bake_png_with(
             let x = (out_x * step).min(meta.width - 1);
             let index = y * meta.width + x;
             let out = out_x * 4;
+            // Trim Map Edge mirrors desktop: the surface void-biome
+            // mask cuts every mode to the map background. Off (the
+            // desktop default) keeps finite void terrain visible.
+            if trim && !trim_inside[index] {
+                row[out..out + 4].copy_from_slice(&[6, 21, 33, 255]);
+                continue;
+            }
             let region = relief_regions[index];
             if region == REGION_NONE {
                 row[out..out + 4].copy_from_slice(&[6, 21, 33, 255]);
@@ -1631,12 +1652,10 @@ fn bake_png_with(
                     continue;
                 }
                 // Match the desktop depth raster: a void-biome
-                // label does not mask finite imported terrain.
-                // Trim Map Edge is excluded from the web map, so
-                // the web edge follows the desktop toggle-off
-                // default and shows the full imported terrain.
+                // label does not mask finite imported terrain by
+                // itself. Trim Map Edge above is the opt-in cut;
                 // Void Exclusion still applies to the relief
-                // range above, not to pixel visibility.
+                // range, not to pixel visibility.
                 let light = shader.value(relief_heights, meta, x, y);
                 let pigment = |channel: u8| {
                     shader
@@ -1965,13 +1984,24 @@ fn route(data: &Data, path: &str, query: &str) -> Response {
                 } else {
                     Some(true)
                 };
+                // Trim Map Edge defaults off, as on desktop.
+                let trim = if has("trim") {
+                    match query_value(query, "trim") {
+                        Some("1") => Some(true),
+                        Some("0") => Some(false),
+                        _ => None,
+                    }
+                } else {
+                    Some(false)
+                };
                 if let Some(layer) = MapLayer::from_id(parts[2])
                     && layer.is_major()
                     && matches!(mode, "biome" | "depth" | "neutral")
                     && let Some(side) = side
                     && let Some(island) = island
+                    && let Some(trim) = trim
                 {
-                    return match data.layer_image(layer, mode, side, island) {
+                    return match data.layer_image(layer, mode, side, island, trim) {
                         Ok(image) => Response::ok_shared("image/png", image),
                         Err(_) => Response::internal_error(),
                     };
@@ -2777,12 +2807,13 @@ mod tests {
     }
 
     #[test]
-    fn web_depth_keeps_finite_void_terrain_like_desktop_trim_off() {
+    fn web_trim_map_edge_mirrors_desktop_default_off_and_cut_on() {
         let meta = synthetic_meta();
         // Northern row is void biome. Finite imported terrain
         // there must shade in both depth modes; only the missing
-        // height is background. The web map has no Trim Map Edge
-        // toggle, so it follows the desktop toggle-off default.
+        // height is background with Trim Map Edge off (the desktop
+        // default); with it on, the void row cuts to background in
+        // every mode, biome included.
         let mut biomes = vec![0u8; 16];
         biomes[12..16].fill(1);
         let mut heights = [-100.0f32; 16];
@@ -2798,6 +2829,33 @@ mod tests {
             assert_ne!(&buffer[0..4], &[6, 21, 33, 255], "{mode}");
             assert_eq!(&buffer[12..16], &[6, 21, 33, 255], "{mode}");
         }
+        for mode in ["biome", "depth", "neutral"] {
+            let png = bake_png_with(
+                &meta,
+                &BTreeMap::new(),
+                &meta.biomes,
+                MapLayer::Surface,
+                mode,
+                1024,
+                &biomes,
+                &depth,
+                None,
+                crate::maps::DepthParams::default(),
+                true,
+            )
+            .unwrap();
+            let decoder = png::Decoder::new(std::io::Cursor::new(&png));
+            let mut reader = decoder.read_info().unwrap();
+            let mut buffer = vec![0; reader.output_buffer_size().unwrap()];
+            reader.next_frame(&mut buffer).unwrap();
+            assert_eq!(&buffer[0..4], &[6, 21, 33, 255], "trim {mode}");
+            assert_ne!(&buffer[48..52], &[6, 21, 33, 255], "trim {mode} inside");
+        }
+        // The page mirrors the desktop defaults and controls.
+        assert!(INDEX_HTML.contains("id=\"opt-trim-map-edge\"> Trim Map Edge"));
+        assert!(INDEX_HTML.contains("id=\"opt-terrain-lod\" checked> Terrain LOD"));
+        assert!(APP_JS.contains("trim=${trim}"));
+        assert!(APP_JS.contains("effectiveLayerResolution"));
     }
 
     #[test]
@@ -2879,6 +2937,7 @@ mod tests {
             &depth,
             None,
             default,
+            false,
         )
         .unwrap();
         let b = bake_png_with(
@@ -2892,6 +2951,7 @@ mod tests {
             &depth,
             None,
             reference,
+            false,
         )
         .unwrap();
         assert_ne!(a, b);
@@ -2924,6 +2984,7 @@ mod tests {
                     &depth,
                     None,
                     params,
+                    false,
                 )
                 .unwrap(),
             );
@@ -2939,6 +3000,7 @@ mod tests {
                     &depth,
                     None,
                     params,
+                    false,
                 )
                 .unwrap(),
             );
@@ -2987,7 +3049,7 @@ mod tests {
         // when the desktop debug option toggles.
         assert!(payload["prefer_ids"].is_boolean());
         assert!(APP_JS.contains("applyPreferIds(payload)"));
-        assert!(!APP_JS.contains("objects, "));
+        assert!(!APP_JS.contains("objects, sites"));
         assert!(!APP_JS.contains("sites`"));
         // Picking shares the cached selection with drawing; a
         // draw-local suppressed set here broke every map click.
@@ -3024,6 +3086,10 @@ mod tests {
         );
         assert_eq!(
             route(&data, "/api/layer/surface/biome.png", "size=4096&size=1024").status,
+            "404 Not Found"
+        );
+        assert_eq!(
+            route(&data, "/api/layer/surface/biome.png", "trim=yes").status,
             "404 Not Found"
         );
         // Highlight masks only exist for known regions and sizes.

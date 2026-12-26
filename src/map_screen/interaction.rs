@@ -940,18 +940,49 @@ impl Atlas {
                         false,
                         None,
                         |ui| {
+                            // Only categories actually enabled: a kind
+                            // with a selected type, plus overlays that
+                            // are on and have data. An empty legend
+                            // says so instead of listing every colour.
+                            let mut any = false;
                             for k in Kind::ALL {
-                                ui.colored_label(kind_color(k), k.label());
+                                let enabled = self.groups.iter().any(|(kind, _, ids, _, _)| {
+                                    *kind == k && ids.iter().any(|id| self.selected.contains(id))
+                                });
+                                if enabled {
+                                    any = true;
+                                    ui.colored_label(kind_color(k), k.label());
+                                }
                             }
-                            if self.meta.capabilities().lifepod_start {
+                            if self.meta.capabilities().lifepod_start && self.start_area {
+                                any = true;
                                 ui.colored_label(
                                     map_category::LIFEPOD,
                                     "Lifepod 5 possible start area",
                                 );
                             }
-                            ui.colored_label(crate::overlays::ARCH_COLOR, "Alien arches and links");
-                            ui.colored_label(crate::overlays::BRINE_COLOR, "Acidic brine");
-                            ui.colored_label(crate::overlays::BLUE_BRINE_COLOR, "Non-acidic brine");
+                            let (arches, acidic, non_acidic) = self.overlays.legend_entries();
+                            if arches && self.alien_arches_enabled {
+                                any = true;
+                                ui.colored_label(
+                                    crate::overlays::ARCH_COLOR,
+                                    "Alien arches and links",
+                                );
+                            }
+                            if acidic {
+                                any = true;
+                                ui.colored_label(crate::overlays::BRINE_COLOR, "Acidic brine");
+                            }
+                            if non_acidic {
+                                any = true;
+                                ui.colored_label(
+                                    crate::overlays::BLUE_BRINE_COLOR,
+                                    "Non-acidic brine",
+                                );
+                            }
+                            if !any {
+                                ui.weak("No marker categories enabled.");
+                            }
                             ui.label(
                             egui::RichText::new(
                                 "Dots = placement, Small squares = possible slot, Grey = visited",

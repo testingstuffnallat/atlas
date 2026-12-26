@@ -41,17 +41,17 @@ every depth preset, including neutral Reference and Flat Depth,
 matching desktop; turning Biome Map off returns the preset's
 neutral grey depth shading.
 
-Mesh Depth is desktop-only for now: the web map always shades depth
-from the height grid, even when desktop Mesh Depth is enabled or a
-sidecar exists. The server snapshot is the profile selected when it
-started. There is no Trim Map Edge toggle, so finite void terrain
-shows.
+Mesh Depth and Biome Mesh are desktop-only: the web map always shades
+depth from the height grid and draws the biome raster, even when those
+desktop features are enabled for the profile. The server snapshot is
+the profile selected when it started. Trim Map Edge (off by default)
+and Terrain LOD (on by default) mirror the desktop toggles: Trim cuts
+the layer image at the surface void-biome edge, and turning Terrain
+LOD off loads the layer at the full 4096px detail the server serves
+instead of the selected Layer Resolution.
 
 Excluded, by request or because the data is not served: themes
-(Atlas Dark palette only), terrain textures and their toggles
-(Terrain LOD and Trim Map Edge; without Trim Map Edge the
-web depth edge shows the full imported terrain, matching the desktop
-toggle-off default), Depth Map Settings
+(Atlas Dark palette only), terrain textures, Depth Map Settings
 (desktop only; the web map still renders the shared applied depth
 state and polls its version), object models and Object Renders, save
 data and the Save Data section, Small Caves and Height Slice derived

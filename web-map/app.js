@@ -411,6 +411,16 @@ function loadImage(url) {
     image.src = url;
   });
 }
+// Desktop defaults: Trim Map Edge off, Terrain LOD on. With LOD
+// on, Layer Resolution picks the baked layer size; with LOD off
+// the layer loads at the full detail the server serves (4096px)
+// and the selector is disabled, mirroring the desktop toggle.
+function effectiveLayerResolution() {
+  return $("opt-terrain-lod").checked ? $("layer-resolution").value : "4096";
+}
+function updateTerrainLodControl() {
+  $("layer-resolution").disabled = !$("opt-terrain-lod").checked;
+}
 function layerImageMode() {
   if ($("mode-depth").checked) return $("mode-biome").checked ? "depth" : "neutral";
   return $("mode-biome").checked ? "biome" : null;
@@ -424,13 +434,14 @@ async function loadLayerImage() {
   setStatus("Loading layer…");
   try {
     const island = $("opt-floating-island").checked ? 1 : 0;
-    const size = $("layer-resolution").value;
+    const size = effectiveLayerResolution();
+    const trim = $("opt-trim-map-edge").checked ? 1 : 0;
     // The version query is the cache buster: the URL otherwise
     // stays identical when depth settings change, and browsers
     // may serve the previous PNG from their image cache even
     // though the server sends no-store and rebakes by version.
     const image = mode
-      ? await loadImage(`api/layer/${layer}/${mode}.png?size=${size}&island=${island}&v=${version}`)
+      ? await loadImage(`api/layer/${layer}/${mode}.png?size=${size}&island=${island}&trim=${trim}&v=${version}`)
       : null;
     if (generation !== layerGeneration) return false;
     state.image = image;
@@ -607,7 +618,7 @@ function drawCraterOutline() {
   }
 }
 function biomeHighlightKey(region) {
-  return `${state.layer}/${region}/${$("layer-resolution").value}`;
+  return `${state.layer}/${region}/${effectiveLayerResolution()}`;
 }
 function loadBiomeHighlight(region) {
   if (!$("opt-biome-highlights").checked || !Number.isInteger(region)) return;
@@ -627,7 +638,7 @@ function loadBiomeHighlight(region) {
   entry.image.onload = () => { entry.loaded = true; scheduleDraw(); };
   entry.image.onerror = () => { entry.loaded = false; };
   entry.image.src =
-    `api/layer/${state.layer}/highlight/${region}.png?size=${$("layer-resolution").value}`;
+    `api/layer/${state.layer}/highlight/${region}.png?size=${effectiveLayerResolution()}`;
 }
 function loadBiomeHighlights() {
   loadBiomeHighlight(state.hoverBiomeRegion);
@@ -1488,6 +1499,8 @@ function saveView() {
     localStorage.setItem(VIEW_STORAGE_KEY, JSON.stringify({
       layer: state.layer, center: state.center, zoom: state.zoom,
       visible: [...state.visible], resolution: $("layer-resolution").value,
+      trimMapEdge: $("opt-trim-map-edge").checked,
+      terrainLod: $("opt-terrain-lod").checked,
     }));
   } catch {}
 }
@@ -1925,6 +1938,7 @@ function renderObjectList() {
     }));
   });
   $("match-count").textContent = `${matchingTypes.toLocaleString()} matching object types`;
+  renderLegendAndColours();
 }
 function renderBiome() {
   const container = $("biome-data");
@@ -1974,16 +1988,26 @@ function renderBiome() {
 function renderLegendAndColours() {
   const colours = $("marker-colours");
   colours.textContent = "";
-  for (const category of state.meta.categories) {
+  // Only enabled categories, as on desktop: kinds with a selected
+  // type, plus the Lifepod start area while its overlay is on.
+  // Brine pools and alien arches are desktop-only exclusions.
+  const enabledKinds = new Set(
+    [...state.visible].map((entity) => state.meta.types[entity]?.kind_index));
+  let any = false;
+  state.meta.categories.forEach((category, kindIndex) => {
+    if (!enabledKinds.has(kindIndex)) return;
+    any = true;
     const row = element("div", category.label, "legend-row");
     row.style.color = category.colour;
     colours.append(row);
-  }
-  if (state.meta.lifepod_start) {
+  });
+  if (state.meta.lifepod_start && $("opt-lifepod").checked) {
+    any = true;
     const row = element("div", "Lifepod 5 possible start area", "legend-row");
     row.style.color = "#da7a9e";
     colours.append(row);
   }
+  if (!any) colours.append(element("div", "No marker categories enabled.", "note"));
   colours.append(element("div",
     "Dots = placement, Small squares = possible slot, Grey = visited", "note"));
   renderBiomeLegend();
@@ -2388,9 +2412,16 @@ async function init() {
         if (["1024", "2048", "4096"].includes(view.resolution)) {
           $("layer-resolution").value = view.resolution;
         }
+        if (typeof view.trimMapEdge === "boolean") {
+          $("opt-trim-map-edge").checked = view.trimMapEdge;
+        }
+        if (typeof view.terrainLod === "boolean") {
+          $("opt-terrain-lod").checked = view.terrainLod;
+        }
       }
     } catch {}
     updateLayerControls();
+    updateTerrainLodControl();
     updateAllSlotsControl();
     updateGotoControls();
     renderFilters();
@@ -2413,9 +2444,17 @@ $("layer-slider").addEventListener("input", (event) => {
   const layer = state.meta?.layers[Number(event.target.value)];
   if (layer) setLayer(layer.id);
 });
-for (const id of ["mode-biome", "mode-depth", "layer-resolution", "opt-floating-island"]) {
-  $(id).addEventListener("change", loadLayerImage);
+for (const id of ["mode-biome", "mode-depth", "layer-resolution", "opt-floating-island",
+                  "opt-trim-map-edge"]) {
+  $(id).addEventListener("change", () => { loadLayerImage(); scheduleSaveView(); });
 }
+$("opt-terrain-lod").addEventListener("change", () => {
+  updateTerrainLodControl();
+  loadLayerImage();
+  loadBiomeHighlights();
+  scheduleSaveView();
+});
+updateTerrainLodControl();
 $("toggle-display").addEventListener("click", () => {
   const panel = $("panel");
   panel.classList.toggle("hidden");
@@ -2481,6 +2520,7 @@ for (const id of ["opt-grid", "opt-grid-batch",
                   "opt-lifepod", "opt-vehicle", "opt-scanner"]) {
   $(id).addEventListener("change", () => {
     $("radiation-controls").hidden = !$("opt-radiation").checked;
+    if (id === "opt-lifepod") renderLegendAndColours();
     scheduleDraw();
   });
 }
@@ -2496,6 +2536,7 @@ $("opt-biome-highlights").addEventListener("change", () => {
 $("layer-resolution").addEventListener("change", () => {
   loadBiomeHighlights();
   scheduleDraw();
+  scheduleSaveView();
 });
 $("opt-current-layer").addEventListener("change", () => {
   state.pick = null;
