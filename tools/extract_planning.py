@@ -142,9 +142,25 @@ def extract(evidence, dump, language, output, context=None, tech_data=None):
             continue
         seen_compound.add(name)
         add(name, dict(kind="compound", requires=requires))
-    if context:
-        sites = context / "overlay-sites.json"
-        if sites.is_file():
+    # Context files live in different places depending on which
+    # sections ran: overlay sites publish with the map section,
+    # events with the events section. Search every context
+    # directory per file so a fresh events.json in the build tree
+    # cannot shadow the published overlay sites (or vice versa).
+    contexts = [context] if isinstance(context, (str, Path)) else list(context or [])
+
+    def context_file(name):
+        for directory in contexts:
+            candidate = Path(directory) / name
+            if candidate.is_file():
+                return candidate
+        return None
+
+    databox_sites_present = False
+    if contexts:
+        sites = context_file("overlay-sites.json")
+        databox_sites_present = sites is not None
+        if sites:
             context_document = json.loads(sites.read_text(encoding="utf-8-sig"))
             for site in context_document.get("sites", []) if isinstance(context_document, dict) else []:
                 if not isinstance(site, dict) or site.get("kind") != "DataBox":
@@ -162,8 +178,8 @@ def extract(evidence, dump, language, output, context=None, tech_data=None):
                             position=site.get("position_xyz"),
                         ),
                     )
-        events = context / "events.json"
-        if events.is_file():
+        events = context_file("events.json")
+        if events:
             context_document = json.loads(events.read_text(encoding="utf-8-sig"))
             # Effect text embeds the localized item name; invert the
             # language table, dropping ambiguous localized names.
@@ -319,6 +335,11 @@ def extract(evidence, dump, language, output, context=None, tech_data=None):
         names={name: lang.get(name, name) for name in enum.values()},
         default_blueprints=default,
         blueprints=routes,
+        # False when no overlay-sites context was available, so
+        # databox routes may be missing rather than absent; the
+        # reachability classifier treats that as incomplete
+        # evidence and hides nothing on it.
+        databox_sites_present=databox_sites_present,
         scanner=dict(
             range=values(match),
             interval=values(speed),
@@ -363,7 +384,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("evidence", "dump", "language", "output"):
         p.add_argument("--" + name, type=Path, required=True)
-    p.add_argument("--context", type=Path)
+    p.add_argument("--context", type=Path, action="append")
     p.add_argument("--tech-data", type=Path)
     a = p.parse_args()
     extract(a.evidence, a.dump, a.language, a.output, a.context, a.tech_data)

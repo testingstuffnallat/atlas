@@ -921,6 +921,15 @@ class SharedDumpOptionTests(unittest.TestCase):
         import ast
 
         tree = ast.parse(MODULE.read_text(encoding="utf-8"))
+        constants = {}
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                target = node.targets[0]
+                if isinstance(target, ast.Name):
+                    try:
+                        constants[target.id] = ast.literal_eval(node.value)
+                    except (ValueError, SyntaxError):
+                        pass
         for node in ast.walk(tree):
             if isinstance(node, ast.FunctionDef) and node.name == method:
                 calls = [
@@ -931,7 +940,14 @@ class SharedDumpOptionTests(unittest.TestCase):
                     and call.func.attr == "asset"
                 ]
                 return [
-                    [arg.value for arg in call.args[2:] if isinstance(arg, ast.Constant)]
+                    [
+                        arg.value
+                        if isinstance(arg, ast.Constant)
+                        else constants[arg.id]
+                        for arg in call.args[2:]
+                        if isinstance(arg, ast.Constant)
+                        or (isinstance(arg, ast.Name) and arg.id in constants)
+                    ]
                     for call in sorted(calls, key=lambda call: call.lineno)
                 ]
         raise AssertionError(method)

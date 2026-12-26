@@ -40,7 +40,8 @@ class PlanningExtractionTests(unittest.TestCase):
             (root / "language.json").write_text(
                 '{"Part":"Test component","Legacy":"Deprecated","BaseLegacy":"Legacy","TwinA":"Twin","TwinB":"Twin"}', encoding="utf-8"
             )
-            (root / "overlay-sites.json").write_text(
+            (root / "published").mkdir()
+            (root / "published" / "overlay-sites.json").write_text(
                 json.dumps(
                     {
                         "sites": [
@@ -56,7 +57,8 @@ class PlanningExtractionTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            (root / "events.json").write_text(
+            (root / "build").mkdir()
+            (root / "build" / "events.json").write_text(
                 json.dumps(
                     {
                         "events": [
@@ -89,7 +91,9 @@ class PlanningExtractionTests(unittest.TestCase):
                 dump,
                 root / "language.json",
                 root / "planning.json",
-                root,
+                # Overlay sites and events in different context
+                # directories: both must be found per file.
+                [root / "build", root / "published"],
                 root / "TechData.txt",
             )
             self.assertEqual(
@@ -97,6 +101,7 @@ class PlanningExtractionTests(unittest.TestCase):
                 {"range": [90, 30, 20], "interval": [2, 12, 3], "upgrade_slots": 3},
             )
             self.assertEqual(result["default_blueprints"], ["Ore"])
+            self.assertTrue(result["databox_sites_present"])
             self.assertEqual(
                 result["blueprints"]["Part"][0],
                 {"kind": "scan", "tech": "Fragment", "count": 5, "seconds": 7.0, "is_fragment": True, "locked": False, "min_fragments": 0, "max_fragments": 0, "destroy_after_scan": False, "encyclopedia": None, "unlock_story_goal": None},
@@ -165,6 +170,7 @@ class PlanningValidationTests(unittest.TestCase):
                 evidence, dump, root / "language.json", root / "planning.json"
             )
             self.assertEqual(result["default_blueprints"], ["Ore"])
+            self.assertFalse(result["databox_sites_present"])
             self.assertEqual(
                 [(r["kind"], r.get("count")) for r in result["blueprints"]["Part"]],
                 [("scan", 30), ("compound", None)],

@@ -51,7 +51,6 @@ pub(crate) struct Evidence {
     reachable_blueprint_techs: BTreeSet<String>,
     constructor_techs: BTreeSet<String>,
     staged_techs: BTreeSet<String>,
-    menu_techs: BTreeSet<String>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -198,12 +197,6 @@ impl Evidence {
                     evidence.legacy_recipe_techs.insert(tech.to_owned());
                 } else {
                     evidence.current_recipe_techs.insert(tech.to_owned());
-                    if recipe["menus"]
-                        .as_array()
-                        .is_some_and(|menus| !menus.is_empty())
-                    {
-                        evidence.menu_techs.insert(tech.to_owned());
-                    }
                     if recipe["category"].as_str() == Some("Constructor") {
                         evidence.constructor_techs.insert(tech.to_owned());
                     }
@@ -409,13 +402,15 @@ impl Evidence {
 
     /// A route to this TechType other than its own recipe existing:
     /// use as an ingredient in a current recipe, a field-guide
-    /// source, a reachable blueprint route, or listing in a current
-    /// crafting menu. Menu membership is the route station upgrades
-    /// have: they are offered by their station with no blueprint
-    /// route of their own, while cut recipes keep their category
-    /// after removal from every menu, so category alone never counts
-    /// and menu absence in an older import (no `menus` field) is
-    /// unknown, not proof. World placement alone
+    /// source, or a reachable blueprint route. Listing in a
+    /// crafting menu alone is not a route: the game only offers a
+    /// menu node once its blueprint is known, and cut upgrades can
+    /// stay listed in a station scheme after their databox or
+    /// fragment route is removed, so menu membership without an
+    /// unlock route proves nothing. Databox unlocks count through
+    /// their location route, and planning evidence without databox
+    /// context is incomplete, so missing databox data hides
+    /// nothing. World placement alone
     /// does not count for a crafted row: cut recipes keep their
     /// CraftData category, so the extractor's legacy flag (no
     /// category, or blacklisted) misses them, and the finished object
@@ -428,7 +423,6 @@ impl Evidence {
             || self.sourced_techs.contains(tech)
             || self.reachable_blueprint_techs.contains(tech)
             || self.staged_techs.contains(tech)
-            || self.menu_techs.contains(tech)
     }
 
     /// Crafting rows carry their own legacy flag; a current raw row can
@@ -896,6 +890,12 @@ fn validate_planning(value: &Value) -> Option<BTreeSet<String>> {
                 .is_some_and(|tech| tech != "None" && tech_ids.contains(tech))
         })
     {
+        return None;
+    }
+    // Without overlay databox context, databox unlock routes may
+    // be missing rather than absent, so the evidence cannot prove
+    // a menu-listed upgrade unobtainable.
+    if planning.get("databox_sites_present").and_then(Value::as_bool) != Some(true) {
         return None;
     }
     let blueprints = planning.get("blueprints")?.as_object()?;
@@ -1371,6 +1371,7 @@ mod tests {
                 "FruitPlant": "Fruit Plant"
             },
             "default_blueprints": ["PlacedOre", "PlacedOre"],
+            "databox_sites_present": true,
             "blueprints": {
                 "CurrentThing": [{"kind": "event", "id": "Goal", "mode": 1}],
                 "ListedOre": [{"kind": "event", "id": "ListingGoal", "mode": 0}]
@@ -1539,32 +1540,36 @@ mod tests {
     }
 
     #[test]
-    fn crafting_menu_listing_routes_a_station_upgrade() {
-        // A station upgrade with no blueprint route of its own shows
-        // when its recipe is listed in a crafting menu; the same row
-        // with an empty menu list (cut from every menu, category
-        // retained) or no menu field (older import) stays unused.
+    fn crafting_menu_listing_alone_does_not_route_a_station_upgrade() {
+        // A station upgrade listed in a crafting menu but with no
+        // unlock route stays unused: the game only offers a menu
+        // node once its blueprint is known, and cut upgrades can
+        // stay listed after their databox route is removed. A
+        // databox location route is the unlock evidence that
+        // routes it. Planning without databox context is
+        // incomplete evidence and hides nothing.
         let mut values = valid_values();
-        let crafted = values[2]
+        values[2]
             .as_array_mut()
             .unwrap()
             .iter_mut()
             .find(|recipe| recipe["tech_type"] == "CraftedOre")
-            .unwrap();
-        crafted["menus"] = serde_json::json!(["Workbench"]);
+            .unwrap()["menus"] = serde_json::json!(["Workbench"]);
         let evidence = evidence_from(&values);
         assert!(evidence.complete);
-        assert!(!evidence.recipe_is_unused("CraftedOre", false, true));
+        assert!(evidence.recipe_is_unused("CraftedOre", false, true));
 
-        let mut cut = values.clone();
-        cut[2]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|recipe| recipe["tech_type"] == "CraftedOre")
-            .unwrap()["menus"] = serde_json::json!([]);
-        assert!(evidence_from(&cut).recipe_is_unused("CraftedOre", false, true));
-        assert!(evidence_from(&valid_values()).recipe_is_unused("CraftedOre", false, true));
+        let mut databox = values.clone();
+        databox[4]["blueprints"]["CraftedOre"] = serde_json::json!([
+            {"kind": "location", "source": "databox", "id": "box"}
+        ]);
+        assert!(!evidence_from(&databox).recipe_is_unused("CraftedOre", false, true));
+
+        let mut no_context = values;
+        no_context[4]["databox_sites_present"] = serde_json::json!(false);
+        let evidence = evidence_from(&no_context);
+        assert!(!evidence.complete);
+        assert!(!evidence.recipe_is_unused("CraftedOre", false, true));
     }
 
     #[test]
@@ -1688,6 +1693,7 @@ mod tests {
                 "CuredFish": "Cured Fish", "OldThing": "Old Thing"
             },
             "default_blueprints": ["RawFish"],
+            "databox_sites_present": true,
             "blueprints": {"Salt": [{"kind": "event", "id": "Goal", "mode": 1}]}
         });
         let tech_info = serde_json::json!({

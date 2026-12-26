@@ -3725,9 +3725,9 @@ class Importer:
             "--output",
             self.build / "data/planning.json",
             "--context",
-            self.build / "data"
-            if (self.build / "data/events.json").is_file()
-            else self.output,
+            self.build / "data",
+            "--context",
+            self.output,
             "--tech-data",
             techdata / "TechData.txt",
         )
