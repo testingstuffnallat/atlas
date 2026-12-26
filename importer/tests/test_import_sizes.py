@@ -110,5 +110,39 @@ class MeasuredImportSizeTests(unittest.TestCase):
             self.assertIn("crafting-icons", crafting["missing_entries"])
 
 
+    def test_unreadable_entries_flag_undercount_not_exact_total(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write(root, "recipes.json", 12)
+            write(root, "crafting-icons/icon.png", 30)
+            real_scandir = import_sizes.os.scandir
+
+            def refusing_scandir(path):
+                if Path(path).name == "crafting-icons":
+                    raise PermissionError("denied")
+                return real_scandir(path)
+
+            import_sizes.os.scandir = refusing_scandir
+            try:
+                report = import_sizes.build_report(
+                    root,
+                    SimpleNamespace(id="subnautica"),
+                    selected_options=("crafting",),
+                )
+            finally:
+                import_sizes.os.scandir = real_scandir
+            crafting = next(
+                row for row in report["options"] if row["key"] == "crafting"
+            )
+            self.assertEqual(crafting["bytes"], 12)
+            self.assertTrue(crafting["undercount"])
+            self.assertGreater(crafting["unreadable"], 0)
+            self.assertTrue(
+                any(
+                    "undercount" in line
+                    for line in import_sizes.summary_lines(report)
+                )
+            )
+
 if __name__ == "__main__":
     unittest.main()

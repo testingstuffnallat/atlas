@@ -86,6 +86,13 @@ fn install_panic_hook() {
     }));
 }
 fn main() -> eframe::Result {
+    // Missing HOME/APPDATA (or a relative ATLAS_HOME) must not fall
+    // back to a temporary folder where imported data would vanish.
+    if let Some(error) = setup::root_error() {
+        eprintln!("Atlas: {error}");
+        dialogs::show_error(&error);
+        std::process::exit(1);
+    }
     install_panic_hook();
     // Debug options are global. A --log launch turns the runtime log
     // on and persists that, so later launches without the flag keep

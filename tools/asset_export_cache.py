@@ -6,7 +6,7 @@ the orchestrator re-exported the same large bundles (main scene,
 ``resources.assets``) for every consumer.  This module provides:
 
 * ``ExportCache.export`` -- a single export served from a retained cache
-  keyed by the source fingerprint (name/size/mtime), the exact AssetStudio
+  keyed by the source fingerprint (name/size/mtime plus sampled content hash), the exact AssetStudio
   options and the managed-assembly fingerprint, so identical requests are
   exported once per game version, including across reimports.
 * ``ExportCache.export_many`` -- many same-option bundle exports in a few
@@ -144,11 +144,23 @@ def _stat_fingerprint(path):
     path = Path(path)
     if path.is_dir():
         return sorted(
-            [relative, stat.st_size, stat.st_mtime_ns]
+            [
+                relative,
+                stat.st_size,
+                stat.st_mtime_ns,
+                _cache_key.sampled_digest(path / relative, stat.st_size),
+            ]
             for relative, stat in _walk_files(path)
         )
     stat = path.stat()
-    return [[path.name, stat.st_size, stat.st_mtime_ns]]
+    return [
+        [
+            path.name,
+            stat.st_size,
+            stat.st_mtime_ns,
+            _cache_key.sampled_digest(path, stat.st_size),
+        ]
+    ]
 
 
 def managed_fingerprint(managed):
@@ -291,7 +303,7 @@ def _remove_destination(destination):
             pass
 
     with concurrent.futures.ThreadPoolExecutor(
-        max_workers=min(8, max(2, os.cpu_count() or 2))
+        max_workers=_cache_key.capped_workers(min(8, max(2, os.cpu_count() or 2)))
     ) as pool:
         list(pool.map(unlink, files))
     for folder in sorted(dirs, key=lambda p: len(p.parts), reverse=True):
@@ -335,7 +347,7 @@ def _materialise(entry, destination, mode="link"):
 
     if len(files) > 1:
         with concurrent.futures.ThreadPoolExecutor(
-            max_workers=min(8, max(2, os.cpu_count() or 2))
+            max_workers=_cache_key.capped_workers(min(8, max(2, os.cpu_count() or 2)))
         ) as pool:
             results = list(pool.map(place, files))
     else:
@@ -434,7 +446,7 @@ class ExportCache:
             _cache_key.dotnet_identity(self.dotnet),
             managed_fingerprint(self.managed),
         ]
-        self.workers = workers or min(4, os.cpu_count() or 2)
+        self.workers = _cache_key.capped_workers(workers or min(4, os.cpu_count() or 2))
         self._batching = True
         self._lock = threading.Lock()
         self._logger = logger

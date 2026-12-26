@@ -121,20 +121,57 @@ pub(super) struct ImportOptions {
 /// Atlas root: tool downloads, .NET/NuGet/pip caches and TMPDIR
 /// must not leak into the platform default folder or system temp
 /// when a custom data directory is set.
-fn root_env(command: &mut Command, home: &Path, game_id: &str) {
+/// Jobs currently running across both game lanes. The global
+/// CPU/memory budget divides by this, so two concurrent imports do
+/// not each claim every core and the full Mesh Depth memory budget.
+static ACTIVE_JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn active_jobs() -> usize {
+    ACTIVE_JOBS.load(Ordering::Acquire)
+}
+
+/// Per-job CPU budget: all cores for a lone import, split across
+/// concurrent game lanes (at most two).
+pub(crate) fn cpu_budget() -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    (cores / active_jobs().max(1)).max(1)
+}
+
+pub(crate) fn root_env(command: &mut Command, home: &Path, game_id: &str) {
     // Per-game temp: two games importing at once must not share
     // TMPDIR, where helpers may use fixed file names.
     let tmp = home.join("tmp").join(game_id);
     let _ = std::fs::create_dir_all(&tmp);
+    let fake_home = home.join("home");
+    let _ = std::fs::create_dir_all(&fake_home);
     command
         .env("TMPDIR", &tmp)
         .env("TEMP", &tmp)
         .env("TMP", &tmp)
+        // Pin every home/config location a helper might consult, so
+        // nothing writes to the real HOME, XDG dirs or APPDATA when
+        // a custom data directory is set.
+        .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
         .env("XDG_CACHE_HOME", home.join("cache"))
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_DATA_HOME", home.join("data-home"))
+        .env("XDG_STATE_HOME", home.join("state-home"))
+        .env("APPDATA", home.join("appdata"))
+        .env("LOCALAPPDATA", home.join("local-appdata"))
         .env("DOTNET_CLI_HOME", home.join("tools/dotnet-home"))
         .env("NUGET_PACKAGES", home.join("tools/nuget"))
         .env("PIP_CACHE_DIR", home.join("tools/pip-cache"))
-        .env("PYTHONDONTWRITEBYTECODE", "1");
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        // Global budget shared by concurrent lanes; Python pools
+        // cap their workers at this instead of each claiming
+        // os.cpu_count().
+        .env("ATLAS_IMPORT_CPU_BUDGET", cpu_budget().to_string())
+        .env("OMP_NUM_THREADS", cpu_budget().to_string())
+        .env("OPENBLAS_NUM_THREADS", cpu_budget().to_string())
+        .env("MKL_NUM_THREADS", cpu_budget().to_string());
 }
 
 /// Stable, discoverable latest-log path:
@@ -306,9 +343,71 @@ fn migrate_legacy_import_log(home: &Path) -> Result<Option<PathBuf>, String> {
 /// output is drained and dropped so the child never blocks on a pipe.
 pub(super) const MAX_HELPER_LINE_BYTES: usize = 64 * 1024;
 const MAX_HELPER_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
-const MAX_LOG_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Per-run log file cap. Legitimate logs (including the measured
+/// size table) are well under this; the cap only stops a flooding
+/// helper. Per-option result lines are retained in memory past the
+/// cap, so failure marking never depends on the file copy.
+const MAX_LOG_FILE_BYTES: u64 = 32 * 1024 * 1024;
+/// Historical archive retention: newest 50 runs, at most 512 MiB
+/// total. Older finished archives are pruned at import start and
+/// the pruning is reported in the new run's log, never silent.
+const MAX_HISTORY_FILES: usize = 50;
+const MAX_HISTORY_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_RESULT_LINES: usize = 512;
 const MAX_RETAINED_EVENTS: usize = 200;
 const MAX_RETAINED_ERRORS: usize = 200;
+
+/// Prune finished historical archives beyond the retention caps.
+/// Running archives and the latest-copy log are never touched.
+/// Returns warnings naming what was removed or could not be removed.
+fn prune_import_log_history(home: &Path) -> Vec<String> {
+    let dir = import_log_history_dir(home);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut archives: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.ends_with(".log") || name.ends_with("_running.log") {
+                return None;
+            }
+            let metadata = entry.metadata().ok()?;
+            if !metadata.is_file() {
+                return None;
+            }
+            Some((
+                metadata.modified().unwrap_or(std::time::UNIX_EPOCH),
+                metadata.len(),
+                entry.path(),
+            ))
+        })
+        .collect();
+    archives.sort_by_key(|(modified, _, _)| *modified);
+    let mut total: u64 = archives.iter().map(|(_, bytes, _)| bytes).sum();
+    let mut warnings = Vec::new();
+    while archives.len() > MAX_HISTORY_FILES || total > MAX_HISTORY_BYTES {
+        let (_, bytes, path) = archives.remove(0);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                total = total.saturating_sub(bytes);
+                warnings.push(format!(
+                    "Pruned old historical import log {} to keep the archive within {MAX_HISTORY_FILES} runs and {} MiB.",
+                    path.display(),
+                    MAX_HISTORY_BYTES / (1024 * 1024)
+                ));
+            }
+            Err(error) => {
+                warnings.push(format!(
+                    "Could not prune old historical import log {}: {error}",
+                    path.display()
+                ));
+                break;
+            }
+        }
+    }
+    warnings
+}
 
 /// The on-disk log, written live to both the permanent archive and the
 /// latest-copy path. Every line is flushed as it arrives, so both
@@ -320,6 +419,14 @@ pub(super) struct LogFile {
     capped: bool,
     archive_path: Option<PathBuf>,
     archive_base: Option<String>,
+    /// Per-option result lines from this run, retained in memory.
+    /// Failure marking reads these, not a log file: the latest-copy
+    /// file may belong to the other game's concurrent import, the
+    /// archive may have failed to open, and the file cap may have
+    /// dropped later lines.
+    result_lines: Vec<String>,
+    /// First file write error, surfaced once instead of swallowed.
+    write_error: Option<String>,
     /// This run owns the shared latest-copy log. Concurrent imports
     /// for the other game write only their own archive, so the
     /// latest copy never interleaves two runs.
@@ -351,6 +458,8 @@ impl LogFile {
                     capped: false,
                     archive_path: None,
                     archive_base: None,
+                    result_lines: Vec::new(),
+                    write_error: None,
                     latest_claim: false,
                 },
                 None,
@@ -362,6 +471,8 @@ impl LogFile {
                     capped: false,
                     archive_path: None,
                     archive_base: None,
+                    result_lines: Vec::new(),
+                    write_error: None,
                     latest_claim: false,
                 },
                 Some(format!(
@@ -388,6 +499,7 @@ impl LogFile {
     ) -> (Self, Vec<String>) {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let mut warnings = Vec::new();
+        warnings.extend(prune_import_log_history(home));
         let preserve_latest = match migrate_legacy_import_log(home) {
             Ok(_) => false,
             Err(warning) => {
@@ -427,7 +539,7 @@ impl LogFile {
                 .is_ok();
         if !preserve_latest && !latest_claim {
             warnings.push(
-                "Another import is running; this run writes its historical log only,                  and atlas-import.log stays with the first import."
+                "Another import is running; this run writes its historical log only, and atlas-import.log stays with the first import."
                     .into(),
             );
         }
@@ -452,6 +564,8 @@ impl LogFile {
                 capped: false,
                 archive_path,
                 archive_base,
+                result_lines: Vec::new(),
+                write_error: None,
                 latest_claim,
             },
             warnings,
@@ -470,6 +584,17 @@ impl LogFile {
     /// final status, without ever replacing an existing archive.
     pub(super) fn finish(mut self, status: &str) -> (Option<PathBuf>, Option<String>) {
         self.files.clear();
+        let write_error = self.write_error.take();
+        let (archive, warning) = self.finish_archive(status);
+        let warning = match (write_error, warning) {
+            (Some(error), Some(warning)) => Some(format!("{error} {warning}")),
+            (Some(error), None) => Some(error),
+            (None, warning) => warning,
+        };
+        (archive, warning)
+    }
+
+    fn finish_archive(mut self, status: &str) -> (Option<PathBuf>, Option<String>) {
         if self.latest_claim {
             self.latest_claim = false;
             LATEST_LOG_CLAIMED.store(false, Ordering::Release);
@@ -526,30 +651,71 @@ impl LogFile {
             archive_path: None,
             archive_base: None,
             latest_claim: false,
+            result_lines: Vec::new(),
+            write_error: None,
         }
     }
     fn write_line(&mut self, line: &str) {
+        // Retain per-option evidence regardless of file state.
+        if (line.contains("Failed Import: ")
+            || line.contains("Imported ")
+            || line.contains("Mesh Depth generation failed for ")
+            || line.contains("Mesh Depth generation cancelled for ")
+            || line.contains("sidecar ready")
+            || line.contains("sidecar already current"))
+            && self.result_lines.len() < MAX_RESULT_LINES
+        {
+            self.result_lines.push(line.to_owned());
+        }
         if self.capped {
             return;
         }
         let bytes = line.len() as u64 + 1;
         if self.written.saturating_add(bytes) > MAX_LOG_FILE_BYTES {
             self.capped = true;
+            let mut write_error = None;
             for file in &mut self.files {
-                let _ = writeln!(
+                if let Err(error) = writeln!(
                     file,
                     "[Atlas: import log file capped at {} MiB; further lines are shown in the app only]",
                     MAX_LOG_FILE_BYTES / (1024 * 1024)
-                );
-                let _ = file.flush();
+                )
+                .and_then(|()| file.flush())
+                {
+                    write_error.get_or_insert(error);
+                }
+            }
+            if let Some(error) = write_error {
+                self.note_write_error(&error);
             }
             return;
         }
+        let mut write_error = None;
         for file in &mut self.files {
-            let _ = writeln!(file, "{line}");
-            let _ = file.flush();
+            if let Err(error) = writeln!(file, "{line}").and_then(|()| file.flush()) {
+                write_error.get_or_insert(error);
+            }
+        }
+        if let Some(error) = write_error {
+            self.note_write_error(&error);
         }
         self.written += bytes;
+    }
+
+    fn note_write_error(&mut self, error: &std::io::Error) {
+        if self.write_error.is_none() {
+            self.write_error = Some(format!(
+                "Could not write the import log file: {error}. The in-app log and failed-import state are unaffected."
+            ));
+        }
+    }
+
+    pub(super) fn result_text(&self) -> String {
+        self.result_lines.join("\n")
+    }
+
+    pub(super) fn take_write_error(&mut self) -> Option<String> {
+        self.write_error.take()
     }
 }
 
@@ -557,6 +723,9 @@ impl LogFile {
 /// the UI is already on disk if the app dies.
 fn send_log(tx: &mpsc::SyncSender<Message>, log: &mut LogFile, line: String) {
     log.write_line(&line);
+    if let Some(error) = log.take_write_error() {
+        let _ = tx.try_send(Message::Log(error));
+    }
     // Bounded UI channel: if the UI stalls or the user switches games
     // repeatedly, droppable log/progress updates cannot accumulate
     // without limit. The complete log remains on disk; Started,
@@ -577,16 +746,25 @@ pub(super) struct QueuedImport {
 // scratch, cache and dataset. Each import already parallelises its
 // own stages, so concurrent games contend for CPU, memory and disk
 // rather than finishing sooner in total.
-pub(super) fn import_queue() -> &'static mpsc::Sender<QueuedImport> {
-    static QUEUE: OnceLock<mpsc::Sender<QueuedImport>> = OnceLock::new();
+/// Queue bounds: at most this many jobs waiting per game lane and
+/// in the dispatcher. Imports are long; an unbounded queue only
+/// accumulates stale requests, log state and memory.
+pub(super) const MAX_QUEUED_PER_LANE: usize = 4;
+const MAX_QUEUED_TOTAL: usize = 8;
+
+pub(super) fn import_queue() -> &'static mpsc::SyncSender<QueuedImport> {
+    static QUEUE: OnceLock<mpsc::SyncSender<QueuedImport>> = OnceLock::new();
     QUEUE.get_or_init(|| {
-        let (sender, receiver) = mpsc::channel::<QueuedImport>();
+        let (sender, receiver) = mpsc::sync_channel::<QueuedImport>(MAX_QUEUED_TOTAL);
         thread::spawn(move || {
-            let mut lanes: std::collections::HashMap<&'static str, mpsc::Sender<QueuedImport>> =
-                std::collections::HashMap::new();
+            let mut lanes: std::collections::HashMap<
+                &'static str,
+                mpsc::SyncSender<QueuedImport>,
+            > = std::collections::HashMap::new();
             while let Ok(job) = receiver.recv() {
                 let lane = lanes.entry(job.options.game_id).or_insert_with(|| {
-                    let (lane_sender, lane_receiver) = mpsc::channel::<QueuedImport>();
+                    let (lane_sender, lane_receiver) =
+                        mpsc::sync_channel::<QueuedImport>(MAX_QUEUED_PER_LANE);
                     thread::spawn(move || {
                         while let Ok(job) = lane_receiver.recv() {
                             run_queued_import(job);
@@ -594,8 +772,19 @@ pub(super) fn import_queue() -> &'static mpsc::Sender<QueuedImport> {
                     });
                     lane_sender
                 });
-                if lane.send(job).is_err() {
-                    break;
+                if let Err(error) = lane.try_send(job) {
+                    // Lane full (or gone): finish the job with a
+                    // clear error instead of blocking the dispatcher
+                    // or silently dropping it.
+                    let job = match error {
+                        mpsc::TrySendError::Full(job)
+                        | mpsc::TrySendError::Disconnected(job) => job,
+                    };
+                    let _ = job.sender.send(Message::Finished(Err(format!(
+                        "Import queue for {} is full ({MAX_QUEUED_PER_LANE} waiting). Wait for queued imports to finish, then start this one again.",
+                        job.options.game_id
+                    ))));
+                    job.context.request_repaint();
                 }
             }
         });
@@ -651,7 +840,10 @@ fn run_queued_import(job: QueuedImport) {
     } else {
         let _ = job.sender.send(Message::Started);
         job.context.request_repaint();
-        run_import(job.options, &job.sender, &job.cancelled)
+        ACTIVE_JOBS.fetch_add(1, Ordering::AcqRel);
+        let result = run_import(job.options, &job.sender, &job.cancelled);
+        ACTIVE_JOBS.fetch_sub(1, Ordering::AcqRel);
+        result
     };
     let _ = job.sender.send(Message::Finished(result));
     job.context.request_repaint();
@@ -960,21 +1152,25 @@ pub(super) fn run_import(
         ),
     );
     let attempted = attempted_option_keys(&options);
-    let state_dir = options
-        .data
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| options.home.clone());
+    // Flat legacy datasets keep failure state inside the root, not
+    // in its parent.
+    let state_dir = crate::import_failures::state_dir_for_data(&options.data);
     let deleting =
         matches!(&options.mode, ImportMode::Profile(request) if request.action == "delete");
-    // Failure marking reads this job's own archive: the latest-copy
-    // log may belong to another game's concurrent import.
-    let log_path = log
-        .archive_path()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| options.log_file.clone());
     let result = run_import_inner(options, tx, cancelled, started, &mut log);
-    update_import_failures(&state_dir, &attempted, &log_path, &result, deleting);
+    // Failure marking reads this job's own retained result lines:
+    // never the latest-copy log (which may belong to the other
+    // game's concurrent import) and never an archive that may have
+    // failed to open or hit the file cap.
+    let result_text = log.result_text();
+    update_import_failures(
+        &state_dir,
+        &attempted,
+        &result_text,
+        &result,
+        deleting,
+        cancelled.load(Ordering::Acquire),
+    );
     // The file must say how the import ended even when the failure came
     // from the runner itself, not a tool's own log lines.
     let (outcome, status) = match &result {
@@ -1029,10 +1225,12 @@ fn attempted_option_keys(options: &ImportOptions) -> Vec<String> {
         ImportMode::Section(key) => vec![key.clone()],
         ImportMode::Profile(request) => {
             let ids: Vec<_> = if request.id == "all" {
-                crate::map_imports::options()
-                    .into_iter()
-                    .map(|o| o.id)
-                    .collect()
+                crate::map_imports::options_for(
+                    crate::game_profile::Game::from_id(options.game_id).unwrap_or_default(),
+                )
+                .into_iter()
+                .map(|o| o.id)
+                .collect()
             } else {
                 vec![request.id.clone()]
             };
@@ -1047,104 +1245,122 @@ fn attempted_option_keys(options: &ImportOptions) -> Vec<String> {
     }
 }
 
-/// Expand one importer result token to the attempted options it covers.
-///
-/// The importer names exact user-facing options (`event-entries`,
-/// `audio`, `map:<profile>:mesh`, ...). The combined `events` section
-/// covers both event options. Generic `map`/`map-mesh`/`map-textures`
-/// tokens are section-level only: the setup map node also emits the
-/// exact profile options, and expanding the generic token would mark
-/// or clear every selected profile for one profile's outcome.
-fn expand_option_token(token: &str, attempted: &[String]) -> Vec<String> {
-    if token == "events" {
-        return attempted
-            .iter()
-            .filter(|key| matches!(key.as_str(), "events" | "event-entries" | "audio"))
-            .cloned()
-            .collect();
-    }
-    if attempted.iter().any(|key| key == token) {
-        return vec![token.to_owned()];
-    }
-    Vec::new()
-}
-
-fn option_result_keys(log: &str, marker: &str, attempted: &[String]) -> Vec<String> {
-    let mut keys = Vec::new();
+/// Exact per-option result lines from this job, in order. The
+/// importer names exact user-facing options (`event-entries`,
+/// `audio`, `map:<profile>:mesh`, ...), including for the combined
+/// events section and partial publishes, so no group expansion is
+/// needed or safe: expanding `events` marked event entries failed
+/// when only audio had failed. Generic `map`/`map-mesh`/
+/// `map-textures` tokens are section-level only and match only when
+/// that exact key was attempted.
+fn option_results(log: &str, attempted: &[String]) -> Vec<(String, bool)> {
+    let mut results: Vec<(String, bool)> = Vec::new();
     for line in log.lines() {
+        let (marker, succeeded) = if line.contains("Failed Import: ") {
+            ("Failed Import: ", false)
+        } else if line.contains("Imported ") {
+            ("Imported ", true)
+        } else {
+            continue;
+        };
         let Some(rest) = line.split(marker).nth(1) else {
             continue;
         };
         let Some(token) = rest.split_whitespace().next() else {
             continue;
         };
-        for key in expand_option_token(token, attempted) {
-            if !keys.contains(&key) {
-                keys.push(key);
-            }
+        // "Imported data is ready." and similar prose is not an
+        // option result; only attempted keys count.
+        if attempted.iter().any(|key| key == token) {
+            results.push((token.to_owned(), succeeded));
         }
     }
-    keys
+    // Mesh Depth has its own result wording.
+    for key in attempted {
+        let Some(id) = key
+            .strip_prefix("map:")
+            .and_then(|rest| rest.strip_suffix(":mesh-depth"))
+        else {
+            continue;
+        };
+        if log.contains(&format!("Mesh Depth generation failed for {id}")) {
+            results.push((key.clone(), false));
+        } else if log.contains(&format!("Mesh Depth: {id} sidecar ready"))
+            || log.contains(&format!("Mesh Depth: {id} sidecar already current"))
+        {
+            results.push((key.clone(), true));
+        }
+    }
+    results
 }
 
 fn update_import_failures(
     state_dir: &Path,
     attempted: &[String],
-    log_path: &Path,
+    log: &str,
     result: &Result<(), String>,
     deleting: bool,
+    cancelled: bool,
 ) {
     if deleting {
         if result.is_ok() {
-            crate::import_failures::clear(state_dir, attempted.iter().cloned());
+            if let Err(error) = crate::import_failures::clear(state_dir, attempted.iter().cloned())
+            {
+                crate::persistence::notice(error);
+            }
         }
         return;
     }
-    let log = std::fs::read_to_string(log_path).unwrap_or_default();
-    // Exact per-option result lines, not substring matches: a partial
-    // import publishes some sections and fails others, and only the
-    // genuinely failed options may be marked Failed Import. Sections
-    // that published clear any previous failure even when the overall
-    // import failed; attempted options with no result line (never
-    // reached) keep their previous state.
-    let mut failed = option_result_keys(&log, "Failed Import: ", attempted);
-    for key in attempted {
-        if !failed.contains(key)
-            && log.contains(&format!(
-                "Mesh Depth generation failed for {}",
-                key.trim_start_matches("map:")
-                    .trim_end_matches(":mesh-depth")
-            ))
-        {
-            failed.push(key.clone());
-        }
+    // Last result per option wins. Clearing requires per-option
+    // success evidence from this job: an overall success with no
+    // result line for an option (skipped, never reached, or a
+    // helper that emitted nothing) keeps its previous state instead
+    // of presenting it as proven. A partial import publishes some
+    // sections and fails others; only genuinely failed options are
+    // marked, and published sections clear even when the overall
+    // import failed.
+    let mut last: std::collections::BTreeMap<String, bool> = Default::default();
+    for (key, succeeded) in option_results(log, attempted) {
+        last.insert(key, succeeded);
     }
-    let succeeded = option_result_keys(&log, "Imported ", attempted);
+    let mut failed: Vec<String> = last
+        .iter()
+        .filter(|(_, succeeded)| !**succeeded)
+        .map(|(key, _)| key.clone())
+        .collect();
+    let succeeded: Vec<String> = last
+        .iter()
+        .filter(|(_, succeeded)| **succeeded)
+        .map(|(key, _)| key.clone())
+        .collect();
     if result.is_err()
+        && !cancelled
         && failed.is_empty()
         && attempted.len() == 1
         && !succeeded.contains(&attempted[0])
     {
+        // Single-option job that failed before the importer could
+        // emit a result line (bootstrap, missing resources).
         failed = attempted.to_vec();
     }
-    for key in &failed {
-        crate::import_failures::mark(
-            state_dir,
-            key,
-            result
-                .as_ref()
-                .err()
-                .map(String::as_str)
-                .unwrap_or("Failed Import"),
-        );
+    if !cancelled {
+        for key in &failed {
+            if let Err(error) = crate::import_failures::mark(
+                state_dir,
+                key,
+                result
+                    .as_ref()
+                    .err()
+                    .map(String::as_str)
+                    .unwrap_or("Failed Import"),
+            ) {
+                crate::persistence::notice(error);
+            }
+        }
     }
-    crate::import_failures::clear(
-        state_dir,
-        attempted
-            .iter()
-            .filter(|key| !failed.contains(key) && (result.is_ok() || succeeded.contains(key)))
-            .cloned(),
-    );
+    if let Err(error) = crate::import_failures::clear(state_dir, succeeded) {
+        crate::persistence::notice(error);
+    }
 }
 
 const MAX_BOOTSTRAP_CONFIG_BYTES: u64 = 1024 * 1024;
@@ -1341,26 +1557,39 @@ pub(super) fn validate_bootstrap_ready(
     Ok((config_path, python))
 }
 
-fn measured_tree(path: &Path) -> (u64, u64) {
-    fn walk(path: &Path, bytes: &mut u64, files: &mut u64) {
-        let Ok(metadata) = std::fs::symlink_metadata(path) else {
-            return;
+/// (bytes, files, unreadable). Anything that cannot be stat'ed or
+/// listed counts as unreadable and flags the total as an undercount
+/// instead of presenting a smaller number as exact.
+fn measured_tree(path: &Path) -> (u64, u64, u64) {
+    fn walk(path: &Path, bytes: &mut u64, files: &mut u64, unreadable: &mut u64) {
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => {
+                *unreadable = unreadable.saturating_add(1);
+                return;
+            }
         };
         if metadata.is_dir() && !metadata.file_type().is_symlink() {
-            if let Ok(entries) = std::fs::read_dir(path) {
-                for entry in entries.flatten() {
-                    walk(&entry.path(), bytes, files);
+            match std::fs::read_dir(path) {
+                Ok(entries) => {
+                    for entry in entries {
+                        match entry {
+                            Ok(entry) => walk(&entry.path(), bytes, files, unreadable),
+                            Err(_) => *unreadable = unreadable.saturating_add(1),
+                        }
+                    }
                 }
+                Err(_) => *unreadable = unreadable.saturating_add(1),
             }
         } else if metadata.is_file() || metadata.file_type().is_symlink() {
             *bytes = bytes.saturating_add(metadata.len());
             *files = files.saturating_add(1);
         }
     }
-    let mut bytes = 0;
-    let mut files = 0;
-    walk(path, &mut bytes, &mut files);
-    (bytes, files)
+    let (mut bytes, mut files, mut unreadable) = (0, 0, 0);
+    walk(path, &mut bytes, &mut files, &mut unreadable);
+    (bytes, files, unreadable)
 }
 
 fn log_measured_size(
@@ -1386,8 +1615,8 @@ fn log_final_measured_totals(
     log: &mut LogFile,
     started: std::time::Instant,
 ) {
-    let (data_bytes, data_files) = measured_tree(&options.data);
-    let (tools_bytes, tools_files) = measured_tree(&options.home.join("tools"));
+    let (data_bytes, data_files, data_unreadable) = measured_tree(&options.data);
+    let (tools_bytes, tools_files, tools_unreadable) = measured_tree(&options.home.join("tools"));
     log_measured_size(
         tx,
         log,
@@ -1401,6 +1630,9 @@ fn log_final_measured_totals(
             "tools_files": tools_files,
             "combined_bytes": data_bytes.saturating_add(tools_bytes),
             "combined_files": data_files.saturating_add(tools_files),
+            "data_unreadable": data_unreadable,
+            "tools_unreadable": tools_unreadable,
+            "undercount": data_unreadable > 0 || tools_unreadable > 0,
             "elapsed_seconds": started.elapsed().as_secs_f64(),
         }),
     );
@@ -1510,6 +1742,9 @@ fn run_import_inner(
             "files_after": tools_after.1,
             "bytes_delta": tools_after.0 as i128 - tools_before.0 as i128,
             "files_delta": tools_after.1 as i128 - tools_before.1 as i128,
+            "unreadable_before": tools_before.2,
+            "unreadable_after": tools_after.2,
+            "undercount": tools_before.2 > 0 || tools_after.2 > 0,
             "seconds": bootstrap_started.elapsed().as_secs_f64(),
         }),
     );
@@ -1604,11 +1839,13 @@ fn mesh_depth_targets(options: &ImportOptions) -> Vec<(String, PathBuf)> {
         )
     };
     match &options.mode {
-        ImportMode::Full => crate::map_imports::options()
-            .into_iter()
-            .filter(|option| options.setup_maps.contains(&option.id))
-            .map(|option| profile(&option.id))
-            .collect(),
+        ImportMode::Full => crate::map_imports::options_for(
+            crate::game_profile::Game::from_id(options.game_id).unwrap_or_default(),
+        )
+        .into_iter()
+        .filter(|option| options.setup_maps.contains(&option.id))
+        .map(|option| profile(&option.id))
+        .collect(),
         ImportMode::Profile(request) => {
             if request.action == "delete"
                 || !matches!(request.part.as_str(), "mesh" | "all" | "mesh-depth")
@@ -1616,10 +1853,12 @@ fn mesh_depth_targets(options: &ImportOptions) -> Vec<(String, PathBuf)> {
                 return Vec::new();
             }
             if request.id == "all" {
-                crate::map_imports::options()
-                    .into_iter()
-                    .map(|option| profile(&option.id))
-                    .collect()
+                crate::map_imports::options_for(
+                    crate::game_profile::Game::from_id(options.game_id).unwrap_or_default(),
+                )
+                .into_iter()
+                .map(|option| profile(&option.id))
+                .collect()
             } else {
                 vec![profile(&request.id)]
             }
@@ -1682,6 +1921,13 @@ fn generate_mesh_depth(
     started: std::time::Instant,
     log: &mut LogFile,
 ) -> Result<(), String> {
+    // Global memory budget: concurrent lanes split the chosen Mesh
+    // Depth budget instead of each claiming it in full.
+    let mut generate = generate;
+    let lanes = active_jobs().max(1);
+    if lanes > 1 {
+        generate.memory_mb = (generate.memory_mb / lanes).max(128);
+    }
     let targets = mesh_depth_targets(options);
     if targets.is_empty() {
         return if explicit {
@@ -1694,7 +1940,7 @@ fn generate_mesh_depth(
     let mut failures = Vec::new();
     for (index, (id, root)) in targets.iter().enumerate() {
         if !explicit && mesh_depth_current(root, generate.resolution) {
-            let (bytes, files) = measured_tree(&root.join("mesh-depth"));
+            let (bytes, files, unreadable) = measured_tree(&root.join("mesh-depth"));
             log_measured_size(
                 tx,
                 log,
@@ -1707,6 +1953,8 @@ fn generate_mesh_depth(
                     "resolution": generate.resolution,
                     "bytes": bytes,
                     "files": files,
+                    "unreadable": unreadable,
+                    "undercount": unreadable > 0,
                     "seconds": 0.0,
                 }),
             );
@@ -1762,7 +2010,7 @@ fn generate_mesh_depth(
         match result {
             Ok(manifest) => {
                 update_profile_record(root, &manifest);
-                let (bytes, files) = measured_tree(&root.join("mesh-depth"));
+                let (bytes, files, unreadable) = measured_tree(&root.join("mesh-depth"));
                 log_measured_size(
                     tx,
                     log,
@@ -1775,6 +2023,8 @@ fn generate_mesh_depth(
                         "resolution": manifest.resolution,
                         "bytes": bytes,
                         "files": files,
+                        "unreadable": unreadable,
+                        "undercount": unreadable > 0,
                         "manifest_compressed_bytes": manifest.compressed_bytes,
                         "seconds": generation_started.elapsed().as_secs_f64(),
                     }),
@@ -1811,7 +2061,7 @@ fn generate_mesh_depth(
                         crate::format::elapsed_clock(started.elapsed())
                     ),
                 );
-                let (bytes, files) = measured_tree(&root.join("mesh-depth"));
+                let (bytes, files, unreadable) = measured_tree(&root.join("mesh-depth"));
                 log_measured_size(
                     tx,
                     log,
@@ -1824,6 +2074,8 @@ fn generate_mesh_depth(
                         "resolution": generate.resolution,
                         "bytes": bytes,
                         "files": files,
+                        "unreadable": unreadable,
+                        "undercount": unreadable > 0,
                         "seconds": generation_started.elapsed().as_secs_f64(),
                     }),
                 );
@@ -1961,7 +2213,7 @@ mod historical_log_tests {
         let state = home.join("state");
         std::fs::create_dir_all(&state).unwrap();
         for key in ["crafting", "event-entries", "base-planner"] {
-            crate::import_failures::mark(&state, key, "previous failure");
+            crate::import_failures::mark(&state, key, "previous failure").unwrap();
         }
         let log_path = home.join("import.log");
         std::fs::write(
@@ -1971,6 +2223,8 @@ mod historical_log_tests {
              [00:02:14] Failed Import: map:full-1m:mesh\n\
              [00:02:14] Failed Import: map:full-1m:textures\n\
              [00:02:21] Imported events\n\
+             [00:02:21] Imported event-entries\n\
+             [00:02:21] Imported audio\n\
              [00:03:39] Imported base-planner\n\
              [00:03:39] Failed Import: planning\n",
         )
@@ -1991,8 +2245,9 @@ mod historical_log_tests {
         update_import_failures(
             &state,
             &attempted,
-            &log_path,
+            &std::fs::read_to_string(&log_path).unwrap(),
             &Err("terrain failed".to_owned()),
+            false,
             false,
         );
         for key in ["crafting", "event-entries", "audio", "base-planner"] {
@@ -2021,7 +2276,7 @@ mod historical_log_tests {
         let home = temp_home("partial-textures");
         let state = home.join("state");
         std::fs::create_dir_all(&state).unwrap();
-        crate::import_failures::mark(&state, "map:full-1m:mesh", "previous");
+        crate::import_failures::mark(&state, "map:full-1m:mesh", "previous").unwrap();
         let log_path = home.join("import.log");
         std::fs::write(
             &log_path,
@@ -2037,8 +2292,9 @@ mod historical_log_tests {
         update_import_failures(
             &state,
             &attempted,
-            &log_path,
+            &std::fs::read_to_string(&log_path).unwrap(),
             &Err("sampling failed".to_owned()),
+            false,
             false,
         );
         assert!(!crate::import_failures::failed_in_state(
@@ -2049,6 +2305,81 @@ mod historical_log_tests {
             &state,
             "map:full-1m:textures"
         ));
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn overall_success_without_evidence_keeps_previous_failure() {
+        let home = temp_home("no-evidence");
+        let state = home.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        crate::import_failures::mark(&state, "crafting", "previous").unwrap();
+        crate::import_failures::mark(&state, "audio", "previous").unwrap();
+        // Job succeeded overall but only crafting emitted evidence;
+        // audio was skipped and must stay marked. The combined
+        // events line alone is not evidence for either suboption.
+        update_import_failures(
+            &state,
+            &["crafting".into(), "event-entries".into(), "audio".into()],
+            "[00:01:00] Imported crafting\n[00:01:01] Imported events\n",
+            &Ok(()),
+            false,
+            false,
+        );
+        assert!(!crate::import_failures::failed_in_state(&state, "crafting"));
+        assert!(crate::import_failures::failed_in_state(&state, "audio"));
+        // Events partial: entries published, audio failed. The
+        // generic events failure line must not mark entries.
+        update_import_failures(
+            &state,
+            &["events".into(), "event-entries".into(), "audio".into()],
+            "[00:02:00] Failed Import: events\n[00:02:00] Failed Import: audio\n[00:02:00] Imported event-entries\n",
+            &Err("audio failed".into()),
+            false,
+            false,
+        );
+        assert!(!crate::import_failures::failed_in_state(
+            &state,
+            "event-entries"
+        ));
+        assert!(crate::import_failures::failed_in_state(&state, "audio"));
+        assert!(crate::import_failures::failed_in_state(&state, "events"));
+        // Cancellation marks nothing new.
+        update_import_failures(
+            &state,
+            &["planning".into()],
+            "",
+            &Err("Import cancelled.".into()),
+            false,
+            true,
+        );
+        assert!(!crate::import_failures::failed_in_state(&state, "planning"));
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn history_pruning_keeps_newest_and_never_running() {
+        let home = temp_home("prune");
+        let dir = import_log_history_dir(&home);
+        std::fs::create_dir_all(&dir).unwrap();
+        for index in 0..(MAX_HISTORY_FILES + 3) {
+            std::fs::write(
+                dir.join(format!(
+                    "2026-01-01_00-00-{index:02}_subnautica_full_complete.log"
+                )),
+                "x",
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            dir.join("2026-01-02_00-00-00_subnautica_full_running.log"),
+            "x",
+        )
+        .unwrap();
+        let warnings = prune_import_log_history(&home);
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        let remaining = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(remaining, MAX_HISTORY_FILES + 1);
         let _ = std::fs::remove_dir_all(home);
     }
 

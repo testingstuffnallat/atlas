@@ -90,6 +90,9 @@ def terrain_worker_default(cpu_count=None):
     tools/extract_full_terrain.py; keep the two in step.
     """
     cpu = cpu_count if cpu_count is not None else (os.cpu_count() or 2)
+    budget = cache_key.cpu_budget()
+    if budget:
+        cpu = min(cpu, budget + 2)
     return min(8, max(1, cpu - 2))
 
 
@@ -320,7 +323,7 @@ def _validation_workers(workers=None):
     override = os.environ.get("ATLAS_VALIDATION_WORKERS", "")
     if override.isdigit():
         return min(16, max(1, int(override)))
-    return min(8, os.cpu_count() or 1)
+    return cache_key.capped_workers(min(8, os.cpu_count() or 1))
 
 
 def _tile_facts(source, compression, need_digest=False):
@@ -1154,12 +1157,29 @@ def validate_base_planner(data):
 
 
 def _entry_signature(path):
-    """Cheap identity for a data entry: relative paths with size and mtime."""
+    """Identity for a data entry: relative paths, size, mtime, sampled hash.
+
+    The sampled content hash catches a same-size rewrite inside the
+    filesystem's mtime granularity, which size/mtime alone served
+    from cache as if nothing had changed.
+    """
     if path.is_file():
         stat = path.stat()
-        return ((path.name, stat.st_size, stat.st_mtime_ns),)
+        return (
+            (
+                path.name,
+                stat.st_size,
+                stat.st_mtime_ns,
+                cache_key.sampled_digest(path, stat.st_size),
+            ),
+        )
     return tuple(
-        (item.relative_to(path).as_posix(), item.stat().st_size, item.stat().st_mtime_ns)
+        (
+            item.relative_to(path).as_posix(),
+            item.stat().st_size,
+            item.stat().st_mtime_ns,
+            cache_key.sampled_digest(item, item.stat().st_size),
+        )
         for item in sorted(path.rglob("*"))
         if item.is_file()
     )
@@ -3955,24 +3975,38 @@ class Importer:
             # and audio; the setup map covers one profile's mesh and
             # textures), and failure state is recorded per option.
             outcome = "Stopped"
-            emit(
-                event="import-option-result",
-                stage=key,
-                option=key,
-                status="failed",
-                message=f"Failed Import: {key}",
-                detail=str(error)[:4096],
-            )
-            for option in self._failed_options(key, error):
-                if option != key:
-                    emit(
-                        event="import-option-result",
-                        stage=key,
-                        option=option,
-                        status="failed",
-                        message=f"Failed Import: {option}",
-                        detail=str(error)[:4096],
-                    )
+            if not isinstance(error, ImportCancelled) and not self.user_cancelled():
+                emit(
+                    event="import-option-result",
+                    stage=key,
+                    option=key,
+                    status="failed",
+                    message=f"Failed Import: {key}",
+                    detail=str(error)[:4096],
+                )
+                for option in self._failed_options(key, error):
+                    if option != key:
+                        emit(
+                            event="import-option-result",
+                            stage=key,
+                            option=option,
+                            status="failed",
+                            message=f"Failed Import: {option}",
+                            detail=str(error)[:4096],
+                        )
+                # A partial publish already activated its successful
+                # subparts. Name them exactly, so failure state clears
+                # only those options (event entries published while
+                # audio failed must not stay marked, and vice versa).
+                if isinstance(error, PartialImport):
+                    for part in error.published:
+                        emit(
+                            event="import-option-result",
+                            stage=key,
+                            option=part,
+                            status="succeeded",
+                            message=f"Imported {part}",
+                        )
             raise
         finally:
             # Never let a scheduler callback leak into later work on a
@@ -3994,6 +4028,17 @@ class Importer:
                 status="succeeded",
                 message=f"Imported {key}",
             )
+            # The combined events section covers two setup options;
+            # name each one so clearing needs no group expansion.
+            if key == "events":
+                for option in ("event-entries", "audio"):
+                    emit(
+                        event="import-option-result",
+                        stage=key,
+                        option=option,
+                        status="succeeded",
+                        message=f"Imported {option}",
+                    )
         return result
 
     def _execute_addon(
@@ -4757,7 +4802,7 @@ class Importer:
             return
         errors = {}
         with concurrent.futures.ThreadPoolExecutor(
-            max_workers=min(4, len(validators))
+            max_workers=cache_key.capped_workers(min(4, len(validators)))
         ) as pool:
             futures = {
                 pool.submit(validate): name for name, validate in validators
@@ -5112,7 +5157,7 @@ class Importer:
         pending = list(nodes)
         running = {}
         with concurrent.futures.ThreadPoolExecutor(
-            max_workers=min(6, len(nodes))
+            max_workers=cache_key.capped_workers(min(6, len(nodes)))
         ) as pool:
             while pending or running:
                 for node in list(pending):

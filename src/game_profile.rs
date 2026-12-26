@@ -12,10 +12,9 @@ use std::sync::{
 pub use atlas_core::{Capabilities, Game};
 
 fn read(home: &std::path::Path) -> Game {
-    std::fs::read(home.join("active-game.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+    // Corrupt selection is backed up and reported, not silently
+    // reset to Subnautica and overwritten on the next switch.
+    crate::persistence::load_state(&home.join("active-game.json"), Game::default())
 }
 fn selection() -> &'static AtomicU8 {
     static GAME: OnceLock<AtomicU8> = OnceLock::new();

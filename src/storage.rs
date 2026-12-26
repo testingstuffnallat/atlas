@@ -7,8 +7,11 @@
 //! The only file kept outside the root is a tiny pointer naming it,
 //! stored in the OS config location (macOS `~/Library/Preferences`,
 //! Windows `%APPDATA%`, Linux `$XDG_CONFIG_HOME`): without it Atlas
-//! could not find the custom folder on the next launch. Existing
-//! files are never moved when the root changes.
+//! could not find the custom folder on the next launch. Choosing a
+//! folder never moves files from the previous root; the one
+//! exception is a legacy flat dataset already inside the chosen
+//! folder, which is reorganised into its subfolder inside that same
+//! folder (see migrate_flat_dataset).
 use eframe::egui;
 use std::{
     path::{Path, PathBuf},
@@ -34,26 +37,23 @@ fn set_config_error(message: String) {
 /// Where the root pointer lives. Deliberately outside the default
 /// data folder so a custom root means no writes there at all.
 pub fn pointer_path() -> PathBuf {
+    // Missing platform variables never fall back to temp: the
+    // pointer would be written where a later launch cannot find it.
+    // root_error() refuses startup in that state; this path is only
+    // for reporting.
     #[cfg(target_os = "windows")]
-    let base = std::env::var_os("APPDATA")
-        .or_else(|| std::env::var_os("LOCALAPPDATA"))
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    let base = crate::setup::env_path("APPDATA").or_else(|| crate::setup::env_path("LOCALAPPDATA"));
     #[cfg(target_os = "macos")]
-    let base = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Library/Preferences");
+    let base = crate::setup::env_path("HOME").map(|home| home.join("Library/Preferences"));
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir)
-                .join(".config")
-        });
-    base.join("Atlas/data-directory.json")
+    let base = crate::setup::env_path("XDG_CONFIG_HOME")
+        .or_else(|| crate::setup::env_path("HOME").map(|home| home.join(".config")));
+    base.unwrap_or_else(|| {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join("Atlas-unresolved")
+    })
+    .join("Atlas/data-directory.json")
 }
 
 fn read_config(path: &Path) -> Option<PathBuf> {
@@ -70,8 +70,13 @@ fn read_config(path: &Path) -> Option<PathBuf> {
             None
         }
         Err(error) => {
+            // Preserve the unreadable pointer beside the original
+            // before any later save can overwrite it.
+            let backup = crate::persistence::backup_unreadable(path)
+                .map(|backup| format!(" It was kept as {}.", backup.display()))
+                .unwrap_or_default();
             set_config_error(format!(
-                "Saved storage setting {} is unreadable ({error}); using the default data folder. Your imported data has not been deleted.",
+                "Saved storage setting {} is unreadable ({error}); using the default data folder. Your imported data has not been deleted.{backup}",
                 path.display()
             ));
             None
@@ -121,6 +126,19 @@ fn configured_root_at(pointer: &Path, default: &Path) -> PathBuf {
             set_config_error(error);
         }
         return root;
+    }
+    if legacy.len() > 1 {
+        // Two legacy per-game folders cannot both be the one root.
+        // Keep both datasets readable where they are, but say so
+        // loudly instead of silently breaking the single-root rule.
+        set_config_error(format!(
+            "Older Atlas versions stored each game's data in a different folder ({}). Both datasets stay where they are for now; choose one folder in Settings, Storage to make it the single Atlas folder for everything. Nothing has been moved or deleted.",
+            legacy
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
     }
     default.to_owned()
 }
@@ -397,7 +415,7 @@ impl Settings {
                 self.path = crate::setup::default_app_dir().display().to_string();
             }
         });
-        ui.label(egui::RichText::new("Everything Atlas writes goes in this folder: imported data for both games, settings, logs, tools and import work. Choose an empty folder or an existing Atlas folder. Existing files are not moved.").small().weak());
+        ui.label(egui::RichText::new("Everything Atlas writes goes in this folder: imported data for both games, settings, logs, tools and import work. Choose an empty folder or an existing Atlas folder. Files are not moved from the previous folder; a legacy dataset already inside the chosen folder is reorganised into its subfolder there.").small().weak());
         if busy {
             ui.label(
                 egui::RichText::new(

@@ -745,8 +745,16 @@ def read_save(folder, data_dir=None):
         result["radiation"]["position"] = hazards.get("radiation", {}).get(
             "center_xyz", result["radiation"]["position"]
         )
+    # Partial means anything the reader could not prove: skipped or
+    # unresolved records, any recorded warning, missing CellsCache
+    # batch columns, or base plans that could not be decoded.  A
+    # clean-looking count must not hide those gaps.
     coverage["partial"] = bool(
-        coverage["skipped_records"] or coverage["unresolved_positions"]
+        coverage["skipped_records"]
+        or coverage["unresolved_positions"]
+        or coverage["warnings"]
+        or coverage.get("cells_cache_missing_batch_columns")
+        or not result.get("base_plans_available", True)
     )
     if coverage["partial"]:
         for marker in result["map_objects"]:

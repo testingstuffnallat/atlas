@@ -11,7 +11,10 @@ remembering to bump a constant.
 Identities are relative (file names and paths below a known root), never
 absolute paths, so moving an install or a tool directory does not
 invalidate anything.  Large game inputs are identified by
-name/size/mtime; code, catalogs and helper binaries are content-hashed.
+name/size/mtime plus a sampled content hash (head, middle and tail
+blocks; whole file when small), so a same-size rewrite inside the
+filesystem's mtime granularity still invalidates.  Code, catalogs and
+helper binaries are fully content-hashed.
 Digests are memoised per process by stat identity, because several
 stages fingerprint the same AssetStudio directory.
 """
@@ -70,19 +73,59 @@ def file_digest(path, use_memo=True):
     return value
 
 
-def stat_identity(path, label=None):
-    """Relative identity of one input: label, size and mtime.
+_SAMPLE_BYTES = 64 * 1024
+_FULL_HASH_LIMIT = 1024 * 1024
 
-    Used for large game files where content hashing every import would
-    cost more than the cache saves.  A missing input is an explicit
-    marker, so it appearing later changes the fingerprint.
+
+def sampled_digest(path, size=None):
+    """Content identity stronger than name/size/mtime, bounded reads.
+
+    Small files hash whole.  Large files hash the size plus head,
+    middle and tail blocks: a same-size, same-mtime rewrite of a game
+    bundle changes at least one sampled block unless it was crafted
+    to avoid all three, which no game update does.  Returns None when
+    the file cannot be read, so unreadable inputs never share an
+    identity with readable ones.
+    """
+    path = Path(path)
+    try:
+        if size is None:
+            size = path.stat().st_size
+        digest = hashlib.sha256()
+        digest.update(str(size).encode())
+        with path.open("rb") as stream:
+            if size <= _FULL_HASH_LIMIT:
+                for block in iter(lambda: stream.read(_SAMPLE_BYTES), b""):
+                    digest.update(block)
+            else:
+                for offset in (0, size // 2 - _SAMPLE_BYTES // 2, size - _SAMPLE_BYTES):
+                    stream.seek(offset)
+                    digest.update(stream.read(_SAMPLE_BYTES))
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
+def stat_identity(path, label=None):
+    """Relative identity of one input: label, size, mtime, sampled hash.
+
+    Used for large game files where hashing every byte every import
+    would cost more than the cache saves; the sampled hash still
+    catches same-size rewrites that size/mtime alone would miss.  A
+    missing input is an explicit marker, so it appearing later
+    changes the fingerprint.
     """
     path = Path(path)
     try:
         stat = path.stat()
     except OSError:
-        return [label or path.name, None, None]
-    return [label or path.name, stat.st_size, stat.st_mtime_ns]
+        return [label or path.name, None, None, None]
+    return [
+        label or path.name,
+        stat.st_size,
+        stat.st_mtime_ns,
+        sampled_digest(path, stat.st_size),
+    ]
 
 
 def tree_stat_identity(root, include=None):
@@ -93,7 +136,7 @@ def tree_stat_identity(root, include=None):
     """
     root = Path(root)
     if not root.is_dir():
-        return [[root.name, None, None]]
+        return [[root.name, None, None, None]]
     result = []
     for path in sorted(root.rglob("*")):
         if not path.is_file() or path.is_symlink():
@@ -103,6 +146,25 @@ def tree_stat_identity(root, include=None):
             continue
         result.append(stat_identity(path, relative))
     return result
+
+
+def cpu_budget(default=None):
+    """Worker cap from the runner's global budget, if set.
+
+    Two game lanes import concurrently; each job's pools cap at
+    ATLAS_IMPORT_CPU_BUDGET (cores split across lanes) instead of
+    every pool claiming os.cpu_count().  Unset/invalid keeps the
+    caller's own default.
+    """
+    raw = os.environ.get("ATLAS_IMPORT_CPU_BUDGET", "")
+    if raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    return default
+
+
+def capped_workers(wanted):
+    budget = cpu_budget()
+    return max(1, min(wanted, budget)) if budget else wanted
 
 
 def payload_digest(payload):
@@ -322,7 +384,7 @@ def managed_identity(managed):
     """
     managed = Path(managed)
     if not managed.is_dir():
-        return [[managed.name, None, None]]
+        return [[managed.name, None, None, None]]
     return [
         stat_identity(path, path.name)
         for path in sorted(managed.glob("*.dll"))

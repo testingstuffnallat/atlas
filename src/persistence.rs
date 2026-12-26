@@ -6,7 +6,7 @@ use std::{
 };
 static ERRORS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static NOTICES: Mutex<Vec<String>> = Mutex::new(Vec::new());
-fn notice(message: String) {
+pub fn notice(message: String) {
     eprintln!("{message}");
     NOTICES.lock().unwrap().push(message);
 }
@@ -19,7 +19,7 @@ pub fn take_notices() -> Vec<String> {
 /// Move a state file that could not be loaded aside, untouched, so the
 /// defaults that replace it in memory can never overwrite the only copy.
 /// The backup sits beside the original as `<name>.corrupt-<unix time>`.
-fn backup_unreadable(path: &Path) -> Result<PathBuf, String> {
+pub fn backup_unreadable(path: &Path) -> Result<PathBuf, String> {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -52,6 +52,10 @@ fn backup_unreadable(path: &Path) -> Result<PathBuf, String> {
 /// `take_notices`/`report_errors`, instead of being silently replaced
 /// with defaults and then overwritten on exit.
 pub fn load_state<T: serde::de::DeserializeOwned>(path: &Path, fallback: T) -> T {
+    if std::fs::metadata(path).is_ok_and(|meta| meta.len() > 64 * 1024 * 1024) {
+        report_unreadable(path, "file is unexpectedly large");
+        return fallback;
+    }
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return fallback,

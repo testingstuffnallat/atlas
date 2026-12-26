@@ -67,8 +67,8 @@ pub fn affects_map(key: &str) -> bool {
             "mesh3d" | "terrain-colours" | "aurora-models" | "base-models" | "object-models"
         ) && catalog().iter().any(|p| p.key == key && p.group == "Map")
 }
-fn owned(key: &str) -> Vec<String> {
-    parts()
+fn owned_for(game: atlas_core::Game, key: &str) -> Vec<String> {
+    parts_for(game)
         .iter()
         .filter(|p| key == "all" || p.key == key || p.group.to_lowercase() == key)
         .flat_map(|p| p.files.clone())
@@ -94,6 +94,7 @@ fn size(path: &Path) -> (u64, u64) {
 /// One immutable filesystem summary. Shared directories are counted once, then
 /// reused for section totals and every subsequent UI frame.
 struct Snapshot {
+    game: atlas_core::Game,
     root: PathBuf,
     sizes: BTreeMap<String, (u64, u64)>,
     present: BTreeSet<String>,
@@ -101,8 +102,8 @@ struct Snapshot {
     invalid_events: bool,
 }
 impl Snapshot {
-    fn read(root: &Path) -> Self {
-        let catalog = parts();
+    fn read(game: atlas_core::Game, root: &Path) -> Self {
+        let catalog = parts_for(game);
         let paths: BTreeSet<_> = catalog
             .iter()
             .flat_map(|p| p.files.iter().chain(&p.requires))
@@ -161,6 +162,7 @@ impl Snapshot {
         let invalid_events =
             present.contains("events.json") && crate::events::load_document(root).is_err();
         Self {
+            game,
             root: root.to_path_buf(),
             sizes,
             present,
@@ -169,7 +171,7 @@ impl Snapshot {
         }
     }
     fn status(&self, key: &str) -> (u64, u64) {
-        owned(key)
+        owned_for(self.game, key)
             .iter()
             .filter_map(|p| self.sizes.get(p))
             .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
@@ -201,10 +203,12 @@ impl Manager {
         self.status_dirty = true;
         self.status_failed = false;
     }
-    fn refresh_status(&mut self, ctx: &egui::Context, root: &Path) {
+    fn refresh_status(&mut self, ctx: &egui::Context, game: atlas_core::Game, root: &Path) {
         if let Some(result) = crate::worker::poll(&mut self.status_receiver) {
             match result {
-                Ok(snapshot) if snapshot.root == root => self.snapshot = Some(snapshot),
+                Ok(snapshot) if snapshot.root == root && snapshot.game == game => {
+                    self.snapshot = Some(snapshot)
+                }
                 Ok(_) => {}
                 Err(error) => {
                     self.message = Some(error.into());
@@ -213,22 +217,26 @@ impl Manager {
             }
         }
         let needs_read = !self.status_failed
-            && (self.status_dirty || self.snapshot.as_ref().is_none_or(|s| s.root != root));
+            && (self.status_dirty
+                || self
+                    .snapshot
+                    .as_ref()
+                    .is_none_or(|s| s.root != root || s.game != game));
         if needs_read && self.status_receiver.is_none() {
             self.status_dirty = false;
             let root = root.to_path_buf();
             self.status_receiver = Some(crate::worker::spawn(ctx.clone(), move || {
-                Snapshot::read(&root)
+                Snapshot::read(game, &root)
             }));
         }
         if self.status_receiver.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
-    fn cached_status(&self, root: &Path, key: &str) -> (u64, u64) {
+    fn cached_status(&self, game: atlas_core::Game, root: &Path, key: &str) -> (u64, u64) {
         self.snapshot
             .as_ref()
-            .filter(|s| s.root == root)
+            .filter(|s| s.root == root && s.game == game)
             .map(|s| s.status(key))
             .unwrap_or_default()
     }
@@ -247,19 +255,26 @@ impl Manager {
         });
         Some(result)
     }
-    pub fn delete(&mut self, root: PathBuf, key: String) {
+    pub fn delete(&mut self, game: atlas_core::Game, root: PathBuf, key: String) {
         let (tx, rx) = mpsc::channel();
         self.worker_key = key.clone();
         self.worker = Some(rx);
         self.message = Some("Deleting imported data…".into());
         thread::spawn(move || {
             let mut command = crate::process::command(crate::setup::local_python());
+            // Same pinned root environment as imports: the delete
+            // helper must not write caches/temp outside the Atlas
+            // root, and it runs for this job's game, not whichever
+            // game happens to be active when it finishes.
+            crate::setup::pin_root_env(&mut command, &crate::setup::app_dir(), game.id());
             command
                 .arg(crate::setup::resources().join("importer/manage_data.py"))
                 .arg("--data")
                 .arg(&root)
                 .arg("--delete")
-                .arg(&key);
+                .arg(&key)
+                .arg("--atlas-root")
+                .arg(crate::setup::app_dir());
             let state_root = root;
             let result = crate::process::output_capped(
                 &mut command,
@@ -275,7 +290,42 @@ impl Manager {
                 }
             });
             if result.is_ok() {
-                crate::import_failures::clear_for_data(&state_root, &key);
+                // Deleting a group clears its member options, and
+                // deleting a part clears composites it feeds, so a
+                // stale Failed Import cannot outlive the data.
+                let mut keys = vec![key.clone()];
+                for part in parts_for(game) {
+                    if part.group.to_lowercase() == key {
+                        keys.push(part.key.clone());
+                    }
+                }
+                for feature in [
+                    "encyclopedia",
+                    "crafting",
+                    "base-planner",
+                    "planning",
+                    "field-guide",
+                    "events",
+                    "audio",
+                    "aurora-models",
+                    "base-models",
+                    "object-models",
+                    "map",
+                    "map-textures",
+                ] {
+                    if crate::import_failures::gate_keys(feature).contains(&key.as_str()) {
+                        keys.push(feature.to_owned());
+                    }
+                }
+                if key == "all" {
+                    keys = crate::import_failures::failures_for_data(&state_root)
+                        .into_keys()
+                        .collect();
+                }
+                let state_dir = crate::import_failures::state_dir_for_data(&state_root);
+                if let Err(error) = crate::import_failures::clear(&state_dir, keys) {
+                    crate::persistence::notice(error);
+                }
             }
             let _ = tx.send((key, result));
         });
@@ -283,20 +333,55 @@ impl Manager {
     fn row(
         &mut self,
         ui: &mut egui::Ui,
+        game: atlas_core::Game,
         root: &Path,
         key: &str,
         label: &str,
         requires: &[String],
     ) -> Option<Action> {
-        let snapshot = self.snapshot.as_ref().filter(|s| s.root == root);
-        let (count, bytes) = self.cached_status(root, key);
+        let snapshot = self
+            .snapshot
+            .as_ref()
+            .filter(|s| s.root == root && s.game == game);
+        let (count, bytes) = self.cached_status(game, root, key);
         let mut action = None;
         let failures = crate::import_failures::failures_for_data(root);
+        // A row is Failed Import when its own key, any catalog part
+        // in its group, or any option key feeding its feature last
+        // failed. Group keys are lowercase group names ("base
+        // planning"), which never equal option keys ("base-planner"),
+        // so the mapping must be explicit.
+        let feature_keys: &[&str] = match key {
+            "encyclopedia" => crate::import_failures::gate_keys("encyclopedia"),
+            "crafting" => crate::import_failures::gate_keys("crafting"),
+            "events" => crate::import_failures::gate_keys("events"),
+            "audio" => crate::import_failures::gate_keys("audio"),
+            "base planning" => crate::import_failures::gate_keys("base-planner"),
+            "planning" => &["planning", "fragment-models", "field-guide"],
+            "map" => &[
+                "map",
+                "map-mesh",
+                "map-textures",
+                "world",
+                "terrain",
+                "mesh3d",
+                "terrain-colours",
+                "item-data",
+                "sites",
+                "world_features",
+                "aurora-models",
+                "base-models",
+                "object-models",
+            ],
+            _ => &[],
+        };
         let failed = (snapshot.is_some_and(|s| s.invalid_events)
             && matches!(key, "all" | "events" | "event-entries"))
             || failures.contains_key(key)
+            || feature_keys.iter().any(|k| failures.contains_key(*k))
             || (key == "all" && !failures.is_empty())
-            || parts()
+            || (key == "map" && failures.keys().any(|k| k.starts_with("map:")))
+            || parts_for(game)
                 .iter()
                 .any(|part| part.group.to_lowercase() == key && failures.contains_key(&part.key));
         let status = if failed {
@@ -308,9 +393,11 @@ impl Manager {
         } else {
             format!(
                 "{}{}, {}",
-                if owned(key).iter().any(|n| !n.ends_with("icons.json")
-                    && !n.ends_with("event-audio.json")
-                    && snapshot.is_some_and(|s| !s.present.contains(n)))
+                if owned_for(game, key)
+                    .iter()
+                    .any(|n| !n.ends_with("icons.json")
+                        && !n.ends_with("event-audio.json")
+                        && snapshot.is_some_and(|s| !s.present.contains(n)))
                 {
                     "Partial, "
                 } else {
@@ -442,11 +529,12 @@ impl Manager {
     pub fn ui(
         &mut self,
         ctx: &egui::Context,
+        game: atlas_core::Game,
         root: &Path,
         restart: bool,
         mesh_depth_enabled: bool,
     ) -> Option<Action> {
-        self.refresh_status(ctx, root);
+        self.refresh_status(ctx, game, root);
         let mut action = None;
         egui::CentralPanel::default().show(ctx, |ui| {
             crate::ui_polish::page_header(ui, "Import Data");
@@ -490,7 +578,7 @@ impl Manager {
             let mut sections_open = None;
             crate::ui_polish::expand_collapse_all(ui, &mut sections_open);
             crate::ui_polish::central_scroll(ui, "import-data-scroll", |ui| {
-                if let Some(a) = self.row(ui, root, "all", "All Import Data", &[]) {
+                if let Some(a) = self.row(ui, game, root, "all", "All Import Data", &[]) {
                     action = Some(a)
                 }
                 // Display names match the tabs; internal group names
@@ -512,12 +600,12 @@ impl Manager {
                         sections_open,
                         |ui| {
                             let key = group.to_lowercase();
-                            if let Some(a) = self.row(ui, root, &key, "Entire Section", &[]) {
+                            if let Some(a) = self.row(ui, game, root, &key, "Entire Section", &[]) {
                                 action = Some(a)
                             }
-                            for part in parts().into_iter().filter(|p| p.group == group) {
+                            for part in parts_for(game).into_iter().filter(|p| p.group == group) {
                                 if let Some(a) =
-                                    self.row(ui, root, &part.key, &part.label, &part.requires)
+                                    self.row(ui, game, root, &part.key, &part.label, &part.requires)
                                 {
                                     action = Some(a)
                                 }
@@ -534,6 +622,7 @@ impl Manager {
                             |ui| {
                                 if let Some(request) = crate::map_imports::panel(
                                     ui,
+                                    game,
                                     root,
                                     self.is_busy(),
                                     mesh_depth_enabled,
@@ -556,7 +645,7 @@ impl Manager {
                     ui.label(format!(
                         "Delete {} ({})?",
                         crate::identifiers::id_label(&label, &key),
-                        amount(self.cached_status(root, &key).1)
+                        amount(self.cached_status(game, root, &key).1)
                     ));
                     ui.label("Saved plans, markers and checklists are kept.");
                     if affects_map(&key) {
@@ -612,30 +701,39 @@ mod tests {
         std::fs::write(root.join("recipes.json"), b"[]").unwrap();
         let ctx = egui::Context::default();
         let mut manager = Manager {
-            snapshot: Some(Snapshot::read(&root)),
+            snapshot: Some(Snapshot::read(atlas_core::Game::Subnautica, &root)),
             ..Default::default()
         };
-        assert_eq!(manager.cached_status(&root, "recipes"), (1, 2));
+        assert_eq!(
+            manager.cached_status(atlas_core::Game::Subnautica, &root, "recipes"),
+            (1, 2)
+        );
         std::fs::remove_file(root.join("recipes.json")).unwrap();
         for _ in 0..5 {
             let _ = ctx.run(Default::default(), |ctx| {
-                manager.ui(ctx, &root, false, false);
+                manager.ui(ctx, atlas_core::Game::Subnautica, &root, false, false);
             });
         }
-        assert_eq!(manager.cached_status(&root, "recipes"), (1, 2));
+        assert_eq!(
+            manager.cached_status(atlas_core::Game::Subnautica, &root, "recipes"),
+            (1, 2)
+        );
         assert!(
             manager.status_receiver.is_none(),
             "Redraw must not rescan files"
         );
         manager.invalidate();
-        manager.refresh_status(&ctx, &root);
+        manager.refresh_status(&ctx, atlas_core::Game::Subnautica, &root);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while manager.status_receiver.is_some() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(5));
-            manager.refresh_status(&ctx, &root);
+            manager.refresh_status(&ctx, atlas_core::Game::Subnautica, &root);
         }
         assert!(manager.status_receiver.is_none());
-        assert_eq!(manager.cached_status(&root, "recipes"), (0, 0));
+        assert_eq!(
+            manager.cached_status(atlas_core::Game::Subnautica, &root, "recipes"),
+            (0, 0)
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
@@ -644,7 +742,7 @@ mod tests {
         let root =
             PathBuf::from(std::env::var_os("ATLAS_MANAGER_DATA").expect("Set ATLAS_MANAGER_DATA"));
         let start = std::time::Instant::now();
-        let snapshot = Snapshot::read(&root);
+        let snapshot = Snapshot::read(atlas_core::Game::Subnautica, &root);
         eprintln!("One-time background inventory: {:?}", start.elapsed());
         let mut manager = Manager {
             snapshot: Some(snapshot),
@@ -661,7 +759,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    manager.ui(ctx, &root, false, false);
+                    manager.ui(ctx, atlas_core::Game::Subnautica, &root, false, false);
                 },
             )
         };
@@ -692,7 +790,11 @@ mod tests {
                 ..Default::default()
             },
             |ctx| {
-                assert!(manager.ui(ctx, &root, false, false).is_none());
+                assert!(
+                    manager
+                        .ui(ctx, atlas_core::Game::Subnautica, &root, false, false)
+                        .is_none()
+                );
             },
         );
         // Only the primary (Map) group is open by default; the other
@@ -711,10 +813,10 @@ mod tests {
         );
         manager.confirm = Some(("recipes".into(), "Recipes".into()));
         let _ = ctx.run(Default::default(), |ctx| {
-            manager.ui(ctx, &root, false, false);
+            manager.ui(ctx, atlas_core::Game::Subnautica, &root, false, false);
         });
         let output = ctx.run(Default::default(), |ctx| {
-            manager.ui(ctx, &root, false, false);
+            manager.ui(ctx, atlas_core::Game::Subnautica, &root, false, false);
         });
         assert!(
             output
@@ -735,7 +837,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("recipes.json"), b"[]").unwrap();
         let mut manager = Manager {
-            snapshot: Some(Snapshot::read(&root)),
+            snapshot: Some(Snapshot::read(atlas_core::Game::Subnautica, &root)),
             ..Default::default()
         };
         let ctx = egui::Context::default();
@@ -750,7 +852,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    manager.ui(ctx, &root, false, false);
+                    manager.ui(ctx, atlas_core::Game::Subnautica, &root, false, false);
                 },
             ));
         }

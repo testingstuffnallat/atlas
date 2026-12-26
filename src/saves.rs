@@ -29,7 +29,11 @@ impl Saves {
     fn read(&mut self, ctx: &egui::Context) {
         let folder = self.folder.trim().to_owned();
         self.error = None;
-        let data_root = crate::storage::data_dir();
+        // Capture game and roots at read start: switching game
+        // mid-read must not retag or re-root this snapshot.
+        let game = crate::game_profile::active();
+        let data_root = crate::storage::data_dir_for(game);
+        let root = crate::setup::app_dir();
         self.receiver = Some(crate::worker::spawn(ctx.clone(), move || {
             let script = format!(
                 "{}\n{}",
@@ -39,6 +43,7 @@ impl Saves {
 
             (|| -> Result<Value, String> {
                 let mut command = crate::process::command(crate::setup::local_python());
+                crate::setup::pin_root_env(&mut command, &root, game.id());
                 command.args([
                     "-",
                     "--save",
@@ -57,8 +62,13 @@ impl Saves {
                 )
                 .map_err(|e| format!("Cannot run the save reader: {e}"))?;
                 if output.status.success() {
-                    serde_json::from_slice(&output.stdout)
-                        .map_err(|e| format!("Invalid snapshot: {e}"))
+                    let mut value: Value = serde_json::from_slice(&output.stdout)
+                        .map_err(|e| format!("Invalid snapshot: {e}"))?;
+                    let object = value
+                        .as_object_mut()
+                        .ok_or_else(|| "Invalid snapshot: not an object".to_owned())?;
+                    object.insert("game_id".into(), Value::String(game.id().into()));
+                    Ok(value)
                 } else {
                     Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
                 }
@@ -79,6 +89,14 @@ impl Saves {
                 Err(error) => self.error = Some(error),
             }
         }
+    }
+    /// Snapshot only when it belongs to the active game. Untagged
+    /// legacy snapshots are not applied either: their game is
+    /// unknown, so applying them after a switch could cross games.
+    pub fn snapshot_for_active(&self) -> Option<Arc<Value>> {
+        self.snapshot
+            .clone()
+            .filter(|save| snapshot_game(save) == Some(crate::game_profile::active()))
     }
     /// Refresh the active snapshot, even if the path field contains an unsubmitted edit.
     pub fn refresh(&mut self, ctx: &egui::Context) {
@@ -109,7 +127,7 @@ impl Saves {
                 .to_string_lossy();
             ui.label(egui::RichText::new(format!("Save: {name}")).small())
                 .on_hover_text(folder);
-            if save["coverage"]["partial"].as_bool() == Some(true) {
+            if coverage_partial(save) {
                 ui.colored_label(crate::ui_polish::GOLD(), "Partial read").on_hover_text("Some records or positions could not be read. Open Save details for counts.");
             }
             if self.error.is_some() {
@@ -186,6 +204,15 @@ impl Saves {
                 return;
             };
             ui.label(save["folder"].as_str().unwrap_or_default());
+            if let Some(game) = snapshot_game(save) {
+                ui.weak(format!("Read for {}", game.label()));
+                if game != crate::game_profile::active() {
+                    ui.colored_label(
+                        crate::ui_polish::GOLD(),
+                        "This save was read for the other game and is not applied to this game's tabs. Switch game or load a save for this game.",
+                    );
+                }
+            }
             if let Some(age) = self.loaded.and_then(|t| t.elapsed().ok()) {
                 ui.weak(format!(
                     "Save loaded {} ago",
@@ -365,6 +392,31 @@ fn cells_cache_coverage_note(coverage: &Value) -> Option<String> {
     ))
 }
 
+/// Game this snapshot was read for, if tagged.
+pub fn snapshot_game(save: &Value) -> Option<crate::game_profile::Game> {
+    save["game_id"]
+        .as_str()
+        .and_then(|id| crate::game_profile::Game::from_id(id).ok())
+}
+
+/// True when coverage is anything less than a complete read:
+/// partial flag, skipped/unresolved records, warnings, missing
+/// CellsCache columns, or unavailable base plans.
+pub fn coverage_partial(save: &Value) -> bool {
+    let coverage = &save["coverage"];
+    coverage["partial"].as_bool() == Some(true)
+        || coverage["skipped_records"].as_u64().unwrap_or_default() > 0
+        || coverage["unresolved_positions"]
+            .as_u64()
+            .unwrap_or_default()
+            > 0
+        || coverage["warnings"]
+            .as_array()
+            .is_some_and(|warnings| !warnings.is_empty())
+        || cells_cache_coverage_note(coverage).is_some()
+        || coverage["base_plans_available"].as_bool() == Some(false)
+}
+
 /// Coverage is part of the snapshot, rather than an assumption based on reader success.
 pub fn coverage_ui(ui: &mut egui::Ui, save: &Value) {
     let Some(coverage) = save.get("coverage") else {
@@ -375,7 +427,7 @@ pub fn coverage_ui(ui: &mut egui::Ui, save: &Value) {
     let unresolved = coverage["unresolved_positions"]
         .as_u64()
         .unwrap_or_default();
-    if skipped > 0 || unresolved > 0 {
+    if coverage_partial(save) {
         ui.colored_label(
             crate::ui_polish::GOLD(),
             format!(

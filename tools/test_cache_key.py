@@ -96,8 +96,20 @@ class CacheKeyTests(unittest.TestCase):
             self.assertNotIn(temp, str(identity))
             self.assertEqual(
                 cache_key.stat_identity(Path(temp) / "gone.bin"),
-                ["gone.bin", None, None],
+                ["gone.bin", None, None, None],
             )
+
+    def test_stat_identity_catches_same_size_same_mtime_rewrite(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "resources.assets"
+            path.write_bytes(b"a" * 4096)
+            before = cache_key.stat_identity(path)
+            stat = path.stat()
+            path.write_bytes(b"b" * 4096)
+            os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            after = cache_key.stat_identity(path)
+            self.assertEqual(before[:3], after[:3], "size/mtime unchanged")
+            self.assertNotEqual(before, after, "sampled hash must differ")
 
     def test_dotnet_identity_records_runtime_versions_not_path(self):
         with tempfile.TemporaryDirectory() as temp:

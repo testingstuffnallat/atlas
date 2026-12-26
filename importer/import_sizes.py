@@ -75,8 +75,19 @@ def _allocated(stat):
 
 
 def _measure_path(path):
-    """Logical bytes, allocated bytes, files and symlinks below a path."""
-    result = {"bytes": 0, "allocated_bytes": 0, "files": 0, "symlinks": 0}
+    """Logical bytes, allocated bytes, files and symlinks below a path.
+
+    Anything that cannot be stat'ed or listed is counted in
+    ``unreadable`` and flags the row as an undercount instead of
+    silently presenting a smaller total as exact.
+    """
+    result = {
+        "bytes": 0,
+        "allocated_bytes": 0,
+        "files": 0,
+        "symlinks": 0,
+        "unreadable": 0,
+    }
     allocated_known = True
     stack = [Path(path)]
     while stack:
@@ -84,6 +95,7 @@ def _measure_path(path):
         try:
             stat = current.lstat()
         except OSError:
+            result["unreadable"] += 1
             continue
         if current.is_symlink():
             result["symlinks"] += 1
@@ -99,6 +111,7 @@ def _measure_path(path):
                 with os.scandir(current) as entries:
                     stack.extend(Path(entry.path) for entry in entries)
             except OSError:
+                result["unreadable"] += 1
                 continue
             continue
         if current.is_file():
@@ -116,7 +129,13 @@ def _measure_path(path):
 
 def measure_entries(root, entries):
     root = Path(root)
-    total = {"bytes": 0, "allocated_bytes": 0, "files": 0, "symlinks": 0}
+    total = {
+        "bytes": 0,
+        "allocated_bytes": 0,
+        "files": 0,
+        "symlinks": 0,
+        "unreadable": 0,
+    }
     allocated_known = True
     missing = []
     for entry in entries:
@@ -128,6 +147,7 @@ def measure_entries(root, entries):
         total["bytes"] += measured["bytes"]
         total["files"] += measured["files"]
         total["symlinks"] += measured["symlinks"]
+        total["unreadable"] += measured.get("unreadable", 0)
         if measured["allocated_bytes"] is None:
             allocated_known = False
         else:
@@ -136,6 +156,7 @@ def measure_entries(root, entries):
         total["allocated_bytes"] = None
     total["entries"] = list(entries)
     total["missing_entries"] = missing
+    total["undercount"] = total["unreadable"] > 0
     return total
 
 
@@ -149,14 +170,22 @@ def measure_tree(root, exclude_top=()):
             "symlinks": 0,
             "entries": [],
             "missing_entries": [],
+            "unreadable": 0,
+            "undercount": False,
         }
     entries = []
+    unreadable_root = 0
     try:
         with os.scandir(root) as children:
             entries = [entry.name for entry in children if entry.name not in exclude_top]
     except OSError:
         entries = []
-    return measure_entries(root, sorted(entries))
+        unreadable_root = 1
+    measured = measure_entries(root, sorted(entries))
+    if unreadable_root:
+        measured["unreadable"] += unreadable_root
+        measured["undercount"] = True
+    return measured
 
 
 def _row(kind, key, label, measured, seconds=None, selected=None, notes=None):
@@ -168,6 +197,8 @@ def _row(kind, key, label, measured, seconds=None, selected=None, notes=None):
         "allocated_bytes": measured["allocated_bytes"],
         "files": measured["files"],
         "symlinks": measured["symlinks"],
+        "unreadable": measured.get("unreadable", 0),
+        "undercount": bool(measured.get("undercount")),
         "seconds": None if seconds is None else round(float(seconds), 3),
         "entries": measured.get("entries", []),
         "missing_entries": measured.get("missing_entries", []),
@@ -214,6 +245,7 @@ def _map_rows(output, selected_maps, selected_textures, durations):
         texture_entries = []
         depth_entries = []
         other_entries = []
+        listing_unreadable = False
         try:
             with os.scandir(folder) as children:
                 for child in children:
@@ -228,8 +260,11 @@ def _map_rows(output, selected_maps, selected_textures, durations):
                     else:
                         other_entries.append(child.name)
         except OSError:
-            pass
+            listing_unreadable = True
         mesh = measure_entries(folder, sorted(mesh_entries + other_entries))
+        if listing_unreadable:
+            mesh["unreadable"] += 1
+            mesh["undercount"] = True
         textures = measure_entries(folder, sorted(texture_entries))
         depth = measure_entries(folder, sorted(depth_entries))
         total = measure_tree(folder, exclude_top=("profile.json",))
@@ -340,6 +375,8 @@ def build_report(
         "symlinks": 0,
         "entries": [],
         "missing_entries": ["map-imports"],
+        "unreadable": 0,
+        "undercount": False,
     }
     catalog_entries = []
     for part in parts:
@@ -354,6 +391,8 @@ def build_report(
         "symlinks": max(0, core["symlinks"] - catalog["symlinks"]),
         "entries": [],
         "missing_entries": [],
+        "unreadable": core.get("unreadable", 0) + catalog.get("unreadable", 0),
+        "undercount": bool(core.get("undercount") or catalog.get("undercount")),
     }
     selected_option_bytes = sum(
         row["bytes"] for row in option_rows if row.get("selected")
@@ -389,6 +428,7 @@ def build_report(
             "Bytes are logical published file bytes; allocated_bytes is filesystem block allocation where reported.",
             "Option rows measure their owned published entries. Shared core data is reported separately.",
             "Map profiles can duplicate core terrain files, so option, core and map rows do not sum to the dataset total.",
+            "Rows with undercount=true could not read every published file; their bytes and files are lower bounds.",
             "Hardlinked files are counted in each row that owns them; allocated bytes can therefore double-count shared inodes across rows.",
             "Seconds are stage durations from this import; parallel stages overlap and do not sum to total_seconds.",
         ],
@@ -454,6 +494,14 @@ def summary_lines(report):
             f"{row['total']['files']:,} files, {seconds}"
         )
     totals = report["totals"]
+    if any(
+        row.get("undercount")
+        for row in [*report["options"], *report["sections"]]
+    ) or totals["dataset"].get("undercount"):
+        lines.append(
+            "Warning: some published files could not be read while measuring; "
+            "rows flagged undercount in the JSON table are lower bounds, not exact totals."
+        )
     lines.extend(
         [
             "Totals:",

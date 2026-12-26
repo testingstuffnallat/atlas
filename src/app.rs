@@ -36,6 +36,27 @@ fn primary_tabs(
     .filter(move |(screen, _)| *screen != AppScreen::Map3d || map_3d && game.capabilities().map_3d)
 }
 
+/// Failed Import gate for a whole section. Returns Some(true) when
+/// the section failed and the user clicked Import, Some(false) when
+/// it failed (gate shown, section not presented as available), and
+/// None when it may open normally.
+fn failed_section_gate(ctx: &egui::Context, feature: &str, title: &str) -> Option<bool> {
+    let data = storage::data_dir();
+    if !crate::import_failures::any_failed_for_data(
+        &data,
+        crate::import_failures::gate_keys(feature),
+    ) {
+        return None;
+    }
+    let mut import = false;
+    egui::CentralPanel::default().show(ctx, |ui| {
+        ui.heading(format!("{title} — Failed Import"));
+        ui.label("The last import of this section did not finish, so any older or partial data is not shown as available. Import it again to use this section.");
+        import = ui.button("Import").clicked();
+    });
+    Some(import)
+}
+
 /// Preferences schema this build writes. Files without the key are the
 /// original flat layout (version 0) and migrate by stamping the version
 /// on the next save; every key keeps its meaning, so nothing is lost.
@@ -586,16 +607,16 @@ impl DistributionApp {
                     .map_err(|e| e.to_string())
                     .and_then(|m| game_profile::validate_manifest(&m, game_profile::active()))
             });
-        let profile_error = manifest
-            .as_ref()
-            .and_then(|result| result.as_ref().err().cloned());
-        let data_ready =
-            data.join("manifest.json").is_file() && data.join("metadata.json").is_file();
-        let mut initial_error = profile_error.clone();
-        if data_ready && manifest.is_none() {
-            initial_error.get_or_insert_with(|| "Manifest is missing or too large".into());
-        }
-        let error = initial_error;
+        // Readiness is explicit: missing dataset = first import,
+        // corrupt/wrong-game/missing-metadata = setup/repair, valid
+        // dataset with failed sections = open with section gating.
+        let readiness = setup::dataset_readiness(&data, game_profile::active());
+        let data_ready = readiness == setup::DatasetReadiness::Ready;
+        let profile_error = match &readiness {
+            setup::DatasetReadiness::Repair(message) => Some(message.clone()),
+            _ => None,
+        };
+        let error = profile_error.clone();
         let (mut atlas, mut error) = if data_ready && !background_map_load {
             match manifest
                 .clone()
@@ -647,7 +668,7 @@ impl DistributionApp {
         // dataset. The tab underneath is the map, so Back from
         // setup and a completed first import both land there.
         let debug = debug::Options::load(&setup::app_dir());
-        let show_setup_screen = debug.show_setup_screen || !data.join("manifest.json").is_file();
+        let show_setup_screen = debug.show_setup_screen || !data_ready;
         let map_expected =
             atlas.is_some() || background_map_load && data_ready && profile_error.is_none();
         let initial_screen = if !show_setup_screen
@@ -1219,7 +1240,7 @@ impl DistributionApp {
             ui.spacing_mut().item_spacing = crate::ui_polish::MAP_TOOLBAR_SPACING;
             ui.add_space(crate::ui_polish::SPACE_XS);
             *selected = Some(self.profile_toolbar_contents(ui));
-            if self.saves.snapshot.is_some() {
+            if self.saves.snapshot_for_active().is_some() {
                 ui.separator();
                 *manage_save = self.saves.map_toolbar_contents(ui);
             }
@@ -2286,7 +2307,7 @@ impl eframe::App for DistributionApp {
                                 &value,
                                 ctx,
                                 self.atlas.as_ref(),
-                                self.saves.snapshot.as_deref(),
+                                self.saves.snapshot_for_active().as_deref(),
                             );
                         }
                     }
@@ -2329,29 +2350,16 @@ impl eframe::App for DistributionApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         self.saves.poll();
-        self.encyclopedia.save = self.saves.snapshot.clone();
+        self.encyclopedia.save = self.saves.snapshot_for_active();
         if let Some(atlas) = &mut self.atlas {
-            atlas.set_save(self.saves.snapshot.clone());
+            atlas.set_save(self.saves.snapshot_for_active());
         }
-        self.events.save = self.saves.snapshot.clone();
-        self.crafting.snapshot = self.saves.snapshot.clone();
+        self.events.save = self.saves.snapshot_for_active();
+        self.crafting.snapshot = self.saves.snapshot_for_active();
         if self.screen == AppScreen::Map3d && !self.unfinished.map_3d {
             self.screen = AppScreen::Map;
         }
         self.tabs(ctx, frame.gl().map(|gl| gl.as_ref()));
-        if let Some(error) = self.profile_error.clone() {
-            if self.screen == AppScreen::Settings {
-                self.settings(ctx);
-            } else {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    crate::ui_polish::error_label(ui, error);
-                    if ui.button("Choose another data folder").clicked() {
-                        self.screen = AppScreen::Settings;
-                    }
-                });
-            }
-            return;
-        }
         if let Some((key, Ok(()))) = self.data_manager.poll() {
             self.changed_data(ctx, data_manager::affects_map(&key));
         }
@@ -2383,11 +2391,41 @@ impl eframe::App for DistributionApp {
         if let Some(atlas) = &mut self.atlas {
             atlas.map_render_debug = self.debug.map_render;
             self.display.apply(&mut atlas.names);
-            atlas.set_save(self.saves.snapshot.clone());
+            atlas.set_save(self.saves.snapshot_for_active());
             atlas.update_floating_island_bounds();
             atlas.update_floating_island_depth(ctx);
             atlas.object_renders_enabled =
                 self.unfinished.object_renders && game_profile::capabilities().object_renders;
+            // Failed model/texture imports must not present stale
+            // overlays as available: force those layers off until a
+            // later import succeeds (Data Manager shows Failed
+            // Import with an Import button for each).
+            {
+                let data = storage::data_dir();
+                let failed = |feature: &str| {
+                    crate::import_failures::any_failed_for_data(
+                        &data,
+                        crate::import_failures::gate_keys(feature),
+                    )
+                };
+                if failed("aurora-models") {
+                    atlas.aurora_texture = false;
+                }
+                if failed("base-models") {
+                    atlas.alien_bases = false;
+                    atlas.degasi_bases = false;
+                    atlas.alien_base_textures = false;
+                }
+                if failed("object-models") {
+                    atlas.render_wrecks = false;
+                    atlas.render_lifepods = false;
+                    atlas.render_props = false;
+                    atlas.object_textures = false;
+                }
+                if failed("map-textures") {
+                    atlas.terrain_colours = false;
+                }
+            }
             atlas.alien_arches_enabled = self.unfinished.alien_arches;
             atlas.mesh_depth_enabled = self.unfinished.mesh_depth;
             atlas.refresh_mesh_depth();
@@ -2413,7 +2451,11 @@ impl eframe::App for DistributionApp {
         }
         match self.screen {
             AppScreen::BasePlanning => {
-                if self.base_planner.ui(ctx, frame) {
+                if let Some(import) = failed_section_gate(ctx, "base-planner", "Base Planning") {
+                    if import {
+                        self.open_setup_screen(setup::Setup::section_import("base-planner".into()));
+                    }
+                } else if self.base_planner.ui(ctx, frame) {
                     self.open_setup_screen(setup::Setup::section_import("base-planner".into()));
                 }
             }
@@ -2444,6 +2486,7 @@ impl eframe::App for DistributionApp {
             AppScreen::ImportData => {
                 if let Some(action) = self.data_manager.ui(
                     ctx,
+                    game_profile::active(),
                     &storage::data_dir(),
                     self.map_restart,
                     self.unfinished.mesh_depth,
@@ -2466,14 +2509,24 @@ impl eframe::App for DistributionApp {
                         }
                         data_manager::Action::Delete(key) => {
                             self.events.stop_audio();
-                            self.data_manager.delete(storage::data_dir(), key);
+                            self.data_manager.delete(
+                                game_profile::active(),
+                                storage::data_dir(),
+                                key,
+                            );
                         }
                     }
                 }
             }
 
             AppScreen::Map => {
-                if let Some(atlas) = &mut self.atlas {
+                if self.selected_map_profile == "legacy"
+                    && let Some(import) = failed_section_gate(ctx, "map", "Map")
+                {
+                    if import {
+                        self.open_setup_screen(setup::Setup::section_import("map".into()));
+                    }
+                } else if let Some(atlas) = &mut self.atlas {
                     atlas.marker_scale = self.marker_scale;
                     atlas.interface_maps(ctx, None, Some((&mut self.map3d, frame)));
                 } else {
@@ -2503,7 +2556,11 @@ impl eframe::App for DistributionApp {
                 }
             }
             AppScreen::Encyclopedia => {
-                if self.encyclopedia.ui_with_frame(
+                if let Some(import) = failed_section_gate(ctx, "encyclopedia", "Encyclopedia") {
+                    if import {
+                        self.open_setup_screen(setup::Setup::encyclopedia_import());
+                    }
+                } else if self.encyclopedia.ui_with_frame(
                     ctx,
                     frame,
                     self.debug.encyclopedia_curve_previews,
@@ -2514,7 +2571,22 @@ impl eframe::App for DistributionApp {
             }
             AppScreen::PlanningTools => {
                 self.companion.sidebar(ctx);
-                if !matches!(
+                let gate = match self.companion.view {
+                    companion::View::Food | companion::View::Garden => {
+                        failed_section_gate(ctx, "field-guide", "Field Guide")
+                            .map(|import| (import, "field-guide"))
+                    }
+                    companion::View::Blueprints | companion::View::Fuel => {
+                        failed_section_gate(ctx, "planning", "Planning")
+                            .map(|import| (import, "planning"))
+                    }
+                    _ => None,
+                };
+                if let Some((import, key)) = gate {
+                    if import {
+                        self.open_setup_screen(setup::Setup::section_import(key.into()));
+                    }
+                } else if !matches!(
                     self.companion.view,
                     companion::View::Blueprints | companion::View::Fuel
                 ) {
@@ -2529,7 +2601,7 @@ impl eframe::App for DistributionApp {
                     if let Some(action) = self.companion.ui(
                         ctx,
                         &storage::data_dir(),
-                        self.saves.snapshot.as_deref(),
+                        self.saves.snapshot_for_active().as_deref(),
                         self.atlas.as_mut(),
                         share,
                     ) {
@@ -2541,7 +2613,7 @@ impl eframe::App for DistributionApp {
                     if let Some(action) = self.planning_tools.ui(
                         ctx,
                         &storage::data_dir(),
-                        self.saves.snapshot.as_deref(),
+                        self.saves.snapshot_for_active().as_deref(),
                         base_load,
                         if self.companion.view == companion::View::Fuel {
                             planning::ToolPage::Fuel
@@ -2615,12 +2687,22 @@ impl eframe::App for DistributionApp {
                 }
             }
             AppScreen::Crafting => {
-                if self.crafting.ui(ctx, self.debug.show_only_unused_enabled) {
+                if let Some(import) = failed_section_gate(ctx, "crafting", "Crafting") {
+                    if import {
+                        self.open_setup_screen(setup::Setup::crafting_import());
+                    }
+                } else if self.crafting.ui(ctx, self.debug.show_only_unused_enabled) {
                     self.open_setup_screen(setup::Setup::crafting_import());
                 }
             }
             AppScreen::Events => {
-                if self.events.ui(ctx, self.debug.show_only_unused_enabled) {
+                if let Some(import) = failed_section_gate(ctx, "events", "Events")
+                    .or_else(|| failed_section_gate(ctx, "audio", "Event Audio"))
+                {
+                    if import {
+                        self.open_setup_screen(setup::Setup::events_import());
+                    }
+                } else if self.events.ui(ctx, self.debug.show_only_unused_enabled) {
                     self.open_setup_screen(setup::Setup::events_import());
                 }
             }

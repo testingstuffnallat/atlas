@@ -85,11 +85,14 @@ pub fn option_estimate(bytes: f64, seconds: f64) -> String {
 /// logged stage-time range is paired with the section storage
 /// centre from `section`, widened by the same range factors.
 pub fn section_estimate(key: &str, below_zero: bool) -> String {
-    format!(
-        "{}, {}",
-        section_time_range(key),
-        size_range(section(key, below_zero).0)
-    )
+    match section_known(key, below_zero) {
+        Some((bytes, _)) => format!(
+            "{}, {}",
+            section_time_range(key, below_zero),
+            size_range(bytes)
+        ),
+        None => "Unknown".into(),
+    }
 }
 
 /// Total beside the import button: "3.5-4.7GB, 5-10min".
@@ -210,9 +213,23 @@ pub fn mesh_depth(resolution: usize) -> (f64, f64) {
 /// audio rendering itself is small (244 events) and its sourcing
 /// exports are now name-filtered, hence minutes, not the old 10.
 pub fn section(key: &str, below_zero: bool) -> (f64, f64) {
+    section_known(key, below_zero).unwrap_or((0., 0.))
+}
+
+/// One addon section's cold-cache estimate, or `None` when no
+/// measured or defensibly inferred centre exists. Unknown sections
+/// must read as unknown, not as an invented centre: the previous
+/// name-based guesses (any key containing "model"/"texture"/"icon",
+/// else 25 MB) presented fabricated numbers as estimates.
+///
+/// Composite keys derive from their parts where that is honest:
+/// recipes/icons are bounded by the measured crafting total, the
+/// encyclopedia subparts by the measured encyclopedia total, and
+/// group keys sum/max their members. Below Zero fragment/Aurora/
+/// base/object model sizes were not measured, so those retain
+/// Subnautica centres as inferred (see `section_inferred`).
+pub fn section_known(key: &str, below_zero: bool) -> Option<(f64, f64)> {
     // Storage centres are measured 2026-12-24 section sizes in MiB.
-    // Below Zero fragment/Aurora/base/object model sizes were not
-    // measured, so those retain Subnautica centres as inferred.
     let (mb, seconds) = match (key, below_zero) {
         ("audio" | "event-audio", false) => (905.2, 60.),
         ("audio" | "event-audio", true) => (2723.8, 120.),
@@ -225,20 +242,50 @@ pub fn section(key: &str, below_zero: bool) -> (f64, f64) {
         ("base-planner", true) => (513.3, 300.),
         ("crafting", false) => (5.6, 20.),
         ("crafting", true) => (7.7, 20.),
-        ("event-entries" | "events", false) => (0.57, 20.),
-        ("event-entries" | "events", true) => (1.46, 20.),
+        ("event-entries", false) => (0.57, 20.),
+        ("event-entries", true) => (1.46, 20.),
+        // Events total includes audio: entries plus the audio stage.
+        ("events", _) => {
+            let entries = section_known("event-entries", below_zero)?;
+            let audio = section_known("audio", below_zero)?;
+            return Some((entries.0 + audio.0, entries.1 + audio.1));
+        }
         ("planning", false) => (0.13, 120.),
         ("planning", true) => (0.17, 120.),
         ("fragment-models", _) => (96.4, 180.),
         ("field-guide", false) => (0.33, 120.),
         ("field-guide", true) => (0.43, 120.),
-        ("terrain" | "mesh3d" | "map" | "all", _) => (2437., 210.),
-        (key, _) if key.contains("model") => (600., 300.),
-        (key, _) if key.contains("texture") => (400., 240.),
-        (key, _) if key.contains("icon") || key.contains("image") => (100., 90.),
-        _ => (25., 45.),
+        // Subparts bounded by their measured composite totals. The
+        // split itself was not measured, so these are inferred
+        // upper bounds, not centres (see section_inferred).
+        ("recipes" | "icons", _) => return section_known("crafting", below_zero),
+        (
+            "encyclopedia-entries" | "encyclopedia-images" | "encyclopedia-details",
+            _,
+        ) => return section_known("encyclopedia", below_zero),
+        // Group keys from the data catalog: size sums, time is the
+        // slowest member because group members import in parallel
+        // dependency groups, not serially.
+        ("base planning", _) => return section_known("base-planner", below_zero),
+        _ => return None,
     };
-    (mb * 1_048_576., seconds)
+    Some((mb * 1_048_576., seconds))
+}
+
+/// Whether a section estimate is inferred rather than measured for
+/// this game, so the UI can label it instead of presenting it with
+/// the same confidence as a measured centre.
+pub fn section_inferred(key: &str, below_zero: bool) -> bool {
+    match key {
+        // Below Zero model sections retain Subnautica centres.
+        "fragment-models" | "aurora-models" | "base-models" | "object-models" => {
+            below_zero
+        }
+        // Subpart splits bounded by composite totals.
+        "recipes" | "icons" | "encyclopedia-entries" | "encyclopedia-images"
+        | "encyclopedia-details" => true,
+        _ => false,
+    }
 }
 
 /// Explicit cold-cache stage-time range for one Other Data section.
@@ -246,19 +293,27 @@ pub fn section(key: &str, below_zero: bool) -> (f64, f64) {
 /// The four default-off model sections were not present in those
 /// default-import logs, so their ranges stay broad and inferred from
 /// their export volume rather than presented as measured.
-pub fn section_time_range(key: &str) -> &'static str {
-    match key {
-        "encyclopedia" => "1-4min",
-        "crafting" => "1min",
-        "base-planner" => "2-5min",
-        "planning" | "field-guide" => "1-4min",
-        "event-entries" | "events" => "1min",
-        "audio" | "event-audio" => "1-2min",
-        "fragment-models" => "2-6min",
-        "aurora-models" => "1-3min",
-        "base-models" => "3-10min",
-        "object-models" => "4-15min",
-        _ => "1-2min",
+pub fn section_time_range(key: &str, below_zero: bool) -> &'static str {
+    // Game-aware: Below Zero encyclopedia/base-planner/audio centres
+    // are larger, so their ranges widen instead of reusing the
+    // Subnautica logged ranges.
+    match (key, below_zero) {
+        ("encyclopedia", false) => "1-4min",
+        ("encyclopedia", true) => "2-6min",
+        ("crafting", _) => "1min",
+        ("base-planner", false) => "2-5min",
+        ("base-planner", true) => "3-8min",
+        ("planning" | "field-guide", _) => "1-4min",
+        ("event-entries", _) => "1min",
+        ("events", false) => "1-2min",
+        ("events", true) => "2-4min",
+        ("audio" | "event-audio", false) => "1-2min",
+        ("audio" | "event-audio", true) => "2-4min",
+        ("fragment-models", _) => "2-6min",
+        ("aurora-models", _) => "1-3min",
+        ("base-models", _) => "3-10min",
+        ("object-models", _) => "4-15min",
+        _ => "Unknown",
     }
 }
 
@@ -445,8 +500,10 @@ mod tests {
     #[test]
     fn checkbox_time_ranges_are_coarse_and_labelled() {
         assert_eq!(time_range(20.), "1min");
-        assert_eq!(section_time_range("encyclopedia"), "1-4min");
-        assert_eq!(section_time_range("object-models"), "4-15min");
+        assert_eq!(section_time_range("encyclopedia", false), "1-4min");
+        assert_eq!(section_time_range("encyclopedia", true), "2-6min");
+        assert_eq!(section_time_range("audio", true), "2-4min");
+        assert_eq!(section_time_range("object-models", false), "4-15min");
         assert_eq!(size_range(150. * 1_048_576.), "128-172MB");
         let option = option_estimate(section("encyclopedia", false).0, 180.);
         assert_eq!(option, "2-5min, 73-99MB");
@@ -457,6 +514,30 @@ mod tests {
             range(3. * 1_073_741_824., 720.),
         ] {
             assert!(!text.contains(['~', '<', '+']), "{text}");
+        }
+    }
+
+    #[test]
+    fn unknown_sections_are_unknown_not_invented() {
+        for key in ["world", "terrain", "mesh3d", "item-data", "sites", "lifepod", "aurora", "sea-treader", "vehicle-bay", "some-model-thing", "all", "map"] {
+            assert_eq!(section_known(key, false), None, "{key}");
+            assert_eq!(section_estimate(key, false), "Unknown", "{key}");
+        }
+        assert!(section_inferred("recipes", false));
+        assert!(section_inferred("base-models", true));
+        assert!(!section_inferred("base-models", false));
+        assert!(!section_inferred("encyclopedia", true));
+    }
+
+    #[test]
+    fn events_total_includes_audio() {
+        for below_zero in [false, true] {
+            let events = section_known("events", below_zero).unwrap();
+            let entries = section_known("event-entries", below_zero).unwrap();
+            let audio = section_known("audio", below_zero).unwrap();
+            assert_eq!(events.0, entries.0 + audio.0);
+            assert_eq!(events.1, entries.1 + audio.1);
+            assert!(events.0 > audio.0 && events.1 > audio.1);
         }
     }
 

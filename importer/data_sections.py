@@ -205,6 +205,10 @@ def _parallel(items, work, progress=None, workers=None):
     if not items:
         return []
     workers = workers or min(8, max(2, os.cpu_count() or 2))
+    # Global budget across concurrent game lanes (runner-set).
+    budget = os.environ.get("ATLAS_IMPORT_CPU_BUDGET", "")
+    if budget.isdigit() and int(budget) > 0:
+        workers = max(1, min(workers, int(budget)))
     if len(items) == 1 or workers == 1:
         results = []
         for index, item in enumerate(items, 1):

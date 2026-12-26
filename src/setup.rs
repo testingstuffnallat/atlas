@@ -2,6 +2,10 @@
 #[path = "setup_runner.rs"]
 mod runner;
 use eframe::egui;
+/// Pin a child process's home/config/temp/cache locations inside
+/// the Atlas root (see runner::root_env). Save reading and data
+/// deletion use the same environment as imports.
+pub(crate) use runner::root_env as pin_root_env;
 #[cfg(all(test, unix))]
 use runner::run_command;
 use runner::{
@@ -22,28 +26,73 @@ use std::{
 
 // Application identity is independent of the supported game.
 
+/// Absolute, non-empty environment path, or None. Empty and
+/// relative values are treated as unset: XDG relative paths are
+/// invalid by spec, and a relative HOME/APPDATA would make the
+/// Atlas root depend on the launch directory.
+pub(crate) fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+/// Why the Atlas root cannot be resolved safely, if it cannot.
+/// Missing HOME/APPDATA never falls back to the system temp folder:
+/// imported data in temp would vanish and look deleted. `main`
+/// refuses to start with this error instead.
+pub fn root_error() -> Option<String> {
+    for name in ["ATLAS_HOME", "ATLAS_DISTRIBUTION_HOME"] {
+        if let Some(value) = std::env::var_os(name)
+            && !value.is_empty()
+        {
+            return if PathBuf::from(&value).is_absolute() {
+                None
+            } else {
+                Some(format!(
+                    "{name} is set to a relative path ({}). Set it to an absolute folder, or unset it to use the default Atlas folder.",
+                    PathBuf::from(value).display()
+                ))
+            };
+        }
+    }
+    #[cfg(target_os = "windows")]
+    let missing = env_path("LOCALAPPDATA").is_none() && env_path("APPDATA").is_none();
+    #[cfg(target_os = "macos")]
+    let missing = env_path("HOME").is_none();
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let missing = env_path("XDG_DATA_HOME").is_none() && env_path("HOME").is_none();
+    missing.then(|| {
+        #[cfg(target_os = "windows")]
+        let vars = "LOCALAPPDATA and APPDATA are";
+        #[cfg(target_os = "macos")]
+        let vars = "HOME is";
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let vars = "XDG_DATA_HOME and HOME are";
+        format!(
+            "{vars} not set to an absolute path, so Atlas cannot find its data folder. It will not use a temporary folder, where imported data would be lost. Set the variable, or set ATLAS_HOME to an absolute Atlas folder."
+        )
+    })
+}
+
 /// Platform default Atlas folder, before any custom data directory.
-/// On macOS this is `~/Library/Application Support/Atlas`.
+/// On macOS this is `~/Library/Application Support/Atlas`. When the
+/// platform variables are missing this returns a folder beside the
+/// working directory only so callers have a path to report;
+/// `root_error` makes `main` refuse to start, so nothing is written
+/// there or to temp.
 pub fn default_app_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("APPDATA"))
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    let base = env_path("LOCALAPPDATA").or_else(|| env_path("APPDATA"));
     #[cfg(target_os = "macos")]
-    let base = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Library/Application Support");
+    let base = env_path("HOME").map(|home| home.join("Library/Application Support"));
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir)
-                .join(".local/share")
-        });
+    let base = env_path("XDG_DATA_HOME")
+        .or_else(|| env_path("HOME").map(|home| home.join(".local/share")));
+    let base = base.unwrap_or_else(|| {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join("Atlas-unresolved")
+    });
     static HOME: OnceLock<PathBuf> = OnceLock::new();
     HOME.get_or_init(|| {
         #[cfg(not(test))]
@@ -60,11 +109,13 @@ pub fn default_app_dir() -> PathBuf {
 /// this root, so a custom directory receives all of them and nothing
 /// is written to the default folder. Frozen per process so changing
 /// the saved preference cannot redirect a running import or cache.
+/// An absolute ATLAS_HOME (or legacy ATLAS_DISTRIBUTION_HOME)
+/// overrides the saved pointer for this process; a relative one is
+/// a startup error (see root_error), never silently resolved
+/// against the launch directory.
 pub fn app_dir() -> PathBuf {
-    if let Some(path) =
-        std::env::var_os("ATLAS_HOME").or_else(|| std::env::var_os("ATLAS_DISTRIBUTION_HOME"))
-    {
-        return path.into();
+    if let Some(path) = env_path("ATLAS_HOME").or_else(|| env_path("ATLAS_DISTRIBUTION_HOME")) {
+        return path;
     }
     #[cfg(test)]
     return default_app_dir();
@@ -433,14 +484,17 @@ fn saved_selection(
     usize,
     usize,
 ) {
-    let valid: std::collections::BTreeSet<String> = crate::map_imports::options()
+    let valid: std::collections::BTreeSet<String> = crate::map_imports::options_for(profile)
         .into_iter()
         .map(|o| o.id)
         .collect();
-    let saved = std::fs::read(profile.state_at(&app_dir()).join("setup-selection.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
-    if let Some(saved) = saved {
+    // A corrupt selection is backed up and reported, never silently
+    // replaced with defaults that the next save would overwrite.
+    let saved: Option<serde_json::Value> = crate::persistence::load_state(
+        &profile.state_at(&app_dir()).join("setup-selection.json"),
+        None,
+    );
+    if let Some(saved) = saved.filter(|value| value.is_object()) {
         let pick = |key: &str| -> std::collections::BTreeSet<String> {
             saved[key]
                 .as_array()
@@ -531,6 +585,59 @@ fn map_checkbox_column(
     (changed, checkbox_rect)
 }
 
+/// Whether a dataset can open normally, needs first import, or
+/// needs repair. A valid manifest for this game plus metadata is
+/// ready even when individual sections failed: those sections gate
+/// themselves. Corrupt, oversized, wrong-game or unknown-game
+/// manifests and missing metadata are repair states, never a
+/// silently half-open dataset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DatasetReadiness {
+    Missing,
+    Ready,
+    Repair(String),
+}
+
+pub fn dataset_readiness(data: &Path, game: crate::game_profile::Game) -> DatasetReadiness {
+    let manifest_path = data.join("manifest.json");
+    let metadata = match std::fs::metadata(&manifest_path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return DatasetReadiness::Missing;
+        }
+        Err(error) => {
+            return DatasetReadiness::Repair(format!(
+                "Imported data manifest cannot be read ({error}). Import again to repair this dataset."
+            ));
+        }
+    };
+    if !metadata.is_file() || metadata.len() > 4 * 1024 * 1024 {
+        return DatasetReadiness::Repair(
+            "Imported data manifest is missing or too large. Import again to repair this dataset."
+                .into(),
+        );
+    }
+    let manifest = std::fs::read(&manifest_path)
+        .map_err(|error| format!("Imported data manifest cannot be read ({error})."))
+        .and_then(|bytes| {
+            serde_json::from_slice::<serde_json::Value>(&bytes)
+                .map_err(|error| format!("Imported data manifest is corrupt ({error})."))
+        })
+        .and_then(|value| crate::game_profile::validate_manifest(&value, game));
+    if let Err(error) = manifest {
+        return DatasetReadiness::Repair(format!(
+            "{error} Import again to repair this dataset, or choose the matching game or data folder. Nothing has been overwritten."
+        ));
+    }
+    if !data.join("metadata.json").is_file() {
+        return DatasetReadiness::Repair(
+            "Imported data is missing metadata.json, so the dataset is incomplete. Import again to repair it."
+                .into(),
+        );
+    }
+    DatasetReadiness::Ready
+}
+
 impl Setup {
     /// First-import setup for the active game: the full setup
     /// screen form, as opposed to the Import Data tab, which only
@@ -545,37 +652,38 @@ impl Setup {
         let selection = saved_selection(profile);
         Self {
             profile,
-            game: std::fs::read(profile.state_at(&app_dir()).join("import-path.json"))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<String>(&bytes).ok())
-                .or_else(|| {
-                    std::fs::read(crate::storage::data_dir_for(profile).join("manifest.json"))
-                        .ok()
-                        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                        .and_then(|value| {
-                            value
-                                .get("source_game")
-                                .and_then(|p| p.as_str())
-                                .map(str::to_owned)
+            game: crate::persistence::load_state::<Option<String>>(
+                &profile.state_at(&app_dir()).join("import-path.json"),
+                None,
+            )
+            .or_else(|| {
+                std::fs::read(crate::storage::data_dir_for(profile).join("manifest.json"))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                    .and_then(|value| {
+                        value
+                            .get("source_game")
+                            .and_then(|p| p.as_str())
+                            .map(str::to_owned)
+                    })
+            })
+            .unwrap_or_else(|| {
+                if cfg!(target_os = "macos") {
+                    profile
+                        .capabilities()
+                        .mac_steam_app
+                        .and_then(|relative| {
+                            std::env::var_os("HOME")
+                                .map(PathBuf::from)
+                                .map(|home| home.join(relative))
                         })
-                })
-                .unwrap_or_else(|| {
-                    if cfg!(target_os = "macos") {
-                        profile
-                            .capabilities()
-                            .mac_steam_app
-                            .and_then(|relative| {
-                                std::env::var_os("HOME")
-                                    .map(PathBuf::from)
-                                    .map(|home| home.join(relative))
-                            })
-                            .filter(|p| p.is_dir())
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_default()
-                    } else {
-                        String::new()
-                    }
-                }),
+                        .filter(|p| p.is_dir())
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                }
+            }),
             mode: ImportMode::Full,
             python: python_default(&resources()),
             assetstudio: String::new(),
@@ -643,29 +751,49 @@ impl Setup {
         self.profile == crate::game_profile::Game::BelowZero
     }
     pub fn encyclopedia_import() -> Self {
-        let mut setup = Self::first_import(None);
+        Self::encyclopedia_import_for(crate::game_profile::active())
+    }
+    pub fn encyclopedia_import_for(profile: crate::game_profile::Game) -> Self {
+        let mut setup = Self::first_import_for(profile, None);
         setup.mode = ImportMode::Encyclopedia;
         setup
     }
     pub fn crafting_import() -> Self {
-        let mut setup = Self::first_import(None);
+        Self::crafting_import_for(crate::game_profile::active())
+    }
+    pub fn crafting_import_for(profile: crate::game_profile::Game) -> Self {
+        let mut setup = Self::first_import_for(profile, None);
         setup.mode = ImportMode::Crafting;
         setup
     }
     pub fn events_import() -> Self {
-        let mut setup = Self::first_import(None);
+        Self::events_import_for(crate::game_profile::active())
+    }
+    pub fn events_import_for(profile: crate::game_profile::Game) -> Self {
+        let mut setup = Self::first_import_for(profile, None);
         setup.mode = ImportMode::Events;
         setup
     }
     pub fn section_import(key: String) -> Self {
-        let mut setup = Self::first_import(None);
+        Self::section_import_for(crate::game_profile::active(), key)
+    }
+    /// Section import for one named game, independent of the active
+    /// game: background/Data Manager jobs carry their own game.
+    pub fn section_import_for(profile: crate::game_profile::Game, key: String) -> Self {
+        let mut setup = Self::first_import_for(profile, None);
         if key != "all" {
             setup.mode = ImportMode::Section(key);
         }
         setup
     }
     pub fn profile_import(request: crate::map_imports::Request) -> Self {
-        let mut setup = Self::first_import(None);
+        Self::profile_import_for(crate::game_profile::active(), request)
+    }
+    pub fn profile_import_for(
+        profile: crate::game_profile::Game,
+        request: crate::map_imports::Request,
+    ) -> Self {
+        let mut setup = Self::first_import_for(profile, None);
         setup.mode = ImportMode::Profile(request);
         setup
     }
@@ -782,7 +910,12 @@ impl Setup {
                     }
                 }
             }
-            ui.weak(crate::estimates::section_estimate(key, self.below_zero()));
+            let estimate = crate::estimates::section_estimate(key, self.below_zero());
+            if crate::estimates::section_inferred(key, self.below_zero()) {
+                ui.weak(format!("{estimate}, inferred"));
+            } else {
+                ui.weak(estimate);
+            }
             if crate::import_failures::failed_in_state(&self.state_dir(), key) {
                 ui.colored_label(crate::ui_polish::RED(), "Failed Import");
             }
@@ -926,7 +1059,7 @@ impl Setup {
                     log_file: self.log_file.clone(),
                 };
                 if import_queue()
-                    .send(QueuedImport {
+                    .try_send(QueuedImport {
                         options,
                         sender: self.sender.clone(),
                         context: ctx.clone(),
@@ -936,7 +1069,7 @@ impl Setup {
                 {
                     self.running = false;
                     self.queued = false;
-                    self.error = Some("Import queue is unavailable.".into());
+                    self.error = Some("Import queue is full or unavailable. Wait for queued imports to finish, then start this one again.".into());
                 }
             }
         }
@@ -1075,14 +1208,14 @@ impl Setup {
         if self.mesh_depth_explicit() {
             let count = match &self.mode {
                 ImportMode::Profile(request) if request.id == "all" => {
-                    crate::map_imports::options().len()
+                    crate::map_imports::options_for(self.profile).len()
                 }
                 _ => 1,
             };
             let (bytes, seconds) = crate::estimates::mesh_depth(self.mesh_depth_resolution);
             return (bytes * count as f64, seconds * count as f64);
         }
-        let options = crate::map_imports::options();
+        let options = crate::map_imports::options_for(self.profile);
         let mut result = (0., 0.);
         let mut add = |estimate: (f64, f64)| {
             result.0 += estimate.0;
@@ -1135,21 +1268,41 @@ impl Setup {
                     self.below_zero(),
                 ));
             }
-            ImportMode::Section(key) => add(crate::estimates::section(key, self.below_zero())),
+            ImportMode::Section(key) => {
+                if matches!(key.as_str(), "map" | "terrain" | "mesh3d" | "all") {
+                    // Legacy core map estimate derives from the
+                    // measured profile for the chosen source/detail,
+                    // not an invented section centre.
+                    let cell = 4096.0 / self.terrain_resolution as f64;
+                    add(crate::estimates::map(
+                        cell,
+                        self.terrain_full,
+                        key != "mesh3d",
+                        self.below_zero(),
+                    ));
+                } else if key == "terrain-colours" {
+                    let cell = 4096.0 / self.terrain_resolution as f64;
+                    let with =
+                        crate::estimates::map(cell, self.terrain_full, true, self.below_zero());
+                    let without =
+                        crate::estimates::map(cell, self.terrain_full, false, self.below_zero());
+                    add((with.0 - without.0, with.1 - without.1));
+                } else {
+                    add(crate::estimates::section(key, self.below_zero()));
+                }
+            }
             ImportMode::Encyclopedia => {
                 add(crate::estimates::section("encyclopedia", self.below_zero()))
             }
             ImportMode::Crafting => add(crate::estimates::section("crafting", self.below_zero())),
-            ImportMode::Events => add(crate::estimates::section(
-                "event-entries",
-                self.below_zero(),
-            )),
+            // Events total includes audio.
+            ImportMode::Events => add(crate::estimates::section("events", self.below_zero())),
         }
         if self.mesh_depth_snapshot().is_some() {
             let count = match &self.mode {
                 ImportMode::Full => self.setup_maps.len(),
                 ImportMode::Profile(request) if request.id == "all" => {
-                    crate::map_imports::options().len()
+                    crate::map_imports::options_for(self.profile).len()
                 }
                 _ => 1,
             };
@@ -1159,13 +1312,26 @@ impl Setup {
         }
         result
     }
+    /// Whether the total estimate has no measured/inferred centre
+    /// and must read as unknown instead of a fabricated range.
+    fn estimate_unknown(&self) -> bool {
+        match &self.mode {
+            ImportMode::Section(key) => {
+                !matches!(
+                    key.as_str(),
+                    "map" | "terrain" | "mesh3d" | "terrain-colours" | "all"
+                ) && crate::estimates::section_known(key, self.below_zero()).is_none()
+            }
+            _ => false,
+        }
+    }
     pub fn has_activity(&self) -> bool {
         self.running || !self.logs.is_empty() || self.error.is_some() || self.ready
     }
     fn job_title(&self) -> String {
         match &self.mode {
             ImportMode::Profile(request) => {
-                let name = crate::map_imports::options()
+                let name = crate::map_imports::options_for(self.profile)
                     .into_iter()
                     .find(|o| o.id == request.id)
                     .map(|o| o.label)
@@ -1559,7 +1725,7 @@ impl Setup {
                     if matches!(self.mode, ImportMode::Full) {
                         ui.separator(); ui.strong("Maps");
 let below_zero = self.below_zero();
-                        let all_estimates: Vec<_> = crate::map_imports::options()
+                        let all_estimates: Vec<_> = crate::map_imports::options_for(self.profile)
                             .into_iter()
                             .filter(|o| {
                                 o.source == "full"
@@ -1620,7 +1786,7 @@ let below_zero = self.below_zero();
                             if source == "mini2" && !self.profile.capabilities().scanner_terrain { continue; }
                             ui.add_space(crate::ui_polish::SPACE_XS);
                             ui.label(egui::RichText::new(heading).strong().size(ui.text_style_height(&egui::TextStyle::Body) + 3.));
-                            let map_options: Vec<_> = crate::map_imports::options()
+                            let map_options: Vec<_> = crate::map_imports::options_for(self.profile)
                                 .into_iter()
                                 .filter(|o| o.source == source)
                                 .collect();
@@ -1653,6 +1819,26 @@ let below_zero = self.below_zero();
                             {
                                 let display =
                                     crate::identifiers::id_label(&option.label, &option.id);
+                                // Failed map parts are labelled beside
+                                // their checkbox, like Other Data rows,
+                                // including textures-only failures.
+                                let mesh_estimate = if crate::import_failures::failed_in_state(
+                                    &self.state_dir(),
+                                    &format!("map:{}:mesh", option.id),
+                                ) {
+                                    format!("{mesh_estimate}, Failed Import")
+                                } else {
+                                    mesh_estimate.clone()
+                                };
+                                let texture_estimate =
+                                    if crate::import_failures::failed_in_state(
+                                        &self.state_dir(),
+                                        &format!("map:{}:textures", option.id),
+                                    ) {
+                                        format!("{texture_estimate}, Failed Import")
+                                    } else {
+                                        texture_estimate.clone()
+                                    };
                                 let mesh_before = self.setup_maps.contains(&option.id);
                                 let textures_before =
                                     self.setup_textures.contains(&option.id);
@@ -1672,7 +1858,7 @@ let below_zero = self.below_zero();
                                             mesh_width,
                                             &mut mesh,
                                             "Mesh",
-                                            mesh_estimate,
+                                            &mesh_estimate,
                                         )
                                         .0;
                                         changed |= map_checkbox_column(
@@ -1680,7 +1866,7 @@ let below_zero = self.below_zero();
                                             texture_width,
                                             &mut textures,
                                             "Textures",
-                                            texture_estimate,
+                                            &texture_estimate,
                                         )
                                         .0;
                                     });
@@ -1696,7 +1882,7 @@ let below_zero = self.below_zero();
                                         available,
                                         &mut mesh,
                                         "Mesh",
-                                        mesh_estimate,
+                                        &mesh_estimate,
                                     )
                                     .0;
                                     changed |= map_checkbox_column(
@@ -1704,7 +1890,7 @@ let below_zero = self.below_zero();
                                         available,
                                         &mut textures,
                                         "Textures",
-                                        texture_estimate,
+                                        &texture_estimate,
                                     )
                                     .0;
                                 }
@@ -1818,7 +2004,7 @@ let below_zero = self.below_zero();
                         _ => "Import Data",
                     };
                     if let ImportMode::Profile(request) = &self.mode {
-                        let label = crate::map_imports::options().into_iter().find(|o| o.id == request.id).map(|o| o.label).unwrap_or_else(|| "All Map Imports".into());
+                        let label = crate::map_imports::options_for(self.profile).into_iter().find(|o| o.id == request.id).map(|o| o.label).unwrap_or_else(|| "All Map Imports".into());
                         ui.label(format!(
                             "{}, {}, {}",
                             label,
@@ -1868,7 +2054,11 @@ let below_zero = self.below_zero();
                         };
                         start_clicked = start.clicked();
                         if !deleting {
-                            ui.weak(crate::estimates::total_estimate(bytes, seconds));
+                            if self.estimate_unknown() {
+                                ui.weak("Unknown size and time");
+                            } else {
+                                ui.weak(crate::estimates::total_estimate(bytes, seconds));
+                            }
                         }
                     });
                     if start_clicked { self.start(ctx); }
@@ -1886,6 +2076,39 @@ let below_zero = self.below_zero();
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dataset_readiness_states() {
+        let root = std::env::temp_dir().join(format!(
+            "atlas-readiness-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let game = crate::game_profile::Game::Subnautica;
+        assert_eq!(dataset_readiness(&root, game), DatasetReadiness::Missing);
+        std::fs::write(root.join("manifest.json"), "{corrupt").unwrap();
+        assert!(matches!(
+            dataset_readiness(&root, game),
+            DatasetReadiness::Repair(_)
+        ));
+        std::fs::write(root.join("manifest.json"), r#"{"game_id":"below-zero"}"#).unwrap();
+        assert!(matches!(
+            dataset_readiness(&root, game),
+            DatasetReadiness::Repair(_)
+        ));
+        std::fs::write(root.join("manifest.json"), r#"{"game_id":"subnautica"}"#).unwrap();
+        // Missing metadata is repair, not ready.
+        assert!(matches!(
+            dataset_readiness(&root, game),
+            DatasetReadiness::Repair(_)
+        ));
+        std::fs::write(root.join("metadata.json"), "{}").unwrap();
+        assert_eq!(dataset_readiness(&root, game), DatasetReadiness::Ready);
+        let _ = std::fs::remove_dir_all(root);
+    }
     #[test]
     fn map_checkbox_columns_align_across_varying_estimates() {
         let ctx = egui::Context::default();

@@ -44,19 +44,34 @@ pub struct Status {
     #[serde(default)]
     pub mesh_depth_resolution: usize,
 }
-pub fn options() -> Vec<OptionRecord> {
+fn catalogue() -> &'static [OptionRecord] {
     static OPTIONS: std::sync::OnceLock<Vec<OptionRecord>> = std::sync::OnceLock::new();
-    OPTIONS
-        .get_or_init(|| {
-            serde_json::from_str(include_str!("../distribution/map-import-options.json"))
-                .expect("Authored map options")
-        })
+    OPTIONS.get_or_init(|| {
+        serde_json::from_str(include_str!("../distribution/map-import-options.json"))
+            .expect("Authored map options")
+    })
+}
+
+/// Map options for one named game. Background jobs must use their
+/// own game's options, never the active game's: Below Zero has no
+/// Mini2 profiles, and a Subnautica job queued while Below Zero is
+/// active still imports Mini2.
+pub fn options_for(game: crate::game_profile::Game) -> Vec<OptionRecord> {
+    catalogue()
         .iter()
-        .filter(|o| crate::game_profile::capabilities().scanner_terrain || o.source == "full")
+        .filter(|o| game.capabilities().scanner_terrain || o.source == "full")
         .cloned()
         .collect()
 }
+
+pub fn options() -> Vec<OptionRecord> {
+    options_for(crate::game_profile::active())
+}
 pub fn statuses(root: &Path) -> Vec<Status> {
+    statuses_for(crate::game_profile::active(), root)
+}
+
+pub fn statuses_for(game: crate::game_profile::Game, root: &Path) -> Vec<Status> {
     let mut statuses = vec![Status {
         id: "legacy".into(),
         label: "Existing Map".into(),
@@ -65,7 +80,7 @@ pub fn statuses(root: &Path) -> Vec<Status> {
         textures_ready: root.join("terrain-colours/index.json").is_file(),
         ..Default::default()
     }];
-    for option in options() {
+    for option in options_for(game) {
         let mut status = std::fs::read(
             root.join("map-imports")
                 .join(&option.id)
@@ -95,15 +110,28 @@ pub fn statuses(root: &Path) -> Vec<Status> {
     statuses
 }
 pub fn available(root: &Path) -> Vec<Status> {
-    statuses(root)
+    available_for(crate::game_profile::active(), root)
+}
+
+pub fn available_for(game: crate::game_profile::Game, root: &Path) -> Vec<Status> {
+    statuses_for(game, root)
         .into_iter()
         .filter(|s| {
-            s.id == "legacy"
-                || (s.mesh_ready
-                    && !crate::import_failures::failed_for_data(
+            if s.id == "legacy" {
+                // Legacy core map is gated like a profile mesh: a
+                // failed core import must not present stale terrain
+                // as the available map.
+                return s.mesh_ready
+                    && !crate::import_failures::any_failed_for_data(
                         root,
-                        &format!("map:{}:mesh", s.id),
-                    ))
+                        crate::import_failures::gate_keys("map"),
+                    );
+            }
+            s.mesh_ready
+                && !crate::import_failures::failed_for_data(
+                    root,
+                    &format!("map:{}:mesh", s.id),
+                )
         })
         .collect()
 }
@@ -112,12 +140,20 @@ pub fn available(root: &Path) -> Vec<Status> {
 /// choice, so a stored legacy selection migrates to the default map
 /// import, or the first imported map when the default is absent.
 pub fn default_selected(available: &[Status], stored: Option<&str>) -> String {
+    default_selected_for(crate::game_profile::active(), available, stored)
+}
+
+pub fn default_selected_for(
+    game: crate::game_profile::Game,
+    available: &[Status],
+    stored: Option<&str>,
+) -> String {
     if let Some(stored) =
         stored.filter(|id| *id != "legacy" && available.iter().any(|status| status.id == *id))
     {
         return stored.to_owned();
     }
-    let default = crate::game_profile::capabilities().default_map_profile;
+    let default = game.capabilities().default_map_profile;
     if available.iter().any(|status| status.id == default) {
         return default.to_owned();
     }
@@ -128,7 +164,10 @@ pub fn default_selected(available: &[Status], stored: Option<&str>) -> String {
         .unwrap_or_else(|| "legacy".into())
 }
 pub fn root_for(root: &Path, id: &str) -> PathBuf {
-    if options().iter().any(|option| option.id == id) {
+    // Any catalogue id, not only the active game's options: a
+    // background job for the other game must resolve its profile
+    // folder, not fall back to the core dataset root.
+    if catalogue().iter().any(|option| option.id == id) {
         root.join("map-imports").join(id)
     } else {
         root.to_path_buf()
@@ -163,7 +202,7 @@ fn detail_label(option: &OptionRecord) -> String {
 /// when both mesh and textures are already imported: an estimate
 /// beside a finished import is noise, and a partial import only
 /// needs the missing part estimated.
-fn missing_estimate(option: &OptionRecord, status: &Status) -> Option<(f64, f64)> {
+fn missing_estimate(game: crate::game_profile::Game, option: &OptionRecord, status: &Status) -> Option<(f64, f64)> {
     let full = option.source == "full";
     match (status.mesh_ready, status.textures_ready) {
         (true, true) => None,
@@ -171,26 +210,26 @@ fn missing_estimate(option: &OptionRecord, status: &Status) -> Option<(f64, f64)
             option.cell_metres,
             full,
             true,
-            crate::game_profile::active() == crate::game_profile::Game::BelowZero,
+            game == crate::game_profile::Game::BelowZero,
         )),
         (false, true) => Some(crate::estimates::map(
             option.cell_metres,
             full,
             false,
-            crate::game_profile::active() == crate::game_profile::Game::BelowZero,
+            game == crate::game_profile::Game::BelowZero,
         )),
         (true, false) => {
             let with = crate::estimates::map(
                 option.cell_metres,
                 full,
                 true,
-                crate::game_profile::active() == crate::game_profile::Game::BelowZero,
+                game == crate::game_profile::Game::BelowZero,
             );
             let without = crate::estimates::map(
                 option.cell_metres,
                 full,
                 false,
-                crate::game_profile::active() == crate::game_profile::Game::BelowZero,
+                game == crate::game_profile::Game::BelowZero,
             );
             Some((with.0 - without.0, with.1 - without.1))
         }
@@ -199,10 +238,10 @@ fn missing_estimate(option: &OptionRecord, status: &Status) -> Option<(f64, f64)
 /// Size column lines: the saved size once anything is imported,
 /// and the missing parts' estimate while anything is missing.
 /// Nothing imported shows only the estimate, never "0 B".
-fn size_lines(option: &OptionRecord, status: &Status) -> (Option<String>, Option<String>) {
+fn size_lines(game: crate::game_profile::Game, option: &OptionRecord, status: &Status) -> (Option<String>, Option<String>) {
     let saved = (status.mesh_ready || status.textures_ready || status.bytes > 0)
         .then(|| size(status.bytes));
-    let estimate = missing_estimate(option, status)
+    let estimate = missing_estimate(game, option, status)
         .map(|(bytes, seconds)| crate::estimates::range(bytes, seconds));
     (saved, estimate)
 }
@@ -295,6 +334,7 @@ fn action_button(
 }
 pub fn panel(
     ui: &mut egui::Ui,
+    game: crate::game_profile::Game,
     root: &Path,
     busy: bool,
     mesh_depth_enabled: bool,
@@ -377,7 +417,7 @@ pub fn panel(
         // fits the available width: Size takes the slack, and at
         // narrow widths the button pairs stack instead of forcing
         // the section to scroll sideways.
-        let catalogue = options();
+        let catalogue = options_for(game);
         let import_width = crate::ui_polish::button_width(ui, "Reimport");
         let delete_width = crate::ui_polish::button_width(ui, "Delete\u{2026}");
         let source_width = catalogue
@@ -423,7 +463,7 @@ pub fn panel(
             }
         });
         ui.separator();
-        for status in statuses(root).into_iter().skip(1) {
+        for status in statuses_for(game, root).into_iter().skip(1) {
             let option = catalogue
                 .iter()
                 .find(|o| o.id == status.id)
@@ -542,7 +582,22 @@ pub fn panel(
                         }
                     });
                 }
-                let (saved, estimate) = size_lines(option, &status);
+                // A failed part is missing for estimate purposes,
+                // even when stale files from an earlier import remain.
+                let mut estimate_status = status.clone();
+                if crate::import_failures::failed_for_data(
+                    root,
+                    &format!("map:{}:mesh", status.id),
+                ) {
+                    estimate_status.mesh_ready = false;
+                }
+                if crate::import_failures::failed_for_data(
+                    root,
+                    &format!("map:{}:textures", status.id),
+                ) {
+                    estimate_status.textures_ready = false;
+                }
+                let (saved, estimate) = size_lines(game, option, &estimate_status);
                 ui.vertical(|ui| {
                     ui.set_width(size_width);
                     if let Some(saved) = &saved {
@@ -631,6 +686,19 @@ mod tests {
         );
     }
     #[test]
+    fn options_are_per_game_not_active_game() {
+        assert_eq!(options_for(crate::game_profile::Game::Subnautica).len(), 9);
+        let bz = options_for(crate::game_profile::Game::BelowZero);
+        assert_eq!(bz.len(), 6);
+        assert!(bz.iter().all(|o| o.source == "full"));
+        // Root resolution works for the other game's profile ids.
+        let root = Path::new("/private/test");
+        assert_eq!(
+            root_for(root, "mini2-1m"),
+            root.join("map-imports/mini2-1m")
+        );
+    }
+    #[test]
     fn saved_manifest_controls_available_choices_without_mesh_walks() {
         let root =
             std::env::temp_dir().join(format!("atlas-map-import-manifest-{}", std::process::id()));
@@ -642,10 +710,18 @@ mod tests {
         )
         .unwrap();
         let choices = available(&root);
-        assert_eq!(choices.len(), 2);
-        assert_eq!(choices[0].id, "legacy");
-        assert_eq!(choices[1].id, "mini2-1m");
-        assert_eq!(choices[1].bytes, 1234);
+        // No legacy core mesh exists, so legacy is not an available
+        // choice; only the ready profile is.
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].id, "mini2-1m");
+        assert_eq!(choices[0].bytes, 1234);
+        // A failed legacy core import gates the legacy map even
+        // when stale mesh files remain.
+        std::fs::create_dir_all(root.join("mesh3d")).unwrap();
+        std::fs::write(root.join("mesh3d/index.json"), "{}").unwrap();
+        assert!(available(&root).iter().any(|s| s.id == "legacy"));
+        crate::import_failures::mark(&root, "terrain", "boom").unwrap();
+        assert!(!available(&root).iter().any(|s| s.id == "legacy"));
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
@@ -667,7 +743,7 @@ mod tests {
     fn estimates_only_for_missing_parts() {
         let option = options().into_iter().find(|o| o.id == "full-1m").unwrap();
         let none = Status::default();
-        let (saved, estimate) = size_lines(&option, &none);
+        let (saved, estimate) = size_lines(crate::game_profile::Game::Subnautica, &option, &none);
         assert_eq!(saved, None, "nothing imported shows no 0 B");
         assert!(estimate.unwrap().contains("min, "));
         let mesh_only = Status {
@@ -675,11 +751,11 @@ mod tests {
             bytes: 2048,
             ..Default::default()
         };
-        let (saved, estimate) = size_lines(&option, &mesh_only);
+        let (saved, estimate) = size_lines(crate::game_profile::Game::Subnautica, &option, &mesh_only);
         assert_eq!(saved.as_deref(), Some("2.0 KB"));
         let textures_estimate = estimate.unwrap();
-        let both_estimate = missing_estimate(&option, &none).unwrap();
-        let textures_only = missing_estimate(&option, &mesh_only).unwrap();
+        let both_estimate = missing_estimate(crate::game_profile::Game::Subnautica, &option, &none).unwrap();
+        let textures_only = missing_estimate(crate::game_profile::Game::Subnautica, &option, &mesh_only).unwrap();
         assert!(textures_only.0 < both_estimate.0 && textures_only.1 < both_estimate.1);
         assert!(textures_estimate.contains("min, "));
         let done = Status {
@@ -688,7 +764,7 @@ mod tests {
             bytes: 4096,
             ..Default::default()
         };
-        let (saved, estimate) = size_lines(&option, &done);
+        let (saved, estimate) = size_lines(crate::game_profile::Game::Subnautica, &option, &done);
         assert_eq!(saved.as_deref(), Some("4.0 KB"));
         assert_eq!(estimate, None, "finished import shows no estimate");
     }

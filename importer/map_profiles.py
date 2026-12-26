@@ -213,6 +213,21 @@ def _execute(importer, identity, part="all", action="import"):
             "choose a Full Mesh map import."
         )
     core = importer.output
+
+    def result_line(option, part_name, succeeded, detail=""):
+        # Per-option evidence for failure state: the runner clears a
+        # Failed Import only for options named here, never for the
+        # whole job merely because it exited successfully.
+        key = f"map:{option['id']}:{part_name}"
+        emit(
+            event="import-option-result",
+            stage="profile-" + option["id"],
+            option=key,
+            status="succeeded" if succeeded else "failed",
+            message=f"Imported {key}" if succeeded else f"Failed Import: {key}",
+            detail=str(detail)[:4096],
+        )
+
     fingerprint = hashlib.sha256(
         (importer.scratch / "source-fingerprint.json").read_bytes()
     ).hexdigest()
@@ -240,12 +255,18 @@ def _execute(importer, identity, part="all", action="import"):
             action == "reimport" or not previous.get("textures_ready") or want_mesh
         )
         if not want_mesh and not want_textures:
+            # Already imported and not reimporting: the saved
+            # profile record is the evidence for both parts.
+            if part in ("all", "mesh") and previous.get("mesh_ready"):
+                result_line(option, "mesh", True)
+            if part in ("all", "textures") and previous.get("textures_ready"):
+                result_line(option, "textures", True)
             continue
         if want_textures and not want_mesh and not previous.get("mesh_ready"):
             if identity == "all":
                 continue
             raise ValueError("Import this profile mesh before its textures")
-        stage = core.parent / ("map-profile.ready-" + uuid.uuid4().hex)
+        stage = importer.scratch / ("map-profile.ready-" + uuid.uuid4().hex)
         data = importer.build / "data"
         try:
             if data.exists():
@@ -308,6 +329,27 @@ def _execute(importer, identity, part="all", action="import"):
             activate(stage, target)
             importer.finalising("Saved map is ready", 0.98)
             emit(event="progress", stage="Saved map profile", profile=option["id"])
+            if want_mesh:
+                result_line(option, "mesh", True)
+            elif part in ("all", "mesh") and previous.get("mesh_ready"):
+                result_line(option, "mesh", True)
+            if want_textures:
+                result_line(option, "textures", True)
+            elif part in ("all", "textures") and previous.get("textures_ready"):
+                result_line(option, "textures", True)
+        except BaseException as error:
+            if type(error).__name__ != "ImportCancelled" and not getattr(importer, "user_cancelled", lambda: False)():
+                # The stage is discarded and the previous profile
+                # stays live. A textures-only failure keeps the
+                # proven mesh; a mesh failure proves neither new
+                # part, so both wanted parts stay failed.
+                if want_mesh:
+                    result_line(option, "mesh", False, error)
+                elif previous.get("mesh_ready"):
+                    result_line(option, "mesh", True)
+                if want_textures:
+                    result_line(option, "textures", False, error)
+            raise
         finally:
             if stage.exists():
                 shutil.rmtree(stage)
