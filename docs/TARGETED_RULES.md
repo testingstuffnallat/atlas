@@ -149,16 +149,35 @@ code.
   not count as an unlock route; a legacy event route without a mode
   is unknown and does not count either. Crafting rows use the same
   graph (`recipe_is_unused`, `src/crafting/cache.rs`): a crafted row
-  with no route besides its own recipe existing – no world placement,
-  current ingredient use, field-guide source or blueprint route – is
-  unused and hidden by default under Legacy Recipes, even when the
-  extractor did not flag it legacy. The extractor flag only covers
-  recipes with no CraftData category or on the blacklist, so cut
-  recipes that keep their category were missed; no item names are
-  listed. Show Legacy Recipes and Show Only Unused reveal them, and
-  a selected row stays visible. With incomplete evidence nothing is
-  classified by absence, and only the extractor legacy flag hides a
-  row.
+  with no route besides its own recipe existing – no current
+  ingredient use, field-guide source or reachable blueprint route –
+  is unused and hidden by default under Legacy Recipes, even when
+  the extractor did not flag it legacy. World placement alone does
+  not rescue a crafted row: the finished object still existing as
+  wreck decoration does not prove the recipe is offered, though
+  placement remains a route for raw rows. A blueprint route counts
+  only when its target is reachable: a scan or analysis target must
+  be placed or a spawn candidate, field-guide sourced, used by a
+  current recipe, or itself have a reachable blueprint, because cut
+  content keeps its fragment scan record after the fragment stops
+  being placed. Two authored records also prove a scan target is
+  current, since authored interior objects and many fragments have
+  no world-entity record: a scan route naming an encyclopedia
+  entry, and a scan route for the TechType itself. An imported
+  databox location route is placement evidence, and compound
+  routes need every prerequisite reachable. Constructor recipes
+  are the one category exception: they are offered through a
+  staged construction flow whose later stages have no route of
+  their own, and Atlas does not import the stage relationship, so
+  when any current Constructor recipe has a route besides its own
+  recipe, every current Constructor recipe counts as routed
+  through that flow. The extractor flag only covers recipes with
+  no CraftData category or on the blacklist, so cut recipes that
+  keep their category were missed; no item names are listed. Show
+  Legacy Recipes and Show Only Unused reveal them, and a selected
+  row stays visible. With incomplete evidence nothing is
+  classified by absence, and only the extractor legacy flag hides
+  a row.
   Classification by absence, including legacy-only TechTypes and
   crafting rows, requires complete evidence: all six files present
   as bounded regular files, nested records matching the shapes their

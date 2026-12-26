@@ -48,6 +48,9 @@ pub(crate) struct Evidence {
     raw_recipe_techs: BTreeSet<String>,
     sourced_techs: BTreeSet<String>,
     blueprint_techs: BTreeSet<String>,
+    reachable_blueprint_techs: BTreeSet<String>,
+    constructor_techs: BTreeSet<String>,
+    staged_techs: BTreeSet<String>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -194,6 +197,9 @@ impl Evidence {
                     evidence.legacy_recipe_techs.insert(tech.to_owned());
                 } else {
                     evidence.current_recipe_techs.insert(tech.to_owned());
+                    if recipe["category"].as_str() == Some("Constructor") {
+                        evidence.constructor_techs.insert(tech.to_owned());
+                    }
                     if ingredients.is_some_and(|ingredients| !ingredients.is_empty()) {
                         evidence.current_crafted_techs.insert(tech.to_owned());
                     }
@@ -245,25 +251,82 @@ impl Evidence {
                 .filter(|tech| !tech.is_empty())
             {
                 evidence.blueprint_techs.insert(tech.to_owned());
+                evidence.reachable_blueprint_techs.insert(tech.to_owned());
             }
             if let Some(blueprints) = planning["blueprints"].as_object() {
-                for (tech, routes) in blueprints {
-                    // An event route with mode 0 only adds the blueprint
-                    // to the PDA list; it does not unlock it. A legacy
-                    // event route without a mode is unknown, so it does
-                    // not rescue an entry either. This matches the
-                    // Planning screen's unlock-route rule.
-                    let unlocks = routes.as_array().is_some_and(|routes| {
-                        routes.iter().any(|route| match route["kind"].as_str() {
-                            Some("scan" | "location" | "analysis" | "compound") => true,
-                            Some("event") => route["mode"].as_i64() == Some(1),
-                            _ => false,
-                        })
-                    });
-                    if unlocks && !tech.is_empty() {
-                        evidence.blueprint_techs.insert(tech.clone());
+                // A blueprint route in the PDA tables is not proof the
+                // route can be reached: cut content keeps its fragment
+                // scan record after the fragment stops being placed.
+                // A route therefore counts only when its target is
+                // reachable from evidence already imported. A scan or
+                // analysis target is reachable when it is placed or a
+                // spawn candidate, has a field-guide source, is used
+                // by a current recipe, or its own blueprint is
+                // reachable. Two authored records also prove a scan
+                // target is current even though authored interior
+                // objects and many fragments have no world-entity
+                // record: a scan route naming an encyclopedia entry,
+                // and a scan route for the TechType itself. A location
+                // route is an imported databox site, which is placement
+                // evidence. An event route with mode 0 only adds the
+                // blueprint to the PDA list; it does not unlock it. A
+                // legacy event route without a mode is unknown, so it
+                // does not rescue an entry either. Compound routes
+                // need every prerequisite reachable. Iterate because
+                // analysis and compound routes chain through other
+                // blueprints.
+                let target_reachable = |evidence: &Evidence, tech: &str, route: &Value| {
+                    let target = route["tech"].as_str().unwrap_or("");
+                    !target.is_empty()
+                        && (target == tech
+                            || evidence.world_techs.contains(target)
+                            || evidence.sourced_techs.contains(target)
+                            || evidence.current_recipe_uses.contains(target)
+                            || evidence.reachable_blueprint_techs.contains(target)
+                            || route["encyclopedia"]
+                                .as_str()
+                                .is_some_and(|entry| !entry.is_empty()))
+                };
+                loop {
+                    let mut progressed = false;
+                    for (tech, routes) in blueprints {
+                        if tech.is_empty() || evidence.reachable_blueprint_techs.contains(tech) {
+                            continue;
+                        }
+                        let unlocks = routes.as_array().is_some_and(|routes| {
+                            routes.iter().any(|route| match route["kind"].as_str() {
+                                Some("scan" | "analysis") => {
+                                    target_reachable(&evidence, tech, route)
+                                }
+                                Some("location") => true,
+                                Some("event") => route["mode"].as_i64() == Some(1),
+                                Some("compound") => {
+                                    route["requires"].as_array().is_some_and(|requires| {
+                                        !requires.is_empty()
+                                            && requires.iter().all(|required| {
+                                                required.as_str().is_some_and(|required| {
+                                                    evidence
+                                                        .reachable_blueprint_techs
+                                                        .contains(required)
+                                                })
+                                            })
+                                    })
+                                }
+                                _ => false,
+                            })
+                        });
+                        if unlocks {
+                            evidence.reachable_blueprint_techs.insert(tech.clone());
+                            progressed = true;
+                        }
+                    }
+                    if !progressed {
+                        break;
                     }
                 }
+                evidence
+                    .blueprint_techs
+                    .extend(evidence.reachable_blueprint_techs.iter().cloned());
             }
         }
         if let Some(by_tech) = tech_info.and_then(|value| value["by_tech"].as_object()) {
@@ -274,6 +337,23 @@ impl Evidence {
                     evidence.blueprint_techs.insert(tech.clone());
                 }
             }
+        }
+        // Constructor recipes are offered through a staged
+        // construction flow: later stages have no blueprint, world,
+        // ingredient or field-guide route of their own, and become
+        // available once the construction platform does. Atlas does
+        // not import the stage relationship itself, so when any
+        // current Constructor recipe has a route besides its own
+        // recipe, every current Constructor recipe counts as routed
+        // through that flow. No piece names are listed; the category
+        // is the imported CraftData category. See
+        // docs/TARGETED_RULES.md.
+        if evidence
+            .constructor_techs
+            .iter()
+            .any(|tech| evidence.has_route_besides_own_recipe(tech))
+        {
+            evidence.staged_techs = evidence.constructor_techs.clone();
         }
         evidence
     }
@@ -320,17 +400,20 @@ impl Evidence {
     }
 
     /// A route to this TechType other than its own recipe existing:
-    /// world placement or spawn, use as an ingredient in a current
-    /// recipe, a field-guide source, or a blueprint route. A recipe
-    /// in TechData is not proof the game ever offers it: cut recipes
-    /// keep their CraftData category, so the extractor's legacy flag
-    /// (no category, or blacklisted) misses them, and counting the
-    /// recipe itself as a route made them look obtainable.
+    /// use as an ingredient in a current recipe, a field-guide
+    /// source, or a reachable blueprint route. World placement alone
+    /// does not count for a crafted row: cut recipes keep their
+    /// CraftData category, so the extractor's legacy flag (no
+    /// category, or blacklisted) misses them, and the finished object
+    /// still existing as wreck decoration does not prove the game
+    /// ever offers the recipe. Counting the recipe itself as a route
+    /// made them look obtainable for the same reason. Placement
+    /// remains a route for raw rows through `has_positive_route`.
     fn has_route_besides_own_recipe(&self, tech: &str) -> bool {
-        self.world_techs.contains(tech)
-            || self.current_recipe_uses.contains(tech)
+        self.current_recipe_uses.contains(tech)
             || self.sourced_techs.contains(tech)
-            || self.blueprint_techs.contains(tech)
+            || self.reachable_blueprint_techs.contains(tech)
+            || self.staged_techs.contains(tech)
     }
 
     /// Crafting rows carry their own legacy flag; a current raw row can
@@ -373,6 +456,10 @@ impl Evidence {
                 .map(|tech| (*tech).to_owned())
                 .collect(),
             blueprint_techs: blueprint_techs
+                .iter()
+                .map(|tech| (*tech).to_owned())
+                .collect(),
+            reachable_blueprint_techs: blueprint_techs
                 .iter()
                 .map(|tech| (*tech).to_owned())
                 .collect(),
@@ -1339,6 +1426,100 @@ mod tests {
         assert!(evidence.resource_is_unobtainable("ListedOre"));
         assert!(evidence.tech_is_unused("ListedOre"));
         assert!(!evidence.resource_is_unobtainable("CurrentThing"));
+    }
+
+    #[test]
+    fn world_placement_alone_does_not_rescue_a_crafted_recipe() {
+        // The finished object placed as decoration is not proof the
+        // recipe is offered. The same placement is still a route for
+        // a raw row, and ingredient use still rescues a crafted row.
+        let evidence = Evidence::complete_for_test(&["DecorThing", "RawThing"], &[], &[], &[]);
+        assert!(evidence.recipe_is_unused("DecorThing", false, true));
+        assert!(!evidence.recipe_is_unused("RawThing", false, false));
+        let used = Evidence::complete_for_test(&["DecorThing"], &["DecorThing"], &[], &[]);
+        assert!(!used.recipe_is_unused("DecorThing", false, true));
+    }
+
+    #[test]
+    fn blueprint_route_counts_only_when_its_target_is_reachable() {
+        // CraftedOre has no route besides its own recipe in the base
+        // fixture. A fragment scan record whose fragment is placed
+        // nowhere, with no encyclopedia entry, does not rescue it;
+        // the same route with a placed target or an encyclopedia
+        // entry does. Compound prerequisites must all be reachable,
+        // and an imported databox location is placement evidence.
+        let mut values = valid_values();
+        values[4]["tech_ids"]["CraftedOreFragment"] = serde_json::json!(12);
+        values[4]["names"]["CraftedOreFragment"] = serde_json::json!("Crafted Ore fragment");
+        values[4]["blueprints"]["CraftedOre"] = serde_json::json!([
+            {"kind": "scan", "tech": "CraftedOreFragment", "is_fragment": true}
+        ]);
+        let evidence = evidence_from(&values);
+        assert!(evidence.complete);
+        assert!(evidence.recipe_is_unused("CraftedOre", false, true));
+
+        let mut placed = values.clone();
+        placed[4]["blueprints"]["CraftedOre"] = serde_json::json!([
+            {"kind": "scan", "tech": "PlacedOre", "is_fragment": true}
+        ]);
+        assert!(!evidence_from(&placed).recipe_is_unused("CraftedOre", false, true));
+
+        let mut listed = values.clone();
+        listed[4]["blueprints"]["CraftedOre"] = serde_json::json!([
+            {"kind": "scan", "tech": "CraftedOreFragment", "is_fragment": true,
+             "encyclopedia": "CraftedOre"}
+        ]);
+        assert!(!evidence_from(&listed).recipe_is_unused("CraftedOre", false, true));
+
+        let mut compound = values.clone();
+        compound[4]["blueprints"]["CraftedOre"] = serde_json::json!([
+            {"kind": "compound", "requires": ["CurrentThing", "ListedOre"]}
+        ]);
+        assert!(evidence_from(&compound).recipe_is_unused("CraftedOre", false, true));
+        compound[4]["blueprints"]["CraftedOre"] = serde_json::json!([
+            {"kind": "compound", "requires": ["CurrentThing"]}
+        ]);
+        assert!(!evidence_from(&compound).recipe_is_unused("CraftedOre", false, true));
+
+        let mut databox = values;
+        databox[4]["blueprints"]["CraftedOre"] = serde_json::json!([
+            {"kind": "location", "source": "databox", "id": "site-1"}
+        ]);
+        assert!(!evidence_from(&databox).recipe_is_unused("CraftedOre", false, true));
+    }
+
+    #[test]
+    fn constructor_stages_are_routed_through_the_platform() {
+        // A staged piece with no route of its own shows when another
+        // current Constructor recipe is reachable, and hides when no
+        // Constructor recipe is. A non-Constructor row with no route
+        // stays unused either way.
+        let mut values = valid_values();
+        for (tech, id) in [("PlatformThing", 12), ("StageThing", 13)] {
+            values[4]["tech_ids"][tech] = serde_json::json!(id);
+            values[4]["names"][tech] = serde_json::json!(tech);
+            values[2].as_array_mut().unwrap().push(serde_json::json!({
+                "id": tech.to_lowercase(), "name": tech, "tech_type": tech,
+                "category": "Constructor", "legacy": false,
+                "ingredients": [{"item": "placed", "quantity": 1}]
+            }));
+        }
+        values[4]["blueprints"]["PlatformThing"] = serde_json::json!([
+            {"kind": "event", "id": "Goal", "mode": 1}
+        ]);
+        let evidence = evidence_from(&values);
+        assert!(evidence.complete);
+        assert!(!evidence.recipe_is_unused("PlatformThing", false, true));
+        assert!(!evidence.recipe_is_unused("StageThing", false, true));
+        assert!(evidence.recipe_is_unused("CraftedOre", false, true));
+
+        values[4]["blueprints"]
+            .as_object_mut()
+            .unwrap()
+            .remove("PlatformThing");
+        let evidence = evidence_from(&values);
+        assert!(evidence.complete);
+        assert!(evidence.recipe_is_unused("StageThing", false, true));
     }
 
     #[test]
