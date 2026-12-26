@@ -103,6 +103,33 @@ class CacheKeyTests(unittest.TestCase):
                 cache_key.binary_digest(two / "Tool.dll"),
             )
 
+    def test_file_digest_memo_catches_same_size_same_mtime_rewrite(self):
+        # Regression (CI #352): memoising on size/mtime alone served
+        # the stale digest when a same-size rewrite landed inside
+        # the filesystem's timestamp granularity, so the cache key
+        # did not change with the source contents.
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "source.bundle"
+            path.write_bytes(b"a" * 4096)
+            before = cache_key.file_digest(path)
+            stat = path.stat()
+            path.write_bytes(b"b" * 4096)
+            os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            self.assertNotEqual(cache_key.file_digest(path), before)
+            # Binary digests ride on file_digest: same guarantee.
+            folder = Path(temp) / "tool"
+            folder.mkdir()
+            (folder / "Tool.dll").write_bytes(b"main")
+            library = folder / "Lib.dll"
+            library.write_bytes(b"v1")
+            binary_before = cache_key.binary_digest(folder / "Tool.dll")
+            stat = library.stat()
+            library.write_bytes(b"v2")
+            os.utime(library, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            self.assertNotEqual(
+                cache_key.binary_digest(folder / "Tool.dll"), binary_before
+            )
+
     def test_stat_identity_is_relative(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "resources.assets"

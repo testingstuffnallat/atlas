@@ -59,6 +59,53 @@ pub fn parts_for(game: atlas_core::Game) -> Vec<&'static Part> {
         })
         .collect()
 }
+/// Entire-section key for a catalog group. Most groups use their
+/// lowercase name, but Planning's tab is Tools and "planning"
+/// already names one part in that group: using it for the entire
+/// section imported only that part, so a failed sibling part stayed
+/// Failed Import after a 100% Tools reimport. Base Planning uses
+/// its part key, whose result line is a single token.
+pub fn group_key(group: &str) -> String {
+    match group {
+        "Planning" => "tools".into(),
+        "Base Planning" => "base-planner".into(),
+        other => other.to_lowercase(),
+    }
+}
+
+/// Catalog group an entire-section key imports, if any.
+fn group_for_key(key: &str) -> Option<&'static str> {
+    match key {
+        "map" => Some("Map"),
+        "encyclopedia" => Some("Encyclopedia"),
+        "crafting" => Some("Crafting"),
+        "events" => Some("Events"),
+        "base-planner" | "base planning" => Some("Base Planning"),
+        "tools" => Some("Planning"),
+        _ => None,
+    }
+}
+
+/// Option keys a section import attempts: the key itself plus every
+/// catalog part it imports, so per-part success evidence in the log
+/// can clear each part's previous Failed Import.
+pub fn section_option_keys(game: atlas_core::Game, key: &str) -> Vec<String> {
+    let mut keys = vec![key.to_owned()];
+    if key == "all" {
+        keys.extend(parts_for(game).into_iter().map(|part| part.key.clone()));
+    } else if let Some(group) = group_for_key(key) {
+        keys.extend(
+            parts_for(game)
+                .into_iter()
+                .filter(|part| part.group == group)
+                .map(|part| part.key.clone()),
+        );
+    }
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
 // Map datasets are loaded together; replacing one invalidates the current in-memory map.
 pub fn affects_map(key: &str) -> bool {
     key == "all"
@@ -71,7 +118,9 @@ pub fn affects_map(key: &str) -> bool {
 fn owned_for(game: atlas_core::Game, key: &str) -> Vec<String> {
     parts_for(game)
         .iter()
-        .filter(|p| key == "all" || p.key == key || p.group.to_lowercase() == key)
+        .filter(|p| {
+            key == "all" || p.key == key || group_for_key(key).is_some_and(|group| p.group == group)
+        })
         .flat_map(|p| p.files.clone())
         .collect()
 }
@@ -306,11 +355,7 @@ impl Manager {
                 // deleting a part clears composites it feeds, so a
                 // stale Failed Import cannot outlive the data.
                 let mut keys = vec![key.clone()];
-                for part in parts_for(game) {
-                    if part.group.to_lowercase() == key {
-                        keys.push(part.key.clone());
-                    }
-                }
+                keys.extend(section_option_keys(game, &key));
                 for feature in [
                     "encyclopedia",
                     "crafting",
@@ -368,8 +413,10 @@ impl Manager {
             "crafting" => crate::import_failures::gate_keys("crafting"),
             "events" => crate::import_failures::gate_keys("events"),
             "audio" => crate::import_failures::gate_keys("audio"),
-            "base planning" => crate::import_failures::gate_keys("base-planner"),
-            "planning" => &["planning", "fragment-models", "field-guide"],
+            "base-planner" | "base planning" => crate::import_failures::gate_keys("base-planner"),
+            // Entire Tools section only: the planning part row must
+            // not read Failed Import for a sibling part's failure.
+            "tools" => &["tools", "planning", "fragment-models", "field-guide"],
             "map" => &[
                 "map",
                 "map-mesh",
@@ -393,9 +440,10 @@ impl Manager {
             || feature_keys.iter().any(|k| failures.contains_key(*k))
             || (key == "all" && !failures.is_empty())
             || (key == "map" && failures.keys().any(|k| k.starts_with("map:")))
-            || parts_for(game)
-                .iter()
-                .any(|part| part.group.to_lowercase() == key && failures.contains_key(&part.key));
+            || parts_for(game).iter().any(|part| {
+                group_for_key(key).is_some_and(|group| part.group == group)
+                    && failures.contains_key(&part.key)
+            });
         let status = if failed {
             "Failed Import".into()
         } else if snapshot.is_none() {
@@ -607,7 +655,7 @@ impl Manager {
                         group == "Map",
                         sections_open,
                         |ui| {
-                            let key = group.to_lowercase();
+                            let key = group_key(group);
                             if let Some(a) = self.row(ui, game, root, &key, "Entire Section", &[]) {
                                 action = Some(a)
                             }
@@ -690,6 +738,32 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tools_entire_section_key_imports_every_planning_part() {
+        // "planning" is one part; the entire Tools section must not
+        // reuse it or a failed sibling stays Failed Import.
+        assert_eq!(group_key("Planning"), "tools");
+        assert_eq!(
+            section_option_keys(atlas_core::Game::Subnautica, "tools"),
+            ["field-guide", "fragment-models", "planning", "tools"]
+        );
+        assert_eq!(
+            section_option_keys(atlas_core::Game::Subnautica, "planning"),
+            ["planning"]
+        );
+        let owned = owned_for(atlas_core::Game::Subnautica, "tools");
+        for file in [
+            "planning.json",
+            "commands.json",
+            "fragment-models",
+            "field-guide.json",
+        ] {
+            assert!(
+                owned.iter().any(|name| name == file),
+                "{file} not owned by tools"
+            );
+        }
+    }
     #[test]
     fn disconnected_delete_worker_restores_controls_and_reports_the_target() {
         let mut manager = Manager::default();

@@ -276,6 +276,16 @@ pub fn section_known(key: &str, below_zero: bool) -> Option<(f64, f64)> {
         // slowest member because group members import in parallel
         // dependency groups, not serially.
         ("base planning", _) => return section_known("base-planner", below_zero),
+        // Entire Tools section: planning + fragment models + field guide.
+        ("tools", _) => {
+            let planning = section_known("planning", below_zero)?;
+            let fragments = section_known("fragment-models", below_zero)?;
+            let field_guide = section_known("field-guide", below_zero)?;
+            return Some((
+                planning.0 + fragments.0 + field_guide.0,
+                planning.1.max(fragments.1).max(field_guide.1),
+            ));
+        }
         _ => return None,
     };
     Some((mb * 1_048_576., seconds))

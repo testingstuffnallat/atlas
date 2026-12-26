@@ -282,6 +282,73 @@ class SetupDagDependencies(unittest.TestCase):
                 order.index("consumer-join"), order.index("producer-end")
             )
 
+    def test_file_join_survives_producer_isolation_teardown(self):
+        # Regression (6m10 log): planning signalled planning.json,
+        # published and tore down its isolated build tree while
+        # field-guide still waited on encyclopedia prefab data.
+        # Field-guide then copied planning.json from the deleted
+        # tree and failed "missing planning.json" despite planning
+        # having run and published. Signalled files must be
+        # snapshotted outside the producer tree.
+        import shutil
+
+        with tempfile.TemporaryDirectory() as temp:
+            worker, calls = SetupSelection().worker(Path(temp))
+            producer_build = Path(temp) / "build-planning"
+            (producer_build / "data").mkdir(parents=True)
+            consumer_build = Path(temp) / "build-field-guide"
+            (consumer_build / "data").mkdir(parents=True)
+            torn_down = threading.Event()
+            copied = []
+
+            def producer(wait):
+                worker.build = producer_build
+                (producer_build / "data/planning.json").write_text(
+                    '{"fresh": true}'
+                )
+                (producer_build / "data/encyclopedia-prefab-data.json").write_text(
+                    "{}"
+                )
+                worker._signal_ready(
+                    "planning.json", "encyclopedia-prefab-data.json"
+                )
+                # Publish, then isolation teardown deletes the tree.
+                shutil.rmtree(producer_build)
+                torn_down.set()
+
+            def consumer(wait):
+                worker.build = consumer_build
+                worker._local.wait_for = wait
+                # Join only after the producer tree is gone, as
+                # field-guide did behind the encyclopedia join.
+                torn_down.wait(timeout=10)
+                worker._await_dependencies("field-guide")
+                copied.append(
+                    (consumer_build / "data/planning.json").read_text()
+                )
+
+            nodes = [
+                ("planning", [], {}, producer),
+                (
+                    "field-guide",
+                    [],
+                    {
+                        "field-guide": [
+                            ("planning", ("planning.json",), "files"),
+                            (
+                                "planning",
+                                ("encyclopedia-prefab-data.json",),
+                                "files",
+                            ),
+                        ]
+                    },
+                    consumer,
+                ),
+            ]
+            with patch("import_game.emit"):
+                worker._parallel_dag(nodes)
+            self.assertEqual(copied, ['{"fresh": true}'])
+
     def test_dag_failure_does_not_abort_independent_or_optional_sections(self):
         # Regression: a crafting failure used to abort every sibling
         # through a shared event, so sections that had run for minutes

@@ -21,6 +21,12 @@ GROUPS = {
     "encyclopedia": "Encyclopedia",
     "events": "Events",
     "base planning": "Base Planning",
+    # The Planning group's entire-section key is "tools" (its tab
+    # name): "planning" already names one part in the group, so
+    # using it for the group imported only that part and left a
+    # failed sibling part (field-guide/fragment-models) marked
+    # Failed Import after a 100% Tools reimport.
+    "tools": "Planning",
 }
 
 

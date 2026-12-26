@@ -1212,7 +1212,12 @@ pub(super) fn run_import(
 fn attempted_option_keys(options: &ImportOptions) -> Vec<String> {
     match &options.mode {
         ImportMode::Full => {
-            let mut keys: Vec<_> = options.setup_sections.iter().cloned().collect();
+            let game = crate::game_profile::Game::from_id(options.game_id).unwrap_or_default();
+            let mut keys: Vec<_> = options
+                .setup_sections
+                .iter()
+                .flat_map(|key| crate::data_manager::section_option_keys(game, key))
+                .collect();
             for id in &options.setup_maps {
                 keys.push(format!("map:{id}:mesh"));
                 if options.setup_textures.contains(id) {
@@ -1221,10 +1226,25 @@ fn attempted_option_keys(options: &ImportOptions) -> Vec<String> {
             }
             keys
         }
-        ImportMode::Encyclopedia => vec!["encyclopedia".into()],
-        ImportMode::Crafting => vec!["crafting".into()],
-        ImportMode::Events => vec!["events".into(), "event-entries".into(), "audio".into()],
-        ImportMode::Section(key) => vec![key.clone()],
+        ImportMode::Encyclopedia => crate::data_manager::section_option_keys(
+            crate::game_profile::Game::from_id(options.game_id).unwrap_or_default(),
+            "encyclopedia",
+        ),
+        ImportMode::Crafting => crate::data_manager::section_option_keys(
+            crate::game_profile::Game::from_id(options.game_id).unwrap_or_default(),
+            "crafting",
+        ),
+        ImportMode::Events => crate::data_manager::section_option_keys(
+            crate::game_profile::Game::from_id(options.game_id).unwrap_or_default(),
+            "events",
+        ),
+        // Entire-section keys attempt every part in their group:
+        // per-part success lines must be recognised so each part's
+        // previous Failed Import clears (Tools after field-guide).
+        ImportMode::Section(key) => crate::data_manager::section_option_keys(
+            crate::game_profile::Game::from_id(options.game_id).unwrap_or_default(),
+            key,
+        ),
         ImportMode::Profile(request) => {
             let ids: Vec<_> = if request.id == "all" {
                 crate::map_imports::options_for(
@@ -2355,6 +2375,36 @@ mod historical_log_tests {
             true,
         );
         assert!(!crate::import_failures::failed_in_state(&state, "planning"));
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn successful_tools_reimport_clears_every_part_failure() {
+        let home = temp_home("tools-clear");
+        let state = home.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        for key in ["tools", "planning", "fragment-models", "field-guide"] {
+            crate::import_failures::mark(&state, key, "previous failure").unwrap();
+        }
+        let attempted =
+            crate::data_manager::section_option_keys(atlas_core::Game::Subnautica, "tools");
+        update_import_failures(
+            &state,
+            &attempted,
+            "[00:01:00] Imported tools\n\
+             [00:01:00] Imported planning\n\
+             [00:01:00] Imported fragment-models\n\
+             [00:01:00] Imported field-guide\n",
+            &Ok(()),
+            false,
+            false,
+        );
+        for key in ["tools", "planning", "fragment-models", "field-guide"] {
+            assert!(
+                !crate::import_failures::failed_in_state(&state, key),
+                "{key} must clear after a successful Tools reimport"
+            );
+        }
         let _ = std::fs::remove_dir_all(home);
     }
 

@@ -44,8 +44,13 @@ _digest_memo = {}
 def file_digest(path, use_memo=True):
     """SHA-256 of a file's bytes, or None when it cannot be read.
 
-    Memoisation keys on size/mtime, which cannot distinguish a
-    same-size edit inside the filesystem's timestamp granularity.
+    Memoisation keys on size/mtime plus a sampled content hash:
+    size/mtime alone cannot distinguish a same-size edit inside the
+    filesystem's timestamp granularity (CI runners rewrite test
+    fixtures within one tick), which served the stale digest and
+    therefore the stale cache key.  The sampled hash is the same
+    bounded identity stat_identity uses for large inputs; small
+    files sample whole, so their memo simply never hits stale.
     Callers hashing small files whose exact contents matter (code)
     pass use_memo=False and always hash the bytes.
     """
@@ -56,7 +61,12 @@ def file_digest(path, use_memo=True):
             stat = path.stat()
         except OSError:
             return None
-        memo_key = (str(path), stat.st_size, stat.st_mtime_ns)
+        memo_key = (
+            str(path),
+            stat.st_size,
+            stat.st_mtime_ns,
+            sampled_digest(path, stat.st_size),
+        )
         cached = _digest_memo.get(memo_key)
         if cached is not None:
             return cached

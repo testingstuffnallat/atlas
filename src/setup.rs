@@ -1343,6 +1343,7 @@ impl Setup {
                     format!("{name}, {}, {}", request.part, request.action)
                 }
             }
+            ImportMode::Section(key) if key == "tools" => "Tools".into(),
             ImportMode::Section(key) => crate::data_manager::parts_for(self.profile)
                 .into_iter()
                 .find(|p| p.key == *key)

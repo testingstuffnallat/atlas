@@ -43,6 +43,19 @@ class DataManagerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             sections.files("../", "subnautica")
 
+    def test_tools_group_selects_every_planning_part(self):
+        # "planning" is one part; the entire Tools section key must
+        # select the whole Planning group or a failed sibling part
+        # stays Failed Import after a successful reimport.
+        self.assertEqual(
+            [part["key"] for part in sections.selected("tools", "subnautica")],
+            ["planning", "fragment-models", "field-guide"],
+        )
+        self.assertEqual(
+            [part["key"] for part in sections.selected("planning", "subnautica")],
+            ["planning"],
+        )
+
     def test_delete_each_media_subtype_preserves_entries_and_other_sections(self):
         for key, folder, doc, field in [
             ("icons", "crafting-icons", "recipes.json", "icon"),

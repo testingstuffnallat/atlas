@@ -4055,10 +4055,16 @@ class Importer:
         """Mark generated files ready for file-level joins.
 
         Producers call this once a file is fully written in their
-        build tree. Consumers joining on that file then seed from
-        the producer's build tree immediately instead of waiting
-        for the whole producer node (terrain, publish, unrelated
-        subparts) to finish. No-op outside the setup DAG.
+        build tree. Consumers joining on that file then seed from a
+        snapshot taken here instead of waiting for the whole producer
+        node (terrain, publish, unrelated subparts) to finish. The
+        snapshot must outlive the producer: its isolated build tree
+        is torn down when the node ends, which can be long before a
+        consumer blocked on another join copies the file (planning
+        signalled planning.json, published and tore down while
+        field-guide still waited on encyclopedia prefab data, then
+        field-guide copied from the deleted tree and failed).
+        No-op outside the setup DAG.
         """
         local = self.__dict__.setdefault("_local", threading.local())
         node = getattr(local, "node", None)
@@ -4068,7 +4074,36 @@ class Importer:
         events, sources, lock = registry
         with lock:
             for name in names:
-                sources[(node, name)] = self.build / "data" / name
+                source = self.build / "data" / name
+                snapshot = self.scratch / "ready-files" / node / name
+                if source.is_dir():
+                    if snapshot.exists():
+                        shutil.rmtree(snapshot)
+                    sections.ensure_dir(snapshot.parent, parents=True, exist_ok=True)
+
+                    def link_or_copy(src, dst):
+                        try:
+                            os.link(src, dst)
+                        except OSError:
+                            shutil.copy2(src, dst)
+
+                    shutil.copytree(source, snapshot, copy_function=link_or_copy)
+                elif source.is_file():
+                    sections.ensure_dir(snapshot.parent, parents=True, exist_ok=True)
+                    if snapshot.exists() and not sections.same_file(
+                        source, snapshot
+                    ):
+                        snapshot.unlink()
+                    if not snapshot.exists():
+                        try:
+                            os.link(source, snapshot)
+                        except OSError:
+                            sections.copy_file(source, snapshot)
+                else:
+                    # Nothing generated to snapshot; consumers fall
+                    # back to the published dataset at their join.
+                    snapshot = source
+                sources[(node, name)] = snapshot
                 events.setdefault((node, name), threading.Event()).set()
 
     def _await_dependencies(self, join):
@@ -4091,6 +4126,11 @@ class Importer:
         with self.__dict__.setdefault("_publish_lock", threading.Lock()):
             for name in self._JOIN_SEEDS.get(join, ()):
                 source = ready_sources.get(name, self.output / name)
+                if not source.exists():
+                    # A ready source can still vanish if its producer
+                    # published and tore down before this join; the
+                    # published dataset then holds the same file.
+                    source = self.output / name
                 if source.is_dir():
                     shutil.copytree(
                         source, self.build / "data" / name, dirs_exist_ok=True
@@ -4120,6 +4160,11 @@ class Importer:
                 options = ["event-entries", "audio"]
             elif key == "map":
                 options = ["map-mesh", "map-textures"]
+            elif key in sections.GROUPS:
+                options = [
+                    part["key"]
+                    for part in sections.selected(key, self.profile)
+                ]
             else:
                 options = [key]
         # The setup map node imports one named profile; record that
@@ -4159,6 +4204,11 @@ class Importer:
             )
         if key == "all":
             return []
+        if key in sections.GROUPS:
+            # Name the failed parts exactly: a later successful
+            # entire-section reimport clears each part it proves,
+            # and a failed sibling must not hide behind the group.
+            return [part_id for part_id in failed if part_id != key]
         return [key]
 
     def execute_addon(
@@ -4248,10 +4298,14 @@ class Importer:
                 status="succeeded",
                 message=f"Imported {key}",
             )
-            # The combined events section covers two setup options;
-            # name each one so clearing needs no group expansion.
-            if key == "events":
-                for option in ("event-entries", "audio"):
+            # Name every part this section actually imported, so a
+            # successful entire-section reimport clears each part's
+            # previous Failed Import (a field-guide failure must not
+            # survive a 100% Tools reimport). Fragment models emit
+            # their own result, including a graceful catalog
+            # failure this success must not overwrite.
+            for option in self._success_options(key, skip_textures):
+                if option != key:
                     emit(
                         event="import-option-result",
                         stage=key,
@@ -4260,6 +4314,25 @@ class Importer:
                         message=f"Imported {option}",
                     )
         return result
+
+    def _success_options(self, key, skip_textures=False):
+        """Part options a successful section import proves."""
+        try:
+            parts = sections.selected(key, self.profile)
+        except ValueError:
+            return []
+        if key == "map":
+            parts = [
+                part
+                for part in parts
+                if part["key"]
+                not in ("aurora-models", "base-models", "object-models")
+            ]
+        if skip_textures:
+            parts = [part for part in parts if part["key"] != "terrain-colours"]
+        return [
+            part["key"] for part in parts if part["key"] != "fragment-models"
+        ]
 
     # Producer section for each prerequisite file a standalone
     # checkbox may need. A section enabled on its own must complete
