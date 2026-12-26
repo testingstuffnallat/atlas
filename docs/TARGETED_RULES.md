@@ -147,7 +147,18 @@ code.
   varies between games and decompiler versions. An event blueprint
   route with mode 0 only adds the blueprint to the PDA list and does
   not count as an unlock route; a legacy event route without a mode
-  is unknown and does not count either.
+  is unknown and does not count either. Crafting rows use the same
+  graph (`recipe_is_unused`, `src/crafting/cache.rs`): a crafted row
+  with no route besides its own recipe existing – no world placement,
+  current ingredient use, field-guide source or blueprint route – is
+  unused and hidden by default under Legacy Recipes, even when the
+  extractor did not flag it legacy. The extractor flag only covers
+  recipes with no CraftData category or on the blacklist, so cut
+  recipes that keep their category were missed; no item names are
+  listed. Show Legacy Recipes and Show Only Unused reveal them, and
+  a selected row stays visible. With incomplete evidence nothing is
+  classified by absence, and only the extractor legacy flag hides a
+  row.
   Classification by absence, including legacy-only TechTypes and
   crafting rows, requires complete evidence: all six files present
   as bounded regular files, nested records matching the shapes their

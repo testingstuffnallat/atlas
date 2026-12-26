@@ -313,13 +313,45 @@ impl Evidence {
                 || (self.raw_recipe_techs.contains(tech) && self.resource_is_unobtainable(tech)))
     }
 
+    /// Whether the evidence snapshot is complete enough to classify
+    /// by absence at all.
+    pub(crate) fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    /// A route to this TechType other than its own recipe existing:
+    /// world placement or spawn, use as an ingredient in a current
+    /// recipe, a field-guide source, or a blueprint route. A recipe
+    /// in TechData is not proof the game ever offers it: cut recipes
+    /// keep their CraftData category, so the extractor's legacy flag
+    /// (no category, or blacklisted) misses them, and counting the
+    /// recipe itself as a route made them look obtainable.
+    fn has_route_besides_own_recipe(&self, tech: &str) -> bool {
+        self.world_techs.contains(tech)
+            || self.current_recipe_uses.contains(tech)
+            || self.sourced_techs.contains(tech)
+            || self.blueprint_techs.contains(tech)
+    }
+
     /// Crafting rows carry their own legacy flag; a current raw row can
     /// still be unused when the reachability graph finds no route to it.
     /// As above, positive route evidence wins over the legacy flag, and
-    /// incomplete evidence never hides a row as legacy-only.
+    /// incomplete evidence never hides a row as legacy-only. A crafted
+    /// row with no route besides its own recipe is unused whether or
+    /// not the extractor flagged it legacy, matching Blueprints,
+    /// which already hide rows with no recovered unlock route.
     pub(crate) fn recipe_is_unused(&self, tech: &str, legacy: bool, has_ingredients: bool) -> bool {
-        (self.complete && legacy && !self.has_positive_route(tech))
-            || (!has_ingredients && self.resource_is_unobtainable(tech))
+        if !self.complete || tech.is_empty() {
+            return false;
+        }
+        if legacy && !self.has_positive_route(tech) {
+            return true;
+        }
+        if has_ingredients {
+            !self.has_route_besides_own_recipe(tech)
+        } else {
+            self.resource_is_unobtainable(tech)
+        }
     }
 
     #[cfg(test)]
@@ -1292,6 +1324,13 @@ mod tests {
         }
         assert!(evidence.tech_is_unused("LegacyThing"));
         assert!(evidence.recipe_is_unused("LegacyThing", true, true));
+        // A categorised recipe with no route besides itself is
+        // unused even though the extractor did not flag it legacy;
+        // a blueprint route (CurrentThing) or ingredient use in a
+        // current recipe (DroppedOre) rescues a row.
+        assert!(evidence.recipe_is_unused("CraftedOre", false, true));
+        assert!(!evidence.recipe_is_unused("CurrentThing", false, true));
+        assert!(!evidence.recipe_is_unused("DroppedOre", false, false));
     }
 
     #[test]

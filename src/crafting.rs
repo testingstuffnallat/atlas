@@ -10,8 +10,8 @@ struct CategoryNode {
     items: Vec<Arc<Item>>,
 }
 // Preserve the imported game menu hierarchy rather than deriving categories from item names.
-fn category_path(item: &Item) -> Vec<&str> {
-    if item.legacy {
+fn category_path(item: &Item, legacy_group: bool) -> Vec<&str> {
+    if legacy_group {
         return vec!["Legacy Recipes", &item.category];
     }
     match item.category.as_str() {
@@ -49,11 +49,11 @@ fn category_path(item: &Item) -> Vec<&str> {
 /// levels, but the item rows themselves only showed the raw imported
 /// category (`Equipment`), so the hierarchy was not visible on the
 /// row. The first two path levels name the station and its group.
-fn category_label(item: &Item) -> String {
-    if item.legacy {
+fn category_label(item: &Item, legacy_group: bool) -> String {
+    if legacy_group {
         return format!("{} (Legacy)", item.category);
     }
-    category_path(item)
+    category_path(item, false)
         .into_iter()
         .take(2)
         .collect::<Vec<_>>()
@@ -302,7 +302,7 @@ impl Crafting {
             crate::ui_polish::paint_icon_aspect(ui, &texture, rect);
         }
     }
-    fn item_text(&self, ui: &mut egui::Ui, item: &Item, width: f32) {
+    fn item_text(&self, ui: &mut egui::Ui, item: &Item, width: f32, legacy_group: bool) {
         ui.vertical(|ui| {
             ui.set_width(width.max(24.0));
             ui.set_max_width(width.max(24.0));
@@ -313,16 +313,20 @@ impl Crafting {
             )
             .on_hover_text(item_label(item));
             ui.add(
-                egui::Label::new(RichText::new(category_label(item)).small().color(MUTED()))
-                    .wrap()
-                    .halign(egui::Align::Min),
+                egui::Label::new(
+                    RichText::new(category_label(item, legacy_group))
+                        .small()
+                        .color(MUTED()),
+                )
+                .wrap()
+                .halign(egui::Align::Min),
             );
         });
     }
     /// Height of the two-line name/category block at `width`, so the
     /// icon slot can centre against the text instead of sitting at
     /// the top of a taller row.
-    fn item_text_height(ui: &egui::Ui, item: &Item, width: f32) -> f32 {
+    fn item_text_height(ui: &egui::Ui, item: &Item, width: f32, legacy_group: bool) -> f32 {
         crate::ui_polish::wrapped_text_height(
             ui,
             RichText::new(item_label(item)).strong().into(),
@@ -331,7 +335,9 @@ impl Crafting {
         ) + ui.spacing().item_spacing.y
             + crate::ui_polish::wrapped_text_height(
                 ui,
-                RichText::new(category_label(item)).small().into(),
+                RichText::new(category_label(item, legacy_group))
+                    .small()
+                    .into(),
                 width.max(24.0),
                 egui::TextStyle::Small,
             )
@@ -355,6 +361,7 @@ impl Crafting {
         }
     }
     fn item_row(&mut self, ui: &mut egui::Ui, item: &Item) {
+        let legacy_group = self.browse.is_legacy_group(&item.id);
         let mut count = self.plan.selected.get(&item.id).copied().unwrap_or(0);
         let focused = self.focused_item.as_deref() == Some(item.id.as_str());
         let mut row_clicked = false;
@@ -387,10 +394,15 @@ impl Crafting {
                     if crafting_item_row_stacked(available, icon, stepper, gap) {
                         ui.vertical(|ui| {
                             let text_width = available - icon - if icon > 0.0 { gap } else { 0.0 };
-                            let height = icon.max(Self::item_text_height(ui, item, text_width));
+                            let height = icon.max(Self::item_text_height(
+                                ui,
+                                item,
+                                text_width,
+                                legacy_group,
+                            ));
                             crate::ui_polish::centered_row(ui, available, height, |ui| {
                                 self.icon(ui, item.icon.as_deref(), crate::ui_polish::ICON_SLOT);
-                                self.item_text(ui, item, text_width);
+                                self.item_text(ui, item, text_width, legacy_group);
                             });
                             ui.horizontal(|ui| {
                                 Self::item_stepper(ui, item, &mut count);
@@ -400,11 +412,11 @@ impl Crafting {
                         let text_width =
                             available - icon - stepper - gap * if icon > 0.0 { 2.0 } else { 1.0 };
                         let height = icon
-                            .max(Self::item_text_height(ui, item, text_width))
+                            .max(Self::item_text_height(ui, item, text_width, legacy_group))
                             .max(28.0);
                         crate::ui_polish::centered_row(ui, available, height, |ui| {
                             self.icon(ui, item.icon.as_deref(), crate::ui_polish::ICON_SLOT);
-                            self.item_text(ui, item, text_width);
+                            self.item_text(ui, item, text_width, legacy_group);
                             Self::item_stepper(ui, item, &mut count);
                         });
                     }
@@ -1222,25 +1234,38 @@ mod tests {
             legacy: false,
         };
         assert_eq!(
-            category_path(&item("Exterior Light", "light")),
+            category_path(&item("Exterior Light", "light"), false),
             ["Builder Tool", "Exterior Modules"]
         );
         assert_eq!(
-            category_path(&item("Constructor", "rocket_stage")),
+            category_path(&item("Constructor", "rocket_stage"), false),
             ["Neptune Launch Platform"]
         );
         assert_eq!(
-            category_path(&item("Water", "drink")),
+            category_path(&item("Water", "drink"), false),
             ["Fabricator", "Water"]
         );
         assert_eq!(
-            category_label(&item("Equipment", "suit")),
+            category_label(&item("Equipment", "suit"), false),
             "Fabricator: Personal"
         );
-        assert_eq!(category_label(&item("Water", "drink")), "Fabricator: Water");
         assert_eq!(
-            category_label(&item("Raw materials", "ore")),
+            category_label(&item("Water", "drink"), false),
+            "Fabricator: Water"
+        );
+        assert_eq!(
+            category_label(&item("Raw materials", "ore"), false),
             "Raw Materials"
+        );
+        // A row classified unused groups as legacy even when the
+        // extractor did not flag the recipe itself.
+        assert_eq!(
+            category_path(&item("Interior Module", "cut"), true),
+            ["Legacy Recipes", "Interior Module"]
+        );
+        assert_eq!(
+            category_label(&item("Interior Module", "cut"), true),
+            "Interior Module (Legacy)"
         );
     }
     #[test]

@@ -162,6 +162,11 @@ impl Atlas {
                                     self.inspect_entity = None;
                                 }
                                 let response = frame.show(ui, |ui| {
+                                    // Same full-width box as every
+                                    // other selectable list row: the
+                                    // selected highlight spans the
+                                    // panel however short the name is.
+                                    ui.set_min_width(ui.available_width().max(0.0));
                                     ui.push_id(index, |ui| {
                                         // Bounded centred row: the
                                         // right-aligned buttons must

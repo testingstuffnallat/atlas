@@ -378,16 +378,34 @@ impl Planner {
                 } else {
                     0.0
                 };
-                let text_width = (available - icon - ui.spacing().item_spacing.x).max(40.0);
+                let text_width = (available - icon - ui.spacing().item_spacing.x).max(0.0);
                 let cost = self.compact_cost(&piece);
                 let integrity =
                     crate::base_planner_energy::piece_integrity(&self.data.rules, &piece);
-                let mut text_height = crate::ui_polish::wrapped_text_height(
-                    ui,
-                    RichText::new(piece.display_label()).into(),
-                    text_width,
-                    egui::TextStyle::Body,
-                ) + ui.spacing().item_spacing.y
+                // Base Planning is the one screen where names cut off
+                // with an ellipsis instead of wrapping: the integrity
+                // value is a separate right-aligned box on the name
+                // line, so the name reserves its width first and the
+                // box itself never wraps or drops to a second line.
+                // That also caps the row's minimum width at the panel
+                // width, so dragging the panel narrow cannot snap it
+                // back to the content width.
+                let integrity_text = (integrity != 0.).then(|| format!("{integrity:+.2}"));
+                let integrity_width = integrity_text
+                    .as_deref()
+                    .map(|text| crate::ui_polish::value_box_width(ui, text))
+                    .unwrap_or(0.0);
+                let name_width = (text_width
+                    - integrity_width
+                    - if integrity_width > 0.0 {
+                        ui.spacing().item_spacing.x
+                    } else {
+                        0.0
+                    })
+                .max(0.0);
+                let name_height = crate::ui_polish::row_height(ui);
+                let mut text_height = name_height
+                    + ui.spacing().item_spacing.y
                     + crate::ui_polish::wrapped_text_height(
                         ui,
                         RichText::new(&cost).small().into(),
@@ -408,39 +426,46 @@ impl Planner {
                     ui.vertical(|ui| {
                         ui.set_width(text_width);
                         ui.set_max_width(text_width);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(if active {
-                                RichText::new(piece.display_label()).strong()
-                            } else {
-                                RichText::new(piece.display_label())
-                            });
-                            if integrity != 0. {
-                                // Button-like value box beside the
-                                // name: green for positive, red for
-                                // negative, sign kept, no label.
-                                let color = if integrity > 0. {
-                                    crate::ui_polish::GREEN()
+                        crate::ui_polish::centered_row(ui, text_width, name_height, |ui| {
+                            let name = piece.display_label();
+                            crate::ui_polish::truncated_label(
+                                ui,
+                                name_width,
+                                if active {
+                                    RichText::new(&name).strong()
                                 } else {
-                                    crate::ui_polish::RED()
-                                };
-                                egui::Frame::new()
-                                    .fill(color.gamma_multiply(0.14))
-                                    .stroke(egui::Stroke::new(1.0_f32, color.gamma_multiply(0.55)))
-                                    .corner_radius(crate::ui_polish::CONTROL_RADIUS)
-                                    .inner_margin(egui::Margin::symmetric(7, 2))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(format!("{integrity:+.2}"))
-                                                .small()
-                                                .strong()
-                                                .color(color),
+                                    RichText::new(&name)
+                                },
+                                &name,
+                            );
+                            if let Some(text) = &integrity_text {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        crate::ui_polish::value_box(
+                                            ui,
+                                            text,
+                                            if integrity > 0. {
+                                                crate::ui_polish::GREEN()
+                                            } else {
+                                                crate::ui_polish::RED()
+                                            },
+                                            "Integrity",
+                                            integrity_width,
                                         );
-                                    })
-                                    .response
-                                    .on_hover_text("Integrity");
+                                    },
+                                );
                             }
                         });
-                        ui.weak(RichText::new(&cost).small());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&cost)
+                                    .small()
+                                    .color(crate::ui_polish::MUTED()),
+                            )
+                            .wrap()
+                            .halign(egui::Align::Min),
+                        );
                         if piece.mesh.is_empty() {
                             ui.weak(RichText::new("No imported model available").small());
                         }
@@ -2118,18 +2143,25 @@ impl Planner {
                     .as_deref()
                     .and_then(|key| rules::find_piece(&self.data.pieces, key))
                 {
-                    crate::ui_polish::badge(
+                    // Same Base Planning name exception: cut off
+                    // with an ellipsis at the panel width instead of
+                    // widening the panel back when it is dragged
+                    // narrow. Full text stays on hover.
+                    let badge_text = format!(
+                        "{}: {}",
+                        if self.inspect {
+                            "Inspecting"
+                        } else {
+                            "Placing"
+                        },
+                        piece.display_label()
+                    );
+                    crate::ui_polish::value_box(
                         ui,
-                        &format!(
-                            "{}: {}",
-                            if self.inspect {
-                                "Inspecting"
-                            } else {
-                                "Placing"
-                            },
-                            piece.display_label()
-                        ),
+                        &badge_text,
                         crate::ui_polish::ACCENT(),
+                        &badge_text,
+                        ui.available_width(),
                     );
                 } else if !self.selected_ids.is_empty() {
                     crate::ui_polish::badge(
@@ -2154,7 +2186,17 @@ impl Planner {
                     }
                     ui.label(format!("{}º", self.yaw as u16 * 90));
                 });
-                if ui.button("Deselect Catalogue Piece").clicked() {
+                // Constrained to the panel width so this long label
+                // cannot hold the panel wider than the user dragged
+                // it; it wraps inside the button at narrow widths.
+                if ui
+                    .add_sized(
+                        [ui.available_width(), crate::ui_polish::row_height(ui)],
+                        egui::Button::new("Deselect Catalogue Piece")
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                    )
+                    .clicked()
+                {
                     self.selected_piece = None;
                 }
                 let remove_selected = ui.add_enabled(
@@ -2862,8 +2904,12 @@ mod tests {
     }
     #[test]
     fn planner_sidebars_can_be_dragged_smaller_with_large_text() {
-        fn draw(app: &mut Planner, ctx: &egui::Context, events: Vec<egui::Event>) {
-            let _ = ctx.run(
+        fn draw(
+            app: &mut Planner,
+            ctx: &egui::Context,
+            events: Vec<egui::Event>,
+        ) -> egui::FullOutput {
+            ctx.run(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -2879,7 +2925,7 @@ mod tests {
                         ui.label("3D Canvas");
                     });
                 },
-            );
+            )
         }
         fn panel(ctx: &egui::Context, id: &str) -> egui::Rect {
             egui::containers::panel::PanelState::load(ctx, egui::Id::new(id))
@@ -2916,6 +2962,20 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("atlas-sidebar-resize-{}", std::process::id()));
         let mut app = Planner::new(root.join("data"), root.join("state"));
+        // A long catalogue name with an integrity value, selected
+        // and searched so its row and the Placing badge are on
+        // screen: both used to hold the panel at content width.
+        app.data.pieces = vec![Piece {
+            tech: "LongPiece".into(),
+            name: "Very Long Catalogue Piece Name That Cannot Fit".into(),
+            category: vec!["Base Pieces".into()],
+            mesh: "test.atlasmesh".into(),
+            integrity: 1.5,
+            ..Default::default()
+        }]
+        .into();
+        app.selected_piece = Some("LongPiece".into());
+        app.search = "very".into();
         let ctx = egui::Context::default();
         ctx.style_mut(|s| s.animation_time = 0.);
         crate::apply_atlas_theme(&ctx, 26.);
@@ -2979,6 +3039,25 @@ mod tests {
         draw(&mut app, &ctx, vec![]);
         assert!((panel(&ctx, "base-options").width() - 240.).abs() <= 1.);
         assert!((panel(&ctx, "base-requirements").width() - 280.).abs() <= 1.);
+        // At minimum width the name cuts off with an ellipsis and
+        // the integrity box stays one line inside the panel.
+        let output = draw(&mut app, &ctx, vec![]);
+        let left = panel(&ctx, "base-options");
+        let mut truncated = false;
+        let mut integrity_inside = false;
+        for shape in &output.shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                if text.galley.text().contains('\u{2026}') && text.galley.text().contains("Very") {
+                    truncated = true;
+                }
+                if text.galley.text() == "+1.50" {
+                    assert_eq!(text.galley.rows.len(), 1);
+                    integrity_inside = text.pos.x + text.galley.size().x <= left.right() + 1.;
+                }
+            }
+        }
+        assert!(truncated, "catalogue name did not truncate");
+        assert!(integrity_inside, "integrity box escaped the panel");
         std::fs::remove_dir_all(root).unwrap();
     }
 

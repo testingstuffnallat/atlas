@@ -1959,6 +1959,64 @@ pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
     response.on_hover_text(text)
 }
 
+/// Width a `value_box` showing `text` needs, so callers can reserve
+/// it beside a truncating name and right-align the box.
+pub fn value_box_width(ui: &egui::Ui, text: &str) -> f32 {
+    let label = ui
+        .painter()
+        .layout_no_wrap(
+            text.to_owned(),
+            egui::TextStyle::Small.resolve(ui.style()),
+            Color32::WHITE,
+        )
+        .size()
+        .x;
+    label + BADGE_HORIZONTAL_PADDING + 2.0
+}
+
+/// A separate value element beside a name: one line, never wrapping,
+/// truncating with an ellipsis only if `max_width` cannot fit it.
+/// The integrity box in Base Planning is the model: the name gives
+/// up width first, the value keeps its measured slot.
+pub fn value_box(
+    ui: &mut egui::Ui,
+    text: &str,
+    color: Color32,
+    tooltip: &str,
+    max_width: f32,
+) -> egui::Response {
+    let width = value_box_width(ui, text).min(max_width.max(0.0));
+    let height = ui.text_style_height(&egui::TextStyle::Small) + 6.0;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect(
+            rect,
+            CONTROL_RADIUS,
+            color.gamma_multiply(0.14),
+            egui::Stroke::new(1.0_f32, color.gamma_multiply(0.55)),
+            egui::StrokeKind::Inside,
+        );
+        let inner = rect.shrink2(egui::vec2(BADGE_HORIZONTAL_PADDING / 2.0, 0.0));
+        let job = egui::WidgetText::from(RichText::new(text).small().strong().color(color))
+            .into_layout_job(
+                ui.style(),
+                egui::FontSelection::Style(egui::TextStyle::Small),
+                egui::Align::Center,
+            );
+        let mut job = (*job).clone();
+        job.wrap.max_width = inner.width().max(0.0);
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        let galley = ui.painter().layout_job(job);
+        let pos = egui::pos2(
+            rect.center().x - galley.size().x / 2.0,
+            rect.center().y - galley.size().y / 2.0,
+        );
+        ui.painter().galley(pos, galley, color);
+    }
+    response.on_hover_text(tooltip)
+}
+
 // ------------------------------------------------------------ search field
 /// The one search field: full width of its column (less the reserved
 /// clear-button slot, so the field never shifts when text appears),
@@ -2040,7 +2098,11 @@ pub fn error_label(ui: &mut egui::Ui, text: impl Into<RichText>) -> egui::Respon
 
 // ------------------------------------------------------------ selectable row
 /// Frame for a selectable list row: `SELECTED_FILL` and the shared
-/// row radius when selected, `unselected_fill` otherwise.
+/// row radius when selected, `unselected_fill` otherwise. The box
+/// always spans the full available width, never shrinking to its
+/// content, so every row in a list has the same width and the
+/// selected highlight reaches the panel edge (less the list inset)
+/// however short the name or cost line is.
 pub fn selectable_frame<R>(
     ui: &mut egui::Ui,
     selected: bool,
@@ -2067,7 +2129,14 @@ pub fn selectable_frame_response<R>(
         })
         .inner_margin(margin)
         .corner_radius(ROW_RADIUS)
-        .show(ui, content);
+        .show(ui, |ui| {
+            // Pin the content to the width the frame was offered:
+            // egui frames otherwise shrink to their content, so a
+            // short row painted a narrower box than its neighbours
+            // and the highlight stopped short of the panel edge.
+            ui.set_min_width(ui.available_width().max(0.0));
+            content(ui)
+        });
     (response.inner, response.response)
 }
 
@@ -5150,6 +5219,138 @@ mod tests {
             rects.1
         );
         assert!(rects.1.right() <= 320. + 20., "button {:?}", rects.1);
+    }
+
+    #[test]
+    fn value_box_never_wraps_and_caps_at_max_width() {
+        let ctx = egui::Context::default();
+        crate::apply_atlas_theme(&ctx, 18.0);
+        let mut rect = egui::Rect::NOTHING;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(420., 300.),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rect = value_box(
+                        ui,
+                        "Placing: Very Long Catalogue Piece Name",
+                        ACCENT(),
+                        "Placing: Very Long Catalogue Piece Name",
+                        120.,
+                    )
+                    .rect;
+                });
+            },
+        );
+        assert!((rect.width() - 120.).abs() < 1., "{rect:?}");
+        assert!(rect.height() < 40., "{rect:?}");
+        for shape in &output.shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                assert_eq!(text.galley.rows.len(), 1, "{:?}", text.galley.text());
+            }
+        }
+    }
+
+    #[test]
+    fn selectable_frame_rows_span_full_width_and_click_anywhere() {
+        // Base Planning catalogue regression: a short piece name
+        // painted a narrower selected box than its neighbours, and
+        // only the content area felt clickable. Every row box must
+        // span the full available width, and a click on the empty
+        // right side of a short row must still select it.
+        let ctx = egui::Context::default();
+        crate::apply_atlas_theme(&ctx, 18.0);
+        let mut widths = (0.0, 0.0, 0.0);
+        let mut clicked = false;
+        let mut click_pos = egui::Pos2::ZERO;
+        for frame in 0..4 {
+            let events = match frame {
+                2 => vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                3 => vec![egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                _ => Vec::new(),
+            };
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(420., 300.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        widths.2 = ui.available_width();
+                        let (_, short) = selectable_frame_response(
+                            ui,
+                            true,
+                            Color32::TRANSPARENT,
+                            SPACE_XS,
+                            |ui| {
+                                ui.label("Wall");
+                            },
+                        );
+                        widths.0 = short.rect.width();
+                        let (_, long) = selectable_frame_response(
+                            ui,
+                            false,
+                            Color32::TRANSPARENT,
+                            SPACE_XS,
+                            |ui| {
+                                ui.label("A very long catalogue piece name here");
+                            },
+                        );
+                        widths.1 = long.rect.width();
+                        let (_, row) = selectable_frame_clickable(
+                            ui,
+                            "test-full-width-row",
+                            true,
+                            Color32::TRANSPARENT,
+                            SPACE_XS,
+                            36.,
+                            |ui| {
+                                ui.label("Door");
+                            },
+                        );
+                        click_pos = egui::pos2(row.rect.right() - 6., row.rect.center().y);
+                        if row.clicked() {
+                            clicked = true;
+                        }
+                    });
+                },
+            );
+        }
+        assert!(
+            (widths.0 - widths.2).abs() < 1.0,
+            "short row {} vs available {}",
+            widths.0,
+            widths.2
+        );
+        assert!(
+            (widths.1 - widths.2).abs() < 1.0,
+            "long row {} vs available {}",
+            widths.1,
+            widths.2
+        );
+        assert!(clicked, "click on empty right side did not select");
     }
 
     #[test]

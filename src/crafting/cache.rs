@@ -10,6 +10,13 @@ pub(super) struct BrowseIndex {
     pub(super) by_id: BTreeMap<String, Arc<Item>>,
     text: BTreeMap<String, Vec<String>>,
     unused: BTreeSet<String>,
+    /// Rows hidden by default and grouped under Legacy Recipes when
+    /// shown: classified unused, or flagged legacy while evidence is
+    /// incomplete (the flag is then the only signal). A legacy flag
+    /// with positive route evidence and complete evidence is not in
+    /// this set, so current items an older import mis-flagged stay
+    /// in their normal category.
+    legacy_group: BTreeSet<String>,
     cached: Option<(FilterKey, Arc<BrowseResult>)>,
 }
 #[derive(PartialEq, Eq)]
@@ -29,6 +36,18 @@ impl BrowseIndex {
     pub(super) fn new(catalog: &Catalog, evidence: &crate::reachability::Evidence) -> Self {
         let mut index = Self::default();
         for item in catalog.items.values() {
+            let unused = evidence.recipe_is_unused(
+                &item.tech_type,
+                item.legacy,
+                !item.ingredients.is_empty(),
+            );
+            if unused {
+                index.unused.insert(item.id.clone());
+            }
+            let legacy_group = unused || (item.legacy && !evidence.is_complete());
+            if legacy_group {
+                index.legacy_group.insert(item.id.clone());
+            }
             index.text.insert(
                 item.id.clone(),
                 vec![
@@ -39,19 +58,18 @@ impl BrowseIndex {
                         .map(|id| format!("{id} [{id}]"))
                         .unwrap_or_default(),
                     item.category.to_lowercase(),
-                    category_path(item).join(" ").to_lowercase(),
+                    category_path(item, legacy_group).join(" ").to_lowercase(),
                 ],
             );
-            if evidence.recipe_is_unused(&item.tech_type, item.legacy, !item.ingredients.is_empty())
-            {
-                index.unused.insert(item.id.clone());
-            }
             let item = Arc::new(item.clone());
             index.by_id.insert(item.id.clone(), item.clone());
             index.ordered.push(item);
         }
         index.ordered.sort_by(|a, b| a.name.cmp(&b.name));
         index
+    }
+    pub(super) fn is_legacy_group(&self, id: &str) -> bool {
+        self.legacy_group.contains(id)
     }
     pub(super) fn filter(
         &mut self,
@@ -76,7 +94,7 @@ impl BrowseIndex {
         let mut result = BrowseResult::default();
         for item in &self.ordered {
             let selected = key.selected.contains(&item.id);
-            if (!item.legacy || legacy || selected || only_unused)
+            if (!self.legacy_group.contains(&item.id) || legacy || selected || only_unused)
                 && (!only_unused || self.unused.contains(&item.id))
                 && (!selected_only || selected)
                 && self.text[&item.id]
@@ -85,7 +103,7 @@ impl BrowseIndex {
             {
                 result.items.push(item.clone());
                 let mut branch = &mut result.tree;
-                for part in category_path(item) {
+                for part in category_path(item, self.legacy_group.contains(&item.id)) {
                     branch = branch.children.entry(part.into()).or_default();
                 }
                 branch.items.push(item.clone());
@@ -140,7 +158,7 @@ mod tests {
     }
     #[test]
     fn unchanged_inputs_reuse_results_and_edits_invalidate_the_right_cache() {
-        let c=Catalog::parse(r#"[{"id":"a","name":"A","tech_type":"A","category":"Tools","ingredients":[{"item":"raw","quantity":2}]},{"id":"raw","name":"Raw","tech_type":"Raw","category":"Raw materials"},{"id":"orphan","name":"Orphan ore","tech_type":"OrphanOre","category":"Raw materials"},{"id":"old","name":"Old thing","tech_type":"OldThing","category":"Tools","legacy":true,"ingredients":[{"item":"raw","quantity":1}]}]"#).unwrap();
+        let c=Catalog::parse(r#"[{"id":"a","name":"A","tech_type":"A","category":"Tools","ingredients":[{"item":"raw","quantity":2}]},{"id":"raw","name":"Raw","tech_type":"Raw","category":"Raw materials"},{"id":"orphan","name":"Orphan ore","tech_type":"OrphanOre","category":"Raw materials"},{"id":"old","name":"Old thing","tech_type":"OldThing","category":"Tools","legacy":true,"ingredients":[{"item":"raw","quantity":1}]},{"id":"cut","name":"Cut thing","tech_type":"CutThing","category":"Interior Module","ingredients":[{"item":"raw","quantity":1}]}]"#).unwrap();
         let mut p = Plan::default();
         p.selected.insert("a".into(), 1);
         let stock = BTreeMap::new();
@@ -184,7 +202,7 @@ mod tests {
         assert_eq!(check.checklist.remaining("a"), 2);
         assert_eq!(check.checklist.remaining("raw"), 4);
         assert_eq!(check.remaining_levels[&0]["raw"], 4);
-        let evidence = crate::reachability::Evidence::complete_for_test(&["Raw"], &[], &[], &[]);
+        let evidence = crate::reachability::Evidence::complete_for_test(&["Raw"], &[], &[], &["A"]);
         let mut index = BrowseIndex::new(&c, &evidence);
         let a = index.filter(&p, "".into(), false, false, false);
         let b = index.filter(&p, "".into(), false, false, false);
@@ -194,7 +212,7 @@ mod tests {
                 .iter()
                 .map(|item| item.id.as_str())
                 .collect::<Vec<_>>(),
-            ["a", "orphan", "raw"]
+            ["a", "raw"]
         );
         let b = index.filter(&p, "raw".into(), false, false, false);
         assert_eq!(
@@ -202,8 +220,23 @@ mod tests {
                 .iter()
                 .map(|item| item.id.as_str())
                 .collect::<Vec<_>>(),
-            ["orphan", "raw"]
+            ["raw"]
         );
+        // The unflagged cut recipe and the unobtainable raw row are
+        // hidden by default, grouped under Legacy Recipes when shown.
+        assert!(index.is_legacy_group("cut"));
+        assert!(index.is_legacy_group("orphan"));
+        assert!(!index.is_legacy_group("a"));
+        let shown = index.filter(&p, "".into(), true, false, false);
+        assert_eq!(
+            shown
+                .items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "cut", "old", "orphan", "raw"]
+        );
+        assert!(shown.tree.children.contains_key("Legacy Recipes"));
         let only_unused = index.filter(&p, "".into(), false, false, true);
         assert_eq!(
             only_unused
@@ -211,7 +244,7 @@ mod tests {
                 .iter()
                 .map(|item| item.id.as_str())
                 .collect::<Vec<_>>(),
-            ["old", "orphan"]
+            ["cut", "old", "orphan"]
         );
     }
 }
