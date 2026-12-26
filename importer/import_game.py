@@ -79,7 +79,7 @@ MAIN_SCENE_DUMP_FILTER = (
     "StoryHandTarget,BlueprintHandTarget,PrecursorDisableGunTerminal,"
     "PrecursorTeleporterActivationTerminal,Incubator,EscapePod,"
     "LaunchRocket,TimeCapsuleHandScanner,CuteFish,SeaEmperor,EnzymeBall,"
-    "LeakingRadiation,AuroraWarnings,PrecursorGunCentralColumn"
+    "LeakingRadiation,AuroraWarnings,PrecursorGunCentralColumn,TeleportCommandData"
 )
 
 
@@ -2441,6 +2441,13 @@ class Importer:
             "WorldEntityData.txt",
             self.build / "evidence/WorldEntityData.txt",
         )
+        # EntTechData is the game's prefab-stem TechType fallback;
+        # identifiers and capabilities read it from evidence.
+        self.copy_named(
+            resources,
+            "EntTechData.txt",
+            self.build / "evidence/EntTechData.txt",
+        )
         text = self.build / "work/inspection/textassets"
         self.asset(
             self.game / "resources.assets",
@@ -3732,6 +3739,27 @@ class Importer:
         )
         if not helper.is_file():
             helper = HERE / "SchemaProbe/bin/Release/net8.0/SchemaProbe.dll"
+        # TeleportCommandData is a serialized asset, not code: its
+        # location names are the accepted biome/goto values. The
+        # planning dumps above already filter for it in the main and
+        # essentials bundles; also try resources.assets, where
+        # scriptable objects often live. Absence is fine: the
+        # extractor then lists no values for those commands.
+        teleport = self.build / "work/commands-teleport"
+        self.asset(
+            self.game / "resources.assets",
+            teleport,
+            "-m",
+            "dump",
+            "-t",
+            "monoBehaviour",
+            "--filter-by-name",
+            "TeleportCommandData",
+            "-g",
+            "none",
+            "-f",
+            "assetName_pathID",
+        )
         evidence = self.build / "evidence/console-commands.json"
         self.run(
             [
@@ -3749,6 +3777,12 @@ class Importer:
             evidence,
             "--output",
             self.build / "data/commands.json",
+            "--teleport-data",
+            folder / "0",
+            "--teleport-data",
+            folder / "1",
+            "--teleport-data",
+            teleport,
         )
 
     def field_guide(self):

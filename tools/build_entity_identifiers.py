@@ -3,7 +3,7 @@
 from pathlib import Path
 from game_layout import game_root, bundle_dir, find_bundle, dotnet
 import json, re, hashlib
-from extract_object_capabilities import dump, scalar, goid
+from extract_object_capabilities import dump, scalar, goid, ent_tech_map
 
 BASE = Path(__file__).resolve().parents[1]
 ROOT = BASE
@@ -21,9 +21,15 @@ def build():
         )
     }
     by_name = {v: k for k, v in enum.items()}
+    ent_path = BASE / "evidence/EntTechData.txt"
+    ent_tech = (
+        ent_tech_map(ent_path.read_text(encoding="utf-8-sig"), enum)
+        if ent_path.exists()
+        else {}
+    )
     result = {}
     cache = {}
-    counts = {"metadata": 0, "prefab_root": 0, "unknown": 0}
+    counts = {"metadata": 0, "prefab_root": 0, "ent_tech": 0, "unknown": 0}
     for e in meta["types"]:
         tech = e["tech"]
         value = by_name.get(tech)
@@ -58,14 +64,21 @@ def build():
                 (
                     scalar(text, "type")
                     for name, text, _ in components
-                    if name == "TechTag"
-                    and goid(text) in roots
-                    and scalar(text, "m_Enabled") != 0
+                    # GetTechType reads a root TechTag whether or
+                    # not the component is enabled.
+                    if name == "TechTag" and goid(text) in roots
                 ),
                 None,
             )
             tech = enum.get(value)
             source = "prefab_root" if tech else "unknown"
+            if not tech:
+                # The game's own fallback identity for a prefab
+                # classId, keyed by exact prefab filename stem.
+                tech = ent_tech.get(Path(e["prefab"]).stem)
+                if tech:
+                    value = by_name.get(tech)
+                    source = "ent_tech"
         if not tech or value == 0:
             tech = None
             value = None
@@ -83,7 +96,7 @@ def build():
     (BASE / "evidence/entity-identifiers-method.json").write_text(
         json.dumps(
             {
-                "method": "Symbolic names and numeric IDs from the supplied game TechType enum and world metadata, with exact-root enabled TechTag fallback from existing AssetStudio dumps. Missing/None TechTypes remain unknown; prefab UUIDs are shown explicitly as prefab IDs rather than TechType IDs.",
+                "method": "Symbolic names and numeric IDs from the supplied game TechType enum and world metadata, with exact-root TechTag fallback (enabled or not, as CraftData.GetTechType reads it) from existing AssetStudio dumps, then the EntTechData prefab-stem mapping the game itself caches per classId. Missing/None TechTypes remain unknown; prefab UUIDs are shown explicitly as prefab IDs rather than TechType IDs.",
                 "counts": counts,
                 "enum_sha256": hashlib.sha256(
                     (BASE / "evidence/TechType.cs").read_bytes()

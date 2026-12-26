@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from PIL import Image
-from vehicle_bay_mask import read_mask
+from vehicle_bay_mask import read_mask, tech_type_names
 
 
 class VehicleBayMaskTests(unittest.TestCase):
@@ -48,6 +48,13 @@ class VehicleBayMaskTests(unittest.TestCase):
                 read_mask(
                     {"validCraftPositionMap": {"m_FileID": 0, "m_PathID": 99}}, root
                 )
+
+
+    def test_tech_type_names_from_enum_evidence(self):
+        names = tech_type_names(
+            "public enum TechType\n{\n    None = 0,\n    Example = 42,\n}\n"
+        )
+        self.assertEqual(names, {0: "None", 42: "Example"})
 
 
 if __name__ == "__main__":

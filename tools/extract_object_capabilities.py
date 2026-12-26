@@ -21,6 +21,24 @@ def scalar(text, key):
 
 
 
+def ent_tech_map(text, enum):
+    """Prefab stem -> TechType name from EntTechData.
+
+    This is the game's own fallback identity: CraftData caches
+    entClassTechTable[classId] from the prefab filename stem through
+    EntTechData, and GetTechType returns it when no TechTag answers.
+    Keys are exact stems and a later entry wins, as in the game.
+    """
+    result = {}
+    for stem, value in re.findall(
+        r'string prefabName = "([^"]+)"\s+SInt32 techType = (\d+)', text
+    ):
+        tech = enum.get(int(value))
+        if tech and tech != "None":
+            result[stem] = tech
+    return result
+
+
 def goid(text):
     m = re.search(
         r"PPtr<GameObject> m_GameObject\n\t\tint m_FileID = 0\n\t\tSInt64 m_PathID = (-?\d+)",
@@ -56,7 +74,7 @@ def dump(folder):
 
 
 # Derive capabilities from components and scanner records; absent evidence is not a positive match.
-def classify(entity, components, hierarchy, scanner, enum=None):
+def classify(entity, components, hierarchy, scanner, enum=None, ent_tech=""):
     """Actual root pickup defaults plus overlapping browsing classifications."""
     props = {k: None for k in ["Pickupable", "Scannable", "Interactive", "Item"]}
     roots = set()
@@ -86,32 +104,42 @@ def classify(entity, components, hierarchy, scanner, enum=None):
         )
     tech = entity["tech"]
     if not tech and enum is not None:
+        # CraftData.GetTechType reads a root TechTag whether or not
+        # the component is enabled, so identity does too; pickup and
+        # interaction above stay enabled-only. A None tag is no tech.
         tag = next(
             (
                 scalar(text, "type")
-                for name, text, path in root_components
-                if name == "TechTag"
+                for name, text, path in components or []
+                if name == "TechTag" and goid(text) in roots
             ),
             None,
         )
-        if tag is not None:
-            tech = enum.get(tag, "None")
+        if tag:
+            tech = enum.get(tag, "")
+    if not tech:
+        tech = ent_tech
     if tech:
         props["Scannable"] = tech in scanner
     p = entity["prefab"].lower()
     kind = category(entity)
     props.update(
-        PDA=("/pdas/" in p or "/abandonedbase pda/" in p),
-        DataBox=("/databoxes/" in p),
+        PDA=(kind == "PDA" or "/pdas/" in p or "/abandonedbase pda/" in p),
+        DataBox=(kind == "DataBox" or "/databoxes/" in p),
         Fragment=(kind == "Fragment"),
         Fauna=(kind == "Fauna"),
         Flora=(kind == "Flora"),
     )
     # These are browsing labels, not assertions about runtime behavior.
+    # Technical prefabs live under a technical folder segment wherever
+    # that segment sits in the path (WorldEntities/VFX/..., not only a
+    # leading vfx/), including atmosphere volumes and placed lights.
+    segments = set(p.split("/"))
     technical = (
-        p.startswith(("misc/", "vfx/"))
-        or "/slots/" in p
-        or any(s in p for s in ["/atmosphere/", "/triggers/", "/audio/"])
+        bool(
+            segments
+            & {"misc", "vfx", "slots", "spawns", "atmosphere", "triggers", "audio", "lights"}
+        )
         or (
             kind == "Other"
             and any(
@@ -158,6 +186,12 @@ def run():
             re.M,
         )
     }
+    ent_path = BASE / "evidence/EntTechData.txt"
+    ent_tech = (
+        ent_tech_map(ent_path.read_text(encoding="utf-8-sig"), enum)
+        if ent_path.exists()
+        else {}
+    )
     result = {}
     evidence = {}
     sources = {}
@@ -187,7 +221,12 @@ def run():
             cache[stem] = (components, folder)
         components, folder = cache[stem]
         props, known, root_components = classify(
-            entity, components, hierarchy, scanner, enum
+            entity,
+            components,
+            hierarchy,
+            scanner,
+            enum,
+            ent_tech.get(Path(entity["prefab"]).stem, ""),
         )
         if known:
             known_count += 1
@@ -231,7 +270,7 @@ def run():
         "limits": [
             "Pickupable is the enabled root component serialized isPickupable default. Runtime scripts, containment, inventory room and other conditions can alter pickup. Item means an enabled root Pickupable-derived component exists, including currently disabled pickup behavior.",
             "Interactive means an enabled component implements IHandTarget; it does not guarantee every scripted interaction currently succeeds.",
-            "Scannable means the world metadata or enabled root TechTag TechType has an extracted scanner entry; an enabled root TechTag supplements a missing world metadata TechType. A missing TechType in both sources remains unknown.",
+            "Scannable means the world metadata, root TechTag (enabled or not, as CraftData.GetTechType reads it) or EntTechData prefab-stem TechType has an extracted scanner entry. A missing TechType in every source remains unknown.",
             "A null value means corresponding component or TechType coverage is missing. Fauna, flora, fragment, scenery and technical tags are browsing classifications, not simulated behavior.",
         ],
         "source_dumps_sha256": sources,

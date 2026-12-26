@@ -73,7 +73,7 @@ route_data = dict(
 (BASE / "data/sea-treader-paths.json").write_text(
     json.dumps(route_data, indent=2) + "\n", encoding="utf-8"
 )
-from vehicle_bay_mask import read_mask, single
+from vehicle_bay_mask import read_mask, single, tech_type_names
 
 ci = single(MVB, "ConstructorInput.json")
 constructor = single(MVB, "Constructor.json")
@@ -122,8 +122,17 @@ def point(id):
 
 
 spawn = dict(default=point(root["defaultSpawnPoint"]["m_PathID"]))
+enum_path = BASE / "evidence/TechType.cs"
+tech_names = (
+    tech_type_names(enum_path.read_text(encoding="utf-8-sig"))
+    if enum_path.exists()
+    else {}
+)
 for p in root["spawnPoints"]:
-    spawn[{2000: "Seamoth", 5900: "RocketBase"}[p["techType"]]] = point(
+    # Serialized spawn points carry numeric TechTypes; name them from
+    # the selected game's enum, never a hard-coded ID table. An
+    # unresolvable ID stays numeric rather than guessing a vehicle.
+    spawn[tech_names.get(p["techType"], str(p["techType"]))] = point(
         p["transform"]["m_PathID"]
     )
 meta = dict(

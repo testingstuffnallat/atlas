@@ -1,7 +1,7 @@
 from test_support import data_file, evidence_file
 from pathlib import Path
 import unittest, json, struct, hashlib
-from extract_object_capabilities import classify
+from extract_object_capabilities import classify, ent_tech_map
 
 BASE = Path(__file__).resolve().parents[1]
 
@@ -48,6 +48,71 @@ class CapabilityTests(unittest.TestCase):
         flags, _, _ = classify(entity, components, hierarchy, set())
         self.assertFalse(flags["Pickupable"])
         self.assertFalse(flags["Item"])
+
+    def test_technical_segments_and_disabled_techtag_identity(self):
+        hierarchy = {"Pickupable": ["Pickupable"], "IHandTarget": ["Pickupable"]}
+        for prefab in [
+            "WorldEntities/VFX/xLavaJetSmokeSmall.prefab",
+            "WorldEntities/Lights/SafeShallows/Bounce.prefab",
+            "WorldEntities/Atmosphere/GrassyPlateaus/Normal.prefab",
+            "WorldEntities/Spawns/Spawn_Skyray_NoRoost.prefab",
+        ]:
+            flags, _, _ = classify(
+                dict(id="x", name="x", prefab=prefab, tech=""),
+                None,
+                hierarchy,
+                set(),
+            )
+            self.assertTrue(flags["Technical"], prefab)
+            self.assertFalse(flags["Scenery"], prefab)
+        # GetTechType reads a disabled root TechTag; a None tag is
+        # unknown, not a definite not-scannable.
+        root = "PPtr<GameObject> m_GameObject\n\t\tint m_FileID = 0\n\t\tSInt64 m_PathID = 1\n"
+        entity = dict(
+            id="x",
+            name="Rock",
+            prefab="WorldEntities/Doodads/Terrain/Rock.prefab",
+            tech="",
+        )
+        components = [
+            ("PrefabIdentifier", root + '\tstring classId = "x"\n', None),
+            ("TechTag", root + "\tUInt8 m_Enabled = 0\n\tSInt32 type = 7\n", None),
+        ]
+        flags, _, _ = classify(entity, components, hierarchy, {"RockScan"}, {7: "RockScan"})
+        self.assertTrue(flags["Scannable"])
+        components[1] = (
+            "TechTag",
+            root + "\tUInt8 m_Enabled = 1\n\tSInt32 type = 0\n",
+            None,
+        )
+        flags, _, _ = classify(entity, components, hierarchy, {"RockScan"}, {0: "None"})
+        self.assertIsNone(flags["Scannable"])
+
+    def test_ent_tech_map_and_scannable_fallback(self):
+        text = (
+            'string prefabName = "Rock"\n\tSInt32 techType = 7\n'
+            'string prefabName = "Rock"\n\tSInt32 techType = 8\n'
+            'string prefabName = "NoneThing"\n\tSInt32 techType = 0\n'
+        )
+        # Exact stems, later entry wins, None is no identity.
+        self.assertEqual(
+            ent_tech_map(text, {0: "None", 7: "RockScan", 8: "OtherScan"}),
+            {"Rock": "OtherScan"},
+        )
+        flags, _, _ = classify(
+            dict(
+                id="x",
+                name="Rock",
+                prefab="WorldEntities/Doodads/Terrain/Rock.prefab",
+                tech="",
+            ),
+            None,
+            {"Pickupable": [], "IHandTarget": []},
+            {"OtherScan"},
+            {},
+            "OtherScan",
+        )
+        self.assertTrue(flags["Scannable"])
 
     def test_catalog_capabilities_and_orange_tablet_match_world_placement(self):
         meta = json.loads((data_file("metadata.json")).read_text())

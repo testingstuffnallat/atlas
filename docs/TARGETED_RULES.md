@@ -1029,8 +1029,26 @@ code.
   the argument table or a local alias of it, and conversion calls
   applied to those reads. A parameter the handler converts in more
   than one way stays Text; literal flag arguments scanned for by
-  name are listed as Flag. Registration spelling wins over handler
-  spelling where they differ only in case.
+  name are listed as Flag. Literal values a parameter is compared
+  or switched against are listed as its known values. Registration
+  spelling wins over handler spelling where they differ only in
+  case. A handler with no registration call is marked
+  Not Registered and a registration with no handler No Handler,
+  because the console only dispatches registered commands to a
+  listener; attribute and callback handlers count as registered,
+  and with no registration evidence nothing is marked. Allowed
+  values are listed only where code proves them: literal
+  equality/switch values, or the members of the enum type the
+  handler converts the argument to, resolved in the handler's own
+  namespace first (`Story.GoalType`, not the global namesake). A
+  numeric range appears only where the handler clamps the parsed
+  value (`Mathf.Clamp`/`Clamp01`/`Min`/`Max` with literal bounds);
+  no clamp means no proven range and none is shown, so
+  `warp`/`warpforward` show none. `biome`/`goto`/`gotofast` match
+  against `TeleportCommandData.locations[].name`, a serialized
+  asset rather than assembly data, so the importer dumps that
+  asset (main/essentials bundles and resources.assets) and the
+  extractor lists its names when the dump is found.
 - Why: the game registers commands in code, not in a data table
   Atlas can read directly, so parameter meaning only exists in
   each handler's parsing code. Most handlers do not read the
@@ -1040,7 +1058,14 @@ code.
 - Evidence: `tools/test_commands.py` synthetic handler bodies, and
   a local run of SchemaProbe plus the extractor against a real
   Subnautica Assembly-CSharp.dll on 26 December 2026: 248 commands,
-  67 with parameters, up from 41 before this rule. Below Zero
-  coverage is unproven until a Planning reimport runs there.
+  67 with parameters, up from 41 before this rule; of those, 226
+  are reachable, 13 handlers are never registered and 9
+  registrations have no handler, 7 parameters carry literal known
+  values, 17 gain an enum domain (TechType, BiomeType,
+  Story.GoalType, two Mode enums, NotificationManager.Group) and
+  9 gain a clamped range. The biome/goto names are unproven until
+  a Planning reimport dumps TeleportCommandData from a real
+  install. Below Zero coverage is unproven until a Planning
+  reimport runs there.
 - Remove by: importing a structured command table if a game
   version ever ships one.

@@ -8,6 +8,16 @@ pub struct CommandParameter {
     pub kind: String,
     #[serde(default)]
     pub optional: bool,
+    #[serde(default)]
+    pub values: Vec<String>,
+    /// Proven effective range from a clamp in the handler; either
+    /// bound may be open. Absent means no range is proven.
+    #[serde(default)]
+    pub range: Option<(Option<f64>, Option<f64>)>,
+    /// Enum type whose members are this parameter's allowed values;
+    /// resolved into `values` at parse time.
+    #[serde(default)]
+    pub domain: Option<String>,
 }
 
 #[derive(Clone, Default, serde::Deserialize)]
@@ -19,6 +29,10 @@ pub struct Command {
     pub usage: String,
     #[serde(default)]
     pub sources: Vec<String>,
+    /// "not-registered" or "no-handler" when the game code proves
+    /// typing the command does nothing.
+    #[serde(default)]
+    pub unavailable: Option<String>,
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -31,11 +45,44 @@ struct CommandFile {
     /// parameters may be missing, so the list is incomplete.
     #[serde(default)]
     failures: Vec<serde_json::Value>,
+    #[serde(default)]
+    value_domains: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+fn range_label(range: (Option<f64>, Option<f64>)) -> String {
+    fn number(value: f64) -> String {
+        if value.fract() == 0.0 {
+            format!("{}", value as i64)
+        } else {
+            format!("{value}")
+        }
+    }
+    match range {
+        (Some(low), Some(high)) => format!("{}–{}", number(low), number(high)),
+        (Some(low), None) => format!("≥{}", number(low)),
+        (None, Some(high)) => format!("≤{}", number(high)),
+        (None, None) => String::new(),
+    }
 }
 
 pub fn parse_commands(bytes: &[u8]) -> Result<(Vec<Command>, usize), String> {
-    let file: CommandFile = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+    let mut file: CommandFile = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
     crate::reference_cache::check_schema_version("commands.json", file.schema_version, 1)?;
+    for command in &mut file.commands {
+        for parameter in &mut command.parameters {
+            if let Some(members) = parameter
+                .domain
+                .as_ref()
+                .and_then(|domain| file.value_domains.get(domain))
+            {
+                for member in members {
+                    if !parameter.values.contains(member) {
+                        parameter.values.push(member.clone());
+                    }
+                }
+            }
+        }
+    }
     Ok((file.commands, file.failures.len()))
 }
 
@@ -97,10 +144,10 @@ impl Dashboard {
                 query.is_empty()
                     || command.name.to_lowercase().contains(&query)
                     || command.usage.to_lowercase().contains(&query)
-                    || command
-                        .parameters
-                        .iter()
-                        .any(|p| p.name.to_lowercase().contains(&query))
+                    || command.parameters.iter().any(|p| {
+                        p.name.to_lowercase().contains(&query)
+                            || p.values.iter().any(|v| v.to_lowercase().contains(&query))
+                    })
             })
             .map(|(index, _)| index)
             .collect();
@@ -167,6 +214,17 @@ impl Dashboard {
                         if ui.button("Copy").clicked() {
                             ui.ctx().copy_text(command.usage.clone());
                         }
+                        if let Some(reason) = &command.unavailable {
+                            badge(
+                                ui,
+                                match reason.as_str() {
+                                    "not-registered" => "Not Registered",
+                                    "no-handler" => "No Handler",
+                                    _ => "Unavailable",
+                                },
+                                GOLD(),
+                            );
+                        }
                     });
                     if command.parameters.is_empty() {
                         ui.weak("No parameters.");
@@ -184,6 +242,22 @@ impl Dashboard {
                                     badge(ui, &parameter.kind, ACCENT());
                                     if parameter.optional {
                                         badge(ui, "Optional", GOLD());
+                                    }
+                                    if let Some(range) = parameter.range {
+                                        let label = range_label(range);
+                                        if !label.is_empty() {
+                                            badge(ui, &label, ACCENT());
+                                        }
+                                    }
+                                    for value in parameter.values.iter().take(24) {
+                                        badge(ui, value, ACCENT());
+                                    }
+                                    if parameter.values.len() > 24 {
+                                        badge(
+                                            ui,
+                                            &format!("+{} more", parameter.values.len() - 24),
+                                            ACCENT(),
+                                        );
                                     }
                                 });
                             }
@@ -211,11 +285,18 @@ mod tests {
     #[test]
     fn commands_parse_with_parameter_types() {
         let (commands, failures) = parse_commands(
-            br#"{"schema_version":1,"commands":[{"name":"give","usage":"give <Tech Type: Text>","parameters":[{"name":"Tech Type","type":"Text","optional":false}],"sources":["Example.OnConsoleCommand_give"]}],"failures":[{"type":"Broken"}]}"#,
+            br#"{"schema_version":1,"value_domains":{"Example.Mode":["Off","On"]},"commands":[{"name":"give","usage":"give <Tech Type: Text>","parameters":[{"name":"Tech Type","type":"Text","optional":false,"values":["all"],"range":[0,10],"domain":"Example.Mode"}],"sources":["Example.OnConsoleCommand_give"],"unavailable":"not-registered"}],"failures":[{"type":"Broken"}]}"#,
         )
         .unwrap();
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].parameters[0].kind, "Text");
         assert_eq!(failures, 1);
+        assert_eq!(commands[0].parameters[0].values, ["all", "Off", "On"]);
+        assert_eq!(
+            commands[0].parameters[0].range,
+            Some((Some(0.0), Some(10.0)))
+        );
+        assert_eq!(range_label((None, Some(10000.0))), "≤10000");
+        assert_eq!(commands[0].unavailable.as_deref(), Some("not-registered"));
     }
 }

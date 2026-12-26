@@ -16,14 +16,29 @@ def category(e):
         return "Precursor"
     if "tablet" in n or t.startswith("precursorkey"):
         return "Tablets"
-    if "precursor" in p + " " + t + " " + n:
-        return "Precursor"
+    # Specific object kinds win over the precursor theme: an emperor
+    # egg, a warper spawner and a precursor PDA are still an egg, a
+    # creature and a PDA for browsing and capability filters.
     if t == "pda" or "/pda/" in p or "pda" in stem:
         return "PDA"
     if "databox" in p or "databox" in t:
         return "DataBox"
     if "/eggs/" in p or t.endswith(("egg", "eggundiscovered")):
         return "Eggs"
+    if "/fragments/" in p or t.endswith("fragment"):
+        return "Fragment"
+    if "/creatures/" in p or t in ["floater", "largefloater"]:
+        return "Fauna"
+    if t == "timecapsule" or "timecapsule" in stem.replace(" ", "").replace("_", ""):
+        return "TimeCapsule"
+    # Actual vent prefabs only: atmosphere volumes and lights with
+    # vent names are technical scenery, not vents.
+    if "/environment/" in p and stem.startswith("thermalvent"):
+        return "ThermalVent"
+    if "/environment/" in p and stem.startswith("geyser"):
+        return "Geyser"
+    if "precursor" in p + " " + t + " " + n:
+        return "Precursor"
     if "escapepod" in p or "lifepod" in p:
         return "Lifepod"
     if "/environment/wrecks/explorablewreck_" in p or (
@@ -34,10 +49,6 @@ def category(e):
         return "LargeWreck"
     if stem.startswith("crashed_ship_chunk") or stem == "explodedwreckage":
         return "Wreck"
-    if "/fragments/" in p or t.endswith("fragment"):
-        return "Fragment"
-    if "/creatures/" in p or t in ["floater", "largefloater"]:
-        return "Fauna"
     if t in [
         "floatingstone",
         "membraintree",

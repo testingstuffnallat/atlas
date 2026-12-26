@@ -186,7 +186,14 @@ if(args.Length==3 && args[0]=="--console-commands") {
   }).ToArray(),
  }).ToArray();
  Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(args[2]))!);
- File.WriteAllText(args[2],JsonSerializer.Serialize(new {handlers=records,registrations,failures}));
+ // Enum member lists let the extractor show a parameter's allowed
+ // values when its handler converts through an enum type. Keyed by
+ // full type name (nested types with '+') so same-named enums in
+ // different namespaces or declaring types stay distinct.
+ var enums=allTypes.Where(t=>t.IsEnum).ToDictionary(
+  t=>t.FullName.Replace('/','+'),
+  t=>t.Fields.Where(f=>f.HasConstant).Select(f=>f.Name).ToArray());
+ File.WriteAllText(args[2],JsonSerializer.Serialize(new {handlers=records,registrations,failures,enums}));
  Console.WriteLine($"Found {records.Length} console command handlers and {registrations.Count} registrations.");
  return;
 }

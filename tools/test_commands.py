@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from extract_commands import extract
+from extract_commands import extract, teleport_values
 
 
 class CommandExtractionTests(unittest.TestCase):
@@ -234,6 +234,162 @@ class CommandExtractionTests(unittest.TestCase):
             [(p["type"], p["optional"]) for p in result["commands"][0]["parameters"]],
             [("Number", False), ("Integer", True)],
         )
+
+    def test_literal_values_and_unreachable_commands(self):
+        result = self.run_extract(
+            {
+                "handlers": [
+                    {
+                        "command": "dummy",
+                        "type": "Example",
+                        "method": "OnConsoleCommand_dummy",
+                        "via": "handler",
+                        "parameters": [
+                            {"name": "n", "type": "NotificationCenter.Notification"}
+                        ],
+                        "source": (
+                            "OnConsoleCommand_dummy(NotificationCenter.Notification n) { "
+                            "switch ((string)n.data[0]) { "
+                            'case "rot": Rotate(); break; '
+                            'case "move": { Move(); break; } '
+                            'case "clone": Clone(); break; } }"'
+                        ),
+                    },
+                    {
+                        "command": "unlock",
+                        "type": "Example",
+                        "method": "OnConsoleCommand_unlock",
+                        "via": "handler",
+                        "parameters": [
+                            {"name": "n", "type": "NotificationCenter.Notification"}
+                        ],
+                        "source": (
+                            "OnConsoleCommand_unlock(NotificationCenter.Notification n) { "
+                            "string text = (string)n.data[0]; "
+                            'if (text == "all") { UnlockAll(); } '
+                            "else if (Utils.TryParseEnum<TechType>(text, ref techType)) { } }"
+                        ),
+                    },
+                    {
+                        "command": "magic",
+                        "type": "Example",
+                        "method": "OnConsoleCommand_magic",
+                        "via": "handler",
+                        "parameters": [],
+                        "source": "OnConsoleCommand_magic() { }",
+                    },
+                ],
+                "registrations": [
+                    {"command": "dummy", "type": "Example", "method": "Awake"},
+                    {"command": "unlock", "type": "Example", "method": "Awake"},
+                    {"command": "fov", "type": "Example", "method": "Awake"},
+                ],
+                "failures": [],
+            }
+        )
+        by_name = {c["name"]: c for c in result["commands"]}
+        self.assertEqual(
+            by_name["dummy"]["parameters"][0]["values"], ["rot", "move", "clone"]
+        )
+        self.assertEqual(by_name["unlock"]["parameters"][0]["values"], ["all"])
+        self.assertEqual(by_name["unlock"]["parameters"][0]["type"], "TechType")
+        self.assertNotIn("unavailable", by_name["dummy"])
+        # A handler nobody registers and a registration with no
+        # handler are both unreachable when typed.
+        self.assertEqual(by_name["magic"]["unavailable"], "not-registered")
+        self.assertEqual(by_name["fov"]["unavailable"], "no-handler")
+
+    def test_ranges_enum_domains_and_teleport_values(self):
+        result = self.run_extract(
+            {
+                "handlers": [
+                    {
+                        "command": "speed",
+                        "type": "Example",
+                        "method": "OnConsoleCommand_speed",
+                        "via": "handler",
+                        "parameters": [
+                            {"name": "n", "type": "NotificationCenter.Notification"}
+                        ],
+                        "source": (
+                            "OnConsoleCommand_speed(NotificationCenter.Notification n) { "
+                            "if (DevConsole.ParseFloat(n, 0, out var value)) { "
+                            "value = Mathf.Clamp(value, 0f, 10f); } }"
+                        ),
+                    },
+                    {
+                        "command": "warp",
+                        "type": "Example",
+                        "method": "OnConsoleCommand_warp",
+                        "via": "handler",
+                        "parameters": [
+                            {"name": "n", "type": "NotificationCenter.Notification"}
+                        ],
+                        "source": (
+                            "OnConsoleCommand_warp(NotificationCenter.Notification n) { "
+                            "DevConsole.ParseFloat(n, 0, out var x); "
+                            "DevConsole.ParseFloat(n, 1, out var y); }"
+                        ),
+                    },
+                    {
+                        "command": "goal",
+                        "type": "Story.ExampleManager",
+                        "method": "OnConsoleCommand_goal",
+                        "via": "handler",
+                        "parameters": [
+                            {"name": "n", "type": "NotificationCenter.Notification"}
+                        ],
+                        "source": (
+                            "OnConsoleCommand_goal(NotificationCenter.Notification n) { "
+                            "string obj = (string)n.data[0]; "
+                            "Utils.TryParseEnum<GoalType>(obj, ref goalType); }"
+                        ),
+                    },
+                    {
+                        "command": "biome",
+                        "type": "Example",
+                        "method": "OnConsoleCommand_biome",
+                        "via": "handler",
+                        "parameters": [
+                            {"name": "n", "type": "NotificationCenter.Notification"}
+                        ],
+                        "source": (
+                            "OnConsoleCommand_biome(NotificationCenter.Notification n) { "
+                            "string keyString = (string)n.data[0]; "
+                            "var place = data.locations.FirstOrDefault("
+                            "(TeleportPosition p) => string.Equals(p.name, keyString)); }"
+                        ),
+                    },
+                ],
+                "registrations": [
+                    {"command": name, "type": "Example", "method": "Awake"}
+                    for name in ["speed", "warp", "goal", "biome"]
+                ],
+                "enums": {
+                    "GoalType": ["Gather", "Craft"],
+                    "Story.GoalType": ["PDA", "Radio", "Encyclopedia", "Story"],
+                },
+                "failures": [],
+            }
+        )
+        by_name = {c["name"]: c for c in result["commands"]}
+        self.assertEqual(by_name["speed"]["parameters"][0]["range"], [0, 10])
+        # No clamp in the handler means no proven range is shown.
+        self.assertNotIn("range", by_name["warp"]["parameters"][0])
+        # The handler's namespace enum wins over the global namesake.
+        self.assertEqual(by_name["goal"]["parameters"][0]["domain"], "Story.GoalType")
+        self.assertEqual(
+            result["value_domains"]["Story.GoalType"],
+            ["PDA", "Radio", "Encyclopedia", "Story"],
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            dump = Path(temp) / "TeleportCommandData.txt"
+            dump.write_text(
+                "locations\nstring name = \"safe\"\nVector3 position\n"
+                "string name = \"kelp\"\nVector3 position\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(teleport_values([Path(temp)]), ["safe", "kelp"])
 
     def test_no_commands_fails_loudly(self):
         with self.assertRaises(ValueError):

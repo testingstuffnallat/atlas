@@ -20,10 +20,10 @@ class CatalogTests(unittest.TestCase):
                 "precursorkey"
             ):
                 self.assertEqual(k, "Tablets")
-            elif "precursor" in (p + " " + e["name"].lower() + " " + e["tech"].lower()):
-                self.assertEqual(k, "Precursor")
             elif "/eggs/" in p:
                 self.assertEqual(k, "Eggs")
+            elif "precursor" in (p + " " + e["name"].lower() + " " + e["tech"].lower()):
+                self.assertEqual(k, "Precursor")
             if k == "Flora":
                 self.assertFalse(
                     any(
@@ -90,6 +90,69 @@ class CatalogTests(unittest.TestCase):
             ]
             entries, _ = build({"types": rows}, {"by_entity": {}})
             self.assertNotEqual(entries["1"]["name"], entries["2"]["name"])
+
+    def test_specific_kinds_win_over_precursor_theme(self):
+        cases = [
+            (
+                dict(
+                    name="Emperor egg",
+                    tech="PrecursorPrisonAquariumIncubatorEggs",
+                    prefab="WorldEntities/Eggs/EmperorEgg.prefab",
+                ),
+                "Eggs",
+            ),
+            (
+                dict(
+                    name="Precursor droid",
+                    tech="PrecursorDroid",
+                    prefab="WorldEntities/Creatures/Precursor_Droid.prefab",
+                ),
+                "Fauna",
+            ),
+            (
+                dict(
+                    name="Islands PDA",
+                    tech="",
+                    prefab="WorldEntities/Environment/AbandonedBases/AbandonedBase PDA/IslandsPDABase1PrecursorKey.prefab",
+                ),
+                "PDA",
+            ),
+            (
+                dict(
+                    name="Thermal vent",
+                    tech="",
+                    prefab="WorldEntities/Environment/ThermalVent_Bright_Big.prefab",
+                ),
+                "ThermalVent",
+            ),
+            (
+                dict(
+                    name="Geyser",
+                    tech="",
+                    prefab="WorldEntities/Environment/GeyserShort.prefab",
+                ),
+                "Geyser",
+            ),
+            # Atmosphere volumes with vent names are not vents.
+            (
+                dict(
+                    name="Thermal vent",
+                    tech="",
+                    prefab="WorldEntities/Atmosphere/GrandReef/ThermalVent.prefab",
+                ),
+                "Other",
+            ),
+            (
+                dict(
+                    name="Time capsule",
+                    tech="TimeCapsule",
+                    prefab="WorldEntities/Tools/TimeCapsule.prefab",
+                ),
+                "TimeCapsule",
+            ),
+        ]
+        for entity, expected in cases:
+            self.assertEqual(category(entity), expected, entity["prefab"])
 
     def test_below_zero_wrecks_and_bases(self):
         cases = [

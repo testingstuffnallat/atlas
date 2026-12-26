@@ -14,6 +14,16 @@ parser-helper calls that take the notification and an index
 direct reads of the argument table (n.data[0], or a local alias of
 it such as Hashtable data = n.data; data[0]), and conversion calls
 applied to those reads (int.Parse, Utils.TryParseEnum<TechType>).
+Literal values a parameter is compared or switched against are its
+known values (a subcommand list, an "all" alternative); an enum
+conversion names a value domain whose members SchemaProbe reads from
+the assembly, and a clamp applied to the parsed value proves its
+effective numeric range. No clamp or conversion means no proven
+range or domain is shown. A handler
+with no registration call, and a registration with no handler, are
+both unreachable in the game's console, which only dispatches
+registered commands to a listener; they stay listed with that
+reason recorded instead of posing as usable commands.
 """
 
 import argparse
@@ -158,6 +168,10 @@ class _Evidence:
         self.optional_toggle = set()
         self.accessed = set()
         self.flags = []
+        self.values = {}
+        self.ranges = {}
+        self.enum_types = {}
+        self.locations = False
         self.usage = None
 
     def add_type(self, index, label):
@@ -167,6 +181,17 @@ class _Evidence:
     def add_name(self, index, name):
         if name:
             self.names.setdefault(index, []).append(name)
+
+    def add_value(self, index, value):
+        if value and value not in self.values.setdefault(index, []):
+            self.values[index].append(value)
+
+    def add_range(self, index, low, high):
+        current = self.ranges.setdefault(index, [None, None])
+        if low is not None:
+            current[0] = low if current[0] is None else max(current[0], low)
+        if high is not None:
+            current[1] = high if current[1] is None else min(current[1], high)
 
 
 def _usage_parameters(source, command, accessed_count=0):
@@ -249,6 +274,8 @@ def _source_evidence(source, command, evidence):
         ]
 
     evidence.accessed.update(int(i) for i in access.findall(source))
+    if ".locations" in source:
+        evidence.locations = True
 
     # Variable aliases of individual arguments, for names and for
     # conversion calls applied to the variable rather than the read.
@@ -266,10 +293,56 @@ def _source_evidence(source, command, evidence):
         match = access.search(expr)
         if match:
             return int(match.group(1))
-        name = re.search(r"\b(\w+)\b", expr.strip())
-        if name and name.group(1) in aliases:
-            return aliases[name.group(1)]
+        for name in re.findall(r"\b(\w+)\b", expr):
+            if name in aliases:
+                return aliases[name]
         return None
+
+    # Literal values compared against an argument: equality and
+    # string.Equals in either order, and switch cases on the read or
+    # its alias. Contains/StartsWith are substring tests, not value
+    # lists, and an empty-string comparison proves nothing.
+    def literal_values(expr, value):
+        index = expression_index(expr)
+        if index is not None:
+            evidence.add_value(index, value)
+
+    for match in re.finditer(
+        r'([\w.\[\]() ]+?)\s*==\s*"([^"]+)"', source
+    ):
+        literal_values(match.group(1), match.group(2))
+    for match in re.finditer(
+        r'"([^"]+)"\s*==\s*([\w.\[\]() ]+?)(?=[)&|;{])', source
+    ):
+        literal_values(match.group(2), match.group(1))
+    for match in re.finditer(
+        r'\bstring\.Equals\(\s*(?:\([\w.]+\)\s*)?([^,()]+(?:\[[^]]*\])?)\s*,\s*"([^"]+)"',
+        source,
+    ):
+        literal_values(match.group(1), match.group(2))
+    for match in re.finditer(
+        r'\bstring\.Equals\(\s*"([^"]+)"\s*,\s*(?:\([\w.]+\)\s*)?([^,()]+(?:\[[^]]*\])?)',
+        source,
+    ):
+        literal_values(match.group(2), match.group(1))
+    for match in re.finditer(
+        r'\bswitch\s*\(\s*(?:\([\w.]+\)\s*)?([^)]+)\)\s*\{', source
+    ):
+        index = expression_index(match.group(1))
+        if index is None:
+            continue
+        depth = 0
+        body = []
+        for char in source[match.end() - 1 :]:
+            if char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            body.append(char)
+        for value in re.findall(r'case\s+"([^"]+)"\s*:', "".join(body)):
+            evidence.add_value(index, value)
 
     for pattern, label in CONVERSIONS:
         for match in re.finditer(pattern, source):
@@ -281,6 +354,8 @@ def _source_evidence(source, command, evidence):
             index = expression_index(expr)
             if index is not None:
                 evidence.add_type(index, type_label)
+                if label is None:
+                    evidence.enum_types[index] = match.group(1)
 
     # TechTypeExtensions.FromString(text, out var techType) and kin:
     # the out variable's declared type is the parameter type.
@@ -294,9 +369,9 @@ def _source_evidence(source, command, evidence):
         declared = re.search(
             r"\b(\w+)\s+" + re.escape(match.group(3)) + r"\b", source
         )
-        evidence.add_type(
-            index, _type_label(declared.group(1)) if declared else match.group(1)
-        )
+        written = declared.group(1) if declared else match.group(1)
+        evidence.add_type(index, _type_label(written))
+        evidence.enum_types[index] = written.removesuffix("Extensions")
 
     # Parser helpers and notification getters read by index. An
     # explicit default argument proves the parameter may be omitted;
@@ -328,6 +403,58 @@ def _source_evidence(source, command, evidence):
                 # parameter is needed for the command to act, unless
                 # stronger evidence elsewhere says otherwise.
                 evidence.required_weak.add(index)
+
+
+    # Effective numeric ranges: a clamp applied to the parsed value.
+    # Track which parameter(s) each local came from (direct alias,
+    # parser-helper out variable, TryParse out variable, plain copy),
+    # then read Clamp/Clamp01/Min/Max over those locals. A comparison
+    # alone (value > 0 enabling a mode) is not a range and is ignored.
+    origins = {name: {index} for name, index in aliases.items()}
+    for pattern in (PARSER_HELPER, NOTIFICATION_GETTER):
+        for match in pattern.finditer(source):
+            open_paren = source.index("(", match.start())
+            args = _call_arguments(source, open_paren)
+            if len(args) >= 3:
+                out = re.search(r"(?:out|ref)\s+(?:var\s+)?(\w+)", args[2])
+                if out:
+                    origins.setdefault(out.group(1), set()).add(int(match.group(2)))
+    for match in re.finditer(
+        r"\b(?:TryParse|Parse)\(\s*(?:\([\w.]+\)\s*)?([^,()]+(?:\[[^]]*\])?)"
+        r"\s*,\s*(?:out|ref)\s+(?:var\s+)?(\w+)",
+        source,
+    ):
+        index = expression_index(match.group(1))
+        if index is not None:
+            origins.setdefault(match.group(2), set()).add(index)
+    for name, expr in assignments:
+        expr = expr.strip()
+        if re.fullmatch(r"\w+", expr) and expr in origins:
+            origins.setdefault(name, set()).update(origins[expr])
+
+    def number(text):
+        value = float(text.rstrip("fF"))
+        return int(value) if value == int(value) else value
+
+    def clamped(var, low, high):
+        for index in origins.get(var, ()): 
+            evidence.add_range(index, low, high)
+
+    for match in re.finditer(
+        r"\b(?:Mathf|Math)\.Clamp\(\s*(\w+)\s*,\s*(-?[\d.]+f?)\s*,\s*(-?[\d.]+f?)\s*\)",
+        source,
+    ):
+        clamped(match.group(1), number(match.group(2)), number(match.group(3)))
+    for match in re.finditer(r"\b(?:Mathf|Math)\.Clamp01\(\s*(\w+)\s*\)", source):
+        clamped(match.group(1), 0, 1)
+    for match in re.finditer(
+        r"\b(?:Mathf|Math)\.Min\(\s*(\w+)\s*,\s*(-?[\d.]+f?)\s*\)", source
+    ):
+        clamped(match.group(1), None, number(match.group(2)))
+    for match in re.finditer(
+        r"\b(?:Mathf|Math)\.Max\(\s*(\w+)\s*,\s*(-?[\d.]+f?)\s*\)", source
+    ):
+        clamped(match.group(1), number(match.group(2)), None)
 
     for match in NOTIFICATION_FLAG.finditer(source):
         if match.group(1) not in evidence.flags:
@@ -372,7 +499,37 @@ def _source_evidence(source, command, evidence):
         evidence.usage = usage
 
 
-def _handler_parameters(handler):
+
+def _resolve_enum(written, handler_type, enums):
+    """Full enum type name for a conversion as written in a handler.
+
+    Exact and suffix matches win; same-named enums are disambiguated
+    by the handler's declaring type or namespace, and an ambiguous
+    name resolves to nothing rather than the wrong member list.
+    """
+    candidates = [
+        full
+        for full in enums
+        if full == written
+        or full.replace("+", ".") == written
+        or full.replace("+", ".").endswith("." + written)
+    ]
+    # A handler inside a namespace resolves an unqualified name to
+    # that namespace's enum before a global one (Story.GoalType over
+    # GoalType), and a nested enum to its declaring type's.
+    for candidate in candidates:
+        declaring = candidate.rsplit("+", 1)[0]
+        if declaring == handler_type:
+            return candidate
+        namespace = candidate.rsplit(".", 1)[0] if "." in candidate else ""
+        if namespace and handler_type.startswith(namespace + "."):
+            return candidate
+    if len(candidates) == 1:
+        return candidates[0]
+    return written if written in enums else None
+
+
+def _handler_parameters(handler, enums=None, teleport_values=None):
     """Parameters proved by one handler and the helpers it forwards to."""
     signature = handler.get("parameters") or []
     sources = [
@@ -460,9 +617,23 @@ def _handler_parameters(handler):
             # optional is required: omitting it throws or the
             # handler cannot proceed.
             optional = False
-        parameters.append(
-            {"name": name, "type": type_label, "optional": bool(optional)}
-        )
+        parameter = {"name": name, "type": type_label, "optional": bool(optional)}
+        if evidence.values.get(index):
+            parameter["values"] = list(evidence.values[index])
+        if evidence.locations and teleport_values and type_label == "Text" and index == 0:
+            # The handler matches the argument against a serialized
+            # locations table (biome/goto); its names are the values.
+            for value in teleport_values:
+                if value not in parameter.setdefault("values", []):
+                    parameter["values"].append(value)
+        if type_label in {"Number", "Integer"} and index in evidence.ranges:
+            parameter["range"] = evidence.ranges[index]
+        written = evidence.enum_types.get(index)
+        if written and enums:
+            domain = _resolve_enum(written, handler.get("type", ""), enums)
+            if domain:
+                parameter["domain"] = domain
+        parameters.append(parameter)
 
     for flag in evidence.flags:
         parameters.append({"name": flag, "type": "Flag", "optional": True})
@@ -477,7 +648,7 @@ def _usage(command, parameters):
     return " ".join(parts)
 
 
-def extract(evidence_path, output_path):
+def extract(evidence_path, output_path, teleport_values=None):
     evidence = json.loads(Path(evidence_path).read_text(encoding="utf-8-sig"))
     status("Reading console commands from game code", 0.2)
     by_command = {}
@@ -503,7 +674,9 @@ def extract(evidence_path, output_path):
         source = f"{handler.get('type', '')}.{handler.get('method', '')}"
         if source not in entry["sources"]:
             entry["sources"].append(source)
-        parameters = _handler_parameters(handler)
+        parameters = _handler_parameters(
+            handler, evidence.get("enums") or {}, teleport_values
+        )
         # Keep the richest parameter list any handler proves; merge
         # types where a later handler proves more.
         if len(parameters) > len(entry["parameters"]):
@@ -514,11 +687,25 @@ def extract(evidence_path, output_path):
                     "Text",
                 }:
                     merged[i]["type"] = old["type"]
+                for value in old.get("values", []):
+                    if value not in merged[i].setdefault("values", []):
+                        merged[i]["values"].append(value)
+                if "range" in old and "range" not in merged[i]:
+                    merged[i]["range"] = old["range"]
+                if "domain" in old and "domain" not in merged[i]:
+                    merged[i]["domain"] = old["domain"]
             entry["parameters"] = merged
         else:
             for i, parameter in enumerate(parameters):
                 if entry["parameters"][i]["type"] in {"Unknown", "Text"}:
                     entry["parameters"][i]["type"] = parameter["type"]
+                for value in parameter.get("values", []):
+                    if value not in entry["parameters"][i].setdefault("values", []):
+                        entry["parameters"][i]["values"].append(value)
+                if "range" in parameter and "range" not in entry["parameters"][i]:
+                    entry["parameters"][i]["range"] = parameter["range"]
+                if "domain" in parameter and "domain" not in entry["parameters"][i]:
+                    entry["parameters"][i]["domain"] = parameter["domain"]
     for registration in evidence.get("registrations", []):
         command = str(registration.get("command", "")).strip()
         if command and command not in by_command:
@@ -529,6 +716,31 @@ def extract(evidence_path, output_path):
                     f"{registration.get('type', '')}.{registration.get('method', '')}"
                 ],
             }
+    # Reachability: the console only dispatches a registered command
+    # to its listener, so a handler nobody registers and a
+    # registration with no handler both do nothing when typed. An
+    # attribute or callback handler is registered by construction.
+    # With no registration evidence at all, reachability is unknown
+    # and nothing is marked.
+    if evidence.get("registrations"):
+        handler_commands = {
+            canonical(str(h.get("command", "")).strip()).casefold()
+            for h in evidence.get("handlers", [])
+            if str(h.get("command", "")).strip()
+        }
+        self_registered = {
+            canonical(str(h.get("command", "")).strip()).casefold()
+            for h in evidence.get("handlers", [])
+            if h.get("via") in {"attribute", "callback"}
+        }
+        for command, entry in by_command.items():
+            if command.casefold() not in handler_commands:
+                entry["unavailable"] = "no-handler"
+            elif (
+                command.casefold() not in registered_spelling
+                and command.casefold() not in self_registered
+            ):
+                entry["unavailable"] = "not-registered"
     if not by_command:
         raise ValueError(
             "No console commands found in the selected game's assembly. "
@@ -540,9 +752,18 @@ def extract(evidence_path, output_path):
         entry = by_command[command]
         entry["usage"] = _usage(command, entry["parameters"])
         commands.append(entry)
+    enums = evidence.get("enums") or {}
     result = {
         "schema_version": 1,
         "commands": commands,
+        # Member lists only for domains a parameter actually uses, so
+        # a 793-member TechType list is stored once, not per parameter.
+        "value_domains": {
+            domain: enums[domain]
+            for command in commands
+            for parameter in command["parameters"]
+            if (domain := parameter.get("domain")) in enums
+        },
         "failures": evidence.get("failures", []),
     }
     Path(output_path).write_text(
@@ -553,12 +774,36 @@ def extract(evidence_path, output_path):
     return result
 
 
+def teleport_values(paths):
+    """Location names from TeleportCommandData AssetStudio dumps.
+
+    Each serialized location is a name followed by its position; a
+    dump with no such entries contributes nothing.
+    """
+    values = []
+    for path in paths or []:
+        files = sorted(Path(path).rglob("*.txt")) if Path(path).is_dir() else [Path(path)]
+        for file in files:
+            if not file.is_file():
+                continue
+            text = file.read_text(errors="replace", encoding="utf-8-sig")
+            if "locations" not in text:
+                continue
+            for name in re.findall(
+                r'string name = "([^"]+)"\s+Vector3 position', text
+            ):
+                if name not in values:
+                    values.append(name)
+    return values
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--teleport-data", type=Path, action="append", default=[])
     args = parser.parse_args()
-    extract(args.evidence, args.output)
+    extract(args.evidence, args.output, teleport_values(args.teleport_data))
 
 
 if __name__ == "__main__":

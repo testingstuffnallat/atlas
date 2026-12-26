@@ -6,6 +6,7 @@ and reject coloured display imagery before writing an eligibility mask.
 """
 
 import json
+import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from PIL import Image
@@ -66,3 +67,16 @@ def read_mask(component, folder):
             export_orientation="AssetStudio ConvertToImage(true) flips Unity pixels vertically; binary preserves exported PNG orientation",
         ),
     )
+
+
+def tech_type_names(enum_text):
+    """Numeric TechType -> name from SchemaProbe enum evidence.
+
+    Spawn-point tech types are serialized as numbers; resolving them
+    through the selected game's enum keeps Below Zero (or a renumbered
+    update) from inheriting Subnautica's hard-coded IDs.
+    """
+    return {
+        int(value): name
+        for name, value in re.findall(r"^\s*(\w+)\s*=\s*(-?\d+)", enum_text, re.M)
+    }
