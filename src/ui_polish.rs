@@ -562,9 +562,203 @@ pub const NAV_SIDEBAR: SidebarWidths = SidebarWidths {
     min: 128.0,
     max: 320.0,
 };
-/// Map toolbar item spacing, one token for the import selector,
-/// save controls and the Display/Information toggles.
+/// Map toolbar item spacing, one token for the import selector
+/// and save controls.
 pub const MAP_TOOLBAR_SPACING: egui::Vec2 = egui::vec2(10.0, 7.0);
+
+/// Drag distance past a panel's minimum width that hides it.
+pub const PANEL_HIDE_DRAG: f32 = 28.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PanelSide {
+    Left,
+    Right,
+}
+
+/// State for a side panel that hides by dragging its edge fully
+/// outward past its minimum width and reopens from an edge arrow
+/// tab, instead of a toolbar toggle.
+#[derive(Clone, Copy)]
+pub struct HideablePanel {
+    pub open: bool,
+    pub width: f32,
+    restore_width: f32,
+    drag_raw_width: Option<f32>,
+}
+
+impl HideablePanel {
+    pub fn new(default_width: f32) -> Self {
+        Self {
+            open: true,
+            width: default_width,
+            restore_width: default_width,
+            drag_raw_width: None,
+        }
+    }
+}
+
+/// One hideable side panel. Dragging its inner edge resizes it
+/// within `range`; continuing `PANEL_HIDE_DRAG` past the minimum
+/// snaps it fully hidden, releasing before that snaps back to
+/// the minimum. Hidden, a vertically centred arrow tab at the
+/// screen edge reopens it at its previous width, clamped to the
+/// current range. Contents are clipped to the dragged width.
+pub fn hideable_side_panel<R>(
+    ctx: &egui::Context,
+    id: egui::Id,
+    side: PanelSide,
+    state: &mut HideablePanel,
+    range: std::ops::RangeInclusive<f32>,
+    reopen_tooltip: &str,
+    content: impl FnOnce(&mut egui::Ui) -> R,
+) -> Option<R> {
+    if !state.open {
+        edge_arrow_tab(ctx, id, side, state, &range, reopen_tooltip);
+        return None;
+    }
+    let width = state.width.clamp(*range.start(), *range.end());
+    let panel = match side {
+        PanelSide::Left => egui::SidePanel::left(id),
+        PanelSide::Right => egui::SidePanel::right(id),
+    };
+    let response = panel.exact_width(width).resizable(false).show(ctx, content);
+    let rect = response.response.rect;
+    // Drag handle straddling the panel's inner edge.
+    let handle_x = match side {
+        PanelSide::Left => rect.right() - 4.0,
+        PanelSide::Right => rect.left() - 4.0,
+    };
+    let handle_rect = egui::Rect::from_min_size(
+        egui::pos2(handle_x, rect.top()),
+        egui::vec2(8.0, rect.height()),
+    );
+    let handle = egui::Area::new(egui::Id::new((id, "drag-handle")))
+        .order(egui::Order::Foreground)
+        .fixed_pos(handle_rect.min)
+        .fade_in(false)
+        .movable(false)
+        .interactable(true)
+        .show(ctx, |ui| {
+            ui.interact(
+                handle_rect,
+                egui::Id::new((id, "drag-handle-widget")),
+                egui::Sense::drag(),
+            )
+        })
+        .inner
+        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+    if handle.hovered() || handle.dragged() {
+        let edge_x = match side {
+            PanelSide::Left => rect.right(),
+            PanelSide::Right => rect.left(),
+        };
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new((id, "drag-handle-line")),
+        ))
+        .line_segment(
+            [
+                egui::pos2(edge_x, rect.top()),
+                egui::pos2(edge_x, rect.bottom()),
+            ],
+            egui::Stroke::new(2.0_f32, ACCENT()),
+        );
+    }
+    eprintln!(
+        "HANDLE rect={:?} hovered={} dragged={} delta={:?} contains={}",
+        handle.rect,
+        handle.hovered(),
+        handle.dragged(),
+        handle.drag_delta(),
+        handle.contains_pointer()
+    );
+    if handle.drag_started() {
+        state.restore_width = width;
+        state.drag_raw_width = Some(width);
+    }
+    if handle.dragged() {
+        let raw = state.drag_raw_width.get_or_insert(width);
+        *raw += match side {
+            PanelSide::Left => handle.drag_delta().x,
+            PanelSide::Right => -handle.drag_delta().x,
+        };
+        if *raw < *range.start() - PANEL_HIDE_DRAG {
+            state.open = false;
+            state.width = state.restore_width;
+            state.drag_raw_width = None;
+        } else {
+            state.width = raw.clamp(*range.start(), *range.end());
+        }
+    }
+    if handle.drag_stopped() {
+        if let Some(raw) = state.drag_raw_width.take() {
+            state.width = raw.clamp(*range.start(), *range.end());
+            state.restore_width = state.width;
+        }
+    }
+    Some(response.inner)
+}
+
+/// Vertically centred arrow tab at the screen edge reopening a
+/// hidden panel: `›` on the left, `‹` on the right.
+fn edge_arrow_tab(
+    ctx: &egui::Context,
+    id: egui::Id,
+    side: PanelSide,
+    state: &mut HideablePanel,
+    range: &std::ops::RangeInclusive<f32>,
+    tooltip: &str,
+) {
+    let available = ctx.available_rect();
+    let size = egui::vec2(24.0, 64.0);
+    let pos = egui::pos2(
+        match side {
+            PanelSide::Left => available.left(),
+            PanelSide::Right => available.right() - size.x,
+        },
+        available.center().y - size.y / 2.0,
+    );
+    let rect = egui::Rect::from_min_size(pos, size);
+    let response = egui::Area::new(egui::Id::new((id, "edge-tab")))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos)
+        .fade_in(false)
+        .movable(false)
+        .interactable(true)
+        .show(ctx, |ui| {
+            ui.allocate_exact_size(rect.size(), egui::Sense::click()).1
+        })
+        .inner
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    let style = ctx.style();
+    let visuals = style.interact(&response);
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new((id, "edge-tab-paint")),
+    ));
+    painter.rect(
+        rect,
+        visuals.corner_radius,
+        visuals.bg_fill,
+        visuals.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        match side {
+            PanelSide::Left => "›",
+            PanelSide::Right => "‹",
+        },
+        egui::TextStyle::Heading.resolve(&style),
+        visuals.fg_stroke.color,
+    );
+    if response.clicked() {
+        state.open = true;
+        state.width = state.restore_width.clamp(*range.start(), *range.end());
+    }
+}
 pub const LIST_SIDEBAR: SidebarWidths = SidebarWidths {
     default: 320.0,
     // Sensible floor, not a content width: list rows wrap or
@@ -700,6 +894,26 @@ pub fn checkbox_row(
     checked: &mut bool,
     text: impl Into<egui::WidgetText>,
 ) -> egui::Response {
+    checkbox_row_min_height(ui, checked, text, row_height(ui))
+}
+
+/// `checkbox_row` with a caller-chosen minimum hit height, for
+/// compact rows whose pitch is below the standard row height: the
+/// whole-row target must not extend into the next row.
+pub fn checkbox_row_compact(
+    ui: &mut egui::Ui,
+    checked: &mut bool,
+    text: impl Into<egui::WidgetText>,
+) -> egui::Response {
+    checkbox_row_min_height(ui, checked, text, 0.0)
+}
+
+fn checkbox_row_min_height(
+    ui: &mut egui::Ui,
+    checked: &mut bool,
+    text: impl Into<egui::WidgetText>,
+    min_height: f32,
+) -> egui::Response {
     let left = ui.cursor().min.x;
     let width = ui.available_width().max(0.0);
     let top = ui.cursor().min.y;
@@ -708,7 +922,7 @@ pub fn checkbox_row(
     // actual height, so a wrapped label's lower lines toggle too.
     let rect = egui::Rect::from_min_size(
         egui::pos2(left, top),
-        egui::vec2(width, response.rect.height().max(row_height(ui))),
+        egui::vec2(width, response.rect.height().max(min_height)),
     );
     // Register the whole-row sense after the checkbox, like group
     // headers: registering it first left the far-right row area
@@ -2307,15 +2521,24 @@ pub fn expand_collapse_all_enabled(ui: &mut egui::Ui, open: &mut Option<bool>, e
 
 // ------------------------------------------------------------------ card
 fn card_frame<R>(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    card_frame_with(ui, CARD_MARGIN, egui::vec2(SPACE_SM, SPACE_SM), content)
+}
+
+fn card_frame_with<R>(
+    ui: &mut egui::Ui,
+    margin: f32,
+    spacing: egui::Vec2,
+    content: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
     egui::Frame::new()
         .fill(CARD_FILL())
         .stroke(egui::Stroke::new(1_f32, CARD_STROKE()))
-        .inner_margin(CARD_MARGIN)
+        .inner_margin(margin)
         .corner_radius(CARD_RADIUS)
         .show(ui, |ui| {
             // Frame margins sit outside this width; leave room for them.
-            ui.set_width((ui.available_width() - 2. * CARD_MARGIN).max(0.));
-            ui.spacing_mut().item_spacing = egui::vec2(SPACE_SM, SPACE_SM);
+            ui.set_width((ui.available_width() - 2. * margin).max(0.));
+            ui.spacing_mut().item_spacing = spacing;
             // Cards often sit in egui columns, whose justified
             // layout stretches wrapped label text with weird
             // letter spacing. Card content is always left-aligned
@@ -2329,6 +2552,16 @@ fn card_frame<R>(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui) -> R) ->
 /// The one card frame, full width of its column, with trailing space.
 pub fn card<R>(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let result = card_frame(ui, content);
+    ui.add_space(SPACE_SM);
+    result
+}
+
+/// Compact card for the one-screen Setup dashboard: 8pt margins
+/// and 4pt item spacing instead of the standard 12/8, same frame,
+/// fonts and checkbox sizes. Setup only; other screens keep
+/// `card`.
+pub fn card_compact<R>(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let result = card_frame_with(ui, SPACE_SM, egui::vec2(SPACE_XS, SPACE_XS), content);
     ui.add_space(SPACE_SM);
     result
 }
@@ -2384,6 +2617,29 @@ pub fn badge_wrapped(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Res
             ui.add(
                 egui::Label::new(RichText::new(text).small().strong().color(color))
                     .wrap_mode(egui::TextWrapMode::Wrap)
+                    .selectable(false),
+            );
+        })
+        .response;
+    response.hover_text_once(text)
+}
+
+/// Badge that never squeezes its text into the remaining row
+/// width: in a wrapped row it moves whole below the label when
+/// it does not fit beside it, instead of wrapping per word into
+/// a tall narrow pill. Setup dashboard badges use this.
+pub fn badge_inline(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
+    let response = egui::Frame::new()
+        .fill(color.gamma_multiply(0.12))
+        .inner_margin(egui::Margin::symmetric(
+            (BADGE_HORIZONTAL_PADDING / 2.0) as i8,
+            3,
+        ))
+        .corner_radius(BADGE_RADIUS)
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(RichText::new(text).small().strong().color(color))
+                    .wrap_mode(egui::TextWrapMode::Extend)
                     .selectable(false),
             );
         })
@@ -2764,6 +3020,52 @@ pub fn text_width(ui: &egui::Ui, text: &str) -> f32 {
         )
         .size()
         .x
+}
+
+/// Width a badge showing `text` needs, padding included, so
+/// callers can decide whether it fits beside a label or must go
+/// below it instead of overflowing the row.
+pub fn badge_width(ui: &egui::Ui, text: &str) -> f32 {
+    ui.painter()
+        .layout_no_wrap(
+            text.to_owned(),
+            egui::TextStyle::Small.resolve(ui.style()),
+            Color32::WHITE,
+        )
+        .size()
+        .x
+        + BADGE_HORIZONTAL_PADDING
+        + 6.0
+}
+
+/// Whether a badge fits beside a checkbox label within
+/// `available` width. Callers render the badge below the label
+/// when it does not, because a badge frame in a wrapped row
+/// reports the remaining width and paints overflowing instead
+/// of wrapping whole.
+pub fn badge_fits_beside_checkbox(
+    ui: &egui::Ui,
+    label: &str,
+    badge_text: &str,
+    available: f32,
+) -> bool {
+    CHECKBOX_BOX_MIN
+        + CHECKBOX_SPACING
+        + text_width(ui, label)
+        + SPACE_XS
+        + badge_width(ui, badge_text)
+        <= available
+}
+
+/// Whether a badge fits beside a plain text label within
+/// `available` width, as above.
+pub fn badge_fits_beside_text(
+    ui: &egui::Ui,
+    label: &str,
+    badge_text: &str,
+    available: f32,
+) -> bool {
+    text_width(ui, label) + SPACE_XS + badge_width(ui, badge_text) <= available
 }
 
 /// Paint one line of text inside `rect`, truncating with an ellipsis.
@@ -3521,6 +3823,27 @@ pub fn central_scroll<R>(
     id: impl std::hash::Hash,
     content: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
+    central_scroll_clearance(ui, id, true, content)
+}
+
+/// `central_scroll` without the switcher clearance gap, for a
+/// dashboard bounded by a sticky footer that already reserves the
+/// switcher's space: the clearance would force scrolling on a
+/// screen that otherwise fits.
+pub fn dashboard_scroll<R>(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    content: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    central_scroll_clearance(ui, id, false, content)
+}
+
+fn central_scroll_clearance<R>(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    switcher_clearance: bool,
+    content: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
     let width = ui.available_width();
     let mut area = vertical_scroll_area()
         .id_salt(id)
@@ -3535,7 +3858,9 @@ pub fn central_scroll<R>(
         ui.set_max_width(content_width);
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         let result = content(ui);
-        ui.add_space(crate::game_profile::switcher_clearance());
+        if switcher_clearance {
+            ui.add_space(crate::game_profile::switcher_clearance());
+        }
         result
     })
     .inner
@@ -4093,6 +4418,97 @@ pub fn resizable_section_enabled<R>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hideable_panel_hides_past_minimum_and_reopens_from_edge_tab() {
+        let ctx = egui::Context::default();
+        let mut state = HideablePanel::new(360.0);
+        let mut frame = |state: &mut HideablePanel, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1450.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    hideable_side_panel(
+                        ctx,
+                        egui::Id::new("controls"),
+                        PanelSide::Left,
+                        state,
+                        176.0..=520.0,
+                        "Show Display Panel",
+                        |ui| {
+                            ui.label("Display");
+                        },
+                    );
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.label("Map");
+                    });
+                },
+            )
+        };
+        let press = |pos: egui::Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ]
+        };
+        frame(&mut state, vec![]);
+        // Drag the edge inward: still open, resized.
+        frame(
+            &mut state,
+            vec![egui::Event::PointerMoved(egui::pos2(362.0, 450.0))],
+        );
+        frame(&mut state, press(egui::pos2(362.0, 450.0)));
+        frame(
+            &mut state,
+            vec![egui::Event::PointerMoved(egui::pos2(196.0, 450.0))],
+        );
+        assert!(state.open);
+        assert!((state.width - 194.0).abs() < 2.0, "{}", state.width);
+        // Continuing past the 176 minimum by more than the hide
+        // threshold snaps it fully hidden.
+        frame(
+            &mut state,
+            vec![egui::Event::PointerMoved(egui::pos2(120.0, 450.0))],
+        );
+        assert!(!state.open);
+        frame(
+            &mut state,
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(120.0, 450.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        );
+        // The edge arrow tab reopens at the pre-drag width.
+        frame(&mut state, vec![]);
+        frame(
+            &mut state,
+            vec![egui::Event::PointerMoved(egui::pos2(12.0, 450.0))],
+        );
+        frame(&mut state, press(egui::pos2(12.0, 450.0)));
+        frame(
+            &mut state,
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(12.0, 450.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        );
+        assert!(state.open);
+        assert!((state.width - 360.0).abs() < 2.0, "{}", state.width);
+    }
     #[test]
     fn every_theme_has_dark_and_light_variants() {
         for theme in ThemeName::ALL {

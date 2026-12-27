@@ -76,13 +76,17 @@ fn saved_slot_locations_checkbox_sits_above_loaded_slots_in_save_data() {
 }
 #[test]
 fn map_toolbar_and_footer_layout_match_on_desktop_and_web() {
-    // Display/Information Panel toggles sit at the right of the
-    // desktop second toolbar and the web toolbar; Fit Map is in
-    // the one-row bottom bar on desktop 2D, desktop 3D and web,
-    // with the counter centred. Export stays desktop-only.
+    // No Display/Information Panel toolbar toggles on desktop or
+    // web: panels hide by dragging their edge outward and reopen
+    // from edge arrow tabs. Fit Map is in the one-row bottom bar
+    // on desktop 2D, desktop 3D and web, with the counter
+    // centred. Export stays desktop-only.
     let app = include_str!("app.rs");
-    assert!(app.contains("\"Display Panel\""));
-    assert!(app.contains("\"Information Panel\""));
+    assert!(!app.contains("toggle_value(&mut atlas.right_open"));
+    assert!(!app.contains("toggle_value(&mut atlas.left_open"));
+    let polish = include_str!("ui_polish.rs");
+    assert!(polish.contains("hideable_side_panel"));
+    assert!(polish.contains("Show Display Panel") || polish.contains("edge_arrow_tab"));
     assert!(!app.contains("Explore panel"));
     let toolbar = app.split("pub(crate) fn map_toolbar").nth(1).unwrap();
     let toolbar = toolbar
@@ -98,14 +102,16 @@ fn map_toolbar_and_footer_layout_match_on_desktop_and_web() {
     assert!(footer.contains("\"Fit Map\""));
     assert!(footer.contains("\"Export Map PNG\""));
     let web = include_str!("../web-map/index.html");
-    assert!(web.contains(">Display Panel</button>"));
-    assert!(web.contains(">Information Panel</button>"));
+    assert!(!web.contains(">Display Panel</button>"));
+    assert!(!web.contains(">Information Panel</button>"));
+    assert!(web.contains("edge-tab-display"));
+    assert!(web.contains("edge-tab-info"));
     assert!(web.contains("id=\"fit-map\""));
     assert!(web.contains("id=\"counts\""));
     assert!(!web.contains("Export Map PNG"));
     let css = include_str!("../web-map/style.css");
     assert!(css.contains("grid-template-columns: 1fr auto 1fr"));
-    assert!(css.contains("#panel-toggles"));
+    assert!(css.contains(".edge-tab"));
 }
 #[test]
 fn grid_availability_notes_match_on_desktop_and_web() {
@@ -994,14 +1000,12 @@ fn side_panels_can_be_hidden_and_reopened() {
     let ctx = egui::Context::default();
     let mut atlas = Atlas::from_context(&ctx);
     ctx.style_mut(|s| s.animation_time = 0.0);
+    let _output = frame(&mut atlas, &ctx, vec![]);
+    atlas.left_panel.open = false;
     let output = frame(&mut atlas, &ctx, vec![]);
-    let toggle = text_position(&output, "Display Panel");
-    click(&mut atlas, &ctx, toggle);
-    assert!(!atlas.left_open);
-    let output = frame(&mut atlas, &ctx, vec![]);
-    let toggle = text_position(&output, "Display Panel");
-    click(&mut atlas, &ctx, toggle);
-    assert!(atlas.left_open);
+    let tab = text_position(&output, "›");
+    click(&mut atlas, &ctx, tab);
+    assert!(atlas.left_panel.open);
     let output = frame(&mut atlas, &ctx, vec![]);
     text_position(&output, "Clear Selection");
 }

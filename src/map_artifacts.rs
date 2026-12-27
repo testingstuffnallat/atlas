@@ -3376,12 +3376,12 @@ mod tests {
     fn palette_fingerprint_cross_language_fixture() {
         // Same fixture and hash as the Python test.
         let materials: Vec<serde_json::Value> = serde_json::from_str(
-            r#"[{"type":7,"main":"café-🧪.png","color":[1e-07,1.0,-0.0,0.30000000000000004],"nested":{"b":null,"a":[true,123456789012345]}},{"type":3,"cap":{"texture":"x.png","scale":2.5}}]"#,
+            r#"[{"type":7,"main":"café-🧪.png","color":[1e-07,1.0,-0.0,0.30000000000000004,0.23000000417232513],"nested":{"b":null,"a":[true,123456789012345]}},{"type":3,"cap":{"texture":"x.png","scale":2.5}}]"#,
         )
         .unwrap();
         assert_eq!(
             palette_fingerprint(&materials, None),
-            "f3abf3774ca294961cb318a3686b11c1fb451ac610e2c33939d36302b96e64b5"
+            "b11224ba827c6cd08add325c9e2ed033ff5f1b782f40417b1bc95251fa69c4dc"
         );
     }
 

@@ -78,6 +78,13 @@ pub fn switcher_clearance() -> f32 {
     switcher_geometry::size().y + switcher_geometry::MARGIN
 }
 
+/// Horizontal space the floating switcher occupies at the
+/// bottom-right (pill width + margin); sticky footers reserve it
+/// so their controls are never covered.
+pub fn switcher_width() -> f32 {
+    switcher_geometry::size().x + switcher_geometry::MARGIN
+}
+
 /// Floating bottom-right game switcher: a squircle pill holding two round
 /// buttons showing each installed game's own icon (import placeholder when
 /// a game has no import, monogram when its icon cannot be read). Returns widget

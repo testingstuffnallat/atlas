@@ -434,7 +434,15 @@ fn map_columns(mesh_depth_enabled: bool) -> Vec<MapColumn> {
 fn table_widths(ui: &egui::Ui, columns: &[MapColumn], panel: bool) -> Vec<f32> {
     let available = ui.available_width().max(0.0);
     let spacing = ui.spacing().item_spacing.x * columns.len() as f32;
-    let source_width = (available * 0.18).clamp(82.0, 135.0).min(available);
+    // Setup's table sits in the dashboard's left column, so the
+    // source column is slimmer and Mapping gets enough width for
+    // an Imported badge beside its detail label on one line.
+    let source_width = if panel {
+        (available * 0.18).clamp(82.0, 135.0)
+    } else {
+        (available * 0.14).clamp(96.0, 118.0)
+    }
+    .min(available);
     let remaining = (available - source_width - spacing).max(0.0);
     let weights: Vec<f32> = columns
         .iter()
@@ -443,10 +451,10 @@ fn table_widths(ui: &egui::Ui, columns: &[MapColumn], panel: bool) -> Vec<f32> {
                 1.0
             } else {
                 match column {
-                    MapColumn::Grids => 1.1,
-                    MapColumn::Mesh => 1.5,
-                    MapColumn::Mapping => 0.7,
-                    MapColumn::MeshDepth => 1.1,
+                    MapColumn::Grids => 1.06,
+                    MapColumn::Mesh => 1.14,
+                    MapColumn::Mapping => 1.10,
+                    MapColumn::MeshDepth => 1.06,
                 }
             }
         })
@@ -472,11 +480,19 @@ fn table_detail_height(ui: &egui::Ui, widths: &[f32], panel: bool) -> f32 {
         } else {
             row_height * 2.0 + crate::ui_polish::SPACE_MD
         }
-    } else if narrowest < 190.0 {
-        row_height * 2.0 + crate::ui_polish::SPACE_MD
+    } else if narrowest < 180.0 {
+        // Badges wrap below the detail label; allocate both lines
+        // so nothing overlaps the next structural row.
+        row_height * 2.0 + crate::ui_polish::SPACE_SM
     } else {
-        row_height
+        compact_row_height(ui)
     }
+}
+
+/// Setup detail-row pitch: about 30pt at the default text size,
+/// scaling with the row height at larger sizes.
+fn compact_row_height(ui: &egui::Ui) -> f32 {
+    (crate::ui_polish::row_height(ui) * 0.92).max(26.0)
 }
 
 /// Render the shared Map Data table as structural detail rows:
@@ -494,7 +510,11 @@ fn map_data_table(
 ) {
     let sources = source_rows(game);
     let widths = table_widths(ui, &columns, panel);
-    let row_height = crate::ui_polish::row_height(ui);
+    let row_height = if panel {
+        crate::ui_polish::row_height(ui)
+    } else {
+        compact_row_height(ui)
+    };
     let narrowest = widths.iter().skip(1).copied().fold(f32::INFINITY, f32::min);
     let header_height = if narrowest < 120.0 {
         row_height * 2.0
@@ -554,35 +574,56 @@ fn map_data_table(
 /// Status or estimate badge for one artifact row. Ready and failed
 /// states replace the estimate; missing Palette/Mapping rows show
 /// no badge at all.
+fn artifact_badge_label(
+    game: crate::game_profile::Game,
+    artifact: &ArtifactRef,
+    statuses: Option<&Statuses>,
+    mesh_depth_resolution: usize,
+) -> Option<(String, egui::Color32)> {
+    let status = statuses.and_then(|statuses| statuses.get(artifact));
+    if let Some(status) = status {
+        if status.failed {
+            return Some(("Failed Import".into(), crate::ui_polish::RED()));
+        }
+        if status.ready {
+            return Some((
+                format!("Imported, {}", size(status.bytes)),
+                crate::ui_polish::GREEN(),
+            ));
+        }
+        if status.present {
+            return Some((
+                status
+                    .detail
+                    .clone()
+                    .unwrap_or_else(|| "Not Imported".into()),
+                crate::ui_polish::GOLD(),
+            ));
+        }
+    }
+    compact_estimate_label(game, artifact, mesh_depth_resolution)
+        .map(|estimate| (estimate, crate::ui_polish::MUTED()))
+}
+
 fn status_badge(
     ui: &mut egui::Ui,
     game: crate::game_profile::Game,
     artifact: &ArtifactRef,
     statuses: Option<&Statuses>,
     mesh_depth_resolution: usize,
+    inline: bool,
 ) {
-    let status = statuses.and_then(|statuses| statuses.get(artifact));
-    if let Some(status) = status {
-        if status.failed {
-            crate::ui_polish::badge_wrapped(ui, "Failed Import", crate::ui_polish::RED());
-            return;
+    // Setup rows wrap the whole badge below the label rather
+    // than squeezing it; Import Data panel rows keep the
+    // wrapping badge they already had.
+    if let Some((text, color)) =
+        artifact_badge_label(game, artifact, statuses, mesh_depth_resolution)
+    {
+        if inline {
+            crate::ui_polish::badge_inline(ui, &text, color);
+        } else {
+            crate::ui_polish::badge_wrapped(ui, &text, color);
         }
-        if status.ready {
-            crate::ui_polish::badge_wrapped(
-                ui,
-                &format!("Imported, {}", size(status.bytes)),
-                crate::ui_polish::GREEN(),
-            );
-            return;
-        }
-        if status.present {
-            let detail = status.detail.as_deref().unwrap_or("Not Imported");
-            crate::ui_polish::badge_wrapped(ui, detail, crate::ui_polish::GOLD());
-            return;
-        }
-    }
-    if let Some(estimate) = compact_estimate_label(game, artifact, mesh_depth_resolution) {
-        crate::ui_polish::badge_wrapped(ui, &estimate, crate::ui_polish::MUTED());
     }
 }
 
@@ -590,8 +631,17 @@ fn detail_row_height(ui: &egui::Ui, panel: bool) -> f32 {
     // Cell content fills the structural row allocated by
     // map_data_table; this height is that allocation's available
     // height, so wrapped badges/buttons stay inside the row.
+    // Outside the table (Mesh Depth rows in Unfinished) the
+    // available height is the whole card, so fall back to one
+    // compact row instead of allocating all of it.
     let _ = panel;
-    ui.available_height().max(crate::ui_polish::row_height(ui))
+    let compact = compact_row_height(ui);
+    let available = ui.available_height();
+    if available.is_finite() && available <= compact * 2.5 {
+        available.max(compact)
+    } else {
+        compact
+    }
 }
 
 fn selection_detail_row(
@@ -606,14 +656,28 @@ fn selection_detail_row(
     let mut value = checked;
     let mut changed = false;
     let height = detail_row_height(ui, false);
+    let badge = artifact_badge_label(game, artifact, statuses, mesh_depth_resolution);
+    let inline = badge.as_ref().is_none_or(|(text, _)| {
+        crate::ui_polish::badge_fits_beside_checkbox(ui, label, text, ui.available_width())
+    });
     ui.allocate_ui_with_layout(
         egui::vec2(ui.available_width().max(0.0), height),
         egui::Layout::top_down(egui::Align::Min),
         |ui| {
-            ui.horizontal_wrapped(|ui| {
-                changed = crate::ui_polish::checkbox_row(ui, &mut value, label).changed();
-                status_badge(ui, game, artifact, statuses, mesh_depth_resolution);
-            });
+            if inline {
+                ui.horizontal_wrapped(|ui| {
+                    changed =
+                        crate::ui_polish::checkbox_row_compact(ui, &mut value, label).changed();
+                    if let Some((text, color)) = &badge {
+                        crate::ui_polish::badge_inline(ui, text, *color);
+                    }
+                });
+            } else {
+                changed = crate::ui_polish::checkbox_row_compact(ui, &mut value, label).changed();
+                if let Some((text, color)) = &badge {
+                    crate::ui_polish::badge_inline(ui, text, *color);
+                }
+            }
         },
     );
     changed.then_some(value)
@@ -654,33 +718,79 @@ fn selected_total_label(
     })
 }
 
-pub fn section_status_badge(ui: &mut egui::Ui, state: Option<crate::data_manager::SectionState>) {
+pub fn section_status_label(
+    state: Option<crate::data_manager::SectionState>,
+) -> Option<(String, egui::Color32)> {
     use crate::data_manager::SectionStatus;
     match state {
-        Some(state) if state.status == SectionStatus::Imported => {
-            crate::ui_polish::badge_wrapped(
-                ui,
-                &format!("Imported, {}", size(state.bytes)),
-                crate::ui_polish::GREEN(),
-            );
+        Some(state) if state.status == SectionStatus::Imported => Some((
+            format!("Imported, {}", size(state.bytes)),
+            crate::ui_polish::GREEN(),
+        )),
+        Some(state) if state.status == SectionStatus::Partial => Some((
+            format!("Partial, {}", size(state.bytes)),
+            crate::ui_polish::GOLD(),
+        )),
+        Some(_) => Some(("Failed Import".into(), crate::ui_polish::RED())),
+        None => None,
+    }
+}
+
+/// Compact checkbox with its badge beside the label when it
+/// fits the cell, below it when it does not. Returns changed.
+pub fn checkbox_with_badge(
+    ui: &mut egui::Ui,
+    checked: &mut bool,
+    label: &str,
+    badge: Option<(String, egui::Color32)>,
+    cell_width: f32,
+) -> bool {
+    let inline = badge.as_ref().is_none_or(|(text, _)| {
+        crate::ui_polish::badge_fits_beside_checkbox(ui, label, text, cell_width)
+    });
+    if inline {
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            changed = crate::ui_polish::checkbox_row_compact(ui, checked, label).changed();
+            if let Some((text, color)) = &badge {
+                crate::ui_polish::badge_inline(ui, text, *color);
+            }
+        });
+        changed
+    } else {
+        let changed = crate::ui_polish::checkbox_row_compact(ui, checked, label).changed();
+        if let Some((text, color)) = &badge {
+            crate::ui_polish::badge_inline(ui, text, *color);
         }
-        Some(state) if state.status == SectionStatus::Partial => {
-            crate::ui_polish::badge_wrapped(
-                ui,
-                &format!("Partial, {}", size(state.bytes)),
-                crate::ui_polish::GOLD(),
-            );
+        changed
+    }
+}
+
+/// Plain heading with a total badge beside it when it fits,
+/// below it when it does not.
+pub fn heading_with_badge(ui: &mut egui::Ui, title: &str, badge: Option<String>) {
+    let inline = badge.as_ref().is_none_or(|text| {
+        crate::ui_polish::badge_fits_beside_text(ui, title, text, ui.available_width())
+    });
+    if inline {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(title);
+            if let Some(text) = &badge {
+                crate::ui_polish::badge_inline(ui, text, crate::ui_polish::ACCENT());
+            }
+        });
+    } else {
+        ui.strong(title);
+        if let Some(text) = &badge {
+            crate::ui_polish::badge_inline(ui, text, crate::ui_polish::ACCENT());
         }
-        Some(_) => {
-            crate::ui_polish::badge_wrapped(ui, "Failed Import", crate::ui_polish::RED());
-        }
-        None => {}
     }
 }
 
 /// Shared modular selection controls for full setup. Objects and
-/// Biomes sits above Texture Palette; Map extras render below the
-/// table inside the same card. Returns true when anything changed.
+/// Biomes shares a row with Texture Palette; Map extras render
+/// below the table inside the same card. Returns true when
+/// anything changed.
 pub fn selection_controls(
     ui: &mut egui::Ui,
     game: crate::game_profile::Game,
@@ -692,51 +802,67 @@ pub fn selection_controls(
     mut extra_rows: impl FnMut(&mut egui::Ui) -> bool,
 ) -> bool {
     let mut changed = false;
-    crate::ui_polish::card(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("Map Data");
-            // Mesh Depth lives in Unfinished; Map Data total is
-            // ordinary Map Data only.
-            if let Some(total) =
-                selected_total_label(game, selection, statuses, false, mesh_depth_resolution)
-            {
-                crate::ui_polish::badge_wrapped(ui, &total, crate::ui_polish::ACCENT());
-            }
-        });
-        ui.separator();
-        if let Some((world_selected, world_status)) = world {
-            ui.horizontal_wrapped(|ui| {
-                if crate::ui_polish::checkbox_row(ui, world_selected, "Objects and Biomes")
-                    .changed()
-                {
-                    changed = true;
-                }
-                section_status_badge(ui, world_status);
-                if world_status.is_none() {
-                    let below_zero = game == crate::game_profile::Game::BelowZero;
-                    crate::ui_polish::badge_wrapped(
-                        ui,
-                        &format!(
-                            "~{}",
-                            crate::estimates::section_estimate("world", below_zero)
-                        ),
-                        crate::ui_polish::MUTED(),
-                    );
-                }
-            });
-        }
-        // Shared palette: one row above the source table.
+    crate::ui_polish::card_compact(ui, |ui| {
+        // Mesh Depth lives in Unfinished; Map Data total is
+        // ordinary Map Data only.
+        let total = selected_total_label(game, selection, statuses, false, mesh_depth_resolution);
+        heading_with_badge(ui, "Map Data", total);
+        // Objects and Biomes and the shared Texture Palette share
+        // one row, half the card each, badges inline.
         let mut palette = selection.palette;
         let mut palette_changed = false;
-        ui.horizontal_wrapped(|ui| {
-            palette_changed =
-                crate::ui_polish::checkbox_row(ui, &mut palette, "Texture Palette").changed();
-            status_badge(
-                ui,
-                game,
-                &ArtifactRef::palette(),
-                statuses,
-                mesh_depth_resolution,
+        let gap = crate::ui_polish::SPACE_SM;
+        let cell_width = if world.is_some() {
+            ((ui.available_width() - gap) / 2.0).max(0.0)
+        } else {
+            ui.available_width().max(0.0)
+        };
+        ui.horizontal_top(|ui| {
+            // Exact cell accounting, as in section rows.
+            ui.spacing_mut().item_spacing.x = 0.0;
+            if let Some((world_selected, world_status)) = world {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(cell_width, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(cell_width);
+                        let badge = section_status_label(world_status).or_else(|| {
+                            let below_zero = game == crate::game_profile::Game::BelowZero;
+                            Some((
+                                format!(
+                                    "~{}",
+                                    crate::estimates::section_estimate("world", below_zero)
+                                ),
+                                crate::ui_polish::MUTED(),
+                            ))
+                        });
+                        if checkbox_with_badge(
+                            ui,
+                            world_selected,
+                            "Objects and Biomes",
+                            badge,
+                            cell_width,
+                        ) {
+                            changed = true;
+                        }
+                    },
+                );
+                ui.add_space(gap);
+            }
+            ui.allocate_ui_with_layout(
+                egui::vec2(cell_width, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(cell_width);
+                    let badge = artifact_badge_label(
+                        game,
+                        &ArtifactRef::palette(),
+                        statuses,
+                        mesh_depth_resolution,
+                    );
+                    palette_changed =
+                        checkbox_with_badge(ui, &mut palette, "Texture Palette", badge, cell_width);
+                },
             );
         });
         if palette_changed {
@@ -957,6 +1083,7 @@ fn panel_detail_row(
                     artifact,
                     Some(statuses),
                     crate::mesh_depth::DEFAULT_RESOLUTION,
+                    false,
                 );
             });
             ui.horizontal_wrapped(|ui| {
@@ -1129,6 +1256,7 @@ fn panel_impl(
                     &ArtifactRef::palette(),
                     Some(&statuses),
                     crate::mesh_depth::DEFAULT_RESOLUTION,
+                    false,
                 );
                 let status = statuses.get(&ArtifactRef::palette());
                 let ready = status.is_some_and(|status| status.ready);

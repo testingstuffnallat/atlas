@@ -1636,8 +1636,24 @@ impl DistributionApp {
             ui.weak("Loading…");
         }
         if choices_loading {
-            ui.spinner();
-            ui.weak("Loading Terrain…");
+            // No toolbar flash while choices load: the import
+            // controls appear only once a real choice (or the
+            // no-terrain recovery) is known.
+            return pair;
+        }
+        let no_terrain = grid_choices.is_empty() && mesh_choices.is_empty();
+        if no_terrain {
+            // Recovery only: nothing imported yet.
+            if ui.button("Manage Map Imports").clicked() {
+                self.screen = AppScreen::ImportData;
+            }
+            return pair;
+        }
+        if grid_choices.len() <= 1 && mesh_choices.len() <= 1 {
+            // Single ordinary import: the sole pair is already
+            // selected, so there is no choice to offer and the
+            // whole import toolbar stays hidden. Further imports
+            // are reached through Import Data.
             return pair;
         }
         let grid_source = pair
@@ -1688,9 +1704,6 @@ impl DistributionApp {
                     }
                 }
             });
-        if let Some(error) = &self.map_error {
-            crate::ui_polish::error_label(ui, error);
-        }
         if ui.button("Manage Map Imports").clicked() {
             self.screen = AppScreen::ImportData;
         }
@@ -1706,6 +1719,9 @@ impl DistributionApp {
             ui.spacing_mut().item_spacing = crate::ui_polish::MAP_TOOLBAR_SPACING;
             ui.add_space(crate::ui_polish::SPACE_XS);
             *selected = Some(self.profile_toolbar_contents(ui));
+            if let Some(error) = &self.map_error {
+                crate::ui_polish::error_label(ui, error);
+            }
             if self.saves.snapshot_for_active().is_some() {
                 ui.separator();
                 *manage_save = self.saves.map_toolbar_contents(ui);
@@ -1723,52 +1739,35 @@ impl DistributionApp {
     /// One toolbar row for the map screens: map-import selector and
     /// save snapshot controls together instead of stacked bars.
     pub(crate) fn map_toolbar(&mut self, ctx: &egui::Context) {
+        // The import selectors and Manage Map Imports show only
+        // when there is an actual choice (more than one ready
+        // Terrain Grids or Terrain Mesh) or no terrain at all
+        // (Manage as recovery). After a single ordinary import
+        // the sole pair is auto-selected and the toolbar hides;
+        // save snapshot, placing-site cancel, loading and genuine
+        // errors still show on their own when relevant. While
+        // choices load nothing import-related renders, so the
+        // toolbar never flashes in and out.
+        self.poll_map_choices();
+        if self.map_choices.is_none() && self.map_choices_job.is_none() {
+            self.refresh_map_choices(ctx);
+        }
+        let import_controls = self.map_choices.as_ref().is_some_and(|(grids, meshes)| {
+            grids.len() > 1 || meshes.len() > 1 || (grids.is_empty() && meshes.is_empty())
+        });
+        let relevant = import_controls
+            || self.pending_terrain_pair.is_some()
+            || self.map_error.is_some()
+            || self.saves.snapshot_for_active().is_some()
+            || self.atlas.as_ref().is_some_and(|atlas| atlas.placing_site);
+        if !relevant {
+            return;
+        }
         let mut selected = None;
         let mut manage_save = false;
         egui::TopBottomPanel::top("map_toolbar").show(ctx, |ui| {
             ui.spacing_mut().item_spacing = crate::ui_polish::MAP_TOOLBAR_SPACING;
-            // Display/Information toggles are pinned to the right
-            // edge at every width: beside the import controls when
-            // they fit, on their own right-aligned row when the
-            // window is narrow, never stranded mid-toolbar by the
-            // wrapped layout. Fit Map lives in the shared bottom
-            // bar of both map views instead.
-            let toggles_width = crate::ui_polish::button_width(ui, "Display Panel")
-                + crate::ui_polish::button_width(ui, "Information Panel")
-                + crate::ui_polish::MAP_TOOLBAR_SPACING.x;
-            let available = ui.available_width();
-            let side_by_side = self.atlas.is_none() || available >= toggles_width + 420.0;
-            let left_width = if side_by_side && self.atlas.is_some() {
-                (available - toggles_width - crate::ui_polish::MAP_TOOLBAR_SPACING.x).max(0.0)
-            } else {
-                available
-            };
-            if side_by_side {
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing = crate::ui_polish::MAP_TOOLBAR_SPACING;
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(left_width, ui.available_height()),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            self.map_toolbar_left(ui, &mut selected, &mut manage_save);
-                        },
-                    );
-                    if let Some(atlas) = &mut self.atlas {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.toggle_value(&mut atlas.right_open, "Information Panel");
-                            ui.toggle_value(&mut atlas.left_open, "Display Panel");
-                        });
-                    }
-                });
-            } else {
-                self.map_toolbar_left(ui, &mut selected, &mut manage_save);
-                if let Some(atlas) = &mut self.atlas {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.toggle_value(&mut atlas.right_open, "Information Panel");
-                        ui.toggle_value(&mut atlas.left_open, "Display Panel");
-                    });
-                }
-            }
+            self.map_toolbar_left(ui, &mut selected, &mut manage_save);
         });
         if manage_save {
             self.screen = AppScreen::Saves;

@@ -246,8 +246,8 @@ pub(crate) struct Atlas {
     pub(crate) object_category_saved_open: BTreeMap<String, bool>,
     pub(crate) object_categories_expand: Option<bool>,
     pub(crate) filters: filters::TypeFilters,
-    pub(crate) left_open: bool,
-    pub(crate) right_open: bool,
+    pub(crate) left_panel: crate::ui_polish::HideablePanel,
+    pub(crate) right_panel: crate::ui_polish::HideablePanel,
     pub(crate) small_caves: bool,
     pub(crate) biome_step: MapLayer,
     pub(crate) cave_step: usize,
@@ -794,8 +794,13 @@ impl Atlas {
             object_category_saved_open: Default::default(),
             object_categories_expand: None,
             filters: filters::TypeFilters::load(),
-            left_open: true,
-            right_open: true,
+            // Wider than the shared list default so paired
+            // controls such as the Aurora Before/After explosion
+            // buttons fit on one line without wrapping.
+            left_panel: crate::ui_polish::HideablePanel::new(360.0),
+            right_panel: crate::ui_polish::HideablePanel::new(
+                crate::ui_polish::INSPECTOR_SIDEBAR.default,
+            ),
             small_caves: false,
             biome_step: MapLayer::Surface,
             cave_step: 0,

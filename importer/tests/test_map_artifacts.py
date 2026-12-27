@@ -346,14 +346,14 @@ class Migration(unittest.TestCase):
             {
                 "type": 7,
                 "main": "café-🧪.png",
-                "color": [1e-07, 1.0, -0.0, 0.30000000000000004],
+                "color": [1e-07, 1.0, -0.0, 0.30000000000000004, 0.23000000417232513],
                 "nested": {"b": None, "a": [True, 123456789012345]},
             },
             {"type": 3, "cap": {"texture": "x.png", "scale": 2.5}},
         ]
         self.assertEqual(
             artifacts.palette_fingerprint(materials),
-            "f3abf3774ca294961cb318a3686b11c1fb451ac610e2c33939d36302b96e64b5",
+            "b11224ba827c6cd08add325c9e2ed033ff5f1b782f40417b1bc95251fa69c4dc",
         )
 
     def test_palette_fingerprint_tracks_png_and_types(self):

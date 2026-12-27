@@ -48,24 +48,6 @@ impl ImportMode {
             Self::Events => "Import radio messages and events",
         }
     }
-    pub(super) fn description(&self) -> &'static str {
-        match self {
-            Self::Profile(_) => "Import, reimport or delete Map Data.",
-            Self::Section(_) => {
-                "Select the installation for the game selected in the bottom-right switcher. Only the selected section is replaced."
-            }
-            Self::Full => {
-                "Select your installed game to build the map and object database locally."
-            }
-            Self::Encyclopedia => {
-                "Select your installed game to import encyclopedia entries and their images."
-            }
-            Self::Crafting => "Select your installed game to import crafting recipes.",
-            Self::Events => {
-                "Select your installed game to import radio messages, story events and their triggers."
-            }
-        }
-    }
     pub(super) fn log_label(&self) -> String {
         match self {
             Self::Full => "full".into(),

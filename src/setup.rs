@@ -929,39 +929,31 @@ impl Setup {
     ) -> bool {
         let below_zero = profile == crate::game_profile::Game::BelowZero;
         let mut selected = selected_sections.contains(&part.key);
-        let mut changed = false;
-        // Label wraps inside its own column; badges sit on their
-        // own wrapped line below it, so a long label can never
-        // overlap or squeeze a badge into an ellipsis.
-        ui.vertical(|ui| {
-            if crate::ui_polish::checkbox_row(
-                ui,
-                &mut selected,
-                crate::identifiers::id_label(&part.label, &part.key),
-            )
-            .changed()
-            {
-                changed = true;
-            }
-            ui.horizontal_wrapped(|ui| {
-                crate::map_imports::section_status_badge(ui, status);
-                if status.is_none()
-                    && crate::estimates::section_known(&part.key, below_zero).is_some()
-                {
-                    let estimate = crate::estimates::section_estimate(&part.key, below_zero);
-                    let inferred = crate::estimates::section_inferred(&part.key, below_zero);
-                    crate::ui_polish::badge_wrapped(
-                        ui,
-                        &if inferred {
-                            format!("~{estimate}")
-                        } else {
-                            estimate
-                        },
-                        crate::ui_polish::MUTED(),
-                    );
-                }
-            });
+        // Badge sits inline beside the label and goes below it
+        // only when the column is too narrow for both, so a long
+        // label can never overlap or squeeze it into an ellipsis.
+        let badge = crate::map_imports::section_status_label(status).or_else(|| {
+            crate::estimates::section_known(&part.key, below_zero).map(|_| {
+                let estimate = crate::estimates::section_estimate(&part.key, below_zero);
+                let inferred = crate::estimates::section_inferred(&part.key, below_zero);
+                (
+                    if inferred {
+                        format!("~{estimate}")
+                    } else {
+                        estimate
+                    },
+                    crate::ui_polish::MUTED(),
+                )
+            })
         });
+        let cell_width = ui.available_width();
+        let changed = crate::map_imports::checkbox_with_badge(
+            ui,
+            &mut selected,
+            &crate::identifiers::id_label(&part.label, &part.key),
+            badge,
+            cell_width,
+        );
         if changed {
             crate::data_manager::toggle_setup_section(
                 selected_sections,
@@ -1040,22 +1032,24 @@ impl Setup {
         })
     }
 
-    /// Exact section checkboxes in structural two-column rows:
-    /// equal columns capped at a sensible width, each row's cells
-    /// allocated side by side so labels/badges wrap inside their
-    /// own column and never overlap the neighbouring column.
-    /// Narrow widths stack to one column. Returns true on change.
+    /// Exact section checkboxes in structural rows of `columns`
+    /// equal cells: each row's cells allocated side by side so
+    /// labels/badges wrap inside their own column and never
+    /// overlap the neighbouring column. Two columns stack to one
+    /// when a cell would be too narrow for label plus badge.
+    /// Returns true on change.
     fn section_rows(
         selected_sections: &mut std::collections::BTreeSet<String>,
         profile: crate::game_profile::Game,
         ui: &mut egui::Ui,
         parts: &[&crate::data_manager::Part],
         statuses: &std::collections::BTreeMap<String, crate::data_manager::SectionState>,
+        columns: usize,
     ) -> bool {
         let mut changed = false;
-        let gap = crate::ui_polish::SPACE_LG;
+        let gap = crate::ui_polish::SPACE_SM;
         let available = ui.available_width();
-        let columns = if available >= 760.0 && parts.len() > 1 {
+        let columns = if columns >= 2 && available >= 640.0 && parts.len() > 1 {
             2
         } else {
             1
@@ -1067,7 +1061,14 @@ impl Setup {
         };
         for row in parts.chunks(columns) {
             ui.horizontal_top(|ui| {
-                for part in row {
+                // Exact cell accounting: no item spacing and no
+                // trailing gap, or the row is wider than its card
+                // and the card grows a little every frame.
+                ui.spacing_mut().item_spacing.x = 0.0;
+                for (index, part) in row.iter().enumerate() {
+                    if index > 0 {
+                        ui.add_space(gap);
+                    }
                     ui.allocate_ui_with_layout(
                         egui::vec2(cell_width, 0.0),
                         egui::Layout::top_down(egui::Align::Min),
@@ -1082,21 +1083,24 @@ impl Setup {
                             );
                         },
                     );
-                    ui.add_space(gap);
                 }
             });
         }
         changed
     }
 
-    /// Collapsible group card of exact section checkboxes, two
-    /// columns when wide and stacked when narrow.
+    /// Compact group card of exact section checkboxes under a
+    /// plain heading with the group total: ordinary groups stay
+    /// visible on the one-screen dashboard, so they do not
+    /// collapse. `columns` is one in the dashboard's right
+    /// column, two when the dashboard stacks at narrow widths.
     fn section_group(
         &mut self,
         ui: &mut egui::Ui,
         group: &str,
         title: &str,
         statuses: &std::collections::BTreeMap<String, crate::data_manager::SectionState>,
+        columns: usize,
     ) {
         let parts: Vec<_> = crate::data_manager::setup_parts(self.profile)
             .into_iter()
@@ -1109,25 +1113,19 @@ impl Setup {
         if parts.is_empty() {
             return;
         }
-        crate::ui_polish::card(ui, |ui| {
-            let heading = match self.group_estimate_label(group) {
-                Some(total) => format!("{title} – {total}"),
-                None => title.to_owned(),
-            };
-            crate::ui_polish::collapsing_header(ui, &heading)
-                .id_salt(("setup-group", group))
-                .default_open(true)
-                .show(ui, |ui| {
-                    if Self::section_rows(
-                        &mut self.setup_sections,
-                        self.profile,
-                        ui,
-                        &parts,
-                        statuses,
-                    ) {
-                        self.save_selection();
-                    }
-                });
+        crate::ui_polish::card_compact(ui, |ui| {
+            let total = self.group_estimate_label(group);
+            crate::map_imports::heading_with_badge(ui, title, total);
+            if Self::section_rows(
+                &mut self.setup_sections,
+                self.profile,
+                ui,
+                &parts,
+                statuses,
+                columns,
+            ) {
+                self.save_selection();
+            }
         });
     }
 
@@ -1139,6 +1137,7 @@ impl Setup {
         ui: &mut egui::Ui,
         statuses: &std::collections::BTreeMap<String, crate::data_manager::SectionState>,
         artifact_statuses: &atlas_core::map_artifacts::Statuses,
+        columns: usize,
     ) {
         let parts: Vec<_> = crate::data_manager::setup_parts(self.profile)
             .into_iter()
@@ -1153,7 +1152,7 @@ impl Setup {
             } else {
                 0
             };
-        crate::ui_polish::card(ui, |ui| {
+        crate::ui_polish::card_compact(ui, |ui| {
             let mut heading = format!("Unfinished – {selected_count} Selected");
             if let Some(total) = self.unfinished_estimate_label() {
                 heading.push_str(&format!(", {total}"));
@@ -1168,6 +1167,7 @@ impl Setup {
                         ui,
                         &parts,
                         statuses,
+                        columns,
                     ) {
                         self.save_selection();
                     }
@@ -1914,309 +1914,488 @@ impl Setup {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         self.poll();
-        // A map-import deletion never starts on entry: the user confirms
-        // with the explicit Delete button below (Cancel is Back).
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if ui.button("Back").clicked() { self.back_requested = true; }
-            ui.separator();
-            // A failed import stays on the progress view (error, stopped
-            // steps, log) until the user chooses to change options; it
-            // must not silently fall back to the options form.
-            if self.running
-                || ((!self.logs.is_empty() || self.error.is_some()) && !self.show_options)
-            {
-                self.progress_view(ui, ctx);
-                return;
-            }
-            crate::ui_polish::central_scroll(ui, "setup-options-scroll", |ui| {
-              // Advanced setup uses the full available width; other
-              // modes keep the reading column.
-              let content_width = if matches!(self.mode, ImportMode::Full) {
-                  ui.available_width()
-              } else {
-                  ui.available_width()
-                      .min(crate::ui_polish::READING_MAX_WIDTH)
-              };
-              let content_height = ui.available_height();
-              ui.allocate_ui_with_layout(
-                  egui::vec2(content_width, content_height),
-                  egui::Layout::top_down(egui::Align::Min),
-                  |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    crate::ui_polish::page_header(ui, self.mode.title());
-                    if matches!(self.mode, ImportMode::Full)
-                        && !self.running
-                        && ui.button("Reset Defaults").clicked()
-                    {
-                        self.selection =
-                            atlas_core::map_artifacts::Selection::fresh(self.profile);
-                        self.setup_sections =
-                            crate::data_manager::default_setup_sections(self.profile);
-                        self.save_selection();
-                    }
-                });
-                ui.label(self.mode.description());
-                ui.separator();
-                let explicit_ready = self.mesh_depth_explicit()
-                    && self
-                        .artifact_plan()
-                        .is_some_and(|(_, plan)| plan.prerequisites.is_empty());
-                if !explicit_ready {
-                    ui.label(format!("{} installation", self.profile.label()));
+        // A failed import stays on the progress view (error, stopped
+        // steps, log) until the user chooses to change options; it
+        // must not silently fall back to the options form.
+        if self.running || ((!self.logs.is_empty() || self.error.is_some()) && !self.show_options) {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                if ui.button("Back").clicked() {
+                    self.back_requested = true;
                 }
+                ui.separator();
+                self.progress_view(ui, ctx);
+            });
+            return;
+        }
+        // Options form: sticky header and footer around a dashboard
+        // that scrolls only when the window or text size leaves too
+        // little room. A map-import deletion never starts on entry:
+        // the user confirms with the explicit Delete button in the
+        // footer (Cancel is Back).
+        let explicit_ready = self.mesh_depth_explicit()
+            && self
+                .artifact_plan()
+                .is_some_and(|(_, plan)| plan.prerequisites.is_empty());
+        egui::TopBottomPanel::top("setup-header").show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = crate::ui_polish::SPACE_XS;
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Back").clicked() {
+                    self.back_requested = true;
+                }
+                // Extend, not the wrapping heading: a wrap-mode
+                // label in a wrapped row allocates the full row
+                // width and paints over the Back button.
+                ui.add(
+                    egui::Label::new(egui::RichText::new(self.mode.title()).heading())
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                );
+                if matches!(self.mode, ImportMode::Full)
+                    && !self.running
+                    && ui.button("Reset Defaults").clicked()
+                {
+                    self.selection = atlas_core::map_artifacts::Selection::fresh(self.profile);
+                    self.setup_sections = crate::data_manager::default_setup_sections(self.profile);
+                    self.save_selection();
+                }
+            });
+            if !explicit_ready {
                 ui.add_enabled_ui(!self.running, |ui| {
-                    if !explicit_ready {
+                    // Label inline when wide; stacked above the
+                    // field when narrow so the field keeps room.
+                    let inline_label = ui.available_width() >= 760.0;
+                    if !inline_label {
+                        ui.label(format!("{} installation", self.profile.label()));
+                    }
                     ui.horizontal(|ui| {
+                        if inline_label {
+                            ui.label(format!("{} installation", self.profile.label()));
+                        }
                         let reserved = crate::ui_polish::button_width(ui, "Choose Folder…")
                             + ui.spacing().item_spacing.x;
-                        crate::ui_polish::path_field(ui, &mut self.game, reserved, Some("Game installation folder or game application"));
-                        let browse = ui.add_enabled(!self.picking, egui::Button::new("Choose Folder…"));
+                        crate::ui_polish::path_field(
+                            ui,
+                            &mut self.game,
+                            reserved,
+                            Some("Game installation folder or game application"),
+                        );
+                        let browse =
+                            ui.add_enabled(!self.picking, egui::Button::new("Choose Folder…"));
                         if self.picking {
                             browse
                                 .clone()
                                 .disabled_hover_text_once("A folder picker is already open.");
                         } else if browse.clicked() {
-                            self.picking=true;let tx=self.sender.clone();let ctx=ctx.clone();
-                            thread::spawn(move || {let _=tx.send(Message::Folder(crate::dialogs::pick(crate::dialogs::Kind::GameFolder).ok().flatten()));ctx.request_repaint();});
-                        }
-                    });
-                    }
-                    if matches!(self.mode, ImportMode::Full) {
-                        ui.separator();
-                        crate::map_imports::trigger_migration(
-                            ctx,
-                            self.profile,
-                            &crate::storage::data_dir_for(self.profile),
-                        );
-                        let statuses = self.statuses();
-                        let section_statuses =
-                            crate::data_manager::section_statuses_cached(
-                                self.profile,
-                                &crate::storage::data_dir_for(self.profile),
-                            );
-                        let map_extras: Vec<_> =
-                            crate::data_manager::setup_parts(self.profile)
-                                .into_iter()
-                                .filter(|part| {
-                                    part.group == "Map"
-                                        && part.key != "world"
-                                        && !crate::data_manager::is_unfinished_part(
-                                            &part.key,
-                                        )
-                                })
-                                .collect();
-                        let mut world_selected =
-                            self.setup_sections.contains("world");
-                        let profile = self.profile;
-                        let changed = crate::map_imports::selection_controls(
-                            ui,
-                            self.profile,
-                            Some(&statuses),
-                            &mut self.selection,
-                            self.mesh_depth_feature,
-                            self.mesh_depth_resolution,
-                            Some((
-                                &mut world_selected,
-                                section_statuses.get("world").copied(),
-                            )),
-                            |ui| {
-                                Self::section_rows(
-                                    &mut self.setup_sections,
-                                    profile,
-                                    ui,
-                                    &map_extras,
-                                    &section_statuses,
-                                )
-                            },
-                        );
-                        // Objects and Biomes is the visible
-                        // prerequisite for Grids and Mesh: checking
-                        // either auto-checks it, unchecking it
-                        // unchecks them and their dependents.
-                        if world_selected
-                            != self.setup_sections.contains("world")
-                        {
-                            crate::data_manager::toggle_setup_section(
-                                &mut self.setup_sections,
-                                self.profile,
-                                "world",
-                                world_selected,
-                            );
-                            if !world_selected {
-                                self.selection.grids.clear();
-                                self.selection.meshes.clear();
-                                self.selection.mappings.clear();
-                                self.selection.mesh_depth.clear();
-                            }
-                        }
-                        if (!self.selection.grids.is_empty()
-                            || !self.selection.meshes.is_empty())
-                            && !self.setup_sections.contains("world")
-                        {
-                            self.setup_sections.insert("world".into());
-                        }
-                        if changed {
-                            self.save_selection();
-                        }
-                        for (group, title) in [
-                            ("Encyclopedia", "Encyclopedia"),
-                            ("Crafting", "Crafting"),
-                            ("Events", "Events"),
-                            ("Base Planning", "Base Planning"),
-                            ("Planning", "Tools"),
-                        ] {
-                            self.section_group(
-                                ui,
-                                group,
-                                title,
-                                &section_statuses,
-                            );
-                        }
-                        self.unfinished_group(ui, &section_statuses, &statuses);
-                        ui.separator();
-                    } else if matches!(&self.mode, ImportMode::Section(key) if ["terrain", "mesh3d", "terrain-colours", "map", "all"].contains(&key.as_str())) {
-                        crate::ui_polish::labelled_combo_box(
-                            ui,
-                            "Terrain Source",
-                            if self.terrain_full { "Full Terrain" } else { "Mini2 Scanner" },
-                            |ui| {
-                                if self.profile.capabilities().scanner_terrain { ui.selectable_value(&mut self.terrain_full, false, "Mini2 Scanner"); }
-                                ui.selectable_value(&mut self.terrain_full, true, "Full Terrain");
-                            });
-                        crate::ui_polish::labelled_combo_box(
-                            ui,
-                            "Terrain Detail",
-                            match self.terrain_resolution { 4096 => "1 m", 2048 => "2 m", _ => "4 m" },
-                            |ui| {
-                                ui.selectable_value(&mut self.terrain_resolution, 1024, "4 m, 1024 × 1024");
-                                ui.selectable_value(&mut self.terrain_resolution, 2048, "2 m, 2048 × 2048");
-                                ui.selectable_value(&mut self.terrain_resolution, 4096, "1 m, 4096 × 4096");
-                            });
-                    }
-                    if !matches!(self.mode, ImportMode::Full) {
-                        self.mesh_depth_controls(ui);
-                    }
-                    if !explicit_ready {
-                    ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut self.download, "Download missing extraction tools and prepare a private Python environment");
-                    });
-                    crate::ui_polish::collapsing_header(ui, "Tool Locations").show(ui, |ui| {
-                        ui.label("Leave AssetStudio and .NET blank to use the private tools cache or an installed runtime.");
-                        // Explicit measured label column, not a Grid:
-                        // grid columns bootstrap from the previous
-                        // frame and collapsed to per-character wrapping
-                        // inside the wrap-mode scroll area.
-                        let label_width = ["Python", "AssetStudio CLI DLL", ".NET executable"]
-                            .iter()
-                            .map(|label| crate::ui_polish::text_width(ui, label))
-                            .fold(0.0_f32, f32::max)
-                            + crate::ui_polish::SPACE_MD;
-                        crate::ui_polish::labelled_path_field(ui, "Python", label_width, &mut self.python);
-                        crate::ui_polish::labelled_path_field(ui, "AssetStudio CLI DLL", label_width, &mut self.assetstudio);
-                        crate::ui_polish::labelled_path_field(ui, ".NET executable", label_width, &mut self.dotnet);
-                    });
-                    }
-                    let action = match &self.mode {
-                        ImportMode::Profile(request) if request.action == "delete" => "Delete Map Data\u{2026}",
-                        ImportMode::Profile(request) if request.action == "generate" => "Generate Mesh Depth",
-                        ImportMode::Profile(request) if request.action == "reimport" => "Reimport Map Data",
-                        ImportMode::Profile(_) => "Import Map Data",
-                        ImportMode::Section(key)
-                            if crate::import_failures::failed_in_state(
-                                &self.state_dir(),
-                                key,
-                            ) =>
-                        {
-                            "Import"
-                        }
-                        _ => "Import Data",
-                    };
-                    let (bytes, seconds, unknown) = self.estimate();
-                    let deleting = matches!(&self.mode, ImportMode::Profile(request) if request.action == "delete");
-                    if deleting
-                        && let Some((plan_action, plan)) = self.artifact_plan()
-                    {
-                        for line in crate::map_imports::plan_lines(&plan, &plan_action) {
-                            ui.label(line);
-                        }
-                    }
-                    if deleting {
-                        ui.colored_label(crate::ui_polish::RED(), "Only The Selected Artifacts Are Deleted. Dependents Are Kept.");
-                    }
-                    let mut start_clicked = false;
-                    ui.horizontal_wrapped(|ui| {
-                        let start = if deleting {
-                            ui.add(crate::ui_polish::danger_button(action))
-                        } else {
-                            ui.button(action)
-                        };
-                        start_clicked = start.clicked();
-                        if !deleting {
-                            if bytes == 0. && seconds == 0. && unknown {
-                                ui.weak("Unknown Size And Time");
-                            } else if unknown {
-                                ui.weak(format!(
-                                    "{}, Some Estimates Unknown",
-                                    crate::estimates::total_estimate(bytes, seconds)
+                            self.picking = true;
+                            let tx = self.sender.clone();
+                            let ctx = ctx.clone();
+                            thread::spawn(move || {
+                                let _ = tx.send(Message::Folder(
+                                    crate::dialogs::pick(crate::dialogs::Kind::GameFolder)
+                                        .ok()
+                                        .flatten(),
                                 ));
+                                ctx.request_repaint();
+                            });
+                        }
+                    });
+                });
+            }
+            crate::ui_polish::path_label(
+                ui,
+                &format!(
+                    "Imported data folder: {}",
+                    crate::storage::data_dir_for(self.profile).display()
+                ),
+            );
+        });
+        egui::TopBottomPanel::bottom("setup-footer").show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = crate::ui_polish::SPACE_XS;
+            // Reserve the floating game switcher's corner so it can
+            // never cover the Import button or Tool Locations.
+            let width = (ui.available_width()
+                - crate::game_profile::switcher_width())
+            .max(24.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(width);
+                    if let Some(error) = &self.error {
+                        crate::ui_polish::error_label(ui, error);
+                    }
+                    ui.add_enabled_ui(!self.running, |ui| {
+                        let action = match &self.mode {
+                            ImportMode::Profile(request) if request.action == "delete" => {
+                                "Delete Map Data\u{2026}"
+                            }
+                            ImportMode::Profile(request) if request.action == "generate" => {
+                                "Generate Mesh Depth"
+                            }
+                            ImportMode::Profile(request) if request.action == "reimport" => {
+                                "Reimport Map Data"
+                            }
+                            ImportMode::Profile(_) => "Import Map Data",
+                            ImportMode::Section(key)
+                                if crate::import_failures::failed_in_state(
+                                    &self.state_dir(),
+                                    key,
+                                ) =>
+                            {
+                                "Import"
+                            }
+                            _ => "Import Data",
+                        };
+                        let (bytes, seconds, unknown) = self.estimate();
+                        let deleting = matches!(
+                            &self.mode,
+                            ImportMode::Profile(request) if request.action == "delete"
+                        );
+                        let mut start_clicked = false;
+                        ui.horizontal_wrapped(|ui| {
+                            if !explicit_ready {
+                                ui.checkbox(
+                                    &mut self.download,
+                                    "Download missing extraction tools and prepare a private Python environment",
+                                );
+                            }
+                            let start = if deleting {
+                                ui.add(crate::ui_polish::danger_button(action))
                             } else {
-                                ui.weak(crate::estimates::total_estimate(bytes, seconds));
+                                ui.button(action)
+                            };
+                            start_clicked = start.clicked();
+                            if !deleting {
+                                let estimate = if bytes == 0. && seconds == 0. && unknown {
+                                    "Unknown Size And Time".to_owned()
+                                } else if unknown {
+                                    format!(
+                                        "{}, Some Estimates Unknown",
+                                        crate::estimates::total_estimate(bytes, seconds)
+                                    )
+                                } else {
+                                    crate::estimates::total_estimate(bytes, seconds)
+                                };
+                                // Extend so the label takes its text
+                                // width in the wrapped row instead of
+                                // the full row width over the controls.
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(estimate).weak())
+                                        .wrap_mode(egui::TextWrapMode::Extend),
+                                );
+                            }
+                        });
+                        if !explicit_ready {
+                            crate::ui_polish::collapsing_header(ui, "Tool Locations").show(
+                                ui,
+                                |ui| {
+                                    ui.label("Leave AssetStudio and .NET blank to use the private tools cache or an installed runtime.");
+                                    // Explicit measured label column, not a Grid:
+                                    // grid columns bootstrap from the previous
+                                    // frame and collapsed to per-character wrapping
+                                    // inside the wrap-mode scroll area.
+                                    let label_width =
+                                        ["Python", "AssetStudio CLI DLL", ".NET executable"]
+                                            .iter()
+                                            .map(|label| {
+                                                crate::ui_polish::text_width(ui, label)
+                                            })
+                                            .fold(0.0_f32, f32::max)
+                                            + crate::ui_polish::SPACE_MD;
+                                    crate::ui_polish::labelled_path_field(
+                                        ui,
+                                        "Python",
+                                        label_width,
+                                        &mut self.python,
+                                    );
+                                    crate::ui_polish::labelled_path_field(
+                                        ui,
+                                        "AssetStudio CLI DLL",
+                                        label_width,
+                                        &mut self.assetstudio,
+                                    );
+                                    crate::ui_polish::labelled_path_field(
+                                        ui,
+                                        ".NET executable",
+                                        label_width,
+                                        &mut self.dotnet,
+                                    );
+                                },
+                            );
+                        }
+                        if start_clicked {
+                            if deleting {
+                                self.confirm_delete = true;
+                            } else {
+                                self.start(ctx);
+                            }
+                        }
+                        if self.confirm_delete {
+                            let plan = self.artifact_plan();
+                            let confirm_title =
+                                format!("{} – {}", self.profile.label(), self.job_title());
+                            let mut confirmed = false;
+                            let mut cancelled = false;
+                            crate::ui_polish::dialog_window(
+                                ctx,
+                                "Delete Map Data?",
+                                None,
+                                crate::ui_polish::DialogOptions::default().anchor_center(),
+                                |ui| {
+                                    ui.label(confirm_title.clone());
+                                    if let Some((plan_action, plan)) = &plan {
+                                        for line in
+                                            crate::map_imports::plan_lines(plan, plan_action)
+                                        {
+                                            ui.label(line);
+                                        }
+                                    }
+                                    ui.colored_label(crate::ui_polish::RED(), "Only The Selected Artifacts Are Deleted. Dependents Are Kept And Become Unavailable.");
+                                    crate::ui_polish::button_group(ui, |ui| {
+                                        if ui.button("Cancel").clicked() {
+                                            cancelled = true;
+                                        }
+                                        let confirm = ui.add(
+                                            crate::ui_polish::danger_button("Delete Map Data"),
+                                        );
+                                        if confirm.clicked() {
+                                            confirmed = true;
+                                        }
+                                    });
+                                },
+                            );
+                            if confirmed {
+                                self.confirm_delete = false;
+                                self.start(ctx);
+                            } else if cancelled {
+                                self.confirm_delete = false;
                             }
                         }
                     });
-                    if start_clicked {
-                        if deleting {
-                            self.confirm_delete = true;
-                        } else {
-                            self.start(ctx);
-                        }
-                    }
-                    if self.confirm_delete {
-                        let plan = self.artifact_plan();
-                        let confirm_title =
-                            format!("{} – {}", self.profile.label(), self.job_title());
-                        let mut confirmed = false;
-                        let mut cancelled = false;
-                        crate::ui_polish::dialog_window(
-                            ctx,
-                            "Delete Map Data?",
-                            None,
-                            crate::ui_polish::DialogOptions::default().anchor_center(),
+                },
+            );
+        });
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = crate::ui_polish::SPACE_XS;
+            crate::ui_polish::dashboard_scroll(ui, "setup-options-scroll", |ui| {
+                ui.add_enabled_ui(!self.running, |ui| {
+                    if matches!(self.mode, ImportMode::Full) {
+                        self.full_dashboard(ui, ctx);
+                    } else {
+                        // Other modes keep the reading column.
+                        let width = ui
+                            .available_width()
+                            .min(crate::ui_polish::READING_MAX_WIDTH);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(width, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
                             |ui| {
-                                ui.label(confirm_title.clone());
-                                if let Some((plan_action, plan)) = &plan {
-                                    for line in crate::map_imports::plan_lines(plan, plan_action) {
+                                ui.set_width(width);
+                                if matches!(&self.mode, ImportMode::Section(key) if ["terrain", "mesh3d", "terrain-colours", "map", "all"].contains(&key.as_str())) {
+                                    crate::ui_polish::labelled_combo_box(
+                                        ui,
+                                        "Terrain Source",
+                                        if self.terrain_full {
+                                            "Full Terrain"
+                                        } else {
+                                            "Mini2 Scanner"
+                                        },
+                                        |ui| {
+                                            if self.profile.capabilities().scanner_terrain {
+                                                ui.selectable_value(
+                                                    &mut self.terrain_full,
+                                                    false,
+                                                    "Mini2 Scanner",
+                                                );
+                                            }
+                                            ui.selectable_value(
+                                                &mut self.terrain_full,
+                                                true,
+                                                "Full Terrain",
+                                            );
+                                        },
+                                    );
+                                    crate::ui_polish::labelled_combo_box(
+                                        ui,
+                                        "Terrain Detail",
+                                        match self.terrain_resolution {
+                                            4096 => "1 m",
+                                            2048 => "2 m",
+                                            _ => "4 m",
+                                        },
+                                        |ui| {
+                                            ui.selectable_value(
+                                                &mut self.terrain_resolution,
+                                                1024,
+                                                "4 m, 1024 × 1024",
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.terrain_resolution,
+                                                2048,
+                                                "2 m, 2048 × 2048",
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.terrain_resolution,
+                                                4096,
+                                                "1 m, 4096 × 4096",
+                                            );
+                                        },
+                                    );
+                                }
+                                self.mesh_depth_controls(ui);
+                                let deleting = matches!(
+                                    &self.mode,
+                                    ImportMode::Profile(request)
+                                        if request.action == "delete"
+                                );
+                                if deleting
+                                    && let Some((plan_action, plan)) = self.artifact_plan()
+                                {
+                                    for line in
+                                        crate::map_imports::plan_lines(&plan, &plan_action)
+                                    {
                                         ui.label(line);
                                     }
                                 }
-                                ui.colored_label(crate::ui_polish::RED(), "Only The Selected Artifacts Are Deleted. Dependents Are Kept And Become Unavailable.");
-                                crate::ui_polish::button_group(ui, |ui| {
-                                    if ui.button("Cancel").clicked() {
-                                        cancelled = true;
-                                    }
-                                    let confirm = ui.add(crate::ui_polish::danger_button("Delete Map Data"));
-                                    if confirm.clicked() {
-                                        confirmed = true;
-                                    }
-                                });
+                                if deleting {
+                                    ui.colored_label(crate::ui_polish::RED(), "Only The Selected Artifacts Are Deleted. Dependents Are Kept.");
+                                }
                             },
                         );
-                        if confirmed {
-                            self.confirm_delete = false;
-                            self.start(ctx);
-                        } else if cancelled {
-                            self.confirm_delete = false;
-                        }
                     }
-
                 });
-                if let Some(error)=&self.error { crate::ui_polish::error_label(ui,error); }
-                ui.separator();
-                crate::ui_polish::path_label(ui, &format!("Imported data folder: {}", crate::storage::data_dir_for(self.profile).display()));
-                if !self.logs.is_empty() { self.log_ui(ui); }
-              });
+                if !self.logs.is_empty() {
+                    self.log_ui(ui);
+                }
             });
         });
+    }
+
+    /// Advanced Setup dashboard: Map Data in the left column,
+    /// ordinary groups and collapsed Unfinished in the right, so
+    /// every checkbox, status and estimate is visible without
+    /// scrolling at normal window sizes. Narrow widths stack Map
+    /// Data above the groups and the dashboard scrolls.
+    fn full_dashboard(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        crate::map_imports::trigger_migration(
+            ctx,
+            self.profile,
+            &crate::storage::data_dir_for(self.profile),
+        );
+        let statuses = self.statuses();
+        let section_statuses = crate::data_manager::section_statuses_cached(
+            self.profile,
+            &crate::storage::data_dir_for(self.profile),
+        );
+        let map_extras: Vec<_> = crate::data_manager::setup_parts(self.profile)
+            .into_iter()
+            .filter(|part| {
+                part.group == "Map"
+                    && part.key != "world"
+                    && !crate::data_manager::is_unfinished_part(&part.key)
+            })
+            .collect();
+        let available = ui.available_width();
+        let gap = crate::ui_polish::SPACE_MD;
+        let two_columns = available >= 1100.0;
+        let left_width = if two_columns {
+            (available - gap) * 0.57
+        } else {
+            available
+        };
+        let right_width = if two_columns {
+            available - gap - left_width
+        } else {
+            available
+        };
+        // Right-column groups use one section column; stacked at
+        // narrow widths they use two where they fit.
+        let group_columns = if two_columns { 1 } else { 2 };
+        let mut world_selected = self.setup_sections.contains("world");
+        let profile = self.profile;
+        let mut changed = false;
+        let mut render_map = |setup: &mut Self, ui: &mut egui::Ui| {
+            changed = crate::map_imports::selection_controls(
+                ui,
+                setup.profile,
+                Some(&statuses),
+                &mut setup.selection,
+                setup.mesh_depth_feature,
+                setup.mesh_depth_resolution,
+                Some((&mut world_selected, section_statuses.get("world").copied())),
+                |ui| {
+                    Self::section_rows(
+                        &mut setup.setup_sections,
+                        profile,
+                        ui,
+                        &map_extras,
+                        &section_statuses,
+                        2,
+                    )
+                },
+            );
+        };
+        let render_groups = |setup: &mut Self, ui: &mut egui::Ui| {
+            for (group, title) in [
+                ("Encyclopedia", "Encyclopedia"),
+                ("Crafting", "Crafting"),
+                ("Events", "Events"),
+                ("Base Planning", "Base Planning"),
+                ("Planning", "Tools"),
+            ] {
+                setup.section_group(ui, group, title, &section_statuses, group_columns);
+            }
+            setup.unfinished_group(ui, &section_statuses, &statuses, group_columns);
+        };
+        if two_columns {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(left_width, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(left_width);
+                        render_map(self, ui);
+                    },
+                );
+                ui.add_space(gap);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(right_width, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(right_width);
+                        render_groups(self, ui);
+                    },
+                );
+            });
+        } else {
+            render_map(self, ui);
+            render_groups(self, ui);
+        }
+        // Objects and Biomes is the visible prerequisite for Grids
+        // and Mesh: checking either auto-checks it, unchecking it
+        // unchecks them and their dependents.
+        if world_selected != self.setup_sections.contains("world") {
+            crate::data_manager::toggle_setup_section(
+                &mut self.setup_sections,
+                self.profile,
+                "world",
+                world_selected,
+            );
+            if !world_selected {
+                self.selection.grids.clear();
+                self.selection.meshes.clear();
+                self.selection.mappings.clear();
+                self.selection.mesh_depth.clear();
+            }
+        }
+        if (!self.selection.grids.is_empty() || !self.selection.meshes.is_empty())
+            && !self.setup_sections.contains("world")
+        {
+            self.setup_sections.insert("world".into());
+        }
+        if changed {
+            self.save_selection();
+        }
     }
 }
 #[cfg(test)]
@@ -2412,17 +2591,23 @@ mod tests {
     fn mesh_depth_import_controls_are_gated_and_default_to_8192() {
         let render = |setup: &mut Setup| {
             let ctx = egui::Context::default();
-            let output = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(1450.0, 2400.0),
-                    )),
-                    ..Default::default()
-                },
-                |ctx| setup.ui(ctx),
-            );
+            // Three frames: sticky header/footer panel heights
+            // settle on the second frame.
+            let mut output = None;
+            for _ in 0..3 {
+                output = Some(ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1450.0, 2400.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| setup.ui(ctx),
+                ));
+            }
             output
+                .unwrap()
                 .shapes
                 .iter()
                 .filter_map(|shape| match &shape.shape {

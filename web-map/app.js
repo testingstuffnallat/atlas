@@ -2455,26 +2455,74 @@ $("opt-terrain-lod").addEventListener("change", () => {
   scheduleSaveView();
 });
 updateTerrainLodControl();
-$("toggle-display").addEventListener("click", () => {
-  const panel = $("panel");
-  panel.classList.toggle("hidden");
-  $("toggle-display").setAttribute("aria-pressed", String(!panel.classList.contains("hidden")));
-  scheduleDraw();
-});
+// Panels hide by dragging their inner edge fully outward past
+// their minimum width and reopen from the edge arrow tab,
+// matching the desktop map; there are no toolbar toggles.
+function hideablePanel(panelId, handleId, tabId, side, minWidth, maxWidth) {
+  const panel = $(panelId), handle = $(handleId), tab = $(tabId);
+  let restoreWidth = null;
+  const visible = () => window.innerWidth <= 900 && side === "right"
+    ? panel.classList.contains("shown")
+    : !panel.classList.contains("hidden");
+  const syncTab = () => { tab.hidden = visible(); };
+  const hide = () => {
+    panel.classList.add("hidden");
+    panel.classList.remove("shown");
+    syncTab();
+    scheduleDraw();
+  };
+  tab.addEventListener("click", () => {
+    panel.classList.remove("hidden");
+    if (window.innerWidth <= 900 && side === "right") panel.classList.add("shown");
+    if (restoreWidth) panel.style.width = `${restoreWidth}px`;
+    syncTab();
+    scheduleDraw();
+  });
+  handle.addEventListener("pointerdown", (event) => {
+    event.preventDefault();
+    handle.setPointerCapture(event.pointerId);
+    handle.classList.add("dragging");
+    const startX = event.clientX;
+    const startWidth = panel.getBoundingClientRect().width;
+    restoreWidth = startWidth;
+    const move = (moveEvent) => {
+      const delta = side === "left"
+        ? moveEvent.clientX - startX
+        : startX - moveEvent.clientX;
+      const raw = startWidth + delta;
+      if (raw < minWidth - 28) {
+        cleanup();
+        hide();
+        return;
+      }
+      panel.style.width = `${Math.min(maxWidth, Math.max(minWidth, raw))}px`;
+      scheduleDraw();
+    };
+    const cleanup = () => {
+      handle.classList.remove("dragging");
+      handle.removeEventListener("pointermove", move);
+      handle.removeEventListener("pointerup", up);
+      handle.removeEventListener("pointercancel", up);
+    };
+    const up = () => {
+      cleanup();
+      restoreWidth = panel.getBoundingClientRect().width;
+      scheduleDraw();
+    };
+    handle.addEventListener("pointermove", move);
+    handle.addEventListener("pointerup", up);
+    handle.addEventListener("pointercancel", up);
+  });
+  window.addEventListener("resize", syncTab);
+  syncTab();
+}
+hideablePanel("panel", "panel-drag", "edge-tab-display", "left", 176, 520);
 $("fit-map").addEventListener("click", () => {
   state.center = [0, 0];
   state.zoom = 1;
   scheduleDraw();
 });
-$("toggle-info").addEventListener("click", () => {
-  const panel = $("info-panel");
-  if (window.innerWidth <= 900) panel.classList.toggle("shown");
-  else panel.classList.toggle("hidden");
-  const shown = window.innerWidth <= 900
-    ? panel.classList.contains("shown") : !panel.classList.contains("hidden");
-  $("toggle-info").setAttribute("aria-pressed", String(shown));
-  scheduleDraw();
-});
+hideablePanel("info-panel", "info-drag", "edge-tab-info", "right", 216, 540);
 $("clear-filters").addEventListener("click", () => {
   state.filters.clear();
   renderFilters(); renderObjectList(); renderBiome(); scheduleDraw();

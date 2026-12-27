@@ -80,13 +80,18 @@ impl Atlas {
                 .collect();
             self.base_models.ensure_images(ctx, &ids);
         }
-        egui::SidePanel::left("controls")
-            // Wider than the shared list default so paired controls
-            // such as the Aurora Before/After explosion buttons fit
-            // on one line without their labels wrapping.
-            .default_width(360.0_f32.min(crate::ui_polish::window_width(ctx) * 0.42))
-            .width_range(crate::ui_polish::LIST_SIDEBAR.responsive_range(crate::ui_polish::window_width(ctx), 0.42))
-            .show_animated(ctx, self.left_open, |ui| {
+        // Panel state copied out: the content closure borrows
+        // the rest of the screen mutably.
+        let mut left_panel = self.left_panel;
+        crate::ui_polish::hideable_side_panel(
+            ctx,
+            egui::Id::new("controls"),
+            crate::ui_polish::PanelSide::Left,
+            &mut left_panel,
+            crate::ui_polish::LIST_SIDEBAR
+                .responsive_range(crate::ui_polish::window_width(ctx), 0.42),
+            "Show Display Panel",
+            |ui| {
                 // Go To is pinned below the scrolling sections: a
                 // single non-collapsible, non-resizable row stuck to
                 // the bottom of the left pane, separated by a
@@ -893,109 +898,116 @@ impl Atlas {
                     egui::vec2(goto_width, ui.available_height()),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
-                    ui.add_space(crate::ui_polish::SPACE_SM);
-                    ui.separator();
-                    ui.add_space(crate::ui_polish::SPACE_SM);
-                    ui.horizontal_wrapped(|ui| {
-                        // Inside padding matches every other button
-                        // in the app: no button_padding override, and
-                        // the fields use the same inset. Every
-                        // control shares the row height so the fields
-                        // and buttons line up.
-                        ui.spacing_mut().item_spacing.x = crate::ui_polish::SPACE_SM;
-                        let row_height = crate::ui_polish::row_height(ui);
-                        ui.label("Go To");
-                        let reserved = ui.painter().layout_no_wrap(
-                            "Go To".to_owned(),
-                            egui::TextStyle::Body.resolve(ui.style()),
-                            egui::Color32::WHITE,
-                        ).size().x
-                            + crate::ui_polish::button_width(ui, "Go")
-                            + crate::ui_polish::button_width(ui, "Clear")
-                            + ui.spacing().item_spacing.x * 4.0;
-                        // Never let the row exceed the panel: overflow here
-                        // feeds back into the stored panel width and
-                        // expands it to maximum, defeating resizing.
-                        // When stacked, the fields share the row with
-                        // the label only and the wrapped layout moves
-                        // Go/Clear below them.
-                        let label_width = reserved
-                            - crate::ui_polish::button_width(ui, "Go")
-                            - crate::ui_polish::button_width(ui, "Clear")
-                            - ui.spacing().item_spacing.x * 2.0;
-                        let field_width = if goto_stacked {
-                            ((goto_width - label_width) / 2.0).clamp(40.0, 240.0)
-                        } else {
-                            ((goto_width - reserved) / 2.0).clamp(0.0, 240.0)
-                        };
-                        let mut submit = false;
-                        // Map centre is X/Z (Y is elevation), as on
-                        // the web map's goto-x/goto-z fields.
-                        for (index, hint) in ["X", "Z"].into_iter().enumerate() {
-                            let field = ui.add_sized(
-                                [field_width, row_height],
-                                egui::TextEdit::singleline(&mut self.goto_text[index])
-                                    .hint_text(hint)
-                                    .margin(egui::Margin::symmetric(
-                                        ui.spacing().button_padding.x as i8,
-                                        ui.spacing().button_padding.y as i8,
-                                    )),
-                            );
-                            submit |= field.lost_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        }
-                        let parsed = [
-                            self.goto_text[0].trim().parse::<f32>(),
-                            self.goto_text[1].trim().parse::<f32>(),
-                        ];
-                        let valid = parsed.iter().all(|v| matches!(v, Ok(v) if v.is_finite()));
-                        let go = ui.add_enabled_ui(valid, |ui| {
-                            ui.add_sized(
-                                [crate::ui_polish::button_width(ui, "Go"), row_height],
-                                egui::Button::new("Go"),
-                            )
-                        }).inner;
-                        if !valid {
-                            go.clone()
-                                .disabled_hover_text_once("Enter both coordinates first.");
-                        }
-                        if (go.clicked() || (submit && valid))
-                            && let [Ok(x), Ok(z)] = parsed
-                        {
-                            self.goto = [x, z];
-                            self.goto_marker = Some(self.goto);
-                            self.center = self.goto;
-                            self.zoom = 5.0;
-                        }
-                        let clear = ui.add_enabled_ui(self.goto_marker.is_some(), |ui| {
-                            ui.add_sized(
-                                [
-                                    crate::ui_polish::button_width(ui, "Clear"),
-                                    row_height,
-                                ],
-                                egui::Button::new("Clear"),
-                            )
-                        }).inner;
-                        if self.goto_marker.is_none() {
-                            clear.disabled_hover_text_once("No marker is set. Use Go first.");
-                        } else if clear.clicked() {
-                            self.goto_marker = None;
-                        }
-                    });
-                    ui.add_space(crate::ui_polish::SPACE_SM);
+                        ui.add_space(crate::ui_polish::SPACE_SM);
+                        ui.separator();
+                        ui.add_space(crate::ui_polish::SPACE_SM);
+                        ui.horizontal_wrapped(|ui| {
+                            // Inside padding matches every other button
+                            // in the app: no button_padding override, and
+                            // the fields use the same inset. Every
+                            // control shares the row height so the fields
+                            // and buttons line up.
+                            ui.spacing_mut().item_spacing.x = crate::ui_polish::SPACE_SM;
+                            let row_height = crate::ui_polish::row_height(ui);
+                            ui.label("Go To");
+                            let reserved = ui
+                                .painter()
+                                .layout_no_wrap(
+                                    "Go To".to_owned(),
+                                    egui::TextStyle::Body.resolve(ui.style()),
+                                    egui::Color32::WHITE,
+                                )
+                                .size()
+                                .x
+                                + crate::ui_polish::button_width(ui, "Go")
+                                + crate::ui_polish::button_width(ui, "Clear")
+                                + ui.spacing().item_spacing.x * 4.0;
+                            // Never let the row exceed the panel: overflow here
+                            // feeds back into the stored panel width and
+                            // expands it to maximum, defeating resizing.
+                            // When stacked, the fields share the row with
+                            // the label only and the wrapped layout moves
+                            // Go/Clear below them.
+                            let label_width = reserved
+                                - crate::ui_polish::button_width(ui, "Go")
+                                - crate::ui_polish::button_width(ui, "Clear")
+                                - ui.spacing().item_spacing.x * 2.0;
+                            let field_width = if goto_stacked {
+                                ((goto_width - label_width) / 2.0).clamp(40.0, 240.0)
+                            } else {
+                                ((goto_width - reserved) / 2.0).clamp(0.0, 240.0)
+                            };
+                            let mut submit = false;
+                            // Map centre is X/Z (Y is elevation), as on
+                            // the web map's goto-x/goto-z fields.
+                            for (index, hint) in ["X", "Z"].into_iter().enumerate() {
+                                let field = ui.add_sized(
+                                    [field_width, row_height],
+                                    egui::TextEdit::singleline(&mut self.goto_text[index])
+                                        .hint_text(hint)
+                                        .margin(egui::Margin::symmetric(
+                                            ui.spacing().button_padding.x as i8,
+                                            ui.spacing().button_padding.y as i8,
+                                        )),
+                                );
+                                submit |= field.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            }
+                            let parsed = [
+                                self.goto_text[0].trim().parse::<f32>(),
+                                self.goto_text[1].trim().parse::<f32>(),
+                            ];
+                            let valid = parsed.iter().all(|v| matches!(v, Ok(v) if v.is_finite()));
+                            let go = ui
+                                .add_enabled_ui(valid, |ui| {
+                                    ui.add_sized(
+                                        [crate::ui_polish::button_width(ui, "Go"), row_height],
+                                        egui::Button::new("Go"),
+                                    )
+                                })
+                                .inner;
+                            if !valid {
+                                go.clone()
+                                    .disabled_hover_text_once("Enter both coordinates first.");
+                            }
+                            if (go.clicked() || (submit && valid))
+                                && let [Ok(x), Ok(z)] = parsed
+                            {
+                                self.goto = [x, z];
+                                self.goto_marker = Some(self.goto);
+                                self.center = self.goto;
+                                self.zoom = 5.0;
+                            }
+                            let clear = ui
+                                .add_enabled_ui(self.goto_marker.is_some(), |ui| {
+                                    ui.add_sized(
+                                        [crate::ui_polish::button_width(ui, "Clear"), row_height],
+                                        egui::Button::new("Clear"),
+                                    )
+                                })
+                                .inner;
+                            if self.goto_marker.is_none() {
+                                clear.disabled_hover_text_once("No marker is set. Use Go first.");
+                            } else if clear.clicked() {
+                                self.goto_marker = None;
+                            }
+                        });
+                        ui.add_space(crate::ui_polish::SPACE_SM);
                     },
                 );
-            });
-        egui::SidePanel::right("inspector")
-            .default_width(
-                crate::ui_polish::INSPECTOR_SIDEBAR
-                    .responsive_default(crate::ui_polish::window_width(ctx), 0.42),
-            )
-            .width_range(
-                crate::ui_polish::INSPECTOR_SIDEBAR
-                    .responsive_range(crate::ui_polish::window_width(ctx), 0.42),
-            )
-            .show_animated(ctx, self.right_open, |ui| {
+            },
+        );
+        self.left_panel = left_panel;
+        let mut right_panel = self.right_panel;
+        crate::ui_polish::hideable_side_panel(
+            ctx,
+            egui::Id::new("inspector"),
+            crate::ui_polish::PanelSide::Right,
+            &mut right_panel,
+            crate::ui_polish::INSPECTOR_SIDEBAR
+                .responsive_range(crate::ui_polish::window_width(ctx), 0.42),
+            "Show Information Panel",
+            |ui| {
                 crate::ui_polish::sidebar_scroll(ui, "inspector_scroll", |ui| {
                     crate::ui_polish::resizable_section_state(
                         ui,
@@ -1126,7 +1138,9 @@ impl Atlas {
                         .weak(),
                     );
                 });
-            });
+            },
+        );
+        self.right_panel = right_panel;
         if self.dirty {
             self.refresh();
         }
