@@ -1,5 +1,6 @@
 //! Shared game-data models, binary decoders, coordinate conversion, and map queries.
 pub mod assets;
+pub mod map_artifacts;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -36,7 +37,7 @@ pub struct Capabilities {
     pub aurora: bool,
     /// Lifepod 5 random-start area overlay.
     pub lifepod_start: bool,
-    /// Mini2 scanner-mesh terrain source (otherwise full terrain only).
+    /// Mini2 Scanner terrain source (otherwise Full Terrain only).
     pub scanner_terrain: bool,
     /// Water temperatures below freezing need a sub-zero scale.
     pub subzero_temperatures: bool,
@@ -50,9 +51,11 @@ pub struct Capabilities {
     pub void_biome: &'static str,
     /// Authored world folder under SNUnmanagedData.
     pub world_folder: &'static str,
-    /// Default map import profile id for a fresh setup selection.
+    /// Default Full Terrain map id for a fresh setup selection;
+    /// the default grid and mesh are both this catalogue id.
     pub default_map_profile: &'static str,
-    /// Fresh setup selections include terrain textures by default.
+    /// Fresh setup selections include the texture palette and
+    /// mapping by default.
     pub default_map_textures: bool,
     /// Unversioned saved selections with no textures predate this
     /// game's texture default, so migrate them to textures on once.

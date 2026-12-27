@@ -318,6 +318,7 @@ NATIVE_ALLOWLIST = {
         "import_game.py",
         "import_sizes.py",
         "manage_data.py",
+        "map_artifacts.py",
         "map_profiles.py",
         "script_progress.py",
         "terrain_cache.py",
