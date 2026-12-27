@@ -374,6 +374,38 @@ fn source_rows(game: crate::game_profile::Game) -> Vec<SourceRow> {
         .collect()
 }
 
+impl SourceRow {
+    fn options(&self, column: MapColumn) -> &[OptionRecord] {
+        match column {
+            MapColumn::Grids => &self.grids,
+            MapColumn::Mesh | MapColumn::Mapping | MapColumn::MeshDepth => &self.meshes,
+        }
+    }
+    fn detail_count(&self, columns: &[MapColumn]) -> usize {
+        columns
+            .iter()
+            .map(|column| self.options(*column).len())
+            .max()
+            .unwrap_or(0)
+    }
+    /// Artifact ids by structural detail row and column. Empty
+    /// cells preserve alignment where a column has no detail.
+    fn detail_row_ids(&self, columns: &[MapColumn]) -> Vec<Vec<Option<String>>> {
+        (0..self.detail_count(columns))
+            .map(|detail| {
+                columns
+                    .iter()
+                    .map(|column| {
+                        self.options(*column)
+                            .get(detail)
+                            .map(|option| option.id.clone())
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MapColumn {
     Grids,
@@ -391,24 +423,6 @@ impl MapColumn {
             Self::MeshDepth => "Mesh Depth",
         }
     }
-    fn min_width(self, panel: bool) -> f32 {
-        if panel {
-            300.0
-        } else {
-            match self {
-                Self::Grids => 205.0,
-                Self::Mesh => 285.0,
-                Self::Mapping => 105.0,
-                Self::MeshDepth => 205.0,
-            }
-        }
-    }
-    fn detail_count(self, source: &SourceRow) -> usize {
-        match self {
-            Self::Grids => source.grids.len(),
-            Self::Mesh | Self::Mapping | Self::MeshDepth => source.meshes.len(),
-        }
-    }
 }
 
 fn map_columns(mesh_depth_enabled: bool) -> Vec<MapColumn> {
@@ -419,56 +433,86 @@ fn map_columns(mesh_depth_enabled: bool) -> Vec<MapColumn> {
     columns
 }
 
-/// Column widths for the table, or `None` when the available width
-/// cannot hold every column intact and the table must stack.
-fn table_widths(ui: &egui::Ui, columns: &[MapColumn], panel: bool) -> Option<Vec<f32>> {
-    let source_width = 135.0;
-    let spacing = ui.spacing().item_spacing.x * columns.len() as f32;
-    let minimum: f32 = columns.iter().map(|column| column.min_width(panel)).sum();
+/// Column widths for the table. Narrow widths compress every
+/// column proportionally instead of stacking whole columns, so a
+/// detail remains one structural row across Grids, Mesh, Mapping
+/// and Mesh Depth at every width.
+fn table_widths(ui: &egui::Ui, columns: &[MapColumn], panel: bool) -> Vec<f32> {
     let available = ui.available_width().max(0.0);
-    if available < source_width + minimum + spacing {
-        return None;
-    }
-    let extra = (available - source_width - minimum - spacing) / columns.len().max(1) as f32;
+    let spacing = ui.spacing().item_spacing.x * columns.len() as f32;
+    let source_width = (available * 0.18).clamp(82.0, 135.0).min(available);
+    let remaining = (available - source_width - spacing).max(0.0);
+    let weights: Vec<f32> = columns
+        .iter()
+        .map(|column| {
+            if panel {
+                1.0
+            } else {
+                match column {
+                    MapColumn::Grids => 1.1,
+                    MapColumn::Mesh => 1.5,
+                    MapColumn::Mapping => 0.7,
+                    MapColumn::MeshDepth => 1.1,
+                }
+            }
+        })
+        .collect();
+    let total_weight: f32 = weights.iter().sum();
     let mut widths = vec![source_width];
-    widths.extend(columns.iter().map(|column| column.min_width(panel) + extra));
-    Some(widths)
+    widths.extend(
+        weights
+            .iter()
+            .map(|weight| remaining * weight / total_weight.max(f32::EPSILON)),
+    );
+    widths
 }
 
-/// Render the shared Map Data table. `cell` draws one artifact
-/// column for one source row; detail rows inside a cell use a
-/// fixed height so details stay aligned across Mesh, Mapping and
-/// Mesh Depth. Narrow widths stack source, then columns, with no
-/// horizontal scrolling.
+fn table_detail_height(ui: &egui::Ui, widths: &[f32], panel: bool) -> f32 {
+    let row_height = crate::ui_polish::row_height(ui);
+    let narrowest = widths.iter().skip(1).copied().fold(f32::INFINITY, f32::min);
+    if panel {
+        if narrowest < 190.0 {
+            row_height * 4.0 + crate::ui_polish::SPACE_MD * 2.0
+        } else if narrowest < 300.0 {
+            row_height * 3.0 + crate::ui_polish::SPACE_MD
+        } else {
+            row_height * 2.0 + crate::ui_polish::SPACE_MD
+        }
+    } else if narrowest < 190.0 {
+        row_height * 2.0 + crate::ui_polish::SPACE_MD
+    } else {
+        row_height
+    }
+}
+
+/// Render the shared Map Data table as structural detail rows:
+/// one horizontal row per detail index, with Grids, Mesh, Mapping
+/// and optional Mesh Depth cells for that exact size. Empty cells
+/// preserve alignment. Narrow widths compress cells and wrap
+/// badges/buttons inside the row; columns never stack and no
+/// horizontal scrollbar is introduced.
 fn map_data_table(
     ui: &mut egui::Ui,
     game: crate::game_profile::Game,
     mesh_depth_enabled: bool,
     panel: bool,
-    mut cell: impl FnMut(&mut egui::Ui, MapColumn, &SourceRow),
+    mut cell: impl FnMut(&mut egui::Ui, MapColumn, &SourceRow, usize),
 ) {
     let sources = source_rows(game);
     let columns = map_columns(mesh_depth_enabled);
-    let Some(widths) = table_widths(ui, &columns, panel) else {
-        for (index, source) in sources.iter().enumerate() {
-            if index > 0 {
-                ui.separator();
-            }
-            ui.strong(source.label);
-            for column in &columns {
-                ui.strong(column.label());
-                cell(ui, *column, source);
-            }
-        }
-        return;
-    };
+    let widths = table_widths(ui, &columns, panel);
     let row_height = crate::ui_polish::row_height(ui);
-    let detail_height = detail_row_height(ui, panel);
-    // Header row.
+    let narrowest = widths.iter().skip(1).copied().fold(f32::INFINITY, f32::min);
+    let header_height = if narrowest < 120.0 {
+        row_height * 2.0
+    } else {
+        row_height
+    };
+    let detail_height = table_detail_height(ui, &widths, panel);
     ui.horizontal(|ui| {
         for (index, width) in widths.iter().enumerate() {
             ui.allocate_ui_with_layout(
-                egui::vec2(*width, row_height),
+                egui::vec2(*width, header_height),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.set_width(*width);
@@ -486,34 +530,31 @@ fn map_data_table(
         if source_index > 0 {
             ui.separator();
         }
-        let details = columns
-            .iter()
-            .map(|column| column.detail_count(source))
-            .max()
-            .unwrap_or(0);
-        let height = details as f32 * detail_height
-            + details.saturating_sub(1) as f32 * ui.spacing().item_spacing.y;
-        ui.horizontal(|ui| {
-            ui.allocate_ui_with_layout(
-                egui::vec2(widths[0], height),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.set_width(widths[0]);
-                    ui.strong(source.label);
-                },
-            );
-            for (index, column) in columns.iter().enumerate() {
-                let width = widths[index + 1];
+        for detail in 0..source.detail_count(&columns) {
+            ui.horizontal(|ui| {
                 ui.allocate_ui_with_layout(
-                    egui::vec2(width, height),
+                    egui::vec2(widths[0], detail_height),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
-                        ui.set_width(width);
-                        cell(ui, *column, source);
+                        ui.set_width(widths[0]);
+                        if detail == 0 {
+                            ui.strong(source.label);
+                        }
                     },
                 );
-            }
-        });
+                for (index, column) in columns.iter().enumerate() {
+                    let width = widths[index + 1];
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, detail_height),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(width);
+                            cell(ui, *column, source, detail);
+                        },
+                    );
+                }
+            });
+        }
     }
 }
 
@@ -553,12 +594,11 @@ fn status_badge(
 }
 
 fn detail_row_height(ui: &egui::Ui, panel: bool) -> f32 {
-    let row_height = crate::ui_polish::row_height(ui);
-    if panel {
-        row_height * 2.0 + crate::ui_polish::SPACE_MD
-    } else {
-        row_height
-    }
+    // Cell content fills the structural row allocated by
+    // map_data_table; this height is that allocation's available
+    // height, so wrapped badges/buttons stay inside the row.
+    let _ = panel;
+    ui.available_height().max(crate::ui_polish::row_height(ui))
 }
 
 fn selection_detail_row(
@@ -665,95 +705,101 @@ pub fn selection_controls(
             changed = true;
         }
         ui.separator();
-        map_data_table(ui, game, mesh_depth_enabled, false, |ui, column, source| {
-            match column {
-                MapColumn::Grids => {
-                    for option in &source.grids {
-                        let artifact = ArtifactRef::grid(&option.id);
-                        let label = map_artifacts::grid_cell_label(option);
-                        let checked = selection.grids.contains(&option.id);
-                        if let Some(value) = selection_detail_row(
-                            ui,
-                            game,
-                            &artifact,
-                            &label,
-                            checked,
-                            statuses,
-                            mesh_depth_resolution,
-                        ) {
-                            apply_selection_change(selection, &artifact, value);
-                            changed = true;
+        map_data_table(
+            ui,
+            game,
+            mesh_depth_enabled,
+            false,
+            |ui, column, source, detail| {
+                match column {
+                    MapColumn::Grids => {
+                        if let Some(option) = source.grids.get(detail) {
+                            let artifact = ArtifactRef::grid(&option.id);
+                            let label = map_artifacts::grid_cell_label(option);
+                            let checked = selection.grids.contains(&option.id);
+                            if let Some(value) = selection_detail_row(
+                                ui,
+                                game,
+                                &artifact,
+                                &label,
+                                checked,
+                                statuses,
+                                mesh_depth_resolution,
+                            ) {
+                                apply_selection_change(selection, &artifact, value);
+                                changed = true;
+                            }
+                        }
+                    }
+                    MapColumn::Mesh => {
+                        if let Some(option) = source.meshes.get(detail) {
+                            let artifact = ArtifactRef::mesh(&option.id);
+                            let label = map_artifacts::detail_label(option);
+                            let checked = selection.meshes.contains(&option.id);
+                            if let Some(value) = selection_detail_row(
+                                ui,
+                                game,
+                                &artifact,
+                                &label,
+                                checked,
+                                statuses,
+                                mesh_depth_resolution,
+                            ) {
+                                apply_selection_change(selection, &artifact, value);
+                                changed = true;
+                            }
+                        }
+                    }
+                    MapColumn::Mapping => {
+                        if let Some(option) = source.meshes.get(detail) {
+                            let artifact = ArtifactRef::mapping(&option.id);
+                            let label = map_artifacts::detail_label(option);
+                            let checked = selection.mappings.contains(&option.id);
+                            if let Some(value) = selection_detail_row(
+                                ui,
+                                game,
+                                &artifact,
+                                &label,
+                                checked,
+                                statuses,
+                                mesh_depth_resolution,
+                            ) {
+                                // Checking Mapping auto-checks its exact
+                                // Mesh and the shared Palette.
+                                apply_selection_change(selection, &artifact, value);
+                                changed = true;
+                            }
+                        }
+                    }
+                    MapColumn::MeshDepth => {
+                        if let Some(option) = source.meshes.get(detail) {
+                            let grid = selection
+                                .mesh_depth_pairs()
+                                .into_iter()
+                                .find(|pair| pair.id == option.id)
+                                .and_then(|pair| pair.grid_id)
+                                .or_else(|| map_artifacts::grid_id_for(&option.id))
+                                .unwrap_or_else(|| map_artifacts::DEFAULT_GRID_ID.to_owned());
+                            let artifact = ArtifactRef::mesh_depth(&option.id, &grid);
+                            let label = map_artifacts::detail_label(option);
+                            let checked = selection.mesh_depth.contains(&option.id);
+                            if let Some(value) = selection_detail_row(
+                                ui,
+                                game,
+                                &artifact,
+                                &label,
+                                checked,
+                                statuses,
+                                mesh_depth_resolution,
+                            ) {
+                                apply_selection_change(selection, &artifact, value);
+                                changed = true;
+                            }
                         }
                     }
                 }
-                MapColumn::Mesh => {
-                    for option in &source.meshes {
-                        let artifact = ArtifactRef::mesh(&option.id);
-                        let label = map_artifacts::detail_label(option);
-                        let checked = selection.meshes.contains(&option.id);
-                        if let Some(value) = selection_detail_row(
-                            ui,
-                            game,
-                            &artifact,
-                            &label,
-                            checked,
-                            statuses,
-                            mesh_depth_resolution,
-                        ) {
-                            apply_selection_change(selection, &artifact, value);
-                            changed = true;
-                        }
-                    }
-                }
-                MapColumn::Mapping => {
-                    for option in &source.meshes {
-                        let artifact = ArtifactRef::mapping(&option.id);
-                        let label = map_artifacts::detail_label(option);
-                        let checked = selection.mappings.contains(&option.id);
-                        if let Some(value) = selection_detail_row(
-                            ui,
-                            game,
-                            &artifact,
-                            &label,
-                            checked,
-                            statuses,
-                            mesh_depth_resolution,
-                        ) {
-                            // Checking Mapping auto-checks its exact
-                            // Mesh and the shared Palette.
-                            apply_selection_change(selection, &artifact, value);
-                            changed = true;
-                        }
-                    }
-                }
-                MapColumn::MeshDepth => {
-                    for option in &source.meshes {
-                        let grid = selection
-                            .mesh_depth_pairs()
-                            .into_iter()
-                            .find(|pair| pair.id == option.id)
-                            .and_then(|pair| pair.grid_id)
-                            .or_else(|| map_artifacts::grid_id_for(&option.id))
-                            .unwrap_or_else(|| map_artifacts::DEFAULT_GRID_ID.to_owned());
-                        let artifact = ArtifactRef::mesh_depth(&option.id, &grid);
-                        let label = map_artifacts::detail_label(option);
-                        let checked = selection.mesh_depth.contains(&option.id);
-                        if let Some(value) = selection_detail_row(
-                            ui,
-                            game,
-                            &artifact,
-                            &label,
-                            checked,
-                            statuses,
-                            mesh_depth_resolution,
-                        ) {
-                            apply_selection_change(selection, &artifact, value);
-                            changed = true;
-                        }
-                    }
-                }
-            }
-        });
+            },
+        );
     });
     changed
 }
@@ -987,9 +1033,9 @@ pub fn panel(
             game,
             mesh_depth_enabled,
             true,
-            |ui, column, source| match column {
+            |ui, column, source, detail| match column {
                 MapColumn::Grids => {
-                    for option in &source.grids {
+                    if let Some(option) = source.grids.get(detail) {
                         let label = map_artifacts::grid_cell_label(option);
                         let raster = map_artifacts::raster_label(option);
                         panel_detail_row(
@@ -1006,7 +1052,7 @@ pub fn panel(
                     }
                 }
                 MapColumn::Mesh => {
-                    for option in &source.meshes {
+                    if let Some(option) = source.meshes.get(detail) {
                         let label = map_artifacts::detail_label(option);
                         panel_detail_row(
                             ui,
@@ -1022,7 +1068,7 @@ pub fn panel(
                     }
                 }
                 MapColumn::Mapping => {
-                    for option in &source.meshes {
+                    if let Some(option) = source.meshes.get(detail) {
                         let label = map_artifacts::detail_label(option);
                         panel_detail_row(
                             ui,
@@ -1038,7 +1084,7 @@ pub fn panel(
                     }
                 }
                 MapColumn::MeshDepth => {
-                    for option in &source.meshes {
+                    if let Some(option) = source.meshes.get(detail) {
                         let label = map_artifacts::detail_label(option);
                         let artifact = panel_mesh_depth_artifact(option, &statuses);
                         panel_detail_row(
@@ -1084,6 +1130,67 @@ mod tests {
             records.iter().find(|o| o.id == "mini2-1m").unwrap().label,
             "Mini2 Scanner – 1 m"
         );
+    }
+
+    #[test]
+    fn detail_rows_align_same_size_across_columns() {
+        let columns = map_columns(true);
+        let sources = source_rows(crate::game_profile::Game::Subnautica);
+        assert_eq!(sources.len(), 2);
+        let mini2 = sources
+            .iter()
+            .find(|source| source.label == "Mini2 Scanner")
+            .unwrap();
+        assert_eq!(
+            mini2.detail_row_ids(&columns),
+            vec![
+                vec![
+                    Some("mini2-4m".into()),
+                    Some("mini2-4m".into()),
+                    Some("mini2-4m".into()),
+                    Some("mini2-4m".into())
+                ],
+                vec![
+                    Some("mini2-2m".into()),
+                    Some("mini2-2m".into()),
+                    Some("mini2-2m".into()),
+                    Some("mini2-2m".into())
+                ],
+                vec![
+                    Some("mini2-1m".into()),
+                    Some("mini2-1m".into()),
+                    Some("mini2-1m".into()),
+                    Some("mini2-1m".into())
+                ],
+            ]
+        );
+        let full = sources
+            .iter()
+            .find(|source| source.label == "Full Terrain")
+            .unwrap();
+        let rows = full.detail_row_ids(&columns);
+        assert_eq!(rows.len(), 6);
+        assert_eq!(
+            rows[2],
+            vec![
+                Some("full-1m".into()),
+                Some("full-1m".into()),
+                Some("full-1m".into()),
+                Some("full-1m".into())
+            ]
+        );
+        // Sub-metre rows keep an empty Grids cell so Mesh, Mapping
+        // and Mesh Depth stay in the same structural row.
+        assert_eq!(rows[3][0], None);
+        assert_eq!(rows[3][1].as_deref(), Some("full-half"));
+        assert_eq!(rows[3][2].as_deref(), Some("full-half"));
+        assert_eq!(rows[3][3].as_deref(), Some("full-half"));
+        assert_eq!(map_columns(false).len(), 3);
+
+        let bz_sources = source_rows(crate::game_profile::Game::BelowZero);
+        assert_eq!(bz_sources.len(), 1);
+        assert_eq!(bz_sources[0].label, "Full Terrain");
+        assert_eq!(bz_sources[0].detail_row_ids(&columns).len(), 6);
     }
 
     #[test]
