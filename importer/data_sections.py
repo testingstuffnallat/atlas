@@ -255,7 +255,7 @@ def _parallel(items, work, progress=None, workers=None):
     return results
 
 
-PRESERVED_TOP = ("map-imports", "mesh-depth")
+PRESERVED_TOP = ("map-imports", "mesh-depth", "map-artifacts")
 
 
 def clone_unchanged(source, destination, progress=None, exclude=PRESERVED_TOP, stats=None):

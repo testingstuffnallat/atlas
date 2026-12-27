@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib, json, os, shutil, time, uuid
 from pathlib import Path
 import data_sections as sections
+import map_artifacts
 from game_profile import profile_for_id
 
 OPTIONS = json.loads(
@@ -55,8 +56,14 @@ def textures_ready(folder):
 
 
 def status(root):
-    """Read bounded manifests only; never walk large tile trees for UI status."""
+    """Legacy profile status, derived from artifacts where migrated.
+
+    Migration runs first so legacy data is represented as artifacts;
+    readiness then comes from actual artifact files, with the legacy
+    folder as fallback evidence.
+    """
     root = Path(root)
+    map_artifacts.migrate(root)
     legacy = dict(
         id="legacy",
         source="legacy",
@@ -92,13 +99,49 @@ def status(root):
         # truncated mesh/texture tree must not read as ready (and
         # must not let a later import skip rebuilding it).
         folder = root / "map-imports" / option["id"]
-        item["mesh_ready"] = bool(item.get("mesh_ready")) and mesh_ready(folder)
-        item["textures_ready"] = bool(item.get("textures_ready")) and textures_ready(
-            folder
+        item["label"] = map_artifacts.label(option)
+        artifact_mesh = map_artifacts.ready(root, "mesh", option["id"]) and (
+            option["id"] not in map_artifacts.GRID_IDS
+            or map_artifacts.ready(root, "grids", option["id"])
         )
-        item["mesh_depth_ready"] = bool(item.get("mesh_depth_ready")) and _has_content(
-            folder / "mesh-depth/manifest.json"
+        artifact_textures = map_artifacts.ready(
+            root, "palette"
+        ) and map_artifacts.ready(root, "mapping", option["id"])
+        item["mesh_ready"] = artifact_mesh or (
+            bool(item.get("mesh_ready")) and mesh_ready(folder)
         )
+        item["textures_ready"] = artifact_textures or (
+            bool(item.get("textures_ready")) and textures_ready(folder)
+        )
+        grid_id = map_artifacts.grid_id_for(option["id"])
+        item["mesh_depth_ready"] = map_artifacts.ready(
+            root, "mesh-depth", option["id"], grid_id
+        ) or (
+            bool(item.get("mesh_depth_ready"))
+            and _has_content(folder / "mesh-depth/manifest.json")
+        )
+        for kind, field in (
+            ("mesh", "mesh_bytes"), ("mapping", "textures_bytes"),
+        ):
+            doc = map_artifacts._read_json(
+                map_artifacts.artifact_path(root, kind, option["id"])
+                / "artifact.json",
+                {},
+            ) or {}
+            if doc.get("bytes"):
+                item[field] = doc["bytes"]
+        grids_doc = map_artifacts._read_json(
+            map_artifacts.artifact_path(root, "grids", grid_id)
+            / "artifact.json",
+            {},
+        ) or {}
+        if grids_doc.get("bytes"):
+            item["mesh_bytes"] = item.get("mesh_bytes", 0) + grids_doc["bytes"]
+        if item["mesh_bytes"] or item["textures_bytes"]:
+            item["bytes"] = (
+                item["mesh_bytes"] + item["textures_bytes"]
+                + item.get("mesh_depth_bytes", 0)
+            )
         result.append(item)
     return result
 
@@ -172,6 +215,12 @@ def delete(root, identity, part="all"):
     # Deletion is not filtered by game: "all" must also remove
     # profiles the current game could not have imported.
     options = OPTIONS if identity == "all" else selected(identity, "subnautica")
+    # Modular artifacts for the same selection go too, suppressed so
+    # migration cannot resurrect them from the legacy folders.
+    map_artifacts.delete_artifacts(
+        root,
+        map_artifacts.legacy_profile_spec(identity, part, "delete"),
+    )
     for option in options:
         target = Path(root) / "map-imports" / option["id"]
         if not target.exists():
@@ -242,7 +291,7 @@ def _execute(importer, identity, part="all", action="import"):
     ):
         raise ValueError(
             f"Mini2 map imports are not available for {importer.profile.label}; "
-            "choose a Full Mesh map import."
+            "choose a Full Terrain map import."
         )
     core = importer.output
 

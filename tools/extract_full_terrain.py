@@ -147,6 +147,81 @@ def receive(process, messages):
         ) from error
 
 
+GRID_RESOLUTIONS = (1024, 2048, 4096)
+MESH_DETAILS = (4, 2, 1, 0.5, 1 / 3, 0.25)
+
+
+def parse_outputs(args):
+    """Grid/mesh consumer outputs for one source triangle generation.
+
+    Legacy single-output form: ``--output`` plus ``--resolution`` and
+    ``--mesh-detail``. Multi-output form repeats ``--grid-output
+    ID:RESOLUTION:PATH`` and ``--mesh-output ID:DETAIL:PATH`` (DETAIL
+    ``none`` for an overview-only mesh); every consumer reads the same
+    mesher batches, so several resolutions/details share one terrain
+    generation instead of remeshing per output. Paths may contain
+    colons (Windows drives): only the first two fields split.
+    """
+    grids, meshes = [], []
+    for raw in getattr(args, "grid_output", None) or []:
+        parts = str(raw).split(":", 2)
+        if len(parts) != 3 or not parts[0] or not parts[2]:
+            raise ValueError("Invalid --grid-output: " + str(raw))
+        identity, resolution, path = parts
+        resolution = int(resolution)
+        if resolution not in GRID_RESOLUTIONS:
+            raise ValueError("Invalid grid resolution: " + str(raw))
+        grids.append(
+            {"id": identity, "resolution": resolution, "path": Path(path)}
+        )
+    for raw in getattr(args, "mesh_output", None) or []:
+        parts = str(raw).split(":", 2)
+        if len(parts) != 3 or not parts[0] or not parts[2]:
+            raise ValueError("Invalid --mesh-output: " + str(raw))
+        identity, detail, path = parts
+        detail = None if detail == "none" else float(detail)
+        if detail is not None and not any(
+            abs(detail - allowed) < 1e-9 for allowed in MESH_DETAILS
+        ):
+            raise ValueError("Invalid mesh detail: " + str(raw))
+        meshes.append({"id": identity, "detail": detail, "path": Path(path)})
+    if not grids and not meshes:
+        if getattr(args, "depth_rasterizer", None) or getattr(
+            args, "cave_rasterizer", None
+        ):
+            grids.append(
+                {
+                    "id": "legacy",
+                    "resolution": getattr(args, "resolution", 2048),
+                    "path": Path(args.output),
+                }
+            )
+        if getattr(args, "view_builder", None):
+            meshes.append(
+                {
+                    "id": "legacy",
+                    "detail": getattr(args, "mesh_detail", None),
+                    "path": Path(args.output),
+                }
+            )
+    for outputs, kind in ((grids, "grid"), (meshes, "mesh")):
+        ids = [output["id"] for output in outputs]
+        if len(ids) != len(set(ids)):
+            raise ValueError(f"Duplicate {kind} output id")
+        paths = [str(output["path"]) for output in outputs]
+        if len(paths) != len(set(paths)):
+            raise ValueError(f"Duplicate {kind} output path")
+    explicit_grids = [output for output in grids if output["id"] != "legacy"]
+    if explicit_grids and not (
+        getattr(args, "depth_rasterizer", None)
+        and getattr(args, "cave_rasterizer", None)
+    ):
+        raise ValueError("Grid outputs need depth and cave rasterizers")
+    if meshes and not getattr(args, "view_builder", None):
+        raise ValueError("Mesh outputs need a view builder")
+    return grids, meshes
+
+
 def extract(args):
     # One terrain generation per work folder: two coordinators sharing
     # work/output would interleave batch files and detail tiles under
@@ -163,7 +238,11 @@ def extract(args):
 def _extract_locked(args):
     ensure_dir(args.work, parents=True, exist_ok=True)
     ensure_dir(args.output, parents=True, exist_ok=True)
-    if getattr(args, "view_builder", None):
+    grid_outputs, mesh_outputs = parse_outputs(args)
+    for output in grid_outputs:
+        ensure_dir(output["path"], parents=True, exist_ok=True)
+    for output in mesh_outputs:
+        ensure_dir(output["path"], parents=True, exist_ok=True)
         # The viewing mesh is this run's owned output. A failed or
         # cancelled import retains the build tree, so detail tiles from
         # that attempt are still here on retry; the view builder rightly
@@ -171,7 +250,7 @@ def _extract_locked(args):
         # turned every retry into a duplicate-tile failure. Start from
         # an empty mesh3d instead of resuming into partial tiles whose
         # completeness nothing recorded.
-        clear_directory(args.output / "mesh3d")
+        clear_directory(output["path"] / "mesh3d")
     children = []
     receivers = []
     generators = []
@@ -317,7 +396,10 @@ def _extract_locked(args):
         compression_workers = getattr(
             args, "compression_workers", COMPRESSION_WORKERS
         )
-        if getattr(args, "mesh_detail", None) is not None:
+        detailed_meshes = [
+            output for output in mesh_outputs if output["detail"] is not None
+        ]
+        if detailed_meshes:
             compression_pool = concurrent.futures.ThreadPoolExecutor(
                 max_workers=compression_workers
             )
@@ -330,34 +412,58 @@ def _extract_locked(args):
         if view_threads is None:
             view_threads = (
                 default_view_threads(workers=planned_workers)
-                if getattr(args, "mesh_detail", None) is not None
+                if detailed_meshes
                 else 0
             )
+        # Share the view-builder thread budget across mesh outputs so
+        # selecting more details does not oversubscribe the machine.
+        per_view_threads = (
+            max(1, view_threads // len(detailed_meshes))
+            if detailed_meshes and view_threads
+            else view_threads
+        )
         consumers = []
-        for name, binary in (
-            ("depth", args.depth_rasterizer),
-            ("cave", args.cave_rasterizer),
-        ):
-            if binary:
-                process, messages = start(
-                    [binary, "-", args.tags, args.output, args.resolution]
+        mesh_by_consumer = {}
+        for output in grid_outputs:
+            for name, binary in (
+                ("depth", args.depth_rasterizer),
+                ("cave", args.cave_rasterizer),
+            ):
+                if not binary:
+                    continue
+                consumer = (
+                    name if output["id"] == "legacy"
+                    else f"{name}:{output['id']}"
                 )
-                consumers.append((name, process, messages))
-                consumer_service[name] = 0.0
-        if getattr(args, "view_builder", None):
-            command = [args.view_builder, "-", args.output / "mesh3d", "8"]
-            if getattr(args, "mesh_detail", None) is not None:
+                process, messages = start(
+                    [
+                        binary, "-", args.tags, output["path"],
+                        output["resolution"],
+                    ]
+                )
+                consumers.append((consumer, process, messages))
+                consumer_service[consumer] = 0.0
+        for output in mesh_outputs:
+            consumer = (
+                "view" if output["id"] == "legacy"
+                else f"view:{output['id']}"
+            )
+            mesh_by_consumer[consumer] = output
+            command = [
+                args.view_builder, "-", output["path"] / "mesh3d", "8"
+            ]
+            if output["detail"] is not None:
                 command += [
                     "--tiles",
-                    args.output / "mesh3d" / "tiles",
+                    output["path"] / "mesh3d" / "tiles",
                     "--detail",
-                    args.mesh_detail,
+                    output["detail"],
                     "--threads",
-                    view_threads,
+                    per_view_threads,
                 ]
             process, messages = start(command)
-            consumers.append(("view", process, messages))
-            consumer_service["view"] = 0.0
+            consumers.append((consumer, process, messages))
+            consumer_service[consumer] = 0.0
         for name, process, messages in consumers:
             forwarder = threading.Thread(
                 target=forward_acks, args=(name, process, messages), daemon=True
@@ -585,11 +691,11 @@ def _extract_locked(args):
                 )
                 consumer_service[name] += arrived - service_from
                 last_ack_at[name] = arrived
-                if name == "view" and compression_pool is not None:
+                if name in mesh_by_consumer and compression_pool is not None:
                     # The tile is complete once the view builder acks, even
                     # if the rasterizers are still on this batch; start
                     # compressing it now rather than at full acknowledgement.
-                    tile = args.output / "mesh3d" / "tiles" / (
+                    tile = mesh_by_consumer[name]["path"] / "mesh3d" / "tiles" / (
                         batch["mesh"].stem + ".bin"
                     )
                     if tile.exists():
@@ -794,8 +900,8 @@ def _extract_locked(args):
             compression_pool.shutdown(wait=True)
             compression_pool = None
             check_compression()
-        if getattr(args, "mesh_detail", None) is not None:
-            index_path = args.output / "mesh3d" / "index.json"
+        for output in detailed_meshes:
+            index_path = output["path"] / "mesh3d" / "index.json"
             index = json.loads(index_path.read_text(encoding="utf-8-sig"))
             for tile in index.get("tiles", []):
                 tile["file"] += ".z"
@@ -810,7 +916,18 @@ def _extract_locked(args):
             voxel_metres=1,
             batches=count,
             triangles=triangles,
-            resolution=args.resolution,
+            resolution=(
+                grid_outputs[0]["resolution"]
+                if grid_outputs
+                else getattr(args, "resolution", None)
+            ),
+            grid_outputs=[
+                {"id": o["id"], "resolution": o["resolution"]}
+                for o in grid_outputs
+            ],
+            mesh_outputs=[
+                {"id": o["id"], "detail": o["detail"]} for o in mesh_outputs
+            ],
             temporary_batches_retained=0,
             workers=workers,
             cpu_count=os.cpu_count(),
@@ -945,6 +1062,20 @@ def parser():
     result.add_argument(
         "--batch",
         help="Validate x,y,z batches separated by semicolons instead of the complete world",
+    )
+    result.add_argument(
+        "--grid-output",
+        action="append",
+        default=[],
+        metavar="ID:RESOLUTION:PATH",
+        help="Grid consumer output; repeat to share one terrain generation",
+    )
+    result.add_argument(
+        "--mesh-output",
+        action="append",
+        default=[],
+        metavar="ID:DETAIL:PATH",
+        help="Mesh consumer output; repeat to share one terrain generation",
     )
     return result
 

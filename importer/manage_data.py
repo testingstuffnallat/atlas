@@ -25,8 +25,15 @@ def delete(root, key, atlas_root=None):
     ready = root if in_place else staging_parent / (root.name + ".delete-" + uuid.uuid4().hex)
     backup = staging_parent / (root.name + ".delete-backup-" + uuid.uuid4().hex)
     try:
-        # Refuse links rather than copying/deleting anything outside this cache.
-        if any(p.is_symlink() for p in root.rglob("*")):
+        # Refuse links rather than copying/deleting anything outside
+        # this cache. Preserved trees (map imports/artifacts) are
+        # renamed, never copied or deleted here, so their contents
+        # (including Rust-owned views) are not scanned.
+        if any(
+            p.is_symlink()
+            and p.relative_to(root).parts[0] not in sections.PRESERVED_TOP
+            for p in root.rglob("*")
+        ):
             raise ValueError(
                 "Imported data contains a symbolic link; deletion was not performed."
             )
@@ -40,7 +47,18 @@ def delete(root, key, atlas_root=None):
                     (backup / name).parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(source, backup / name)
         else:
-            shutil.copytree(root, ready)
+            # Preserved trees can be gigabytes of map artifacts;
+            # rename them into the ready tree at swap time instead
+            # of copying them through staging.
+            shutil.copytree(
+                root,
+                ready,
+                ignore=lambda directory, names: [
+                    name for name in names
+                    if Path(directory) == root
+                    and name in sections.PRESERVED_TOP
+                ],
+            )
         # Upgrade caches made before media indexes were separate, before removing entries.
         if (
             "recipes.json" in owned
@@ -112,11 +130,29 @@ def delete(root, key, atlas_root=None):
                 json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
             )
         if not in_place:
-            root.replace(backup)
+            # The legacy mesh-depth sidecar is deleted with its mesh/
+            # grid; other preserved trees move across untouched.
+            preserved = [
+                name for name in sections.PRESERVED_TOP
+                if (root / name).exists()
+                and not (
+                    name == "mesh-depth"
+                    and key in ("all", "map", "mesh3d", "terrain")
+                )
+            ]
             try:
-                ready.replace(root)
+                for name in preserved:
+                    (root / name).replace(ready / name)
+                root.replace(backup)
+                try:
+                    ready.replace(root)
+                except BaseException:
+                    backup.replace(root)
+                    raise
             except BaseException:
-                backup.replace(root)
+                for name in preserved:
+                    if (ready / name).exists() and not (root / name).exists():
+                        (ready / name).replace(root / name)
                 raise
             shutil.rmtree(backup)
     except BaseException:

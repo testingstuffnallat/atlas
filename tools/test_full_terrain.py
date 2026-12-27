@@ -656,6 +656,107 @@ for line in sys.stdin:
             self.assertEqual(list(args.work.iterdir()), [])
             self.assertFalse((args.output / "full-terrain-report.json").exists())
 
+    def test_multi_output_parser(self):
+        args = extract_full_terrain.parser().parse_args([
+            "--game", "game", "--helper", "helper.dll",
+            "--metadata", "metadata.json", "--tags", "tags.tsv",
+            "--output", "stage", "--work", "work",
+            "--depth-rasterizer", "depth", "--cave-rasterizer", "cave",
+            "--view-builder", "view", "--dotnet", "dotnet",
+            "--grid-output", "full-4m:1024:C:/data/grids-4m",
+            "--grid-output", "full-1m:4096:/data/grids-1m",
+            "--mesh-output", "full-1m:1:/data/mesh-1m",
+            "--mesh-output", "full-quarter:0.25:/data/mesh-quarter",
+        ])
+        grids, meshes = extract_full_terrain.parse_outputs(args)
+        self.assertEqual(
+            [(g["id"], g["resolution"]) for g in grids],
+            [("full-4m", 1024), ("full-1m", 4096)],
+        )
+        self.assertEqual(str(grids[0]["path"]), "C:/data/grids-4m")
+        self.assertEqual(
+            [(m["id"], m["detail"]) for m in meshes],
+            [("full-1m", 1.0), ("full-quarter", 0.25)],
+        )
+        args.grid_output = ["full-4m:1024:/a", "full-4m:2048:/b"]
+        with self.assertRaisesRegex(ValueError, "Duplicate grid"):
+            extract_full_terrain.parse_outputs(args)
+        args.grid_output = ["full-4m:512:/a"]
+        with self.assertRaisesRegex(ValueError, "Invalid grid resolution"):
+            extract_full_terrain.parse_outputs(args)
+
+    def test_multiple_consumers_share_one_mesher_stream(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            args = self.options(root)
+            seen = root / "seen.txt"
+            consumer = root / "recording-consumer"
+            consumer.write_text(
+                "import json,pathlib,sys\n"
+                "# argv: seen, '-', then depth/cave: tags,path,resolution\n"
+                "# or view: mesh3d path,'8','--tiles',tiles,'--detail',d\n"
+                "view = sys.argv[3].endswith('mesh3d')\n"
+                "out=pathlib.Path(sys.argv[3] if view else sys.argv[4])\n"
+                "for line in sys.stdin:\n"
+                " file=line.rstrip('\\n')\n"
+                " with open(sys.argv[1],'a') as log:\n"
+                "  log.write(f'{out} {pathlib.Path(file).name}\\n')\n"
+                " print(json.dumps({'consumed':file}),flush=True)\n"
+                "out.mkdir(parents=True,exist_ok=True)\n"
+                "(out/'index.json').write_text('{\"tiles\":[]}')\n"
+            )
+            # Consumer argv here is a recording variant: the first
+            # argument after the script is the log path, injected by
+            # wrapping each rasterizer/view-builder path below.
+            wrapper = root / "wrapper.py"
+            wrapper.write_text(
+                "import subprocess,sys\n"
+                f"raise SystemExit(subprocess.run([sys.executable, {str(consumer)!r}, {str(seen)!r}, *sys.argv[1:]]).returncode)\n"
+            )
+            for name in ("depth", "cave", "view"):
+                script = root / name
+                script.write_text(wrapper.read_text())
+                script.chmod(0o755)
+            args.depth_rasterizer = root / "depth"
+            args.cave_rasterizer = root / "cave"
+            args.view_builder = root / "view"
+            args.grid_output = [
+                f"full-4m:1024:{root / 'grids-4m'}",
+                f"full-1m:4096:{root / 'grids-1m'}",
+            ]
+            args.mesh_output = [
+                f"full-4m:4:{root / 'mesh-4m'}",
+                f"full-1m:1:{root / 'mesh-1m'}",
+            ]
+            real_popen = subprocess.Popen
+
+            def launch(command, **options):
+                if Path(command[0]).name in ("depth", "cave", "view"):
+                    command = [sys.executable, *command]
+                return real_popen(command, **options)
+
+            with patch(
+                "extract_full_terrain.subprocess.Popen", side_effect=launch
+            ):
+                report = extract(args)
+            self.assertEqual(report["batches"], 2)
+            self.assertEqual(
+                [g["id"] for g in report["grid_outputs"]],
+                ["full-4m", "full-1m"],
+            )
+            self.assertEqual(
+                [m["id"] for m in report["mesh_outputs"]],
+                ["full-4m", "full-1m"],
+            )
+            lines = seen.read_text().splitlines()
+            # 2 batches x (2 grids x depth+cave + 2 view builders).
+            self.assertEqual(len(lines), 12)
+            for target in ("grids-4m", "grids-1m", "mesh-4m", "mesh-1m"):
+                self.assertEqual(
+                    sum(target in line for line in lines), 4
+                    if target.startswith("grids") else 2,
+                )
+
     @unittest.skipUnless(
         os.environ.get("ATLAS_TERRAIN_PROBE") and os.environ.get("ATLAS_TEST_GAME"),
         "Requires a locally published helper and installed game",

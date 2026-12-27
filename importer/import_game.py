@@ -1266,7 +1266,7 @@ _STAGE_SPECS = {
         "inputs": ["managed", "scene", "bundles", "catalog", "world", "language"],
         "binaries": ["assetstudio", "schema_probe", "terrain_probe", "rasterizers"],
         "catalogs": ["data-sections.json", "map-import-options.json"],
-        "importer_modules": ["data_sections.py", "terrain_cache.py", "map_profiles.py"],
+        "importer_modules": ["data_sections.py", "terrain_cache.py", "map_profiles.py", "map_artifacts.py"],
         "depends": [],
     },
     "terrain-colours-materials": {
@@ -2275,6 +2275,10 @@ class Importer:
             )
 
     def compile(self, name):
+        # Multi-output generation asks for the same helper per output.
+        cached = getattr(self, "rasterizers", {}).get(name)
+        if cached is not None and Path(cached).is_file():
+            return Path(cached)
         suffix = ".exe" if os.name == "nt" else ""
         if self.args.rasterizers:
             p = self.args.rasterizers / (name + suffix)
@@ -3188,6 +3192,284 @@ class Importer:
         (output / "index.json").write_text(
             json.dumps(document, indent=2) + "\n", encoding="utf-8"
         )
+
+    def ensure_world_seed(self):
+        """Auto-import the world section when artifact seed files are absent."""
+        import map_artifacts
+
+        if all(
+            (self.output / name).is_file()
+            for name in map_artifacts.SEED_FILES
+        ):
+            return
+        keep = self.args.keep_work
+        self.args.keep_work = True
+        try:
+            emit(
+                stage="map-artifacts",
+                message="Importing world data first: map artifacts need it",
+                progress=None,
+            )
+            self.execute_addon("world")
+        finally:
+            self.args.keep_work = keep
+
+    def generate_source_group(self, source, grid_ids, mesh_ids, seed_dir,
+                              stage_root):
+        """Generate every grid/mesh of one source from one triangle stream.
+
+        Full Terrain feeds all outputs from one extract_full_terrain
+        consumer set; Mini2 exports the scanner meshes once and runs
+        one rasterizer/view-builder consumer per output over the same
+        manifest. Returns {(kind, id): staged folder}.
+        """
+        import map_artifacts
+
+        seed_dir, stage_root = Path(seed_dir), Path(stage_root)
+        sections.ensure_dir(stage_root, parents=True, exist_ok=True)
+        staged = {}
+        for identity in grid_ids:
+            folder = stage_root / ("grids-" + identity)
+            sections.ensure_dir(folder, parents=True)
+            for name in map_artifacts.SEED_FILES:
+                sections.copy_file(seed_dir / name, folder / name)
+            resize_world_grid(
+                folder, map_artifacts.BY_ID[identity]["raster_resolution"]
+            )
+            staged[("grids", identity)] = folder
+        for identity in mesh_ids:
+            folder = stage_root / ("mesh-" + identity)
+            sections.ensure_dir(folder, parents=True)
+            staged[("mesh", identity)] = folder
+        # Cave batch tags shared by every grid consumer of this source.
+        tags = stage_root / "terrain-cave-batches.tsv"
+        names = ["islands", "surface", "jellyshroom", "lost-river", "ilz",
+                 "lava-lakes"]
+        records = json.loads(
+            (seed_dir / "cave-batches.json").read_text(encoding="utf-8-sig")
+        )
+        tags.write_text(
+            "".join(
+                " ".join(map(str, [*r["batch"], names.index(r["layer"])])) + "\n"
+                for r in records
+                if r.get("layer") in names
+            ),
+            encoding="utf-8",
+        )
+        if source == "full":
+            helper = (
+                getattr(self.args, "terrain_probe", None)
+                or HERE / "TerrainProbe/published/TerrainProbe.dll"
+            )
+            if not helper.is_file():
+                raise RuntimeError(
+                    "Full Terrain requires TerrainProbe.dll. Use the "
+                    "latest complete Atlas release package, or publish "
+                    "importer/TerrainProbe."
+                )
+            arguments = [
+                "--game", self.game,
+                "--helper", helper,
+                "--dotnet", self.args.dotnet,
+                "--metadata", seed_dir / "metadata.json",
+                "--tags", tags,
+                "--output", stage_root,
+                "--work", self.build / "work/full-terrain",
+                "--workers",
+                str(getattr(self.args, "terrain_workers",
+                            terrain_worker_default())),
+            ]
+            if grid_ids:
+                arguments += [
+                    "--depth-rasterizer", self.compile("raster_mesh_depth"),
+                    "--cave-rasterizer",
+                    self.compile("raster_cave_intervals"),
+                ]
+                for identity in grid_ids:
+                    option = map_artifacts.BY_ID[identity]
+                    arguments += [
+                        "--grid-output",
+                        f"{identity}:{option['raster_resolution']}:"
+                        f"{staged[('grids', identity)]}",
+                    ]
+            if mesh_ids:
+                arguments += ["--view-builder", self.compile("build_view_mesh")]
+                for identity in mesh_ids:
+                    option = map_artifacts.BY_ID[identity]
+                    arguments += [
+                        "--mesh-output",
+                        f"{identity}:{option['cell_metres']}:"
+                        f"{staged[('mesh', identity)]}",
+                    ]
+            self.tool("extract_full_terrain.py", *arguments)
+        else:
+            if not self.profile.scanner_terrain:
+                raise ValueError(
+                    "Mini2 Scanner map imports are not available for "
+                    f"{self.profile.label}; choose a Full Terrain map import."
+                )
+            folder = (
+                self.build / "work"
+                / ("terrain-meshes-" + uuid.uuid4().hex)
+            )
+            self.asset(
+                self.bundle("main-discrete_assets_worldmeshes_"),
+                folder, "-t", "mesh",
+            )
+            meshes = sorted(folder.rglob("Chunk-*.obj"))
+            if not meshes:
+                raise ValueError(
+                    "Game did not contain expected Mini2 Scanner terrain meshes"
+                )
+            manifest = stage_root / "terrain-mesh-list.txt"
+            manifest.write_text(
+                "\n".join(str(p.resolve()) for p in meshes) + "\n",
+                encoding="utf-8",
+            )
+            commands = []
+            for identity in mesh_ids:
+                option = map_artifacts.BY_ID[identity]
+                target = staged[("mesh", identity)]
+                commands.append((
+                    [
+                        self.compile("build_view_mesh"),
+                        manifest,
+                        target / "mesh3d",
+                        "8",
+                        "--tiles", target / "mesh3d/tiles",
+                        "--detail", str(option["cell_metres"]),
+                    ],
+                    "Preparing terrain mesh " + identity,
+                ))
+            for identity in grid_ids:
+                option = map_artifacts.BY_ID[identity]
+                for name in ("raster_mesh_depth", "raster_cave_intervals"):
+                    commands.append((
+                        [
+                            self.compile(name),
+                            manifest,
+                            tags,
+                            staged[("grids", identity)],
+                            str(option["raster_resolution"]),
+                        ],
+                        f"Generating {name} {identity}",
+                    ))
+            stage, log, build = self.stage, self.log, self.build
+
+            def run_command(command, label):
+                self.stage, self.log, self.build = stage, log, build
+                self.run(command, label=label)
+
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(4, len(commands))
+            ) as pool:
+                futures = [
+                    pool.submit(run_command, command, label)
+                    for command, label in commands
+                ]
+                for future in concurrent.futures.as_completed(futures):
+                    future.result()
+            from map_profiles import compress_tiles
+
+            for identity in mesh_ids:
+                compress_tiles(staged[("mesh", identity)] / "mesh3d")
+        # Small-cave naming per grid, through the existing script in a
+        # staged tree shaped like the build tree it expects.
+        if grid_ids:
+            self.compile("build_small_caves")
+            self._set_env(
+                "ATLAS_SMALL_CAVES_BINARY",
+                str(self.rasterizers["build_small_caves"]),
+            )
+            for identity in grid_ids:
+                folder = staged[("grids", identity)]
+                fake = stage_root / ("small-caves-" + identity)
+                for name in ("tools", "data", "work"):
+                    sections.ensure_dir(fake / name, parents=True)
+                for name in (
+                    "build_small_caves.py", "game_world.py",
+                    "game_profile.py",
+                ):
+                    shutil.copy2(self.build / "tools" / name, fake / "tools" / name)
+                for path in sorted(folder.iterdir()):
+                    if path.is_file():
+                        try:
+                            os.link(path, fake / "data" / path.name)
+                        except OSError:
+                            shutil.copy2(path, fake / "data" / path.name)
+                self.run(
+                    [
+                        sys.executable,
+                        fake / "tools/build_small_caves.py",
+                        "--metadata", folder / "metadata.json",
+                    ],
+                    label="Naming small caves " + identity,
+                    cwd=fake,
+                )
+                for name in (
+                    "small-cave-groups.bin",
+                    "small-cave-surface-groups.bin",
+                    "small-cave-surface-ceilings.bin",
+                ):
+                    source_file = fake / "data" / name
+                    if source_file.is_file():
+                        sections.copy_file(source_file, folder / name)
+                # Seed files are inputs, not grid artifact contents.
+                for name in ("slots.bin", "cave-batches.json"):
+                    (folder / name).unlink(missing_ok=True)
+        return staged
+
+    def sample_mapping(self, identity, mesh_folder, palette_folder,
+                       seed_dir, stage_root):
+        """Sample material bindings for one mesh against the palette."""
+        import map_artifacts
+
+        mesh_folder = Path(mesh_folder)
+        palette_folder = Path(palette_folder)
+        stage_root = Path(stage_root)
+        combined = stage_root / "combined"
+        sections.ensure_dir(combined, parents=True)
+        map_artifacts._copy_tree_linked(
+            mesh_folder / "mesh3d", combined / "mesh3d"
+        )
+        sections.copy_file(
+            Path(seed_dir) / "metadata.json", combined / "metadata.json"
+        )
+        # Sampling writes bindings beside the palette in
+        # build/data/terrain-colours; reset that folder from the
+        # palette artifact so bindings never inherit another mesh's.
+        colours = self.build / "data/terrain-colours"
+        if colours.exists():
+            shutil.rmtree(colours)
+        sections.ensure_dir(colours, parents=True)
+        for path in sorted(palette_folder.iterdir()):
+            if path.is_file() and path.name != "artifact.json":
+                sections.copy_file(path, colours / path.name)
+        previous_detail = getattr(self.args, "tiled_mesh", False)
+        self.args.tiled_mesh = True
+        try:
+            self.terrain_colours(
+                combined,
+                materials_ready=True,
+                metadata=Path(seed_dir) / "metadata.json",
+            )
+        finally:
+            self.args.tiled_mesh = previous_detail
+        map_artifacts._copy_tree_linked(colours, combined / "terrain-colours")
+        validate_terrain_colours(combined)
+        mapping_stage = stage_root / "mapping"
+        _palette, mapping = map_artifacts._split_colours(
+            colours, mapping_stage=mapping_stage
+        )
+        palette_doc = sections.read(palette_folder, "index.json", {}) or {}
+        if palette_doc.get("palette_fingerprint"):
+            mapping["palette_fingerprint"] = palette_doc["palette_fingerprint"]
+        if palette_doc.get("material_type_ids") is not None:
+            mapping["material_type_ids"] = palette_doc["material_type_ids"]
+        (mapping_stage / "index.json").write_text(
+            json.dumps(mapping, indent=2) + "\n", encoding="utf-8"
+        )
+        return mapping_stage
 
     def _overlay_dump_stems(self):
         """Stems prepare_overlay_sites.py will dump to poi roots.
@@ -4190,6 +4472,9 @@ class Importer:
     def _partial_failed_options(self, key, failed, succeeded):
         """Options to mark Failed Import for a partial section publish."""
         if key == "map":
+            local = self.__dict__.setdefault("_local", threading.local())
+            if getattr(local, "artifact_spec", None) is not None:
+                return list(getattr(local, "artifact_failed", []))
             options = []
             if {"terrain", "mesh3d", "world"} & set(failed):
                 options.append("map-mesh")
@@ -4329,12 +4614,11 @@ class Importer:
         except ValueError:
             return []
         if key == "map":
-            parts = [
-                part
-                for part in parts
-                if part["key"]
-                not in ("aurora-models", "base-models", "object-models")
-            ]
+            excluded = {"aurora-models", "base-models", "object-models"}
+            local = self.__dict__.setdefault("_local", threading.local())
+            if getattr(local, "artifact_spec", None) is not None:
+                excluded |= {"terrain", "mesh3d", "terrain-colours"}
+            parts = [part for part in parts if part["key"] not in excluded]
         if skip_textures:
             parts = [part for part in parts if part["key"] != "terrain-colours"]
         return [
@@ -4500,6 +4784,14 @@ class Importer:
             ]  # Optional media imports separately.
         if skip_textures:
             parts = [p for p in parts if p["key"] != "terrain-colours"]
+        artifact_spec = getattr(local, "artifact_spec", None)
+        if key == "map" and artifact_spec is not None:
+            # Modular setup: grids/mesh/palette/mapping are artifacts,
+            # never duplicated into the core dataset publish.
+            parts = [
+                p for p in parts
+                if p["key"] not in ("terrain", "mesh3d", "terrain-colours")
+            ]
         manifest = sections.read(self.output, "manifest.json", {})
         assembly = hashlib.sha256(
             (self.game / "Managed/Assembly-CSharp.dll").read_bytes()
@@ -4510,7 +4802,7 @@ class Importer:
         # with this game's assembly. An empty output (cold setup)
         # has nothing to mix and stays allowed.
         has_dataset = self.output.is_dir() and any(
-            entry.name not in ("map-imports", "mesh-depth")
+            entry.name not in ("map-imports", "mesh-depth", "map-artifacts")
             for entry in self.output.iterdir()
         )
         if has_dataset and manifest.get("source_assembly_sha256") != assembly:
@@ -4698,9 +4990,23 @@ class Importer:
                 outcome = None
                 try:
                     self.schema()
+                    artifact_plan = getattr(local, "artifact_plan", None)
+                    palette_wanted = bool(artifact_plan) and any(
+                        entry["kind"] == "palette"
+                        for entry in artifact_plan["generate"]
+                    )
                     outcome = self.map_data(
-                        textures="terrain-colours" in ids,
+                        textures=(
+                            palette_wanted
+                            if artifact_spec is not None
+                            else "terrain-colours" in ids
+                        ),
                         sample="terrain-colours" in ids,
+                        **(
+                            {"artifact_spec": artifact_spec}
+                            if artifact_spec is not None
+                            else {}
+                        ),
                     )
                 except BaseException as error:  # noqa: BLE001 - recorded
                     if self.user_cancelled():
@@ -4710,6 +5016,21 @@ class Importer:
                     sampled = outcome["sampled"]
                     failures = outcome["failures"]
                     failed_parts = {}
+                    if artifact_spec is not None:
+                        # Artifact failures carry their own result keys
+                        # (already emitted); core parts still publish.
+                        for branch in (
+                            "map-terrain", "map-materials", "map-artifacts",
+                        ):
+                            if branch in failures:
+                                failed["map-artifacts"] = failures[branch]
+                                local.artifact_failed = list(
+                                    getattr(
+                                        failures[branch],
+                                        "artifact_failed",
+                                        [],
+                                    )
+                                )
                     if "map-terrain" in failures:
                         for part_id in ("terrain", "mesh3d", "terrain-colours"):
                             failed_parts[part_id] = failures["map-terrain"]
@@ -4746,7 +5067,8 @@ class Importer:
                         self.args, "terrain_resolution", 2048
                     )
                     if (
-                        (self.output / "depth-surface.bin").is_file()
+                        artifact_spec is None
+                        and (self.output / "depth-surface.bin").is_file()
                         and previous_width not in (None, selected_width)
                     ):
                         if "terrain" in failed_parts and "world" not in failed_parts:
@@ -5975,7 +6297,7 @@ class Importer:
         ):
             raise ValueError(
                 f"Mini2 map imports are not available for {self.profile.label}; "
-                "choose a Full Mesh map import."
+                "choose a Full Terrain map import."
             )
         extra = set(filter(None, addons.split(",")))
         if not self.profile.object_renders and extra & {
@@ -6137,6 +6459,126 @@ class Importer:
                     ],
                 )
             )
+        finally:
+            self.args.keep_work = keep_work
+        if not keep_work:
+            started = time.monotonic()
+            sections.cleanup_import_work(
+                self.scratch,
+                self.build,
+                logger=lambda message: emit(
+                    stage="Finalising import", message=message, progress=None
+                ),
+            )
+            self._timing().record(
+                "tool", "Cleanup import work", time.monotonic() - started
+            )
+        emit(
+            event="complete",
+            stage="Setup complete",
+            message="Selected Atlas imports are ready.",
+            progress=1.0,
+            output=str(self.output),
+        )
+
+    def execute_setup_artifacts(self, spec, addons=""):
+        """Full setup with modular map artifacts beside core sections.
+
+        Core retains world and the other map sections; grids, mesh,
+        palette and mapping publish only as artifacts, so the first
+        selected map is never duplicated into core terrain files.
+        Artifact generation overlaps the world catalog/extras inside
+        the map node, and palette extraction overlaps terrain.
+        """
+        import map_artifacts
+
+        spec = map_artifacts.parse_spec(spec, allow_empty=True)
+        if spec["action"] == "delete":
+            raise ValueError("Setup artifacts cannot use the delete action")
+        scanner = bool(self.profile.scanner_terrain)
+        map_artifacts.migrate(self.output)
+        planned = map_artifacts.plan(self.output, spec, scanner=scanner, allow_empty=True)
+        extra = set(filter(None, (addons or "").split(",")))
+        if not self.profile.object_renders and extra & {
+            "aurora-models", "base-models", "object-models",
+        }:
+            raise ValueError(
+                f"Map Object Renders are not enabled for {self.profile.label}."
+            )
+        if "field-guide" in extra:
+            extra.update(("encyclopedia", "planning"))
+        if "audio" in extra:
+            extra.add("event-entries")
+        if extra - {
+            "encyclopedia", "crafting", "events", "event-entries",
+            "audio", "aurora-models", "base-models", "object-models",
+            "planning", "fragment-models", "field-guide", "base-planner",
+        }:
+            raise ValueError("Unknown setup data section")
+        if extra & {"events", "audio"}:
+            self.tool(
+                "extract_event_audio.py", "--game", self.game,
+                "--check-library",
+            )
+            self._audio_library_checked = True
+        schema_types = []
+        if "planning" in extra or "field-guide" in extra:
+            schema_types.append(PLANNING_TYPES)
+        if "field-guide" in extra:
+            schema_types.append(FIELD_GUIDE_TYPES)
+        self.schema(
+            events=bool(extra & {"events", "event-entries", "audio"}),
+            reference="encyclopedia" in extra,
+            types=",".join(schema_types) or None,
+        )
+        selected_ids = [
+            option["id"] for option in map_artifacts.OPTIONS
+            if any(
+                entry["id"] == option["id"] for entry in spec["artifacts"]
+            )
+        ]
+        textured_ids = [
+            entry["id"] for entry in spec["artifacts"]
+            if entry["kind"] == "mapping"
+        ]
+        self._size_context = {
+            "mode": "setup",
+            "selected_options": sorted(extra),
+            "selected_maps": selected_ids,
+            "selected_textures": textured_ids,
+            "selected_artifacts": [
+                map_artifacts.result_key(e["kind"], e["id"])
+                for e in spec["artifacts"]
+            ],
+        }
+        first = next(
+            (
+                map_artifacts.BY_ID[entry["id"]]
+                for entry in spec["artifacts"]
+                if entry["id"] in map_artifacts.BY_ID
+            ),
+            map_artifacts.BY_ID["full-1m"],
+        )
+        self.args.terrain_source = first["source"]
+        self.args.terrain_resolution = first["raster_resolution"]
+        self.args.mesh_detail = first["cell_metres"]
+        self.args.tiled_mesh = True
+        keep_work = self.args.keep_work
+        self.args.keep_work = True
+
+        def map_run():
+            local = self.__dict__.setdefault("_local", threading.local())
+            local.artifact_spec = spec
+            local.artifact_plan = planned
+            local.artifact_failed = []
+            try:
+                self.execute_addon("map", skip_textures=True)
+            finally:
+                local.artifact_spec = None
+                local.artifact_plan = None
+
+        try:
+            self._parallel_dag(self._setup_nodes(extra, map_run, profiles=[]))
         finally:
             self.args.keep_work = keep_work
         if not keep_work:
@@ -6418,7 +6860,7 @@ class Importer:
             counts=counts,
         )
 
-    def map_data(self, textures=False, sample=False):
+    def map_data(self, textures=False, sample=False, artifact_spec=None):
         """Build the map with terrain overlapped against independent work.
 
         Serial head (_world_decode) produces everything terrain needs:
@@ -6461,6 +6903,25 @@ class Importer:
         """
         self._world_decode()
         width = getattr(self.args, "terrain_resolution", 2048)
+        seed_dir = None
+        if artifact_spec is not None:
+            # Modular setup: core retains world/other sections only.
+            # Snapshot the world seed at native width before resizing
+            # core metadata; each grid artifact resizes its own copy,
+            # and no grid/mesh/textures duplicate into the core tree.
+            import map_artifacts
+
+            seed_dir = self.build / "work" / (
+                "artifact-seed-" + uuid.uuid4().hex
+            )
+            sections.ensure_dir(seed_dir, parents=True)
+            for name in map_artifacts.SEED_FILES:
+                sections.copy_file(self.build / "data" / name, seed_dir / name)
+            existing_width = sections.read(
+                self.output, "metadata.json", {}
+            ).get("width")
+            if existing_width in (1024, 2048, 4096):
+                width = existing_width
         self.resize_world(width)
         snapshot = self.build / "work/terrain-metadata.json"
         sections.ensure_dir(snapshot.parent, parents=True, exist_ok=True)
@@ -6511,6 +6972,30 @@ class Importer:
         sampled = []
 
         def terrain():
+            if artifact_spec is not None:
+                import map_artifacts
+
+                outcome = map_artifacts.execute(
+                    self,
+                    artifact_spec,
+                    seed_dir=seed_dir,
+                    palette_event=materials_ready if textures else None,
+                    palette_errors=materials_error,
+                )
+                if any(
+                    key.startswith("map-artifact:mapping:")
+                    for key in outcome["succeeded"]
+                ):
+                    sampled.append(True)
+                if outcome["failed"]:
+                    record(
+                        "map-artifacts",
+                        RuntimeError(
+                            "Map artifacts invalidated: "
+                            + ", ".join(sorted(outcome["failed"]))
+                        ),
+                    )
+                return
             self.rasterize(metadata_snapshot=snapshot)
             if sample and textures:
                 materials_ready.wait()
@@ -7179,7 +7664,7 @@ class Importer:
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--terrain-source", choices=["mini2", "full"], default="mini2")
+    p.add_argument("--terrain-source", choices=["mini2", "full"], default="full")
     p.add_argument(
         "--terrain-workers",
         type=int,
@@ -7188,7 +7673,7 @@ def main(argv=None):
     )
     p.add_argument("--terrain-probe", type=Path)
     p.add_argument(
-        "--terrain-resolution", type=int, choices=[1024, 2048, 4096], default=2048
+        "--terrain-resolution", type=int, choices=[1024, 2048, 4096], default=4096
     )
     p.add_argument("--game", type=Path)
     p.add_argument("--game-id", choices=["subnautica", "below-zero"])
@@ -7224,21 +7709,76 @@ def main(argv=None):
     p.add_argument("--setup-maps")
     p.add_argument("--setup-textures")
     p.add_argument("--setup-sections", default="")
+    p.add_argument(
+        "--map-artifacts",
+        help='JSON spec: {"action":"import|reimport|delete",'
+        '"artifacts":[{"kind":"grids|mesh|palette|mapping",'
+        '"id":"full-1m"}],"regenerate_dependents":true}',
+    )
+    p.add_argument(
+        "--setup-artifacts",
+        help="JSON map artifact spec imported beside --setup-sections",
+    )
     p.add_argument("--map-profile")
     p.add_argument("--profile-part", choices=["mesh", "textures", "all"], default="all")
     p.add_argument(
         "--profile-action", choices=["import", "reimport", "delete"], default="import"
     )
     p.add_argument("--list", action="store_true")
+    p.add_argument("--list-artifacts", action="store_true")
     a = p.parse_args(argv)
+    if a.list_artifacts:
+        import map_artifacts
+
+        print(json.dumps(map_artifacts.status(a.output)))
+        return 0
     if a.list:
         import map_profiles
 
         print(json.dumps(map_profiles.status(a.output)))
         return 0
-    if a.map_profile and a.profile_action == "delete":
+    if a.map_artifacts:
+        import map_artifacts
+
+        spec = map_artifacts.parse_spec(a.map_artifacts)
+        if spec["action"] == "delete":
+            map_artifacts.delete_artifacts(a.output, spec, emit=emit)
+            emit(event="complete", stage="Map artifacts deleted")
+            return 0
+        # Script-progress/scratch naming still key off the legacy
+        # selection fields; dispatch below checks the artifact spec
+        # first, so these never select the legacy path.
+        ids = [
+            entry["id"] for entry in spec["artifacts"]
+            if entry["id"] in map_artifacts.BY_ID
+        ]
+        a.map_profile = ids[0] if len(set(ids)) == 1 else "all"
+    if a.setup_artifacts:
+        import map_artifacts
+
+        spec = map_artifacts.parse_spec(a.setup_artifacts, allow_empty=True)
+        ids = [
+            entry["id"] for entry in spec["artifacts"]
+            if entry["id"] in map_artifacts.BY_ID
+        ]
+        a.setup_maps = ",".join(dict.fromkeys(ids)) or "full-1m"
+        a.setup_textures = ",".join(
+            entry["id"] for entry in spec["artifacts"]
+            if entry["kind"] == "mapping"
+        )
+    if a.map_profile and a.profile_action == "delete" and not a.map_artifacts:
+        import map_artifacts
         import map_profiles
 
+        # Legacy delete removes the artifacts (suppressed against
+        # migration) and the legacy profile folder itself.
+        map_artifacts.delete_artifacts(
+            a.output,
+            map_artifacts.legacy_profile_spec(
+                a.map_profile, a.profile_part, "delete"
+            ),
+            emit=emit,
+        )
         map_profiles.delete(a.output, a.map_profile, a.profile_part)
         emit(event="complete", stage="Map profiles deleted")
         return 0
@@ -7270,13 +7810,71 @@ def main(argv=None):
     try:
         importer = Importer(a)
         importer.start_monitor()
-        if a.setup_maps is not None:
-            importer.execute_setup(a.setup_maps, a.setup_sections, a.setup_textures)
-        elif a.map_profile:
-            import map_profiles
+        if a.setup_artifacts:
+            importer.execute_setup_artifacts(
+                a.setup_artifacts, a.setup_sections
+            )
+        elif a.map_artifacts:
+            import map_artifacts
 
-            map_profiles.execute(
-                importer, a.map_profile, a.profile_part, a.profile_action
+            map_artifacts.execute(importer, a.map_artifacts)
+        elif a.setup_maps is not None:
+            # Legacy setup selection, translated to modular artifacts.
+            import map_artifacts
+
+            importer.execute_setup_artifacts(
+                map_artifacts.legacy_setup_spec(
+                    a.setup_maps,
+                    a.setup_textures,
+                    scanner=importer.profile.scanner_terrain,
+                ),
+                a.setup_sections,
+            )
+        elif a.map_profile:
+            # Legacy profile selection, translated to modular artifacts.
+            import map_artifacts
+
+            map_artifacts.execute(
+                importer,
+                map_artifacts.legacy_profile_spec(
+                    a.map_profile,
+                    a.profile_part,
+                    a.profile_action,
+                    scanner=importer.profile.scanner_terrain,
+                ),
+            )
+        elif a.section in ("terrain", "mesh3d", "terrain-colours"):
+            # Legacy section names route to modular artifacts; the
+            # core dataset no longer duplicates grids/mesh/textures.
+            import map_artifacts
+
+            map_artifacts.execute(
+                importer,
+                map_artifacts.default_spec(
+                    a.terrain_source,
+                    a.terrain_resolution,
+                    getattr(a, "mesh_detail", None),
+                    part=a.section,
+                    scanner=importer.profile.scanner_terrain,
+                ),
+            )
+        elif a.section in ("map", "all"):
+            import map_artifacts
+
+            importer.execute_setup_artifacts(
+                map_artifacts.default_spec(
+                    a.terrain_source,
+                    a.terrain_resolution,
+                    getattr(a, "mesh_detail", None),
+                    part="all",
+                    scanner=importer.profile.scanner_terrain,
+                ),
+                (
+                    "encyclopedia,crafting,events,audio,planning,"
+                    "fragment-models,field-guide,base-planner"
+                    if a.section == "all"
+                    else ""
+                ),
             )
         elif a.section:
             importer.execute_addon(a.section)
@@ -7287,7 +7885,21 @@ def main(argv=None):
         elif a.events_only:
             importer.execute_addon("events")
         else:
-            importer.execute()
+            # Bare full import: fresh modular defaults beside the
+            # other setup sections, never a duplicated core profile.
+            import map_artifacts
+
+            importer.execute_setup_artifacts(
+                map_artifacts.default_spec(
+                    a.terrain_source,
+                    a.terrain_resolution,
+                    getattr(a, "mesh_detail", None),
+                    part="all",
+                    scanner=importer.profile.scanner_terrain,
+                ),
+                "encyclopedia,crafting,events,audio,planning,"
+                "fragment-models,field-guide,base-planner",
+            )
         importer.emit_timing_summary(status="complete")
         importer.script_progress.complete()
         return 0
