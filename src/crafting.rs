@@ -45,6 +45,43 @@ fn category_path(item: &Item, legacy_group: bool) -> Vec<&str> {
         _ => vec!["Other", &item.category],
     }
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ViewMode {
+    #[default]
+    Hierarchy,
+    MaterialsByStep,
+    Both,
+}
+
+/// Exact halves for Crafting Both, with a 1pt divider between
+/// them. Narrow central panes stack Hierarchy above Materials by
+/// Step at exact half height instead of squeezing both columns.
+fn crafting_both_rects(rect: egui::Rect) -> (egui::Rect, egui::Rect, bool) {
+    const DIVIDER: f32 = 1.0;
+    if rect.width() < 760.0 {
+        let height = ((rect.height() - DIVIDER) / 2.0).max(0.0);
+        (
+            egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), height)),
+            egui::Rect::from_min_size(
+                egui::pos2(rect.left(), rect.top() + height + DIVIDER),
+                egui::vec2(rect.width(), height),
+            ),
+            true,
+        )
+    } else {
+        let width = ((rect.width() - DIVIDER) / 2.0).max(0.0);
+        (
+            egui::Rect::from_min_size(rect.min, egui::vec2(width, rect.height())),
+            egui::Rect::from_min_size(
+                egui::pos2(rect.left() + width + DIVIDER, rect.top()),
+                egui::vec2(width, rect.height()),
+            ),
+            false,
+        )
+    }
+}
+
 pub struct Crafting {
     pub snapshot: Option<std::sync::Arc<serde_json::Value>>,
     use_inventory: bool,
@@ -60,6 +97,7 @@ pub struct Crafting {
     stock_locations: std::collections::BTreeMap<String, std::collections::BTreeMap<String, u64>>,
     data_dir: PathBuf,
     state_file: PathBuf,
+    view_file: PathBuf,
     error: Option<String>,
     catalog: Catalog,
     plan: Plan,
@@ -68,7 +106,8 @@ pub struct Crafting {
     show_legacy: bool,
     show_only_unused: bool,
     show_icons: bool,
-    totals: bool,
+    view_mode: ViewMode,
+    both_spare_open: bool,
     categories: bool,
     icons: crate::icon_cache::Cache,
     loaded: bool,
@@ -126,6 +165,8 @@ impl Crafting {
     }
     fn with_loading(data_dir: PathBuf, state_dir: PathBuf, load: bool) -> Self {
         let state_file = state_dir.join("crafting.json");
+        let view_file = state_dir.join("crafting-view.json");
+        let view_mode = crate::persistence::load_state(&view_file, ViewMode::default());
         // Corrupt plan is backed up and reported, not silently replaced
         // with an empty plan that save-on-exit then writes over it.
         let plan = crate::persistence::load_state(&state_file, Plan::default());
@@ -144,6 +185,7 @@ impl Crafting {
             stock_locations: Default::default(),
             data_dir,
             state_file,
+            view_file,
             error: None,
             catalog: Catalog {
                 items: Default::default(),
@@ -154,7 +196,8 @@ impl Crafting {
             show_legacy: false,
             show_only_unused: false,
             show_icons: true,
-            totals: false,
+            view_mode,
+            both_spare_open: false,
             categories: true,
             icons: Default::default(),
             loaded: false,
@@ -270,6 +313,7 @@ impl Crafting {
     }
     pub fn save(&self) {
         crate::persistence::save(&self.state_file, &self.plan);
+        crate::persistence::save(&self.view_file, &self.view_mode);
     }
     fn icon(&mut self, ui: &mut egui::Ui, name: Option<&str>, size: f32) {
         if !self.show_icons {
@@ -718,6 +762,249 @@ impl Crafting {
             self.stock_key = key;
         }
     }
+
+    fn supplies_content(&mut self, ui: &mut egui::Ui) {
+        crate::ui_polish::resizable_section_state(
+            ui,
+            "crafting-supplies",
+            "Available Supplies",
+            crate::ui_polish::SECTION_HEIGHT_MD,
+            crate::ui_polish::SECTION_MIN_HEIGHT,
+            false,
+            None,
+            |ui| {
+                for (id, locations) in &self.stock_locations {
+                    if let Some(item) = self.catalog.items.get(id) {
+                        crate::ui_polish::collapsing_header(
+                            ui,
+                            &format!("{}x {}", self.stock[id], item_label(item)),
+                        )
+                        .show(ui, |ui| {
+                            for (owner, count) in locations {
+                                let marker = self.snapshot.as_ref().and_then(|s| {
+                                    s["map_objects"]
+                                        .as_array()
+                                        .and_then(|v| v.iter().find(|v| v["id"] == owner.as_str()))
+                                });
+                                let location = marker
+                                    .map(|v| {
+                                        format!(
+                                            "{}, {}",
+                                            v["name"].as_str().unwrap_or(owner),
+                                            v["position"]
+                                        )
+                                    })
+                                    .unwrap_or_else(|| owner.clone());
+                                ui.label(format!("{count}x {location}"));
+                            }
+                        });
+                    }
+                }
+            },
+        );
+    }
+
+    fn hierarchy_content(
+        &mut self,
+        ui: &mut egui::Ui,
+        calculation: &Arc<cache::Calculation>,
+        nodes: &[Node],
+    ) {
+        for node in nodes {
+            crate::ui_polish::card(ui, |ui| {
+                self.tree(ui, calculation, node, node.id.clone(), true, false);
+            });
+        }
+    }
+
+    fn steps_content(&mut self, ui: &mut egui::Ui, calculation: &Arc<cache::Calculation>) {
+        let levels = &calculation.levels;
+        let highest_step = levels.keys().next_back().copied().unwrap_or(0);
+        for (step, entries) in levels.iter().rev() {
+            let indent = (highest_step - step) as f32 * 24.0;
+            for (id, quantity) in entries {
+                let name = self.catalog.items[id].name.clone();
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    if indent > 0.0 {
+                        ui.add_space(indent);
+                    }
+                    ui.spacing_mut().item_spacing = crate::ui_polish::ITEM_SPACING;
+                    let remaining = self
+                        .checklist
+                        .remaining_levels
+                        .get(step)
+                        .and_then(|entries| entries.get(id))
+                        .copied()
+                        .unwrap_or(*quantity);
+                    let legacy = self.browse.is_legacy_group(id);
+                    self.check_item(
+                        ui,
+                        calculation,
+                        id,
+                        &crate::format::quantity(&name, remaining),
+                        remaining,
+                        *quantity,
+                        None,
+                        0.0,
+                        |ui| {
+                            if legacy {
+                                crate::ui_polish::classification_badge(ui, "Legacy");
+                            }
+                        },
+                    );
+                });
+            }
+        }
+        let clear = ui.add_enabled(
+            !self.plan.gathered.is_empty(),
+            crate::ui_polish::danger_button("Clear Checklist\u{2026}"),
+        );
+        if self.plan.gathered.is_empty() {
+            clear.disabled_hover_text_once("Nothing is checked off yet.");
+        } else if clear.clicked() {
+            self.confirm_clear_checklist = true;
+        }
+    }
+
+    fn both_pane(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        id: &str,
+        title: &str,
+        calculation: &Arc<cache::Calculation>,
+        nodes: &[Node],
+        steps: bool,
+    ) {
+        let mut pane = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt(id)
+                .max_rect(rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        pane.set_clip_rect(rect);
+        let content_rect = rect.shrink2(egui::vec2(6.0, 0.0));
+        let mut content = pane.new_child(
+            egui::UiBuilder::new()
+                .id_salt((id, "content"))
+                .max_rect(content_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        crate::ui_polish::field_label(&mut content, title);
+        let scroll_height = content.available_height().max(0.0);
+        let scroll_width = content.available_width().max(0.0);
+        crate::ui_polish::vertical_scroll_area()
+            .id_salt((id, "scroll"))
+            .auto_shrink([false, false])
+            .max_width(scroll_width)
+            .max_height(scroll_height)
+            .show(&mut content, |ui| {
+                let width = (scroll_width - crate::ui_polish::SCROLLBAR_INSET).max(24.0);
+                ui.set_width(width);
+                ui.set_max_width(width);
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                if steps {
+                    self.steps_content(ui, calculation);
+                } else {
+                    self.hierarchy_content(ui, calculation, nodes);
+                }
+            });
+    }
+
+    fn both_content(
+        &mut self,
+        ui: &mut egui::Ui,
+        calculation: &Arc<cache::Calculation>,
+        nodes: &[Node],
+        use_stock: bool,
+    ) {
+        if use_stock {
+            self.supplies_content(ui);
+        }
+        if nodes.is_empty() {
+            crate::ui_polish::empty_detail_state(
+                ui,
+                if use_stock && !self.plan.selected.is_empty() {
+                    "Selected items are already available in the selected inventories."
+                } else {
+                    "Choose items on the left to see their ingredients and raw materials."
+                },
+            );
+            return;
+        }
+        let spare_open = crate::ui_polish::collapsing_is_open(ui, "crafting-spare-items", false);
+        let spare_height = crate::ui_polish::row_height(ui)
+            + ui.spacing().item_spacing.y
+            + if spare_open { 180.0 } else { 0.0 }
+            + crate::game_profile::switcher_clearance();
+        let split_height = (ui.available_height() - spare_height).max(0.0);
+        let (split_rect, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width().max(0.0), split_height),
+            egui::Sense::hover(),
+        );
+        let (hierarchy_rect, steps_rect, stacked) = crafting_both_rects(split_rect);
+        let divider_colour = ui.visuals().widgets.noninteractive.bg_stroke.color;
+        if stacked {
+            ui.painter().hline(
+                split_rect.left()..=split_rect.right(),
+                hierarchy_rect.bottom() + 0.5,
+                egui::Stroke::new(1.0_f32, divider_colour),
+            );
+        } else {
+            ui.painter().vline(
+                hierarchy_rect.right() + 0.5,
+                split_rect.top()..=split_rect.bottom(),
+                egui::Stroke::new(1.0_f32, divider_colour),
+            );
+        }
+        // Both panes read the same plan, checklist and calculation.
+        // A check-off in Hierarchy refreshes the checklist before
+        // Materials by Step renders in the same frame; a check-off
+        // in Materials by Step is reflected in Hierarchy on the
+        // next frame. Deduction remains top-down only.
+        self.both_pane(
+            ui,
+            hierarchy_rect,
+            "crafting-both-hierarchy",
+            "Hierarchy",
+            calculation,
+            nodes,
+            false,
+        );
+        self.both_pane(
+            ui,
+            steps_rect,
+            "crafting-both-steps",
+            "Materials by Step",
+            calculation,
+            nodes,
+            true,
+        );
+        ui.add_space(ui.spacing().item_spacing.y);
+        // One spare list beneath the split. It always renders in
+        // the same bounded footer scroll, so expanding it keeps a
+        // stable collapsing identity and long lists scroll there
+        // instead of pushing the split off the panel.
+        let footer_height = (spare_height - ui.spacing().item_spacing.y).max(0.0);
+        self.both_spare_open = crate::ui_polish::vertical_scroll_area()
+            .id_salt("crafting-both-spare-scroll")
+            .auto_shrink([false, false])
+            .max_width(ui.available_width())
+            .max_height(footer_height)
+            .show(ui, |ui| {
+                let open = crate::crafting_model_cache::spare_items_ui(
+                    ui,
+                    &self.catalog,
+                    calculation,
+                    "crafting-spare-items",
+                );
+                ui.add_space(crate::game_profile::switcher_clearance());
+                open
+            })
+            .inner;
+    }
+
     pub fn ui(&mut self, ctx: &egui::Context, show_only_unused_enabled: bool) -> bool {
         if !show_only_unused_enabled {
             self.clear_show_only_unused();
@@ -940,130 +1227,53 @@ impl Crafting {
                 )
             };
             ui.label(RichText::new(summary).color(MUTED()));
+            let previous_mode = self.view_mode;
             crate::ui_polish::button_group(ui, |ui| {
-                ui.selectable_value(&mut self.totals, false, "Hierarchy");
-                ui.selectable_value(&mut self.totals, true, "Materials by Step");
+                ui.selectable_value(&mut self.view_mode, ViewMode::Hierarchy, "Hierarchy");
+                ui.selectable_value(
+                    &mut self.view_mode,
+                    ViewMode::MaterialsByStep,
+                    "Materials by Step",
+                );
+                ui.selectable_value(&mut self.view_mode, ViewMode::Both, "Both");
             });
-            crate::ui_polish::central_scroll(ui, "crafting-plan", |ui| {
-                // Inside the central scroll: an auto-fitted supplies
-                // section taller than the panel must push the plan
-                // down within the scroll, not off the panel.
-                if use_stock {
-                    crate::ui_polish::resizable_section_state(
-                        ui,
-                        "crafting-supplies",
-                        "Available Supplies",
-                        crate::ui_polish::SECTION_HEIGHT_MD,
-                        crate::ui_polish::SECTION_MIN_HEIGHT,
-                        false,
-                        None,
-                        |ui| {
-                            for (id, locations) in &self.stock_locations {
-                                if let Some(item) = self.catalog.items.get(id) {
-                                    crate::ui_polish::collapsing_header(
-                                        ui,
-                                        &format!("{}x {}", self.stock[id], item_label(item)),
-                                    )
-                                    .show(ui, |ui| {
-                                        for (owner, count) in locations {
-                                            let marker = self
-                                                .snapshot
-                                                .as_ref()
-                                                .and_then(|s| s["map_objects"].as_array())
-                                                .and_then(|v| {
-                                                    v.iter().find(|v| v["id"] == owner.as_str())
-                                                });
-                                            let location = marker
-                                                .map(|v| {
-                                                    format!(
-                                                        "{}, {}",
-                                                        v["name"].as_str().unwrap_or(owner),
-                                                        v["position"]
-                                                    )
-                                                })
-                                                .unwrap_or_else(|| owner.clone());
-                                            ui.label(format!("{count}x {location}"));
-                                        }
-                                    });
-                                }
-                            }
-                        },
-                    );
-                }
-                if nodes.is_empty() {
-                    crate::ui_polish::empty_detail_state(
-                        ui,
-                        if use_stock && !self.plan.selected.is_empty() {
-                            "Selected items are already available in the selected inventories."
-                        } else {
-                            "Choose items on the left to see their ingredients and raw materials."
-                        },
-                    );
-                } else if self.totals {
-                    let levels = &calculation.levels;
-                    let highest_step = levels.keys().next_back().copied().unwrap_or(0);
-                    for (step, entries) in levels.iter().rev() {
-                        let indent = (highest_step - step) as f32 * 24.0;
-                        for (id, quantity) in entries {
-                            let name = self.catalog.items[id].name.clone();
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 0.0;
-                                if indent > 0.0 {
-                                    ui.add_space(indent);
-                                }
-                                ui.spacing_mut().item_spacing = crate::ui_polish::ITEM_SPACING;
-                                let remaining = self
-                                    .checklist
-                                    .remaining_levels
-                                    .get(step)
-                                    .and_then(|entries| entries.get(id))
-                                    .copied()
-                                    .unwrap_or(*quantity);
-                                let legacy = self.browse.is_legacy_group(id);
-                                self.check_item(
-                                    ui,
-                                    &calculation,
-                                    id,
-                                    &crate::format::quantity(&name, remaining),
-                                    remaining,
-                                    *quantity,
-                                    None,
-                                    0.0,
-                                    |ui| {
-                                        if legacy {
-                                            crate::ui_polish::classification_badge(ui, "Legacy");
-                                        }
-                                    },
-                                );
-                            });
-                        }
+            if self.view_mode != previous_mode {
+                crate::persistence::save(&self.view_file, &self.view_mode);
+            }
+            if self.view_mode == ViewMode::Both {
+                self.both_content(ui, &calculation, nodes, use_stock);
+            } else {
+                crate::ui_polish::central_scroll(ui, "crafting-plan", |ui| {
+                    // Inside the central scroll: an auto-fitted supplies
+                    // section taller than the panel must push the plan
+                    // down within the scroll, not off the panel.
+                    if use_stock {
+                        self.supplies_content(ui);
                     }
-                    let clear = ui.add_enabled(
-                        !self.plan.gathered.is_empty(),
-                        crate::ui_polish::danger_button("Clear Checklist\u{2026}"),
-                    );
-                    if self.plan.gathered.is_empty() {
-                        clear.disabled_hover_text_once("Nothing is checked off yet.");
-                    } else if clear.clicked() {
-                        self.confirm_clear_checklist = true;
+                    if nodes.is_empty() {
+                        crate::ui_polish::empty_detail_state(
+                            ui,
+                            if use_stock && !self.plan.selected.is_empty() {
+                                "Selected items are already available in the selected inventories."
+                            } else {
+                                "Choose items on the left to see their ingredients and raw materials."
+                            },
+                        );
+                    } else if self.view_mode == ViewMode::MaterialsByStep {
+                        self.steps_content(ui, &calculation);
+                    } else {
+                        self.hierarchy_content(ui, &calculation, nodes);
                     }
-                } else {
-                    for node in nodes {
-                        crate::ui_polish::card(ui, |ui| {
-                            self.tree(ui, &calculation, node, node.id.clone(), true, false);
-                        });
+                    if !nodes.is_empty() {
+                        crate::crafting_model_cache::spare_items_ui(
+                            ui,
+                            &self.catalog,
+                            &calculation,
+                            "crafting-spare-items",
+                        );
                     }
-                }
-                if !nodes.is_empty() {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} Spare Items",
-                            crate::format::grouped(calculation.spare_items)
-                        ))
-                        .color(MUTED()),
-                    );
-                }
-            });
+                });
+            }
         });
         if self.confirm_reset {
             match crate::ui_polish::confirm_window(
@@ -1265,6 +1475,7 @@ mod tests {
             nodes: Vec::new(),
             levels: Default::default(),
             spare_items: 0,
+            spare_breakdown: Default::default(),
         });
         let ctx = egui::Context::default();
         crate::apply_atlas_theme(&ctx, 18.0);
@@ -1379,6 +1590,7 @@ mod tests {
             nodes: Vec::new(),
             levels: Default::default(),
             spare_items: 0,
+            spare_breakdown: Default::default(),
         });
         let ctx = egui::Context::default();
         let _ = ctx.run(Default::default(), |ctx| {
@@ -1411,6 +1623,7 @@ mod tests {
             nodes: Vec::new(),
             levels: Default::default(),
             spare_items: 0,
+            spare_breakdown: Default::default(),
         });
         let ctx = egui::Context::default();
         let _ = ctx.run(Default::default(), |ctx| {
@@ -1430,6 +1643,23 @@ mod tests {
         });
         assert!(app.icons.is_empty(), "Hidden icons must not be loaded");
         std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn both_rects_are_exact_halves_and_stack_when_narrow() {
+        let wide = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(1001.0, 600.0));
+        let (left, right, stacked) = crafting_both_rects(wide);
+        assert!(!stacked);
+        assert_eq!(left.width(), 500.0);
+        assert_eq!(right.width(), 500.0);
+        assert_eq!(right.left() - left.right(), 1.0);
+        assert_eq!(left.height(), right.height());
+        let narrow = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(700.0, 601.0));
+        let (top, bottom, stacked) = crafting_both_rects(narrow);
+        assert!(stacked);
+        assert_eq!(top.height(), 300.0);
+        assert_eq!(bottom.height(), 300.0);
+        assert_eq!(bottom.top() - top.bottom(), 1.0);
+        assert_eq!(top.width(), bottom.width());
     }
     #[test]
     fn game_categories_group_builder_modules_and_launch_parts() {
@@ -1485,6 +1715,7 @@ mod tests {
         let mut app = Crafting::new(data.clone(), state.clone());
         assert!(app.error.is_none());
         app.plan.selected.insert("raw".into(), 3);
+        app.view_mode = ViewMode::Both;
         let ctx = egui::Context::default();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             assert!(!app.ui(ctx, false));
@@ -1492,7 +1723,9 @@ mod tests {
         app.save();
         let reloaded = Crafting::new(data, state.clone());
         assert_eq!(reloaded.plan.selected["raw"], 3);
+        assert_eq!(reloaded.view_mode, ViewMode::Both);
         assert!(state.join("crafting.json").is_file());
+        assert!(state.join("crafting-view.json").is_file());
         std::fs::remove_dir_all(temp).unwrap();
     }
     #[test]

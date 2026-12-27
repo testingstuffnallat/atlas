@@ -18,6 +18,49 @@ pub struct Connector {
     pub rotation: f32,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FloorplanPolygon {
+    /// Local X/Z outline in metres, without a repeated closing point.
+    pub exterior: Vec<[f32; 2]>,
+    pub holes: Vec<Vec<[f32; 2]>>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Floorplan {
+    pub polygons: Vec<FloorplanPolygon>,
+    /// Connection ports copied at import so the floorplan does not
+    /// need to infer openings from the silhouette.
+    pub ports: Vec<Connector>,
+    pub y_bounds: [f32; 2],
+}
+impl Floorplan {
+    pub fn is_valid(&self) -> bool {
+        self.y_bounds.iter().all(|v| v.is_finite())
+            && self.polygons.len() <= 64
+            && self.ports.len() <= 64
+            && self.polygons.iter().all(|polygon| {
+                polygon.exterior.len() >= 3
+                    && polygon.exterior.len() <= 2048
+                    && polygon.holes.len() <= 64
+                    && polygon
+                        .exterior
+                        .iter()
+                        .chain(polygon.holes.iter().flatten())
+                        .all(|point| point.iter().all(|v| v.is_finite()))
+                    && polygon
+                        .holes
+                        .iter()
+                        .all(|hole| hole.len() >= 3 && hole.len() <= 2048)
+            })
+            && self
+                .ports
+                .iter()
+                .all(|port| port.position.iter().all(|v| v.is_finite()))
+    }
+}
+
 /// Imported record shared with the catalog and rendering layer. Unknown fields
 /// remain available in `extra` so a new importer does not discard rule evidence.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -26,6 +69,7 @@ pub struct Piece {
     pub id: String,
     pub tech: String,
     pub name: String,
+    pub builder_group: String,
     pub category: Vec<String>,
     pub order: usize,
     pub recipe_id: String,
@@ -46,6 +90,7 @@ pub struct Piece {
     pub allowed_on: Vec<String>,
     pub integrity: f32,
     pub power: serde_json::Value,
+    pub floorplan: Floorplan,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -68,6 +113,14 @@ impl Piece {
     }
     pub fn is_interior(&self) -> bool {
         matches!(self.kind.as_str(), "face" | "interior" | "module") || !self.occupancy.is_empty()
+    }
+    /// Structural pieces and exterior components only; interiors and
+    /// face/module attachments never receive a floorplan shape.
+    pub fn is_floorplan_piece(&self) -> bool {
+        matches!(
+            self.builder_group.as_str(),
+            "BasePieces" | "ExteriorModules"
+        ) && matches!(self.kind.as_str(), "base_cell" | "exterior")
     }
 }
 

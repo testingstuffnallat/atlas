@@ -385,6 +385,7 @@ fn settings_debug_shows_depth_map_settings_button() {
         wrap_list_entries: true,
         list_entry_scale: 1.0,
         show_temperature: false,
+        hide_game_switcher: false,
         preferences: Default::default(),
         display: Default::default(),
         unfinished: Default::default(),
@@ -778,6 +779,7 @@ fn top_tabs_switch_screens_and_preserve_map_state() {
         wrap_list_entries: false,
         list_entry_scale: 1.0,
         show_temperature: false,
+        hide_game_switcher: false,
         preferences: Default::default(),
         display: Default::default(),
         unfinished: Unfinished {
@@ -2401,7 +2403,7 @@ fn base_model_export_is_available_for_planned_and_saved_bases() {
     let saves = include_str!("base_planner_saves.rs");
     let companion = include_str!("companion.rs");
     let sharing = include_str!("companion/sharing.rs");
-    assert!(planner.matches("\"Export 3D\"").count() >= 2);
+    assert!(planner.contains("BaseIcon::Export3d"));
     assert!(saves.matches("\"Export 3D\"").count() >= 2);
     assert!(companion.contains("\"Export 3D\""));
     assert!(sharing.matches("\"Export 3D\"").count() >= 2);

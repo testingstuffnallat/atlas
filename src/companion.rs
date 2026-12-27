@@ -177,6 +177,12 @@ pub struct Dashboard {
     commands_value_search: std::collections::BTreeMap<String, String>,
     /// Commands tool filter: include commands the game never
     /// registers (or registers with no handler). Hidden by default.
+    floorplan_catalog: Vec<crate::base_planner_rules::Piece>,
+    floorplan_stamp: Option<(PathBuf, Option<std::time::SystemTime>, u64)>,
+    saved_floorplan: crate::base_floorplan::FloorplanState,
+    saved_floorplan_key: String,
+    shared_floorplan: crate::base_floorplan::FloorplanState,
+    shared_floorplan_key: String,
     show_unregistered_commands: bool,
     /// Commands tool filter, revealed only while the debug
     /// "Enable Show Only Unused" option is on: list only those
@@ -262,6 +268,12 @@ impl Default for Dashboard {
             commands_error: None,
             commands_failures: 0,
             commands_value_search: Default::default(),
+            floorplan_catalog: Vec::new(),
+            floorplan_stamp: None,
+            saved_floorplan: Default::default(),
+            saved_floorplan_key: String::new(),
+            shared_floorplan: Default::default(),
+            shared_floorplan_key: String::new(),
             show_unregistered_commands: false,
             show_only_unregistered_commands: false,
         }
@@ -289,6 +301,38 @@ impl Dashboard {
         self.commands_error = None;
         self.commands_failures = 0;
         self.commands_value_search.clear();
+        self.floorplan_catalog.clear();
+        self.floorplan_stamp = None;
+        self.saved_floorplan = Default::default();
+        self.saved_floorplan_key.clear();
+        self.shared_floorplan = Default::default();
+        self.shared_floorplan_key.clear();
+    }
+
+    fn load_floorplan_catalog(&mut self, root: &Path) {
+        let path = root.join("builder-catalogue.json");
+        let metadata = std::fs::metadata(&path).ok();
+        let stamp = (
+            path.clone(),
+            metadata.as_ref().and_then(|meta| meta.modified().ok()),
+            metadata.map(|meta| meta.len()).unwrap_or(0),
+        );
+        if self.floorplan_stamp.as_ref() == Some(&stamp) {
+            return;
+        }
+        self.floorplan_stamp = Some(stamp);
+        self.floorplan_catalog = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|document| document["pieces"].as_array().cloned())
+            .map(|pieces| {
+                pieces
+                    .into_iter()
+                    .filter_map(|piece| serde_json::from_value(piece).ok())
+                    .filter(|piece: &crate::base_planner_rules::Piece| piece.floorplan.is_valid())
+                    .collect()
+            })
+            .unwrap_or_default();
     }
 
     /// Open an event in Progression (blueprint cross-link). The id
@@ -493,8 +537,8 @@ impl Dashboard {
                 View::Resources => {
                     self.resources_ui(ui, &data, root, atlas.as_deref(), &mut action)
                 }
-                View::SaveBases => self.saved_bases_ui(ui, ctx, save, &mut action),
-                View::Sharing => self.sharing_ui(ui, ctx, share, &mut action),
+                View::SaveBases => self.saved_bases_ui(ui, ctx, root, save, &mut action),
+                View::Sharing => self.sharing_ui(ui, ctx, root, share, &mut action),
                 View::Commands => self.commands_ui(ui, root, &mut action, show_only_unused_enabled),
                 View::Blueprints | View::Fuel => {}
             }
@@ -948,6 +992,7 @@ impl Dashboard {
         &mut self,
         ui: &mut egui::Ui,
         ctx: &egui::Context,
+        root: &Path,
         save: Option<&Value>,
         action: &mut Option<Action>,
     ) {
@@ -980,7 +1025,13 @@ impl Dashboard {
         let plan = &base["plan"];
         let rooms = plan["placements"].as_array().map(Vec::len);
         metrics(ui, &saved_base_metrics(base));
-        sharing::base_diagram(ui, plan);
+        let floorplan_key = format!("{}:{}", self.base_index, label(base, "id"));
+        if self.saved_floorplan_key != floorplan_key {
+            self.saved_floorplan_key = floorplan_key;
+            self.saved_floorplan = Default::default();
+        }
+        self.load_floorplan_catalog(root);
+        sharing::base_floorplan(ui, &self.floorplan_catalog, plan, &mut self.saved_floorplan);
         if let Some(warnings) = base["warnings"].as_array() {
             for warning in warnings {
                 if let Some(s) = warning.as_str() {

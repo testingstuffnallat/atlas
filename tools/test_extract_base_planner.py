@@ -434,6 +434,91 @@ class LadderMeshPartsTests(unittest.TestCase):
         self.assertNotIn("LargeRoom", variants)
 
 
+class FloorplanTests(unittest.TestCase):
+    def write_mesh(self, root, name, triangles):
+        points = []
+        faces = []
+        for triangle in triangles:
+            faces.extend(range(len(points), len(points) + 3))
+            points.extend(triangle)
+        path = root / name
+        payload = b"ATLAS3D1" + struct.pack(
+            "<II6f", len(points), len(faces), -5, -2, -5, 5, 2, 5
+        )
+        for point in points:
+            payload += struct.pack("<6f", *point, 0, 1, 0)
+        payload += struct.pack("<%dI" % len(faces), *faces)
+        path.write_bytes(payload)
+        return path
+
+    def test_projection_unions_shape_and_keeps_hole_and_ports(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            # A square ring, like a moonpool opening: four trapezoids
+            # around a 2x2 hole, plus a vertical triangle with no
+            # top-down area.
+            ring = [
+                [(-2, 1, -2), (2, 1, -2), (1, 1, -1)],
+                [(-2, 1, -2), (1, 1, -1), (-1, 1, -1)],
+                [(2, 1, -2), (2, 1, 2), (1, 1, 1)],
+                [(2, 1, -2), (1, 1, 1), (1, 1, -1)],
+                [(2, 1, 2), (-2, 1, 2), (-1, 1, 1)],
+                [(2, 1, 2), (-1, 1, 1), (1, 1, 1)],
+                [(-2, 1, 2), (-2, 1, -2), (-1, 1, -1)],
+                [(-2, 1, 2), (-1, 1, -1), (-1, 1, 1)],
+                [(0, -2, 0), (0, 2, 0), (1, 0, 0)],
+            ]
+            mesh = self.write_mesh(root, "ring.bin", ring)
+            ports = [
+                {
+                    "position": [2.5, 0, 0],
+                    "normal": [1, 0, 0],
+                    "kind": "connection",
+                }
+            ]
+            floorplan = planner.floorplan_from_geometry(
+                [(mesh, [10, 0, 20], 0)], ports
+            )
+            self.assertEqual(len(floorplan["polygons"]), 1)
+            polygon = floorplan["polygons"][0]
+            self.assertEqual(
+                sorted(polygon["exterior"]),
+                [[8.0, 18.0], [8.0, 22.0], [12.0, 18.0], [12.0, 22.0]],
+            )
+            self.assertEqual(
+                sorted(polygon["holes"][0]),
+                [[9.0, 19.0], [9.0, 21.0], [11.0, 19.0], [11.0, 21.0]],
+            )
+            self.assertEqual(floorplan["ports"], ports)
+            self.assertEqual(floorplan["y_bounds"], [-2.0, 2.0])
+
+    def test_only_base_pieces_and_exterior_components_get_shapes(self):
+        self.assertTrue(planner.floorplan_piece("BasePieces", "base_cell"))
+        self.assertTrue(planner.floorplan_piece("ExteriorModules", "exterior"))
+        self.assertFalse(planner.floorplan_piece("BasePieces", "face"))
+        self.assertFalse(planner.floorplan_piece("BasePieces", "module"))
+        self.assertFalse(planner.floorplan_piece("InteriorModules", "module"))
+        self.assertFalse(planner.floorplan_piece("Miscellaneous", "interior"))
+
+    def test_floorplan_is_catalogue_owned_in_split(self):
+        result = {
+            "schema_version": 1,
+            "pieces": [
+                {
+                    "tech": "BaseRoom",
+                    "floorplan": {"polygons": [{"exterior": [[0, 0]]}]},
+                    "integrity": 3,
+                }
+            ],
+            "recipes": [],
+            "rules": {},
+        }
+        catalogue = planner.split_document(result, "builder-catalogue")
+        rules = planner.split_document(result, "placement-rules")
+        self.assertIn("floorplan", catalogue["pieces"][0])
+        self.assertNotIn("floorplan", rules["pieces"][0])
+
+
 if __name__ == "__main__":
     unittest.main()
 

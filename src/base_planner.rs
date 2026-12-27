@@ -131,6 +131,9 @@ pub struct Planner {
     level: i32,
     show_ghost: bool,
     show_icons: bool,
+    show_floor_plan: bool,
+    floorplan_state: crate::base_floorplan::FloorplanState,
+    view_path: PathBuf,
     material_steps: bool,
     material_key: Option<(u64, u64)>,
     material_selected: BTreeMap<String, u64>,
@@ -169,6 +172,12 @@ impl Planner {
         // Plans remain in memory until the user explicitly saves one.
         let plan = Plan::default();
         let workspace_path = state_dir.join("planner-workspace.json");
+        let view_path = state_dir.join("planner-view.json");
+        let show_floor_plan = std::fs::read(&view_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|value| value["show_floor_plan"].as_bool())
+            .unwrap_or(false);
         // Corrupt workspace is backed up and reported, not silently
         // replaced with an empty plan that checkpointing then saves over.
         let (mut plan, next_id) = crate::persistence::load_state(&workspace_path, (plan, 1));
@@ -198,6 +207,9 @@ impl Planner {
             level: 0,
             show_ghost: true,
             show_icons: true,
+            show_floor_plan,
+            floorplan_state: Default::default(),
+            view_path,
             material_steps: false,
             material_key: None,
             material_selected: Default::default(),
@@ -310,6 +322,7 @@ impl Planner {
                     if p.key().is_empty()
                         || !seen.insert(p.key().to_owned())
                         || p.bounds.iter().any(|v| !v.is_finite())
+                        || !p.floorplan.is_valid()
                     {
                         return Err("Invalid base planner piece metadata".into());
                     }
@@ -1083,6 +1096,54 @@ impl Planner {
         self.derived.borrow_mut().power_curves = Some(curves.clone());
         curves
     }
+    /// Name width for a nested piece/attachment row whose square
+    /// Remove button must sit flush at the row's right edge (the
+    /// panel's standard padding/scrollbar inset is already outside
+    /// `available_width`). Reserving anything wider than the icon
+    /// itself leaves the bin floating short of the edge.
+    fn nested_piece_name_width(ui: &egui::Ui) -> f32 {
+        (ui.available_width() - crate::ui_polish::base_icon_size(ui) - ui.spacing().item_spacing.x)
+            .max(0.0)
+    }
+
+    /// One planned-piece row: selectable truncated name plus the
+    /// square Remove button flush at the right edge. Returns true
+    /// when Remove was clicked.
+    fn planned_piece_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: u64,
+        name: &str,
+        ids: &BTreeSet<u64>,
+    ) -> bool {
+        let mut remove_clicked = false;
+        ui.horizontal_top(|ui| {
+            if crate::ui_polish::selectable_row_sized(
+                ui,
+                self.selected_ids.contains(&id),
+                name,
+                name,
+                Self::nested_piece_name_width(ui),
+                None,
+            )
+            .clicked()
+            {
+                self.selected_piece = None;
+                self.inspect = true;
+                self.toggle_list_components(ids.clone(), ui.input(|i| i.modifiers.shift), Some(id));
+            }
+            if crate::ui_polish::base_icon_button(
+                ui,
+                crate::ui_polish::BaseIcon::Remove,
+                "Remove Piece",
+            )
+            .clicked()
+            {
+                remove_clicked = true;
+            }
+        });
+        remove_clicked
+    }
     fn component_tree(&mut self, ui: &mut egui::Ui) {
         // Persistent while suspended partitions exist, so totals that
         // exclude them are never mistaken for the whole plan.
@@ -1223,44 +1284,39 @@ impl Planner {
                         .map(|a| (a.id, a.tech.clone()))
                         .collect();
                     let ids = self.descendants(id);
+                    if children.is_empty() {
+                        // No child components: plain row, no arrow.
+                        // The empty collapsing slot is preserved so
+                        // the name aligns with collapsible siblings
+                        // and the bin stays flush right.
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.allocate_exact_size(
+                                egui::vec2(
+                                    crate::ui_polish::COLLAPSING_INDENT,
+                                    crate::ui_polish::row_height(ui),
+                                ),
+                                egui::Sense::hover(),
+                            );
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing = crate::ui_polish::ITEM_SPACING;
+                                ui.set_width(ui.available_width().max(0.0));
+                                if self.planned_piece_row(ui, id, &name, &ids) {
+                                    remove.extend(ids.clone());
+                                }
+                            });
+                        });
+                        continue;
+                    }
                     let mut piece_header = crate::ui_polish::CollapsingCustomHeader::new(
                         ui,
                         ("planned-piece", id),
                         false,
                     );
                     piece_header.show_header(ui, |ui| {
-                        ui.horizontal_top(|ui| {
-                            if crate::ui_polish::selectable_row_sized(
-                                ui,
-                                self.selected_ids.contains(&id),
-                                &name,
-                                &name,
-                                (ui.available_width()
-                                    - crate::ui_polish::small_button_width(ui, "Remove")
-                                    - ui.spacing().item_spacing.x)
-                                    .max(0.),
-                                None,
-                            )
-                            .clicked()
-                            {
-                                self.selected_piece = None;
-                                self.inspect = true;
-                                self.toggle_list_components(
-                                    ids.clone(),
-                                    ui.input(|i| i.modifiers.shift),
-                                    Some(id),
-                                );
-                            }
-                            if crate::ui_polish::base_icon_button(
-                                ui,
-                                crate::ui_polish::BaseIcon::Remove,
-                                "Remove Piece",
-                            )
-                            .clicked()
-                            {
-                                remove.extend(ids.clone());
-                            }
-                        });
+                        if self.planned_piece_row(ui, id, &name, &ids) {
+                            remove.extend(ids.clone());
+                        }
                         false
                     });
                     piece_header.body(ui, |ui| {
@@ -1274,10 +1330,7 @@ impl Planner {
                                     self.selected_ids.contains(&child),
                                     &name,
                                     &name,
-                                    (ui.available_width()
-                                        - crate::ui_polish::base_icon_size(ui)
-                                        - ui.spacing().item_spacing.x)
-                                        .max(0.),
+                                    Self::nested_piece_name_width(ui),
                                     None,
                                 )
                                 .clicked()
@@ -1424,12 +1477,11 @@ impl Planner {
         // Hierarchy and Steps views: batch-recipe output left over
         // after every piece is accounted for.
         if !nodes.is_empty() {
-            ui.label(
-                egui::RichText::new(format!(
-                    "{} Spare Items",
-                    crate::format::grouped(calculation.spare_items)
-                ))
-                .color(crate::ui_polish::MUTED()),
+            crate::crafting_model_cache::spare_items_ui(
+                ui,
+                &self.catalog,
+                &calculation,
+                "base-planner-spare-items",
             );
         }
         if *self.plan.gathered != plan.gathered {
@@ -1609,10 +1661,7 @@ impl Planner {
                         .unwrap_or_else(|| {
                             crate::identifiers::tech_label(&attachment.tech, &attachment.tech)
                         });
-                    let width = (ui.available_width()
-                        - crate::ui_polish::base_icon_size(ui)
-                        - ui.spacing().item_spacing.x)
-                        .max(0.);
+                    let width = Self::nested_piece_name_width(ui);
                     crate::ui_polish::list_label(ui, width, egui::RichText::new(&name), &name);
                     if crate::ui_polish::base_icon_button(
                         ui,
@@ -2441,6 +2490,15 @@ impl Planner {
                 }
                 ui.checkbox(&mut self.show_ghost, "Placement Preview");
                 ui.checkbox(&mut self.show_icons, "Show Icons");
+                if ui
+                    .checkbox(&mut self.show_floor_plan, "Show Floor Plan")
+                    .changed()
+                {
+                    crate::persistence::save(
+                        &self.view_path,
+                        &serde_json::json!({"show_floor_plan": self.show_floor_plan}),
+                    );
+                }
                 ui.checkbox(&mut self.view.textures, "Base Textures");
                 ui.checkbox(&mut self.view.transparency, "Transparency");
                 ui.horizontal_wrapped(|ui| {
@@ -2595,9 +2653,22 @@ impl Planner {
             self.view.controls(ui);
             let instances = self.instances();
             let mut ghost_instances: Vec<Instance> = Vec::new();
-            let input = self
-                .view
-                .interact(ui, &instances, self.level as f32 * rules::CELL_SIZE[1]);
+            let floorplan_rect =
+                (self.show_floor_plan && !self.plan.placements.is_empty()).then(|| {
+                    let available = ui.available_rect_before_wrap();
+                    let width = 300.0_f32.min((available.width() - 24.0).max(120.0));
+                    let height = 238.0_f32.min((available.height() - 24.0).max(120.0));
+                    egui::Rect::from_min_size(
+                        egui::pos2(available.right() - width - 12.0, available.top() + 12.0),
+                        egui::vec2(width, height),
+                    )
+                });
+            let input = self.view.interact_excluding(
+                ui,
+                &instances,
+                self.level as f32 * rules::CELL_SIZE[1],
+                floorplan_rect,
+            );
             if input.rotate {
                 self.rotate_selection();
             }
@@ -2989,6 +3060,31 @@ impl Planner {
             }
             self.view
                 .paint(ui, frame.gl(), &input, instances, ghost_instances);
+            if let Some(rect) = floorplan_rect {
+                ui.painter().rect_filled(
+                    rect,
+                    crate::ui_polish::CARD_RADIUS,
+                    crate::ui_polish::CARD_FILL(),
+                );
+                ui.painter().rect_stroke(
+                    rect,
+                    crate::ui_polish::CARD_RADIUS,
+                    egui::Stroke::new(1.0_f32, crate::ui_polish::CARD_STROKE()),
+                    egui::StrokeKind::Inside,
+                );
+                let inner = rect.shrink(8.0);
+                ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                    crate::base_floorplan::show(
+                        ui,
+                        &self.data.pieces,
+                        &self.plan.placements,
+                        &self.plan.attachments,
+                        &mut self.floorplan_state,
+                        (inner.height() - 34.0).max(60.0),
+                        true,
+                    );
+                });
+            }
             if let Some(message) = self.message.visible(ui.ctx()) {
                 crate::ui_polish::painted_label(
                     ui.painter(),

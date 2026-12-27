@@ -821,6 +821,117 @@ def _combine(parts, path):
     return bounds
 
 
+def floorplan_piece(group, kind):
+    """Only structural base pieces and exterior components get footprints.
+
+    Face/module/interior attachments (hatches, windows, ladders,
+    bulkheads, furniture and similar) deliberately have no shape;
+    the floorplan may still mark an actual door or vertical route.
+    """
+    return group in ("BasePieces", "ExteriorModules") and kind in (
+        "base_cell",
+        "exterior",
+    )
+
+
+def _floorplan_ring(coords):
+    points = [[round(float(x), 3), round(float(z), 3)] for x, z in coords]
+    if len(points) > 1 and points[0] == points[-1]:
+        points.pop()
+    # Rounding can collapse adjacent simplification vertices.
+    deduped = []
+    for point in points:
+        if not deduped or point != deduped[-1]:
+            deduped.append(point)
+    if len(deduped) > 1 and deduped[0] == deduped[-1]:
+        deduped.pop()
+    return deduped if len(deduped) >= 3 else []
+
+
+def floorplan_from_geometry(parts, ports=()):
+    """Project assembled model triangles down and union their silhouette.
+
+    This is the actual top-down outline, not a bounding box: round
+    rooms stay round, corridor arms stay narrow and a moonpool ring
+    keeps its opening as a polygon hole. Support legs are excluded by
+    the caller, matching the planner bounds; foundations themselves
+    are structural pieces and are included. Decorative trim that is
+    part of the assembled visible model remains part of the outline.
+    """
+    from shapely import Polygon, union_all
+    from shapely.geometry import MultiPolygon
+
+    triangles = []
+    y_min = math.inf
+    y_max = -math.inf
+    for file, position, yaw in parts:
+        if not file or not file.is_file():
+            continue
+        points, faces = _mesh_arrays(file)
+        if len(points) == 0 or len(faces) < 3:
+            continue
+        angle = math.radians(yaw)
+        c, s = math.cos(angle), math.sin(angle)
+        rotation = np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]], dtype=np.float64)
+        moved = points[:, :3].astype(np.float64) @ rotation.T + np.array(position)
+        finite = np.isfinite(moved).all(axis=1)
+        if not finite.any():
+            continue
+        y_min = min(y_min, float(moved[finite, 1].min()))
+        y_max = max(y_max, float(moved[finite, 1].max()))
+        tris = moved[faces.reshape(-1, 3)]
+        # Degenerate/vertical triangles have no top-down area. Keeping
+        # them would make Shapely repair thousands of slivers for no
+        # change to the silhouette.
+        xz = tris[:, :, [0, 2]]
+        area2 = np.abs(
+            (xz[:, 1, 0] - xz[:, 0, 0]) * (xz[:, 2, 1] - xz[:, 0, 1])
+            - (xz[:, 1, 1] - xz[:, 0, 1]) * (xz[:, 2, 0] - xz[:, 0, 0])
+        )
+        usable = np.isfinite(xz).all(axis=(1, 2)) & (area2 > 1e-7)
+        triangles.extend(Polygon(triangle) for triangle in xz[usable])
+    if not triangles:
+        return {"polygons": [], "ports": [], "y_bounds": [0.0, 0.0]}
+    shape = union_all(triangles)
+    # A small tolerance removes mesh tessellation steps while keeping
+    # authored curves and narrow exterior components recognisable.
+    shape = shape.simplify(0.025, preserve_topology=True)
+    polygons = (
+        list(shape.geoms)
+        if isinstance(shape, MultiPolygon)
+        else [shape]
+        if shape.geom_type == "Polygon"
+        else []
+    )
+    records = []
+    for polygon in polygons:
+        if polygon.is_empty or polygon.area < 0.002:
+            continue
+        exterior = _floorplan_ring(polygon.exterior.coords)
+        if not exterior:
+            continue
+        holes = [
+            ring
+            for ring in (_floorplan_ring(hole.coords) for hole in polygon.interiors)
+            if ring
+        ]
+        records.append({"exterior": exterior, "holes": holes})
+    records.sort(
+        key=lambda record: (
+            min(point[0] for point in record["exterior"]),
+            min(point[1] for point in record["exterior"]),
+        )
+    )
+    return {
+        "polygons": records,
+        "ports": [dict(port) for port in ports],
+        "y_bounds": [
+            round(y_min, 3) if math.isfinite(y_min) else 0.0,
+            round(y_max, 3) if math.isfinite(y_max) else 0.0,
+        ],
+    }
+
+
 def planner_surface(doc):
     """Flood/fog volumes have shaders, not visible building surfaces."""
     name = doc.get("m_Name", "").casefold()
@@ -974,7 +1085,7 @@ _CATALOGUE_PIECE_FIELDS = (
     "mesh_variants", "partition_meshes", "bounds", "grid_cells",
     "connectors", "walls", "wall_slots", "center_slots", "cell_type",
     "kind", "occupancy", "glass", "face_type", "allowed_on",
-    "constructable", "model_status",
+    "constructable", "model_status", "floorplan",
 )
 
 
@@ -2467,6 +2578,18 @@ def _extract(args):
         glass_flag = (
             doc.get("scalars", {}).get("BaseAddCorridorGhost", {}).get("isGlass")
         )
+        floorplan = (
+            floorplan_from_geometry(
+                [
+                    part
+                    for i, part in enumerate(geometry)
+                    if cover_metadata.get(i, {}).get("role") != "exterior_support"
+                ],
+                connections,
+            )
+            if floorplan_piece(group, kind)
+            else {"polygons": [], "ports": [], "y_bounds": [0.0, 0.0]}
+        )
         piece = dict(
             **opening_meshes,
             wall_replacement=(tech == "BasePlanter" and main in model_paths),
@@ -2515,6 +2638,7 @@ def _extract(args):
             model_status="Imported game generator/prefab meshes"
             if bounds
             else "No supported visible model was resolved from this game prefab",
+            floorplan=floorplan,
         )
         return piece, cell_entry
 

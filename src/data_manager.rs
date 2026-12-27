@@ -455,7 +455,9 @@ fn amount(bytes: u64) -> String {
 /// advanced Setup and Import Data so both screens read alike.
 /// Status is Imported, Partial, Not Imported or Failed Import;
 /// Size is the actual imported size when data is present, else
-/// the estimate; Time is the estimate. Unknown stays Unknown.
+/// the estimate; Time is the rough import/reimport estimate.
+/// Missing registry values still show a rough estimate, never
+/// Unknown.
 #[derive(Clone, Debug)]
 pub struct RowInfo {
     pub status: String,
@@ -491,15 +493,13 @@ impl RowInfo {
         let (bytes, seconds, unknown) = estimate;
         let time = if seconds > 0.0 {
             let range = crate::estimates::time_range(seconds);
-            if unknown {
-                format!("~{range}, Some Unknown")
-            } else if inferred {
+            if unknown || inferred {
                 format!("~{range}")
             } else {
                 range
             }
         } else {
-            "Unknown".into()
+            "~1min".into()
         };
         let status = match state {
             Some(state) if state.status == SectionStatus::FailedImport => "Failed Import",
@@ -519,7 +519,7 @@ impl RowInfo {
                     range
                 }
             }
-            _ => "Unknown".into(),
+            _ => "~1MB".into(),
         };
         Self::new(status, time, size)
     }
@@ -531,30 +531,24 @@ impl RowInfo {
 /// the width reserved after Size (Import Data action buttons).
 pub fn row_widths(
     ui: &egui::Ui,
-    info: &RowInfo,
+    _info: &RowInfo,
     available: f32,
     trailing: f32,
 ) -> (f32, f32, f32, f32) {
     let gap = crate::ui_polish::SPACE_SM;
     let fixed = trailing + gap * if trailing > 0.0 { 4.0 } else { 3.0 };
     let room = (available - fixed).max(0.0);
-    // Size each value column from its actual text (and heading), so
-    // ordinary desktop rows never wrap "Not Imported" or an estimate.
-    // The label takes all remaining width. Only a genuinely narrow
-    // window compresses the value columns, and then proportionally.
-    // Canonical longest values keep every header and row aligned;
-    // a longer actual value still widens its own column.
-    let content = |values: &[&str]| {
-        values
-            .iter()
-            .map(|value| crate::ui_polish::text_width(ui, value))
-            .fold(0.0_f32, f32::max)
-            + crate::ui_polish::SPACE_XS
-    };
-    let mut status = content(&["Failed Import", &info.status]);
-    let mut time = content(&["~10-20min", &info.time]);
-    let mut size = content(&["~831MB-1.5GB", &info.size]);
-    let label_min = 160.0_f32.min(room * 0.35);
+    // Exact shared geometry: every row and group reserves the
+    // same Status, Time and Size columns, whatever its own values
+    // are. The label flexes and truncates. Only a genuinely
+    // narrow row compresses the three value columns together;
+    // action columns never compress or wrap.
+    let content =
+        |value: &str| crate::ui_polish::text_width(ui, value) + crate::ui_polish::SPACE_XS;
+    let mut status = content("Failed Import");
+    let mut time = content("~10-20min");
+    let mut size = content("~3.5-4.7GB");
+    let label_min = 140.0_f32.min(room * 0.35);
     if room < label_min + status + time + size {
         let scale = ((room - label_min) / (status + time + size)).clamp(0.35, 1.0);
         status *= scale;
@@ -569,18 +563,54 @@ pub fn row_widths(
 /// label closure receives the label column width; the trailing
 /// closure renders action buttons in the reserved width, or
 /// nothing when `trailing` is zero.
+pub struct ColumnsRowResponse {
+    pub rect: egui::Rect,
+    pub trailing_rect: Option<egui::Rect>,
+}
+
+/// Whether this frame's primary click landed on `rect` without
+/// landing on an interactive exclusion (group checkbox or action
+/// buttons). Used by collapsible group headers so the whole top
+/// row toggles while its controls keep their own clicks. A drag
+/// that started on the row and moved is scrolling, not a click.
+pub fn header_row_clicked(ui: &egui::Ui, rect: egui::Rect, excluded: &[egui::Rect]) -> bool {
+    ui.input(|input| {
+        input.pointer.primary_clicked()
+            && input
+                .pointer
+                .interact_pos()
+                .is_some_and(|pos| rect.contains(pos))
+            && !excluded.iter().any(|excluded| {
+                input
+                    .pointer
+                    .interact_pos()
+                    .is_some_and(|pos| excluded.contains(pos))
+            })
+    })
+}
+
 pub fn columns_row(
     ui: &mut egui::Ui,
     info: &RowInfo,
     trailing: f32,
     label: impl FnOnce(&mut egui::Ui, f32),
     trailing_content: impl FnOnce(&mut egui::Ui),
-) {
+) -> ColumnsRowResponse {
+    let mut trailing_content = Some(trailing_content);
     let available = ui.available_width().max(0.0);
-    let (label_width, status_width, time_width, size_width) =
-        row_widths(ui, info, available, trailing);
+    // Genuinely narrow: stack the whole action pair beneath the
+    // row instead of wrapping Delete under Reimport or squeezing
+    // the value columns into illegibility.
+    let stack_actions = trailing > 0.0 && available < trailing + 430.0;
+    let (label_width, status_width, time_width, size_width) = row_widths(
+        ui,
+        info,
+        available,
+        if stack_actions { 0.0 } else { trailing },
+    );
     let gap = crate::ui_polish::SPACE_SM;
-    ui.horizontal_top(|ui| {
+    let mut trailing_rect = None;
+    let row = ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.allocate_ui_with_layout(
             egui::vec2(label_width, 0.0),
@@ -610,18 +640,44 @@ pub fn columns_row(
                 },
             );
         }
-        if trailing > 0.0 {
+        if trailing > 0.0 && !stack_actions {
             ui.add_space(gap);
-            ui.allocate_ui_with_layout(
+            let allocated = ui.allocate_ui_with_layout(
                 egui::vec2(trailing, 0.0),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.set_width(trailing);
-                    trailing_content(ui);
+                    if let Some(content) = trailing_content.take() {
+                        content(ui);
+                    }
                 },
             );
+            trailing_rect = Some(allocated.response.rect);
         }
     });
+    let mut rect = row.response.rect;
+    if stack_actions {
+        let actions = ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space((available - trailing).max(0.0));
+            let allocated = ui.allocate_ui_with_layout(
+                egui::vec2(trailing, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(trailing);
+                    if let Some(content) = trailing_content.take() {
+                        content(ui);
+                    }
+                },
+            );
+            trailing_rect = Some(allocated.response.rect);
+        });
+        rect = rect.union(actions.response.rect);
+    }
+    ColumnsRowResponse {
+        rect,
+        trailing_rect,
+    }
 }
 
 /// Collapsing triangle in its fixed slot; returns true on click.
@@ -943,16 +999,10 @@ impl Manager {
             || artifact_failed
             || (snapshot.is_some_and(|s| s.invalid_events)
                 && matches!(key, "all" | "events" | "event-entries"));
-        let imported_current: BTreeSet<String> = snapshot
-            .map(|s| {
-                s.statuses
-                    .iter()
-                    .filter(|(_, state)| state.status == SectionStatus::Imported)
-                    .map(|(key, _)| key.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let estimate = crate::estimates::aggregate_for(game, &member_keys, &[], &imported_current);
+        // Rough reimport time even when already imported: an
+        // imported row must not read Unknown or zero.
+        let estimate =
+            crate::estimates::aggregate_for(game, &member_keys, &[], &Default::default());
         let state = if failed {
             Some(SectionState::new(SectionStatus::FailedImport, bytes))
         } else {
@@ -995,7 +1045,7 @@ impl Manager {
             let import = ui.add_enabled(
                 self.worker.is_none() && ready,
                 egui::Button::new(import_label).min_size(egui::vec2(
-                    crate::ui_polish::button_width(ui, "Reimport"),
+                    crate::ui_polish::button_width(ui, "Regenerate"),
                     row_height,
                 )),
             );
@@ -1030,7 +1080,7 @@ impl Manager {
     }
 
     fn actions_width(ui: &egui::Ui) -> f32 {
-        crate::ui_polish::button_width(ui, "Reimport")
+        crate::ui_polish::button_width(ui, "Regenerate")
             + crate::ui_polish::button_width(ui, "Delete…")
             + crate::ui_polish::SPACE_SM
     }
@@ -1102,7 +1152,7 @@ impl Manager {
             let trailing = Self::actions_width(ui);
             let manager = &mut *self;
             let mut toggle = false;
-            columns_row(
+            let header = columns_row(
                 ui,
                 &info,
                 trailing,
@@ -1124,7 +1174,8 @@ impl Manager {
                         manager.action_buttons(ui, group_key_name, title, count, failed, ready);
                 },
             );
-            if toggle {
+            let excluded: Vec<egui::Rect> = header.trailing_rect.into_iter().collect();
+            if toggle || header_row_clicked(ui, header.rect, &excluded) {
                 open = !open;
             }
             if open {
@@ -1220,8 +1271,26 @@ impl Manager {
                 }
             }
             crate::ui_polish::central_scroll(ui, "import-data-scroll", |ui| {
-                if let Some(a) = self.row(ui, game, root, "all", "All Import Data", &failures, true)
-                {
+                // All sits outside the card below; inset it by the
+                // card border plus compact inner padding so every
+                // column lines up exactly with the card rows.
+                let inset = crate::ui_polish::SPACE_SM + 1.0;
+                let width = (ui.available_width() - inset * 2.0).max(24.0);
+                let mut all_action = None;
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(inset);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(width);
+                            all_action =
+                                self.row(ui, game, root, "all", "All Import Data", &failures, true);
+                        },
+                    );
+                });
+                if let Some(a) = all_action {
                     action = Some(a);
                 }
                 // Map, full width and expanded: Objects, Overlays,
@@ -1531,6 +1600,105 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn group_header_row_click_excludes_checkbox() {
+        let ctx = egui::Context::default();
+        let click = |pos: egui::Pos2| {
+            let mut clicked = false;
+            let mut checked = false;
+            for events in [
+                vec![egui::Event::PointerMoved(pos)],
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                }],
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                }],
+            ] {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(800.0, 200.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let info = RowInfo::new("Imported", "~1min".into(), "~1MB".into());
+                            let mut checkbox_rect = egui::Rect::NOTHING;
+                            let header = columns_row(
+                                ui,
+                                &info,
+                                0.0,
+                                |ui, width| {
+                                    ui.horizontal_top(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 0.0;
+                                        triangle_toggle(ui, true);
+                                        let response = crate::ui_polish::checkbox_row_compact(
+                                            ui,
+                                            &mut checked,
+                                            "Crafting",
+                                        );
+                                        checkbox_rect = response.rect;
+                                        let _ = width;
+                                    });
+                                },
+                                |_| {},
+                            );
+                            if header_row_clicked(ui, header.rect, &[checkbox_rect]) {
+                                clicked = true;
+                            }
+                        });
+                    },
+                );
+            }
+            (clicked, checked)
+        };
+        // Status column area: whole row toggles, checkbox untouched.
+        assert_eq!(click(egui::pos2(700.0, 17.0)), (true, false));
+        // Checkbox itself: only the checkbox toggles.
+        assert_eq!(click(egui::pos2(35.0, 17.0)), (false, true));
+    }
+    #[test]
+    fn imported_rows_show_rough_reimport_estimate_not_unknown() {
+        let info = RowInfo::from_state(
+            Some(SectionState::new(SectionStatus::Imported, 1024)),
+            (0.0, 0.0, true),
+            false,
+        );
+        assert_eq!(info.time, "~1min");
+        assert!(!info.size.contains("Unknown"));
+        let ctx = egui::Context::default();
+        let mut widths = Vec::new();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 200.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    for info in [
+                        RowInfo::new("Imported", "~1min".into(), "4.1 GB".into()),
+                        RowInfo::new("Failed Import", "~10-20min".into(), "~3.5-4.7GB".into()),
+                    ] {
+                        widths.push(row_widths(ui, &info, 1000.0, 200.0));
+                    }
+                });
+            },
+        );
+        assert_eq!(widths[0], widths[1]);
+    }
     #[test]
     fn snapshot_counts_modular_artifacts_without_views() {
         let root =

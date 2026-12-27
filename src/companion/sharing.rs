@@ -1,8 +1,6 @@
 use super::*;
 use crate::ui_polish::HoverTextOnce as _;
 use std::io::Read;
-/// Base-layout diagram room fill (diagram categorical, muted teal).
-const DIAGRAM_ROOM_FILL: Color32 = Color32::from_rgb(38, 99, 114);
 impl Dashboard {
     pub(super) fn begin_model_picker(&mut self, ctx: &egui::Context, name: String, plan: Value) {
         if self.picker.is_some() {
@@ -77,9 +75,11 @@ impl Dashboard {
         &mut self,
         ui: &mut egui::Ui,
         ctx: &egui::Context,
+        root: &Path,
         input: Option<ShareInput>,
         action: &mut Option<Action>,
     ) {
+        self.load_floorplan_catalog(root);
         crate::ui_polish::central_scroll(ui, "base-sharing-page", |ui| {
             let pieces = input
                 .as_ref()
@@ -202,7 +202,22 @@ impl Dashboard {
                             ("Interior pieces", count("attachments")),
                         ],
                     );
-                    base_diagram(ui, base);
+                    let floorplan_key = format!(
+                        "{}:{}:{}",
+                        plan.name,
+                        count("placements"),
+                        count("attachments")
+                    );
+                    if self.shared_floorplan_key != floorplan_key {
+                        self.shared_floorplan_key = floorplan_key;
+                        self.shared_floorplan = Default::default();
+                    }
+                    base_floorplan(
+                        ui,
+                        &self.floorplan_catalog,
+                        base,
+                        &mut self.shared_floorplan,
+                    );
                     // Mode switch, not a checkbox; replacing is
                     // destructive and confirms like the other
                     // Replace current plan paths.
@@ -302,62 +317,20 @@ fn write_share(path: &Path, plan: &SharedPlan) -> Result<(), String> {
         .map_err(|e| format!("Cannot export this plan: {e}"))
 }
 
-pub(super) fn base_diagram(ui: &mut egui::Ui, plan: &Value) {
-    let Some(pieces) = plan["placements"].as_array().filter(|v| !v.is_empty()) else {
-        return;
-    };
-    let points = pieces
-        .iter()
-        .filter_map(|p| {
-            let v = p["position"].as_array()?;
-            Some((
-                v.first()?.as_f64()? as f32,
-                v.get(2)?.as_f64()? as f32,
-                label(p, "tech"),
-            ))
-        })
-        .collect::<Vec<_>>();
-    if points.is_empty() {
+pub(super) fn base_floorplan(
+    ui: &mut egui::Ui,
+    catalog: &[crate::base_planner_rules::Piece],
+    plan: &Value,
+    state: &mut crate::base_floorplan::FloorplanState,
+) {
+    let placements: Vec<crate::base_planner_rules::Placement> =
+        serde_json::from_value(plan["placements"].clone()).unwrap_or_default();
+    if placements.is_empty() {
         return;
     }
-    let minx = points.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
-    let maxx = points.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
-    let minz = points.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
-    let maxz = points.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
-    let (rect, _) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 180.), egui::Sense::hover());
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(
-        rect,
-        crate::ui_polish::CARD_RADIUS,
-        crate::ui_polish::TEXT_EDIT_FILL(),
-    );
-    let scale = ((rect.width() - 30.) / (maxx - minx + 15.))
-        .min((rect.height() - 30.) / (maxz - minz + 15.));
-    let center = [(minx + maxx) / 2., (minz + maxz) / 2.];
-    for (x, z, tech) in points.iter().take(5000) {
-        let p = rect.center() + egui::vec2((x - center[0]) * scale, -(z - center[1]) * scale);
-        let r = (scale * 2.).clamp(2., 12.);
-        if tech.contains("Room") || tech.contains("Moonpool") {
-            painter.circle_filled(p, r, DIAGRAM_ROOM_FILL);
-            painter.circle_stroke(p, r, Stroke::new(1_f32, ACCENT()));
-        } else {
-            painter.rect_filled(
-                egui::Rect::from_center_size(p, egui::vec2(r * 1.5, r * 1.5)),
-                2.,
-                ACCENT(),
-            );
-        }
-    }
-    crate::ui_polish::painted_label(
-        &painter,
-        rect.left_bottom() + egui::vec2(8., -8.),
-        egui::Align2::LEFT_BOTTOM,
-        "Layout preview – top down",
-        crate::ui_polish::diagram_font(ui, 0.61),
-        MUTED(),
-        (rect.width() - 16.).max(1.),
-    );
+    let attachments: Vec<crate::base_planner_rules::Attachment> =
+        serde_json::from_value(plan["attachments"].clone()).unwrap_or_default();
+    crate::base_floorplan::show(ui, catalog, &placements, &attachments, state, 220.0, false);
 }
 #[cfg(test)]
 mod tests {

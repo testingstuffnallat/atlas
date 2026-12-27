@@ -299,19 +299,34 @@ impl View {
             });
         });
     }
-    pub fn interact(
+    pub fn interact_excluding(
         &mut self,
         ui: &mut egui::Ui,
         instances: &[Instance],
         height: f32,
+        excluded: Option<egui::Rect>,
     ) -> Interaction {
         let response = ui.allocate_rect(visible_viewport(ui), egui::Sense::click_and_drag());
         let rect = response.rect;
-        if response.clicked() || response.drag_started() {
+        // A floating control over the viewport owns its rectangle:
+        // dragging its slider must not orbit, zoom, place or remove.
+        let excluded_pointer = excluded.is_some_and(|excluded| {
+            ui.input(|i| {
+                i.pointer
+                    .hover_pos()
+                    .is_some_and(|pos| excluded.contains(pos))
+                    || i.pointer
+                        .press_origin()
+                        .is_some_and(|pos| excluded.contains(pos))
+            })
+        });
+        if !excluded_pointer && (response.clicked() || response.drag_started()) {
             response.request_focus();
         }
         let delta = ui.input(|i| i.pointer.delta());
-        if !self.camera.first_person
+        if excluded_pointer {
+            // Floating control owns this pointer.
+        } else if !self.camera.first_person
             && (response.dragged_by(egui::PointerButton::Secondary)
                 || response.dragged_by(egui::PointerButton::Middle)
                 || response.dragged() && ui.input(|i| i.modifiers.shift))
@@ -320,7 +335,7 @@ impl View {
         } else if response.dragged_by(egui::PointerButton::Primary) {
             self.camera.orbit(delta);
         }
-        if response.hovered() {
+        if response.hovered() && !excluded_pointer {
             let scroll = ui.input_mut(|i| {
                 let y = i.smooth_scroll_delta.y;
                 i.smooth_scroll_delta = egui::Vec2::ZERO;
@@ -356,8 +371,9 @@ impl View {
         let matrix = self
             .camera
             .matrix(rect.width().max(1.) / rect.height().max(1.));
-        let ray = response
-            .hover_pos()
+        let ray = (!excluded_pointer)
+            .then(|| response.hover_pos())
+            .flatten()
             .filter(|_| rect.is_positive())
             .and_then(|p| {
                 let ndc = [
@@ -420,9 +436,9 @@ impl View {
             hit,
             surface,
             ray: ray.map(|(start, end)| (start, unit(sub(end, start)))),
-            place: response.clicked_by(egui::PointerButton::Primary),
-            remove: response.clicked_by(egui::PointerButton::Secondary),
-            inspect: response.double_clicked(),
+            place: !excluded_pointer && response.clicked_by(egui::PointerButton::Primary),
+            remove: !excluded_pointer && response.clicked_by(egui::PointerButton::Secondary),
+            inspect: !excluded_pointer && response.double_clicked(),
             rotate: !editing_text && ui.input(|i| i.key_pressed(egui::Key::R)),
         }
     }

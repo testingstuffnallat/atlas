@@ -349,13 +349,12 @@ fn mapping_enabled(option: &OptionRecord) -> bool {
 }
 
 /// Status, Time and Size for one artifact. Actual size when
-/// present, estimate otherwise; palette and mapping alone are
-/// unknown, grid time is unknown.
+/// present, rough estimate otherwise.
 pub fn artifact_info(
     game: crate::game_profile::Game,
     artifact: &ArtifactRef,
     statuses: Option<&Statuses>,
-    mesh_depth_resolution: usize,
+    _mesh_depth_resolution: usize,
 ) -> crate::data_manager::RowInfo {
     let status = statuses.and_then(|statuses| statuses.get(artifact));
     let state = status.and_then(|status| {
@@ -378,21 +377,13 @@ pub fn artifact_info(
             None
         }
     });
-    let _ = mesh_depth_resolution;
     let estimate = crate::estimates::aggregate_for(
         game,
         &[],
         &[artifact_selection(artifact)],
         &Default::default(),
     );
-    let mut info = crate::data_manager::RowInfo::from_state(state, estimate, false);
-    if estimate.1 == 0.0 {
-        info.time = "Unknown".into();
-    }
-    if state.is_none_or(|state| state.bytes == 0) && estimate.0 == 0.0 {
-        info.size = "Unknown".into();
-    }
-    info
+    crate::data_manager::RowInfo::from_state(state, estimate, false)
 }
 
 /// Aggregate Status, Time and Size over artifacts: Failed if any
@@ -403,12 +394,12 @@ pub fn artifacts_info(
     game: crate::game_profile::Game,
     artifacts: &[ArtifactRef],
     statuses: Option<&Statuses>,
-    mesh_depth_resolution: usize,
+    _mesh_depth_resolution: usize,
 ) -> crate::data_manager::RowInfo {
     let mut bytes = 0u64;
     let mut estimate_bytes = 0.0;
     let mut estimate_seconds = 0.0_f64;
-    let mut unknown = false;
+    let unknown = false;
     let mut present = 0usize;
     let mut ready = 0usize;
     let mut failed = false;
@@ -423,10 +414,6 @@ pub fn artifacts_info(
             if status.ready {
                 ready += 1;
             }
-        }
-        let info = artifact_info(game, artifact, None, mesh_depth_resolution);
-        if info.time == "Unknown" || info.size == "Unknown" {
-            unknown = true;
         }
         let (part_bytes, part_seconds, _) = crate::estimates::aggregate_for(
             game,
@@ -455,18 +442,11 @@ pub fn artifacts_info(
             bytes,
         ))
     };
-    let mut info = crate::data_manager::RowInfo::from_state(
+    crate::data_manager::RowInfo::from_state(
         state,
         (estimate_bytes, estimate_seconds, unknown),
         false,
-    );
-    if estimate_seconds == 0.0 {
-        info.time = "Unknown".into();
-    }
-    if bytes == 0 && estimate_bytes == 0.0 {
-        info.size = "Unknown".into();
-    }
-    info
+    )
 }
 
 /// Column widths for the table. Narrow widths compress every
@@ -574,11 +554,10 @@ fn cell_info(ui: &mut egui::Ui, info: &crate::data_manager::RowInfo) {
     let gap = crate::ui_polish::SPACE_SM;
     let content =
         |value: &str| crate::ui_polish::text_width(ui, value) + crate::ui_polish::SPACE_XS;
-    // Size from the actual values so sub-metre cells keep
-    // "Not Imported" on one line at normal desktop width.
-    let mut status_width = content(&info.status);
-    let mut time_width = content(&info.time);
-    let mut size_width = content(&info.size);
+    // Same exact columns in every terrain cell.
+    let mut status_width = content("Failed Import");
+    let mut time_width = content("~10-20min");
+    let mut size_width = content("~3.5-4.7GB");
     let needed = status_width + time_width + size_width + gap * 3.0;
     if needed > available && needed > 0.0 {
         let scale = (available / needed).clamp(0.35, 1.0);
@@ -740,30 +719,41 @@ fn action_buttons(
     } else {
         "Import"
     };
-    let import = ui.add_enabled(!busy, egui::Button::new(import_label).small());
-    if busy {
-        import.disabled_hover_text_once("Wait for the current import to finish.");
-    } else if import.clicked() {
-        action = Some(if generate {
-            "generate"
-        } else if ready {
-            "reimport"
-        } else {
-            "import"
-        });
-    }
-    // No Delete button when nothing is imported.
-    if present {
-        let delete = ui.add_enabled(
+    let row_height = crate::ui_polish::row_height(ui);
+    let import_width = crate::ui_polish::button_width(ui, "Regenerate");
+    let delete_width = crate::ui_polish::button_width(ui, "Delete…");
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = crate::ui_polish::SPACE_SM;
+        let import = ui.add_enabled(
             !busy,
-            crate::ui_polish::danger_small_button("Delete\u{2026}"),
+            egui::Button::new(import_label).min_size(egui::vec2(import_width, row_height)),
         );
         if busy {
-            delete.disabled_hover_text_once("Wait for the current import to finish.");
-        } else if delete.clicked() {
-            action = Some("delete");
+            import.disabled_hover_text_once("Wait for the current import to finish.");
+        } else if import.clicked() {
+            action = Some(if generate {
+                "generate"
+            } else if ready {
+                "reimport"
+            } else {
+                "import"
+            });
         }
-    }
+        if present {
+            let delete = ui.add_enabled(
+                !busy,
+                crate::ui_polish::danger_button("Delete…")
+                    .min_size(egui::vec2(delete_width, row_height)),
+            );
+            if busy {
+                delete.disabled_hover_text_once("Wait for the current import to finish.");
+            } else if delete.clicked() {
+                action = Some("delete");
+            }
+        } else {
+            ui.allocate_exact_size(egui::vec2(delete_width, row_height), egui::Sense::hover());
+        }
+    });
     action
 }
 
@@ -787,7 +777,7 @@ fn panel_detail_row(
     );
     let label_width = (crate::ui_polish::text_width(ui, label) + crate::ui_polish::SPACE_SM)
         .min(ui.available_width().max(24.0));
-    let one_line = ui.available_width() >= 520.0;
+    let one_line = ui.available_width() >= 760.0;
     let mut buttons = |ui: &mut egui::Ui| {
         if let Some(action) = action_buttons(ui, busy, ready, present, false)
             && request.is_none()

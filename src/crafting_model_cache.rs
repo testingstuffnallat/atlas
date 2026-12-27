@@ -8,6 +8,7 @@ pub(crate) struct Calculation {
     pub(crate) nodes: Vec<Node>,
     pub(crate) levels: BTreeMap<usize, BTreeMap<String, u64>>,
     pub(crate) spare_items: u64,
+    pub(crate) spare_breakdown: BTreeMap<String, u64>,
 }
 #[derive(Default)]
 pub(crate) struct CalculationCache {
@@ -27,7 +28,7 @@ impl CalculationCache {
             selected != &plan.selected || *revision != stock_revision || *used != use_stock
         }) {
             let result = catalog
-                .with_inventory_and_spare_items(
+                .with_inventory_and_spare_breakdown(
                     plan,
                     if use_stock {
                         stock
@@ -35,12 +36,14 @@ impl CalculationCache {
                         const { &BTreeMap::new() }
                     },
                 )
-                .map(|(nodes, spare_items)| {
+                .map(|(nodes, spare_breakdown)| {
                     let levels = catalog.remaining_levels(&nodes);
+                    let spare_items = spare_breakdown.values().sum();
                     Arc::new(Calculation {
                         nodes,
                         levels,
                         spare_items,
+                        spare_breakdown,
                     })
                 });
             self.key = Some((plan.selected.clone(), stock_revision, use_stock));
@@ -79,4 +82,59 @@ impl ChecklistCache {
             self.gathered = gathered.clone();
         }
     }
+}
+
+/// Collapsible spare-items list shared by Crafting (Hierarchy and
+/// Materials by Step) and Base Planner materials: grey heading,
+/// normal collapsing arrow, whole heading row toggles, plain grey
+/// rows with no icons, badges or selection. Duplicates combined,
+/// alphabetical by the displayed (Prefer IDs aware) name. A zero
+/// total still shows the heading, with no rows.
+pub(crate) fn spare_items_ui(
+    ui: &mut eframe::egui::Ui,
+    catalog: &Catalog,
+    calculation: &Calculation,
+    id_salt: &str,
+) -> bool {
+    use eframe::egui;
+    let mut rows: BTreeMap<String, u64> = BTreeMap::new();
+    for (id, count) in &calculation.spare_breakdown {
+        if *count == 0 {
+            continue;
+        }
+        let name = catalog.items.get(id).map_or_else(
+            || crate::identifiers::id_label(id, id),
+            |item| {
+                if item.tech_type.trim().is_empty() {
+                    crate::identifiers::id_label(&item.name, &item.id)
+                } else {
+                    crate::identifiers::tech_label(&item.name, &item.tech_type)
+                }
+            },
+        );
+        *rows.entry(name).or_default() += count;
+    }
+    let mut sorted: Vec<(String, u64)> = rows.into_iter().collect();
+    sorted.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    crate::ui_polish::collapsing_header_plain_rich(
+        ui,
+        &format!(
+            "{} Spare Items",
+            crate::format::grouped(calculation.spare_items)
+        ),
+        crate::ui_polish::MUTED(),
+    )
+    .id_salt(id_salt)
+    .show(ui, |ui| {
+        for (name, count) in &sorted {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!("{}x {}", crate::format::grouped(*count), name))
+                        .color(crate::ui_polish::MUTED()),
+                )
+                .selectable(false),
+            );
+        }
+    });
+    crate::ui_polish::collapsing_is_open(ui, id_salt, false)
 }

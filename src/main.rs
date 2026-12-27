@@ -11,6 +11,7 @@
 
 mod audio;
 mod aurora;
+mod base_floorplan;
 mod base_planner;
 mod base_planner_collision;
 mod base_planner_energy;

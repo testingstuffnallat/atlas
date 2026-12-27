@@ -1961,12 +1961,20 @@ impl Atlas {
                 } else {
                     format!("{counter}\n{}", status_lines.join("\n"))
                 };
-                let (fit_clicked, export_clicked) = crate::ui_polish::map_bottom_bar(
-                    ui,
-                    &counter,
-                    &counter_hover,
-                    terrain_view.is_some(),
-                );
+                let (fit_clicked, test_area_clicked, export_clicked) =
+                    crate::ui_polish::map_bottom_bar(
+                        ui,
+                        &counter,
+                        &counter_hover,
+                        terrain_view.is_some(),
+                        self.test_area.show_button,
+                    );
+                if test_area_clicked {
+                    // Centre and zoom only: layer, overlays and
+                    // every other map setting stay as they are.
+                    self.center = [self.test_area.centre_x, self.test_area.centre_z];
+                    self.zoom = self.test_area.zoom_for_world(self.meta.world_size);
+                }
                 if fit_clicked {
                     self.center = [0.0, 0.0];
                     self.zoom = 1.0;

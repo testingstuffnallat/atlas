@@ -452,6 +452,9 @@ pub(crate) struct DistributionApp {
     /// Show the map Temperature section. Off by default; hiding it
     /// also forces the temperature overlay off.
     pub(crate) show_temperature: bool,
+    /// Hide the floating game switcher on every screen. Off by
+    /// default; global appearance preference.
+    pub(crate) hide_game_switcher: bool,
     /// Preferences exactly as loaded, so saving can preserve keys this
     /// build does not know about instead of dropping them.
     pub(crate) preferences: serde_json::Value,
@@ -815,6 +818,12 @@ impl DistributionApp {
             .and_then(|v| v.as_bool())
             .or_else(|| preferences["theme_dark"].as_bool())
             .unwrap_or(true);
+        let hide_game_switcher = appearance
+            .get("hide_game_switcher")
+            .and_then(|v| v.as_bool())
+            .or_else(|| preferences["hide_game_switcher"].as_bool())
+            .unwrap_or(false);
+        game_profile::set_switcher_hidden(hide_game_switcher);
         let wrap_list_entries = preferences["wrap_list_entries"]
             .as_bool()
             .unwrap_or(crate::ui_polish::DEFAULT_LIST_ENTRY_WRAP);
@@ -984,6 +993,7 @@ impl DistributionApp {
             wrap_list_entries,
             list_entry_scale,
             show_temperature: preferences["show_temperature"].as_bool().unwrap_or(false),
+            hide_game_switcher,
             display: serde_json::from_value(preferences["display"].clone()).unwrap_or_default(),
             preferences,
             unfinished,
@@ -1060,7 +1070,7 @@ impl DistributionApp {
         }));
     }
     pub(crate) fn save_preferences(&self) {
-        let mut known = serde_json::json!({"text_size":self.text_size,"theme":self.theme_name.key(),"theme_dark":self.theme_dark,"marker_scale":self.marker_scale,"wrap_list_entries":self.wrap_list_entries,"list_entry_scale":self.list_entry_scale,"show_temperature":self.show_temperature,"display":self.display,"unfinished":self.unfinished});
+        let mut known = serde_json::json!({"text_size":self.text_size,"theme":self.theme_name.key(),"theme_dark":self.theme_dark,"marker_scale":self.marker_scale,"wrap_list_entries":self.wrap_list_entries,"list_entry_scale":self.list_entry_scale,"show_temperature":self.show_temperature,"hide_game_switcher":self.hide_game_switcher,"display":self.display,"unfinished":self.unfinished});
         if let Some(selection) = terrain_selection_preferences(
             &(
                 self.selected_terrain_grids.clone(),
@@ -1095,7 +1105,7 @@ impl DistributionApp {
         }
         persistence::save(
             &setup::app_dir().join("appearance.json"),
-            &serde_json::json!({"theme": self.theme_name.key(), "theme_dark": self.theme_dark}),
+            &serde_json::json!({"theme": self.theme_name.key(), "theme_dark": self.theme_dark, "hide_game_switcher": self.hide_game_switcher}),
         );
     }
     // Refresh independent tabs after import; an already loaded map may require a restart.
@@ -1942,6 +1952,13 @@ impl DistributionApp {
                         {
                             atlas.planning.disable_temperature();
                         }
+                        if ui
+                            .checkbox(&mut self.hide_game_switcher, "Hide Game Switcher")
+                            .changed()
+                        {
+                            game_profile::set_switcher_hidden(self.hide_game_switcher);
+                            self.save_preferences();
+                        }
                         crate::ui_polish::slider(
                             ui,
                             egui::Slider::new(&mut self.marker_scale, 0.5..=3.0)
@@ -2153,6 +2170,12 @@ impl DistributionApp {
                             .checkbox(&mut self.debug.prefer_ids, "Prefer IDs")
                             .hover_text_once("Use TechType or internal IDs and names instead of titles in list items and entries where available. Numeric IDs are shown in [brackets].")
                             .changed();
+                        changed |= ui
+                            .checkbox(
+                                &mut self.debug.test_area.show_button,
+                                "Show Test Area Button",
+                            )
+                            .changed();
                         if ui
                             .checkbox(
                                 &mut self.debug.show_only_unused_enabled,
@@ -2260,6 +2283,47 @@ impl DistributionApp {
                                     .changed();
                             }
                         });
+                        crate::ui_polish::button_group(ui, |ui| {
+                            crate::ui_polish::field_label(ui, "Centre X");
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(
+                                        &mut self.debug.test_area.centre_x,
+                                    )
+                                    .range(-10_000.0..=10_000.0)
+                                    .speed(1.0)
+                                    .max_decimals(1),
+                                )
+                                .changed();
+                            crate::ui_polish::field_label(ui, "Centre Z");
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(
+                                        &mut self.debug.test_area.centre_z,
+                                    )
+                                    .range(-10_000.0..=10_000.0)
+                                    .speed(1.0)
+                                    .max_decimals(1),
+                                )
+                                .changed();
+                            crate::ui_polish::field_label(ui, "Radius");
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut self.debug.test_area.radius)
+                                        .range(15.0..=5_000.0)
+                                        .speed(1.0)
+                                        .max_decimals(1)
+                                        .suffix(" m"),
+                                )
+                                .changed();
+                            if ui.button("Reset Test Area").clicked() {
+                                self.debug.test_area.reset_values();
+                                changed = true;
+                            }
+                        });
+                        if changed {
+                            self.debug.test_area.sanitise();
+                        }
                         crate::ui_polish::button_group(ui, |ui| {
                             crate::ui_polish::field_label(ui, "Web Map")
                                 .hover_text_once("Serve the 2D map in your browser from the imported map data, on this computer only. No terrain textures, object models or save data.");
@@ -2875,6 +2939,7 @@ impl eframe::App for DistributionApp {
         self.display.prefer_ids = self.debug.prefer_ids;
         if let Some(atlas) = &mut self.atlas {
             atlas.map_render_debug = self.debug.map_render;
+            atlas.test_area = self.debug.test_area;
             self.display.apply(&mut atlas.names);
             atlas.set_save(self.saves.snapshot_for_active());
             atlas.update_floating_island_bounds();

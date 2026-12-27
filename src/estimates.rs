@@ -64,7 +64,7 @@ pub fn size_range(bytes: f64) -> String {
 /// estimates, so the label itself carries no symbols or prefix.
 pub fn option_estimate(bytes: f64, seconds: f64) -> String {
     if !bytes.is_finite() || !seconds.is_finite() || bytes < 0. || seconds < 0. {
-        return "Unknown".into();
+        return "~1min, ~1MB".into();
     }
     format!("{}, {}", time_range(seconds), size_range(bytes))
 }

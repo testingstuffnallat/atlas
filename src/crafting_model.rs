@@ -232,6 +232,22 @@ impl Catalog {
         plan: &Plan,
         stock: &BTreeMap<String, u64>,
     ) -> Result<(Vec<Node>, u64), String> {
+        let (nodes, spares) = self.with_inventory_and_spare_breakdown(plan, stock)?;
+        let spare_items = spares
+            .values()
+            .try_fold(0u64, |total, count| total.checked_add(*count))
+            .ok_or("Quantity overflow")?;
+        Ok((nodes, spare_items))
+    }
+
+    /// As [`Catalog::with_inventory_and_spare_items`], with the
+    /// net spare count per item. Duplicates are already combined
+    /// by item id; zero entries are omitted.
+    pub fn with_inventory_and_spare_breakdown(
+        &self,
+        plan: &Plan,
+        stock: &BTreeMap<String, u64>,
+    ) -> Result<(Vec<Node>, BTreeMap<String, u64>), String> {
         fn walk(
             catalog: &Catalog,
             id: &str,
@@ -328,11 +344,8 @@ impl Catalog {
                 result.push(node)
             }
         }
-        let spare_items = spare_stock
-            .values()
-            .try_fold(0u64, |total, count| total.checked_add(*count))
-            .ok_or("Quantity overflow")?;
-        Ok((result, spare_items))
+        spare_stock.retain(|_, count| *count > 0);
+        Ok((result, spare_stock))
     }
     /// Reference implementation for tests; production uses inventory-aware levels.
     #[cfg(test)]
@@ -511,6 +524,11 @@ mod tests {
         // part consumes 5 (3 spare plus 2 newly crafted, leaving 2),
         // so 2 spare items remain in total.
         assert_eq!(spare_items, 2);
+        let (_, breakdown) = c
+            .with_inventory_and_spare_breakdown(&p, &BTreeMap::new())
+            .unwrap();
+        assert_eq!(breakdown.values().sum::<u64>(), 2);
+        assert!(breakdown.values().all(|count| *count > 0));
         for field in [r#""linked_item_ids":["ore"]"#, r#""linked_items":["Ore"]"#] {
             let json = format!(
                 r#"[{{"id":"a","name":"A","category":"x","ingredients":[{{"item":"raw","quantity":1}}],{field}}},{{"id":"ore","name":"Ore","category":"x"}},{{"id":"raw","name":"Raw","category":"x"}}]"#

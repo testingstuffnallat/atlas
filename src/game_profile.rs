@@ -7,7 +7,7 @@ use crate::ui_polish::HoverTextOnce as _;
 use std::path::PathBuf;
 use std::sync::{
     OnceLock,
-    atomic::{AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
 };
 
 pub use atlas_core::{Capabilities, Game};
@@ -71,18 +71,42 @@ pub(crate) mod switcher_geometry {
         pos.max(available.min)
     }
 }
+static SWITCHER_HIDDEN: AtomicBool = AtomicBool::new(false);
+/// Hide/show the floating switcher everywhere (Settings →
+/// Appearance). Layout helpers below read the same flag, so hiding
+/// it also reclaims every reserved clearance/width immediately.
+pub fn set_switcher_hidden(hidden: bool) {
+    SWITCHER_HIDDEN.store(hidden, Ordering::Release);
+}
+pub fn switcher_hidden() -> bool {
+    SWITCHER_HIDDEN.load(Ordering::Acquire)
+}
+fn clearance_for(hidden: bool) -> f32 {
+    if hidden {
+        0.0
+    } else {
+        switcher_geometry::size().y + switcher_geometry::MARGIN
+    }
+}
+fn width_for(hidden: bool) -> f32 {
+    if hidden {
+        0.0
+    } else {
+        switcher_geometry::size().x + switcher_geometry::MARGIN
+    }
+}
 /// Vertical space the floating switcher occupies at the bottom-right
 /// (pill height + margin); sidebars pad their scroll content by this so
 /// nothing is permanently hidden underneath it.
 pub fn switcher_clearance() -> f32 {
-    switcher_geometry::size().y + switcher_geometry::MARGIN
+    clearance_for(switcher_hidden())
 }
 
 /// Horizontal space the floating switcher occupies at the
 /// bottom-right (pill width + margin); sticky footers reserve it
 /// so their controls are never covered.
 pub fn switcher_width() -> f32 {
-    switcher_geometry::size().x + switcher_geometry::MARGIN
+    width_for(switcher_hidden())
 }
 
 /// Floating bottom-right game switcher: a squircle pill holding two round
@@ -99,6 +123,9 @@ pub fn switch_ui(
 ) -> (Game, [eframe::egui::Rect; 2]) {
     use eframe::egui;
     use switcher_geometry as geo;
+    if switcher_hidden() {
+        return (current, [egui::Rect::NOTHING; 2]);
+    }
     let mut selected_game = current;
     let outer_min = geo::anchor(ctx.available_rect());
     let rects = geo::buttons(outer_min);
@@ -389,6 +416,13 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn hidden_switcher_reclaims_reserved_space() {
+        assert_eq!(clearance_for(true), 0.0);
+        assert_eq!(width_for(true), 0.0);
+        assert!(clearance_for(false) > 0.0);
+        assert!(width_for(false) > clearance_for(false));
     }
     #[test]
     fn switcher_corners_are_nested_flush() {

@@ -1671,8 +1671,13 @@ impl Viewer {
                         )
                     },
                 );
-                let (fit_clicked, export_clicked) =
-                    crate::ui_polish::map_bottom_bar(ui, &counter, &counter, atlas.is_some());
+                let (fit_clicked, _, export_clicked) = crate::ui_polish::map_bottom_bar(
+                    ui,
+                    &counter,
+                    &counter,
+                    atlas.is_some(),
+                    false,
+                );
                 if fit_clicked {
                     fit_map = true;
                 }

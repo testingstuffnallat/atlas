@@ -695,7 +695,7 @@ fn unreadable_saved_base_shows_unavailable_metrics_not_zeroes() {
         |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let ctx = ui.ctx().clone();
-                dashboard.saved_bases_ui(ui, &ctx, Some(&save), &mut action);
+                dashboard.saved_bases_ui(ui, &ctx, Path::new("."), Some(&save), &mut action);
             });
         },
     );

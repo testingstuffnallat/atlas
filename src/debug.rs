@@ -77,6 +77,82 @@ impl<'de> serde::Deserialize<'de> for ExportPreviewDebug {
     }
 }
 
+/// Debug screenshot framing for the 2D Map tab. The button is
+/// hidden until explicitly enabled; centre and radius are in
+/// world metres (X/Z, with Y reserved for elevation).
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct TestArea {
+    pub(crate) show_button: bool,
+    #[serde(default = "default_test_area_centre_x")]
+    pub(crate) centre_x: f32,
+    #[serde(default = "default_test_area_centre_z")]
+    pub(crate) centre_z: f32,
+    #[serde(default = "default_test_area_radius")]
+    pub(crate) radius: f32,
+}
+
+fn default_test_area_centre_x() -> f32 {
+    100.0
+}
+fn default_test_area_centre_z() -> f32 {
+    800.0
+}
+fn default_test_area_radius() -> f32 {
+    500.0
+}
+
+impl Default for TestArea {
+    fn default() -> Self {
+        Self {
+            show_button: false,
+            centre_x: default_test_area_centre_x(),
+            centre_z: default_test_area_centre_z(),
+            radius: default_test_area_radius(),
+        }
+    }
+}
+
+impl TestArea {
+    pub(crate) fn sanitise(&mut self) {
+        if !self.centre_x.is_finite() {
+            self.centre_x = default_test_area_centre_x();
+        }
+        if !self.centre_z.is_finite() {
+            self.centre_z = default_test_area_centre_z();
+        }
+        self.centre_x = self.centre_x.clamp(-10_000.0, 10_000.0);
+        self.centre_z = self.centre_z.clamp(-10_000.0, 10_000.0);
+        if !self.radius.is_finite() || self.radius <= 0.0 {
+            self.radius = default_test_area_radius();
+        }
+        self.radius = self.radius.clamp(15.0, 5_000.0);
+    }
+
+    /// Restore centre/radius defaults without hiding the button.
+    pub(crate) fn reset_values(&mut self) {
+        let show_button = self.show_button;
+        *self = Self {
+            show_button,
+            ..Self::default()
+        };
+    }
+
+    /// Map zoom that fits this area's diameter inside the smaller
+    /// viewport dimension. The 2D map's base scale already uses
+    /// that smaller dimension, so viewport size cancels out:
+    /// zoom = world_size / diameter. The result stays inside the
+    /// map's existing zoom limits.
+    pub(crate) fn zoom_for_world(self, world_size: f32) -> f32 {
+        let mut area = self;
+        area.sanitise();
+        if !world_size.is_finite() || world_size <= 0.0 {
+            return 1.0;
+        }
+        (world_size / (area.radius * 2.0)).clamp(0.4, 150.0)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(crate) struct Options {
@@ -108,6 +184,8 @@ pub(crate) struct Options {
     /// writing to the same file. `None` is the app-folder default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) runtime_log_path: Option<PathBuf>,
+    /// Optional Test Area button and framing for the Map tab.
+    pub(crate) test_area: TestArea,
     /// Detailed depth-map shading, shared with the web map.
     pub(crate) depth: crate::maps::DepthParams,
 }
@@ -118,7 +196,9 @@ pub(crate) fn options_path(app_dir: &Path) -> PathBuf {
 
 impl Options {
     pub(crate) fn load(app_dir: &Path) -> Self {
-        crate::persistence::load_state(&options_path(app_dir), Self::default())
+        let mut options = crate::persistence::load_state(&options_path(app_dir), Self::default());
+        options.test_area.sanitise();
+        options
     }
     pub(crate) fn save(&self, app_dir: &Path) {
         crate::persistence::save(&options_path(app_dir), self);
@@ -151,6 +231,8 @@ mod tests {
         assert!(!options.show_only_unused_enabled);
         assert!(!options.prefer_ids);
         assert!(!options.runtime_log);
+        assert_eq!(options.test_area, TestArea::default());
+        assert!(!options.test_area.show_button);
         assert_eq!(options.depth, crate::maps::DepthParams::default());
         assert_eq!(
             options.depth.preset(),
@@ -166,6 +248,13 @@ mod tests {
         assert_eq!(partial.map_render, MapRenderDebug::Off);
         assert!(!partial.encyclopedia_curve_previews);
         assert!(!partial.show_only_unused_enabled);
+        assert_eq!(partial.test_area, TestArea::default());
+        let partial_area: Options =
+            serde_json::from_str(r#"{"test_area":{"show_button":true,"radius":250}}"#).unwrap();
+        assert!(partial_area.test_area.show_button);
+        assert_eq!(partial_area.test_area.centre_x, 100.0);
+        assert_eq!(partial_area.test_area.centre_z, 800.0);
+        assert_eq!(partial_area.test_area.radius, 250.0);
         // No saved depth settings means the application default.
         assert_eq!(
             partial.depth.preset(),
@@ -211,6 +300,31 @@ mod tests {
         let saved = serde_json::to_string(&full).unwrap();
         assert!(!saved.contains("show_setup_screen"));
         assert_eq!(serde_json::from_str::<Options>(&saved).unwrap(), full);
+    }
+
+    #[test]
+    fn test_area_defaults_sanitise_reset_and_zoom() {
+        let mut area = TestArea {
+            show_button: true,
+            centre_x: f32::NAN,
+            centre_z: 20_000.0,
+            radius: -1.0,
+        };
+        area.sanitise();
+        assert_eq!(area.centre_x, 100.0);
+        assert_eq!(area.centre_z, 10_000.0);
+        assert_eq!(area.radius, 500.0);
+        area.centre_x = -50.0;
+        area.radius = 250.0;
+        area.reset_values();
+        assert!(area.show_button);
+        assert_eq!(area.centre_x, 100.0);
+        assert_eq!(area.centre_z, 800.0);
+        assert_eq!(area.radius, 500.0);
+        // 4096 m world, 1000 m diameter: the diameter occupies
+        // the full smaller viewport dimension.
+        assert!((area.zoom_for_world(4096.0) - 4.096).abs() < 0.0001);
+        assert_eq!(area.zoom_for_world(0.0), 1.0);
     }
 
     #[test]

@@ -1084,8 +1084,8 @@ impl Setup {
     }
 
     /// Status, Time and Size for exact section keys, matching
-    /// Import Data: actual size when present, estimate otherwise,
-    /// unknown honest.
+    /// Import Data: actual size when present, rough estimate
+    /// otherwise.
     fn keys_info(
         &self,
         keys: &[&str],
@@ -1097,17 +1097,9 @@ impl Setup {
             .collect();
         let supported_refs: Vec<&str> = supported.iter().map(String::as_str).collect();
         let state = crate::data_manager::aggregate_state(statuses, &supported_refs);
-        let imported_current: std::collections::BTreeSet<String> = supported
-            .iter()
-            .filter(|key| {
-                statuses.get(*key).is_some_and(|state| {
-                    state.status == crate::data_manager::SectionStatus::Imported
-                })
-            })
-            .cloned()
-            .collect();
+        // Rough reimport time even when already imported.
         let estimate =
-            crate::estimates::aggregate_for(self.profile, &supported, &[], &imported_current);
+            crate::estimates::aggregate_for(self.profile, &supported, &[], &Default::default());
         crate::data_manager::RowInfo::from_state(state, estimate, false)
     }
 
@@ -1186,18 +1178,15 @@ impl Setup {
                 crate::estimates::size_range(estimate_bytes + artifact_estimate_bytes)
             )
         } else {
-            "Unknown".into()
+            "~1MB".into()
         };
         let seconds = estimate_seconds.max(artifact_estimate_seconds);
         let time = if seconds > 0.0 {
             let range = crate::estimates::time_range(seconds);
-            if unknown || artifact_unknown {
-                format!("~{range}, Some Unknown")
-            } else {
-                format!("~{range}")
-            }
+            let _ = (unknown, artifact_unknown);
+            format!("~{range}")
         } else {
-            "Unknown".into()
+            "~1min".into()
         };
         crate::data_manager::RowInfo::new(status, time, size)
     }
@@ -1273,8 +1262,9 @@ impl Setup {
         let mut open = self.group_open(key, default_open);
         let mut checkbox_value = group_checkbox.unwrap_or(false);
         let mut checkbox_changed = false;
+        let mut checkbox_rect = None;
         let mut toggle = false;
-        crate::data_manager::columns_row(
+        let header = crate::data_manager::columns_row(
             ui,
             info,
             0.0,
@@ -1289,12 +1279,13 @@ impl Setup {
                         |ui| {
                             ui.set_width(title_width);
                             if group_checkbox.is_some() {
-                                checkbox_changed = crate::ui_polish::checkbox_row_compact(
+                                let response = crate::ui_polish::checkbox_row_compact(
                                     ui,
                                     &mut checkbox_value,
                                     egui::RichText::new(title).strong(),
-                                )
-                                .changed();
+                                );
+                                checkbox_rect = Some(response.rect);
+                                checkbox_changed = response.changed();
                             } else {
                                 crate::ui_polish::list_label(
                                     ui,
@@ -1309,7 +1300,8 @@ impl Setup {
             },
             |_| {},
         );
-        if toggle {
+        let excluded: Vec<egui::Rect> = checkbox_rect.into_iter().collect();
+        if toggle || crate::data_manager::header_row_clicked(ui, header.rect, &excluded) {
             open = !open;
             self.open_groups.insert(key.to_owned(), open);
         }
@@ -1565,7 +1557,7 @@ impl Setup {
         if changed {
             self.save_selection();
         }
-        ui.weak("Unknown Time And Size per Mesh");
+        ui.weak("~1min, ~1MB per Mesh");
     }
     pub fn start_saved(&mut self, ctx: &egui::Context) -> bool {
         self.start(ctx);
@@ -2588,16 +2580,8 @@ impl Setup {
                     };
                     start_clicked = start.clicked();
                     if !deleting {
-                        let estimate = if bytes == 0. && seconds == 0. && unknown {
-                            "Unknown Time And Size".to_owned()
-                        } else if unknown {
-                            format!(
-                                "{}, Some Estimates Unknown",
-                                crate::estimates::total_estimate(bytes, seconds)
-                            )
-                        } else {
-                            crate::estimates::total_estimate(bytes, seconds)
-                        };
+                        let _ = unknown;
+                        let estimate = crate::estimates::total_estimate(bytes, seconds);
                         ui.weak(estimate);
                     }
                 });
@@ -2962,10 +2946,15 @@ impl Setup {
             .unwrap_or_else(|| "Preparing".into())
     }
 
-    /// Reserved image area on a Basic card: a blank Atlas-styled
-    /// placeholder panel, no illustration and no text.
-    fn basic_placeholder(ui: &mut egui::Ui, height: f32) {
+    /// Reserved image area on a Basic card: exact 16:10 at the
+    /// card's current inner width, blank Atlas-styled placeholder
+    /// panel, no illustration and no text. Future screenshots
+    /// cover-crop into this same rect (see `cover_crop_uv`), so
+    /// they never stretch and the card height never changes when
+    /// an image replaces the placeholder.
+    fn basic_placeholder(ui: &mut egui::Ui) {
         let width = ui.available_width().max(24.0);
+        let height = Self::basic_placeholder_height(width);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
         let painter = ui.painter();
         painter.rect_filled(
@@ -2979,6 +2968,30 @@ impl Setup {
             egui::Stroke::new(1_f32, crate::ui_polish::CARD_STROKE()),
             egui::StrokeKind::Inside,
         );
+    }
+
+    fn basic_placeholder_height(width: f32) -> f32 {
+        width * 10.0 / 16.0
+    }
+
+    /// UV rect that cover-crops an image into a 16:10 frame:
+    /// scale to cover, crop the overflowing axis symmetrically.
+    #[allow(dead_code)]
+    fn cover_crop_uv(image_size: egui::Vec2) -> egui::Rect {
+        let target = 16.0 / 10.0;
+        if image_size.x <= 0.0 || image_size.y <= 0.0 {
+            return egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        }
+        let source = image_size.x / image_size.y;
+        if source > target {
+            let visible = target / source;
+            let inset = (1.0 - visible) / 2.0;
+            egui::Rect::from_min_max(egui::pos2(inset, 0.0), egui::pos2(1.0 - inset, 1.0))
+        } else {
+            let visible = source / target;
+            let inset = (1.0 - visible) / 2.0;
+            egui::Rect::from_min_max(egui::pos2(0.0, inset), egui::pos2(1.0, 1.0 - inset))
+        }
     }
 
     /// Basic Setup: the default first-setup screen. One screen
@@ -3089,16 +3102,8 @@ impl Setup {
                         egui::Button::new(egui::RichText::new(action).strong()),
                     )
                     .clicked();
-                let estimate = if bytes == 0. && seconds == 0. && unknown {
-                    "Unknown Time And Size".to_owned()
-                } else if unknown {
-                    format!(
-                        "{}, Some Estimates Unknown",
-                        crate::estimates::total_estimate(bytes, seconds)
-                    )
-                } else {
-                    crate::estimates::total_estimate(bytes, seconds)
-                };
+                let _ = unknown;
+                let estimate = crate::estimates::total_estimate(bytes, seconds);
                 ui.vertical_centered(|ui| {
                     ui.weak(estimate);
                 });
@@ -3259,7 +3264,7 @@ impl Setup {
                         .corner_radius(crate::ui_polish::CARD_RADIUS)
                         .show(col, |ui| {
                             ui.set_width(ui.available_width());
-                            Self::basic_placeholder(ui, 48.0);
+                            Self::basic_placeholder(ui);
                             ui.horizontal_wrapped(|ui| {
                                 let _ = ui.radio(selected, *label);
                                 if let Some(state) = imported[index] {
@@ -3327,8 +3332,11 @@ impl Setup {
             // horizontal scrollbar.
             for row_start in (0..5).step_by(columns) {
                 let row_end = (row_start + columns).min(5);
-                ui.columns(row_end - row_start, |cols| {
+                ui.columns(columns, |cols| {
                     for (offset, col) in cols.iter_mut().enumerate() {
+                        if row_start + offset >= row_end {
+                            continue;
+                        }
                         let index = row_start + offset;
                         let (label, subtitle) = cards[index];
                         let selected = self.basic_cards[index];
@@ -3346,7 +3354,7 @@ impl Setup {
                             .corner_radius(crate::ui_polish::CARD_RADIUS)
                             .show(col, |ui| {
                                 ui.set_width(ui.available_width());
-                                Self::basic_placeholder(ui, 40.0);
+                                Self::basic_placeholder(ui);
                                 ui.horizontal_wrapped(|ui| {
                                     let mut checked = selected;
                                     ui.checkbox(&mut checked, label);
@@ -3697,6 +3705,23 @@ mod tests {
         assert_eq!(libraries, vec![PathBuf::from(r"D:\SteamLibrary")]);
     }
 
+    #[test]
+    fn basic_placeholders_are_exact_16_10_and_cover_crop() {
+        for width in [160.0, 320.0, 451.0, 800.0] {
+            assert_eq!(Setup::basic_placeholder_height(width), width * 10.0 / 16.0);
+        }
+        let wide = Setup::cover_crop_uv(egui::vec2(1920.0, 1080.0));
+        assert!(wide.min.x > 0.0 && wide.max.x < 1.0);
+        assert_eq!((wide.min.y, wide.max.y), (0.0, 1.0));
+        let tall = Setup::cover_crop_uv(egui::vec2(800.0, 1200.0));
+        assert_eq!((tall.min.x, tall.max.x), (0.0, 1.0));
+        assert!(tall.min.y > 0.0 && tall.max.y < 1.0);
+        let exact = Setup::cover_crop_uv(egui::vec2(1600.0, 1000.0));
+        assert_eq!(
+            exact,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
+        );
+    }
     #[test]
     fn dataset_readiness_states() {
         let root = std::env::temp_dir().join(format!(

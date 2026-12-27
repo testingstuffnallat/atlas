@@ -2489,13 +2489,15 @@ pub fn button_group<R>(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui) ->
 /// the button line height itself so Export Map PNG is never clipped.
 /// One-row map footer shared by desktop 2D and 3D: Fit Map at the
 /// left edge, the placed/slot counter centred in the bar, and
-/// Export Map PNG at the right edge. The side columns reserve the
-/// same width (the wider button), so the counter stays centred in
-/// the whole bar rather than in the leftover space. At narrow
-/// widths the counter truncates first; both button labels stay
-/// whole. The bar is exactly one interactive row high, so the map
-/// keeps every point the old multi-line status reserve wasted.
-/// Returns `(fit_clicked, export_clicked)`.
+/// Export Map PNG at the right edge. The optional debug Test Area
+/// button sits beside Fit Map, underneath the map rather than
+/// over it. The side columns reserve the same width (the wider
+/// side), so the counter stays centred in the whole bar rather
+/// than in the leftover space. At narrow widths the counter
+/// truncates first; button labels stay whole. The bar is exactly
+/// one interactive row high, so the map keeps every point the
+/// old multi-line status reserve wasted.
+/// Returns `(fit_clicked, test_area_clicked, export_clicked)`.
 pub fn map_bottom_bar_height(ui: &egui::Ui) -> f32 {
     let button_line = ui
         .painter()
@@ -2515,7 +2517,8 @@ pub fn map_bottom_bar(
     counter: &str,
     counter_hover: &str,
     export_enabled: bool,
-) -> (bool, bool) {
+    show_test_area: bool,
+) -> (bool, bool, bool) {
     let height = map_bottom_bar_height(ui);
     let width = ui.available_width().max(0.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
@@ -2532,14 +2535,29 @@ pub fn map_bottom_bar(
             + 2.0
     };
     let fit_width = button_width("Fit Map");
+    let test_area_width = if show_test_area {
+        button_width("Test Area")
+    } else {
+        0.0
+    };
     let export_width = button_width("Export Map PNG");
-    let side = fit_width.max(export_width).min(rect.width() / 2.0);
+    let gap = ui.spacing().item_spacing.x;
+    let left_width = fit_width
+        + if show_test_area {
+            gap + test_area_width
+        } else {
+            0.0
+        };
+    let side = left_width.max(export_width).min(rect.width() / 2.0);
     let fit_rect = egui::Rect::from_min_size(rect.min, egui::vec2(fit_width, height));
+    let test_area_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + fit_width + gap, rect.top()),
+        egui::vec2(test_area_width, height),
+    );
     let export_rect = egui::Rect::from_min_size(
         egui::pos2(rect.right() - export_width, rect.top()),
         egui::vec2(export_width, height),
     );
-    let gap = ui.spacing().item_spacing.x;
     let centre_rect = egui::Rect::from_min_max(
         egui::pos2(rect.left() + side + gap, rect.top()),
         egui::pos2(
@@ -2548,6 +2566,10 @@ pub fn map_bottom_bar(
         ),
     );
     let fit_clicked = ui.put(fit_rect, egui::Button::new("Fit Map")).clicked();
+    let test_area_clicked = show_test_area
+        && ui
+            .put(test_area_rect, egui::Button::new("Test Area"))
+            .clicked();
     if centre_rect.width() > 0.0 {
         let label_height = ui.text_style_height(&egui::TextStyle::Small);
         let label_rect = egui::Rect::from_center_size(
@@ -2571,7 +2593,7 @@ pub fn map_bottom_bar(
                 .clicked()
         })
         .inner;
-    (fit_clicked, export_clicked)
+    (fit_clicked, test_area_clicked, export_clicked)
 }
 
 pub fn expand_collapse_all(ui: &mut egui::Ui, open: &mut Option<bool>) {
@@ -4300,6 +4322,17 @@ pub fn collapsing_header_rich(ui: &egui::Ui, title: &str, color: Color32) -> Col
     )
 }
 
+/// `collapsing_header_rich` without strong weight, for plain
+/// grey headings such as Crafting spare items.
+pub fn collapsing_header_plain_rich(
+    ui: &egui::Ui,
+    title: &str,
+    color: Color32,
+) -> CollapsingHeader {
+    let _ = ui;
+    CollapsingHeader::new(RichText::new(title).color(color))
+}
+
 /// Plain collapsing section for navigation groups and settings
 /// categories whose contents do not need a drag-resizable height.
 /// Same header, open-state handling and separator as
@@ -4944,7 +4977,7 @@ mod tests {
 
     #[test]
     fn map_bottom_bar_is_one_row_with_centred_counter() {
-        for width in [900.0, 460.0] {
+        for (width, show_test_area) in [(900.0, false), (900.0, true), (460.0, true)] {
             let ctx = egui::Context::default();
             crate::apply_atlas_theme(&ctx, 18.0);
             let mut bar_height = 0.0;
@@ -4968,6 +5001,7 @@ mod tests {
                                 "1,234 Placed – 5,678 Slots – 90 Drawn",
                                 "1,234 Placed – 5,678 Slots – 90 Drawn",
                                 true,
+                                show_test_area,
                             );
                             bar_height = ui.cursor().top() - before - ui.spacing().item_spacing.y;
                         });
@@ -4997,6 +5031,17 @@ mod tests {
             let counter = centre("1,234 Placed – 5,678 Slots – 90 Drawn");
             let export = centre("Export Map PNG");
             assert!(fit.x < width * 0.25, "Fit Map not left at {width}: {fit:?}");
+            if show_test_area {
+                let test_area = centre("Test Area");
+                assert!(
+                    test_area.x > fit.x && test_area.x < width / 2.0,
+                    "Test Area not beside Fit Map at {width}: {test_area:?}"
+                );
+                assert!(
+                    (test_area.y - fit.y).abs() < 3.0,
+                    "Test Area not in footer row at {width}: {test_area:?}"
+                );
+            }
             assert!(
                 (counter.x - width / 2.0).abs() < 2.0,
                 "counter not centred at {width}: {counter:?}"
