@@ -30,9 +30,10 @@
 
 use crate::Game;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const DEFAULT_GRID_ID: &str = "full-1m";
 pub const DEFAULT_MESH_ID: &str = "full-1m";
@@ -1640,21 +1641,34 @@ fn status_from(
 /// Verified statuses for every artifact of one game. Mesh Depth
 /// statuses cover every mesh/grid pair that exists on disk, plus
 /// the same-raster pair for each mesh so the UI can offer it.
+#[cfg(test)]
+static STATUS_VERIFICATIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 pub fn statuses_for(game: Game, root: &Path) -> Statuses {
+    #[cfg(test)]
+    STATUS_VERIFICATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let failures = failed_keys(root);
+    // Keep the manifests verification already parsed; mapping and
+    // Mesh Depth cross-checks reuse them instead of re-reading and
+    // re-parsing every artifact.json a second time per refresh.
+    let mut grid_manifests: BTreeMap<String, Option<Manifest>> = BTreeMap::new();
     let grids: Vec<Status> = grid_options(game)
         .iter()
         .map(|option| {
             let artifact = ArtifactRef::grid(&option.id);
             let verified = verify_artifact_dir(&artifact.dir(root), &artifact);
+            grid_manifests.insert(option.id.clone(), verified.manifest.clone());
             status_from(artifact, verified, &failures)
         })
         .collect();
+    let mut mesh_manifests: BTreeMap<String, Option<Manifest>> = BTreeMap::new();
     let meshes: Vec<Status> = mesh_options(game)
         .iter()
         .map(|option| {
             let artifact = ArtifactRef::mesh(&option.id);
             let verified = verify_artifact_dir(&artifact.dir(root), &artifact);
+            mesh_manifests.insert(option.id.clone(), verified.manifest.clone());
             status_from(artifact, verified, &failures)
         })
         .collect();
@@ -1681,24 +1695,6 @@ pub fn statuses_for(game: Game, root: &Path) -> Statuses {
         palette.usable = false;
         palette.detail = Some("Texture Palette Materials Do Not Match".to_owned());
     }
-    let mesh_manifests: BTreeMap<String, Option<Manifest>> = meshes
-        .iter()
-        .map(|status| {
-            (
-                status.artifact.id.clone(),
-                read_manifest(&status.artifact.dir(root)),
-            )
-        })
-        .collect();
-    let grid_manifests: BTreeMap<String, Option<Manifest>> = grids
-        .iter()
-        .map(|status| {
-            (
-                status.artifact.id.clone(),
-                read_manifest(&status.artifact.dir(root)),
-            )
-        })
-        .collect();
     let mut mappings: Vec<Status> = mesh_options(game)
         .iter()
         .map(|option| {
@@ -1886,6 +1882,223 @@ pub fn statuses_for(game: Game, root: &Path) -> Statuses {
         mappings,
         mesh_depth,
     }
+}
+
+// ---- UI status cache ----
+//
+// Full verification parses mesh/mapping indexes and hashes every
+// palette PNG for its fingerprint. That is the right readiness
+// check, but running it synchronously every second made Import
+// Data hitch. The cache below keeps the verified result keyed by
+// game and data root, checks only cheap file metadata (existence,
+// size, modification time) at most four times a second, and
+// re-verifies in the background when that stamp changes: import,
+// delete, migration and Failed Import changes all move a manifest,
+// index or failure-record stamp. The first load for a game/root
+// verifies synchronously so the panel never offers actions from
+// unverified placeholder statuses.
+
+type StatusStamp = Vec<(String, u64, u128, bool)>;
+
+fn stamp_path(stamp: &mut StatusStamp, label: &str, path: &Path) {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            let modified = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            stamp.push((
+                label.to_owned(),
+                metadata.len(),
+                modified,
+                metadata.is_dir(),
+            ));
+        }
+        Err(_) => stamp.push((label.to_owned(), 0, 0, false)),
+    }
+}
+
+fn status_stamp(game: Game, root: &Path) -> StatusStamp {
+    let mut stamp = Vec::new();
+    let state = if root.file_name().is_some_and(|name| name == "data") {
+        root.parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| root.to_path_buf())
+    } else {
+        root.to_path_buf()
+    };
+    stamp_path(
+        &mut stamp,
+        "import-failures",
+        &state.join("import-failures.json"),
+    );
+    let artifacts = artifacts_root(root);
+    stamp_path(&mut stamp, "artifacts", &artifacts);
+    stamp_path(&mut stamp, "migration", &artifacts.join("migration.json"));
+    fn artifact_stamp(stamp: &mut StatusStamp, root: &Path, artifact: &ArtifactRef) {
+        let dir = artifact.dir(root);
+        let prefix = format!("{}:{}", artifact.kind.as_str(), artifact.id);
+        stamp_path(stamp, &prefix, &dir);
+        stamp_path(
+            stamp,
+            &format!("{prefix}/artifact.json"),
+            &dir.join("artifact.json"),
+        );
+        match artifact.kind {
+            ArtifactKind::Grid => stamp_path(
+                stamp,
+                &format!("{prefix}/metadata.json"),
+                &dir.join("metadata.json"),
+            ),
+            ArtifactKind::Mesh => {
+                stamp_path(stamp, &format!("{prefix}/mesh3d"), &dir.join("mesh3d"));
+                stamp_path(
+                    stamp,
+                    &format!("{prefix}/mesh3d/index.json"),
+                    &dir.join("mesh3d/index.json"),
+                );
+                stamp_path(
+                    stamp,
+                    &format!("{prefix}/mesh3d/terrain.bin"),
+                    &dir.join("mesh3d/terrain.bin"),
+                );
+            }
+            ArtifactKind::Palette => stamp_path(
+                stamp,
+                &format!("{prefix}/index.json"),
+                &dir.join("index.json"),
+            ),
+            ArtifactKind::Mapping => {
+                stamp_path(
+                    stamp,
+                    &format!("{prefix}/index.json"),
+                    &dir.join("index.json"),
+                );
+                stamp_path(
+                    stamp,
+                    &format!("{prefix}/material-sampling-index.json"),
+                    &dir.join("material-sampling-index.json"),
+                );
+                stamp_path(stamp, &format!("{prefix}/tiles"), &dir.join("tiles"));
+            }
+            ArtifactKind::MeshDepth => stamp_path(
+                stamp,
+                &format!("{prefix}/manifest.json"),
+                &dir.join("manifest.json"),
+            ),
+        }
+    }
+    for option in grid_options(game) {
+        artifact_stamp(&mut stamp, root, &ArtifactRef::grid(&option.id));
+    }
+    for option in mesh_options(game) {
+        artifact_stamp(&mut stamp, root, &ArtifactRef::mesh(&option.id));
+        artifact_stamp(&mut stamp, root, &ArtifactRef::mapping(&option.id));
+    }
+    artifact_stamp(&mut stamp, root, &ArtifactRef::palette());
+    let depth_root = artifacts.join("mesh-depth");
+    stamp_path(&mut stamp, "mesh-depth", &depth_root);
+    if let Ok(entries) = std::fs::read_dir(&depth_root) {
+        let mut names: Vec<String> = entries
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        for name in names {
+            if let Some((mesh, grid)) = name.split_once("--") {
+                artifact_stamp(&mut stamp, root, &ArtifactRef::mesh_depth(mesh, grid));
+            } else {
+                stamp_path(
+                    &mut stamp,
+                    &format!("mesh-depth/{name}"),
+                    &depth_root.join(&name),
+                );
+            }
+        }
+    }
+    stamp
+}
+
+struct CachedStatuses {
+    stamp: StatusStamp,
+    checked_at: std::time::Instant,
+    statuses: Arc<Statuses>,
+    refreshing: bool,
+}
+
+fn status_cache() -> &'static Mutex<HashMap<(Game, PathBuf), CachedStatuses>> {
+    static CACHE: OnceLock<Mutex<HashMap<(Game, PathBuf), CachedStatuses>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Verified statuses for UI rendering, plus whether a background
+/// re-verification is in flight (callers request a repaint while
+/// it is, so the refreshed statuses appear without interaction).
+/// Authoritative callers that plan imports use `statuses_for`.
+pub fn statuses_cached(game: Game, root: &Path) -> (Statuses, bool) {
+    let key = (game, root.to_path_buf());
+    {
+        let cache = status_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.get(&key)
+            && (entry.refreshing
+                || entry.checked_at.elapsed() < std::time::Duration::from_millis(250))
+        {
+            return ((*entry.statuses).clone(), entry.refreshing);
+        }
+    }
+    let stamp = status_stamp(game, root);
+    let mut cache = status_cache().lock().unwrap_or_else(|e| e.into_inner());
+    match cache.get_mut(&key) {
+        Some(entry) if entry.stamp == stamp => {
+            entry.checked_at = std::time::Instant::now();
+            ((*entry.statuses).clone(), entry.refreshing)
+        }
+        Some(entry) => {
+            if !entry.refreshing {
+                entry.refreshing = true;
+                let root = root.to_path_buf();
+                std::thread::spawn(move || {
+                    let statuses = statuses_for(game, &root);
+                    let stamp = status_stamp(game, &root);
+                    let mut cache = status_cache().lock().unwrap_or_else(|e| e.into_inner());
+                    cache.insert(
+                        (game, root),
+                        CachedStatuses {
+                            stamp,
+                            checked_at: std::time::Instant::now(),
+                            statuses: Arc::new(statuses),
+                            refreshing: false,
+                        },
+                    );
+                });
+            }
+            ((*entry.statuses).clone(), true)
+        }
+        None => {
+            drop(cache);
+            let statuses = statuses_for(game, root);
+            let stamp = status_stamp(game, root);
+            let mut cache = status_cache().lock().unwrap_or_else(|e| e.into_inner());
+            let entry = cache.entry(key).or_insert_with(|| CachedStatuses {
+                stamp,
+                checked_at: std::time::Instant::now(),
+                statuses: Arc::new(statuses),
+                refreshing: false,
+            });
+            ((*entry.statuses).clone(), entry.refreshing)
+        }
+    }
+}
+
+/// Drop cached UI statuses for one game/root, forcing the next
+/// render to verify synchronously. Used by explicit refresh.
+pub fn invalidate_status_cache(game: Game, root: &Path) {
+    status_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(game, root.to_path_buf()));
 }
 
 pub fn available_grids(game: Game, root: &Path) -> Vec<String> {
@@ -3166,6 +3379,45 @@ mod tests {
         assert!(statuses.ready(&ArtifactRef::mapping("mini2-4m")));
         assert!(!statuses.usable(&ArtifactRef::mapping("mini2-4m")));
         assert!(root.join("map-artifacts/migration.json").is_file());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cached_statuses_reuse_verification_until_metadata_changes() {
+        let root = temp_root("status-cache");
+        let (first, refreshing) = statuses_cached(Game::Subnautica, &root);
+        assert!(!refreshing);
+        assert!(!first.palette.failed);
+        // Unchanged metadata: served from cache, no re-verification
+        // scheduled, however often the UI asks.
+        for _ in 0..20 {
+            let (cached, refreshing) = statuses_cached(Game::Subnautica, &root);
+            assert!(!refreshing);
+            assert_eq!(cached.palette.failed, first.palette.failed);
+            assert_eq!(cached.grids.len(), first.grids.len());
+        }
+        // A Failed Import record change moves the stamp; the next
+        // check past the throttle re-verifies in the background and
+        // the refreshed statuses replace the stale ones.
+        std::fs::write(
+            root.join("import-failures.json"),
+            r#"{"version":1,"failures":{"map-artifact:palette":{"message":"boom","failed_at_unix":1}}}"#,
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let (statuses, refreshing) = statuses_cached(Game::Subnautica, &root);
+            if statuses.palette.failed && !refreshing {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "background refresh did not publish updated statuses"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        invalidate_status_cache(Game::Subnautica, &root);
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -92,37 +92,17 @@ fn size(bytes: u64) -> String {
     crate::format::size_bytes(bytes)
 }
 
-/// Verified statuses, cached briefly per root/game so verification
-/// (manifest and tile checks) does not run on every UI frame.
+/// Verified statuses from the metadata-stamped cache in
+/// `atlas_core::map_artifacts`: full verification (index parsing,
+/// palette PNG hashing) runs once, then only in the background
+/// when artifact/failure metadata changes, never synchronously
+/// every second on the UI thread.
 pub fn cached_statuses(ui: &egui::Ui, game: crate::game_profile::Game, root: &Path) -> Statuses {
-    #[derive(Clone)]
-    struct Cached {
-        game: crate::game_profile::Game,
-        root: PathBuf,
-        at: std::time::Instant,
-        statuses: Statuses,
+    let (statuses, refreshing) = map_artifacts::statuses_cached(game, root);
+    if refreshing {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
     }
-    let id = ui.id().with("map_artifact_statuses");
-    let cached = ui.ctx().data_mut(|data| data.get_temp::<Cached>(id));
-    if let Some(cached) = cached
-        && cached.game == game
-        && cached.root == root
-        && cached.at.elapsed() < std::time::Duration::from_secs(1)
-    {
-        return cached.statuses;
-    }
-    let statuses = map_artifacts::statuses_for(game, root);
-    ui.ctx().data_mut(|data| {
-        data.insert_temp(
-            id,
-            Cached {
-                game,
-                root: root.to_path_buf(),
-                at: std::time::Instant::now(),
-                statuses: statuses.clone(),
-            },
-        )
-    });
     statuses
 }
 

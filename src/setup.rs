@@ -435,7 +435,7 @@ pub struct Setup {
     /// dependent regeneration is always enabled.
     confirm_delete: bool,
     regenerate_dependents: bool,
-    statuses_cache: Option<(std::time::Instant, atlas_core::map_artifacts::Statuses)>,
+    statuses_refreshing: bool,
     /// Settings → Unfinished → Enable Mesh Depth, synced by the app.
     /// Import Mesh Depth controls are hidden while it is off, the
     /// same gate as the Map Options toggle.
@@ -677,7 +677,7 @@ impl Setup {
             mesh_depth_memory_mb: selection.2,
             confirm_delete: false,
             regenerate_dependents: true,
-            statuses_cache: None,
+            statuses_refreshing: false,
             warning: None,
             setup_sections: OTHER_DATA_OPTIONS
                 .iter()
@@ -794,19 +794,15 @@ impl Setup {
         }
     }
     /// Verified artifact statuses for this job's game and data
-    /// root, cached briefly so the form does not re-verify tile
-    /// trees on every frame.
+    /// root, from the shared metadata-stamped cache: verification
+    /// re-runs in the background only when artifact or failure
+    /// metadata changes, not synchronously every second.
     fn statuses(&mut self) -> atlas_core::map_artifacts::Statuses {
-        if let Some((at, statuses)) = &self.statuses_cache
-            && at.elapsed() < std::time::Duration::from_secs(1)
-        {
-            return statuses.clone();
-        }
-        let statuses = atlas_core::map_artifacts::statuses_for(
+        let (statuses, refreshing) = atlas_core::map_artifacts::statuses_cached(
             self.profile,
             &crate::storage::data_dir_for(self.profile),
         );
-        self.statuses_cache = Some((std::time::Instant::now(), statuses.clone()));
+        self.statuses_refreshing = refreshing;
         statuses
     }
     /// The artifact plan this job will run, for delete
@@ -1716,6 +1712,9 @@ impl Setup {
         )
     }
     pub fn ui(&mut self, ctx: &egui::Context) {
+        if self.statuses_refreshing {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
         self.poll();
         // A map-import deletion never starts on entry: the user confirms
         // with the explicit Delete button below (Cancel is Back).

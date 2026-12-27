@@ -6,7 +6,7 @@ use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::{OnceLock, mpsc},
+    sync::{Arc, OnceLock, mpsc},
     thread,
 };
 #[derive(Clone, Deserialize)]
@@ -146,10 +146,11 @@ fn size(path: &Path) -> (u64, u64) {
 struct Snapshot {
     game: atlas_core::Game,
     root: PathBuf,
-    sizes: BTreeMap<String, (u64, u64)>,
-    /// Modular map artifacts (views excluded: hardlinked).
-    artifacts: (u64, u64),
+    /// Per-row (files, bytes, partial), computed once in the
+    /// background snapshot instead of cloning catalog file lists
+    /// for every row on every frame.
     present: BTreeSet<String>,
+    totals: BTreeMap<String, (u64, u64, bool)>,
     terrain: Option<String>,
     invalid_events: bool,
 }
@@ -229,26 +230,53 @@ impl Snapshot {
             .iter()
             .map(|name| size(&artifacts_root.join(name)))
             .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        let mut totals: BTreeMap<String, (u64, u64, bool)> = BTreeMap::new();
+        let mut row_keys: Vec<String> = vec!["all".into()];
+        for group in [
+            "Map",
+            "Encyclopedia",
+            "Crafting",
+            "Events",
+            "Base Planning",
+            "Planning",
+        ] {
+            row_keys.push(group_key(group));
+        }
+        row_keys.extend(catalog.iter().map(|part| part.key.clone()));
+        for key in row_keys {
+            let owned = owned_for(game, &key);
+            let mut total = owned
+                .iter()
+                .filter_map(|path| sizes.get(path))
+                .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+            if matches!(key.as_str(), "all" | "map") {
+                total.0 += artifacts.0;
+                total.1 += artifacts.1;
+            }
+            let partial = owned.iter().any(|name| {
+                !name.ends_with("icons.json")
+                    && !name.ends_with("event-audio.json")
+                    && !present.contains(name)
+            });
+            totals.insert(key, (total.0, total.1, partial));
+        }
         Self {
             game,
             root: root.to_path_buf(),
-            sizes,
-            artifacts,
             present,
+            totals,
             terrain,
             invalid_events,
         }
     }
     fn status(&self, key: &str) -> (u64, u64) {
-        let mut total = owned_for(self.game, key)
-            .iter()
-            .filter_map(|p| self.sizes.get(p))
-            .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
-        if matches!(key, "all" | "map") {
-            total.0 += self.artifacts.0;
-            total.1 += self.artifacts.1;
-        }
-        total
+        self.totals
+            .get(key)
+            .map(|(count, bytes, _)| (*count, *bytes))
+            .unwrap_or_default()
+    }
+    fn partial(&self, key: &str) -> bool {
+        self.totals.get(key).is_some_and(|(_, _, partial)| *partial)
     }
 }
 fn amount(bytes: u64) -> String {
@@ -267,6 +295,14 @@ pub struct Manager {
     status_receiver: Option<mpsc::Receiver<Snapshot>>,
     status_dirty: bool,
     status_failed: bool,
+    /// Failure record parsed once per metadata change, shared by
+    /// every row in a frame instead of re-reading and re-parsing
+    /// import-failures.json per row per frame.
+    failures_cache: Option<(
+        PathBuf,
+        (u64, u128),
+        Arc<BTreeMap<String, crate::import_failures::Failure>>,
+    )>,
     worker: Option<mpsc::Receiver<(String, Result<(), String>)>>,
     worker_key: String,
     pub message: Option<String>,
@@ -276,6 +312,32 @@ impl Manager {
     pub fn invalidate(&mut self) {
         self.status_dirty = true;
         self.status_failed = false;
+        self.failures_cache = None;
+    }
+    fn failures(&mut self, root: &Path) -> Arc<BTreeMap<String, crate::import_failures::Failure>> {
+        let path = crate::import_failures::path_for_data(root);
+        let stamp = std::fs::metadata(&path)
+            .map(|metadata| {
+                (
+                    metadata.len(),
+                    metadata
+                        .modified()
+                        .ok()
+                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|duration| duration.as_nanos())
+                        .unwrap_or(0),
+                )
+            })
+            .unwrap_or_default();
+        if let Some((cached_root, cached_stamp, failures)) = &self.failures_cache
+            && cached_root == root
+            && *cached_stamp == stamp
+        {
+            return failures.clone();
+        }
+        let failures = Arc::new(crate::import_failures::failures_for_data(root));
+        self.failures_cache = Some((root.to_path_buf(), stamp, failures.clone()));
+        failures
     }
     fn refresh_status(&mut self, ctx: &egui::Context, game: atlas_core::Game, root: &Path) {
         if let Some(result) = crate::worker::poll(&mut self.status_receiver) {
@@ -415,6 +477,7 @@ impl Manager {
         key: &str,
         label: &str,
         _requires: &[String],
+        failures: &BTreeMap<String, crate::import_failures::Failure>,
     ) -> Option<Action> {
         let snapshot = self
             .snapshot
@@ -422,7 +485,6 @@ impl Manager {
             .filter(|s| s.root == root && s.game == game);
         let (count, bytes) = self.cached_status(game, root, key);
         let mut action = None;
-        let failures = crate::import_failures::failures_for_data(root);
         // A row is Failed Import when its own key, any catalog part
         // in its group, or any option key feeding its feature last
         // failed. Group keys are lowercase group names ("base
@@ -476,12 +538,7 @@ impl Manager {
         } else {
             format!(
                 "{}{}, {}",
-                if owned_for(game, key)
-                    .iter()
-                    .any(|n| !n.ends_with("icons.json")
-                        && !n.ends_with("event-audio.json")
-                        && snapshot.is_some_and(|s| !s.present.contains(n)))
-                {
+                if snapshot.is_some_and(|s| s.partial(key)) {
                     "Partial, "
                 } else {
                     ""
@@ -614,6 +671,7 @@ impl Manager {
         mesh_depth_enabled: bool,
     ) -> Option<Action> {
         self.refresh_status(ctx, game, root);
+        let failures = self.failures(root);
         let mut action = None;
         egui::CentralPanel::default().show(ctx, |ui| {
             crate::ui_polish::page_header(ui, "Import Data");
@@ -630,6 +688,7 @@ impl Manager {
                 }
                 if refresh.clicked() {
                     self.invalidate();
+                    atlas_core::map_artifacts::invalidate_status_cache(game, root);
                     ctx.request_repaint();
                 }
                 if self.status_receiver.is_some() {
@@ -657,7 +716,8 @@ impl Manager {
             let mut sections_open = None;
             crate::ui_polish::expand_collapse_all(ui, &mut sections_open);
             crate::ui_polish::central_scroll(ui, "import-data-scroll", |ui| {
-                if let Some(a) = self.row(ui, game, root, "all", "All Import Data", &[]) {
+                if let Some(a) = self.row(ui, game, root, "all", "All Import Data", &[], &failures)
+                {
                     action = Some(a)
                 }
                 // Display names match the tabs; internal group names
@@ -679,7 +739,9 @@ impl Manager {
                         sections_open,
                         |ui| {
                             let key = group_key(group);
-                            if let Some(a) = self.row(ui, game, root, &key, "Entire Section", &[]) {
+                            if let Some(a) =
+                                self.row(ui, game, root, &key, "Entire Section", &[], &failures)
+                            {
                                 action = Some(a)
                             }
                             for part in parts_for(game).into_iter().filter(|p| {
@@ -692,9 +754,15 @@ impl Manager {
                                         "terrain" | "mesh3d" | "terrain-colours"
                                     )
                             }) {
-                                if let Some(a) =
-                                    self.row(ui, game, root, &part.key, &part.label, &part.requires)
-                                {
+                                if let Some(a) = self.row(
+                                    ui,
+                                    game,
+                                    root,
+                                    &part.key,
+                                    &part.label,
+                                    &part.requires,
+                                    &failures,
+                                ) {
                                     action = Some(a)
                                 }
                             }
@@ -782,8 +850,7 @@ mod tests {
         std::fs::create_dir_all(&view).unwrap();
         std::fs::write(view.join("biomes.bin"), [0u8; 16]).unwrap();
         let snapshot = Snapshot::read(atlas_core::Game::Subnautica, &root);
-        assert_eq!(snapshot.artifacts, (1, 16));
-        assert_eq!(snapshot.status("map").1, 16);
+        assert_eq!(snapshot.status("map"), (1, 16));
         assert_eq!(snapshot.status("all").1, 16);
         let _ = std::fs::remove_dir_all(root);
     }
