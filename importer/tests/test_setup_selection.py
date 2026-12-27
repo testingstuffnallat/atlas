@@ -671,6 +671,59 @@ class ColdSetupPrerequisites(unittest.TestCase):
                 )
             self.assertIn(("field-guide",), calls)
 
+    def test_fresh_dataset_with_only_os_metadata_is_not_another_game(self):
+        # Regression: Finder creates .DS_Store in a fresh data folder,
+        # and Atlas may already have created map-artifacts/views. With
+        # no manifest yet, that used to fail every section as though
+        # the cache belonged to a different game.
+        for metadata_name in (".DS_Store", "Thumbs.db", "desktop.ini"):
+            with self.subTest(metadata_name=metadata_name):
+                with tempfile.TemporaryDirectory() as temp:
+                    worker, calls = self.worker(Path(temp))
+                    (worker.output / metadata_name).write_bytes(b"metadata")
+                    (worker.output / "map-artifacts/views/none--none").mkdir(
+                        parents=True
+                    )
+                    worker.field_guide = lambda: (
+                        worker.build / "data/field-guide.json"
+                    ).write_text("{}")
+                    with patch("import_game.emit"):
+                        worker.execute_addon(
+                            "field-guide",
+                            wait_for=lambda join: None,
+                            scheduled=True,
+                            scheduled_supplies=(
+                                "encyclopedia-prefab-data.json",
+                                "planning.json",
+                            ),
+                        )
+                    self.assertIn(("publish", "field-guide"), calls)
+
+    def test_real_dataset_with_mismatched_manifest_still_fails(self):
+        with tempfile.TemporaryDirectory() as temp:
+            worker, calls = self.worker(Path(temp))
+            (worker.output / ".DS_Store").write_bytes(b"metadata")
+            (worker.output / "metadata.json").write_text("{}")
+            (worker.output / "manifest.json").write_text(
+                '{"game_id": "below-zero", '
+                '"source_assembly_sha256": "different"}'
+            )
+            worker.field_guide = lambda: calls.append(("field-guide",))
+            with patch("import_game.emit"):
+                with self.assertRaisesRegex(
+                    ValueError, "selected game differs from this cache"
+                ):
+                    worker.execute_addon(
+                        "field-guide",
+                        wait_for=lambda join: None,
+                        scheduled=True,
+                        scheduled_supplies=(
+                            "encyclopedia-prefab-data.json",
+                            "planning.json",
+                        ),
+                    )
+            self.assertEqual(calls, [])
+
     def test_setup_nodes_supply_field_guide_prerequisites(self):
         with tempfile.TemporaryDirectory() as temp:
             worker, calls = SetupSelection().worker(Path(temp))

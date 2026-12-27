@@ -21,6 +21,32 @@ sys.path.insert(0, str(APP / "tools"))
 import cache_key
 from game_profile import legacy_profile, profile_for_game_root, profile_for_id
 SCHEMA_VERSION = 1
+
+# Mirrors src/storage.rs: operating systems and file managers drop
+# these into folders that otherwise look empty. They are not imported
+# data and must not make a fresh dataset look like another game's.
+IGNORABLE_METADATA_NAMES = {
+    ".ds_store",
+    ".localized",
+    "icon\r",
+    ".fseventsd",
+    ".spotlight-v100",
+    ".trashes",
+    ".temporaryitems",
+    "thumbs.db",
+    "ehthumbs.db",
+    "desktop.ini",
+    "$recycle.bin",
+    "system volume information",
+}
+
+
+def is_ignorable_metadata(name):
+    return name.casefold() in IGNORABLE_METADATA_NAMES or name.startswith(
+        ".atlas-write-check-"
+    )
+
+
 REQUIRED_FILES = [
     "metadata.json",
     "objects.bin",
@@ -4813,6 +4839,7 @@ class Importer:
         # has nothing to mix and stays allowed.
         has_dataset = self.output.is_dir() and any(
             entry.name not in ("map-imports", "mesh-depth", "map-artifacts")
+            and not is_ignorable_metadata(entry.name)
             for entry in self.output.iterdir()
         )
         if has_dataset and manifest.get("source_assembly_sha256") != assembly:
