@@ -2041,19 +2041,8 @@ impl Planner {
                 continue;
             };
             let color = [1.; 3];
-            let mut render_yaw = p.yaw as f32 * 90.;
-            if piece.cell_type == "Observatory" {
-                // The game rotates the observatory shell toward its sole
-                // connected face while its cell footprint stays unchanged.
-                if let Some(slot) =
-                    rules::blocked_walls(&self.data.pieces, &self.plan.placements, p.id)
-                        .into_iter()
-                        .next()
-                    && let Some((_, normal)) = rules::wall_transform(piece, p, slot)
-                {
-                    render_yaw = (-normal[2]).atan2(normal[0]).to_degrees();
-                }
-            }
+            let render_yaw =
+                rules::placement_render_yaw(&self.data.pieces, &self.plan.placements, p);
             let mut meshes = vec![piece.mesh.as_str()];
             if let Some(body) = piece
                 .extra
@@ -2609,7 +2598,7 @@ impl Planner {
                 (self.show_floor_plan && !self.plan.placements.is_empty()).then(|| {
                     let available = ui.available_rect_before_wrap();
                     let width = 300.0_f32.min((available.width() - 24.0).max(120.0));
-                    let height = 238.0_f32.min((available.height() - 24.0).max(120.0));
+                    let height = 272.0_f32.min((available.height() - 24.0).max(120.0));
                     egui::Rect::from_min_size(
                         egui::pos2(available.right() - width - 12.0, available.top() + 12.0),
                         egui::vec2(width, height),
@@ -3026,14 +3015,15 @@ impl Planner {
                 );
                 let inner = rect.shrink(8.0);
                 ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                    ui.set_clip_rect(inner);
                     crate::base_floorplan::show(
                         ui,
                         &self.data.pieces,
                         &self.plan.placements,
                         &self.plan.attachments,
                         &mut self.floorplan_state,
-                        (inner.height() - 34.0).max(60.0),
-                        true,
+                        inner.height(),
+                        self.data.floorplan_version,
                     );
                 });
             }

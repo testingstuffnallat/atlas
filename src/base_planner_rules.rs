@@ -1099,6 +1099,29 @@ pub fn blocked_walls(
     blocked
 }
 
+/// Render yaw for a placement. Observatory placement yaw is fixed,
+/// while the game rotates its shell toward the sole connected face;
+/// the 3D planner and floorplan must use this same orientation.
+pub fn placement_render_yaw(
+    pieces: &(impl PieceLookup + ?Sized),
+    placements: &[Placement],
+    placement: &Placement,
+) -> f32 {
+    let mut render_yaw = placement.yaw as f32 * 90.0;
+    let Some(piece) = find_piece(pieces, &placement.tech) else {
+        return render_yaw;
+    };
+    if piece.cell_type == "Observatory"
+        && let Some(slot) = blocked_walls(pieces, placements, placement.id)
+            .into_iter()
+            .next()
+        && let Some((_, normal)) = wall_transform(piece, placement, slot)
+    {
+        render_yaw = (-normal[2]).atan2(normal[0]).to_degrees();
+    }
+    render_yaw
+}
+
 /// Restrictions apply to structural slots, not arbitrary decorative furniture.
 /// A wall fabricator/radio or standing locker is `free` and is intentionally not
 /// counted against the room's eight structural wall slots.

@@ -178,6 +178,7 @@ pub struct Dashboard {
     /// Commands tool filter: include commands the game never
     /// registers (or registers with no handler). Hidden by default.
     floorplan_catalog: crate::base_planner_rules::PieceCatalog,
+    floorplan_version: u64,
     floorplan_stamp: Option<(
         PathBuf,
         Option<std::time::SystemTime>,
@@ -275,6 +276,7 @@ impl Default for Dashboard {
             commands_failures: 0,
             commands_value_search: Default::default(),
             floorplan_catalog: Default::default(),
+            floorplan_version: 0,
             floorplan_stamp: None,
             saved_floorplan: Default::default(),
             saved_floorplan_key: String::new(),
@@ -308,6 +310,7 @@ impl Dashboard {
         self.commands_failures = 0;
         self.commands_value_search.clear();
         self.floorplan_catalog = Default::default();
+        self.floorplan_version = 0;
         self.floorplan_stamp = None;
         self.saved_floorplan = Default::default();
         self.saved_floorplan_key.clear();
@@ -344,17 +347,15 @@ impl Dashboard {
                 .filter(|bytes| bytes.len() <= 32 * 1024 * 1024)
                 .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         };
-        self.floorplan_catalog = read(&catalogue_path)
-            .and_then(|catalogue| {
-                let placement = read(&placement_path);
-                crate::base_planner_rules::prepare_catalogue_documents(
-                    &catalogue,
-                    placement.as_ref(),
-                )
+        let prepared = read(&catalogue_path).and_then(|catalogue| {
+            let placement = read(&placement_path);
+            crate::base_planner_rules::prepare_catalogue_documents(&catalogue, placement.as_ref())
                 .ok()
-                .map(|prepared| prepared.pieces)
-            })
-            .unwrap_or_default();
+        });
+        self.floorplan_version = prepared
+            .as_ref()
+            .map_or(0, |prepared| prepared.floorplan_version);
+        self.floorplan_catalog = prepared.map_or_else(Default::default, |prepared| prepared.pieces);
     }
 
     /// Open an event in Progression (blueprint cross-link). The id
@@ -1053,7 +1054,13 @@ impl Dashboard {
             self.saved_floorplan = Default::default();
         }
         self.load_floorplan_catalog(root);
-        sharing::base_floorplan(ui, &self.floorplan_catalog, plan, &mut self.saved_floorplan);
+        sharing::base_floorplan(
+            ui,
+            &self.floorplan_catalog,
+            self.floorplan_version,
+            plan,
+            &mut self.saved_floorplan,
+        );
         if let Some(warnings) = base["warnings"].as_array() {
             for warning in warnings {
                 if let Some(s) = warning.as_str() {

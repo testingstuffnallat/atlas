@@ -215,6 +215,7 @@ impl Dashboard {
                     base_floorplan(
                         ui,
                         &self.floorplan_catalog,
+                        self.floorplan_version,
                         base,
                         &mut self.shared_floorplan,
                     );
@@ -320,6 +321,7 @@ fn write_share(path: &Path, plan: &SharedPlan) -> Result<(), String> {
 pub(super) fn base_floorplan(
     ui: &mut egui::Ui,
     catalog: &crate::base_planner_rules::PieceCatalog,
+    floorplan_version: u64,
     plan: &Value,
     state: &mut crate::base_floorplan::FloorplanState,
 ) {
@@ -330,7 +332,16 @@ pub(super) fn base_floorplan(
     }
     let attachments: Vec<crate::base_planner_rules::Attachment> =
         serde_json::from_value(plan["attachments"].clone()).unwrap_or_default();
-    crate::base_floorplan::show(ui, catalog, &placements, &attachments, state, 220.0, false);
+    let height = crate::base_floorplan::total_height(ui, 220.0);
+    crate::base_floorplan::show(
+        ui,
+        catalog,
+        &placements,
+        &attachments,
+        state,
+        height,
+        floorplan_version,
+    );
 }
 #[cfg(test)]
 mod tests {
