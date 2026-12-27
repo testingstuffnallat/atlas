@@ -2898,7 +2898,7 @@ impl Setup {
         let running = self.running;
         // Bottom area: prominent centred Import/Reimport with
         // the real total beneath, or the single overall progress
-        // bar while running; Show Log bottom-right.
+        // bar while running; Show Log far left of the toolbar.
         egui::TopBottomPanel::bottom("basic-footer").show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = crate::ui_polish::SPACE_XS;
             if running {
@@ -2925,18 +2925,14 @@ impl Setup {
                 )
                 .hover_text_once(format!("Importing: {step}"));
                 ui.horizontal(|ui| {
+                    if ui.button("Show Log").clicked() {
+                        self.basic_show_log = true;
+                    }
                     let cancel =
                         ui.add_enabled(!self.cancelling, egui::Button::new("Cancel Import"));
                     if cancel.clicked() {
                         self.request_cancel();
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Reserve the game switcher's corner.
-                        ui.add_space(crate::game_profile::switcher_width());
-                        if ui.button("Show Log").clicked() {
-                            self.basic_show_log = true;
-                        }
-                    });
                 });
                 ctx.request_repaint_after(std::time::Duration::from_millis(200));
             } else {
@@ -2978,41 +2974,49 @@ impl Setup {
                 }
                 let action = self.basic_action_label();
                 let (bytes, seconds, unknown) = self.estimate();
-                let mut start_clicked = false;
-                ui.vertical_centered(|ui| {
-                    let start = ui.add(
-                        egui::Button::new(egui::RichText::new(action).strong()).min_size(
-                            egui::vec2(
-                                280.0_f32.min(ui.available_width().max(24.0)),
-                                crate::ui_polish::row_height(ui) * 1.3,
-                            ),
-                        ),
+                // Show Log sits far left of the same toolbar row as
+                // the centred Import/Reimport button; the estimate
+                // stays centred beneath it. No separate log row.
+                let show_log = !self.logs.is_empty() || self.error.is_some();
+                let button_height = crate::ui_polish::row_height(ui) * 1.3;
+                let (row, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), button_height),
+                    egui::Sense::hover(),
+                );
+                if show_log {
+                    let width = crate::ui_polish::button_width(ui, "Show Log");
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(row.left(), row.center().y - button_height / 2.),
+                        egui::vec2(width, button_height),
                     );
-                    start_clicked = start.clicked();
-                    let estimate = if bytes == 0. && seconds == 0. && unknown {
-                        "Unknown Time And Size".to_owned()
-                    } else if unknown {
-                        format!(
-                            "{}, Some Estimates Unknown",
-                            crate::estimates::total_estimate(bytes, seconds)
-                        )
-                    } else {
+                    if ui.put(rect, egui::Button::new("Show Log")).clicked() {
+                        self.basic_show_log = true;
+                    }
+                }
+                let start_width = 280.0_f32.min(row.width().max(24.0));
+                let start_rect = egui::Rect::from_center_size(
+                    row.center(),
+                    egui::vec2(start_width, button_height),
+                );
+                let start_clicked = ui
+                    .put(
+                        start_rect,
+                        egui::Button::new(egui::RichText::new(action).strong()),
+                    )
+                    .clicked();
+                let estimate = if bytes == 0. && seconds == 0. && unknown {
+                    "Unknown Time And Size".to_owned()
+                } else if unknown {
+                    format!(
+                        "{}, Some Estimates Unknown",
                         crate::estimates::total_estimate(bytes, seconds)
-                    };
+                    )
+                } else {
+                    crate::estimates::total_estimate(bytes, seconds)
+                };
+                ui.vertical_centered(|ui| {
                     ui.weak(estimate);
                 });
-                if !self.logs.is_empty() || self.error.is_some() {
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.weak("Import Log");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add_space(crate::game_profile::switcher_width());
-                            if ui.button("Show Log").clicked() {
-                                self.basic_show_log = true;
-                            }
-                        });
-                    });
-                }
                 if start_clicked {
                     self.basic_start(ctx);
                 }

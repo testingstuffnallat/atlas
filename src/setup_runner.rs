@@ -1124,13 +1124,36 @@ pub(super) fn run_command(
         return Err("Import cancelled. The existing cache, if any, was retained.".into());
     }
     if !status.success() {
-        return Err(format!(
-            "Import tool stopped ({status}). {}",
-            errors
-                .back()
-                .map(String::as_str)
-                .unwrap_or("See the import log for details.")
-        ));
+        // The orchestrator's typed error event carries every failed
+        // section/artifact and its reason; surface that in the
+        // banner instead of a generic exit-status line.
+        let detailed = events
+            .iter()
+            .rev()
+            .find(|event| event.get("event").and_then(|value| value.as_str()) == Some("error"))
+            .and_then(|event| event.get("message").and_then(|value| value.as_str()))
+            .map(str::to_owned)
+            .or_else(|| {
+                let failed: Vec<&str> = events
+                    .iter()
+                    .filter(|event| {
+                        event.get("event").and_then(|value| value.as_str())
+                            == Some("section-failed")
+                    })
+                    .filter_map(|event| event.get("message").and_then(|value| value.as_str()))
+                    .collect();
+                (!failed.is_empty()).then(|| failed.join("; "))
+            });
+        return Err(match detailed {
+            Some(message) if !message.trim().is_empty() => message,
+            _ => format!(
+                "Import tool stopped ({status}). {}",
+                errors
+                    .back()
+                    .map(String::as_str)
+                    .unwrap_or("See the import log for details.")
+            ),
+        });
     }
     Ok(events.into_iter().collect())
 }

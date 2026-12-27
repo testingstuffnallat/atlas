@@ -1,4 +1,6 @@
+import hashlib
 import json
+import struct
 import sys
 import tempfile
 import unittest
@@ -7,15 +9,6 @@ from pathlib import Path
 BASE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BASE))
 import map_artifacts as artifacts
-
-
-class PaletteFingerprint(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
-
-    def tearDown(self):
-        self.tmp.cleanup()
 
 
 def make_colours(folder, terrain, types=(1,)):
@@ -52,6 +45,17 @@ def make_mesh(folder, detail=4.0):
         "detail_metres": detail, "tiles": [],
     }))
     return terrain
+
+
+class PaletteFingerprint(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+
     def test_palette_fingerprint_cross_language_fixture(self):
         # Same fixture and hash as the Rust test: exotic floats,
         # unicode, nested values, null and large integers must
@@ -87,3 +91,30 @@ def make_mesh(folder, detail=4.0):
             ),
             [1, 3],
         )
+
+    def test_mesh_ready_and_describe_paths(self):
+        mesh = self.root / "mesh"
+        make_mesh(mesh)
+        self.assertTrue(artifacts.mesh_ready(mesh))
+        doc = artifacts.describe(mesh, "mesh", "full-1m", fingerprint="fp")
+        self.assertEqual(doc["vertex_count"], 3)
+        self.assertTrue(doc["mesh_signature"])
+
+    def test_describe_grids_and_palette_paths(self):
+        grids = self.root / "grids"
+        grids.mkdir()
+        for index in range(10):
+            (grids / f"file-{index}.bin").write_bytes(b"x" * (index + 1))
+        doc = artifacts.describe(grids, "grids", "full-1m", fingerprint="fp")
+        self.assertEqual(len(doc["files"]), 10)
+        self.assertEqual(doc["grid_id"], "full-1m")
+
+        palette = self.root / "palette"
+        palette.mkdir()
+        (palette / "a.png").write_bytes(b"png")
+        (palette / "index.json").write_text(json.dumps({
+            "materials": [{"type": 1, "main": "a.png", "color": [0.1]}]
+        }))
+        doc = artifacts.describe(palette, "palette", fingerprint="fp")
+        self.assertEqual(doc["material_type_ids"], [1])
+        self.assertTrue(doc["palette_fingerprint"])

@@ -203,36 +203,59 @@ def _publish_artifact(context: ImportContext, node: dict, staging: Path) -> None
         shutil.rmtree(backup, ignore_errors=True)
 
 
-def run_import(plan: dict, registry: Registry) -> dict:
-    game_id = plan["game_id"]
-    output = Path(plan["output"]).expanduser().resolve()
-    expanded = registry.expand_selection(plan, game_id)
-    nodes = registry.script_plan(expanded)
-    # Context intermediates join on section outputs when those
-    # sections are part of this job, without pulling them into a
-    # selection that did not ask for them.
+def _add_optional_context_dependencies(nodes: list[dict], selected_sections: set[str]) -> None:
+    """Join context intermediates after selected section outputs.
+
+    Optional context must never create a cycle: several sections
+    already depend on the intermediate that would join their output
+    (world/item-data feed prefab-data, which world itself needs).
+    Those edges are skipped; the intermediate reads the evidence it
+    can prove instead of deadlocking the whole plan.
+    """
     optional_context_sections = {
         "details-context": [
-            "world",
-            "item-data",
-            "sites",
-            "recipes",
-            "event-entries",
-            "encyclopedia-entries",
+            "world", "item-data", "sites", "recipes",
+            "event-entries", "encyclopedia-entries",
         ],
         "planning-context": ["sites", "event-entries", "world"],
         "builder-census": ["icons", "event-entries"],
         "world-feature-census": ["world"],
         "prefab-data": ["world", "item-data"],
     }
-    selected_sections = set(expanded["sections"])
+    by_id = {node["id"]: node for node in nodes}
+
+    def depends_on(start: str, target: str, seen=None) -> bool:
+        seen = set() if seen is None else seen
+        if start == target:
+            return True
+        if start in seen or start not in by_id:
+            return False
+        seen.add(start)
+        return any(
+            depends_on(dep, target, seen)
+            for dep in by_id[start]["depends_on"]
+        )
+
     for node in nodes:
-        if node["kind"] == "intermediate":
-            for key in optional_context_sections.get(node["intermediate"], []):
-                if key in selected_sections:
-                    dependency = f"section:{key}"
-                    if dependency not in node["depends_on"]:
-                        node["depends_on"].append(dependency)
+        if node["kind"] != "intermediate":
+            continue
+        for key in optional_context_sections.get(node["intermediate"], []):
+            if key not in selected_sections:
+                continue
+            dependency = f"section:{key}"
+            if dependency in node["depends_on"]:
+                continue
+            if depends_on(dependency, node["id"]):
+                continue
+            node["depends_on"].append(dependency)
+
+
+def run_import(plan: dict, registry: Registry) -> dict:
+    game_id = plan["game_id"]
+    output = Path(plan["output"]).expanduser().resolve()
+    expanded = registry.expand_selection(plan, game_id)
+    nodes = registry.script_plan(expanded)
+    _add_optional_context_dependencies(nodes, set(expanded["sections"]))
     progress = Progress(nodes)
     emit(
         "job-plan",
@@ -271,7 +294,10 @@ def run_import(plan: dict, registry: Registry) -> dict:
         ]
         if failed_dependencies:
             results[node_id] = "failed"
-            errors[node_id] = "Dependency failed: " + ", ".join(failed_dependencies)
+            errors[node_id] = "Dependency failed: " + "; ".join(
+                f"{dep}: {errors.get(dep, 'failed')}"
+                for dep in failed_dependencies
+            )
             progress.update(node_id, "failed", 0.0)
             return
         progress.update(node_id, "running", 0.05)
@@ -353,8 +379,17 @@ def run_import(plan: dict, registry: Registry) -> dict:
                     futures[pool.submit(execute, node)] = node["id"]
                 if not futures:
                     for node_id in pending:
+                        blockers = [
+                            dep
+                            for dep in by_id[node_id]["depends_on"]
+                            if dep not in results
+                        ]
                         results[node_id] = "failed"
-                        errors[node_id] = "Unschedulable import plan"
+                        errors[node_id] = (
+                            "Unschedulable import plan: waiting on "
+                            + ", ".join(blockers or ["unknown dependency"])
+                        )
+                        progress.update(node_id, "failed", 0.0)
                     break
                 done, _ = concurrent.futures.wait(
                     futures, return_when=concurrent.futures.FIRST_COMPLETED

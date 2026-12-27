@@ -603,6 +603,37 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual((legacy / "recipes.json").read_bytes(),
                          b"recipes.json")
 
+    def test_standard_plan_has_no_dependency_cycle(self):
+        expanded = self.registry.expand_selection(
+            {
+                "basic_preset": "standard",
+                "basic_cards": {
+                    "crafting": True,
+                    "base-planning": True,
+                    "tools": True,
+                    "encyclopedia": True,
+                    "events": True,
+                },
+            },
+            "subnautica",
+        )
+        nodes = self.registry.script_plan(expanded)
+        orchestrator._add_optional_context_dependencies(
+            nodes, set(expanded["sections"])
+        )
+        by_id = {node["id"]: node for node in nodes}
+        done = set()
+        pending = set(by_id)
+        while pending:
+            ready = {
+                node_id
+                for node_id in pending
+                if all(dep in done for dep in by_id[node_id]["depends_on"])
+            }
+            self.assertTrue(ready, f"dependency cycle among {sorted(pending)}")
+            done.update(ready)
+            pending.difference_update(ready)
+
     def test_progress_is_weighted_by_estimate(self):
         nodes = [
             {"id": "a", "label": "A", "estimate": {"seconds": 30}},
