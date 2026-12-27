@@ -2,7 +2,7 @@
   {
     "key": "world",
     "group": "Map",
-    "label": "Objects and biomes",
+    "label": "Objects and Biomes",
     "files": [
       "metadata.json",
       "objects.bin",
@@ -63,7 +63,7 @@
   {
     "key": "item-data",
     "group": "Map",
-    "label": "Item properties and filters",
+    "label": "Item Properties and Filters",
     "files": [
       "tech-info.json",
       "object-capabilities.json",
@@ -74,7 +74,7 @@
   {
     "key": "sites",
     "group": "Map",
-    "label": "PDA, databox, tablet and other sites",
+    "label": "PDA, Databox, Tablet and Other Sites",
     "files": [
       "overlay-sites.json"
     ],
@@ -83,7 +83,7 @@
   {
     "key": "world_features",
     "group": "Map",
-    "label": "Alien arch links and brine pools",
+    "label": "Alien Arch Links and Brine Pools",
     "files": [
       "world-features.json"
     ],
@@ -95,7 +95,7 @@
   {
     "key": "lifepod",
     "group": "Map",
-    "label": "Lifepod spawn area",
+    "label": "Lifepod Spawn Area",
     "files": [
       "lifepod-start-mask.bin"
     ],
@@ -107,7 +107,7 @@
   {
     "key": "aurora",
     "group": "Map",
-    "label": "Aurora shapes and hazards",
+    "label": "Aurora Shapes and Hazards",
     "files": [
       "aurora-shape.json",
       "aurora-hazards.json"
@@ -120,7 +120,7 @@
   {
     "key": "aurora-models",
     "group": "Map",
-    "label": "Aurora models and textures",
+    "label": "Aurora Models and Textures",
     "files": [
       "aurora-models"
     ],
@@ -132,7 +132,7 @@
   {
     "key": "base-models",
     "group": "Map",
-    "label": "Alien and Degasi base models",
+    "label": "Alien and Degasi Base Models",
     "files": [
       "base-models"
     ],
@@ -148,7 +148,7 @@
   {
     "key": "object-models",
     "group": "Map",
-    "label": "Wreck, lifepod and static prop models",
+    "label": "Wreck, Lifepod and Static Prop Models",
     "files": [
       "object-models"
     ],
@@ -164,7 +164,7 @@
   {
     "key": "sea-treader",
     "group": "Map",
-    "label": "Sea Treader paths",
+    "label": "Sea Treader Paths",
     "files": [
       "sea-treader-paths.json"
     ],
@@ -176,7 +176,7 @@
   {
     "key": "vehicle-bay",
     "group": "Map",
-    "label": "Vehicle Bay placement",
+    "label": "Vehicle Bay Placement",
     "files": [
       "mvb-placement.json",
       "mvb-placement-mask.bin"
@@ -209,7 +209,7 @@
   {
     "key": "encyclopedia-details",
     "group": "Encyclopedia",
-    "label": "Statistics and acquisition rules",
+    "label": "Statistics and Acquisition Rules",
     "files": [
       "encyclopedia-details.json",
       "encyclopedia-prefab-data.json"
@@ -230,7 +230,7 @@
   {
     "key": "icons",
     "group": "Crafting",
-    "label": "Item icons",
+    "label": "Item Icons",
     "files": [
       "crafting-icons",
       "crafting-icons.json"
@@ -242,7 +242,7 @@
   {
     "key": "event-entries",
     "group": "Events",
-    "label": "Event and radio entries",
+    "label": "Event and Radio Entries",
     "files": [
       "events.json"
     ],
@@ -251,7 +251,7 @@
   {
     "key": "audio",
     "group": "Events",
-    "label": "Event audio and music",
+    "label": "Event Audio and Music",
     "files": [
       "event-audio",
       "event-audio.json"
@@ -263,7 +263,7 @@
   {
     "key": "base-planner",
     "group": "Base Planning",
-    "label": "Builder catalogue, placement rules and models",
+    "label": "Builder Catalogue, Placement Rules and Models",
     "files": [
       "base-planner.json",
       "base-planner-models"
@@ -273,7 +273,7 @@
   {
     "key": "planning",
     "group": "Planning",
-    "label": "Blueprint, scanner, temperature, fuel and command rules",
+    "label": "Blueprint, Scanner, Temperature, Fuel and Command Rules",
     "files": [
       "planning.json",
       "commands.json"
@@ -283,7 +283,7 @@
   {
     "key": "fragment-models",
     "group": "Planning",
-    "label": "Fragment models and textures",
+    "label": "Fragment Models and Textures",
     "files": [
       "fragment-models"
     ],
@@ -295,7 +295,7 @@
   {
     "key": "field-guide",
     "group": "Planning",
-    "label": "Farming, food and resource renewal",
+    "label": "Farming, Food and Resource Renewal",
     "files": [
       "field-guide.json"
     ],

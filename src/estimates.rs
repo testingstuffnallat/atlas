@@ -383,13 +383,35 @@ pub fn section_known(key: &str, below_zero: bool) -> Option<(f64, f64)> {
         ("fragment-models", _) => (96.4, 180.),
         ("field-guide", false) => (0.33, 120.),
         ("field-guide", true) => (0.43, 120.),
-        // Subparts bounded by their measured composite totals. The
-        // split itself was not measured, so these are inferred
-        // upper bounds, not centres (see section_inferred).
-        ("recipes" | "icons", _) => return section_known("crafting", below_zero),
-        ("encyclopedia-entries" | "encyclopedia-images" | "encyclopedia-details", _) => {
-            return section_known("encyclopedia", below_zero);
+        // Subpart splits of measured composite totals. The split
+        // itself was not measured, so shares are inferred (see
+        // section_inferred); shares sum to the composite so exact
+        // selections do not double-count. Time stays at the
+        // composite centre because subparts share generation.
+        ("recipes", _) => {
+            let (bytes, seconds) = section_known("crafting", below_zero)?;
+            return Some((bytes * 0.2, seconds));
         }
+        ("icons", _) => {
+            let (bytes, seconds) = section_known("crafting", below_zero)?;
+            return Some((bytes * 0.8, seconds));
+        }
+        ("encyclopedia-entries", _) => {
+            let (bytes, seconds) = section_known("encyclopedia", below_zero)?;
+            return Some((bytes * 0.1, seconds));
+        }
+        ("encyclopedia-images", _) => {
+            let (bytes, seconds) = section_known("encyclopedia", below_zero)?;
+            return Some((bytes * 0.7, seconds));
+        }
+        ("encyclopedia-details", _) => {
+            let (bytes, seconds) = section_known("encyclopedia", below_zero)?;
+            return Some((bytes * 0.2, seconds));
+        }
+        // Objects/Biomes shared core: measured shared-core bytes
+        // from the 2026-12-25 full import, catalog-stage time
+        // inferred. Map extras have no measured centre: unknown.
+        ("world", _) => (44_453_742. / 1_048_576., 120.),
         // Group keys from the data catalog: size sums, time is the
         // slowest member because group members import in parallel
         // dependency groups, not serially.
@@ -421,7 +443,8 @@ pub fn section_inferred(key: &str, below_zero: bool) -> bool {
         | "icons"
         | "encyclopedia-entries"
         | "encyclopedia-images"
-        | "encyclopedia-details" => true,
+        | "encyclopedia-details"
+        | "world" => true,
         _ => false,
     }
 }
@@ -447,6 +470,12 @@ pub fn section_time_range(key: &str, below_zero: bool) -> &'static str {
         ("events", true) => "2-4min",
         ("audio" | "event-audio", false) => "1-2min",
         ("audio" | "event-audio", true) => "2-4min",
+        ("recipes" | "icons", _) => "1min",
+        ("encyclopedia-entries" | "encyclopedia-images" | "encyclopedia-details", false) => {
+            "1-4min"
+        }
+        ("encyclopedia-entries" | "encyclopedia-images" | "encyclopedia-details", true) => "2-6min",
+        ("world", _) => "1-3min",
         ("fragment-models", _) => "2-6min",
         ("aurora-models", _) => "1-3min",
         ("base-models", _) => "3-10min",
@@ -470,7 +499,7 @@ pub fn full_import(maps: &[(f64, f64)], sections: &[&str], below_zero: bool) -> 
         bytes += map_bytes;
         map_seconds += seconds;
     }
-    if !maps.is_empty() {
+    if !maps.is_empty() && !sections.contains(&"world") {
         // Modular artifacts are stored once: the selected grid,
         // mesh, palette and mapping are the map data, with no
         // duplicated core profile. The measured 2026-12-25
@@ -658,7 +687,6 @@ mod tests {
     #[test]
     fn unknown_sections_are_unknown_not_invented() {
         for key in [
-            "world",
             "terrain",
             "mesh3d",
             "item-data",
@@ -678,6 +706,7 @@ mod tests {
         assert_eq!(option_estimate(1024., f64::INFINITY), "Unknown");
         assert!(map(0., true, true, false).0.is_finite());
         assert!(map(f64::NAN, true, true, false).1.is_finite());
+        assert!(section_inferred("world", false));
         assert!(section_inferred("recipes", false));
         assert!(section_inferred("base-models", true));
         assert!(!section_inferred("base-models", false));

@@ -41,7 +41,7 @@ OPTION_SECTIONS = {
     "aurora-models": ("Aurora models and textures", ("aurora-models",)),
     "base-models": ("Alien and Degasi base models", ("base-models",)),
     "object-models": (
-        "Wreck, lifepod and static prop models",
+        "Wreck, Lifepod and Static Prop Models",
         ("object-models",),
     ),
     "event-entries": ("Events and radio message entries", ("event-entries",)),

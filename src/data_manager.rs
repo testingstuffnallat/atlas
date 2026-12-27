@@ -27,21 +27,6 @@ fn catalog() -> &'static [Part] {
             .expect("Authored dataset catalog")
     })
 }
-/// Whether a setup section key is offered for a game, per the
-/// authored catalog's games list. Keys with no catalog part are
-/// setup-only groupings and stay available.
-pub fn part_available_for(game: atlas_core::Game, key: &str) -> bool {
-    match catalog().iter().find(|p| p.key == key) {
-        Some(part) => {
-            part.games.is_empty()
-                || part
-                    .games
-                    .iter()
-                    .any(|g| atlas_core::Game::from_id(g) == Ok(game))
-        }
-        None => true,
-    }
-}
 pub fn parts() -> Vec<&'static Part> {
     parts_for(crate::game_profile::active())
 }
@@ -59,6 +44,230 @@ pub fn parts_for(game: atlas_core::Game) -> Vec<&'static Part> {
         })
         .collect()
 }
+
+/// Advanced setup parts: every Import Data catalogue part except
+/// terrain/mesh/textures, which Map Data represents granularly as
+/// Grids, Mesh, Palette, Mapping and Mesh Depth. Driving setup
+/// from this same catalogue keeps parity structural.
+pub fn setup_parts(game: atlas_core::Game) -> Vec<&'static Part> {
+    parts_for(game)
+        .into_iter()
+        .filter(|part| !matches!(part.key.as_str(), "terrain" | "mesh3d" | "terrain-colours"))
+        .collect()
+}
+
+/// Default-off unfinished model sections; every other supported
+/// setup part defaults on, preserving previous effective defaults
+/// (Map extras previously imported with the core map).
+pub fn setup_part_default(key: &str) -> bool {
+    !matches!(
+        key,
+        "fragment-models" | "aurora-models" | "base-models" | "object-models"
+    )
+}
+
+pub fn default_setup_sections(game: atlas_core::Game) -> BTreeSet<String> {
+    setup_parts(game)
+        .into_iter()
+        .filter(|part| setup_part_default(&part.key))
+        .map(|part| part.key.clone())
+        .collect()
+}
+
+/// Direct prerequisites of one setup part, from catalogue
+/// `requires` file ownership plus implicit tool inputs.
+pub fn setup_part_dependencies(game: atlas_core::Game, key: &str) -> Vec<String> {
+    let parts = setup_parts(game);
+    let Some(part) = parts.iter().find(|part| part.key == key) else {
+        return Vec::new();
+    };
+    let mut dependencies: BTreeSet<String> = BTreeSet::new();
+    for required in &part.requires {
+        if let Some(owner) = parts.iter().find(|owner| {
+            owner.key != key
+                && owner.files.iter().any(|file| {
+                    file == required
+                        || required.starts_with(&format!("{file}/"))
+                        || file.starts_with(&format!("{required}/"))
+                })
+        }) {
+            dependencies.insert(owner.key.clone());
+        }
+    }
+    // Implicit inputs the catalogue does not list as owned-file
+    // requirements: planning reads overlay sites; encyclopedia
+    // details join on world/item/sites/recipes/events.
+    let implicit: &[&str] = match key {
+        "planning" => &["sites"],
+        "encyclopedia-details" => &["world", "item-data", "sites", "recipes", "event-entries"],
+        _ => &[],
+    };
+    for dependency in implicit {
+        if parts.iter().any(|part| part.key == *dependency) {
+            dependencies.insert((*dependency).to_owned());
+        }
+    }
+    dependencies.into_iter().collect()
+}
+
+/// Toggle one setup section with visible dependencies: checking
+/// auto-checks transitive prerequisites; unchecking unchecks
+/// transitive dependents.
+pub fn toggle_setup_section(
+    selected: &mut BTreeSet<String>,
+    game: atlas_core::Game,
+    key: &str,
+    value: bool,
+) {
+    if value {
+        let mut stack = vec![key.to_owned()];
+        while let Some(current) = stack.pop() {
+            if selected.insert(current.clone()) {
+                stack.extend(setup_part_dependencies(game, &current));
+            }
+        }
+    } else {
+        selected.remove(key);
+        loop {
+            let dependents: Vec<String> = selected
+                .iter()
+                .filter(|candidate| {
+                    setup_part_dependencies(game, candidate)
+                        .iter()
+                        .any(|dependency| !selected.contains(dependency))
+                })
+                .cloned()
+                .collect();
+            if dependents.is_empty() {
+                break;
+            }
+            for dependent in dependents {
+                selected.remove(&dependent);
+            }
+        }
+    }
+}
+
+/// Expand legacy grouped setup selections to exact catalogue
+/// parts, dropping unsupported keys for the game.
+pub fn expand_setup_sections(
+    game: atlas_core::Game,
+    keys: impl IntoIterator<Item = String>,
+) -> BTreeSet<String> {
+    let valid: BTreeSet<String> = setup_parts(game)
+        .into_iter()
+        .map(|part| part.key.clone())
+        .collect();
+    let mut expanded = BTreeSet::new();
+    for key in keys {
+        let parts: &[&str] = match key.as_str() {
+            "encyclopedia" => &[
+                "encyclopedia-entries",
+                "encyclopedia-images",
+                "encyclopedia-details",
+            ],
+            "crafting" => &["recipes", "icons"],
+            "events" => &["event-entries", "audio"],
+            _ => &[key.as_str()],
+        };
+        for part in parts {
+            if valid.contains(*part) {
+                expanded.insert((*part).to_owned());
+            }
+        }
+    }
+    expanded
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SectionStatus {
+    Imported,
+    FailedImport,
+}
+
+/// Imported/Failed status per setup part, cached by file metadata
+/// stamp checked at most four times a second. Reopened setup over
+/// existing data shows badges without per-frame filesystem walks.
+pub fn section_statuses_cached(
+    game: atlas_core::Game,
+    root: &Path,
+) -> BTreeMap<String, SectionStatus> {
+    type Stamp = Vec<(String, u64, u128)>;
+    struct Cached {
+        stamp: Stamp,
+        checked_at: std::time::Instant,
+        statuses: BTreeMap<String, SectionStatus>,
+    }
+    static CACHE: OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(atlas_core::Game, PathBuf), Cached>>,
+    > = OnceLock::new();
+    fn file_stamp(path: &Path) -> (u64, u128) {
+        std::fs::metadata(path)
+            .map(|metadata| {
+                (
+                    metadata.len(),
+                    metadata
+                        .modified()
+                        .ok()
+                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|duration| duration.as_nanos())
+                        .unwrap_or(0),
+                )
+            })
+            .unwrap_or_default()
+    }
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let key = (game, root.to_path_buf());
+    {
+        let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.get(&key)
+            && entry.checked_at.elapsed() < std::time::Duration::from_millis(250)
+        {
+            return entry.statuses.clone();
+        }
+    }
+    let failures_path = crate::import_failures::path_for_data(root);
+    let mut stamp: Stamp = vec![(
+        "import-failures".into(),
+        file_stamp(&failures_path).0,
+        file_stamp(&failures_path).1,
+    )];
+    for part in setup_parts(game) {
+        for file in &part.files {
+            let (len, modified) = file_stamp(&root.join(file));
+            stamp.push((file.clone(), len, modified));
+        }
+    }
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = cache.get_mut(&key)
+        && entry.stamp == stamp
+    {
+        entry.checked_at = std::time::Instant::now();
+        return entry.statuses.clone();
+    }
+    let failures = crate::import_failures::failures_for_data(root);
+    let mut statuses = BTreeMap::new();
+    for part in setup_parts(game) {
+        if failures.contains_key(&part.key) {
+            statuses.insert(part.key.clone(), SectionStatus::FailedImport);
+        } else if part.files.iter().all(|file| {
+            let (count, bytes) = size(&root.join(file));
+            count > 0 && bytes > 0
+        }) {
+            statuses.insert(part.key.clone(), SectionStatus::Imported);
+        }
+    }
+    cache.insert(
+        key,
+        Cached {
+            stamp,
+            checked_at: std::time::Instant::now(),
+            statuses: statuses.clone(),
+        },
+    );
+    statuses
+}
+
 /// Entire-section key for a catalog group. Most groups use their
 /// lowercase name, but Planning's tab is Tools and "planning"
 /// already names one part in that group: using it for the entire
@@ -1088,7 +1297,7 @@ mod tests {
             partial.1.x
         );
         // A long section label fits on one line too.
-        assert_eq!(find("Wreck, lifepod and static prop models").3, 1);
+        assert_eq!(find("Wreck, Lifepod and Static Prop Models").3, 1);
         // Delete buttons are pinned to the right edge of the tab, not
         // stranded beside a narrow column.
         let delete_right = texts

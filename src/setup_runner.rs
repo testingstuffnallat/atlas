@@ -1962,9 +1962,12 @@ fn run_import_inner(
                     "import", &artifacts, true,
                 ));
             if key == "all" {
+                let game = crate::game_profile::Game::from_id(options.game_id).unwrap_or_default();
                 command.arg("--setup-sections").arg(
-                    "encyclopedia,crafting,events,audio,planning,\
-                     fragment-models,field-guide,base-planner",
+                    crate::data_manager::default_setup_sections(game)
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                        .join(","),
                 );
             }
         }

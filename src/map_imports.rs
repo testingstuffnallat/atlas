@@ -641,8 +641,21 @@ fn selected_total_label(
     })
 }
 
-/// Shared modular selection controls for full setup. Returns true
-/// when the selection changed.
+pub fn section_status_badge(ui: &mut egui::Ui, status: Option<crate::data_manager::SectionStatus>) {
+    match status {
+        Some(crate::data_manager::SectionStatus::Imported) => {
+            crate::ui_polish::badge(ui, "Imported", crate::ui_polish::GREEN());
+        }
+        Some(crate::data_manager::SectionStatus::FailedImport) => {
+            crate::ui_polish::badge(ui, "Failed Import", crate::ui_polish::RED());
+        }
+        None => {}
+    }
+}
+
+/// Shared modular selection controls for full setup. Objects and
+/// Biomes sits above Texture Palette; Map extras render below the
+/// table inside the same card. Returns true when anything changed.
 pub fn selection_controls(
     ui: &mut egui::Ui,
     game: crate::game_profile::Game,
@@ -650,6 +663,8 @@ pub fn selection_controls(
     selection: &mut Selection,
     mesh_depth_enabled: bool,
     mesh_depth_resolution: usize,
+    world: Option<(&mut bool, Option<crate::data_manager::SectionStatus>)>,
+    mut extra_rows: impl FnMut(&mut egui::Ui) -> bool,
 ) -> bool {
     let mut changed = false;
     crate::ui_polish::card(ui, |ui| {
@@ -666,6 +681,27 @@ pub fn selection_controls(
             }
         });
         ui.separator();
+        if let Some((world_selected, world_status)) = world {
+            ui.horizontal_wrapped(|ui| {
+                if crate::ui_polish::checkbox_row(ui, world_selected, "Objects and Biomes")
+                    .changed()
+                {
+                    changed = true;
+                }
+                section_status_badge(ui, world_status);
+                if world_status.is_none() {
+                    let below_zero = game == crate::game_profile::Game::BelowZero;
+                    crate::ui_polish::badge(
+                        ui,
+                        &format!(
+                            "~{}",
+                            crate::estimates::section_estimate("world", below_zero)
+                        ),
+                        crate::ui_polish::MUTED(),
+                    );
+                }
+            });
+        }
         // Shared palette: one row above the source table.
         let mut palette = selection.palette;
         let mut palette_changed = false;
@@ -780,6 +816,10 @@ pub fn selection_controls(
                 }
             },
         );
+        ui.separator();
+        if extra_rows(ui) {
+            changed = true;
+        }
     });
     changed
 }
