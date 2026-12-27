@@ -155,6 +155,11 @@ def delete(root, key, atlas_root=None):
                         (ready / name).replace(root / name)
                 raise
             shutil.rmtree(backup)
+        if key == "unfinished":
+            # Mesh Depth sidecars are Unfinished data too; the
+            # preserved artifact tree moved across untouched above.
+            shutil.rmtree(root / "map-artifacts" / "mesh-depth", ignore_errors=True)
+            shutil.rmtree(root / "mesh-depth", ignore_errors=True)
     except BaseException:
         if in_place and backup.exists():
             # Restore owned paths and manifest from the in-root backup.

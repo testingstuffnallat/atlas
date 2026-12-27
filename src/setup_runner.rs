@@ -2583,12 +2583,18 @@ mod historical_log_tests {
             false,
             false,
         );
-        for key in ["tools", "planning", "fragment-models", "field-guide"] {
+        for key in ["tools", "planning", "field-guide"] {
             assert!(
                 !crate::import_failures::failed_in_state(&state, key),
                 "{key} must clear after a successful Tools reimport"
             );
         }
+        // Fragment Models are Unfinished; a Tools reimport does not
+        // attempt them, so their failure record stays.
+        assert!(crate::import_failures::failed_in_state(
+            &state,
+            "fragment-models"
+        ));
         let _ = std::fs::remove_dir_all(home);
     }
 

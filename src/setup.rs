@@ -925,12 +925,15 @@ impl Setup {
         profile: crate::game_profile::Game,
         ui: &mut egui::Ui,
         part: &crate::data_manager::Part,
-        status: Option<crate::data_manager::SectionStatus>,
+        status: Option<crate::data_manager::SectionState>,
     ) -> bool {
         let below_zero = profile == crate::game_profile::Game::BelowZero;
         let mut selected = selected_sections.contains(&part.key);
         let mut changed = false;
-        ui.horizontal_wrapped(|ui| {
+        // Label wraps inside its own column; badges sit on their
+        // own wrapped line below it, so a long label can never
+        // overlap or squeeze a badge into an ellipsis.
+        ui.vertical(|ui| {
             if crate::ui_polish::checkbox_row(
                 ui,
                 &mut selected,
@@ -940,23 +943,24 @@ impl Setup {
             {
                 changed = true;
             }
-            if !crate::data_manager::setup_part_default(&part.key) {
-                crate::ui_polish::badge(ui, "Unfinished", crate::ui_polish::GOLD());
-            }
-            crate::map_imports::section_status_badge(ui, status);
-            if status.is_none() {
-                let estimate = crate::estimates::section_estimate(&part.key, below_zero);
-                let inferred = crate::estimates::section_inferred(&part.key, below_zero);
-                crate::ui_polish::badge(
-                    ui,
-                    &if inferred {
-                        format!("~{estimate}")
-                    } else {
-                        estimate
-                    },
-                    crate::ui_polish::MUTED(),
-                );
-            }
+            ui.horizontal_wrapped(|ui| {
+                crate::map_imports::section_status_badge(ui, status);
+                if status.is_none()
+                    && crate::estimates::section_known(&part.key, below_zero).is_some()
+                {
+                    let estimate = crate::estimates::section_estimate(&part.key, below_zero);
+                    let inferred = crate::estimates::section_inferred(&part.key, below_zero);
+                    crate::ui_polish::badge_wrapped(
+                        ui,
+                        &if inferred {
+                            format!("~{estimate}")
+                        } else {
+                            estimate
+                        },
+                        crate::ui_polish::MUTED(),
+                    );
+                }
+            });
         });
         if changed {
             crate::data_manager::toggle_setup_section(
@@ -975,8 +979,40 @@ impl Setup {
     fn group_estimate_label(&self, group: &str) -> Option<String> {
         let selected: Vec<_> = crate::data_manager::setup_parts(self.profile)
             .into_iter()
-            .filter(|part| part.group == group && self.setup_sections.contains(&part.key))
+            .filter(|part| {
+                part.group == group
+                    && !crate::data_manager::is_unfinished_part(&part.key)
+                    && self.setup_sections.contains(&part.key)
+            })
             .collect();
+        self.parts_estimate_label(selected)
+    }
+
+    fn unfinished_estimate_label(&self) -> Option<String> {
+        let selected: Vec<_> = crate::data_manager::setup_parts(self.profile)
+            .into_iter()
+            .filter(|part| {
+                crate::data_manager::is_unfinished_part(&part.key)
+                    && self.setup_sections.contains(&part.key)
+            })
+            .collect();
+        let mut label = self.parts_estimate_label(selected);
+        if self.mesh_depth_feature && !self.selection.mesh_depth.is_empty() {
+            let (bytes, seconds) = crate::estimates::mesh_depth(self.mesh_depth_resolution);
+            let count = self.selection.mesh_depth.len() as f64;
+            let mesh_depth = format!(
+                "~{}",
+                crate::estimates::total_estimate(bytes * count, seconds * count)
+            );
+            label = Some(match label {
+                Some(existing) => format!("{existing}, Mesh Depth {mesh_depth}"),
+                None => format!("Mesh Depth {mesh_depth}"),
+            });
+        }
+        label
+    }
+
+    fn parts_estimate_label(&self, selected: Vec<&crate::data_manager::Part>) -> Option<String> {
         if selected.is_empty() {
             return None;
         }
@@ -1004,6 +1040,55 @@ impl Setup {
         })
     }
 
+    /// Exact section checkboxes in structural two-column rows:
+    /// equal columns capped at a sensible width, each row's cells
+    /// allocated side by side so labels/badges wrap inside their
+    /// own column and never overlap the neighbouring column.
+    /// Narrow widths stack to one column. Returns true on change.
+    fn section_rows(
+        selected_sections: &mut std::collections::BTreeSet<String>,
+        profile: crate::game_profile::Game,
+        ui: &mut egui::Ui,
+        parts: &[&crate::data_manager::Part],
+        statuses: &std::collections::BTreeMap<String, crate::data_manager::SectionState>,
+    ) -> bool {
+        let mut changed = false;
+        let gap = crate::ui_polish::SPACE_LG;
+        let available = ui.available_width();
+        let columns = if available >= 760.0 && parts.len() > 1 {
+            2
+        } else {
+            1
+        };
+        let cell_width = if columns == 2 {
+            ((available - gap) / 2.0).min(760.0)
+        } else {
+            available.min(760.0)
+        };
+        for row in parts.chunks(columns) {
+            ui.horizontal_top(|ui| {
+                for part in row {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(cell_width, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(cell_width);
+                            changed |= Self::section_checkbox(
+                                selected_sections,
+                                profile,
+                                ui,
+                                part,
+                                statuses.get(&part.key).copied(),
+                            );
+                        },
+                    );
+                    ui.add_space(gap);
+                }
+            });
+        }
+        changed
+    }
+
     /// Collapsible group card of exact section checkboxes, two
     /// columns when wide and stacked when narrow.
     fn section_group(
@@ -1011,11 +1096,15 @@ impl Setup {
         ui: &mut egui::Ui,
         group: &str,
         title: &str,
-        statuses: &std::collections::BTreeMap<String, crate::data_manager::SectionStatus>,
+        statuses: &std::collections::BTreeMap<String, crate::data_manager::SectionState>,
     ) {
         let parts: Vec<_> = crate::data_manager::setup_parts(self.profile)
             .into_iter()
-            .filter(|part| part.group == group && part.key != "world")
+            .filter(|part| {
+                part.group == group
+                    && part.key != "world"
+                    && !crate::data_manager::is_unfinished_part(&part.key)
+            })
             .collect();
         if parts.is_empty() {
             return;
@@ -1029,44 +1118,75 @@ impl Setup {
                 .id_salt(("setup-group", group))
                 .default_open(true)
                 .show(ui, |ui| {
-                    if ui.available_width() >= 760.0 && parts.len() > 1 {
-                        let split = parts.len().div_ceil(2);
-                        ui.columns(2, |columns| {
-                            for part in &parts[..split] {
-                                if Self::section_checkbox(
-                                    &mut self.setup_sections,
-                                    self.profile,
-                                    &mut columns[0],
-                                    part,
-                                    statuses.get(&part.key).copied(),
-                                ) {
-                                    self.save_selection();
-                                }
+                    if Self::section_rows(
+                        &mut self.setup_sections,
+                        self.profile,
+                        ui,
+                        &parts,
+                        statuses,
+                    ) {
+                        self.save_selection();
+                    }
+                });
+        });
+    }
+
+    /// Collapsed Unfinished card at the bottom of advanced setup:
+    /// unfinished model sections plus, when Settings enables it,
+    /// per-mesh Mesh Depth selection and generation controls.
+    fn unfinished_group(
+        &mut self,
+        ui: &mut egui::Ui,
+        statuses: &std::collections::BTreeMap<String, crate::data_manager::SectionState>,
+        artifact_statuses: &atlas_core::map_artifacts::Statuses,
+    ) {
+        let parts: Vec<_> = crate::data_manager::setup_parts(self.profile)
+            .into_iter()
+            .filter(|part| crate::data_manager::is_unfinished_part(&part.key))
+            .collect();
+        let selected_count = parts
+            .iter()
+            .filter(|part| self.setup_sections.contains(&part.key))
+            .count()
+            + if self.mesh_depth_feature {
+                self.selection.mesh_depth.len()
+            } else {
+                0
+            };
+        crate::ui_polish::card(ui, |ui| {
+            let mut heading = format!("Unfinished – {selected_count} Selected");
+            if let Some(total) = self.unfinished_estimate_label() {
+                heading.push_str(&format!(", {total}"));
+            }
+            crate::ui_polish::collapsing_header(ui, &heading)
+                .id_salt("setup-unfinished")
+                .default_open(false)
+                .show(ui, |ui| {
+                    if Self::section_rows(
+                        &mut self.setup_sections,
+                        self.profile,
+                        ui,
+                        &parts,
+                        statuses,
+                    ) {
+                        self.save_selection();
+                    }
+                    if self.mesh_depth_feature {
+                        if crate::map_imports::mesh_depth_selection_controls(
+                            ui,
+                            self.profile,
+                            Some(artifact_statuses),
+                            &mut self.selection,
+                            self.mesh_depth_resolution,
+                        ) {
+                            if !self.selection.mesh_depth.is_empty()
+                                && !self.setup_sections.contains("world")
+                            {
+                                self.setup_sections.insert("world".into());
                             }
-                            for part in &parts[split..] {
-                                if Self::section_checkbox(
-                                    &mut self.setup_sections,
-                                    self.profile,
-                                    &mut columns[1],
-                                    part,
-                                    statuses.get(&part.key).copied(),
-                                ) {
-                                    self.save_selection();
-                                }
-                            }
-                        });
-                    } else {
-                        for part in &parts {
-                            if Self::section_checkbox(
-                                &mut self.setup_sections,
-                                self.profile,
-                                ui,
-                                part,
-                                statuses.get(&part.key).copied(),
-                            ) {
-                                self.save_selection();
-                            }
+                            self.save_selection();
                         }
+                        self.mesh_depth_controls(ui);
                     }
                 });
         });
@@ -1809,8 +1929,32 @@ impl Setup {
                 return;
             }
             crate::ui_polish::central_scroll(ui, "setup-options-scroll", |ui| {
-              crate::ui_polish::reading_column(ui, |ui| {
-                crate::ui_polish::page_header(ui, self.mode.title());
+              // Advanced setup uses the full available width; other
+              // modes keep the reading column.
+              let content_width = if matches!(self.mode, ImportMode::Full) {
+                  ui.available_width()
+              } else {
+                  ui.available_width()
+                      .min(crate::ui_polish::READING_MAX_WIDTH)
+              };
+              let content_height = ui.available_height();
+              ui.allocate_ui_with_layout(
+                  egui::vec2(content_width, content_height),
+                  egui::Layout::top_down(egui::Align::Min),
+                  |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    crate::ui_polish::page_header(ui, self.mode.title());
+                    if matches!(self.mode, ImportMode::Full)
+                        && !self.running
+                        && ui.button("Reset Defaults").clicked()
+                    {
+                        self.selection =
+                            atlas_core::map_artifacts::Selection::fresh(self.profile);
+                        self.setup_sections =
+                            crate::data_manager::default_setup_sections(self.profile);
+                        self.save_selection();
+                    }
+                });
                 ui.label(self.mode.description());
                 ui.separator();
                 let explicit_ready = self.mesh_depth_explicit()
@@ -1839,6 +1983,11 @@ impl Setup {
                     }
                     if matches!(self.mode, ImportMode::Full) {
                         ui.separator();
+                        crate::map_imports::trigger_migration(
+                            ctx,
+                            self.profile,
+                            &crate::storage::data_dir_for(self.profile),
+                        );
                         let statuses = self.statuses();
                         let section_statuses =
                             crate::data_manager::section_statuses_cached(
@@ -1849,7 +1998,11 @@ impl Setup {
                             crate::data_manager::setup_parts(self.profile)
                                 .into_iter()
                                 .filter(|part| {
-                                    part.group == "Map" && part.key != "world"
+                                    part.group == "Map"
+                                        && part.key != "world"
+                                        && !crate::data_manager::is_unfinished_part(
+                                            &part.key,
+                                        )
                                 })
                                 .collect();
                         let mut world_selected =
@@ -1867,52 +2020,13 @@ impl Setup {
                                 section_statuses.get("world").copied(),
                             )),
                             |ui| {
-                                let mut extra_changed = false;
-                                if ui.available_width() >= 760.0
-                                    && map_extras.len() > 1
-                                {
-                                    let split = map_extras.len().div_ceil(2);
-                                    ui.columns(2, |columns| {
-                                        for part in &map_extras[..split] {
-                                            extra_changed |=
-                                                Self::section_checkbox(
-                                                    &mut self.setup_sections,
-                                                    profile,
-                                                    &mut columns[0],
-                                                    part,
-                                                    section_statuses
-                                                        .get(&part.key)
-                                                        .copied(),
-                                                );
-                                        }
-                                        for part in &map_extras[split..] {
-                                            extra_changed |=
-                                                Self::section_checkbox(
-                                                    &mut self.setup_sections,
-                                                    profile,
-                                                    &mut columns[1],
-                                                    part,
-                                                    section_statuses
-                                                        .get(&part.key)
-                                                        .copied(),
-                                                );
-                                        }
-                                    });
-                                } else {
-                                    for part in &map_extras {
-                                        extra_changed |=
-                                            Self::section_checkbox(
-                                                &mut self.setup_sections,
-                                                profile,
-                                                ui,
-                                                part,
-                                                section_statuses
-                                                    .get(&part.key)
-                                                    .copied(),
-                                            );
-                                    }
-                                }
-                                extra_changed
+                                Self::section_rows(
+                                    &mut self.setup_sections,
+                                    profile,
+                                    ui,
+                                    &map_extras,
+                                    &section_statuses,
+                                )
                             },
                         );
                         // Objects and Biomes is the visible
@@ -1944,7 +2058,6 @@ impl Setup {
                         if changed {
                             self.save_selection();
                         }
-                        self.mesh_depth_controls(ui);
                         for (group, title) in [
                             ("Encyclopedia", "Encyclopedia"),
                             ("Crafting", "Crafting"),
@@ -1959,6 +2072,7 @@ impl Setup {
                                 &section_statuses,
                             );
                         }
+                        self.unfinished_group(ui, &section_statuses, &statuses);
                         ui.separator();
                     } else if matches!(&self.mode, ImportMode::Section(key) if ["terrain", "mesh3d", "terrain-colours", "map", "all"].contains(&key.as_str())) {
                         crate::ui_polish::labelled_combo_box(
@@ -2327,10 +2441,17 @@ mod tests {
         setup.selection.mesh_depth.insert("full-1m".into());
         assert!(!render(&mut setup).iter().any(|label| label == "Mesh Depth"));
         assert!(setup.mesh_depth_snapshot().is_none());
-        // Feature on: opt-in visible, defaults 8192 and 1024 MB.
+        // Feature on: Mesh Depth lives in the collapsed Unfinished
+        // group, defaults 8192 and 1024 MB.
         setup.mesh_depth_feature = true;
         setup.selection.mesh_depth.clear();
-        assert!(render(&mut setup).iter().any(|label| label == "Mesh Depth"));
+        let labels = render(&mut setup);
+        assert!(
+            labels
+                .iter()
+                .any(|label| label.starts_with("Unfinished – 0 Selected")),
+            "{labels:?}"
+        );
         assert!(setup.mesh_depth_snapshot().is_none());
         setup.selection.mesh_depth.insert("full-1m".into());
         let snapshot = setup.mesh_depth_snapshot().unwrap();

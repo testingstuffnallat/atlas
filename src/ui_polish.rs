@@ -2369,6 +2369,28 @@ pub fn metric_row(ui: &mut egui::Ui, values: &[(&str, String)]) {
 pub const BADGE_HORIZONTAL_PADDING: f32 = 14.0;
 /// The one badge visual: a tinted pill. Returns its response and
 /// shows the full text on hover, since rows may truncate around it.
+/// Badge whose text wraps instead of truncating to an ellipsis:
+/// setup estimate/status badges must stay fully readable in their
+/// column, wrapping below the label when narrow.
+pub fn badge_wrapped(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
+    let response = egui::Frame::new()
+        .fill(color.gamma_multiply(0.12))
+        .inner_margin(egui::Margin::symmetric(
+            (BADGE_HORIZONTAL_PADDING / 2.0) as i8,
+            3,
+        ))
+        .corner_radius(BADGE_RADIUS)
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(RichText::new(text).small().strong().color(color))
+                    .wrap_mode(egui::TextWrapMode::Wrap)
+                    .selectable(false),
+            );
+        })
+        .response;
+    response.hover_text_once(text)
+}
+
 pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
     let response = egui::Frame::new()
         .fill(color.gamma_multiply(0.12))

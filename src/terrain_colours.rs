@@ -238,7 +238,66 @@ fn sanitise_materials(materials: &mut [Material]) -> Vec<String> {
 /// Whether a composed view can offer Terrain Textures: mesh,
 /// mapping and palette must all be present. Bounded metadata checks
 /// only; `load` still validates geometry, types and images.
+/// Stamp-cached `available`: called every Map frame while Terrain
+/// Textures is on, it previously re-read and re-parsed two indexes
+/// per frame. Four metadata stamps detect external changes.
 pub fn available(root: &Path) -> bool {
+    fn stamp(path: &Path) -> (u64, u128) {
+        std::fs::metadata(path)
+            .map(|meta| {
+                (
+                    meta.len(),
+                    meta.modified()
+                        .ok()
+                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|duration| duration.as_nanos())
+                        .unwrap_or(0),
+                )
+            })
+            .unwrap_or_default()
+    }
+    let dir = root.join("terrain-colours");
+    let key = (
+        root.to_path_buf(),
+        stamp(&root.join("mesh3d/terrain.bin")),
+        stamp(&dir.join("index.json")),
+        stamp(&dir.join("vertex-types.bin")),
+        stamp(&dir.join("material-sampling-index.json")),
+        stamp(&root.join("mesh3d/index.json")),
+        // Palette image presence is part of availability.
+        stamp(&dir),
+    );
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<
+            Option<(
+                (
+                    std::path::PathBuf,
+                    (u64, u128),
+                    (u64, u128),
+                    (u64, u128),
+                    (u64, u128),
+                    (u64, u128),
+                    (u64, u128),
+                ),
+                bool,
+            )>,
+        >,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(cache) = cache.lock()
+        && let Some((cached_key, value)) = &*cache
+        && *cached_key == key
+    {
+        return *value;
+    }
+    let value = available_uncached(root);
+    if let Ok(mut cache) = cache.lock() {
+        *cache = Some((key, value));
+    }
+    value
+}
+
+fn available_uncached(root: &Path) -> bool {
     if !root.join("mesh3d/terrain.bin").is_file() {
         return false;
     }

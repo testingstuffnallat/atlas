@@ -36,6 +36,9 @@ def _profile(game):
     return game if isinstance(game, GameProfile) else profile_for_id(game)
 
 
+UNFINISHED = {"aurora-models", "base-models", "object-models", "fragment-models"}
+
+
 # Use the authored ownership catalog as the single source of truth for import and deletion boundaries.
 def selected(key, game):
     profile = _profile(game)
@@ -46,8 +49,16 @@ def selected(key, game):
     ]
     if key == "all":
         return available
+    if key == "unfinished":
+        return [p for p in available if p["key"] in UNFINISHED]
     if key in GROUPS:
-        return [p for p in available if p["group"] == GROUPS[key]]
+        # Ordinary Map/Tools groups exclude unfinished models;
+        # those import/delete together only through "unfinished".
+        return [
+            p
+            for p in available
+            if p["group"] == GROUPS[key] and p["key"] not in UNFINISHED
+        ]
     parts = [p for p in available if p["key"] == key]
     if not parts:
         raise ValueError("Dataset is unavailable for " + profile.id + ": " + key)

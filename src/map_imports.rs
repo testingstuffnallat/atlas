@@ -109,7 +109,7 @@ pub fn cached_statuses(ui: &egui::Ui, game: crate::game_profile::Game, root: &Pa
 /// Start legacy migration once per root in the background, so
 /// Import Data shows migrated artifacts without blocking the UI on
 /// hashing. The runner also migrates at job start.
-fn trigger_migration(ctx: &egui::Context, game: crate::game_profile::Game, root: &Path) {
+pub fn trigger_migration(ctx: &egui::Context, game: crate::game_profile::Game, root: &Path) {
     static STARTED: std::sync::Mutex<Option<std::collections::BTreeSet<PathBuf>>> =
         std::sync::Mutex::new(None);
     let root = root.to_path_buf();
@@ -136,8 +136,21 @@ pub fn compact_estimate_label(
     artifact: &ArtifactRef,
     mesh_depth_resolution: usize,
 ) -> Option<String> {
-    if matches!(artifact.kind, ArtifactKind::Palette | ArtifactKind::Mapping) {
+    if artifact.kind == ArtifactKind::Mapping {
         return None;
+    }
+    if artifact.kind == ArtifactKind::Palette {
+        // No defensible palette-only split exists; show the
+        // measured combined Palette + Mapping centre, labelled.
+        let (bytes, seconds) = crate::estimates::combined_textures(
+            1.0,
+            true,
+            game == crate::game_profile::Game::BelowZero,
+        );
+        return Some(format!(
+            "With Mapping, ~{}",
+            crate::estimates::option_estimate(bytes, seconds)
+        ));
     }
     if artifact.kind == ArtifactKind::MeshDepth {
         let (bytes, seconds) = crate::estimates::mesh_depth(mesh_depth_resolution);
@@ -370,6 +383,7 @@ impl SourceRow {
     }
     /// Artifact ids by structural detail row and column. Empty
     /// cells preserve alignment where a column has no detail.
+    #[cfg(test)]
     fn detail_row_ids(&self, columns: &[MapColumn]) -> Vec<Vec<Option<String>>> {
         (0..self.detail_count(columns))
             .map(|detail| {
@@ -474,12 +488,11 @@ fn table_detail_height(ui: &egui::Ui, widths: &[f32], panel: bool) -> f32 {
 fn map_data_table(
     ui: &mut egui::Ui,
     game: crate::game_profile::Game,
-    mesh_depth_enabled: bool,
+    columns: Vec<MapColumn>,
     panel: bool,
     mut cell: impl FnMut(&mut egui::Ui, MapColumn, &SourceRow, usize),
 ) {
     let sources = source_rows(game);
-    let columns = map_columns(mesh_depth_enabled);
     let widths = table_widths(ui, &columns, panel);
     let row_height = crate::ui_polish::row_height(ui);
     let narrowest = widths.iter().skip(1).copied().fold(f32::INFINITY, f32::min);
@@ -551,11 +564,11 @@ fn status_badge(
     let status = statuses.and_then(|statuses| statuses.get(artifact));
     if let Some(status) = status {
         if status.failed {
-            crate::ui_polish::badge(ui, "Failed Import", crate::ui_polish::RED());
+            crate::ui_polish::badge_wrapped(ui, "Failed Import", crate::ui_polish::RED());
             return;
         }
         if status.ready {
-            crate::ui_polish::badge(
+            crate::ui_polish::badge_wrapped(
                 ui,
                 &format!("Imported, {}", size(status.bytes)),
                 crate::ui_polish::GREEN(),
@@ -564,12 +577,12 @@ fn status_badge(
         }
         if status.present {
             let detail = status.detail.as_deref().unwrap_or("Not Imported");
-            crate::ui_polish::badge(ui, detail, crate::ui_polish::GOLD());
+            crate::ui_polish::badge_wrapped(ui, detail, crate::ui_polish::GOLD());
             return;
         }
     }
     if let Some(estimate) = compact_estimate_label(game, artifact, mesh_depth_resolution) {
-        crate::ui_polish::badge(ui, &estimate, crate::ui_polish::MUTED());
+        crate::ui_polish::badge_wrapped(ui, &estimate, crate::ui_polish::MUTED());
     }
 }
 
@@ -641,13 +654,25 @@ fn selected_total_label(
     })
 }
 
-pub fn section_status_badge(ui: &mut egui::Ui, status: Option<crate::data_manager::SectionStatus>) {
-    match status {
-        Some(crate::data_manager::SectionStatus::Imported) => {
-            crate::ui_polish::badge(ui, "Imported", crate::ui_polish::GREEN());
+pub fn section_status_badge(ui: &mut egui::Ui, state: Option<crate::data_manager::SectionState>) {
+    use crate::data_manager::SectionStatus;
+    match state {
+        Some(state) if state.status == SectionStatus::Imported => {
+            crate::ui_polish::badge_wrapped(
+                ui,
+                &format!("Imported, {}", size(state.bytes)),
+                crate::ui_polish::GREEN(),
+            );
         }
-        Some(crate::data_manager::SectionStatus::FailedImport) => {
-            crate::ui_polish::badge(ui, "Failed Import", crate::ui_polish::RED());
+        Some(state) if state.status == SectionStatus::Partial => {
+            crate::ui_polish::badge_wrapped(
+                ui,
+                &format!("Partial, {}", size(state.bytes)),
+                crate::ui_polish::GOLD(),
+            );
+        }
+        Some(_) => {
+            crate::ui_polish::badge_wrapped(ui, "Failed Import", crate::ui_polish::RED());
         }
         None => {}
     }
@@ -661,23 +686,21 @@ pub fn selection_controls(
     game: crate::game_profile::Game,
     statuses: Option<&Statuses>,
     selection: &mut Selection,
-    mesh_depth_enabled: bool,
+    _mesh_depth_enabled: bool,
     mesh_depth_resolution: usize,
-    world: Option<(&mut bool, Option<crate::data_manager::SectionStatus>)>,
+    world: Option<(&mut bool, Option<crate::data_manager::SectionState>)>,
     mut extra_rows: impl FnMut(&mut egui::Ui) -> bool,
 ) -> bool {
     let mut changed = false;
     crate::ui_polish::card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.strong("Map Data");
-            if let Some(total) = selected_total_label(
-                game,
-                selection,
-                statuses,
-                mesh_depth_enabled,
-                mesh_depth_resolution,
-            ) {
-                crate::ui_polish::badge(ui, &total, crate::ui_polish::ACCENT());
+            // Mesh Depth lives in Unfinished; Map Data total is
+            // ordinary Map Data only.
+            if let Some(total) =
+                selected_total_label(game, selection, statuses, false, mesh_depth_resolution)
+            {
+                crate::ui_polish::badge_wrapped(ui, &total, crate::ui_polish::ACCENT());
             }
         });
         ui.separator();
@@ -691,7 +714,7 @@ pub fn selection_controls(
                 section_status_badge(ui, world_status);
                 if world_status.is_none() {
                     let below_zero = game == crate::game_profile::Game::BelowZero;
-                    crate::ui_polish::badge(
+                    crate::ui_polish::badge_wrapped(
                         ui,
                         &format!(
                             "~{}",
@@ -724,7 +747,7 @@ pub fn selection_controls(
         map_data_table(
             ui,
             game,
-            mesh_depth_enabled,
+            map_columns(false),
             false,
             |ui, column, source, detail| {
                 match column {
@@ -824,6 +847,47 @@ pub fn selection_controls(
     changed
 }
 
+/// Per-mesh Mesh Depth checkboxes for setup's Unfinished group.
+/// Checking one auto-checks its exact Mesh and a matching Grid
+/// through the shared selection logic.
+pub fn mesh_depth_selection_controls(
+    ui: &mut egui::Ui,
+    game: crate::game_profile::Game,
+    statuses: Option<&Statuses>,
+    selection: &mut Selection,
+    mesh_depth_resolution: usize,
+) -> bool {
+    let mut changed = false;
+    for source in source_rows(game) {
+        ui.strong(source.label);
+        for option in &source.meshes {
+            let grid = selection
+                .mesh_depth_pairs()
+                .into_iter()
+                .find(|pair| pair.id == option.id)
+                .and_then(|pair| pair.grid_id)
+                .or_else(|| map_artifacts::grid_id_for(&option.id))
+                .unwrap_or_else(|| map_artifacts::DEFAULT_GRID_ID.to_owned());
+            let artifact = ArtifactRef::mesh_depth(&option.id, &grid);
+            let label = map_artifacts::detail_label(option);
+            let checked = selection.mesh_depth.contains(&option.id);
+            if let Some(value) = selection_detail_row(
+                ui,
+                game,
+                &artifact,
+                &label,
+                checked,
+                statuses,
+                mesh_depth_resolution,
+            ) {
+                apply_selection_change(selection, &artifact, value);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 fn action_buttons(
     ui: &mut egui::Ui,
     busy: bool,
@@ -851,16 +915,14 @@ fn action_buttons(
             "import"
         });
     }
-    let delete = ui.add_enabled(
-        !busy && present,
-        crate::ui_polish::danger_button("Delete\u{2026}"),
-    );
-    if busy {
-        delete.disabled_hover_text_once("Wait for the current import to finish.");
-    } else if !present {
-        delete.disabled_hover_text_once("Nothing imported to delete.");
-    } else if delete.clicked() {
-        action = Some("delete");
+    // No Delete button when nothing is imported.
+    if present {
+        let delete = ui.add_enabled(!busy, crate::ui_polish::danger_button("Delete\u{2026}"));
+        if busy {
+            delete.disabled_hover_text_once("Wait for the current import to finish.");
+        } else if delete.clicked() {
+            action = Some("delete");
+        }
     }
     action
 }
@@ -887,7 +949,7 @@ fn panel_detail_row(
             ui.horizontal_wrapped(|ui| {
                 ui.label(label);
                 if let Some(extra) = extra_badge {
-                    crate::ui_polish::badge(ui, extra, crate::ui_polish::MUTED());
+                    crate::ui_polish::badge_wrapped(ui, extra, crate::ui_polish::MUTED());
                 }
                 status_badge(
                     ui,
@@ -934,13 +996,34 @@ pub fn panel(
     game: crate::game_profile::Game,
     root: &Path,
     busy: bool,
-    mesh_depth_enabled: bool,
+    _mesh_depth_enabled: bool,
+) -> Option<Request> {
+    panel_impl(ui, game, root, busy, false)
+}
+
+/// Mesh Depth management inside Import Data's Unfinished group:
+/// same statuses, actions and bulk controls, Mesh Depth only.
+pub fn mesh_depth_panel(
+    ui: &mut egui::Ui,
+    game: crate::game_profile::Game,
+    root: &Path,
+    busy: bool,
+) -> Option<Request> {
+    panel_impl(ui, game, root, busy, true)
+}
+
+fn panel_impl(
+    ui: &mut egui::Ui,
+    game: crate::game_profile::Game,
+    root: &Path,
+    busy: bool,
+    mesh_depth_only: bool,
 ) -> Option<Request> {
     trigger_migration(ui.ctx(), game, root);
     let statuses = cached_statuses(ui, game, root);
     let mut request = None;
 
-    let background_id = ui.id().with("map_artifact_background");
+    let background_id = ui.id().with(("map_artifact_background", mesh_depth_only));
     let mut background = ui
         .ctx()
         .data_mut(|data| data.get_temp::<bool>(background_id))
@@ -950,11 +1033,17 @@ pub fn panel(
     ui.ctx()
         .data_mut(|data| data.insert_temp(background_id, background));
 
-    let scope_id = ui.id().with("map_artifact_scope");
+    let scope_id = ui.id().with(("map_artifact_scope", mesh_depth_only));
     let mut scope = ui
         .ctx()
         .data_mut(|data| data.get_temp::<String>(scope_id))
-        .unwrap_or_else(|| "all".into());
+        .unwrap_or_else(|| {
+            if mesh_depth_only {
+                "mesh-depth".into()
+            } else {
+                "all".into()
+            }
+        });
     crate::ui_polish::button_group(ui, |ui| {
         egui::ComboBox::from_id_salt("map_artifact_scope")
             .selected_text(match scope.as_str() {
@@ -965,16 +1054,17 @@ pub fn panel(
                 _ => "All Map Data",
             })
             .show_ui(ui, |ui| {
-                for (value, label) in [
-                    ("all", "All Map Data"),
-                    ("grids", "Terrain Grids"),
-                    ("meshes", "Terrain Mesh"),
-                    ("textures", "Palette and Mappings"),
-                ] {
-                    ui.selectable_value(&mut scope, value.into(), label);
-                }
-                if mesh_depth_enabled {
+                if mesh_depth_only {
                     ui.selectable_value(&mut scope, "mesh-depth".into(), "Mesh Depth");
+                } else {
+                    for (value, label) in [
+                        ("all", "All Map Data"),
+                        ("grids", "Terrain Grids"),
+                        ("meshes", "Terrain Mesh"),
+                        ("textures", "Palette and Mappings"),
+                    ] {
+                        ui.selectable_value(&mut scope, value.into(), label);
+                    }
                 }
             });
         for (action, label) in [
@@ -1003,10 +1093,7 @@ pub fn panel(
                                 ArtifactKind::Palette | ArtifactKind::Mapping
                             ),
                             "mesh-depth" => status.artifact.kind == ArtifactKind::MeshDepth,
-                            _ => {
-                                mesh_depth_enabled
-                                    || status.artifact.kind != ArtifactKind::MeshDepth
-                            }
+                            _ => status.artifact.kind != ArtifactKind::MeshDepth,
                         };
                         in_scope
                             && match action {
@@ -1026,32 +1113,42 @@ pub fn panel(
     ui.ctx().data_mut(|data| data.insert_temp(scope_id, scope));
 
     crate::ui_polish::card(ui, |ui| {
-        ui.strong("Map Data");
-        ui.separator();
-        // Shared palette: one row above the source table.
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Texture Palette");
-            status_badge(
-                ui,
-                game,
-                &ArtifactRef::palette(),
-                Some(&statuses),
-                crate::mesh_depth::DEFAULT_RESOLUTION,
-            );
-            let status = statuses.get(&ArtifactRef::palette());
-            let ready = status.is_some_and(|status| status.ready);
-            let present = status.is_some_and(|status| status.present);
-            if let Some(action) = action_buttons(ui, busy, ready, present, false)
-                && request.is_none()
-            {
-                request = Some(Request::new(action, vec![ArtifactRef::palette()]));
-            }
+        ui.strong(if mesh_depth_only {
+            "Mesh Depth"
+        } else {
+            "Map Data"
         });
         ui.separator();
+        // Shared palette: one row above the source table.
+        if !mesh_depth_only {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Texture Palette");
+                status_badge(
+                    ui,
+                    game,
+                    &ArtifactRef::palette(),
+                    Some(&statuses),
+                    crate::mesh_depth::DEFAULT_RESOLUTION,
+                );
+                let status = statuses.get(&ArtifactRef::palette());
+                let ready = status.is_some_and(|status| status.ready);
+                let present = status.is_some_and(|status| status.present);
+                if let Some(action) = action_buttons(ui, busy, ready, present, false)
+                    && request.is_none()
+                {
+                    request = Some(Request::new(action, vec![ArtifactRef::palette()]));
+                }
+            });
+            ui.separator();
+        }
         map_data_table(
             ui,
             game,
-            mesh_depth_enabled,
+            if mesh_depth_only {
+                vec![MapColumn::MeshDepth]
+            } else {
+                map_columns(false)
+            },
             true,
             |ui, column, source, detail| match column {
                 MapColumn::Grids => {
@@ -1293,10 +1390,11 @@ mod tests {
             "Full Terrain",
             "4096 × 4096",
             "1/2 m",
-            "Mesh Depth",
         ] {
             assert!(labels.iter().any(|label| label == expected), "{expected}");
         }
+        // Mesh Depth management lives in Unfinished, not Map Imports.
+        assert!(!labels.iter().any(|label| label == "Mesh Depth"));
         assert!(!labels.iter().any(|label| label.contains("Full Mesh")));
         assert!(!labels.iter().any(|label| label.contains("Map Artifacts")));
         assert!(!labels.iter().any(|label| label.contains("inferred")));

@@ -81,7 +81,12 @@ def plan(args, profile):
                 result += ["extract_routes_placement.py"]
             elif key in ("world", "sites", "item-data"):
                 result += world_scripts(profile)
-            elif key not in ("aurora-models", "base-models", "object-models"):
+            elif key not in (
+                "aurora-models",
+                "base-models",
+                "object-models",
+                "unfinished",
+            ):
                 result += (
                     world_scripts(profile)
                     + terrain(source)

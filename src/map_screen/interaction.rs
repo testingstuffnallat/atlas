@@ -496,9 +496,18 @@ impl Atlas {
                                         ui.weak(self.biome_mesh_note());
                                     }
                                     let available = self.terrain_textures_available;
-                                    let terrain = ui.add_enabled(available, egui::Checkbox::new(&mut self.terrain_colours, "Terrain Textures"));
-                                    toggles_changed |= terrain.changed();
-                                    if available { terrain.hover_text_once("Show the game's ground textures in both maps."); } else { terrain.disabled_hover_text_once("No Terrain Textures"); }
+                                    // Short badge in the same wrapped row;
+                                    // a disabled-hover tooltip overlapped
+                                    // the Terrain LOD row below.
+                                    ui.horizontal_wrapped(|ui| {
+                                        let terrain = ui.add_enabled(available, egui::Checkbox::new(&mut self.terrain_colours, "Terrain Textures"));
+                                        toggles_changed |= terrain.changed();
+                                        if available {
+                                            terrain.hover_text_once("Show the game's ground textures in both maps.");
+                                        } else {
+                                            crate::ui_polish::badge_wrapped(ui, "No Terrain Textures", crate::ui_polish::GOLD());
+                                        }
+                                    });
                                     ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.trim_map_edge, "Trim Map Edge"))
                                         .hover_text_once("Cut off terrain texture and mesh outside the world, crater or void edge.");
                                     toggles_changed |= ui.add_enabled(self.mesh_available, egui::Checkbox::new(&mut self.terrain_lod, "Terrain LOD"))

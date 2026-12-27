@@ -56,14 +56,25 @@ pub fn setup_parts(game: atlas_core::Game) -> Vec<&'static Part> {
         .collect()
 }
 
-/// Default-off unfinished model sections; every other supported
-/// setup part defaults on, preserving previous effective defaults
-/// (Map extras previously imported with the core map).
+/// Default-off unfinished model sections. They live in their own
+/// collapsed Unfinished group in setup and Import Data, never
+/// mixed into ordinary Map/Tools groups or their completeness.
+pub const UNFINISHED_KEYS: [&str; 4] = [
+    "aurora-models",
+    "base-models",
+    "object-models",
+    "fragment-models",
+];
+
+pub fn is_unfinished_part(key: &str) -> bool {
+    UNFINISHED_KEYS.contains(&key)
+}
+
+/// Every other supported setup part defaults on, preserving
+/// previous effective defaults (Map extras previously imported
+/// with the core map).
 pub fn setup_part_default(key: &str) -> bool {
-    !matches!(
-        key,
-        "fragment-models" | "aurora-models" | "base-models" | "object-models"
-    )
+    !is_unfinished_part(key)
 }
 
 pub fn default_setup_sections(game: atlas_core::Game) -> BTreeSet<String> {
@@ -182,7 +193,17 @@ pub fn expand_setup_sections(
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SectionStatus {
     Imported,
+    Partial,
     FailedImport,
+}
+
+/// Setup badge state for one section: status plus actual imported
+/// bytes, so reopened setup shows "Imported, 55.6 MB" from the
+/// same inventory Import Data reports, not an estimate.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SectionState {
+    pub status: SectionStatus,
+    pub bytes: u64,
 }
 
 /// Imported/Failed status per setup part, cached by file metadata
@@ -191,12 +212,12 @@ pub enum SectionStatus {
 pub fn section_statuses_cached(
     game: atlas_core::Game,
     root: &Path,
-) -> BTreeMap<String, SectionStatus> {
+) -> BTreeMap<String, SectionState> {
     type Stamp = Vec<(String, u64, u128)>;
     struct Cached {
         stamp: Stamp,
         checked_at: std::time::Instant,
-        statuses: BTreeMap<String, SectionStatus>,
+        statuses: BTreeMap<String, SectionState>,
     }
     static CACHE: OnceLock<
         std::sync::Mutex<std::collections::HashMap<(atlas_core::Game, PathBuf), Cached>>,
@@ -248,13 +269,39 @@ pub fn section_statuses_cached(
     let failures = crate::import_failures::failures_for_data(root);
     let mut statuses = BTreeMap::new();
     for part in setup_parts(game) {
+        let mut present = 0usize;
+        let mut bytes = 0u64;
+        for file in &part.files {
+            let (count, file_bytes) = size(&root.join(file));
+            if count > 0 && file_bytes > 0 {
+                present += 1;
+                bytes += file_bytes;
+            }
+        }
         if failures.contains_key(&part.key) {
-            statuses.insert(part.key.clone(), SectionStatus::FailedImport);
-        } else if part.files.iter().all(|file| {
-            let (count, bytes) = size(&root.join(file));
-            count > 0 && bytes > 0
-        }) {
-            statuses.insert(part.key.clone(), SectionStatus::Imported);
+            statuses.insert(
+                part.key.clone(),
+                SectionState {
+                    status: SectionStatus::FailedImport,
+                    bytes,
+                },
+            );
+        } else if present == part.files.len() && !part.files.is_empty() {
+            statuses.insert(
+                part.key.clone(),
+                SectionState {
+                    status: SectionStatus::Imported,
+                    bytes,
+                },
+            );
+        } else if present > 0 {
+            statuses.insert(
+                part.key.clone(),
+                SectionState {
+                    status: SectionStatus::Partial,
+                    bytes,
+                },
+            );
         }
     }
     cache.insert(
@@ -301,12 +348,26 @@ fn group_for_key(key: &str) -> Option<&'static str> {
 pub fn section_option_keys(game: atlas_core::Game, key: &str) -> Vec<String> {
     let mut keys = vec![key.to_owned()];
     if key == "all" {
-        keys.extend(parts_for(game).into_iter().map(|part| part.key.clone()));
+        // All Import Data reimports the ordinary defaults; it must
+        // not claim or clear Unfinished parts it does not attempt.
+        keys.extend(
+            parts_for(game)
+                .into_iter()
+                .filter(|part| !is_unfinished_part(&part.key))
+                .map(|part| part.key.clone()),
+        );
+    } else if key == "unfinished" {
+        keys.extend(
+            parts_for(game)
+                .into_iter()
+                .filter(|part| is_unfinished_part(&part.key))
+                .map(|part| part.key.clone()),
+        );
     } else if let Some(group) = group_for_key(key) {
         keys.extend(
             parts_for(game)
                 .into_iter()
-                .filter(|part| part.group == group)
+                .filter(|part| part.group == group && !is_unfinished_part(&part.key))
                 .map(|part| part.key.clone()),
         );
     }
@@ -328,7 +389,14 @@ fn owned_for(game: atlas_core::Game, key: &str) -> Vec<String> {
     parts_for(game)
         .iter()
         .filter(|p| {
-            key == "all" || p.key == key || group_for_key(key).is_some_and(|group| p.group == group)
+            // All totals honestly include imported Unfinished data;
+            // ordinary group totals exclude it, and Unfinished owns
+            // exactly its own parts.
+            key == "all"
+                || p.key == key
+                || (key == "unfinished" && is_unfinished_part(&p.key))
+                || (group_for_key(key).is_some_and(|group| p.group == group)
+                    && !is_unfinished_part(&p.key))
         })
         .flat_map(|p| p.files.clone())
         .collect()
@@ -358,7 +426,6 @@ struct Snapshot {
     /// Per-row (files, bytes, partial), computed once in the
     /// background snapshot instead of cloning catalog file lists
     /// for every row on every frame.
-    present: BTreeSet<String>,
     totals: BTreeMap<String, (u64, u64, bool)>,
     terrain: Option<String>,
     invalid_events: bool,
@@ -435,12 +502,13 @@ impl Snapshot {
         let invalid_events =
             present.contains("events.json") && crate::events::load_document(root).is_err();
         let artifacts_root = atlas_core::map_artifacts::artifacts_root(root);
-        let artifacts = ["grids", "meshes", "palette", "mappings", "mesh-depth"]
+        let artifacts = ["grids", "meshes", "palette", "mappings"]
             .iter()
             .map(|name| size(&artifacts_root.join(name)))
             .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        let mesh_depth = size(&artifacts_root.join("mesh-depth"));
         let mut totals: BTreeMap<String, (u64, u64, bool)> = BTreeMap::new();
-        let mut row_keys: Vec<String> = vec!["all".into()];
+        let mut row_keys: Vec<String> = vec!["all".into(), "unfinished".into()];
         for group in [
             "Map",
             "Encyclopedia",
@@ -462,7 +530,24 @@ impl Snapshot {
                 total.0 += artifacts.0;
                 total.1 += artifacts.1;
             }
-            let partial = owned.iter().any(|name| {
+            if matches!(key.as_str(), "all" | "unfinished") {
+                total.0 += mesh_depth.0;
+                total.1 += mesh_depth.1;
+            }
+            // Completeness is ordinary-only for All: absent
+            // Unfinished data never makes a complete ordinary
+            // dataset read Partial. Unfinished itself is partial
+            // when only some of its parts are present.
+            let partial_owned: Vec<String> = if key == "all" {
+                catalog
+                    .iter()
+                    .filter(|part| !is_unfinished_part(&part.key))
+                    .flat_map(|part| part.files.clone())
+                    .collect()
+            } else {
+                owned.clone()
+            };
+            let partial = partial_owned.iter().any(|name| {
                 !name.ends_with("icons.json")
                     && !name.ends_with("event-audio.json")
                     && !present.contains(name)
@@ -472,7 +557,6 @@ impl Snapshot {
         Self {
             game,
             root: root.to_path_buf(),
-            present,
             totals,
             terrain,
             invalid_events,
@@ -658,11 +742,16 @@ impl Manager {
                         keys.push(feature.to_owned());
                     }
                 }
-                if matches!(key.as_str(), "all" | "map") {
+                if matches!(key.as_str(), "all" | "map" | "unfinished") {
                     keys.extend(
                         crate::import_failures::failures_for_data(&state_root)
                             .into_keys()
-                            .filter(|k| k.starts_with("map-artifact:")),
+                            .filter(|k| {
+                                k.starts_with("map-artifact:")
+                                    && (key != "map" || !k.starts_with("map-artifact:mesh-depth:"))
+                                    && (key != "unfinished"
+                                        || k.starts_with("map-artifact:mesh-depth:"))
+                            }),
                     );
                 }
                 if key == "all" {
@@ -707,7 +796,14 @@ impl Manager {
             "base-planner" | "base planning" => crate::import_failures::gate_keys("base-planner"),
             // Entire Tools section only: the planning part row must
             // not read Failed Import for a sibling part's failure.
-            "tools" => &["tools", "planning", "fragment-models", "field-guide"],
+            "tools" => &["tools", "planning", "field-guide"],
+            "unfinished" => &[
+                "unfinished",
+                "aurora-models",
+                "base-models",
+                "object-models",
+                "fragment-models",
+            ],
             "map" => &[
                 "map",
                 "map-mesh",
@@ -719,23 +815,29 @@ impl Manager {
                 "item-data",
                 "sites",
                 "world_features",
-                "aurora-models",
-                "base-models",
-                "object-models",
             ],
             _ => &[],
+        };
+        let unfinished_failure = |failure_key: &str| {
+            is_unfinished_part(failure_key)
+                || failure_key == "unfinished"
+                || failure_key.starts_with("map-artifact:mesh-depth:")
         };
         let failed = (snapshot.is_some_and(|s| s.invalid_events)
             && matches!(key, "all" | "events" | "event-entries"))
             || failures.contains_key(key)
             || feature_keys.iter().any(|k| failures.contains_key(*k))
-            || (key == "all" && !failures.is_empty())
+            || (key == "all" && failures.keys().any(|k| !unfinished_failure(k)))
+            || (key == "unfinished" && failures.keys().any(|k| unfinished_failure(k)))
             || (key == "map"
-                && failures
-                    .keys()
-                    .any(|k| k.starts_with("map:") || k.starts_with("map-artifact:")))
+                && failures.keys().any(|k| {
+                    k.starts_with("map:")
+                        || (k.starts_with("map-artifact:")
+                            && !k.starts_with("map-artifact:mesh-depth:"))
+                }))
             || parts_for(game).iter().any(|part| {
                 group_for_key(key).is_some_and(|group| part.group == group)
+                    && !is_unfinished_part(&part.key)
                     && failures.contains_key(&part.key)
             });
         let status = if failed {
@@ -773,15 +875,15 @@ impl Manager {
         // derive from the available width alone, so every row in a
         // section lines up.
         let gap = crate::ui_polish::SPACE_LG;
-        // A failed or missing section offers "Import", never
-        // "Replace": it must not look available. Ellipsis is only
-        // for the Delete confirmation dialog.
+        // A failed or missing section offers "Import"; existing
+        // data offers "Reimport", matching Map Imports. Ellipsis
+        // is only for the Delete confirmation dialog.
         let import_label = if count == 0 || failed {
             "Import"
         } else {
-            "Replace"
+            "Reimport"
         };
-        let import_width = crate::ui_polish::button_width(ui, "Replace");
+        let import_width = crate::ui_polish::button_width(ui, "Reimport");
         let delete_width = crate::ui_polish::button_width(ui, "Delete…");
         let available = ui.available_width();
         let stacked = available < import_width + delete_width + gap * 3.0 + 320.0;
@@ -837,14 +939,22 @@ impl Manager {
                 } else if button.clicked() {
                     action = Some(Action::Import(key.into()));
                 }
+                // No Delete button at all when nothing is imported:
+                // a disabled danger button still reads as an action.
+                // The reserved width keeps rows aligned.
+                if count == 0 {
+                    ui.allocate_exact_size(
+                        egui::vec2(delete_width, row_height),
+                        egui::Sense::hover(),
+                    );
+                    return;
+                }
                 let delete = ui.add_enabled(
-                    self.worker.is_none() && !self.imports_busy && count > 0,
+                    self.worker.is_none() && !self.imports_busy,
                     crate::ui_polish::danger_button("Delete…")
                         .min_size(egui::vec2(delete_width, row_height)),
                 );
-                if count == 0 {
-                    delete.disabled_hover_text_once("Nothing imported to delete.");
-                } else if self.worker.is_some() || self.imports_busy {
+                if self.worker.is_some() || self.imports_busy {
                     delete.disabled_hover_text_once(
                         "Wait for the current import or deletion to finish.",
                     );
@@ -955,6 +1065,7 @@ impl Manager {
                             }
                             for part in parts_for(game).into_iter().filter(|p| {
                                 p.group == group
+                                    && !is_unfinished_part(&p.key)
                                     // Terrain grids, mesh and palette/
                                     // mapping are modular artifacts,
                                     // managed in Map Imports below.
@@ -998,6 +1109,48 @@ impl Manager {
                         );
                     }
                 }
+                crate::ui_polish::collapsing_section_state(
+                    ui,
+                    "game-data-unfinished",
+                    "Unfinished",
+                    false,
+                    sections_open,
+                    |ui| {
+                        if let Some(a) = self.row(
+                            ui,
+                            game,
+                            root,
+                            "unfinished",
+                            "Entire Section",
+                            &[],
+                            &failures,
+                        ) {
+                            action = Some(a)
+                        }
+                        for part in parts_for(game)
+                            .into_iter()
+                            .filter(|part| is_unfinished_part(&part.key))
+                        {
+                            if let Some(a) = self.row(
+                                ui,
+                                game,
+                                root,
+                                &part.key,
+                                &part.label,
+                                &part.requires,
+                                &failures,
+                            ) {
+                                action = Some(a)
+                            }
+                        }
+                        if mesh_depth_enabled
+                            && let Some(request) =
+                                crate::map_imports::mesh_depth_panel(ui, game, root, self.is_busy())
+                        {
+                            action = Some(Action::Profile(request));
+                        }
+                    },
+                );
             });
         });
         if let Some((key, label)) = self.confirm.clone() {
@@ -1064,30 +1217,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
     #[test]
-    fn tools_entire_section_key_imports_every_planning_part() {
-        // "planning" is one part; the entire Tools section must not
-        // reuse it or a failed sibling stays Failed Import.
+    fn tools_entire_section_key_imports_ordinary_planning_parts() {
+        // Fragment Models are Unfinished, excluded from Tools and
+        // selected through the Unfinished entire-section key.
         assert_eq!(group_key("Planning"), "tools");
         assert_eq!(
             section_option_keys(atlas_core::Game::Subnautica, "tools"),
-            ["field-guide", "fragment-models", "planning", "tools"]
+            ["field-guide", "planning", "tools"]
+        );
+        assert_eq!(
+            section_option_keys(atlas_core::Game::Subnautica, "unfinished"),
+            [
+                "aurora-models",
+                "base-models",
+                "fragment-models",
+                "object-models",
+                "unfinished",
+            ]
         );
         assert_eq!(
             section_option_keys(atlas_core::Game::Subnautica, "planning"),
             ["planning"]
         );
         let owned = owned_for(atlas_core::Game::Subnautica, "tools");
-        for file in [
-            "planning.json",
-            "commands.json",
-            "fragment-models",
-            "field-guide.json",
-        ] {
+        for file in ["planning.json", "commands.json", "field-guide.json"] {
             assert!(
                 owned.iter().any(|name| name == file),
                 "{file} not owned by tools"
             );
         }
+        assert!(!owned.iter().any(|name| name == "fragment-models"));
     }
     #[test]
     fn disconnected_delete_worker_restores_controls_and_reports_the_target() {
@@ -1296,8 +1455,14 @@ mod tests {
             "status starts at {} in a 1450px tab",
             partial.1.x
         );
-        // A long section label fits on one line too.
-        assert_eq!(find("Wreck, Lifepod and Static Prop Models").3, 1);
+        // A long section label fits on one line too. Unfinished
+        // models are collapsed by default, so use an ordinary one.
+        assert_eq!(find("PDA, Databox, Tablet and Other Sites").3, 1);
+        assert!(
+            !texts
+                .iter()
+                .any(|(text, ..)| text == "Wreck, Lifepod and Static Prop Models")
+        );
         // Delete buttons are pinned to the right edge of the tab, not
         // stranded beside a narrow column.
         let delete_right = texts
@@ -1325,9 +1490,10 @@ mod tests {
         std::fs::write(root.join("encyclopedia.json"), b"").unwrap();
         std::fs::write(root.join("recipes.json"), b"[]").unwrap();
         let snapshot = Snapshot::read(atlas_core::Game::Subnautica, &root);
-        assert!(!snapshot.present.contains("encyclopedia.json"));
-        assert!(!snapshot.present.contains("encyclopedia-images"));
-        assert!(snapshot.present.contains("recipes.json"));
+        assert!(snapshot.partial("encyclopedia-entries"));
+        assert!(snapshot.partial("encyclopedia-images"));
+        assert_eq!(snapshot.status("recipes"), (1, 2));
+        assert!(!snapshot.partial("recipes"));
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]

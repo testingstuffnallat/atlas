@@ -660,7 +660,23 @@ fn canonical_json(value: &serde_json::Value, out: &mut String) {
         serde_json::Value::Null => out.push_str("null"),
         serde_json::Value::Bool(true) => out.push_str("true"),
         serde_json::Value::Bool(false) => out.push_str("false"),
-        serde_json::Value::Number(number) => out.push_str(&number.to_string()),
+        serde_json::Value::Number(number) => {
+            // Cross-language canonical numbers: integral values as
+            // integers, other floats as IEEE-754 bits. Python and
+            // Rust format float exponents differently (1e-07 vs
+            // 1e-7), which made fresh palettes fail verification.
+            if let Some(value) = number.as_i64() {
+                out.push_str(&value.to_string());
+            } else if let Some(value) = number.as_u64() {
+                out.push_str(&value.to_string());
+            } else if let Some(value) = number.as_f64() {
+                if value.is_finite() && value.fract() == 0.0 && value.abs() < 9.0e15 {
+                    out.push_str(&(value as i64).to_string());
+                } else {
+                    out.push_str(&format!("f{:016x}", value.to_bits()));
+                }
+            }
+        }
         serde_json::Value::String(text) => {
             out.push('"');
             for ch in text.chars() {
@@ -712,6 +728,10 @@ fn canonical_json(value: &serde_json::Value, out: &mut String) {
 /// Palette fingerprint matching the importer: SHA-256 of the
 /// canonical material records with referenced PNG hashes folded in.
 pub fn palette_fingerprint(materials: &[serde_json::Value], folder: Option<&Path>) -> String {
+    // A PNG referenced by several materials/faces hashes once;
+    // the fingerprint output is unchanged.
+    let mut hashes: std::collections::HashMap<PathBuf, Option<String>> =
+        std::collections::HashMap::new();
     let mut records = Vec::new();
     for material in materials {
         let Some(object) = material.as_object() else {
@@ -730,9 +750,13 @@ pub fn palette_fingerprint(materials: &[serde_json::Value], folder: Option<&Path
                 };
                 if let Some(name) = name {
                     let path = folder.join(&name);
-                    if path.is_file()
-                        && let Ok(hash) = sha256_file(&path)
-                    {
+                    let hash = hashes
+                        .entry(path.clone())
+                        .or_insert_with(|| {
+                            path.is_file().then(|| sha256_file(&path).ok()).flatten()
+                        })
+                        .clone();
+                    if let Some(hash) = hash {
                         record.insert(format!("{key}_sha256"), serde_json::Value::String(hash));
                     }
                 }
@@ -1693,7 +1717,7 @@ pub fn statuses_for(game: Game, root: &Path) -> Statuses {
     {
         palette.ready = false;
         palette.usable = false;
-        palette.detail = Some("Texture Palette Materials Do Not Match".to_owned());
+        palette.detail = Some("Reimport Texture Palette".to_owned());
     }
     let mut mappings: Vec<Status> = mesh_options(game)
         .iter()
@@ -2101,22 +2125,31 @@ pub fn invalidate_status_cache(game: Game, root: &Path) {
         .remove(&(game, root.to_path_buf()));
 }
 
+/// Ready grid and mesh ids from one verification snapshot, so
+/// callers never verify every artifact twice for the two lists.
+pub fn choices_from(statuses: &Statuses) -> (Vec<String>, Vec<String>) {
+    (
+        statuses
+            .grids
+            .iter()
+            .filter(|status| status.ready)
+            .map(|status| status.artifact.id.clone())
+            .collect(),
+        statuses
+            .meshes
+            .iter()
+            .filter(|status| status.ready)
+            .map(|status| status.artifact.id.clone())
+            .collect(),
+    )
+}
+
 pub fn available_grids(game: Game, root: &Path) -> Vec<String> {
-    statuses_for(game, root)
-        .grids
-        .into_iter()
-        .filter(|status| status.ready)
-        .map(|status| status.artifact.id)
-        .collect()
+    choices_from(&statuses_for(game, root)).0
 }
 
 pub fn available_meshes(game: Game, root: &Path) -> Vec<String> {
-    statuses_for(game, root)
-        .meshes
-        .into_iter()
-        .filter(|status| status.ready)
-        .map(|status| status.artifact.id)
-        .collect()
+    choices_from(&statuses_for(game, root)).1
 }
 
 /// Mappings usable now: mapping, palette and mesh all ready.
@@ -2372,6 +2405,20 @@ pub fn compose_view(
     grid: Option<&str>,
     mesh: Option<&str>,
 ) -> Result<PathBuf, String> {
+    // Verification is game-agnostic here: the catalogue superset
+    // covers Mini2 pairs a Below Zero status list would hide.
+    let statuses = statuses_for(Game::Subnautica, root);
+    compose_view_with_statuses(root, grid, mesh, &statuses)
+}
+
+/// Compose reusing a verification snapshot the caller already
+/// paid for, instead of verifying every artifact again.
+pub fn compose_view_with_statuses(
+    root: &Path,
+    grid: Option<&str>,
+    mesh: Option<&str>,
+    statuses: &Statuses,
+) -> Result<PathBuf, String> {
     let grid_id = grid
         .map(|id| grid_id_for(id).ok_or_else(|| format!("Unknown Terrain Grid {id}")))
         .transpose()?;
@@ -2380,9 +2427,6 @@ pub fn compose_view(
     {
         return Err(format!("Unknown Terrain Mesh {mesh}"));
     }
-    // Verification is game-agnostic here: the catalogue superset
-    // covers Mini2 pairs a Below Zero status list would hide.
-    let statuses = statuses_for(Game::Subnautica, root);
     if let Some(grid) = &grid_id
         && !statuses.ready(&ArtifactRef::grid(grid))
     {
@@ -3326,6 +3370,19 @@ mod tests {
             material_fingerprint(&[1, 3])
         );
         assert_ne!(material_fingerprint(&[1]), material_fingerprint(&[2]));
+    }
+
+    #[test]
+    fn palette_fingerprint_cross_language_fixture() {
+        // Same fixture and hash as the Python test.
+        let materials: Vec<serde_json::Value> = serde_json::from_str(
+            r#"[{"type":7,"main":"café-🧪.png","color":[1e-07,1.0,-0.0,0.30000000000000004],"nested":{"b":null,"a":[true,123456789012345]}},{"type":3,"cap":{"texture":"x.png","scale":2.5}}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            palette_fingerprint(&materials, None),
+            "f3abf3774ca294961cb318a3686b11c1fb451ac610e2c33939d36302b96e64b5"
+        );
     }
 
     #[test]

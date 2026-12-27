@@ -4953,7 +4953,13 @@ class Importer:
 
         sampled = False
         map_ids = [part["key"] for part in parts if part["group"] == "Map"]
-        if map_ids and key != "terrain-colours":
+        # Unfinished-only imports run their model attempts below;
+        # the ordinary map branch would regenerate world/terrain
+        # outputs that are not owned or published here.
+        if map_ids and key != "terrain-colours" and any(
+            part_id not in ("aurora-models", "base-models", "object-models")
+            for part_id in map_ids
+        ):
             single = key if key in map_ids and key not in ("map", "all") else None
             if single is not None:
                 def run_single(single=single):

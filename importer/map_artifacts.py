@@ -339,6 +339,64 @@ def material_type_ids(materials):
     )
 
 
+def _canonical(value):
+    """Canonical form matching Rust `canonical_json` exactly.
+
+    Numbers: integral values as integers, other floats as
+    IEEE-754 bits, because Python and Rust format float
+    exponents differently (1e-07 vs 1e-7) and fresh palettes
+    failed verification. Strings escape non-ASCII as UTF-16
+    code units, matching the Rust side.
+    """
+    if value is None:
+        return "null"
+    if value is True:
+        return "true"
+    if value is False:
+        return "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if value == int(value) and abs(value) < 9.0e15:
+            return str(int(value))
+        return "f" + struct.pack(">d", value).hex()
+    if isinstance(value, str):
+        out = ['"']
+        for ch in value:
+            if ch == '"':
+                out.append('\\"')
+            elif ch == "\\":
+                out.append("\\\\")
+            elif ch == "\n":
+                out.append("\\n")
+            elif ch == "\r":
+                out.append("\\r")
+            elif ch == "\t":
+                out.append("\\t")
+            elif ord(ch) < 0x20:
+                out.append(f"\\u{ord(ch):04x}")
+            elif ord(ch) > 0x7E:
+                encoded = ch.encode("utf-16-be")
+                for index in range(0, len(encoded), 2):
+                    out.append(f"\\u{int.from_bytes(encoded[index:index+2], 'big'):04x}")
+            else:
+                out.append(ch)
+        out.append('"')
+        return "".join(out)
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(_canonical(item) for item in value) + "]"
+    if isinstance(value, dict):
+        return (
+            "{"
+            + ",".join(
+                _canonical(str(key)) + ":" + _canonical(value[key])
+                for key in sorted(value, key=str)
+            )
+            + "}"
+        )
+    return _canonical(str(value))
+
+
 def palette_fingerprint(materials, folder=None):
     """Fingerprint of material records plus referenced PNG contents."""
     records = []
@@ -353,9 +411,7 @@ def palette_fingerprint(materials, folder=None):
                 if name and (Path(folder) / name).is_file():
                     record[key + "_sha256"] = _sha256(Path(folder) / name)
         records.append(record)
-    return hashlib.sha256(
-        json.dumps(records, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
+    return hashlib.sha256(_canonical(records).encode()).hexdigest()
 
 
 def palette_index(folder):

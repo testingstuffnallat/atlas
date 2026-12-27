@@ -98,9 +98,10 @@ pub fn section_estimate(key: &str, below_zero: bool) -> String {
     }
 }
 
-/// Total beside the import button: "3.5-4.7GB, 5-10min".
+/// Total beside the import button, time then size like every
+/// other estimate: "5-10min, 3.5-4.7GB".
 pub fn total_estimate(bytes: f64, seconds: f64) -> String {
-    format!("{}, {}", size_range(bytes), time_range(seconds))
+    format!("{}, {}", time_range(seconds), size_range(bytes))
 }
 
 /// Compact estimate, same form beside every import option:
@@ -410,21 +411,45 @@ pub fn section_known(key: &str, below_zero: bool) -> Option<(f64, f64)> {
         }
         // Objects/Biomes shared core: measured shared-core bytes
         // from the 2026-12-25 full import, catalog-stage time
-        // inferred. Map extras have no measured centre: unknown.
+        // inferred.
         ("world", _) => (44_453_742. / 1_048_576., 120.),
+        // Small Map extras: published sizes measured in Import
+        // Data on 2026-12-27 (Subnautica). They generate inside
+        // the shared world/map stages, so time is an inferred
+        // coarse centre and Below Zero reuses the sizes inferred.
+        // Alien Arch Links has no measured size and stays unknown,
+        // flagged once in the group total.
+        ("item-data", _) => (791.4 / 1024., 60.),
+        ("sites", _) => (129.9 / 1024., 60.),
+        ("lifepod", _) => (256.0 / 1024., 60.),
+        ("aurora", _) => (87.6 / 1024., 60.),
+        ("sea-treader", _) => (10.3 / 1024., 60.),
+        ("vehicle-bay", _) => (259.1 / 1024., 60.),
         // Group keys from the data catalog: size sums, time is the
         // slowest member because group members import in parallel
         // dependency groups, not serially.
         ("base planning", _) => return section_known("base-planner", below_zero),
-        // Entire Tools section: planning + fragment models + field guide.
+        // Entire Tools section: ordinary planning + field guide.
+        // Fragment Models are Unfinished, estimated separately.
         ("tools", _) => {
             let planning = section_known("planning", below_zero)?;
-            let fragments = section_known("fragment-models", below_zero)?;
             let field_guide = section_known("field-guide", below_zero)?;
-            return Some((
-                planning.0 + fragments.0 + field_guide.0,
-                planning.1.max(fragments.1).max(field_guide.1),
-            ));
+            return Some((planning.0 + field_guide.0, planning.1.max(field_guide.1)));
+        }
+        ("unfinished", _) => {
+            let mut bytes = 0.0;
+            let mut seconds = 0.0_f64;
+            for key in [
+                "aurora-models",
+                "base-models",
+                "object-models",
+                "fragment-models",
+            ] {
+                let (part_bytes, part_seconds) = section_known(key, below_zero)?;
+                bytes += part_bytes;
+                seconds = seconds.max(part_seconds);
+            }
+            return Some((bytes, seconds));
         }
         _ => return None,
     };
@@ -444,7 +469,13 @@ pub fn section_inferred(key: &str, below_zero: bool) -> bool {
         | "encyclopedia-entries"
         | "encyclopedia-images"
         | "encyclopedia-details"
-        | "world" => true,
+        | "world"
+        | "item-data"
+        | "sites"
+        | "lifepod"
+        | "aurora"
+        | "sea-treader"
+        | "vehicle-bay" => true,
         _ => false,
     }
 }
@@ -476,6 +507,7 @@ pub fn section_time_range(key: &str, below_zero: bool) -> &'static str {
         }
         ("encyclopedia-entries" | "encyclopedia-images" | "encyclopedia-details", true) => "2-6min",
         ("world", _) => "1-3min",
+        ("item-data" | "sites" | "lifepod" | "aurora" | "sea-treader" | "vehicle-bay", _) => "1min",
         ("fragment-models", _) => "2-6min",
         ("aurora-models", _) => "1-3min",
         ("base-models", _) => "3-10min",
@@ -686,15 +718,23 @@ mod tests {
 
     #[test]
     fn unknown_sections_are_unknown_not_invented() {
+        // Small Map extras now have measured 2026-12-27 sizes;
+        // Alien Arch Links remains unmeasured and unknown.
         for key in [
-            "terrain",
-            "mesh3d",
             "item-data",
             "sites",
             "lifepod",
             "aurora",
             "sea-treader",
             "vehicle-bay",
+        ] {
+            assert!(section_known(key, false).is_some(), "{key}");
+            assert!(section_inferred(key, false), "{key}");
+        }
+        for key in [
+            "terrain",
+            "mesh3d",
+            "world_features",
             "some-model-thing",
             "all",
             "map",

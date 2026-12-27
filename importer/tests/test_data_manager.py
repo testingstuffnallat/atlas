@@ -43,13 +43,21 @@ class DataManagerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             sections.files("../", "subnautica")
 
-    def test_tools_group_selects_every_planning_part(self):
-        # "planning" is one part; the entire Tools section key must
-        # select the whole Planning group or a failed sibling part
-        # stays Failed Import after a successful reimport.
+    def test_tools_group_selects_ordinary_planning_parts(self):
+        # Fragment Models are Unfinished: ordinary Tools excludes
+        # them, and "unfinished" selects every unfinished model.
         self.assertEqual(
             [part["key"] for part in sections.selected("tools", "subnautica")],
-            ["planning", "fragment-models", "field-guide"],
+            ["planning", "field-guide"],
+        )
+        self.assertEqual(
+            [part["key"] for part in sections.selected("unfinished", "subnautica")],
+            ["aurora-models", "base-models", "object-models", "fragment-models"],
+        )
+        self.assertTrue(
+            {"aurora-models", "base-models", "object-models"}.isdisjoint(
+                part["key"] for part in sections.selected("map", "subnautica")
+            )
         )
         self.assertEqual(
             [part["key"] for part in sections.selected("planning", "subnautica")],

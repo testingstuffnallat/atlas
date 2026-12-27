@@ -338,6 +338,24 @@ class Migration(unittest.TestCase):
         self.assertTrue(artifacts.ready(self.root, "mesh", "full-4m"))
         self.assertTrue(artifacts.ready(self.root, "mapping", "full-4m"))
 
+    def test_palette_fingerprint_cross_language_fixture(self):
+        # Same fixture and hash as the Rust test: exotic floats,
+        # unicode, nested values, null and large integers must
+        # canonicalise identically in both languages.
+        materials = [
+            {
+                "type": 7,
+                "main": "café-🧪.png",
+                "color": [1e-07, 1.0, -0.0, 0.30000000000000004],
+                "nested": {"b": None, "a": [True, 123456789012345]},
+            },
+            {"type": 3, "cap": {"texture": "x.png", "scale": 2.5}},
+        ]
+        self.assertEqual(
+            artifacts.palette_fingerprint(materials),
+            "f3abf3774ca294961cb318a3686b11c1fb451ac610e2c33939d36302b96e64b5",
+        )
+
     def test_palette_fingerprint_tracks_png_and_types(self):
         folder = Path(self.tmp.name) / "colours"
         terrain = make_mesh(Path(self.tmp.name) / "meshroot", 4.0)

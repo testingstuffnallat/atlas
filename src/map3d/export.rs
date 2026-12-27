@@ -1648,7 +1648,19 @@ impl Viewer {
                     ui.label("Save PNG To");
                     crate::ui_polish::path_field(ui, path, 0.0, None);
                     let core = assets::loaded_directory().unwrap_or(&self.root);
-                    let (grid_choices, mesh_choices) = crate::app::terrain_choices(core);
+                    if self
+                        .export_choices_cache
+                        .as_ref()
+                        .is_none_or(|(cached_core, _)| cached_core != core)
+                    {
+                        self.export_choices_cache =
+                            Some((core.to_path_buf(), crate::app::terrain_choices(core)));
+                    }
+                    let (grid_choices, mesh_choices) = self
+                        .export_choices_cache
+                        .as_ref()
+                        .map(|(_, choices)| choices.clone())
+                        .unwrap_or_default();
                     let pair = (
                         self.export_options.grids.clone(),
                         self.export_options.mesh.clone(),

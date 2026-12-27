@@ -60,6 +60,9 @@ pub struct Viewer {
     /// Mesh Depth resolution).
     #[allow(clippy::type_complexity)] // cached pair mirrors export options
     export_pair_cache: Option<(Option<String>, Option<String>, bool, Option<usize>)>,
+    /// Cached export dialog terrain choices for one core root;
+    /// verifying artifacts is not per-frame dialog work.
+    export_choices_cache: Option<(PathBuf, (Vec<String>, Vec<String>))>,
     export_queue: export::Queue,
     #[allow(clippy::type_complexity)] // channel payload mirrors producer result
     aurora_receiver: Option<mpsc::Receiver<(bool, Result<(Mesh, Option<ModelSurface>), String>)>>,
@@ -121,6 +124,7 @@ impl Viewer {
             export_preview_written: 0,
             export_options: Default::default(),
             export_pair_cache: None,
+            export_choices_cache: None,
             export_queue: Default::default(),
             aurora_receiver: None,
             aurora_attempted: [false; 2],
@@ -620,6 +624,8 @@ impl Viewer {
         }
     }
     pub fn reload(&mut self) {
+        self.export_choices_cache = None;
+        self.export_pair_cache = None;
         self.aurora_receiver = None;
         self.aurora_attempted = [false; 2];
         self.base_receiver = None;
