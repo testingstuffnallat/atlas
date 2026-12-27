@@ -400,6 +400,65 @@ enum BasicPreset {
     High,
 }
 
+/// Owner-supplied Basic Setup card images, embedded so first setup
+/// works before any game data is imported and on every platform.
+/// The same set illustrates both games. Map images are centre-cropped
+/// to a square by UV at draw time; the asset files stay unchanged.
+#[derive(Clone, Copy)]
+enum BasicImage {
+    MapLow,
+    MapStandard,
+    MapHigh,
+    Crafting,
+    BasePlanning,
+    Tools,
+    Encyclopedia,
+    Events,
+}
+
+impl BasicImage {
+    const ALL: [Self; 8] = [
+        Self::MapLow,
+        Self::MapStandard,
+        Self::MapHigh,
+        Self::Crafting,
+        Self::BasePlanning,
+        Self::Tools,
+        Self::Encyclopedia,
+        Self::Events,
+    ];
+
+    fn bytes(self) -> &'static [u8] {
+        match self {
+            Self::MapLow => include_bytes!("../assets/basic-setup/map-low.png"),
+            Self::MapStandard => include_bytes!("../assets/basic-setup/map-standard.png"),
+            Self::MapHigh => include_bytes!("../assets/basic-setup/map-high.png"),
+            Self::Crafting => include_bytes!("../assets/basic-setup/crafting.png"),
+            Self::BasePlanning => include_bytes!("../assets/basic-setup/base-planning.png"),
+            Self::Tools => include_bytes!("../assets/basic-setup/tools.png"),
+            Self::Encyclopedia => include_bytes!("../assets/basic-setup/encyclopedia.png"),
+            Self::Events => include_bytes!("../assets/basic-setup/events.png"),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::MapLow => "basic-map-low",
+            Self::MapStandard => "basic-map-standard",
+            Self::MapHigh => "basic-map-high",
+            Self::Crafting => "basic-crafting",
+            Self::BasePlanning => "basic-base-planning",
+            Self::Tools => "basic-tools",
+            Self::Encyclopedia => "basic-encyclopedia",
+            Self::Events => "basic-events",
+        }
+    }
+
+    fn is_map(self) -> bool {
+        matches!(self, Self::MapLow | Self::MapStandard | Self::MapHigh)
+    }
+}
+
 pub struct Setup {
     profile: crate::game_profile::Game,
     game: String,
@@ -485,6 +544,8 @@ pub struct Setup {
     /// Set when Basic Setup saved a new Atlas root; the app
     /// restarts so every cache resolves under the new root.
     pub restart_requested: bool,
+    /// Decoded once on first Basic Setup draw, then reused.
+    basic_images: Option<[egui::TextureHandle; 8]>,
 }
 /// Restore the last setup selection. Modular selections save
 /// grids, meshes, palette, mappings and Mesh Depth meshes;
@@ -785,6 +846,7 @@ impl Setup {
             data_folder: app_dir().display().to_string(),
             picking_data_folder: false,
             restart_requested: false,
+            basic_images: None,
         };
         // Restore the last Basic choices (Standard, all cards on
         // for a fresh install), so a storage-folder restart
@@ -2946,21 +3008,82 @@ impl Setup {
             .unwrap_or_else(|| "Preparing".into())
     }
 
-    /// Reserved image area on a Basic card: exact 16:10 at the
-    /// card's current inner width, blank Atlas-styled placeholder
-    /// panel, no illustration and no text. Future screenshots
-    /// cover-crop into this same rect (see `cover_crop_uv`), so
-    /// they never stretch and the card height never changes when
-    /// an image replaces the placeholder.
-    fn basic_placeholder(ui: &mut egui::Ui) {
+    fn basic_image_textures(&mut self, ctx: &egui::Context) -> [egui::TextureHandle; 8] {
+        if self.basic_images.is_none() {
+            self.basic_images = Some(BasicImage::ALL.map(|image| {
+                let decoded = crate::common::decode_image_bytes(
+                    image.bytes(),
+                    2048,
+                    32 * 1024 * 1024,
+                    Some("Basic Setup image is not a PNG"),
+                )
+                .map(|decoded| {
+                    let rgba = decoded.to_rgba8();
+                    egui::ColorImage::from_rgba_unmultiplied(
+                        [rgba.width() as usize, rgba.height() as usize],
+                        rgba.as_raw(),
+                    )
+                })
+                .unwrap_or_else(|_| {
+                    // Embedded assets are covered by tests; a decode
+                    // failure still leaves Basic Setup usable.
+                    egui::ColorImage::filled([1, 1], Self::BASIC_IMAGE_BACKGROUND)
+                });
+                ctx.load_texture(
+                    image.name(),
+                    decoded,
+                    if image.is_map() {
+                        egui::TextureOptions::NEAREST
+                    } else {
+                        egui::TextureOptions::LINEAR
+                    },
+                )
+            }));
+        }
+        self.basic_images.clone().expect("Basic images decoded")
+    }
+
+    /// Default Atlas Dark background, fixed across themes because
+    /// the supplied screenshots use that palette.
+    const BASIC_IMAGE_BACKGROUND: egui::Color32 = egui::Color32::from_rgb(9, 28, 43);
+
+    /// Image area on a Basic card. Every frame uses the supplied
+    /// Base Planning image ratio, 1604:1056 (401:264). Data images
+    /// are contained whole and centred with no crop or stretch;
+    /// map images display their centre square, also centred, with
+    /// the fixed Atlas background filling the uncovered frame.
+    fn basic_image(ui: &mut egui::Ui, texture: &egui::TextureHandle, map: bool) {
         let width = ui.available_width().max(24.0);
-        let height = Self::basic_placeholder_height(width);
+        let height = Self::basic_image_height(width);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
-        let painter = ui.painter();
+        let painter = ui.painter_at(rect);
         painter.rect_filled(
             rect,
             crate::ui_polish::CARD_RADIUS,
-            crate::ui_polish::CARD_FILL(),
+            Self::BASIC_IMAGE_BACKGROUND,
+        );
+        let display_size = if map {
+            egui::vec2(1.0, 1.0)
+        } else {
+            texture.size_vec2()
+        };
+        let image_rect = Self::basic_contain_rect(rect, display_size);
+        let uv = if map {
+            Self::basic_square_uv(texture.size_vec2())
+        } else {
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
+        };
+        painter.add(
+            egui::epaint::RectShape::filled(
+                image_rect,
+                if image_rect == rect {
+                    crate::ui_polish::CARD_RADIUS
+                } else {
+                    0
+                },
+                egui::Color32::WHITE,
+            )
+            .with_texture(texture.id(), uv),
         );
         painter.rect_stroke(
             rect,
@@ -2970,28 +3093,31 @@ impl Setup {
         );
     }
 
-    fn basic_placeholder_height(width: f32) -> f32 {
-        width * 10.0 / 16.0
+    fn basic_image_height(width: f32) -> f32 {
+        width * 264.0 / 401.0
     }
 
-    /// UV rect that cover-crops an image into a 16:10 frame:
-    /// scale to cover, crop the overflowing axis symmetrically.
-    #[allow(dead_code)]
-    fn cover_crop_uv(image_size: egui::Vec2) -> egui::Rect {
-        let target = 16.0 / 10.0;
+    /// Largest centred rect with `display_size`'s aspect ratio that
+    /// fits inside `frame`, without cropping or stretching.
+    fn basic_contain_rect(frame: egui::Rect, display_size: egui::Vec2) -> egui::Rect {
+        if display_size.x <= 0.0 || display_size.y <= 0.0 {
+            return frame;
+        }
+        let scale = (frame.width() / display_size.x).min(frame.height() / display_size.y);
+        egui::Rect::from_center_size(frame.center(), display_size * scale)
+    }
+
+    /// Centre-square UV rect for a map image.
+    fn basic_square_uv(image_size: egui::Vec2) -> egui::Rect {
         if image_size.x <= 0.0 || image_size.y <= 0.0 {
             return egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
         }
-        let source = image_size.x / image_size.y;
-        if source > target {
-            let visible = target / source;
-            let inset = (1.0 - visible) / 2.0;
-            egui::Rect::from_min_max(egui::pos2(inset, 0.0), egui::pos2(1.0 - inset, 1.0))
-        } else {
-            let visible = source / target;
-            let inset = (1.0 - visible) / 2.0;
-            egui::Rect::from_min_max(egui::pos2(0.0, inset), egui::pos2(1.0, 1.0 - inset))
-        }
+        let side = image_size.x.min(image_size.y);
+        let inset = egui::vec2(
+            (image_size.x - side) / (2.0 * image_size.x),
+            (image_size.y - side) / (2.0 * image_size.y),
+        );
+        egui::Rect::from_min_max(inset.to_pos2(), (egui::vec2(1.0, 1.0) - inset).to_pos2())
     }
 
     /// Basic Setup: the default first-setup screen. One screen
@@ -3243,6 +3369,7 @@ impl Setup {
                     })
                 })
                 .collect();
+            let image_textures = self.basic_image_textures(ui.ctx());
             let columns = if ui.available_width() >= 760.0 { 3 } else { 1 };
             let mut chosen = None;
             ui.columns(columns, |cols| {
@@ -3264,7 +3391,7 @@ impl Setup {
                         .corner_radius(crate::ui_polish::CARD_RADIUS)
                         .show(col, |ui| {
                             ui.set_width(ui.available_width());
-                            Self::basic_placeholder(ui);
+                            Self::basic_image(ui, &image_textures[index], true);
                             ui.horizontal_wrapped(|ui| {
                                 let _ = ui.radio(selected, *label);
                                 if let Some(state) = imported[index] {
@@ -3320,6 +3447,7 @@ impl Setup {
                     })
                 })
                 .collect();
+            let image_textures = self.basic_image_textures(ui.ctx());
             let columns = if ui.available_width() >= 1100.0 {
                 5
             } else if ui.available_width() >= 640.0 {
@@ -3354,7 +3482,7 @@ impl Setup {
                             .corner_radius(crate::ui_polish::CARD_RADIUS)
                             .show(col, |ui| {
                                 ui.set_width(ui.available_width());
-                                Self::basic_placeholder(ui);
+                                Self::basic_image(ui, &image_textures[index + 3], false);
                                 ui.horizontal_wrapped(|ui| {
                                     let mut checked = selected;
                                     ui.checkbox(&mut checked, label);
@@ -3706,21 +3834,58 @@ mod tests {
     }
 
     #[test]
-    fn basic_placeholders_are_exact_16_10_and_cover_crop() {
-        for width in [160.0, 320.0, 451.0, 800.0] {
-            assert_eq!(Setup::basic_placeholder_height(width), width * 10.0 / 16.0);
+    fn basic_images_use_base_ratio_contain_and_square_map_crop() {
+        for width in [160.0, 320.0, 401.0, 800.0] {
+            assert_eq!(Setup::basic_image_height(width), width * 264.0 / 401.0);
         }
-        let wide = Setup::cover_crop_uv(egui::vec2(1920.0, 1080.0));
-        assert!(wide.min.x > 0.0 && wide.max.x < 1.0);
-        assert_eq!((wide.min.y, wide.max.y), (0.0, 1.0));
-        let tall = Setup::cover_crop_uv(egui::vec2(800.0, 1200.0));
-        assert_eq!((tall.min.x, tall.max.x), (0.0, 1.0));
-        assert!(tall.min.y > 0.0 && tall.max.y < 1.0);
-        let exact = Setup::cover_crop_uv(egui::vec2(1600.0, 1000.0));
         assert_eq!(
-            exact,
-            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
+            Setup::BASIC_IMAGE_BACKGROUND,
+            egui::Color32::from_rgb(9, 28, 43)
         );
+
+        let frame = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(401.0, 264.0));
+        // Base Planning defines the frame and fills it exactly.
+        assert_eq!(
+            Setup::basic_contain_rect(frame, egui::vec2(1604.0, 1056.0)),
+            frame
+        );
+        // Wider data images stay whole and centred, with background
+        // above and below rather than a crop.
+        let events = Setup::basic_contain_rect(frame, egui::vec2(1310.0, 666.0));
+        assert_eq!(events.width(), frame.width());
+        assert!(events.height() < frame.height());
+        assert_eq!(events.center(), frame.center());
+        // A square map image is centred with background at the sides.
+        let map = Setup::basic_contain_rect(frame, egui::vec2(1.0, 1.0));
+        assert_eq!(map.size(), egui::vec2(264.0, 264.0));
+        assert_eq!(map.center(), frame.center());
+
+        let uv = Setup::basic_square_uv(egui::vec2(1160.0, 1130.0));
+        assert!(uv.min.x > 0.0 && uv.max.x < 1.0);
+        assert_eq!((uv.min.y, uv.max.y), (0.0, 1.0));
+        assert!(((uv.width() * 1160.0) - 1130.0).abs() < 0.001);
+
+        // Every embedded asset is a decodable PNG at its supplied size.
+        let expected = [
+            (1160, 1130),
+            (1094, 1082),
+            (1700, 1688),
+            (476, 268),
+            (1604, 1056),
+            (782, 374),
+            (878, 462),
+            (1310, 666),
+        ];
+        for (image, size) in BasicImage::ALL.into_iter().zip(expected) {
+            let decoded = crate::common::decode_image_bytes(
+                image.bytes(),
+                2048,
+                32 * 1024 * 1024,
+                Some("Basic Setup image is not a PNG"),
+            )
+            .unwrap();
+            assert_eq!((decoded.width(), decoded.height()), size);
+        }
     }
     #[test]
     fn dataset_readiness_states() {

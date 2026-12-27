@@ -160,6 +160,22 @@ def _file_has_sentinel(path):
     return False
 
 
+# Owner-supplied Basic Setup screenshots embedded in the binary.
+# The release audit permits only these exact source-tree paths, and
+# only when their bytes still match the repository assets; every
+# other PNG/JPEG outside the Python runtime remains rejected.
+BASIC_SETUP_IMAGES = {
+    "assets/basic-setup/map-low.png",
+    "assets/basic-setup/map-standard.png",
+    "assets/basic-setup/map-high.png",
+    "assets/basic-setup/crafting.png",
+    "assets/basic-setup/base-planning.png",
+    "assets/basic-setup/tools.png",
+    "assets/basic-setup/encyclopedia.png",
+    "assets/basic-setup/events.png",
+}
+
+
 def audit_tree(root, executable=None):
     """Reject game-derived content anywhere in a package tree.
 
@@ -199,10 +215,18 @@ def audit_tree(root, executable=None):
                 for i in range(len(parts) - 1)
             )
             authored_icon = ROOT / "assets/atlas-icon.png"
+            relative_posix = relative.as_posix()
+            authored_image = (
+                authored_icon
+                if name == "atlas-icon.png"
+                else ROOT / relative_posix
+                if relative_posix in BASIC_SETUP_IMAGES
+                else None
+            )
             if not in_python_runtime and (
-                name != "atlas-icon.png"
-                or not authored_icon.is_file()
-                or p.read_bytes() != authored_icon.read_bytes()
+                authored_image is None
+                or not authored_image.is_file()
+                or p.read_bytes() != authored_image.read_bytes()
             ):
                 errors.append(str(relative))
                 continue
@@ -244,7 +268,8 @@ def audit_tree(root, executable=None):
 # - files embedded in the binary (docs/MCP.md,
 #   docs/command-descriptions.json, tools/read_save.py,
 #   tools/save_base_plans.py, assets/base-plan-benchmark.json,
-#   assets/atlas-icon.rgba) are not duplicated beside it;
+#   assets/atlas-icon.rgba, assets/basic-setup/*.png) are not
+#   duplicated beside it;
 # - C++ and C# helper sources stay out: packaged helpers are prebuilt
 #   and stamped, and bootstrap trusts a helper with no source beside
 #   it (source checkouts stale-check against the source they have);
