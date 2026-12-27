@@ -2,14 +2,14 @@
 //!
 //! Shapes are imported per piece (see `tools/extract_base_planner.py`);
 //! this module only composes the pieces in one base, derives its levels
-//! and marks joins that actually exist in that base. Interiors never
-//! receive a shape. A ladder or bulkhead attachment may contribute a
-//! route/door marker, but not a footprint.
+//! and marks joins that actually exist in that base. Hatch, bulkhead
+//! and ladder route attachments contribute only their gold door
+//! marker or vertical diamond, never a generic interior footprint.
 
 use crate::base_planner_rules::{
     Attachment, CELL_SIZE, FLOORPLAN_VERSION, Piece, PieceLookup, Placement, attachment_transform,
-    find_piece, ladder_render_transform, occupied_cells, partition_visual, placement_render_yaw,
-    ring_area, rotate, sanitize_floorplan, sanitize_ring, world,
+    find_piece, occupied_cells, partition_visual, placement_render_yaw, ring_area, rotate,
+    sanitize_floorplan, sanitize_ring, world,
 };
 use crate::ui_polish::HoverTextOnce as _;
 use eframe::egui::{self, Color32, Pos2, Rect};
@@ -56,6 +56,10 @@ struct Join {
     levels: BTreeSet<i32>,
     vertical: bool,
     door: bool,
+    /// Rendered width in world metres. Ordinary necks derive this
+    /// from the narrower silhouette opening at the socket; door
+    /// markers and vertical diamonds use their capped marker sizes.
+    width: f32,
     endpoints: Option<[[f32; 2]; 2]>,
     entries: Option<(usize, usize)>,
     source: JoinSource,
@@ -207,6 +211,7 @@ fn has_join(joins: &[Join], a: usize, b: usize, axis: usize, position: [f32; 3])
         levels: BTreeSet::new(),
         vertical: false,
         door: false,
+        width: 0.0,
         endpoints: None,
         entries: Some((a, b)),
         source: JoinSource::Cell,
@@ -345,16 +350,17 @@ fn point_in_entry(entry: &Entry, point: [f32; 2]) -> bool {
     })
 }
 
-fn ray_to_silhouette(entry: &Entry, origin: [f32; 2], direction: [f32; 2]) -> Option<[f32; 2]> {
+fn silhouette_boundary_distance(
+    entry: &Entry,
+    origin: [f32; 2],
+    direction: [f32; 2],
+) -> Option<f32> {
     // Adjacent corridor caps overlap, so a socket midpoint is often
-    // already inside both silhouettes. In that case the neck only
-    // needs a short overlap; raycasting would find the far exit
-    // boundary and draw through the whole compartment.
+    // already inside both silhouettes. Its boundary distance is then
+    // zero; raycasting would find the far exit boundary and draw
+    // through the whole compartment.
     if point_in_entry(entry, origin) {
-        return Some([
-            origin[0] + direction[0] * 0.15,
-            origin[1] + direction[1] * 0.15,
-        ]);
+        return Some(0.0);
     }
     let mut nearest: Option<f32> = None;
     for (exterior, holes) in &entry.polygons {
@@ -368,21 +374,86 @@ fn ray_to_silhouette(entry: &Entry, origin: [f32; 2], direction: [f32; 2]) -> Op
             }
         }
     }
-    nearest.filter(|t| *t <= 2.6).map(|t| {
-        // Extend slightly into the silhouette so antialiasing cannot
-        // leave a visible gap at the join.
-        let t = t + 0.15;
-        [origin[0] + direction[0] * t, origin[1] + direction[1] * t]
-    })
+    nearest
 }
 
-fn neck_endpoints(
+fn neck_endpoint(entry: &Entry, origin: [f32; 2], direction: [f32; 2]) -> [f32; 2] {
+    // Span the actual gap, extending only 0.15 m into each side so
+    // antialiasing cannot leave a visible seam. A silhouette the ray
+    // misses gets the same bounded overlap at the socket rather than
+    // an invented fixed-length neck.
+    let distance = silhouette_boundary_distance(entry, origin, direction).unwrap_or(0.0) + 0.15;
+    [
+        origin[0] + direction[0] * distance,
+        origin[1] + direction[1] * distance,
+    ]
+}
+
+/// Width of one silhouette's opening at a socket, measured as the
+/// cross-section just inside that silhouette on the socket axis.
+/// Sampling inside avoids measuring a tangent wall edge, while the
+/// interval containing the socket axis avoids counting a separate
+/// arm or island elsewhere on the same scanline.
+fn opening_width(
+    entry: &Entry,
+    origin: [f32; 2],
+    direction: [f32; 2],
+    normal: [f32; 2],
+) -> Option<f32> {
+    let sample_distance =
+        silhouette_boundary_distance(entry, origin, direction).unwrap_or(0.0) + 0.2;
+    let sample = [
+        origin[0] + direction[0] * sample_distance,
+        origin[1] + direction[1] * sample_distance,
+    ];
+    let lateral = [-normal[1], normal[0]];
+    let mut crossings = Vec::new();
+    for (exterior, holes) in &entry.polygons {
+        for ring in std::iter::once(exterior).chain(holes.iter()) {
+            for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+                let a_distance = (a[0] - sample[0]) * normal[0] + (a[1] - sample[1]) * normal[1];
+                let b_distance = (b[0] - sample[0]) * normal[0] + (b[1] - sample[1]) * normal[1];
+                if (a_distance <= 0.0 && b_distance > 0.0)
+                    || (b_distance <= 0.0 && a_distance > 0.0)
+                {
+                    let fraction = a_distance / (a_distance - b_distance);
+                    let point = [
+                        a[0] + (b[0] - a[0]) * fraction,
+                        a[1] + (b[1] - a[1]) * fraction,
+                    ];
+                    crossings.push(
+                        (point[0] - origin[0]) * lateral[0] + (point[1] - origin[1]) * lateral[1],
+                    );
+                }
+            }
+        }
+    }
+    crossings.sort_by(f32::total_cmp);
+    crossings.dedup_by(|a, b| (*a - *b).abs() < 0.001);
+    crossings
+        .chunks_exact(2)
+        .map(|pair| (pair[0], pair[1]))
+        .filter(|(start, end)| end - start > 0.01)
+        .min_by(|a, b| {
+            let distance_to_socket = |(start, end): &(f32, f32)| {
+                if *start <= 0.0 && 0.0 <= *end {
+                    0.0
+                } else {
+                    start.abs().min(end.abs())
+                }
+            };
+            distance_to_socket(a).total_cmp(&distance_to_socket(b))
+        })
+        .map(|(start, end)| end - start)
+}
+
+fn neck_geometry(
     entries: &[Entry],
     a: usize,
     b: usize,
     midpoint: [f32; 3],
     normal: [f32; 3],
-) -> Option<[[f32; 2]; 2]> {
+) -> Option<([[f32; 2]; 2], f32)> {
     if normal[1].abs() > 0.5 {
         return None;
     }
@@ -393,17 +464,25 @@ fn neck_endpoints(
         return None;
     }
     let direction = [direction[0] / length, direction[1] / length];
-    let fallback = |sign: f32| {
-        [
-            origin[0] + direction[0] * sign * 0.75,
-            origin[1] + direction[1] * sign * 0.75,
-        ]
-    };
-    Some([
-        ray_to_silhouette(&entries[a], origin, [-direction[0], -direction[1]])
-            .unwrap_or_else(|| fallback(-1.0)),
-        ray_to_silhouette(&entries[b], origin, direction).unwrap_or_else(|| fallback(1.0)),
-    ])
+    let endpoints = [
+        neck_endpoint(&entries[a], origin, [-direction[0], -direction[1]]),
+        neck_endpoint(&entries[b], origin, direction),
+    ];
+    let width = [
+        opening_width(
+            &entries[a],
+            origin,
+            [-direction[0], -direction[1]],
+            direction,
+        ),
+        opening_width(&entries[b], origin, direction, direction),
+    ]
+    .into_iter()
+    .flatten()
+    .reduce(f32::min)
+    .unwrap_or(2.0)
+    .clamp(1.6, 2.6);
+    Some((endpoints, width))
 }
 
 fn clip_ring_to_half_plane(
@@ -523,6 +602,23 @@ fn transformed_polygons(
         .collect()
 }
 
+fn is_hatch(piece: &Piece) -> bool {
+    piece.occupancy == "wall"
+        && (piece.key() == "BaseHatch"
+            || piece
+                .extra
+                .get("face_type")
+                .and_then(|value| value.as_str())
+                == Some("Hatch"))
+}
+
+/// Route attachments are represented by their door/vertical marker
+/// alone. Their assembled geometry is not a room footprint and must
+/// not appear as a pink Show Interior shape.
+fn is_route_attachment(piece: &Piece) -> bool {
+    piece.occupancy == "ladder" || piece.occupancy == "bulkhead" || is_hatch(piece)
+}
+
 fn compose(
     pieces: &(impl PieceLookup + ?Sized),
     placements: &[Placement],
@@ -537,7 +633,7 @@ fn compose(
         }
         let piece = find_piece(pieces, &placement.tech);
         let interior = piece.is_some_and(|piece| piece.is_interior_floorplan_piece());
-        if interior && !show_interior {
+        if interior && (!show_interior || piece.is_some_and(is_route_attachment)) {
             continue;
         }
         let polygons = piece.map_or_else(Vec::new, |piece| {
@@ -631,6 +727,7 @@ fn compose(
         let vertical = a.normal[1].abs() > 0.5;
         let mut levels = entries[a.entry].levels.clone();
         levels.extend(entries[b.entry].levels.iter().copied());
+        let geometry = neck_geometry(&entries, a.entry, b.entry, position, a.normal);
         add_join(
             &mut joins,
             Join {
@@ -639,7 +736,8 @@ fn compose(
                 levels,
                 vertical,
                 door: false,
-                endpoints: neck_endpoints(&entries, a.entry, b.entry, position, a.normal),
+                width: geometry.map_or(1.1, |(_, width)| width),
+                endpoints: geometry.map(|(endpoints, _)| endpoints),
                 entries: Some((a.entry, b.entry)),
                 source: JoinSource::Exact,
             },
@@ -735,6 +833,7 @@ fn compose(
         used_walls.insert((b.entry, b.index));
         let mut levels = entries[a.entry].levels.clone();
         levels.extend(entries[b.entry].levels.iter().copied());
+        let geometry = neck_geometry(&entries, a.entry, b.entry, position, a.normal);
         add_join(
             &mut joins,
             Join {
@@ -743,7 +842,8 @@ fn compose(
                 levels,
                 vertical: false,
                 door: false,
-                endpoints: neck_endpoints(&entries, a.entry, b.entry, position, a.normal),
+                width: geometry.map_or(2.0, |(_, width)| width),
+                endpoints: geometry.map(|(endpoints, _)| endpoints),
                 entries: Some((a.entry, b.entry)),
                 source: JoinSource::Wall,
             },
@@ -809,6 +909,7 @@ fn compose(
                         normal[axis] = sign as f32;
                         let mut levels = a.levels.clone();
                         levels.extend(b.levels.iter().copied());
+                        let geometry = neck_geometry(&entries, a_index, b_index, centroid, normal);
                         add_join(
                             &mut joins,
                             Join {
@@ -817,9 +918,8 @@ fn compose(
                                 levels,
                                 vertical: false,
                                 door: false,
-                                endpoints: neck_endpoints(
-                                    &entries, a_index, b_index, centroid, normal,
-                                ),
+                                width: geometry.map_or(2.0, |(_, width)| width),
+                                endpoints: geometry.map(|(endpoints, _)| endpoints),
                                 entries: Some((a_index, b_index)),
                                 source: JoinSource::Cell,
                             },
@@ -854,13 +954,7 @@ fn compose(
         };
         let ladder = piece.occupancy == "ladder";
         let bulkhead = piece.occupancy == "bulkhead";
-        let hatch = piece.occupancy == "wall"
-            && (piece.key() == "BaseHatch"
-                || piece
-                    .extra
-                    .get("face_type")
-                    .and_then(|value| value.as_str())
-                    == Some("Hatch"));
+        let hatch = is_hatch(piece);
         if !ladder && !bulkhead && !hatch {
             continue;
         }
@@ -944,6 +1038,7 @@ fn compose(
                 levels,
                 vertical: ladder,
                 door: bulkhead || hatch,
+                width: if ladder { 1.1 } else { 0.5 },
                 endpoints,
                 entries: entry_by_placement
                     .get(&attachment.parent_id)
@@ -960,15 +1055,13 @@ fn compose(
             let Some(piece) = find_piece(pieces, &attachment.tech) else {
                 continue;
             };
-            if !piece.is_interior_floorplan_piece() {
+            if !piece.is_interior_floorplan_piece() || is_route_attachment(piece) {
                 continue;
             }
             let Some(parent) = placement_by_id.get(&attachment.parent_id) else {
                 continue;
             };
-            let transform = if piece.occupancy == "ladder" {
-                ladder_render_transform(pieces, placements, parent, piece, attachment.wall_slot)
-            } else if piece.occupancy == "partition" {
+            let transform = if piece.occupancy == "partition" {
                 attachment.wall_slot.and_then(|slot| {
                     let owner = find_piece(pieces, &parent.tech)?;
                     let cell = *owner.grid_cells.get(slot / 4)?;
@@ -1010,12 +1103,7 @@ fn compose(
             let parent_levels = find_piece(pieces, &parent.tech)
                 .map(|owner| entry_levels(Some(owner), parent))
                 .unwrap_or_else(|| BTreeSet::from([level_of_y(parent.position[1])]));
-            let levels = if piece.occupancy == "ladder" {
-                let lower = parent_levels.iter().next().copied().unwrap_or(0);
-                BTreeSet::from([lower, lower + 1])
-            } else {
-                parent_levels
-            };
+            let levels = parent_levels;
             entries.push(Entry {
                 name: piece.display_label(),
                 tech: attachment.tech.clone(),
@@ -1352,6 +1440,20 @@ struct FloorplanGeometry {
     join_alphas: Vec<u8>,
 }
 
+/// Half the rendered join width in points. Width itself is stored in
+/// world metres, so a neck keeps the same physical size at every
+/// floorplan scale; only a sub-point visibility floor is applied.
+fn join_half_width_points(join: &Join, scale: f32) -> f32 {
+    (join.width * scale * 0.5).max(if join.door { 0.75 } else { 1.0 })
+}
+
+/// Vertical diamonds grow with the plan, but only modestly: a route
+/// marker should stay readable on a whole-base plan without becoming
+/// a room-sized shape when zoomed to one compartment.
+fn diamond_radius_points(scale: f32) -> f32 {
+    (scale * 0.55).clamp(3.5, 8.0)
+}
+
 /// Compose the whole floorplan into one unfeathered mesh. Draw order
 /// (lower levels first, interiors above rooms, joins last) is the
 /// triangle order inside the mesh, so alpha blending is unchanged.
@@ -1521,7 +1623,7 @@ fn floorplan_geometry(
         let fill_alpha = (join_alpha as u16 * 225 / 235) as u8;
         let point = project([join.position[0], join.position[2]]);
         if join.vertical {
-            let radius = (scale * 0.85).clamp(4.0, 10.0);
+            let radius = diamond_radius_points(scale);
             let diamond = [
                 point + egui::vec2(0.0, -radius),
                 point + egui::vec2(radius, 0.0),
@@ -1541,14 +1643,16 @@ fn floorplan_geometry(
             let (start, end) = join.endpoints.map_or_else(
                 || {
                     let normal = egui::vec2(join.normal[0], -join.normal[2]).normalized();
-                    let length = (scale * 1.5).clamp(5.0, 18.0);
-                    (point - normal * length, point + normal * length)
+                    // No derived endpoints: keep the same 1.6 m cap
+                    // as a door marker, in world metres.
+                    let half_length = scale * 0.8;
+                    (point - normal * half_length, point + normal * half_length)
                 },
                 |endpoints| (project(endpoints[0]), project(endpoints[1])),
             );
             let direction = (end - start).normalized();
             let side = egui::vec2(-direction.y, direction.x);
-            let width = (scale * 0.45).clamp(1.25, 4.0);
+            let width = join_half_width_points(join, scale);
             let corners = [
                 start - side * width,
                 end - side * width,
@@ -2140,6 +2244,134 @@ mod tests {
     }
 
     #[test]
+    fn neck_width_uses_narrower_silhouette_and_clamps() {
+        let rectangle = |tech: &str, half_width: f32, connector_x: f32, normal: [i32; 3]| {
+            shaped_piece(
+                tech,
+                vec![[0, 0, 0]],
+                vec![
+                    [-2.5, -half_width],
+                    [2.5, -half_width],
+                    [2.5, half_width],
+                    [-2.5, half_width],
+                ],
+                vec![connector([connector_x, 0.0, 0.0], normal)],
+            )
+        };
+        // A 2 m opening against a 4 m opening keeps the narrower
+        // 2 m; a 1 m opening is raised to the 1.6 m minimum and two
+        // wide rooms are capped at 2.6 m.
+        for (a_width, b_width, expected) in [(1.0, 2.0, 2.0), (0.5, 2.0, 1.6), (5.0, 5.0, 2.6)] {
+            let pieces = vec![
+                rectangle("A", a_width, 2.5, [1, 0, 0]),
+                rectangle("B", b_width, -2.5, [-1, 0, 0]),
+            ];
+            let composed = compose_current(
+                &pieces,
+                &[
+                    placed(1, "A", [0.0, 0.0, 0.0], 0),
+                    placed(2, "B", [5.0, 0.0, 0.0], 0),
+                ],
+                &[],
+                false,
+            );
+            assert_eq!(composed.joins.len(), 1, "{a_width} {b_width}");
+            let join = &composed.joins[0];
+            assert!(
+                (join.width - expected).abs() < 0.01,
+                "{a_width} {b_width}: width {} expected {expected}",
+                join.width
+            );
+            let endpoints = join.endpoints.unwrap();
+            let length =
+                (endpoints[1][0] - endpoints[0][0]).hypot(endpoints[1][1] - endpoints[0][1]);
+            assert!(length <= 0.31, "overlapping neck length {length}");
+        }
+
+        // Compartment to room and Observatory to compartment both
+        // derive from the narrower compartment cross-section, then
+        // clamp to the ordinary maximum.
+        let corridor = shaped_piece(
+            "BaseCorridorI",
+            vec![[0, 0, 0]],
+            vec![[-1.71, -3.13], [1.71, -3.13], [1.71, 3.13], [-1.71, 3.13]],
+            vec![connector([0.0, 0.0, 2.5], [0, 0, 1])],
+        );
+        let room = shaped_piece(
+            "BaseRoom",
+            (0..3)
+                .flat_map(|x| (0..3).map(move |z| [x, 0, z]))
+                .collect(),
+            vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
+            vec![connector([5.0, 0.0, -2.5], [0, 0, -1])],
+        );
+        let compartment_room = compose_current(
+            &[corridor, room],
+            &[
+                placed(1, "BaseCorridorI", [0.0, 0.0, 0.0], 0),
+                placed(2, "BaseRoom", [-5.0, 0.0, 5.0], 0),
+            ],
+            &[],
+            false,
+        );
+        assert_eq!(compartment_room.joins.len(), 1);
+        assert!((compartment_room.joins[0].width - 2.6).abs() < 0.01);
+
+        let observatory = shaped_piece(
+            "BaseObservatory",
+            vec![[0, 0, 0]],
+            vec![[-2.69, -2.91], [2.5, -2.91], [2.5, 2.91], [-2.69, 2.91]],
+            vec![connector([2.5, 0.0, 0.0], [1, 0, 0])],
+        );
+        let compartment = shaped_piece(
+            "BaseCorridorSide",
+            vec![[0, 0, 0]],
+            vec![[-3.13, -1.71], [3.13, -1.71], [3.13, 1.71], [-3.13, 1.71]],
+            vec![connector([-2.5, 0.0, 0.0], [-1, 0, 0])],
+        );
+        let observatory_join = compose_current(
+            &[observatory, compartment],
+            &[
+                placed(1, "BaseObservatory", [0.0, 0.0, 0.0], 0),
+                placed(2, "BaseCorridorSide", [5.0, 0.0, 0.0], 0),
+            ],
+            &[],
+            false,
+        );
+        assert_eq!(observatory_join.joins.len(), 1);
+        assert!((observatory_join.joins[0].width - 2.6).abs() < 0.01);
+    }
+
+    #[test]
+    fn marker_sizes_scale_in_world_metres_with_caps() {
+        let join = |width: f32, door: bool| Join {
+            position: [0.0; 3],
+            normal: [1.0, 0.0, 0.0],
+            levels: BTreeSet::from([0]),
+            vertical: false,
+            door,
+            width,
+            endpoints: Some([[-0.8, 0.0], [0.8, 0.0]]),
+            entries: None,
+            source: JoinSource::Attachment,
+        };
+        // Ordinary neck: 2.6 m wide at both scales.
+        assert!((join_half_width_points(&join(2.6, false), 1.0) - 1.3).abs() < 0.01);
+        assert!((join_half_width_points(&join(2.6, false), 10.0) - 13.0).abs() < 0.01);
+        // Hatch/bulkhead marker: 0.5 m wide, with only a sub-point
+        // visibility floor on a whole-base plan; its stored length
+        // is capped at 1.6 m.
+        assert!((join_half_width_points(&join(0.5, true), 1.0) - 0.75).abs() < 0.01);
+        assert!((join_half_width_points(&join(0.5, true), 10.0) - 2.5).abs() < 0.01);
+        let endpoints = join(0.5, true).endpoints.unwrap();
+        assert!((endpoints[1][0] - endpoints[0][0] - 1.6).abs() < 0.01);
+        // Vertical diamond grows modestly between its floor and cap.
+        assert!((diamond_radius_points(1.0) - 3.5).abs() < 0.01);
+        assert!((diamond_radius_points(10.0) - 5.5).abs() < 0.01);
+        assert!((diamond_radius_points(100.0) - 8.0).abs() < 0.01);
+    }
+
+    #[test]
     fn show_interior_adds_free_and_attached_shapes_but_markers_always() {
         let mut room = shaped_piece(
             "BaseRoom",
@@ -2150,7 +2382,10 @@ mod tests {
             Vec::new(),
         );
         room.cell_type = "Room".into();
-        room.walls = vec![connector([10.0, 0.0, 5.0], [1, 0, 0])];
+        room.walls = vec![
+            connector([10.0, 0.0, 5.0], [1, 0, 0]),
+            connector([5.0, 0.0, 10.0], [0, 0, 1]),
+        ];
         let mut fabricator = piece("Fabricator", "InteriorModules", "interior");
         fabricator.occupancy = "free".into();
         fabricator.floorplan.polygons = vec![FloorplanPolygon {
@@ -2164,10 +2399,12 @@ mod tests {
             .insert("face_type".into(), serde_json::json!("Hatch"));
         let mut ladder = piece("BaseLadder", "InteriorPieces", "face");
         ladder.occupancy = "ladder".into();
+        let mut bulkhead = piece("BaseBulkhead", "InteriorPieces", "face");
+        bulkhead.occupancy = "bulkhead".into();
         let mut sign = piece("Sign", "Miscellaneous", "interior");
         sign.bounds = [0.0; 6];
         sign.floorplan.polygons.clear();
-        let pieces = vec![room, fabricator, hatch, ladder, sign];
+        let pieces = vec![room, fabricator, hatch, ladder, bulkhead, sign];
         let placements = vec![
             placed(1, "BaseRoom", [0.0, 0.0, 0.0], 0),
             placed(2, "Fabricator", [5.0, 0.0, 5.0], 1),
@@ -2188,18 +2425,38 @@ mod tests {
                 wall_slot: Some(0),
                 ..Default::default()
             },
+            Attachment {
+                id: 3,
+                parent_id: 1,
+                tech: "BaseBulkhead".into(),
+                wall_slot: Some(1),
+                ..Default::default()
+            },
         ];
         let hidden = compose_current(&pieces, &placements, &attachments, false);
         assert_eq!(hidden.entries.len(), 1);
-        assert_eq!(hidden.joins.len(), 2);
-        assert!(hidden.joins.iter().any(|join| join.door));
+        assert_eq!(hidden.joins.len(), 3);
+        assert_eq!(hidden.joins.iter().filter(|join| join.door).count(), 2);
         assert!(hidden.joins.iter().any(|join| join.vertical));
 
         let shown = compose_current(&pieces, &placements, &attachments, true);
+        // Only ordinary interior pieces gain a footprint. Hatch,
+        // bulkhead and ladder keep their markers and gain no pink
+        // assembled shape.
         assert_eq!(
             shown.entries.iter().filter(|entry| entry.interior).count(),
-            4
+            2
         );
+        assert!(
+            !shown.entries.iter().any(|entry| matches!(
+                entry.tech.as_str(),
+                "BaseHatch" | "BaseBulkhead" | "BaseLadder"
+            )),
+            "{:?}",
+            shown.entries
+        );
+        assert_eq!(shown.joins.iter().filter(|join| join.door).count(), 2);
+        assert_eq!(shown.joins.iter().filter(|join| join.vertical).count(), 1);
         let fabricator = shown
             .entries
             .iter()
@@ -2212,19 +2469,6 @@ mod tests {
             - points.iter().map(|point| point[1]).fold(f32::MAX, f32::min);
         assert!((x_span - 2.0).abs() < 0.01);
         assert!((z_span - 1.0).abs() < 0.01);
-        let hatch = shown
-            .entries
-            .iter()
-            .find(|entry| entry.tech == "BaseHatch")
-            .unwrap();
-        assert_eq!(hatch.position, [10.0, 0.0, 5.0]);
-        assert_eq!(hatch.levels, BTreeSet::from([0]));
-        let ladder = shown
-            .entries
-            .iter()
-            .find(|entry| entry.tech == "BaseLadder")
-            .unwrap();
-        assert_eq!(ladder.levels, BTreeSet::from([0, 1]));
         let sign = shown
             .entries
             .iter()
@@ -2638,6 +2882,11 @@ mod tests {
                 composed.joins.iter().filter(|join| !join.vertical).count(),
                 1
             );
+            assert!(
+                (composed.joins[0].width - 2.6).abs() < 0.01,
+                "Observatory neck width {}",
+                composed.joins[0].width
+            );
         }
     }
 
@@ -2668,6 +2917,11 @@ mod tests {
                 let angle = (room.walls[slot].rotation + parent_yaw as f32 * 90.0).to_radians();
                 let expected = [angle.cos(), -angle.sin()];
                 assert!((length - 1.6).abs() < 0.01, "slot {slot} length {length}");
+                assert!(
+                    (door.width - 0.5).abs() < 0.01,
+                    "hatch width {}",
+                    door.width
+                );
                 assert!(
                     (delta[0] / length - expected[0]).abs() < 0.01
                         && (delta[1] / length - expected[1]).abs() < 0.01,
@@ -2702,12 +2956,164 @@ mod tests {
                 let normal = rotate(socket.normal.map(|value| value as f32), parent_yaw);
                 assert!((length - 1.6).abs() < 0.01, "bulkhead slot {slot}");
                 assert!(
+                    (door.width - 0.5).abs() < 0.01,
+                    "bulkhead width {}",
+                    door.width
+                );
+                assert!(
                     (delta[0] / length - normal[0]).abs() < 0.01
                         && (delta[1] / length - normal[2]).abs() < 0.01,
                     "bulkhead slot {slot} yaw {parent_yaw}: {delta:?} expected {normal:?}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn real_route_attachments_have_markers_without_footprints() {
+        let Some(prepared) = real_catalogue() else {
+            return;
+        };
+        // Multipurpose Room diagonal hatch: gold marker follows the
+        // 45-degree wall, with no pink hatch footprint, while an
+        // ordinary interior Fabricator keeps its footprint.
+        let diagonal = compose_current(
+            &prepared.pieces,
+            &[
+                placed(1, "BaseRoom", [0.0, 0.0, 0.0], 0),
+                placed(2, "Fabricator", [5.0, 0.0, 5.0], 0),
+            ],
+            &[Attachment {
+                id: 1,
+                parent_id: 1,
+                tech: "BaseHatch".into(),
+                wall_slot: Some(1),
+                ..Default::default()
+            }],
+            true,
+        );
+        assert!(
+            !diagonal
+                .entries
+                .iter()
+                .any(|entry| entry.tech == "BaseHatch")
+        );
+        assert!(
+            diagonal
+                .entries
+                .iter()
+                .any(|entry| entry.tech == "Fabricator" && entry.interior)
+        );
+        let doors: Vec<_> = diagonal.joins.iter().filter(|join| join.door).collect();
+        assert_eq!(doors.len(), 1);
+        let endpoints = doors[0].endpoints.unwrap();
+        let delta = [
+            endpoints[1][0] - endpoints[0][0],
+            endpoints[1][1] - endpoints[0][1],
+        ];
+        let length = delta[0].hypot(delta[1]);
+        assert!((length - 1.6).abs() < 0.01);
+        assert!((delta[0] / length - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.01);
+        assert!((delta[1] / length + std::f32::consts::FRAC_1_SQRT_2).abs() < 0.01);
+
+        // Bulkhead and ladder likewise keep only their markers.
+        let bulkhead_ladder = compose_current(
+            &prepared.pieces,
+            &[placed(1, "BaseRoom", [0.0, 0.0, 0.0], 0)],
+            &[
+                Attachment {
+                    id: 1,
+                    parent_id: 1,
+                    tech: "BaseBulkhead".into(),
+                    wall_slot: Some(0),
+                    ..Default::default()
+                },
+                Attachment {
+                    id: 2,
+                    parent_id: 1,
+                    tech: "BaseLadder".into(),
+                    wall_slot: Some(0),
+                    ..Default::default()
+                },
+            ],
+            true,
+        );
+        assert!(
+            !bulkhead_ladder
+                .entries
+                .iter()
+                .any(|entry| matches!(entry.tech.as_str(), "BaseBulkhead" | "BaseLadder"))
+        );
+        assert_eq!(
+            bulkhead_ladder
+                .joins
+                .iter()
+                .filter(|join| join.door)
+                .count(),
+            1
+        );
+        assert_eq!(
+            bulkhead_ladder
+                .joins
+                .iter()
+                .filter(|join| join.vertical)
+                .count(),
+            1
+        );
+
+        // Screenshot case: hatches at the compartments above and
+        // below a vertical connector. One vertical diamond and two
+        // gold hatch markers remain; neither hatch draws a pink
+        // assembled footprint around the connector.
+        let vertical_connector = compose_current(
+            &prepared.pieces,
+            &[
+                placed(1, "BaseCorridorI", [0.0, 0.0, 0.0], 0),
+                placed(2, "BaseConnector", [0.0, CELL_SIZE[1], 0.0], 0),
+                placed(3, "BaseCorridorI", [0.0, CELL_SIZE[1] * 2.0, 0.0], 0),
+            ],
+            &[
+                Attachment {
+                    id: 1,
+                    parent_id: 1,
+                    tech: "BaseHatch".into(),
+                    wall_slot: Some(0),
+                    ..Default::default()
+                },
+                Attachment {
+                    id: 2,
+                    parent_id: 3,
+                    tech: "BaseHatch".into(),
+                    wall_slot: Some(1),
+                    ..Default::default()
+                },
+            ],
+            true,
+        );
+        assert!(
+            !vertical_connector
+                .entries
+                .iter()
+                .any(|entry| entry.tech == "BaseHatch"),
+            "{:?}",
+            vertical_connector.entries
+        );
+        assert_eq!(
+            vertical_connector
+                .joins
+                .iter()
+                .filter(|join| join.vertical)
+                .count(),
+            1
+        );
+        assert_eq!(
+            vertical_connector
+                .joins
+                .iter()
+                .filter(|join| join.door)
+                .count(),
+            2
+        );
     }
 
     #[test]
@@ -2747,6 +3153,7 @@ mod tests {
         let vertical: Vec<_> = ladder.joins.iter().filter(|join| join.vertical).collect();
         assert_eq!(vertical.len(), 1);
         assert!(distance(vertical[0].position, expected) < 0.01);
+        assert!((vertical[0].width - 1.1).abs() < 0.01);
 
         let connector = compose_current(
             &prepared.pieces,
@@ -2790,6 +3197,7 @@ mod tests {
             let length =
                 (endpoints[1][0] - endpoints[0][0]).hypot(endpoints[1][1] - endpoints[0][1]);
             assert!(length <= 0.31, "neck length {length}: {join:?}");
+            assert!((join.width - 2.6).abs() < 0.01, "neck width {}", join.width);
         }
         assert!(
             !composed.entries[..8]
@@ -2851,6 +3259,11 @@ mod tests {
                 let length =
                     (endpoints[1][0] - endpoints[0][0]).hypot(endpoints[1][1] - endpoints[0][1]);
                 assert!(length <= 0.31, "{tech} neck {length}");
+                assert!(
+                    (join.width - 2.6).abs() < 0.01,
+                    "{tech} width {}",
+                    join.width
+                );
             }
             for point in composed.entries[0]
                 .polygons

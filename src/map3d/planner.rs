@@ -2,8 +2,40 @@
 //! owns material resources and a depth buffer independent of terrain.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
-/// Viewport water backdrop behind the planner scene.
+/// Viewport water backdrop behind the planner scene. The GL pass varies
+/// this horizontal tone toward the up/down tones by each pixel's world
+/// view-direction Y; the solid colour remains the no-GL fallback.
 const VIEWPORT_FILL: egui::Color32 = egui::Color32::from_rgb(12, 70, 104);
+const BACKGROUND_UP: [u8; 3] = [20, 90, 125]; // #145A7D
+const BACKGROUND_HORIZONTAL: [u8; 3] = [12, 70, 104]; // #0C4668
+const BACKGROUND_DOWN: [u8; 3] = [7, 50, 75]; // #07324B
+
+fn background_rgb(color: [u8; 3]) -> [f32; 3] {
+    color.map(|channel| channel as f32 / 255.0)
+}
+
+/// CPU mirror of the background fragment shader, kept beside the colours
+/// so tests can prove the direction mapping without a GL context.
+#[cfg(test)]
+fn background_color(direction_y: f32) -> [f32; 3] {
+    let y = direction_y.clamp(-1.0, 1.0);
+    let amount = y.abs();
+    let amount = amount * amount * (3.0 - 2.0 * amount);
+    let target = if y >= 0.0 {
+        BACKGROUND_UP
+    } else {
+        BACKGROUND_DOWN
+    };
+    let horizontal = background_rgb(BACKGROUND_HORIZONTAL);
+    let target = background_rgb(target);
+    std::array::from_fn(|i| horizontal[i] + (target[i] - horizontal[i]) * amount)
+}
+
+#[cfg(test)]
+fn background_color_for_ndc(rays: [V3; 3], ndc: [f32; 2]) -> [f32; 3] {
+    let direction = add(rays[0], add(mul(rays[1], ndc[0]), mul(rays[2], ndc[1])));
+    background_color(unit(direction)[1])
+}
 
 #[derive(Clone)]
 pub(crate) struct Instance {
@@ -18,6 +50,7 @@ pub(crate) struct Instance {
 pub(crate) struct Interaction {
     pub rect: egui::Rect,
     matrix: [f32; 16],
+    background_rays: [V3; 3],
     pub cursor: Option<V3>,
     pub hit: Option<u64>,
     pub surface: Option<V3>,
@@ -37,6 +70,14 @@ struct Geometry {
     glass_materials: BTreeSet<usize>,
 }
 struct Graphics {
+    background_program: glow::Program,
+    background_vao: glow::VertexArray,
+    background_centre: Option<glow::UniformLocation>,
+    background_right: Option<glow::UniformLocation>,
+    background_up: Option<glow::UniformLocation>,
+    background_up_color: Option<glow::UniformLocation>,
+    background_horizontal_color: Option<glow::UniformLocation>,
+    background_down_color: Option<glow::UniformLocation>,
     program: glow::Program,
     matrix: Option<glow::UniformLocation>,
     transform: Option<glow::UniformLocation>,
@@ -368,9 +409,9 @@ impl View {
                 ui.ctx().request_repaint();
             }
         }
-        let matrix = self
-            .camera
-            .matrix(rect.width().max(1.) / rect.height().max(1.));
+        let aspect = rect.width().max(1.) / rect.height().max(1.);
+        let matrix = self.camera.matrix(aspect);
+        let background_rays = self.camera.background_rays(aspect);
         let ray = (!excluded_pointer)
             .then(|| response.hover_pos())
             .flatten()
@@ -432,6 +473,7 @@ impl View {
         Interaction {
             rect,
             matrix,
+            background_rays,
             cursor,
             hit,
             surface,
@@ -560,6 +602,7 @@ impl View {
             return;
         };
         let matrix = input.matrix;
+        let background_rays = input.background_rays;
         let textures = self.textures;
         let transparency = self.transparency;
         ui.painter().add(egui::PaintCallback {
@@ -570,6 +613,7 @@ impl View {
                     painter.intermediate_fbo(),
                     info,
                     matrix,
+                    background_rays,
                     &instances,
                     textures,
                     transparency,
@@ -799,26 +843,32 @@ impl Geometry {
     }
 }
 impl Graphics {
-    fn new(gl: &glow::Context) -> Result<Self, String> {
-        // SAFETY: called with a current GL context (egui_glow paint callback or test harness); handles are owned by this struct and slices are sized to the uploads/draws.
+    /// Compile and link one planner shader program.
+    ///
+    /// # Safety
+    /// `gl` must be the current GL context.
+    unsafe fn create_program(
+        gl: &glow::Context,
+        header: &str,
+        vertex: &str,
+        fragment: &str,
+        attributes: &[(u32, &str)],
+    ) -> Result<glow::Program, String> {
+        // SAFETY: the caller guarantees a current GL context; every shader
+        // handle created here is deleted before returning.
         unsafe {
-            let header = if gl.version().is_embedded {
-                "#version 300 es\nprecision highp float;\n"
-            } else {
-                "#version 330 core\n"
-            };
             let program = gl.create_program()?;
             for (kind, body) in [
-                (
-                    glow::VERTEX_SHADER,
-                    "in vec3 a_pos;in vec3 a_normal;in vec2 a_uv;uniform mat4 u_matrix;uniform mat4 u_transform;out vec3 normal;out vec2 uv;void main(){normal=mat3(u_transform)*a_normal;uv=a_uv;gl_Position=u_matrix*u_transform*vec4(a_pos,1.0);}",
-                ),
-                (
-                    glow::FRAGMENT_SHADER,
-                    "in vec3 normal;in vec2 uv;uniform vec3 u_tint;uniform vec4 u_color;uniform sampler2D u_texture;uniform float u_textured;uniform float u_alpha_mode;uniform float u_cutoff;uniform float u_premultiply;out vec4 out_color;void main(){vec4 c=u_color;if(u_textured>0.5){vec4 tex=texture(u_texture,uv);if(u_textured>1.5)c.a*=tex.a;else c*=tex;}if(u_alpha_mode<0.5)c.a=1.0;else if(u_alpha_mode<1.5){if(c.a<u_cutoff)discard;c.a=1.0;}else{if(c.a<0.001)discard;if(u_premultiply>0.5)c.rgb*=c.a;}float light=0.38+0.62*abs(dot(normalize(normal),normalize(vec3(-0.4,0.8,0.5))));out_color=vec4(c.rgb*u_tint*light,c.a);}",
-                ),
+                (glow::VERTEX_SHADER, vertex),
+                (glow::FRAGMENT_SHADER, fragment),
             ] {
-                let shader = gl.create_shader(kind)?;
+                let shader = match gl.create_shader(kind) {
+                    Ok(shader) => shader,
+                    Err(error) => {
+                        gl.delete_program(program);
+                        return Err(error);
+                    }
+                };
                 gl.shader_source(shader, &format!("{header}{body}"));
                 gl.compile_shader(shader);
                 if !gl.get_shader_compile_status(shader) {
@@ -830,14 +880,65 @@ impl Graphics {
                 gl.attach_shader(program, shader);
                 gl.delete_shader(shader);
             }
-            gl.bind_attrib_location(program, 0, "a_pos");
-            gl.bind_attrib_location(program, 1, "a_normal");
-            gl.bind_attrib_location(program, 2, "a_uv");
+            for (index, name) in attributes {
+                gl.bind_attrib_location(program, *index, name);
+            }
             gl.link_program(program);
             if !gl.get_program_link_status(program) {
-                return Err(gl.get_program_info_log(program));
+                let error = gl.get_program_info_log(program);
+                gl.delete_program(program);
+                return Err(error);
             }
+            Ok(program)
+        }
+    }
+
+    fn new(gl: &glow::Context) -> Result<Self, String> {
+        // SAFETY: called with a current GL context (egui_glow paint callback or test harness); handles are owned by this struct and slices are sized to the uploads/draws.
+        unsafe {
+            let header = if gl.version().is_embedded {
+                "#version 300 es\nprecision highp float;\n"
+            } else {
+                "#version 330 core\n"
+            };
+            let background_program = Self::create_program(
+                gl,
+                header,
+                "out vec2 v_ndc;void main(){vec2 p=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));v_ndc=p*2.0-1.0;gl_Position=vec4(v_ndc,1.0,1.0);}",
+                "in vec2 v_ndc;uniform vec3 u_centre;uniform vec3 u_right;uniform vec3 u_up;uniform vec3 u_up_color;uniform vec3 u_horizontal_color;uniform vec3 u_down_color;out vec4 out_color;void main(){vec3 direction=normalize(u_centre+u_right*v_ndc.x+u_up*v_ndc.y);float y=clamp(direction.y,-1.0,1.0);float amount=smoothstep(0.0,1.0,abs(y));vec3 target=y>=0.0?u_up_color:u_down_color;out_color=vec4(mix(u_horizontal_color,target,amount),1.0);}",
+                &[],
+            )?;
+            let program = match Self::create_program(
+                gl,
+                header,
+                "in vec3 a_pos;in vec3 a_normal;in vec2 a_uv;uniform mat4 u_matrix;uniform mat4 u_transform;out vec3 normal;out vec2 uv;void main(){normal=mat3(u_transform)*a_normal;uv=a_uv;gl_Position=u_matrix*u_transform*vec4(a_pos,1.0);}",
+                "in vec3 normal;in vec2 uv;uniform vec3 u_tint;uniform vec4 u_color;uniform sampler2D u_texture;uniform float u_textured;uniform float u_alpha_mode;uniform float u_cutoff;uniform float u_premultiply;out vec4 out_color;void main(){vec4 c=u_color;if(u_textured>0.5){vec4 tex=texture(u_texture,uv);if(u_textured>1.5)c.a*=tex.a;else c*=tex;}if(u_alpha_mode<0.5)c.a=1.0;else if(u_alpha_mode<1.5){if(c.a<u_cutoff)discard;c.a=1.0;}else{if(c.a<0.001)discard;if(u_premultiply>0.5)c.rgb*=c.a;}float light=0.38+0.62*abs(dot(normalize(normal),normalize(vec3(-0.4,0.8,0.5))));out_color=vec4(c.rgb*u_tint*light,c.a);}",
+                &[(0, "a_pos"), (1, "a_normal"), (2, "a_uv")],
+            ) {
+                Ok(program) => program,
+                Err(error) => {
+                    gl.delete_program(background_program);
+                    return Err(error);
+                }
+            };
+            let background_vao = match gl.create_vertex_array() {
+                Ok(vao) => vao,
+                Err(error) => {
+                    gl.delete_program(background_program);
+                    gl.delete_program(program);
+                    return Err(error);
+                }
+            };
             Ok(Self {
+                background_centre: gl.get_uniform_location(background_program, "u_centre"),
+                background_right: gl.get_uniform_location(background_program, "u_right"),
+                background_up: gl.get_uniform_location(background_program, "u_up"),
+                background_up_color: gl.get_uniform_location(background_program, "u_up_color"),
+                background_horizontal_color: gl
+                    .get_uniform_location(background_program, "u_horizontal_color"),
+                background_down_color: gl.get_uniform_location(background_program, "u_down_color"),
+                background_program,
+                background_vao,
                 matrix: gl.get_uniform_location(program, "u_matrix"),
                 transform: gl.get_uniform_location(program, "u_transform"),
                 tint: gl.get_uniform_location(program, "u_tint"),
@@ -891,6 +992,7 @@ impl Graphics {
         destination: Option<glow::Framebuffer>,
         info: egui::PaintCallbackInfo,
         matrix: [f32; 16],
+        background_rays: [V3; 3],
         instances: &[Instance],
         textures: bool,
         transparency: bool,
@@ -898,6 +1000,28 @@ impl Graphics {
         // SAFETY: called with a current GL context (egui_glow paint callback or test harness); handles are owned by this struct and slices are sized to the uploads/draws.
         unsafe {
             let previous_front_face = gl.get_parameter_i32(glow::FRONT_FACE) as u32;
+            let previous_depth_test = gl.is_enabled(glow::DEPTH_TEST);
+            let previous_depth_mask = gl.get_parameter_bool(glow::DEPTH_WRITEMASK);
+            let previous_depth_func = gl.get_parameter_i32(glow::DEPTH_FUNC) as u32;
+            let previous_blend = gl.is_enabled(glow::BLEND);
+            let previous_blend_src_rgb = gl.get_parameter_i32(glow::BLEND_SRC_RGB) as u32;
+            let previous_blend_dst_rgb = gl.get_parameter_i32(glow::BLEND_DST_RGB) as u32;
+            let previous_blend_src_alpha = gl.get_parameter_i32(glow::BLEND_SRC_ALPHA) as u32;
+            let previous_blend_dst_alpha = gl.get_parameter_i32(glow::BLEND_DST_ALPHA) as u32;
+            let previous_cull_face = gl.is_enabled(glow::CULL_FACE);
+            let previous_cull_face_mode = gl.get_parameter_i32(glow::CULL_FACE_MODE) as u32;
+            #[cfg(any(not(target_arch = "wasm32"), target_os = "emscripten"))]
+            let previous_program =
+                std::num::NonZeroU32::new(gl.get_parameter_i32(glow::CURRENT_PROGRAM) as u32)
+                    .map(glow::NativeProgram);
+            #[cfg(all(target_arch = "wasm32", not(target_os = "emscripten")))]
+            let previous_program: Option<glow::Program> = None;
+            #[cfg(any(not(target_arch = "wasm32"), target_os = "emscripten"))]
+            let previous_vertex_array =
+                std::num::NonZeroU32::new(gl.get_parameter_i32(glow::VERTEX_ARRAY_BINDING) as u32)
+                    .map(glow::NativeVertexArray);
+            #[cfg(all(target_arch = "wasm32", not(target_os = "emscripten")))]
+            let previous_vertex_array: Option<glow::VertexArray> = None;
             let vp = info.viewport_in_pixels();
             let w = vp.width_px;
             let h = vp.height_px;
@@ -947,11 +1071,63 @@ impl Graphics {
                 self.size = [w, h];
             }
             gl.viewport(0, 0, w, h);
-            gl.clear_color(12. / 255., 70. / 255., 104. / 255., 1.);
+            let horizontal = background_rgb(BACKGROUND_HORIZONTAL);
+            gl.clear_color(horizontal[0], horizontal[1], horizontal[2], 1.);
             gl.clear_depth_f32(1.);
             gl.depth_mask(true);
             gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+            // World-direction water backdrop: each pixel's colour follows
+            // the Y component of its view direction, so pitching the
+            // camera moves the horizon while yaw alone leaves it unchanged.
+            gl.disable(glow::DEPTH_TEST);
+            gl.depth_mask(false);
+            gl.disable(glow::BLEND);
+            gl.disable(glow::CULL_FACE);
+            gl.use_program(Some(self.background_program));
+            gl.uniform_3_f32_slice(self.background_centre.as_ref(), &background_rays[0]);
+            gl.uniform_3_f32_slice(self.background_right.as_ref(), &background_rays[1]);
+            gl.uniform_3_f32_slice(self.background_up.as_ref(), &background_rays[2]);
+            gl.uniform_3_f32_slice(
+                self.background_up_color.as_ref(),
+                &background_rgb(BACKGROUND_UP),
+            );
+            gl.uniform_3_f32_slice(self.background_horizontal_color.as_ref(), &horizontal);
+            gl.uniform_3_f32_slice(
+                self.background_down_color.as_ref(),
+                &background_rgb(BACKGROUND_DOWN),
+            );
+            gl.bind_vertex_array(Some(self.background_vao));
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            gl.bind_vertex_array(previous_vertex_array);
+            // Restore the caller's state, then apply the scene state below.
+            if previous_depth_test {
+                gl.enable(glow::DEPTH_TEST);
+            } else {
+                gl.disable(glow::DEPTH_TEST);
+            }
+            gl.depth_mask(previous_depth_mask);
+            gl.depth_func(previous_depth_func);
+            if previous_blend {
+                gl.enable(glow::BLEND);
+            } else {
+                gl.disable(glow::BLEND);
+            }
+            gl.blend_func_separate(
+                previous_blend_src_rgb,
+                previous_blend_dst_rgb,
+                previous_blend_src_alpha,
+                previous_blend_dst_alpha,
+            );
+            if previous_cull_face {
+                gl.enable(glow::CULL_FACE);
+            } else {
+                gl.disable(glow::CULL_FACE);
+            }
+            gl.cull_face(previous_cull_face_mode);
+            gl.front_face(previous_front_face);
+            gl.use_program(previous_program);
             gl.enable(glow::DEPTH_TEST);
+            gl.depth_mask(true);
             gl.depth_func(glow::LEQUAL);
             gl.disable(glow::CULL_FACE);
             gl.disable(glow::BLEND);
@@ -1139,7 +1315,32 @@ impl Graphics {
             );
             gl.bind_framebuffer(glow::FRAMEBUFFER, destination);
             gl.front_face(previous_front_face);
-            gl.disable(glow::DEPTH_TEST);
+            if previous_depth_test {
+                gl.enable(glow::DEPTH_TEST);
+            } else {
+                gl.disable(glow::DEPTH_TEST);
+            }
+            gl.depth_mask(previous_depth_mask);
+            gl.depth_func(previous_depth_func);
+            if previous_blend {
+                gl.enable(glow::BLEND);
+            } else {
+                gl.disable(glow::BLEND);
+            }
+            gl.blend_func_separate(
+                previous_blend_src_rgb,
+                previous_blend_dst_rgb,
+                previous_blend_src_alpha,
+                previous_blend_dst_alpha,
+            );
+            if previous_cull_face {
+                gl.enable(glow::CULL_FACE);
+            } else {
+                gl.disable(glow::CULL_FACE);
+            }
+            gl.cull_face(previous_cull_face_mode);
+            gl.bind_vertex_array(previous_vertex_array);
+            gl.use_program(previous_program);
         }
     }
     fn destroy(&mut self, gl: &glow::Context) {
@@ -1157,6 +1358,8 @@ impl Graphics {
                 gl.delete_texture(texture);
             }
             gl.delete_program(self.program);
+            gl.delete_program(self.background_program);
+            gl.delete_vertex_array(self.background_vao);
             gl.delete_framebuffer(self.framebuffer);
             gl.delete_texture(self.color);
             gl.delete_renderbuffer(self.depth);
@@ -1244,6 +1447,24 @@ mod native_tests {
                     screen_size_px: [width as u32, height as u32],
                 };
                 let clip = info.clip_rect_in_pixels();
+                let viewport = info.viewport_in_pixels();
+                let background_rays = Camera {
+                    pitch: 0.,
+                    yaw: 0.,
+                    ..Default::default()
+                }
+                .background_rays(80. / 64.);
+                // Deliberately non-scene state: paint must restore it.
+                gl.enable(glow::DEPTH_TEST);
+                gl.depth_mask(false);
+                gl.depth_func(glow::GREATER);
+                gl.enable(glow::BLEND);
+                gl.blend_func_separate(glow::SRC_ALPHA, glow::ONE, glow::ONE, glow::ZERO);
+                gl.enable(glow::CULL_FACE);
+                gl.cull_face(glow::FRONT);
+                gl.front_face(glow::CCW);
+                gl.use_program(Some(graphics.background_program));
+                gl.bind_vertex_array(Some(graphics.background_vao));
                 graphics.paint(
                     &gl,
                     Some(target),
@@ -1251,11 +1472,43 @@ mod native_tests {
                     [
                         1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
                     ],
+                    background_rays,
                     &[],
                     false,
                     false,
                 );
                 gl.finish();
+                assert!(gl.is_enabled(glow::DEPTH_TEST));
+                assert!(!gl.get_parameter_bool(glow::DEPTH_WRITEMASK));
+                assert_eq!(gl.get_parameter_i32(glow::DEPTH_FUNC) as u32, glow::GREATER);
+                assert!(gl.is_enabled(glow::BLEND));
+                assert_eq!(
+                    gl.get_parameter_i32(glow::BLEND_SRC_RGB) as u32,
+                    glow::SRC_ALPHA
+                );
+                assert_eq!(gl.get_parameter_i32(glow::BLEND_DST_RGB) as u32, glow::ONE);
+                assert_eq!(
+                    gl.get_parameter_i32(glow::BLEND_SRC_ALPHA) as u32,
+                    glow::ONE
+                );
+                assert_eq!(
+                    gl.get_parameter_i32(glow::BLEND_DST_ALPHA) as u32,
+                    glow::ZERO
+                );
+                assert!(gl.is_enabled(glow::CULL_FACE));
+                assert_eq!(
+                    gl.get_parameter_i32(glow::CULL_FACE_MODE) as u32,
+                    glow::FRONT
+                );
+                assert_eq!(gl.get_parameter_i32(glow::FRONT_FACE) as u32, glow::CCW);
+                assert_eq!(
+                    gl.get_parameter_i32(glow::CURRENT_PROGRAM) as u32,
+                    graphics.background_program.0.get()
+                );
+                assert_eq!(
+                    gl.get_parameter_i32(glow::VERTEX_ARRAY_BINDING) as u32,
+                    graphics.background_vao.0.get()
+                );
                 let mut pixels = vec![0u8; (width * height * 4) as usize];
                 gl.read_pixels(
                     0,
@@ -1274,7 +1527,22 @@ mod native_tests {
                             && y >= clip.from_bottom_px
                             && y < clip.from_bottom_px + clip.height_px;
                         let expected = if inside {
-                            [12, 70, 104, 255]
+                            let ndc = [
+                                ((x - viewport.left_px) as f32 + 0.5) / viewport.width_px as f32
+                                    * 2.
+                                    - 1.,
+                                ((y - viewport.from_bottom_px) as f32 + 0.5)
+                                    / viewport.height_px as f32
+                                    * 2.
+                                    - 1.,
+                            ];
+                            let color = background_color_for_ndc(background_rays, ndc);
+                            [
+                                (color[0] * 255.).round() as u8,
+                                (color[1] * 255.).round() as u8,
+                                (color[2] * 255.).round() as u8,
+                                255,
+                            ]
                         } else {
                             [255, 0, 255, 255]
                         };
@@ -1409,6 +1677,12 @@ mod native_tests {
                         screen_size_px: [128, 128],
                     },
                     matrix,
+                    Camera {
+                        pitch: 0.,
+                        yaw: 0.,
+                        ..Default::default()
+                    }
+                    .background_rays(1.),
                     &instances,
                     true,
                     true,
@@ -1490,6 +1764,12 @@ mod native_tests {
                         screen_size_px: [128, 128],
                     },
                     matrix,
+                    Camera {
+                        pitch: 0.,
+                        yaw: 0.,
+                        ..Default::default()
+                    }
+                    .background_rays(1.),
                     std::slice::from_ref(&base),
                     textures,
                     transparency,
@@ -1522,7 +1802,24 @@ mod native_tests {
                 glow::UNSIGNED_BYTE,
                 glow::PixelPackData::Slice(Some(&mut water)),
             );
-            assert_eq!(water, [12, 70, 104, 255]);
+            let expected_water = background_color_for_ndc(
+                Camera {
+                    pitch: 0.,
+                    yaw: 0.,
+                    ..Default::default()
+                }
+                .background_rays(1.),
+                [-127. / 128., -127. / 128.],
+            );
+            assert_eq!(
+                water,
+                [
+                    (expected_water[0] * 255.).round() as u8,
+                    (expected_water[1] * 255.).round() as u8,
+                    (expected_water[2] * 255.).round() as u8,
+                    255,
+                ]
+            );
             graphics.destroy(&gl);
             gl.delete_framebuffer(target);
             gl.delete_texture(texture);
@@ -1645,6 +1942,7 @@ mod native_tests {
                     screen_size_px: [width as u32, height as u32],
                 },
                 camera.matrix(width as f32 / height as f32),
+                camera.background_rays(width as f32 / height as f32),
                 &instances,
                 true,
                 true,
@@ -1661,11 +1959,26 @@ mod native_tests {
                 glow::PixelPackData::Slice(Some(&mut pixels)),
             );
             assert_eq!(gl.get_error(), glow::NO_ERROR);
+            let background_rays = camera.background_rays(width as f32 / height as f32);
             let covered = pixels
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .filter(|p| **p != [12, 70, 104, 255])
+                .enumerate()
+                .filter(|(index, pixel)| {
+                    let x = index % width as usize;
+                    let y = index / width as usize;
+                    let expected = background_color_for_ndc(
+                        background_rays,
+                        [
+                            (x as f32 + 0.5) / width as f32 * 2. - 1.,
+                            (y as f32 + 0.5) / height as f32 * 2. - 1.,
+                        ],
+                    );
+                    (0..3).any(|channel| {
+                        (pixel[channel] as f32 - expected[channel] * 255.).abs() > 8.
+                    })
+                })
                 .count();
             assert!(
                 covered > 5000,
@@ -1818,5 +2131,84 @@ mod ghost_preview_tests {
             &placed,
             &with_ghost(placed.clone(), Vec::new())
         ));
+    }
+}
+
+#[cfg(test)]
+mod background_tests {
+    use super::*;
+
+    fn camera(pitch: f32, yaw: f32) -> Camera {
+        Camera {
+            pitch,
+            yaw,
+            ..Default::default()
+        }
+    }
+
+    fn assert_color(actual: [f32; 3], expected: [u8; 3]) {
+        for (actual, expected) in actual.into_iter().zip(background_rgb(expected)) {
+            assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
+        }
+    }
+
+    #[test]
+    fn background_endpoints_and_horizon_use_approved_colours() {
+        assert_color(background_color(1.0), BACKGROUND_UP);
+        assert_color(background_color(0.0), BACKGROUND_HORIZONTAL);
+        assert_color(background_color(-1.0), BACKGROUND_DOWN);
+
+        let rays = camera(0.0, 0.4).background_rays(1.6);
+        assert_color(
+            background_color_for_ndc(rays, [0.0, 0.0]),
+            BACKGROUND_HORIZONTAL,
+        );
+        let top = background_color_for_ndc(rays, [0.0, 1.0]);
+        let bottom = background_color_for_ndc(rays, [0.0, -1.0]);
+        let horizontal = background_rgb(BACKGROUND_HORIZONTAL);
+        for channel in 0..3 {
+            assert!(top[channel] > horizontal[channel]);
+            assert!(bottom[channel] < horizontal[channel]);
+        }
+    }
+
+    #[test]
+    fn looking_down_darkens_and_looking_up_lightens_whole_background() {
+        let horizontal = background_rgb(BACKGROUND_HORIZONTAL);
+        for (pitch, lighter) in [(1.52, false), (-1.52, true)] {
+            let rays = camera(pitch, 0.7).background_rays(1.6);
+            for ndc in [
+                [-1.0, -1.0],
+                [1.0, -1.0],
+                [0.0, 0.0],
+                [-1.0, 1.0],
+                [1.0, 1.0],
+            ] {
+                let color = background_color_for_ndc(rays, ndc);
+                for channel in 0..3 {
+                    if lighter {
+                        assert!(color[channel] > horizontal[channel], "{pitch} {ndc:?}");
+                    } else {
+                        assert!(color[channel] < horizontal[channel], "{pitch} {ndc:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn yaw_alone_does_not_change_background_colour() {
+        for ndc in [[-1.0, -1.0], [0.25, -0.5], [0.0, 0.0], [1.0, 1.0]] {
+            let expected = background_color_for_ndc(camera(0.7, 0.0).background_rays(1.6), ndc);
+            for yaw in [0.8, 2.4, -1.7] {
+                let actual = background_color_for_ndc(camera(0.7, yaw).background_rays(1.6), ndc);
+                for channel in 0..3 {
+                    assert!(
+                        (actual[channel] - expected[channel]).abs() < 1e-6,
+                        "yaw {yaw}, ndc {ndc:?}, channel {channel}"
+                    );
+                }
+            }
+        }
     }
 }

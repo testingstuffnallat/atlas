@@ -165,6 +165,29 @@ impl Camera {
             -self.pitch.cos() * self.yaw.cos(),
         ]
     }
+    /// Screen-right, screen-up and forward directions in world space.
+    /// Projection and the planner background share this basis so their
+    /// view directions cannot drift apart.
+    pub(crate) fn basis(&self) -> (V3, V3, V3) {
+        let forward = self.forward();
+        // Unity terrain uses a left-handed world: +X east, +Y up, +Z north.
+        // Reflect the camera basis when projecting into OpenGL so north and east
+        // agree with the 2D map, markers and picking transform.
+        let right = unit(cross([0.0, 1.0, 0.0], forward));
+        let up = cross(forward, right);
+        (right, up, forward)
+    }
+    /// Coefficients for a pixel's unnormalised world view direction:
+    /// `centre + ndc.x * right + ndc.y * up`.
+    pub(crate) fn background_rays(&self, aspect: f32) -> [V3; 3] {
+        let (right, up, forward) = self.basis();
+        let tangent = (45.0_f32.to_radians() * 0.5).tan();
+        [
+            forward,
+            mul(right, aspect.max(0.01) * tangent),
+            mul(up, tangent),
+        ]
+    }
     pub(crate) fn set_first_person(&mut self, enabled: bool) {
         let eye = self.eye();
         if self.first_person && !enabled {
@@ -175,12 +198,7 @@ impl Camera {
     }
     pub(crate) fn matrix(&self, aspect: f32) -> [f32; 16] {
         let eye = self.eye();
-        let f = self.forward();
-        // Unity terrain uses a left-handed world: +X east, +Y up, +Z north.
-        // Reflect the camera basis when projecting into OpenGL so north and east
-        // agree with the 2D map, markers and picking transform.
-        let s = unit(cross([0.0, 1.0, 0.0], f));
-        let u = cross(f, s);
+        let (s, u, f) = self.basis();
         let view = [
             s[0],
             u[0],
