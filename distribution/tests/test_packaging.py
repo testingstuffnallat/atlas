@@ -286,14 +286,6 @@ class PackagingTests(unittest.TestCase):
                 "docs/command-descriptions.json",
                 "assets/base-plan-benchmark.json",
                 "assets/atlas-icon.rgba",
-                "assets/basic-setup/base-planning.png",
-                "assets/basic-setup/crafting.png",
-                "assets/basic-setup/encyclopedia.png",
-                "assets/basic-setup/events.png",
-                "assets/basic-setup/map-high.png",
-                "assets/basic-setup/map-low.png",
-                "assets/basic-setup/map-standard.png",
-                "assets/basic-setup/tools.png",
                 "assets/README.md",
                 "tools/read_save.py",
                 "tools/save_base_plans.py",
@@ -314,31 +306,6 @@ class PackagingTests(unittest.TestCase):
                 any(f.startswith("distribution/licenses/") for f in files)
             )
             p.audit_tree(out)
-
-    def test_basic_setup_images_are_exact_audit_exemptions(self):
-        # The eight owner-supplied screenshots ship embedded in the
-        # binary and in the source ZIP, but no other image gains an
-        # exemption by sitting in the same folder or reusing a name.
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            for relative in p.BASIC_SETUP_IMAGES:
-                target = root / relative
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes((p.ROOT / relative).read_bytes())
-            p.audit_tree(root)
-
-            changed = root / "assets/basic-setup/events.png"
-            changed.write_bytes(changed.read_bytes() + b"x")
-            with self.assertRaises(p.SetupError):
-                p.audit_tree(root)
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            extra = root / "assets/basic-setup/extra.png"
-            extra.parent.mkdir(parents=True)
-            extra.write_bytes((p.ROOT / "assets/basic-setup/events.png").read_bytes())
-            with self.assertRaises(p.SetupError):
-                p.audit_tree(root)
 
     def test_every_native_folder_file_is_classified(self):
         # A new file must be decided: ship it (NATIVE_ALLOWLIST) or
@@ -366,8 +333,7 @@ class PackagingTests(unittest.TestCase):
                     "republish_terrain_probe.py",
                 }
             ),
-            "assets": lambda rel: rel.startswith("basic-setup/")
-            or rel
+            "assets": lambda rel: rel
             in {
                 "Atlas.icns",
                 "Atlas.ico",

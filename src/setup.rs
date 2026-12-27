@@ -400,64 +400,48 @@ enum BasicPreset {
     High,
 }
 
-/// Owner-supplied Basic Setup card images, embedded so first setup
-/// works before any game data is imported and on every platform.
-/// The same set illustrates both games. Map images are centre-cropped
-/// to a square by UV at draw time; the asset files stay unchanged.
-#[derive(Clone, Copy)]
-enum BasicImage {
-    MapLow,
-    MapStandard,
-    MapHigh,
-    Crafting,
-    BasePlanning,
-    Tools,
-    Encyclopedia,
-    Events,
-}
-
-impl BasicImage {
-    const ALL: [Self; 8] = [
-        Self::MapLow,
-        Self::MapStandard,
-        Self::MapHigh,
-        Self::Crafting,
-        Self::BasePlanning,
-        Self::Tools,
-        Self::Encyclopedia,
-        Self::Events,
-    ];
-
-    fn bytes(self) -> &'static [u8] {
-        match self {
-            Self::MapLow => include_bytes!("../assets/basic-setup/map-low.png"),
-            Self::MapStandard => include_bytes!("../assets/basic-setup/map-standard.png"),
-            Self::MapHigh => include_bytes!("../assets/basic-setup/map-high.png"),
-            Self::Crafting => include_bytes!("../assets/basic-setup/crafting.png"),
-            Self::BasePlanning => include_bytes!("../assets/basic-setup/base-planning.png"),
-            Self::Tools => include_bytes!("../assets/basic-setup/tools.png"),
-            Self::Encyclopedia => include_bytes!("../assets/basic-setup/encyclopedia.png"),
-            Self::Events => include_bytes!("../assets/basic-setup/events.png"),
+/// Exact Basic Setup card descriptions. Low differs by game because
+/// Below Zero has no scanner mesh and its Low preset includes terrain
+/// textures; the other descriptions are shared.
+fn basic_map_description(preset: BasicPreset, below_zero: bool) -> &'static str {
+    match preset {
+        BasicPreset::Low if below_zero => {
+            "Fastest import and smallest storage size. Uses the full world terrain at 1024×1024 resolution with terrain textures."
+        }
+        BasicPreset::Low => {
+            "Fastest import and smallest storage size. Uses the scanner mesh at 1024×1024 resolution, without terrain textures."
+        }
+        BasicPreset::Standard => {
+            "Recommended balance of detail, import time and storage. Uses the full world terrain at 4096×4096 resolution with terrain textures."
+        }
+        BasicPreset::High => {
+            "Sharpest terrain mesh for extra details. Full terrain with 0.25 m per pixel and terrain textures, but the largest and slowest import."
         }
     }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::MapLow => "basic-map-low",
-            Self::MapStandard => "basic-map-standard",
-            Self::MapHigh => "basic-map-high",
-            Self::Crafting => "basic-crafting",
-            Self::BasePlanning => "basic-base-planning",
-            Self::Tools => "basic-tools",
-            Self::Encyclopedia => "basic-encyclopedia",
-            Self::Events => "basic-events",
-        }
-    }
-
-    fn is_map(self) -> bool {
-        matches!(self, Self::MapLow | Self::MapStandard | Self::MapHigh)
-    }
 }
+
+const BASIC_DATA_CARDS: [(&str, &str); 5] = [
+    (
+        "Crafting",
+        "Recipes, ingredients, crafting trees, and material totals for planning what resources to gather and which items to craft.",
+    ),
+    (
+        "Base Planning",
+        "Complete base planning with game-accurate models and placement, providing resource cost, energy usage, and structural integrity data.",
+    ),
+    (
+        "Tools",
+        "Tools for tracking blueprints, energy and fuel rules, commands, food, gardening, and resource renewal, as well as detailed base location comparisons.",
+    ),
+    (
+        "Encyclopedia",
+        "Complete database of PDA entries, images, creature, and item statistics, as well as acquisition details and game reference data.",
+    ),
+    (
+        "Events",
+        "Full list of story triggers, radio messages, goals, and progression events, including their requirements.",
+    ),
+];
 
 pub struct Setup {
     profile: crate::game_profile::Game,
@@ -544,8 +528,6 @@ pub struct Setup {
     /// Set when Basic Setup saved a new Atlas root; the app
     /// restarts so every cache resolves under the new root.
     pub restart_requested: bool,
-    /// Decoded once on first Basic Setup draw, then reused.
-    basic_images: Option<[egui::TextureHandle; 8]>,
 }
 /// Restore the last setup selection. Modular selections save
 /// grids, meshes, palette, mappings and Mesh Depth meshes;
@@ -846,7 +828,6 @@ impl Setup {
             data_folder: app_dir().display().to_string(),
             picking_data_folder: false,
             restart_requested: false,
-            basic_images: None,
         };
         // Restore the last Basic choices (Standard, all cards on
         // for a fresh install), so a storage-folder restart
@@ -3008,116 +2989,45 @@ impl Setup {
             .unwrap_or_else(|| "Preparing".into())
     }
 
-    fn basic_image_textures(&mut self, ctx: &egui::Context) -> [egui::TextureHandle; 8] {
-        if self.basic_images.is_none() {
-            self.basic_images = Some(BasicImage::ALL.map(|image| {
-                let decoded = crate::common::decode_image_bytes(
-                    image.bytes(),
-                    2048,
-                    32 * 1024 * 1024,
-                    Some("Basic Setup image is not a PNG"),
-                )
-                .map(|decoded| {
-                    let rgba = decoded.to_rgba8();
-                    egui::ColorImage::from_rgba_unmultiplied(
-                        [rgba.width() as usize, rgba.height() as usize],
-                        rgba.as_raw(),
-                    )
+    /// Height needed by the tallest description in one card row at
+    /// the row's actual column width. Reserving that height on every
+    /// card keeps descriptions and the map resolution line aligned
+    /// without fixing cards to an image ratio.
+    fn basic_description_height(ui: &egui::Ui, descriptions: &[&str], columns: usize) -> f32 {
+        let columns = columns.max(1);
+        let spacing = ui.spacing().item_spacing.x * (columns - 1) as f32;
+        let column_width = ((ui.available_width() - spacing) / columns as f32).max(24.0);
+        let text_width = (column_width - 2.0 * crate::ui_polish::SPACE_SM).max(24.0);
+        let font_id = egui::TextStyle::Body.resolve(ui.style());
+        let color = ui.visuals().weak_text_color();
+        descriptions
+            .iter()
+            .map(|description| {
+                ui.ctx().fonts_mut(|fonts| {
+                    fonts
+                        .layout(
+                            (*description).to_owned(),
+                            font_id.clone(),
+                            color,
+                            text_width,
+                        )
+                        .size()
+                        .y
                 })
-                .unwrap_or_else(|_| {
-                    // Embedded assets are covered by tests; a decode
-                    // failure still leaves Basic Setup usable.
-                    egui::ColorImage::filled([1, 1], Self::BASIC_IMAGE_BACKGROUND)
-                });
-                ctx.load_texture(
-                    image.name(),
-                    decoded,
-                    if image.is_map() {
-                        egui::TextureOptions::NEAREST
-                    } else {
-                        egui::TextureOptions::LINEAR
-                    },
-                )
-            }));
-        }
-        self.basic_images.clone().expect("Basic images decoded")
+            })
+            .fold(0.0, f32::max)
     }
 
-    /// Default Atlas Dark background, fixed across themes because
-    /// the supplied screenshots use that palette.
-    const BASIC_IMAGE_BACKGROUND: egui::Color32 = egui::Color32::from_rgb(9, 28, 43);
-
-    /// Image area on a Basic card. Every frame uses the supplied
-    /// Base Planning image ratio, 1604:1056 (401:264). Data images
-    /// are contained whole and centred with no crop or stretch;
-    /// map images display their centre square, also centred, with
-    /// the fixed Atlas background filling the uncovered frame.
-    fn basic_image(ui: &mut egui::Ui, texture: &egui::TextureHandle, map: bool) {
+    fn basic_description(ui: &mut egui::Ui, description: &str, height: f32) {
         let width = ui.available_width().max(24.0);
-        let height = Self::basic_image_height(width);
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(
-            rect,
-            crate::ui_polish::CARD_RADIUS,
-            Self::BASIC_IMAGE_BACKGROUND,
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, height),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(width);
+                ui.weak(description);
+            },
         );
-        let display_size = if map {
-            egui::vec2(1.0, 1.0)
-        } else {
-            texture.size_vec2()
-        };
-        let image_rect = Self::basic_contain_rect(rect, display_size);
-        let uv = if map {
-            Self::basic_square_uv(texture.size_vec2())
-        } else {
-            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
-        };
-        painter.add(
-            egui::epaint::RectShape::filled(
-                image_rect,
-                if image_rect == rect {
-                    crate::ui_polish::CARD_RADIUS
-                } else {
-                    0
-                },
-                egui::Color32::WHITE,
-            )
-            .with_texture(texture.id(), uv),
-        );
-        painter.rect_stroke(
-            rect,
-            crate::ui_polish::CARD_RADIUS,
-            egui::Stroke::new(1_f32, crate::ui_polish::CARD_STROKE()),
-            egui::StrokeKind::Inside,
-        );
-    }
-
-    fn basic_image_height(width: f32) -> f32 {
-        width * 264.0 / 401.0
-    }
-
-    /// Largest centred rect with `display_size`'s aspect ratio that
-    /// fits inside `frame`, without cropping or stretching.
-    fn basic_contain_rect(frame: egui::Rect, display_size: egui::Vec2) -> egui::Rect {
-        if display_size.x <= 0.0 || display_size.y <= 0.0 {
-            return frame;
-        }
-        let scale = (frame.width() / display_size.x).min(frame.height() / display_size.y);
-        egui::Rect::from_center_size(frame.center(), display_size * scale)
-    }
-
-    /// Centre-square UV rect for a map image.
-    fn basic_square_uv(image_size: egui::Vec2) -> egui::Rect {
-        if image_size.x <= 0.0 || image_size.y <= 0.0 {
-            return egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-        }
-        let side = image_size.x.min(image_size.y);
-        let inset = egui::vec2(
-            (image_size.x - side) / (2.0 * image_size.x),
-            (image_size.y - side) / (2.0 * image_size.y),
-        );
-        egui::Rect::from_min_max(inset.to_pos2(), (egui::vec2(1.0, 1.0) - inset).to_pos2())
     }
 
     /// Basic Setup: the default first-setup screen. One screen
@@ -3326,38 +3236,9 @@ impl Setup {
             ui.strong("Choose Map Resolution");
             let below_zero = self.below_zero();
             let presets = [
-                (
-                    BasicPreset::Low,
-                    "Low",
-                    if below_zero {
-                        "Uses the world mesh"
-                    } else {
-                        "Uses scanner mesh"
-                    },
-                    // Below Zero Low is Full Terrain 4 m with
-                    // palette and mapping; Subnautica Low is the
-                    // Mini2 scanner mesh, which has no mapping.
-                    if below_zero {
-                        "Includes Terrain Textures"
-                    } else {
-                        "No Terrain Textures"
-                    },
-                    "4 m / pixel",
-                ),
-                (
-                    BasicPreset::Standard,
-                    "Standard",
-                    "Uses the world mesh",
-                    "Includes Terrain Textures",
-                    "1 m / pixel",
-                ),
-                (
-                    BasicPreset::High,
-                    "High",
-                    "Uses the world mesh",
-                    "Includes Terrain Textures",
-                    "¼ m / pixel",
-                ),
+                (BasicPreset::Low, "Low", "4 m / pixel"),
+                (BasicPreset::Standard, "Standard", "1 m / pixel"),
+                (BasicPreset::High, "High", "¼ m / pixel"),
             ];
             let attempted = self.basic_attempted_preset.unwrap_or(self.basic_preset);
             let imported: Vec<Option<crate::data_manager::SectionStatus>> = presets
@@ -3369,11 +3250,17 @@ impl Setup {
                     })
                 })
                 .collect();
-            let image_textures = self.basic_image_textures(ui.ctx());
             let columns = if ui.available_width() >= 760.0 { 3 } else { 1 };
+            let descriptions =
+                presets.map(|(preset, ..)| basic_map_description(preset, below_zero));
+            let description_height = if columns == 1 {
+                0.0
+            } else {
+                Self::basic_description_height(ui, &descriptions, columns)
+            };
             let mut chosen = None;
             ui.columns(columns, |cols| {
-                for (index, ((preset, label, subtitle, textures, resolution), col)) in
+                for (index, ((preset, label, resolution), col)) in
                     presets.iter().zip(cols.iter_mut()).enumerate()
                 {
                     let selected = self.basic_preset == *preset;
@@ -3391,7 +3278,6 @@ impl Setup {
                         .corner_radius(crate::ui_polish::CARD_RADIUS)
                         .show(col, |ui| {
                             ui.set_width(ui.available_width());
-                            Self::basic_image(ui, &image_textures[index], true);
                             ui.horizontal_wrapped(|ui| {
                                 let _ = ui.radio(selected, *label);
                                 if let Some(state) = imported[index] {
@@ -3410,8 +3296,15 @@ impl Setup {
                                     );
                                 }
                             });
-                            ui.weak(*subtitle);
-                            ui.weak(*textures);
+                            if columns == 1 {
+                                ui.weak(descriptions[index]);
+                            } else {
+                                Self::basic_description(
+                                    ui,
+                                    descriptions[index],
+                                    description_height,
+                                );
+                            }
                             ui.colored_label(crate::ui_polish::ACCENT(), *resolution);
                         })
                         .response
@@ -3432,13 +3325,7 @@ impl Setup {
     fn basic_data_cards(&mut self, ui: &mut egui::Ui) {
         crate::ui_polish::card(ui, |ui| {
             ui.strong("Choose Data to Import");
-            let cards = [
-                ("Crafting", "Recipes and materials"),
-                ("Base Planning", "Structures and pieces"),
-                ("Tools", "Equipment and upgrades"),
-                ("Encyclopedia", "Entries and reference data"),
-                ("Events", "Triggers and event data"),
-            ];
+            let cards = BASIC_DATA_CARDS;
             let imported: Vec<Option<crate::data_manager::SectionStatus>> = (0..5)
                 .map(|index| {
                     self.basic_card_state(index).filter(|state| {
@@ -3447,7 +3334,6 @@ impl Setup {
                     })
                 })
                 .collect();
-            let image_textures = self.basic_image_textures(ui.ctx());
             let columns = if ui.available_width() >= 1100.0 {
                 5
             } else if ui.available_width() >= 640.0 {
@@ -3460,13 +3346,22 @@ impl Setup {
             // horizontal scrollbar.
             for row_start in (0..5).step_by(columns) {
                 let row_end = (row_start + columns).min(5);
+                let row_descriptions: Vec<&str> = cards[row_start..row_end]
+                    .iter()
+                    .map(|(_, description)| *description)
+                    .collect();
+                let description_height = if columns == 1 {
+                    0.0
+                } else {
+                    Self::basic_description_height(ui, &row_descriptions, columns)
+                };
                 ui.columns(columns, |cols| {
                     for (offset, col) in cols.iter_mut().enumerate() {
                         if row_start + offset >= row_end {
                             continue;
                         }
                         let index = row_start + offset;
-                        let (label, subtitle) = cards[index];
+                        let (label, description) = cards[index];
                         let selected = self.basic_cards[index];
                         let response = egui::Frame::new()
                             .fill(crate::ui_polish::CARD_FILL())
@@ -3482,7 +3377,6 @@ impl Setup {
                             .corner_radius(crate::ui_polish::CARD_RADIUS)
                             .show(col, |ui| {
                                 ui.set_width(ui.available_width());
-                                Self::basic_image(ui, &image_textures[index + 3], false);
                                 ui.horizontal_wrapped(|ui| {
                                     let mut checked = selected;
                                     ui.checkbox(&mut checked, label);
@@ -3502,7 +3396,15 @@ impl Setup {
                                         );
                                     }
                                 });
-                                ui.weak(subtitle);
+                                if columns == 1 {
+                                    ui.weak(description);
+                                } else {
+                                    Self::basic_description(
+                                        ui,
+                                        description,
+                                        description_height,
+                                    );
+                                }
                             })
                             .response
                             .interact(egui::Sense::click());
@@ -3834,58 +3736,75 @@ mod tests {
     }
 
     #[test]
-    fn basic_images_use_base_ratio_contain_and_square_map_crop() {
-        for width in [160.0, 320.0, 401.0, 800.0] {
-            assert_eq!(Setup::basic_image_height(width), width * 264.0 / 401.0);
-        }
+    fn basic_card_descriptions_are_exact_and_rows_reserve_tallest() {
         assert_eq!(
-            Setup::BASIC_IMAGE_BACKGROUND,
-            egui::Color32::from_rgb(9, 28, 43)
+            basic_map_description(BasicPreset::Low, false),
+            "Fastest import and smallest storage size. Uses the scanner mesh at 1024×1024 resolution, without terrain textures."
+        );
+        assert_eq!(
+            basic_map_description(BasicPreset::Low, true),
+            "Fastest import and smallest storage size. Uses the full world terrain at 1024×1024 resolution with terrain textures."
+        );
+        assert_eq!(
+            basic_map_description(BasicPreset::Standard, false),
+            "Recommended balance of detail, import time and storage. Uses the full world terrain at 4096×4096 resolution with terrain textures."
+        );
+        assert_eq!(
+            basic_map_description(BasicPreset::High, true),
+            "Sharpest terrain mesh for extra details. Full terrain with 0.25 m per pixel and terrain textures, but the largest and slowest import."
+        );
+        assert_eq!(
+            BASIC_DATA_CARDS,
+            [
+                (
+                    "Crafting",
+                    "Recipes, ingredients, crafting trees, and material totals for planning what resources to gather and which items to craft."
+                ),
+                (
+                    "Base Planning",
+                    "Complete base planning with game-accurate models and placement, providing resource cost, energy usage, and structural integrity data."
+                ),
+                (
+                    "Tools",
+                    "Tools for tracking blueprints, energy and fuel rules, commands, food, gardening, and resource renewal, as well as detailed base location comparisons."
+                ),
+                (
+                    "Encyclopedia",
+                    "Complete database of PDA entries, images, creature, and item statistics, as well as acquisition details and game reference data."
+                ),
+                (
+                    "Events",
+                    "Full list of story triggers, radio messages, goals, and progression events, including their requirements."
+                ),
+            ]
         );
 
-        let frame = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(401.0, 264.0));
-        // Base Planning defines the frame and fills it exactly.
-        assert_eq!(
-            Setup::basic_contain_rect(frame, egui::vec2(1604.0, 1056.0)),
-            frame
+        let ctx = egui::Context::default();
+        let mut heights = Vec::new();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let descriptions: Vec<&str> = BASIC_DATA_CARDS[..3]
+                        .iter()
+                        .map(|(_, description)| *description)
+                        .collect();
+                    heights.push(Setup::basic_description_height(ui, &descriptions, 3));
+                    for description in descriptions {
+                        heights.push(Setup::basic_description_height(ui, &[description], 3));
+                    }
+                });
+            },
         );
-        // Wider data images stay whole and centred, with background
-        // above and below rather than a crop.
-        let events = Setup::basic_contain_rect(frame, egui::vec2(1310.0, 666.0));
-        assert_eq!(events.width(), frame.width());
-        assert!(events.height() < frame.height());
-        assert_eq!(events.center(), frame.center());
-        // A square map image is centred with background at the sides.
-        let map = Setup::basic_contain_rect(frame, egui::vec2(1.0, 1.0));
-        assert_eq!(map.size(), egui::vec2(264.0, 264.0));
-        assert_eq!(map.center(), frame.center());
-
-        let uv = Setup::basic_square_uv(egui::vec2(1160.0, 1130.0));
-        assert!(uv.min.x > 0.0 && uv.max.x < 1.0);
-        assert_eq!((uv.min.y, uv.max.y), (0.0, 1.0));
-        assert!(((uv.width() * 1160.0) - 1130.0).abs() < 0.001);
-
-        // Every embedded asset is a decodable PNG at its supplied size.
-        let expected = [
-            (1160, 1130),
-            (1094, 1082),
-            (1700, 1688),
-            (476, 268),
-            (1604, 1056),
-            (782, 374),
-            (878, 462),
-            (1310, 666),
-        ];
-        for (image, size) in BasicImage::ALL.into_iter().zip(expected) {
-            let decoded = crate::common::decode_image_bytes(
-                image.bytes(),
-                2048,
-                32 * 1024 * 1024,
-                Some("Basic Setup image is not a PNG"),
-            )
-            .unwrap();
-            assert_eq!((decoded.width(), decoded.height()), size);
-        }
+        assert_eq!(heights.len(), 4);
+        assert!(heights[1..].iter().all(|height| heights[0] >= *height));
+        assert!(heights[0] > heights[1]);
     }
     #[test]
     fn dataset_readiness_states() {
@@ -4105,15 +4024,23 @@ mod tests {
             "Low",
             "Standard",
             "High",
-            "Uses scanner mesh",
-            "No Terrain Textures",
-            "Includes Terrain Textures",
+            basic_map_description(BasicPreset::Low, false),
+            basic_map_description(BasicPreset::Standard, false),
+            basic_map_description(BasicPreset::High, false),
+            "4 m / pixel",
+            "1 m / pixel",
+            "¼ m / pixel",
             "Choose Data to Import",
             "Crafting",
             "Base Planning",
             "Tools",
             "Encyclopedia",
             "Events",
+            BASIC_DATA_CARDS[0].1,
+            BASIC_DATA_CARDS[1].1,
+            BASIC_DATA_CARDS[2].1,
+            BASIC_DATA_CARDS[3].1,
+            BASIC_DATA_CARDS[4].1,
         ] {
             assert!(
                 basic_labels.iter().any(|shown| shown == label),
@@ -4121,7 +4048,48 @@ mod tests {
             );
         }
         assert!(!basic_labels.iter().any(|shown| shown == "Ultra"));
+        for removed in [
+            "Uses scanner mesh",
+            "Uses the world mesh",
+            "No Terrain Textures",
+            "Includes Terrain Textures",
+            "Recipes and materials",
+            "Structures and pieces",
+            "Equipment and upgrades",
+            "Entries and reference data",
+            "Triggers and event data",
+        ] {
+            assert!(
+                !basic_labels.iter().any(|shown| shown == removed),
+                "removed Basic subtitle still shown: {removed}"
+            );
+        }
         assert!(!basic_labels.iter().any(|shown| shown == "Unfinished"));
+        // Equal reserved description height keeps each row aligned:
+        // map resolution lines share a y, as do the five data-card
+        // descriptions in their single wide row.
+        let y_of = |label: &str| {
+            basic_positions
+                .iter()
+                .find(|(shown, _, _)| shown == label)
+                .unwrap_or_else(|| panic!("Basic label missing: {label}"))
+                .1
+                .y
+        };
+        let resolution_y = y_of("4 m / pixel");
+        for label in ["1 m / pixel", "¼ m / pixel"] {
+            assert!(
+                (y_of(label) - resolution_y).abs() <= 1.0,
+                "map resolution alignment: {label}"
+            );
+        }
+        let description_y = y_of(BASIC_DATA_CARDS[0].1);
+        for (_, description) in &BASIC_DATA_CARDS[1..] {
+            assert!(
+                (y_of(description) - description_y).abs() <= 1.0,
+                "data description alignment: {description}"
+            );
+        }
         setup.basic_view = false;
         // Seed defaults explicitly: first_import restores the
         // saved selection, and ambient state must not decide this.

@@ -7,7 +7,3 @@ The Atlas logo was supplied by the project owner. `atlas-icon.png` is the origin
 - `atlas-icon.rgba`: 256 × 256 RGBA version used by the application window on Windows and Linux. macOS keeps the bundled `Atlas.icns` for its running Dock icon.
 
 Windows and Linux use the supplied artwork; only the file format and required icon sizes differ. The macOS conversion uses a standard `.iconset` folder with `icon_NxN.png` and `icon_NxN@2x.png` representations, then `iconutil -c icns Atlas.iconset -o Atlas.icns`.
-
-## Basic Setup images
-
-The eight PNGs under `basic-setup/` were supplied by the project owner and are embedded in the application unchanged. Atlas centre-crops the three map images to a square at draw time; it does not crop the five data-card images.
