@@ -7,9 +7,9 @@ default.
 ## Turning it on
 
 1. Settings, Unfinished, **Enable Mesh Depth**.
-2. Import Data: tick **Mesh Depth Map** during a map import, or use
-   **Generate Mesh Depth** beside an existing map import in Map
-   Imports. No reimport is needed for an existing mesh.
+2. Import Data: tick **Mesh Depth** for a Terrain Mesh during import,
+   or use **Generate Mesh Depth** beside that mesh in Map Imports.
+   Missing mesh/grids prerequisites are auto-included.
 3. Map, Options, **Mesh Depth** appears only while Enable Mesh
    Depth is on. It defaults on, so a valid sidecar is used as soon
    as the feature is enabled. Turning it off, or having no valid
@@ -30,10 +30,10 @@ generation for an existing import reports failure as failure.
 
 ## Sidecar
 
-Heights live in `mesh-depth/` inside the map profile folder (or the
-data root for the legacy map), inside the chosen Atlas data folder.
+Heights live in `map-artifacts/mesh-depth/<mesh>--<grid>/` inside the
+chosen Atlas data folder, keyed to that exact mesh and grids pair.
 Strips are zlib-compressed i32 millimetre heights with a manifest
-keying them to the mesh and surface-grid signatures, profile cell
+keying them to the mesh and surface-grid signatures, mesh cell
 size, resolution and format version. A changed mesh, surface grid,
 geometry or format makes the sidecar stale; it is not shaded until
 regenerated. Signature checks are sampled, so a change that keeps

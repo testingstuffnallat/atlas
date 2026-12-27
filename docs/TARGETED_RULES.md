@@ -967,8 +967,8 @@ code.
   measurements of the user's machine. Measured centres are
   used where a profile or section was measured. The explicit
   fallbacks are: a map cell with no authored profile scales
-  the Full Mesh 1 m centre by a power law (Mini2 at 0.4 of
-  that); Below Zero profiles other than Full Mesh 1 m scale
+  the Full Terrain 1 m centre by a power law (Mini2 at 0.4 of
+  that); Below Zero artifacts other than Full Terrain 1 m scale
   the measured Below Zero centre by Subnautica profile ratios;
   unmeasured model sections keep Subnautica centres; an unknown
   section key falls back by name (`model`, `texture`,
@@ -976,8 +976,8 @@ code.
   section time range is `1-2min`; Mesh Depth assumes the
   compressed sidecar is about a third of the raw heights and
   scales time from one measured prototype run; a full import
-  adds bootstrap, the duplicated core profile and shared-core
-  bytes once, and discounts parallel addon time instead of
+  adds bootstrap and shared-core bytes once (no duplicated
+  core profile), and discounts parallel addon time instead of
   summing it. Ranges widen centres by fixed factors (size
   0.85–1.15, time 0.65–1.5).
 - Why: every import option needs a size and time before it
@@ -988,7 +988,7 @@ code.
   the `estimates.rs` comments and tests, checked
   25 December 2026. Below Zero non-1 m profiles, some model
   sections and the Mini2 centre are marked inferred there.
-- Remove by: measuring each profile and section per game from
+- Remove by: measuring each artifact and section per game from
   full-import logs and deleting the scaling and name-based
   fallbacks as centres become measured.
 

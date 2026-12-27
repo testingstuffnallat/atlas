@@ -124,14 +124,14 @@ Crafting imports also export the Items SpriteAtlas to private `crafting-icons/` 
 Source rules, appearance, verification figures and runtime diagnostics are in
 [docs/TERRAIN_COLOURS.md](../docs/TERRAIN_COLOURS.md).
 
-`--section terrain-colours` reads the installed game's active global voxel palette,
-resolves its material and texture references, and samples material types for the
-existing `mesh3d/terrain.bin`. It does not remesh or resize either map. Its only
-owned directory is `terrain-colours/`, containing decoded albedo PNGs, the material
-index, a byte per source vertex, and a sampling report. The index binds to the
-mesh through its vertex/index counts, SHA-256 and FNV-1a fingerprint. The renderer
-checks that identity before using the textures; replacing the mesh requires a
-new material sample. Missing source octrees are recorded as neutral type 0.
+`--section terrain-colours` imports the shared Texture Palette and the
+Texture Mapping for the selected Terrain Mesh, auto-including that mesh if
+missing. Palette materials/PNGs live in `map-artifacts/palette/`; mapping
+bindings live in `map-artifacts/mappings/<mesh>/` and bind to the exact mesh
+through vertex/index counts, SHA-256, FNV-1a fingerprint and the palette
+material-type fingerprint. Replacing the mesh regenerates or invalidates its
+mapping as confirmed; deleting the palette keeps mappings but makes textured
+rendering unavailable. Missing source octrees are recorded as neutral type 0.
 
 Both map views project the extracted textures from world position and blend
 material membership over triangles. The 2D view renders the same mesh from above;

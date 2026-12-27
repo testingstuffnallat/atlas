@@ -2,7 +2,7 @@
 
 The in-app feature is documented in `docs/MESH_DEPTH.md`. This CLI
 remains for offline comparison and metrics. It answers one question:
-does rendering surface depth straight from imported Full Mesh geometry
+does rendering surface depth straight from imported Full Terrain geometry
 at 4096/8192/12288/16384 mirror the reference depth map better than
 the height grid plus a depth preset? The default preset is
 Desktop Classic; `--preset reference` remains available.
@@ -156,7 +156,7 @@ timings must come from Maddy's Mac run and its metrics file.
 ## Limits
 
 Exact visual match to the reference is unproven until the fixed
-prototype is rerun against the real Full Mesh import and compared
+prototype is rerun against the real Full Terrain import and compared
 crop by crop; the first real run (8192, Reference) was dark, grainy
 and ghosted for the reasons above, with mesh mean absolute gradient
 62.7 against the height grid's 2.8. The second run fixed ghosting
