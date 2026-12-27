@@ -812,6 +812,7 @@ mod tests {
         std::fs::write(
             data.join("manifest.json"),
             serde_json::json!({
+                "format_version": 2,
                 "game_id": "subnautica",
                 "source_game": install.join("Subnautica_Data").to_string_lossy(),
             })
@@ -837,7 +838,7 @@ mod tests {
         assert!(!load(&dir, game).imported);
         std::fs::write(
             dir.join("manifest.json"),
-            r#"{"game_id":"below-zero","source_game":"/nonexistent/SubnauticaZero.app"}"#,
+            r#"{"format_version":2,"game_id":"below-zero","source_game":"/nonexistent/SubnauticaZero.app"}"#,
         )
         .unwrap();
         std::fs::write(dir.join("game-icon.png"), b"corrupt").unwrap();
@@ -845,7 +846,11 @@ mod tests {
         assert!(loaded.imported);
         assert!(loaded.image.is_none());
         // A manifest for the other game is not an import of this one.
-        std::fs::write(dir.join("manifest.json"), r#"{"game_id":"subnautica"}"#).unwrap();
+        std::fs::write(
+            dir.join("manifest.json"),
+            r#"{"format_version":2,"game_id":"subnautica"}"#,
+        )
+        .unwrap();
         assert!(!load(&dir, game).imported);
         let _ = std::fs::remove_dir_all(&dir);
     }

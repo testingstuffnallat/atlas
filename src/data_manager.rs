@@ -1,124 +1,115 @@
-//! UI for replacing or deleting imported datasets. File ownership comes from the
-//! shared authored catalog; this module does not implement extraction itself.
+//! Import Data UI and the shared section catalogue surface.
+//! Sections, dependencies and status come from the embedded
+//! import registry (`crate::import_registry`); this module does
+//! not implement extraction itself.
 use crate::ui_polish::HoverTextOnce as _;
 use eframe::egui;
-use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{Arc, OnceLock, mpsc},
     thread,
 };
-#[derive(Clone, Deserialize)]
-pub struct Part {
-    pub key: String,
-    pub group: String,
-    pub label: String,
-    pub files: Vec<String>,
-    #[serde(default)]
-    pub requires: Vec<String>,
-    #[serde(default)]
-    pub games: Vec<String>,
-}
-fn catalog() -> &'static [Part] {
-    static CATALOG: OnceLock<Vec<Part>> = OnceLock::new();
-    CATALOG.get_or_init(|| {
-        serde_json::from_str(include_str!("../distribution/data-sections.json"))
-            .expect("Authored dataset catalog")
-    })
-}
-pub fn parts() -> Vec<&'static Part> {
-    parts_for(crate::game_profile::active())
-}
+
+pub use crate::import_registry::{Part, SectionState, SectionStatus, aggregate_state};
+
 pub fn parts_for(game: atlas_core::Game) -> Vec<&'static Part> {
-    catalog()
-        .iter()
-        .filter(|p| {
-            // An empty games list means every game; a listed id must
-            // parse and match, so a typo hides the part instead of
-            // offering it for the wrong game.
-            p.games.is_empty()
-                || p.games
-                    .iter()
-                    .any(|g| atlas_core::Game::from_id(g) == Ok(game))
-        })
-        .collect()
+    crate::import_registry::sections_for(game)
 }
 
-/// Advanced setup parts: every Import Data catalogue part except
-/// terrain/mesh/textures, which Map Data represents granularly as
-/// Grids, Mesh, Palette, Mapping and Mesh Depth. Driving setup
-/// from this same catalogue keeps parity structural.
+/// Advanced setup parts are exactly the registry sections for
+/// the game. Terrain grids, mesh, palette, mapping and Mesh
+/// Depth are map artifacts, never sections.
 pub fn setup_parts(game: atlas_core::Game) -> Vec<&'static Part> {
     parts_for(game)
-        .into_iter()
-        .filter(|part| !matches!(part.key.as_str(), "terrain" | "mesh3d" | "terrain-colours"))
-        .collect()
 }
 
-/// Default-off unfinished model sections. They live in their own
-/// collapsed Unfinished group in setup and Import Data, never
-/// mixed into ordinary Map/Tools groups or their completeness.
-pub const UNFINISHED_KEYS: [&str; 4] = [
+/// Default-off unfinished sections, in registry order.
+pub const UNFINISHED_KEYS: [&str; 6] = [
+    "alien-arch-links",
+    "brine-pools",
     "aurora-models",
     "base-models",
     "object-models",
     "fragment-models",
 ];
 
-pub fn is_unfinished_part(key: &str) -> bool {
-    UNFINISHED_KEYS.contains(&key)
+pub const MAP_OBJECTS_KEYS: [&str; 3] = ["world", "item-data", "sites"];
+/// Map Overlays composite. Alien Arch Links and Brine Pools are
+/// Unfinished, never overlays.
+pub const MAP_OVERLAYS_KEYS: [&str; 5] = [
+    "lifepod",
+    "aurora-shape",
+    "aurora-hazards",
+    "sea-treader",
+    "vehicle-bay",
+];
+pub const BASE_KEYS: [&str; 3] = ["builder-catalogue", "placement-rules", "builder-models"];
+pub const ENCYCLOPEDIA_KEYS: [&str; 5] = [
+    "encyclopedia-entries",
+    "encyclopedia-images",
+    "encyclopedia-statistics",
+    "encyclopedia-acquisition",
+    "encyclopedia-game-reference",
+];
+pub const CRAFTING_KEYS: [&str; 2] = ["recipes", "icons"];
+pub const EVENTS_KEYS: [&str; 2] = ["event-entries", "audio"];
+pub const TOOLS_KEYS: [&str; 8] = [
+    "blueprint-rules",
+    "scanner-rules",
+    "temperature-rules",
+    "fuel-power-rules",
+    "command-rules",
+    "food-rules",
+    "garden-rules",
+    "renewable-rules",
+];
+
+/// Registry sections for an explicit key list, in list order,
+/// filtered to the game's supported sections.
+pub fn parts_for_keys<'a>(game: atlas_core::Game, keys: &[&str]) -> Vec<&'static Part> {
+    let parts = parts_for(game);
+    keys.iter()
+        .filter_map(|key| parts.iter().find(|part| part.key == *key).copied())
+        .collect()
 }
 
-/// Every other supported setup part defaults on, preserving
-/// previous effective defaults (Map extras previously imported
-/// with the core map).
+/// Short row label: Events rows read Entries and Audio; every
+/// other row keeps its registry label.
+pub fn display_label(part: &Part) -> &str {
+    match part.key.as_str() {
+        "event-entries" => "Entries",
+        "audio" => "Audio",
+        _ => &part.label,
+    }
+}
+
+#[cfg(test)]
 pub fn setup_part_default(key: &str) -> bool {
-    !is_unfinished_part(key)
+    crate::import_registry::section(key).is_some_and(|part| part.default)
 }
 
 pub fn default_setup_sections(game: atlas_core::Game) -> BTreeSet<String> {
     setup_parts(game)
         .into_iter()
-        .filter(|part| setup_part_default(&part.key))
+        .filter(|part| part.default)
         .map(|part| part.key.clone())
         .collect()
 }
 
-/// Direct prerequisites of one setup part, from catalogue
-/// `requires` file ownership plus implicit tool inputs.
+/// Direct prerequisites of one section: registry `requires`
+/// only. No implicit edges are inferred from file ownership or
+/// tool inputs.
 pub fn setup_part_dependencies(game: atlas_core::Game, key: &str) -> Vec<String> {
     let parts = setup_parts(game);
     let Some(part) = parts.iter().find(|part| part.key == key) else {
         return Vec::new();
     };
-    let mut dependencies: BTreeSet<String> = BTreeSet::new();
-    for required in &part.requires {
-        if let Some(owner) = parts.iter().find(|owner| {
-            owner.key != key
-                && owner.files.iter().any(|file| {
-                    file == required
-                        || required.starts_with(&format!("{file}/"))
-                        || file.starts_with(&format!("{required}/"))
-                })
-        }) {
-            dependencies.insert(owner.key.clone());
-        }
-    }
-    // Implicit inputs the catalogue does not list as owned-file
-    // requirements: planning reads overlay sites; encyclopedia
-    // details join on world/item/sites/recipes/events.
-    let implicit: &[&str] = match key {
-        "planning" => &["sites"],
-        "encyclopedia-details" => &["world", "item-data", "sites", "recipes", "event-entries"],
-        _ => &[],
-    };
-    for dependency in implicit {
-        if parts.iter().any(|part| part.key == *dependency) {
-            dependencies.insert((*dependency).to_owned());
-        }
-    }
-    dependencies.into_iter().collect()
+    part.requires
+        .iter()
+        .filter(|dependency| parts.iter().any(|part| &part.key == *dependency))
+        .cloned()
+        .collect()
 }
 
 /// Toggle one setup section with visible dependencies: checking
@@ -159,8 +150,10 @@ pub fn toggle_setup_section(
     }
 }
 
-/// Expand legacy grouped setup selections to exact catalogue
-/// parts, dropping unsupported keys for the game.
+/// Expand a saved setup selection: exact registry section keys
+/// and checkbox ids only. Legacy grouped aliases are dropped,
+/// never expanded, so an old selection cannot silently opt into
+/// sections it never named.
 pub fn expand_setup_sections(
     game: atlas_core::Game,
     keys: impl IntoIterator<Item = String>,
@@ -171,44 +164,23 @@ pub fn expand_setup_sections(
         .collect();
     let mut expanded = BTreeSet::new();
     for key in keys {
-        let parts: &[&str] = match key.as_str() {
-            "encyclopedia" => &[
-                "encyclopedia-entries",
-                "encyclopedia-images",
-                "encyclopedia-details",
-            ],
-            "crafting" => &["recipes", "icons"],
-            "events" => &["event-entries", "audio"],
-            _ => &[key.as_str()],
-        };
-        for part in parts {
-            if valid.contains(*part) {
-                expanded.insert((*part).to_owned());
+        if valid.contains(&key) {
+            toggle_setup_section(&mut expanded, game, &key, true);
+        } else if let Some(checkbox) = crate::import_registry::checkbox(&key) {
+            for section in &checkbox.sections {
+                if valid.contains(section) {
+                    toggle_setup_section(&mut expanded, game, section, true);
+                }
             }
         }
     }
     expanded
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum SectionStatus {
-    Imported,
-    Partial,
-    FailedImport,
-}
-
-/// Setup badge state for one section: status plus actual imported
-/// bytes, so reopened setup shows "Imported, 55.6 MB" from the
-/// same inventory Import Data reports, not an estimate.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct SectionState {
-    pub status: SectionStatus,
-    pub bytes: u64,
-}
-
-/// Imported/Failed status per setup part, cached by file metadata
-/// stamp checked at most four times a second. Reopened setup over
-/// existing data shows badges without per-frame filesystem walks.
+/// Section statuses from the shared v2 status engine, cached by
+/// manifest/failure metadata stamp checked at most four times a
+/// second. Every supported section is present in the map,
+/// Not Imported included.
 pub fn section_statuses_cached(
     game: atlas_core::Game,
     root: &Path,
@@ -247,13 +219,18 @@ pub fn section_statuses_cached(
             return entry.statuses.clone();
         }
     }
+    let mut stamp: Stamp = Vec::new();
+    for name in ["manifest.json"] {
+        let (len, modified) = file_stamp(&root.join(name));
+        stamp.push((name.into(), len, modified));
+    }
     let failures_path = crate::import_failures::path_for_data(root);
-    let mut stamp: Stamp = vec![(
-        "import-failures".into(),
-        file_stamp(&failures_path).0,
-        file_stamp(&failures_path).1,
-    )];
+    let (len, modified) = file_stamp(&failures_path);
+    stamp.push(("import-failures".into(), len, modified));
     for part in setup_parts(game) {
+        let manifest = root.join("sections").join(&part.key).join("section.json");
+        let (len, modified) = file_stamp(&manifest);
+        stamp.push((part.key.clone(), len, modified));
         for file in &part.files {
             let (len, modified) = file_stamp(&root.join(file));
             stamp.push((file.clone(), len, modified));
@@ -266,44 +243,7 @@ pub fn section_statuses_cached(
         entry.checked_at = std::time::Instant::now();
         return entry.statuses.clone();
     }
-    let failures = crate::import_failures::failures_for_data(root);
-    let mut statuses = BTreeMap::new();
-    for part in setup_parts(game) {
-        let mut present = 0usize;
-        let mut bytes = 0u64;
-        for file in &part.files {
-            let (count, file_bytes) = size(&root.join(file));
-            if count > 0 && file_bytes > 0 {
-                present += 1;
-                bytes += file_bytes;
-            }
-        }
-        if failures.contains_key(&part.key) {
-            statuses.insert(
-                part.key.clone(),
-                SectionState {
-                    status: SectionStatus::FailedImport,
-                    bytes,
-                },
-            );
-        } else if present == part.files.len() && !part.files.is_empty() {
-            statuses.insert(
-                part.key.clone(),
-                SectionState {
-                    status: SectionStatus::Imported,
-                    bytes,
-                },
-            );
-        } else if present > 0 {
-            statuses.insert(
-                part.key.clone(),
-                SectionState {
-                    status: SectionStatus::Partial,
-                    bytes,
-                },
-            );
-        }
-    }
+    let statuses = crate::import_registry::section_statuses(root, game);
     cache.insert(
         key,
         Cached {
@@ -315,61 +255,93 @@ pub fn section_statuses_cached(
     statuses
 }
 
-/// Entire-section key for a catalog group. Most groups use their
-/// lowercase name, but Planning's tab is Tools and "planning"
-/// already names one part in that group: using it for the entire
-/// section imported only that part, so a failed sibling part stayed
-/// Failed Import after a 100% Tools reimport. Base Planning uses
-/// its part key, whose result line is a single token.
+/// Entire-section key for a registry group.
 pub fn group_key(group: &str) -> String {
     match group {
-        "Planning" => "tools".into(),
-        "Base Planning" => "base-planner".into(),
+        "Base Planning" => "base-planning".into(),
+        "Tools" => "tools".into(),
         other => other.to_lowercase(),
     }
 }
 
-/// Catalog group an entire-section key imports, if any.
+/// Registry group an entire-section key imports, if any.
 fn group_for_key(key: &str) -> Option<&'static str> {
     match key {
         "map" => Some("Map"),
         "encyclopedia" => Some("Encyclopedia"),
         "crafting" => Some("Crafting"),
         "events" => Some("Events"),
-        "base-planner" | "base planning" => Some("Base Planning"),
-        "tools" => Some("Planning"),
+        "base-planning" => Some("Base Planning"),
+        "tools" => Some("Tools"),
         _ => None,
     }
 }
 
-/// Option keys a section import attempts: the key itself plus every
-/// catalog part it imports, so per-part success evidence in the log
-/// can clear each part's previous Failed Import.
+/// Files owned by a row's member sections.
+#[cfg(test)]
+pub fn owned_for(game: atlas_core::Game, key: &str) -> Vec<String> {
+    member_section_keys(game, key)
+        .iter()
+        .filter_map(|member| crate::import_registry::section(member))
+        .flat_map(|part| part.files.iter().cloned())
+        .collect()
+}
+
+/// Exact member section keys behind a row/group key. The
+/// registry `requires` closure is an import-plan concern only:
+/// deleting or sizing a row must not pull in its prerequisites.
+pub fn member_section_keys(game: atlas_core::Game, key: &str) -> Vec<String> {
+    let supported = |wanted: &[&str]| {
+        parts_for_keys(game, wanted)
+            .into_iter()
+            .map(|part| part.key.clone())
+            .collect::<Vec<_>>()
+    };
+    let mut keys: Vec<String> = match key {
+        "all" => default_setup_sections(game).into_iter().collect(),
+        "unfinished" => supported(&UNFINISHED_KEYS),
+        "map-objects" => supported(&MAP_OBJECTS_KEYS),
+        "map-overlays" => supported(&MAP_OVERLAYS_KEYS),
+        "base-planning" => supported(&BASE_KEYS),
+        "tools" => supported(&TOOLS_KEYS),
+        "encyclopedia" => supported(&ENCYCLOPEDIA_KEYS),
+        "crafting" => supported(&CRAFTING_KEYS),
+        "events" => supported(&EVENTS_KEYS),
+        _ => {
+            if let Some(group) = group_for_key(key) {
+                parts_for(game)
+                    .into_iter()
+                    .filter(|part| part.group == group && !part.unfinished)
+                    .map(|part| part.key.clone())
+                    .collect()
+            } else if parts_for(game).iter().any(|part| part.key == key) {
+                vec![key.to_owned()]
+            } else {
+                Vec::new()
+            }
+        }
+    };
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+/// Option keys a section import attempts: the key itself plus
+/// every exact section it imports, so per-section success
+/// evidence can clear each previous Failed Import.
 pub fn section_option_keys(game: atlas_core::Game, key: &str) -> Vec<String> {
     let mut keys = vec![key.to_owned()];
-    if key == "all" {
-        // All Import Data reimports the ordinary defaults; it must
-        // not claim or clear Unfinished parts it does not attempt.
-        keys.extend(
-            parts_for(game)
-                .into_iter()
-                .filter(|part| !is_unfinished_part(&part.key))
-                .map(|part| part.key.clone()),
-        );
-    } else if key == "unfinished" {
-        keys.extend(
-            parts_for(game)
-                .into_iter()
-                .filter(|part| is_unfinished_part(&part.key))
-                .map(|part| part.key.clone()),
-        );
-    } else if let Some(group) = group_for_key(key) {
-        keys.extend(
-            parts_for(game)
-                .into_iter()
-                .filter(|part| part.group == group && !is_unfinished_part(&part.key))
-                .map(|part| part.key.clone()),
-        );
+    keys.extend(member_section_keys(game, key));
+    // Importing a section also imports its declared prerequisites,
+    // so their failure records clear with it.
+    let mut queue = keys.clone();
+    while let Some(current) = queue.pop() {
+        for dependency in setup_part_dependencies(game, &current) {
+            if !keys.contains(&dependency) {
+                keys.push(dependency.clone());
+                queue.push(dependency);
+            }
+        }
     }
     keys.sort();
     keys.dedup();
@@ -378,154 +350,81 @@ pub fn section_option_keys(game: atlas_core::Game, key: &str) -> Vec<String> {
 
 // Map datasets are loaded together; replacing one invalidates the current in-memory map.
 pub fn affects_map(key: &str) -> bool {
-    key == "all"
-        || key == "map"
-        || !matches!(
-            key,
-            "mesh3d" | "terrain-colours" | "aurora-models" | "base-models" | "object-models"
-        ) && catalog().iter().any(|p| p.key == key && p.group == "Map")
+    matches!(key, "all" | "map" | "map-objects" | "map-overlays")
+        || crate::import_registry::section(key).is_some_and(|part| part.group == "Map")
 }
-fn owned_for(game: atlas_core::Game, key: &str) -> Vec<String> {
-    parts_for(game)
-        .iter()
-        .filter(|p| {
-            // All totals honestly include imported Unfinished data;
-            // ordinary group totals exclude it, and Unfinished owns
-            // exactly its own parts.
-            key == "all"
-                || p.key == key
-                || (key == "unfinished" && is_unfinished_part(&p.key))
-                || (group_for_key(key).is_some_and(|group| p.group == group)
-                    && !is_unfinished_part(&p.key))
-        })
-        .flat_map(|p| p.files.clone())
-        .collect()
-}
+
 fn size(path: &Path) -> (u64, u64) {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return (0, 0);
-    };
-    if meta.file_type().is_symlink() {
-        return (0, 0);
-    }
-    if meta.is_file() {
-        return (1, meta.len());
-    }
-    std::fs::read_dir(path)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| size(&e.path()))
-        .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+    crate::import_registry::tree_size(path)
 }
-/// One immutable filesystem summary. Shared directories are counted once, then
-/// reused for section totals and every subsequent UI frame.
+
+/// One immutable filesystem summary for Import Data, derived
+/// from the same v2 status engine as Setup so the two screens
+/// cannot disagree. Per-row totals add modular map artifacts
+/// for the All/Map/Unfinished rows.
 struct Snapshot {
     game: atlas_core::Game,
     root: PathBuf,
-    /// Per-row (files, bytes, partial), computed once in the
-    /// background snapshot instead of cloning catalog file lists
-    /// for every row on every frame.
-    totals: BTreeMap<String, (u64, u64, bool)>,
-    terrain: Option<String>,
+    statuses: BTreeMap<String, SectionState>,
+    /// Per-row (present files, bytes).
+    totals: BTreeMap<String, (u64, u64)>,
     invalid_events: bool,
 }
 impl Snapshot {
     fn read(game: atlas_core::Game, root: &Path) -> Self {
-        let catalog = parts_for(game);
-        let paths: BTreeSet<_> = catalog
-            .iter()
-            .flat_map(|p| p.files.iter().chain(&p.requires))
-            .cloned()
-            .collect();
-        let sizes = catalog
-            .iter()
-            .flat_map(|p| &p.files)
-            .cloned()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .map(|p| {
-                let value = size(&root.join(&p));
-                (p, value)
-            })
-            .collect::<BTreeMap<_, _>>();
-        // Presence means content, not an empty shell: a zero-byte
-        // file or empty directory is a dropped section and must
-        // read as Partial/Not imported, never as complete.
-        let present: BTreeSet<String> = paths
-            .iter()
-            .filter(|p| {
-                sizes
-                    .get(*p)
-                    .map(|(count, bytes)| *count > 0 && *bytes > 0)
-                    .unwrap_or_else(|| {
-                        let (count, bytes) = size(&root.join(p));
-                        count > 0 && bytes > 0
-                    })
-            })
-            .cloned()
-            .collect();
-        #[derive(Deserialize)]
-        struct Manifest {
-            terrain: Option<Terrain>,
-        }
-        #[derive(Deserialize)]
-        struct Terrain {
-            source: Option<String>,
-            pixel_metres: Option<f64>,
-        }
-        // Ignore the potentially large hash index rather than building a JSON tree.
-        let terrain = std::fs::File::open(root.join("manifest.json"))
-            .ok()
-            .and_then(|file| {
-                use std::io::Read;
-                serde_json::from_reader::<_, Manifest>(std::io::BufReader::new(
-                    file.take(64 * 1024 * 1024),
-                ))
-                .ok()
-            })
-            .and_then(|manifest| manifest.terrain)
-            .and_then(|terrain| {
-                let source = match terrain.source.as_deref() {
-                    Some("CompiledOctreesCache/LOD0") => "Full Terrain",
-                    Some("WorldMeshes/Mini2") => "Mini2 Scanner",
-                    _ => "Terrain",
-                };
-                terrain
-                    .pixel_metres
-                    .map(|metres| format!("{source} – {metres} m grid"))
-            });
-        // Import Data must not present Events as successfully imported
-        // when the Events tab will reject the same file. Legacy blank
-        // goal records are accepted by the shared loader; genuine
-        // duplicates and malformed named records are not.
+        let statuses = crate::import_registry::section_statuses(root, game);
         let invalid_events =
-            present.contains("events.json") && crate::events::load_document(root).is_err();
+            root.join("events.json").is_file() && crate::events::load_document(root).is_err();
         let artifacts_root = atlas_core::map_artifacts::artifacts_root(root);
         let artifacts = ["grids", "meshes", "palette", "mappings"]
             .iter()
             .map(|name| size(&artifacts_root.join(name)))
             .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
         let mesh_depth = size(&artifacts_root.join("mesh-depth"));
-        let mut totals: BTreeMap<String, (u64, u64, bool)> = BTreeMap::new();
-        let mut row_keys: Vec<String> = vec!["all".into(), "unfinished".into()];
+        let mut row_keys: Vec<String> = vec![
+            "all".into(),
+            "unfinished".into(),
+            "map-objects".into(),
+            "map-overlays".into(),
+        ];
         for group in [
             "Map",
             "Encyclopedia",
             "Crafting",
             "Events",
             "Base Planning",
-            "Planning",
+            "Tools",
         ] {
             row_keys.push(group_key(group));
         }
-        row_keys.extend(catalog.iter().map(|part| part.key.clone()));
+        row_keys.extend(parts_for(game).into_iter().map(|part| part.key.clone()));
+        let mut totals: BTreeMap<String, (u64, u64)> = BTreeMap::new();
         for key in row_keys {
-            let owned = owned_for(game, &key);
-            let mut total = owned
-                .iter()
-                .filter_map(|path| sizes.get(path))
-                .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+            // All totals include imported Unfinished data even
+            // though its import selection is ordinary-only.
+            let members: Vec<String> = if key == "all" {
+                parts_for(game)
+                    .into_iter()
+                    .map(|part| part.key.clone())
+                    .collect()
+            } else {
+                member_section_keys(game, &key)
+            };
+            let mut total = (0_u64, 0_u64);
+            for member in &members {
+                if let Some(state) = statuses.get(member)
+                    && state.status != SectionStatus::NotImported
+                {
+                    total.1 += state.bytes;
+                    if let Some(part) = crate::import_registry::section(member) {
+                        total.0 += part
+                            .files
+                            .iter()
+                            .map(|name| size(&root.join(name)).0)
+                            .sum::<u64>();
+                    }
+                }
+            }
             if matches!(key.as_str(), "all" | "map") {
                 total.0 += artifacts.0;
                 total.1 += artifacts.1;
@@ -534,47 +433,273 @@ impl Snapshot {
                 total.0 += mesh_depth.0;
                 total.1 += mesh_depth.1;
             }
-            // Completeness is ordinary-only for All: absent
-            // Unfinished data never makes a complete ordinary
-            // dataset read Partial. Unfinished itself is partial
-            // when only some of its parts are present.
-            let partial_owned: Vec<String> = if key == "all" {
-                catalog
-                    .iter()
-                    .filter(|part| !is_unfinished_part(&part.key))
-                    .flat_map(|part| part.files.clone())
-                    .collect()
-            } else {
-                owned.clone()
-            };
-            let partial = partial_owned.iter().any(|name| {
-                !name.ends_with("icons.json")
-                    && !name.ends_with("event-audio.json")
-                    && !present.contains(name)
-            });
-            totals.insert(key, (total.0, total.1, partial));
+            totals.insert(key, total);
         }
         Self {
             game,
             root: root.to_path_buf(),
+            statuses,
             totals,
-            terrain,
             invalid_events,
         }
     }
     fn status(&self, key: &str) -> (u64, u64) {
-        self.totals
-            .get(key)
-            .map(|(count, bytes, _)| (*count, *bytes))
-            .unwrap_or_default()
-    }
-    fn partial(&self, key: &str) -> bool {
-        self.totals.get(key).is_some_and(|(_, _, partial)| *partial)
+        self.totals.get(key).copied().unwrap_or_default()
     }
 }
 fn amount(bytes: u64) -> String {
     crate::format::size_bytes(bytes)
 }
+
+/// Status, Time and Size columns for one row or group, shared by
+/// advanced Setup and Import Data so both screens read alike.
+/// Status is Imported, Partial, Not Imported or Failed Import;
+/// Size is the actual imported size when data is present, else
+/// the estimate; Time is the estimate. Unknown stays Unknown.
+#[derive(Clone, Debug)]
+pub struct RowInfo {
+    pub status: String,
+    pub status_color: egui::Color32,
+    pub time: String,
+    pub size: String,
+}
+
+impl RowInfo {
+    pub fn new(status: &str, time: String, size: String) -> Self {
+        let status_color = match status {
+            "Imported" => crate::ui_polish::GREEN(),
+            "Partial" | "Stale" => crate::ui_polish::GOLD(),
+            "Failed Import" => crate::ui_polish::RED(),
+            _ => crate::ui_polish::MUTED(),
+        };
+        Self {
+            status: status.to_owned(),
+            status_color,
+            time,
+            size,
+        }
+    }
+
+    /// Row info from an aggregate setup state plus the estimate
+    /// for the same keys. `actual_bytes` overrides the state's
+    /// bytes when the caller measured them separately.
+    pub fn from_state(
+        state: Option<SectionState>,
+        estimate: (f64, f64, bool),
+        inferred: bool,
+    ) -> Self {
+        let (bytes, seconds, unknown) = estimate;
+        let time = if seconds > 0.0 {
+            let range = crate::estimates::time_range(seconds);
+            if unknown {
+                format!("~{range}, Some Unknown")
+            } else if inferred {
+                format!("~{range}")
+            } else {
+                range
+            }
+        } else {
+            "Unknown".into()
+        };
+        let status = match state {
+            Some(state) if state.status == SectionStatus::FailedImport => "Failed Import",
+            Some(state) if state.status == SectionStatus::Imported => "Imported",
+            Some(state) if state.status == SectionStatus::Stale => "Stale",
+            Some(state) if state.status == SectionStatus::NotImported => "Not Imported",
+            Some(_) => "Partial",
+            None => "Not Imported",
+        };
+        let size = match state {
+            Some(state) if state.bytes > 0 => amount(state.bytes),
+            _ if bytes > 0.0 => {
+                let range = crate::estimates::size_range(bytes);
+                if unknown || inferred {
+                    format!("~{range}")
+                } else {
+                    range
+                }
+            }
+            _ => "Unknown".into(),
+        };
+        Self::new(status, time, size)
+    }
+}
+
+/// Column widths for one row: label flexes, Status/Time/Size keep
+/// readable widths and compress proportionally at narrow widths
+/// instead of introducing a horizontal scrollbar. `trailing` is
+/// the width reserved after Size (Import Data action buttons).
+pub fn row_widths(available: f32, trailing: f32) -> (f32, f32, f32, f32) {
+    let gap = crate::ui_polish::SPACE_SM;
+    let fixed = trailing + gap * if trailing > 0.0 { 4.0 } else { 3.0 };
+    let room = (available - fixed).max(0.0);
+    let mut status = 104.0_f32;
+    let mut time = 92.0_f32;
+    let mut size = 104.0_f32;
+    let label_min = 72.0;
+    if room < label_min + status + time + size {
+        let scale = ((room - label_min) / (status + time + size)).clamp(0.45, 1.0);
+        status *= scale;
+        time *= scale;
+        size *= scale;
+    }
+    let label = (room - status - time - size).max(24.0);
+    (label, status, time, size)
+}
+
+/// One row with separate Status, Time and Size columns. The
+/// label closure receives the label column width; the trailing
+/// closure renders action buttons in the reserved width, or
+/// nothing when `trailing` is zero.
+pub fn columns_row(
+    ui: &mut egui::Ui,
+    info: &RowInfo,
+    trailing: f32,
+    label: impl FnOnce(&mut egui::Ui, f32),
+    trailing_content: impl FnOnce(&mut egui::Ui),
+) {
+    let available = ui.available_width().max(0.0);
+    let (label_width, status_width, time_width, size_width) = row_widths(available, trailing);
+    let gap = crate::ui_polish::SPACE_SM;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.allocate_ui_with_layout(
+            egui::vec2(label_width, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(label_width);
+                label(ui, label_width);
+            },
+        );
+        for (width, text, color) in [
+            (status_width, &info.status, info.status_color),
+            (time_width, &info.time, crate::ui_polish::MUTED()),
+            (size_width, &info.size, crate::ui_polish::MUTED()),
+        ] {
+            ui.add_space(gap);
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(width);
+                    crate::ui_polish::list_label(
+                        ui,
+                        width,
+                        egui::RichText::new(text).color(color),
+                        text,
+                    );
+                },
+            );
+        }
+        if trailing > 0.0 {
+            ui.add_space(gap);
+            ui.allocate_ui_with_layout(
+                egui::vec2(trailing, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(trailing);
+                    trailing_content(ui);
+                },
+            );
+        }
+    });
+}
+
+/// Column headings matching `columns_row`, for the top of a card.
+pub fn columns_header(ui: &mut egui::Ui, first: &str, trailing: f32) {
+    let info = RowInfo::new("Status", "Time".into(), "Size".into());
+    columns_row(
+        ui,
+        &info,
+        trailing,
+        |ui, _| {
+            ui.strong(first);
+        },
+        |_| {},
+    );
+}
+
+/// Collapsing triangle in its fixed slot; returns true on click.
+/// Group headers keep their own open state in the caller so
+/// Setup defaults are exact on every open.
+pub fn triangle_toggle(ui: &mut egui::Ui, open: bool) -> bool {
+    let height = crate::ui_polish::row_height(ui);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(18.0, height), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let color = ui.style().interact(&response).text_color();
+        let centre = rect.center();
+        let points = if open {
+            vec![
+                egui::pos2(centre.x - 4.0, centre.y - 2.5),
+                egui::pos2(centre.x + 4.0, centre.y - 2.5),
+                egui::pos2(centre.x, centre.y + 3.5),
+            ]
+        } else {
+            vec![
+                egui::pos2(centre.x - 2.5, centre.y - 4.0),
+                egui::pos2(centre.x - 2.5, centre.y + 4.0),
+                egui::pos2(centre.x + 3.5, centre.y),
+            ]
+        };
+        ui.painter().add(egui::Shape::convex_polygon(
+            points,
+            color,
+            egui::Stroke::NONE,
+        ));
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
+/// Artifacts a delete row owns, enumerated from the dataset so
+/// All/Map/Unfinished delete exactly what is present. Dependent
+/// mapping/Mesh Depth expansion is the orchestrator's.
+fn delete_artifacts(root: &Path, key: &str) -> Vec<crate::import_registry::ArtifactSelection> {
+    use crate::import_registry::ArtifactSelection;
+    let base = atlas_core::map_artifacts::artifacts_root(root);
+    let mut artifacts = Vec::new();
+    let add_dir = |kind: &str, folder: &str, artifacts: &mut Vec<ArtifactSelection>| {
+        if let Ok(entries) = std::fs::read_dir(base.join(folder)) {
+            for entry in entries.flatten() {
+                if entry.path().is_dir() {
+                    artifacts.push(ArtifactSelection::new(
+                        kind,
+                        &entry.file_name().to_string_lossy(),
+                    ));
+                }
+            }
+        }
+    };
+    match key {
+        "all" | "map" => {
+            add_dir("grids", "grids", &mut artifacts);
+            add_dir("mesh", "meshes", &mut artifacts);
+            add_dir("mapping", "mappings", &mut artifacts);
+            if base.join("palette").exists() {
+                artifacts.push(ArtifactSelection::new("palette", "palette"));
+            }
+            if key == "all" {
+                add_mesh_depth(&base, &mut artifacts);
+            }
+        }
+        "unfinished" => add_mesh_depth(&base, &mut artifacts),
+        _ => {}
+    }
+    fn add_mesh_depth(base: &Path, artifacts: &mut Vec<crate::import_registry::ArtifactSelection>) {
+        if let Ok(entries) = std::fs::read_dir(base.join("mesh-depth")) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if let Some((mesh, grid)) = name.split_once("--") {
+                    artifacts.push(crate::import_registry::ArtifactSelection::mesh_depth(
+                        mesh, grid,
+                    ));
+                }
+            }
+        }
+    }
+    artifacts
+}
+
 pub enum Action {
     Restart,
     Import(String),
@@ -600,6 +725,10 @@ pub struct Manager {
     worker_key: String,
     pub message: Option<String>,
     pub imports_busy: bool,
+    /// Group open state, seeded from the shared defaults (Map,
+    /// Tools, Encyclopedia and Events expanded; Crafting, Base
+    /// Planning and Unfinished collapsed).
+    open: BTreeMap<String, bool>,
 }
 impl Manager {
     pub fn invalidate(&mut self) {
@@ -690,76 +819,77 @@ impl Manager {
         self.worker = Some(rx);
         self.message = Some("Deleting imported data…".into());
         thread::spawn(move || {
-            let mut command = crate::process::command(crate::setup::local_python());
-            // Same pinned root environment as imports: the delete
-            // helper must not write caches/temp outside the Atlas
-            // root, and it runs for this job's game, not whichever
-            // game happens to be active when it finishes.
-            crate::setup::pin_root_env(&mut command, &crate::setup::app_dir(), game.id());
-            command
-                .arg(crate::setup::resources().join("importer/manage_data.py"))
-                .arg("--data")
-                .arg(&root)
-                .arg("--delete")
-                .arg(&key)
-                .arg("--atlas-root")
-                .arg(crate::setup::app_dir());
-            let state_root = root;
-            let result = crate::process::output_capped(
-                &mut command,
-                std::time::Duration::from_secs(300),
-                1024 * 1024,
-                1024 * 1024,
-            )
-            .and_then(|o| {
-                if o.status.success() {
-                    Ok(())
-                } else {
-                    Err(String::from_utf8_lossy(&o.stderr).trim().to_owned())
-                }
+            // One orchestrator delete plan for the whole row:
+            // exact sections plus the artifacts the row owns.
+            // The orchestrator expands mesh/grid deletion to
+            // dependent mapping/Mesh Depth itself.
+            let sections: Vec<String> = if key == "all" {
+                parts_for(game)
+                    .into_iter()
+                    .map(|part| part.key.clone())
+                    .collect()
+            } else {
+                member_section_keys(game, &key)
+            };
+            let artifacts = delete_artifacts(&root, &key);
+            let scratch = crate::setup::app_dir().join("import-work").join(game.id());
+            let plan = serde_json::json!({
+                "action": "delete",
+                "game_id": game.id(),
+                "game": "",
+                "output": root,
+                "scratch": scratch,
+                "failure_file": crate::import_failures::path_for_data(&root),
+                "sections": sections,
+                "artifacts": artifacts,
             });
+            let result = (|| -> Result<(), String> {
+                std::fs::create_dir_all(&scratch).map_err(|e| e.to_string())?;
+                let plan_path = scratch.join(format!(
+                    "delete-plan-{}-{}.json",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos()
+                ));
+                std::fs::write(&plan_path, plan.to_string()).map_err(|e| e.to_string())?;
+                let mut command = crate::process::command(crate::setup::local_python());
+                crate::setup::pin_root_env(&mut command, &crate::setup::app_dir(), game.id());
+                command
+                    .arg("-u")
+                    .arg(crate::setup::resources().join("importer/orchestrator.py"))
+                    .arg("--plan-file")
+                    .arg(&plan_path);
+                let output = crate::process::output_capped(
+                    &mut command,
+                    std::time::Duration::from_secs(300),
+                    1024 * 1024,
+                    1024 * 1024,
+                );
+                let _ = std::fs::remove_file(&plan_path);
+                output.and_then(|o| {
+                    if o.status.success() {
+                        Ok(())
+                    } else {
+                        let stderr = String::from_utf8_lossy(&o.stderr).trim().to_owned();
+                        let stdout = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+                        Err(if stderr.is_empty() { stdout } else { stderr })
+                    }
+                })
+            })();
             if result.is_ok() {
-                // Deleting a group clears its member options, and
-                // deleting a part clears composites it feeds, so a
-                // stale Failed Import cannot outlive the data.
+                // Clear failure records for everything deleted,
+                // in both the orchestrator and Rust key forms, so
+                // a stale Failed Import cannot outlive the data.
                 let mut keys = vec![key.clone()];
                 keys.extend(section_option_keys(game, &key));
-                for feature in [
-                    "encyclopedia",
-                    "crafting",
-                    "base-planner",
-                    "planning",
-                    "field-guide",
-                    "events",
-                    "audio",
-                    "aurora-models",
-                    "base-models",
-                    "object-models",
-                    "map",
-                    "map-textures",
-                ] {
-                    if crate::import_failures::gate_keys(feature).contains(&key.as_str()) {
-                        keys.push(feature.to_owned());
-                    }
-                }
-                if matches!(key.as_str(), "all" | "map" | "unfinished") {
-                    keys.extend(
-                        crate::import_failures::failures_for_data(&state_root)
-                            .into_keys()
-                            .filter(|k| {
-                                k.starts_with("map-artifact:")
-                                    && (key != "map" || !k.starts_with("map-artifact:mesh-depth:"))
-                                    && (key != "unfinished"
-                                        || k.starts_with("map-artifact:mesh-depth:"))
-                            }),
-                    );
-                }
                 if key == "all" {
-                    keys = crate::import_failures::failures_for_data(&state_root)
+                    keys = crate::import_failures::failures_for_data(&root)
                         .into_keys()
                         .collect();
                 }
-                let state_dir = crate::import_failures::state_dir_for_data(&state_root);
+                let state_dir = crate::import_failures::state_dir_for_data(&root);
                 if let Err(error) = crate::import_failures::clear(&state_dir, keys) {
                     crate::persistence::notice(error);
                 }
@@ -767,6 +897,140 @@ impl Manager {
             let _ = tx.send((key, result));
         });
     }
+
+    fn group_open(&mut self, key: &str, default_open: bool) -> &mut bool {
+        self.open.entry(key.to_owned()).or_insert(default_open)
+    }
+
+    /// Estimate keys behind a row: exact member sections.
+    fn estimate_keys(&self, game: atlas_core::Game, key: &str) -> Vec<String> {
+        member_section_keys(game, key)
+    }
+
+    /// Status/Time/Size for one Import Data row or group, from
+    /// the snapshot's shared status engine. Returns the info
+    /// plus (present count, actual bytes, failed) for actions.
+    fn row_info(
+        &self,
+        game: atlas_core::Game,
+        root: &Path,
+        key: &str,
+        failures: &BTreeMap<String, crate::import_failures::Failure>,
+    ) -> (RowInfo, u64, u64, bool) {
+        let snapshot = self
+            .snapshot
+            .as_ref()
+            .filter(|s| s.root == root && s.game == game);
+        let (count, bytes) = self.cached_status(game, root, key);
+        let member_keys = self.estimate_keys(game, key);
+        let member_refs: Vec<&str> = member_keys.iter().map(String::as_str).collect();
+        let aggregate = snapshot.and_then(|s| aggregate_state(&s.statuses, &member_refs));
+        let artifact_failed = failures.keys().any(|failure_key| {
+            failure_key.starts_with("map-artifact:")
+                && match key {
+                    "all" => true,
+                    "map" => !failure_key.starts_with("map-artifact:mesh-depth:"),
+                    "unfinished" => failure_key.starts_with("map-artifact:mesh-depth:"),
+                    _ => false,
+                }
+        });
+        let failed = aggregate.is_some_and(|state| state.status == SectionStatus::FailedImport)
+            || artifact_failed
+            || (snapshot.is_some_and(|s| s.invalid_events)
+                && matches!(key, "all" | "events" | "event-entries"));
+        let imported_current: BTreeSet<String> = snapshot
+            .map(|s| {
+                s.statuses
+                    .iter()
+                    .filter(|(_, state)| state.status == SectionStatus::Imported)
+                    .map(|(key, _)| key.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let estimate = crate::estimates::aggregate_for(game, &member_keys, &[], &imported_current);
+        let state = if failed {
+            Some(SectionState::new(SectionStatus::FailedImport, bytes))
+        } else {
+            aggregate.map(|mut state| {
+                // Row bytes include modular artifacts for
+                // All/Map/Unfinished; the aggregate is sections.
+                state.bytes = bytes.max(state.bytes);
+                state
+            })
+        };
+        let mut info = RowInfo::from_state(state, estimate, false);
+        if snapshot.is_none() && !failed {
+            info.status = "Loading".into();
+            info.status_color = crate::ui_polish::MUTED();
+        }
+        (info, count, bytes, failed)
+    }
+
+    /// Import/Reimport and Delete buttons for one row. Import
+    /// starts immediately through the setup routing; Delete asks
+    /// once, in the confirmation dialog.
+    fn action_buttons(
+        &mut self,
+        ui: &mut egui::Ui,
+        key: &str,
+        label: &str,
+        count: u64,
+        failed: bool,
+        ready: bool,
+    ) -> Option<Action> {
+        let mut action = None;
+        let import_label = if count == 0 || failed {
+            "Import"
+        } else {
+            "Reimport"
+        };
+        let row_height = crate::ui_polish::row_height(ui);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = crate::ui_polish::SPACE_SM;
+            let import = ui.add_enabled(
+                self.worker.is_none() && ready,
+                egui::Button::new(import_label).min_size(egui::vec2(
+                    crate::ui_polish::button_width(ui, "Reimport"),
+                    row_height,
+                )),
+            );
+            if !ready {
+                import.disabled_hover_text_once("Calculating imported sizes…");
+            } else if self.worker.is_some() {
+                import.disabled_hover_text_once("Wait for the current deletion to finish.");
+            } else if import.clicked() {
+                action = Some(Action::Import(key.into()));
+            }
+            // No Delete button at all when nothing is imported:
+            // a disabled danger button still reads as an action.
+            // The reserved width keeps rows aligned.
+            let delete_width = crate::ui_polish::button_width(ui, "Delete…");
+            if count == 0 {
+                ui.allocate_exact_size(egui::vec2(delete_width, row_height), egui::Sense::hover());
+                return;
+            }
+            let delete = ui.add_enabled(
+                self.worker.is_none() && !self.imports_busy,
+                crate::ui_polish::danger_button("Delete…")
+                    .min_size(egui::vec2(delete_width, row_height)),
+            );
+            if self.worker.is_some() || self.imports_busy {
+                delete
+                    .disabled_hover_text_once("Wait for the current import or deletion to finish.");
+            } else if delete.clicked() {
+                self.confirm = Some((key.into(), label.into()));
+            }
+        });
+        action
+    }
+
+    fn actions_width(ui: &egui::Ui) -> f32 {
+        crate::ui_polish::button_width(ui, "Reimport")
+            + crate::ui_polish::button_width(ui, "Delete…")
+            + crate::ui_polish::SPACE_SM
+    }
+
+    /// One section row: label, Status, Time, Size, actions.
     fn row(
         &mut self,
         ui: &mut egui::Ui,
@@ -774,213 +1038,102 @@ impl Manager {
         root: &Path,
         key: &str,
         label: &str,
-        _requires: &[String],
         failures: &BTreeMap<String, crate::import_failures::Failure>,
+        actions: bool,
     ) -> Option<Action> {
-        let snapshot = self
+        let (info, count, _, failed) = self.row_info(game, root, key, failures);
+        let ready = self
             .snapshot
             .as_ref()
-            .filter(|s| s.root == root && s.game == game);
-        let (count, bytes) = self.cached_status(game, root, key);
-        let mut action = None;
-        // A row is Failed Import when its own key, any catalog part
-        // in its group, or any option key feeding its feature last
-        // failed. Group keys are lowercase group names ("base
-        // planning"), which never equal option keys ("base-planner"),
-        // so the mapping must be explicit.
-        let feature_keys: &[&str] = match key {
-            "encyclopedia" => crate::import_failures::gate_keys("encyclopedia"),
-            "crafting" => crate::import_failures::gate_keys("crafting"),
-            "events" => crate::import_failures::gate_keys("events"),
-            "audio" => crate::import_failures::gate_keys("audio"),
-            "base-planner" | "base planning" => crate::import_failures::gate_keys("base-planner"),
-            // Entire Tools section only: the planning part row must
-            // not read Failed Import for a sibling part's failure.
-            "tools" => &["tools", "planning", "field-guide"],
-            "unfinished" => &[
-                "unfinished",
-                "aurora-models",
-                "base-models",
-                "object-models",
-                "fragment-models",
-            ],
-            "map" => &[
-                "map",
-                "map-mesh",
-                "map-textures",
-                "world",
-                "terrain",
-                "mesh3d",
-                "terrain-colours",
-                "item-data",
-                "sites",
-                "world_features",
-            ],
-            _ => &[],
-        };
-        let unfinished_failure = |failure_key: &str| {
-            is_unfinished_part(failure_key)
-                || failure_key == "unfinished"
-                || failure_key.starts_with("map-artifact:mesh-depth:")
-        };
-        let failed = (snapshot.is_some_and(|s| s.invalid_events)
-            && matches!(key, "all" | "events" | "event-entries"))
-            || failures.contains_key(key)
-            || feature_keys.iter().any(|k| failures.contains_key(*k))
-            || (key == "all" && failures.keys().any(|k| !unfinished_failure(k)))
-            || (key == "unfinished" && failures.keys().any(|k| unfinished_failure(k)))
-            || (key == "map"
-                && failures.keys().any(|k| {
-                    k.starts_with("map:")
-                        || (k.starts_with("map-artifact:")
-                            && !k.starts_with("map-artifact:mesh-depth:"))
-                }))
-            || parts_for(game).iter().any(|part| {
-                group_for_key(key).is_some_and(|group| part.group == group)
-                    && !is_unfinished_part(&part.key)
-                    && failures.contains_key(&part.key)
-            });
-        let status = if failed {
-            "Failed Import".into()
-        } else if snapshot.is_none() {
-            "Loading section sizes…".into()
-        } else if count == 0 {
-            "Not imported".into()
+            .is_some_and(|s| s.root == root && s.game == game);
+        let trailing = if actions {
+            Self::actions_width(ui)
         } else {
-            format!(
-                "{}{}, {}",
-                if snapshot.is_some_and(|s| s.partial(key)) {
-                    "Partial, "
-                } else {
-                    ""
-                },
-                crate::format::plural(count, "file", "files"),
-                amount(bytes)
-            )
+            0.0
         };
-        let terrain = (key == "terrain" && count > 0)
-            .then(|| snapshot.and_then(|s| s.terrain.clone()))
-            .flatten();
-        // Deliberately not an `egui::Grid`: a grid bootstraps column
-        // widths from the previous frame, so inside the wrap-mode
-        // scroll areas labels and statuses wrapped to the minimum
-        // column width on frame one and the columns never grew back,
-        // leaving a narrow column of two-line rows with the rest of
-        // the tab empty. Here the row spans the full available
-        // width: measured buttons pinned to the right edge, and the
-        // remaining width split between label and status so both fit
-        // on one line at a typical window width. Below the width
-        // where label, status and both buttons can share a line,
-        // the row stacks: label, status, then buttons. Widths
-        // derive from the available width alone, so every row in a
-        // section lines up.
-        let gap = crate::ui_polish::SPACE_LG;
-        // A failed or missing section offers "Import"; existing
-        // data offers "Reimport", matching Map Imports. Ellipsis
-        // is only for the Delete confirmation dialog.
-        let import_label = if count == 0 || failed {
-            "Import"
-        } else {
-            "Reimport"
-        };
-        let import_width = crate::ui_polish::button_width(ui, "Reimport");
-        let delete_width = crate::ui_polish::button_width(ui, "Delete…");
-        let available = ui.available_width();
-        let stacked = available < import_width + delete_width + gap * 3.0 + 320.0;
-        let text_width = (available - import_width - delete_width - gap * 3.0).max(0.0);
-        let label_width = if stacked {
-            available
-        } else {
-            (text_width * 0.55)
-                .clamp(140.0, 560.0)
-                .min((text_width - 120.0).max(80.0))
-        };
-        let status_width = if stacked {
-            available
-        } else {
-            text_width - label_width
-        };
-        let row_height = crate::ui_polish::row_height(ui);
         let display = crate::identifiers::id_label(label, key);
-        let status_text = egui::RichText::new(&status);
-        let status_text = if failed {
-            status_text.color(crate::ui_polish::RED())
-        } else {
-            status_text.weak()
-        };
-        // One content closure for both layouts: wide rows lay the
-        // parts out left to right, narrow rows stack them.
-        let mut content = |ui: &mut egui::Ui| {
-            crate::ui_polish::list_label(ui, label_width, egui::RichText::new(&display), &display)
-                .hover_text_once(&display);
-            ui.vertical(|ui| {
-                ui.set_width(status_width);
-                crate::ui_polish::list_label(ui, status_width, status_text.clone(), &status);
-                if let Some(terrain) = &terrain {
-                    crate::ui_polish::list_label(
-                        ui,
-                        status_width,
-                        egui::RichText::new(terrain).weak(),
-                        terrain,
-                    );
+        let mut action = None;
+        // Split borrows: the label closure needs nothing, the
+        // trailing closure needs the manager for its buttons.
+        let manager = &mut *self;
+        columns_row(
+            ui,
+            &info,
+            trailing,
+            |ui, width| {
+                crate::ui_polish::list_label(ui, width, egui::RichText::new(&display), &display);
+            },
+            |ui| {
+                if actions {
+                    action = manager.action_buttons(ui, key, label, count, failed, ready);
                 }
-            });
-            let mut buttons = |ui: &mut egui::Ui| {
-                // Missing prerequisites are auto-imported first by
-                // the importer, so the button stays enabled alone.
-                let button = ui.add_enabled(
-                    self.worker.is_none() && snapshot.is_some(),
-                    egui::Button::new(import_label).min_size(egui::vec2(import_width, row_height)),
-                );
-                if snapshot.is_none() {
-                    button.disabled_hover_text_once("Calculating imported sizes…");
-                } else if self.worker.is_some() {
-                    button.disabled_hover_text_once("Wait for the current deletion to finish.");
-                } else if button.clicked() {
-                    action = Some(Action::Import(key.into()));
-                }
-                // No Delete button at all when nothing is imported:
-                // a disabled danger button still reads as an action.
-                // The reserved width keeps rows aligned.
-                if count == 0 {
-                    ui.allocate_exact_size(
-                        egui::vec2(delete_width, row_height),
-                        egui::Sense::hover(),
-                    );
-                    return;
-                }
-                let delete = ui.add_enabled(
-                    self.worker.is_none() && !self.imports_busy,
-                    crate::ui_polish::danger_button("Delete…")
-                        .min_size(egui::vec2(delete_width, row_height)),
-                );
-                if self.worker.is_some() || self.imports_busy {
-                    delete.disabled_hover_text_once(
-                        "Wait for the current import or deletion to finish.",
-                    );
-                } else if delete.clicked() {
-                    self.confirm = Some((key.into(), label.into()));
-                }
-            };
-            if stacked {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    buttons(ui);
-                });
-            } else {
-                buttons(ui);
-            }
-        };
-        if stacked {
-            ui.vertical(|ui| content(ui));
-        } else {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                content(ui);
-            });
-        }
+            },
+        );
         action
     }
+
+    /// Group card with a collapsing header row carrying the
+    /// group's Status, Time, Size and actions, then its rows.
+    /// `body` returns an action from a child row, if any.
+    fn group_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        game: atlas_core::Game,
+        root: &Path,
+        group_key_name: &str,
+        title: &str,
+        default_open: bool,
+        failures: &BTreeMap<String, crate::import_failures::Failure>,
+        body: impl FnOnce(&mut Self, &mut egui::Ui) -> Option<Action>,
+    ) -> Option<Action> {
+        let mut action = None;
+        let mut open = *self.group_open(group_key_name, default_open);
+        crate::ui_polish::card_compact(ui, |ui| {
+            let (info, count, _, failed) = self.row_info(game, root, group_key_name, failures);
+            let ready = self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.root == root && s.game == game);
+            let trailing = Self::actions_width(ui);
+            let manager = &mut *self;
+            let mut toggle = false;
+            columns_row(
+                ui,
+                &info,
+                trailing,
+                |ui, width| {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        toggle = triangle_toggle(ui, open);
+                        let title_width = (width - 18.0).max(24.0);
+                        crate::ui_polish::list_label(
+                            ui,
+                            title_width,
+                            egui::RichText::new(title).strong(),
+                            title,
+                        );
+                    });
+                },
+                |ui| {
+                    action =
+                        manager.action_buttons(ui, group_key_name, title, count, failed, ready);
+                },
+            );
+            if toggle {
+                open = !open;
+            }
+            if open {
+                ui.separator();
+                columns_header(ui, "", trailing);
+                if let Some(child) = body(self, ui) {
+                    action = Some(child);
+                }
+            }
+        });
+        *self.group_open(group_key_name, default_open) = open;
+        action
+    }
+
     pub fn ui(
         &mut self,
         ctx: &egui::Context,
@@ -1013,7 +1166,38 @@ impl Manager {
                 if self.status_receiver.is_some() {
                     ui.spinner();
                 }
+                // Background imports apply to map artifact jobs;
+                // section imports start immediately in the
+                // foreground progress view.
+                let mut background = crate::map_imports::background_enabled(ui);
+                if ui
+                    .checkbox(&mut background, "Import in Background")
+                    .hover_text_once(
+                        "Queue map imports for this game and keep using any tab while they run.",
+                    )
+                    .changed()
+                {
+                    crate::map_imports::set_background_enabled(ui, background);
+                }
+                let mut sections_open = None;
+                crate::ui_polish::expand_collapse_all(ui, &mut sections_open);
+                if let Some(open) = sections_open {
+                    for key in [
+                        "map",
+                        "crafting",
+                        "base-planning",
+                        "tools",
+                        "encyclopedia",
+                        "events",
+                        "unfinished",
+                    ] {
+                        self.open.insert(key.into(), open);
+                    }
+                }
             });
+            // Keep the header row clear of the first scroll row
+            // below it at narrow widths where it wraps.
+            ui.add_space(crate::ui_polish::SPACE_SM);
             if let Some(message) = &self.message {
                 ui.label(message);
             }
@@ -1032,125 +1216,301 @@ impl Manager {
                     action = Some(Action::Restart);
                 }
             }
-            let mut sections_open = None;
-            crate::ui_polish::expand_collapse_all(ui, &mut sections_open);
             crate::ui_polish::central_scroll(ui, "import-data-scroll", |ui| {
-                if let Some(a) = self.row(ui, game, root, "all", "All Import Data", &[], &failures)
+                if let Some(a) = self.row(ui, game, root, "all", "All Import Data", &failures, true)
                 {
-                    action = Some(a)
+                    action = Some(a);
                 }
-                // Display names match the tabs; internal group names
-                // and keys (e.g. "Planning"/"planning") stay as stored.
-                for (group, display) in [
-                    ("Map", "Map"),
-                    ("Encyclopedia", "Encyclopedia"),
-                    ("Crafting", "Crafting"),
-                    ("Events", "Events"),
-                    ("Base Planning", "Base Planning"),
-                    ("Planning", "Tools"),
-                ] {
-                    crate::ui_polish::collapsing_section_state(
+                // Map, full width and expanded: Objects, Overlays,
+                // Textures, then the terrain table.
+                let map_action = self.group_card(
+                    ui,
+                    game,
+                    root,
+                    "map",
+                    "Map",
+                    true,
+                    &failures,
+                    |manager, ui| {
+                        let mut action = None;
+                        if let Some(a) = manager.row(
+                            ui,
+                            game,
+                            root,
+                            "map-objects",
+                            "Map Objects",
+                            &failures,
+                            true,
+                        ) {
+                            action = Some(a);
+                        }
+                        if !parts_for_keys(game, &MAP_OVERLAYS_KEYS).is_empty()
+                            && let Some(a) = manager.row(
+                                ui,
+                                game,
+                                root,
+                                "map-overlays",
+                                "Map Overlays",
+                                &failures,
+                                true,
+                            )
+                        {
+                            action = Some(a);
+                        }
+                        if let Some(request) = crate::map_imports::textures_row(
+                            ui,
+                            game,
+                            root,
+                            manager.is_busy(),
+                            Self::actions_width(ui),
+                        ) {
+                            action = Some(Action::Profile(request));
+                        }
+                        if let Some(request) = crate::map_imports::panel(
+                            ui,
+                            game,
+                            root,
+                            manager.is_busy(),
+                            mesh_depth_enabled,
+                        ) {
+                            action = Some(Action::Profile(request));
+                        }
+                        action
+                    },
+                );
+                if let Some(a) = map_action {
+                    action = Some(a);
+                }
+                // Below Map: Crafting, Base Planning and Tools on
+                // the left; Encyclopedia, Events and Unfinished on
+                // the right. Narrow widths stack.
+                let available = ui.available_width();
+                let gap = crate::ui_polish::SPACE_MD;
+                let two_columns = available >= 1100.0;
+                let column_width = if two_columns {
+                    (available - gap) / 2.0
+                } else {
+                    available
+                };
+                let left = |manager: &mut Self, ui: &mut egui::Ui| {
+                    let mut action = None;
+                    // Crafting and Base Planning components are
+                    // informational; actions live on the group row.
+                    if let Some(a) = manager.group_card(
                         ui,
-                        &format!("game-data-{group}"),
-                        display,
-                        // Primary group open by default, the rest closed.
-                        group == "Map",
-                        sections_open,
-                        |ui| {
-                            let key = group_key(group);
-                            if let Some(a) =
-                                self.row(ui, game, root, &key, "Entire Section", &[], &failures)
-                            {
-                                action = Some(a)
-                            }
-                            for part in parts_for(game).into_iter().filter(|p| {
-                                p.group == group
-                                    && !is_unfinished_part(&p.key)
-                                    // Terrain grids, mesh and palette/
-                                    // mapping are modular artifacts,
-                                    // managed in Map Imports below.
-                                    && !matches!(
-                                        p.key.as_str(),
-                                        "terrain" | "mesh3d" | "terrain-colours"
-                                    )
-                            }) {
-                                if let Some(a) = self.row(
+                        game,
+                        root,
+                        "crafting",
+                        "Crafting",
+                        false,
+                        &failures,
+                        |manager, ui| {
+                            for part in parts_for_keys(game, &CRAFTING_KEYS) {
+                                manager.row(
                                     ui,
                                     game,
                                     root,
                                     &part.key,
-                                    &part.label,
-                                    &part.requires,
+                                    display_label(part),
                                     &failures,
-                                ) {
-                                    action = Some(a)
-                                }
+                                    false,
+                                );
                             }
+                            None
                         },
-                    );
-                    if group == "Map" {
-                        crate::ui_polish::collapsing_section_state(
-                            ui,
-                            "game-data-map-imports",
-                            "Map Imports",
-                            true,
-                            sections_open,
-                            |ui| {
-                                if let Some(request) = crate::map_imports::panel(
+                    ) {
+                        action = Some(a);
+                    }
+                    if let Some(a) = manager.group_card(
+                        ui,
+                        game,
+                        root,
+                        "base-planning",
+                        "Base Planning",
+                        false,
+                        &failures,
+                        |manager, ui| {
+                            // Real sections with real status,
+                            // time and size; actions live on the
+                            // group row.
+                            for part in parts_for_keys(game, &BASE_KEYS) {
+                                manager.row(
                                     ui,
                                     game,
                                     root,
-                                    self.is_busy(),
-                                    mesh_depth_enabled,
+                                    &part.key,
+                                    display_label(part),
+                                    &failures,
+                                    false,
+                                );
+                            }
+                            None
+                        },
+                    ) {
+                        action = Some(a);
+                    }
+                    if let Some(a) = manager.group_card(
+                        ui,
+                        game,
+                        root,
+                        "tools",
+                        "Tools",
+                        true,
+                        &failures,
+                        |manager, ui| {
+                            let mut action = None;
+                            for part in parts_for_keys(game, &TOOLS_KEYS) {
+                                if let Some(a) = manager.row(
+                                    ui,
+                                    game,
+                                    root,
+                                    &part.key,
+                                    display_label(part),
+                                    &failures,
+                                    true,
                                 ) {
-                                    action = Some(Action::Profile(request));
+                                    action = Some(a);
+                                }
+                            }
+                            action
+                        },
+                    ) {
+                        action = Some(a);
+                    }
+                    action
+                };
+                let right = |manager: &mut Self, ui: &mut egui::Ui| {
+                    let mut action = None;
+                    if let Some(a) = manager.group_card(
+                        ui,
+                        game,
+                        root,
+                        "encyclopedia",
+                        "Encyclopedia",
+                        true,
+                        &failures,
+                        |manager, ui| {
+                            let mut action = None;
+                            for part in parts_for_keys(game, &ENCYCLOPEDIA_KEYS) {
+                                if let Some(a) = manager.row(
+                                    ui,
+                                    game,
+                                    root,
+                                    &part.key,
+                                    display_label(part),
+                                    &failures,
+                                    true,
+                                ) {
+                                    action = Some(a);
+                                }
+                            }
+                            action
+                        },
+                    ) {
+                        action = Some(a);
+                    }
+                    if let Some(a) = manager.group_card(
+                        ui,
+                        game,
+                        root,
+                        "events",
+                        "Events",
+                        true,
+                        &failures,
+                        |manager, ui| {
+                            let mut action = None;
+                            for part in parts_for_keys(game, &EVENTS_KEYS) {
+                                if let Some(a) = manager.row(
+                                    ui,
+                                    game,
+                                    root,
+                                    &part.key,
+                                    display_label(part),
+                                    &failures,
+                                    true,
+                                ) {
+                                    action = Some(a);
+                                }
+                            }
+                            action
+                        },
+                    ) {
+                        action = Some(a);
+                    }
+                    if let Some(a) = manager.group_card(
+                        ui,
+                        game,
+                        root,
+                        "unfinished",
+                        "Unfinished",
+                        false,
+                        &failures,
+                        |manager, ui| {
+                            let mut action = None;
+                            for part in parts_for_keys(game, &UNFINISHED_KEYS) {
+                                if let Some(a) = manager.row(
+                                    ui,
+                                    game,
+                                    root,
+                                    &part.key,
+                                    display_label(part),
+                                    &failures,
+                                    true,
+                                ) {
+                                    action = Some(a);
+                                }
+                            }
+                            if mesh_depth_enabled
+                                && let Some(request) = crate::map_imports::mesh_depth_panel(
+                                    ui,
+                                    game,
+                                    root,
+                                    manager.is_busy(),
+                                    Self::actions_width(ui),
+                                )
+                            {
+                                action = Some(Action::Profile(request));
+                            }
+                            action
+                        },
+                    ) {
+                        action = Some(a);
+                    }
+                    action
+                };
+                if two_columns {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(column_width, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_width(column_width);
+                                if let Some(a) = left(self, ui) {
+                                    action = Some(a);
                                 }
                             },
                         );
+                        ui.add_space(gap);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(column_width, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_width(column_width);
+                                if let Some(a) = right(self, ui) {
+                                    action = Some(a);
+                                }
+                            },
+                        );
+                    });
+                } else {
+                    if let Some(a) = left(self, ui) {
+                        action = Some(a);
+                    }
+                    if let Some(a) = right(self, ui) {
+                        action = Some(a);
                     }
                 }
-                crate::ui_polish::collapsing_section_state(
-                    ui,
-                    "game-data-unfinished",
-                    "Unfinished",
-                    false,
-                    sections_open,
-                    |ui| {
-                        if let Some(a) = self.row(
-                            ui,
-                            game,
-                            root,
-                            "unfinished",
-                            "Entire Section",
-                            &[],
-                            &failures,
-                        ) {
-                            action = Some(a)
-                        }
-                        for part in parts_for(game)
-                            .into_iter()
-                            .filter(|part| is_unfinished_part(&part.key))
-                        {
-                            if let Some(a) = self.row(
-                                ui,
-                                game,
-                                root,
-                                &part.key,
-                                &part.label,
-                                &part.requires,
-                                &failures,
-                            ) {
-                                action = Some(a)
-                            }
-                        }
-                        if mesh_depth_enabled
-                            && let Some(request) =
-                                crate::map_imports::mesh_depth_panel(ui, game, root, self.is_busy())
-                        {
-                            action = Some(Action::Profile(request));
-                        }
-                    },
-                );
             });
         });
         if let Some((key, label)) = self.confirm.clone() {
@@ -1220,33 +1580,137 @@ mod tests {
     fn tools_entire_section_key_imports_ordinary_planning_parts() {
         // Fragment Models are Unfinished, excluded from Tools and
         // selected through the Unfinished entire-section key.
-        assert_eq!(group_key("Planning"), "tools");
+        assert_eq!(group_key("Tools"), "tools");
         assert_eq!(
             section_option_keys(atlas_core::Game::Subnautica, "tools"),
-            ["field-guide", "planning", "tools"]
+            [
+                "blueprint-rules",
+                "command-rules",
+                "food-rules",
+                "fuel-power-rules",
+                "garden-rules",
+                "renewable-rules",
+                "scanner-rules",
+                "temperature-rules",
+                "tools",
+            ]
         );
         assert_eq!(
             section_option_keys(atlas_core::Game::Subnautica, "unfinished"),
             [
+                "alien-arch-links",
                 "aurora-models",
                 "base-models",
+                "brine-pools",
                 "fragment-models",
                 "object-models",
                 "unfinished",
             ]
         );
         assert_eq!(
-            section_option_keys(atlas_core::Game::Subnautica, "planning"),
-            ["planning"]
+            section_option_keys(atlas_core::Game::Subnautica, "map-objects"),
+            ["item-data", "map-objects", "sites", "world"]
+        );
+        assert_eq!(
+            section_option_keys(atlas_core::Game::Subnautica, "map-overlays"),
+            [
+                "aurora-hazards",
+                "aurora-shape",
+                "lifepod",
+                "map-overlays",
+                "sea-treader",
+                "vehicle-bay"
+            ]
+        );
+        // Below Zero overlays are unsupported and drop out.
+        assert_eq!(
+            section_option_keys(atlas_core::Game::BelowZero, "map-overlays"),
+            ["map-overlays"]
         );
         let owned = owned_for(atlas_core::Game::Subnautica, "tools");
-        for file in ["planning.json", "commands.json", "field-guide.json"] {
+        for file in ["blueprint-rules.json", "commands.json", "food-rules.json"] {
             assert!(
                 owned.iter().any(|name| name == file),
                 "{file} not owned by tools"
             );
         }
         assert!(!owned.iter().any(|name| name == "fragment-models"));
+    }
+    #[test]
+    fn legacy_aliases_drop_and_exact_keys_expand() {
+        let game = atlas_core::Game::Subnautica;
+        // Legacy aliases are dropped, never expanded.
+        let expanded = expand_setup_sections(
+            game,
+            [
+                "encyclopedia-details".into(),
+                "planning".into(),
+                "field-guide".into(),
+                "world_features".into(),
+                "aurora".into(),
+                "base-planner".into(),
+            ],
+        );
+        assert!(expanded.is_empty(), "{expanded:?}");
+        // Exact registry keys and checkbox ids expand, with
+        // registry requires only.
+        let expanded = expand_setup_sections(game, ["tools".into(), "icons".into()]);
+        for key in ["blueprint-rules", "food-rules", "icons", "recipes"] {
+            assert!(expanded.contains(key), "{key}");
+        }
+        let defaults = default_setup_sections(game);
+        for key in UNFINISHED_KEYS {
+            assert!(!defaults.contains(key), "{key} defaults on");
+        }
+        for key in ["world", "item-data", "sites", "lifepod", "aurora-shape"] {
+            assert!(defaults.contains(key), "{key} defaults off");
+        }
+        let below_zero = default_setup_sections(atlas_core::Game::BelowZero);
+        assert!(!below_zero.contains("lifepod"));
+        assert!(!below_zero.contains("brine-pools"));
+        assert!(below_zero.contains("world"));
+        // No implicit dependencies: food rules pull in nothing.
+        let mut selected = BTreeSet::new();
+        toggle_setup_section(&mut selected, game, "food-rules", true);
+        assert_eq!(selected, BTreeSet::from(["food-rules".to_owned()]));
+        // Registry requires: world pulls sites and item-data.
+        toggle_setup_section(&mut selected, game, "world", true);
+        for key in ["world", "sites", "item-data"] {
+            assert!(selected.contains(key), "{key}");
+        }
+        toggle_setup_section(&mut selected, game, "sites", false);
+        assert!(!selected.contains("world"));
+    }
+    #[test]
+    fn legacy_dataset_reads_stale_never_imported() {
+        let root = std::env::temp_dir().join(format!(
+            "atlas-manager-legacy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        for name in ["blueprint-rules.json", "food-rules.json", "commands.json"] {
+            std::fs::write(root.join(name), b"{\"schema_version\":1}").unwrap();
+        }
+        let statuses = section_statuses_cached(atlas_core::Game::Subnautica, &root);
+        for key in ["blueprint-rules", "food-rules", "command-rules"] {
+            assert_eq!(statuses[key].status, SectionStatus::Stale, "{key}");
+        }
+        assert_eq!(
+            statuses["alien-arch-links"].status,
+            SectionStatus::NotImported
+        );
+        let tools = aggregate_state(&statuses, &TOOLS_KEYS).unwrap();
+        assert_eq!(tools.status, SectionStatus::Stale);
+        let snapshot = Snapshot::read(atlas_core::Game::Subnautica, &root);
+        assert_eq!(
+            snapshot.statuses["blueprint-rules"].status,
+            SectionStatus::Stale
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn disconnected_delete_worker_restores_controls_and_reports_the_target() {
@@ -1364,8 +1828,9 @@ mod tests {
                 );
             },
         );
-        // Only the primary (Map) group is open by default; the other
-        // group headers and Expand all are visible without a map.
+        // Map, Tools, Encyclopedia and Events are expanded by
+        // default; Crafting, Base Planning and Unfinished are
+        // collapsed, so their rows stay hidden.
         assert!(
             output
                 .shapes
@@ -1378,6 +1843,19 @@ mod tests {
                 .iter()
                 .any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="Expand All"))
         );
+        let shown = |label: &str| {
+            output
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == label))
+        };
+        assert!(shown("Map Objects"));
+        assert!(shown("Map Overlays"));
+        assert!(shown("Map Textures"));
+        assert!(shown("Blueprint Rules"));
+        assert!(!shown("Recipes"));
+        assert!(!shown("Alien Arch Links"));
+        assert!(!shown("Brine Pools"));
         manager.confirm = Some(("recipes".into(), "Recipes".into()));
         let _ = ctx.run(Default::default(), |ctx| {
             manager.ui(ctx, atlas_core::Game::Subnautica, &root, false, false);
@@ -1447,17 +1925,17 @@ mod tests {
         // past the old narrow label column.
         let partial = texts
             .iter()
-            .find(|(text, ..)| text.starts_with("Partial"))
-            .expect("partial status rendered");
+            .find(|(text, ..)| text.starts_with("Stale"))
+            .expect("stale status rendered");
         assert_eq!(partial.3, 1, "status wrapped: {:?}", partial.0);
         assert!(
             partial.1.x > 400.0,
             "status starts at {} in a 1450px tab",
             partial.1.x
         );
-        // A long section label fits on one line too. Unfinished
-        // models are collapsed by default, so use an ordinary one.
-        assert_eq!(find("PDA, Databox, Tablet and Other Sites").3, 1);
+        // A section label fits on one line too. Unfinished rows
+        // are collapsed by default, so use an ordinary one.
+        assert_eq!(find("Blueprint Rules").3, 1);
         assert!(
             !texts
                 .iter()
@@ -1490,19 +1968,27 @@ mod tests {
         std::fs::write(root.join("encyclopedia.json"), b"").unwrap();
         std::fs::write(root.join("recipes.json"), b"[]").unwrap();
         let snapshot = Snapshot::read(atlas_core::Game::Subnautica, &root);
-        assert!(snapshot.partial("encyclopedia-entries"));
-        assert!(snapshot.partial("encyclopedia-images"));
+        // No v2 manifest: flat files are Stale, empty shells are
+        // not present at all.
+        assert_eq!(
+            snapshot.statuses["encyclopedia-entries"].status,
+            SectionStatus::Stale
+        );
+        assert_eq!(
+            snapshot.statuses["encyclopedia-images"].status,
+            SectionStatus::NotImported
+        );
         assert_eq!(snapshot.status("recipes"), (1, 2));
-        assert!(!snapshot.partial("recipes"));
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn map_sections_require_restart_and_media_sections_do_not() {
-        assert!(affects_map("terrain"));
-        assert!(!affects_map("mesh3d"));
-        assert!(!affects_map("terrain-colours"));
+        assert!(affects_map("world"));
+        assert!(affects_map("aurora-shape"));
         assert!(affects_map("map"));
+        assert!(affects_map("all"));
         assert!(!affects_map("audio"));
         assert!(!affects_map("icons"));
+        assert!(!affects_map("terrain"));
     }
 }

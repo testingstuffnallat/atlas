@@ -184,7 +184,7 @@ impl Library {
         };
         let value: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|e| format!("Cannot read plan: {e}"))?;
-        crate::game_profile::validate_manifest(&value, crate::game_profile::active())?;
+        crate::game_profile::validate_game_id(&value, crate::game_profile::active())?;
         // Reject crafted component counts before deserialising clones.
         let plan_value = value.get("plan").unwrap_or(&value);
         let count = |key: &str| {

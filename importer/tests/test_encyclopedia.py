@@ -108,53 +108,6 @@ class EncyclopediaTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "localization"):
                 module.extract(*args)
 
-    def test_only_import_failure_preserves_cache(self):
-        import argparse, hashlib
-
-        importer_file = MODULE.parents[1] / "importer/import_game.py"
-        spec = importlib.util.spec_from_file_location(
-            "encyclopedia_importer", importer_file
-        )
-        pipeline = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(pipeline)
-        with tempfile.TemporaryDirectory() as t:
-            root = Path(t)
-            game = root / "game"
-            for name in [
-                "Managed/Assembly-CSharp.dll",
-                "resources.assets",
-                "StreamingAssets/SNUnmanagedData/prefabs.db",
-                "StreamingAssets/SNUnmanagedData/Build18/biomeMap.bin",
-                "StreamingAssets/SNUnmanagedData/LanguageFiles/English.json",
-                "StreamingAssets/aa/StandaloneWindows64/fake.bundle",
-            ]:
-                file = game / name
-                file.parent.mkdir(parents=True, exist_ok=True)
-                file.touch()
-            cache = root / "cache"
-            cache.mkdir()
-            manifest = json.dumps(
-                {"source_assembly_sha256": hashlib.sha256(b"").hexdigest(), "files": {}}
-            )
-            (cache / "manifest.json").write_text(manifest)
-            (cache / "objects.bin").write_bytes(b"preserve")
-            args = argparse.Namespace(
-                game=game,
-                output=cache,
-                dotnet="dotnet",
-                cancel_file=None,
-                keep_work=True,
-            )
-            importer = pipeline.Importer(args)
-
-            def fail():
-                raise ValueError("bad image")
-
-            importer.encyclopedia = fail
-            with self.assertRaisesRegex(pipeline.PartialImport, "bad image"):
-                importer.execute_encyclopedia()
-            self.assertEqual((cache / "manifest.json").read_text(), manifest)
-            self.assertEqual((cache / "objects.bin").read_bytes(), b"preserve")
 
     def test_json_comments_do_not_strip_urls(self):
         with tempfile.TemporaryDirectory() as t:

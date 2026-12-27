@@ -685,6 +685,7 @@ fn unfinished_features_default_off_and_preferences_roundtrip() {
     assert!(
         !flags.object_renders
             && !flags.alien_arches
+            && !flags.brine_pools
             && !flags.blueprint_fragments
             && !flags.mesh_depth
             && !flags.biome_mesh
@@ -697,6 +698,7 @@ fn unfinished_features_default_off_and_preferences_roundtrip() {
         map_3d: true,
         object_renders: true,
         alien_arches: true,
+        brine_pools: true,
         blueprint_fragments: true,
         mesh_depth: true,
         biome_mesh: true,
@@ -708,6 +710,7 @@ fn unfinished_features_default_off_and_preferences_roundtrip() {
     assert!(
         loaded.object_renders
             && loaded.alien_arches
+            && loaded.brine_pools
             && loaded.blueprint_fragments
             && loaded.mesh_depth
             && loaded.biome_mesh

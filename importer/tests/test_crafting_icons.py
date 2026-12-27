@@ -48,10 +48,11 @@ class Icons(unittest.TestCase):
             image.putpixel((2, 1), (10, 220, 30, 255))
             image.save(root / "TiTaNiUm @9.png")
             recipes = [dict(tech_type="Titanium"), dict(tech_type="Fish")]
-            self.assertEqual(m.attach_icons(recipes, root, root), ["Fish"])
-            result = Image.open(root / recipes[0]["icon"])
+            index = m.export_atlas_icons(root, root)
+            self.assertEqual(m.missing_recipe_icons(recipes, index), ["Fish"])
+            result = Image.open(root / index["titanium"])
             self.assertEqual(list(image.getdata()), list(result.getdata()))
-            self.assertNotIn("icon", recipes[1])
+            self.assertTrue(all("icon" not in recipe for recipe in recipes))
 
     def test_ambiguous_sprite_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -188,8 +189,7 @@ class CachedExportTests(unittest.TestCase):
             # Fish carries the Items container in the asset list but is not
             # tagged Items, so the dump pass still decides membership.
             self.assertEqual(set(index), {"titanium", "Titanium"})
-            self.assertIn("icon", attached[0])
-            self.assertNotIn("icon", attached[1])
+            self.assertTrue(all("icon" not in row for row in attached))
 
             # A rerun of the same game version reuses both cached exports
             # and produces byte-identical outputs.

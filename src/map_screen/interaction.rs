@@ -695,7 +695,7 @@ impl Atlas {
                                         ui.checkbox(&mut self.start_area, "Lifepod 5 Start Area");
                                     }
                                     self.overlays.vehicle_controls(ui);
-                                    self.overlays.brine_controls(ui);
+                                    if self.brine_pools_enabled {self.overlays.brine_controls(ui);}
                                     if self.alien_arches_enabled {self.overlays.arch_controls(ui);}
                                     if self.meta.capabilities().aurora {
                                     ui.checkbox(&mut self.aurora_visible, "Aurora");
@@ -1075,11 +1075,11 @@ impl Atlas {
                                     "Alien arches and links",
                                 );
                             }
-                            if acidic {
+                            if acidic && self.brine_pools_enabled {
                                 any = true;
                                 ui.colored_label(crate::overlays::BRINE_COLOR, "Acidic brine");
                             }
-                            if non_acidic {
+                            if non_acidic && self.brine_pools_enabled {
                                 any = true;
                                 ui.colored_label(
                                     crate::overlays::BLUE_BRINE_COLOR,

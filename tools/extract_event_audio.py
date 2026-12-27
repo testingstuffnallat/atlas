@@ -1184,32 +1184,54 @@ def main():
             except (ValueError, OSError) as error:
                 accept(event, None, str(error))
     status("Linking audio to event entries", 0.94)
+    # Events are an immutable input. Audio links, unavailable cues,
+    # media version and audio-only extra records live in this
+    # section's owned index and are joined by consumers at load.
+    tracks = {}
     for record in document["events"]:
-        record["audio"] = [
+        audio = [
             dict(track, **exported[track["source_event"]])
             for track in refs.get(record["id"], [])
             if track["source_event"] in exported
         ]
-        record["unavailable_audio"] = [
+        unavailable_audio = [
             track["source_event"]
             for track in refs.get(record["id"], [])
             if track["source_event"] in unavailable
         ]
+        if audio or unavailable_audio:
+            tracks[record["id"]] = {
+                "audio": audio,
+                "unavailable_audio": unavailable_audio,
+            }
     if events and not exported:
         raise ValueError(
             "No event audio could be rendered; previous audio was retained. See audio warnings in the import log."
         )
-    document["media_version"] = 3
+    index = {
+        "tracks": tracks,
+        "extra_events": [
+            {
+                key: value
+                for key, value in record.items()
+                if key not in ("audio", "unavailable_audio")
+            }
+            for record in document["events"]
+            if record["id"].startswith(("runtime:", "music:", "bank-audio:"))
+            or " @" in record.get("source", "")
+        ],
+        "media_version": 3,
+    }
     status("Writing Events audio index", 0.98)
-    a.events.write_text(
-        json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    (a.output / "event-audio.json").write_text(
+        json.dumps(index, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     print(
         json.dumps(
             dict(
                 audio_files=len(exported),
                 entries_with_audio=sum(
-                    bool(e.get("audio")) for e in document["events"]
+                    bool(row.get("audio")) for row in tracks.values()
                 ),
                 silent_cues=len(unavailable),
             )

@@ -278,9 +278,18 @@ fn draw_import_glyph(painter: &eframe::egui::Painter, rect: eframe::egui::Rect, 
     painter.line_segment([tray.left_bottom(), tray.right_bottom()], stroke);
     painter.line_segment([tray.right_bottom(), tray.right_top()], stroke);
 }
-/// Unlabelled caches belong to the legacy original-game format only;
-/// an unknown game id is rejected rather than treated as Subnautica.
+/// Only a v2 manifest for this game is ready; legacy or future
+/// formats are gated by dataset readiness, never opened.
 pub fn validate_manifest(value: &serde_json::Value, game: Game) -> Result<(), String> {
+    if value["format_version"].as_u64() != Some(2) {
+        return Err("This imported data uses an older format. Reimport in Basic Setup.".into());
+    }
+    validate_game_id(value, game)
+}
+
+/// Saved plans and icons carry a game id without a dataset
+/// format version.
+pub fn validate_game_id(value: &serde_json::Value, game: Game) -> Result<(), String> {
     let owner = Game::from_legacy_id(value["game_id"].as_str())?;
     if owner == game {
         Ok(())
@@ -417,15 +426,13 @@ mod tests {
         assert_eq!(read(&home.join("absent")), Game::Subnautica);
     }
     #[test]
-    fn cache_identity_rejects_other_game_and_unlabelled_below_zero() {
+    fn cache_identity_rejects_other_game_and_legacy_format() {
         let old = serde_json::json!({});
-        assert!(validate_manifest(&old, Game::Subnautica).is_ok());
-        assert!(validate_manifest(&old, Game::BelowZero).is_err());
-        let bz = serde_json::json!({"game_id":"below-zero"});
+        assert!(validate_manifest(&old, Game::Subnautica).is_err());
+        let bz = serde_json::json!({"format_version":2,"game_id":"below-zero"});
         assert!(validate_manifest(&bz, Game::BelowZero).is_ok());
         assert!(validate_manifest(&bz, Game::Subnautica).is_err());
-        // Unknown ids fail closed for every game, never as Subnautica.
-        let unknown = serde_json::json!({"game_id":"subnautica-2"});
+        let unknown = serde_json::json!({"format_version":2,"game_id":"subnautica-2"});
         assert!(validate_manifest(&unknown, Game::Subnautica).is_err());
         assert!(validate_manifest(&unknown, Game::BelowZero).is_err());
     }

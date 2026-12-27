@@ -50,6 +50,7 @@ struct EntryDetails {
 #[derive(Deserialize)]
 struct DetailsDocument {
     #[serde(default = "details_version")]
+    #[allow(dead_code)]
     schema_version: u32,
     #[serde(default)]
     provenance: DetailsProvenance,
@@ -209,24 +210,59 @@ impl Encyclopedia {
                         || !entry.details.acquisition.is_empty()
                         || !entry.details.techtypes.is_empty();
                 }
-                self.details_status = match load_details(&self.data_dir) {
-                    Ok(Some(mut details)) => {
-                        self.acquisition_coverage = details.provenance.acquisition_coverage;
-                        let mut ids: HashSet<String> = doc.entries.iter().map(|entry| entry.id.clone()).collect();
-                        doc.entries.extend(details.extra_entries.drain(..).filter(|entry| ids.insert(entry.id.clone())));
-                        for entry in &mut doc.entries {
-                            entry.details.present = !entry.details.sections.is_empty()
-                                || !entry.details.acquisition.is_empty()
-                                || !entry.details.techtypes.is_empty();
-                            if let Some(mut value) = details.entries.remove(&entry.id) {
-                                value.present = true;
-                                entry.details = value;
+                let loaded = load_details(&self.data_dir);
+                self.acquisition_coverage = Default::default();
+                if let Some(mut details) = loaded.doc {
+                    self.acquisition_coverage = details.provenance.acquisition_coverage;
+                    let mut ids: HashSet<String> =
+                        doc.entries.iter().map(|entry| entry.id.clone()).collect();
+                    doc.entries.extend(
+                        details
+                            .extra_entries
+                            .drain(..)
+                            .filter(|entry| ids.insert(entry.id.clone())),
+                    );
+                    for entry in &mut doc.entries {
+                        entry.details.present = !entry.details.sections.is_empty()
+                            || !entry.details.acquisition.is_empty()
+                            || !entry.details.techtypes.is_empty();
+                        if let Some(mut value) = details.entries.remove(&entry.id) {
+                            // Present only for the parts that were
+                            // imported: a statistics-only record
+                            // must not read as proven no-acquisition.
+                            value.present = loaded.parts.statistics || loaded.parts.acquisition;
+                            // Keep any inline details the entry
+                            // document itself carried for a part
+                            // that was not imported.
+                            if !loaded.parts.statistics && value.sections.is_empty() {
+                                value.sections = std::mem::take(&mut entry.details.sections);
                             }
+                            if !loaded.parts.acquisition && value.acquisition.is_empty() {
+                                value.acquisition = std::mem::take(&mut entry.details.acquisition);
+                            }
+                            if value.techtypes.is_empty() {
+                                value.techtypes = std::mem::take(&mut entry.details.techtypes);
+                            }
+                            entry.details = value;
                         }
-                        None
                     }
-                    Ok(None) => Some("Import encyclopedia details to add game statistics, behaviour and unlock information.".into()),
-                    Err(error) => Some(format!("Game details unavailable: {error}. Import encyclopedia details again.")),
+                }
+                self.details_status = if let Some(error) = loaded.error {
+                    Some(format!(
+                        "Game details unavailable: {error}. Import the affected section again."
+                    ))
+                } else if !loaded.parts.any() {
+                    Some("Import Encyclopedia Statistics, Acquisition and Game Reference to add game statistics, behaviour and unlock information.".into())
+                } else {
+                    let missing: Vec<&str> = [
+                        (!loaded.parts.statistics).then_some("Statistics"),
+                        (!loaded.parts.acquisition).then_some("Acquisition"),
+                        (!loaded.parts.game_reference).then_some("Game Reference"),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                    (!missing.is_empty()).then(|| format!("Not imported: {}.", missing.join(", ")))
                 };
                 for entry in &mut doc.entries {
                     dedupe_alias_details(entry);
@@ -896,8 +932,17 @@ fn load_entry_audio(root: &Path) -> HashMap<String, Vec<crate::audio::Track>> {
                 targets.push(key);
             }
         }
-        let tracks = serde_json::from_value::<Vec<crate::audio::Track>>(event["audio"].clone())
+        let mut tracks = serde_json::from_value::<Vec<crate::audio::Track>>(event["audio"].clone())
             .unwrap_or_default();
+        if let Ok(indexed) =
+            serde_json::from_value::<Vec<crate::audio::Track>>(index["tracks"][id]["audio"].clone())
+        {
+            for track in indexed {
+                if !tracks.iter().any(|t| t.path == track.path) {
+                    tracks.push(track);
+                }
+            }
+        }
         for key in targets {
             let entry = result.entry(key.into()).or_default();
             for track in &tracks {
@@ -1470,34 +1515,122 @@ fn load_document(root: &Path) -> Result<Document, String> {
 fn details_version() -> u32 {
     1
 }
-fn load_details(root: &Path) -> Result<Option<DetailsDocument>, String> {
-    if !root.join("encyclopedia-details.json").exists() {
+struct LoadedDetails {
+    doc: Option<DetailsDocument>,
+    parts: crate::split_data::DetailsParts,
+    /// First invalid part, when one degraded. The other parts
+    /// still load; this only drives the status line.
+    error: Option<String>,
+}
+
+/// Read one details file as a JSON value. Absent is `Ok(None)`;
+/// present but unreadable, oversized, malformed or a future
+/// schema is an error for that part alone.
+fn read_details_value(root: &Path, name: &str) -> Result<Option<serde_json::Value>, String> {
+    if !root.join(name).exists() {
         return Ok(None);
     }
-    let path = safe_path(root, "encyclopedia-details.json")?;
+    let path = safe_path(root, name).map_err(|error| format!("{name}: {error}"))?;
     if std::fs::metadata(&path).map_err(|e| e.to_string())?.len() > 32 * 1024 * 1024 {
-        return Err("Details file is too large".into());
+        return Err(format!("{name} is too large"));
     }
-    let doc: DetailsDocument =
+    let value: serde_json::Value =
         serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-    if doc.schema_version != 1 {
-        return Err("Unsupported details format".into());
+            .map_err(|e| format!("{name}: {e}"))?;
+    if !value.is_object() {
+        return Err(format!("{name} is not an object"));
     }
+    let version = value["schema_version"].as_u64().unwrap_or(1);
+    if version > 1 {
+        return Err(format!("{name} uses unsupported schema version {version}"));
+    }
+    // Shape per part: statistics/acquisition/legacy key entries
+    // by id, game reference lists them.
+    let entries_ok = match name {
+        "encyclopedia-game-reference.json" => value
+            .get("entries")
+            .is_none_or(|entries| entries.is_array()),
+        _ => value
+            .get("entries")
+            .is_none_or(|entries| entries.is_object()),
+    };
+    let extra_ok = value
+        .get("extra_entries")
+        .is_none_or(|entries| entries.is_array());
+    if !entries_ok || !extra_ok {
+        return Err(format!("{name} has invalid entries"));
+    }
+    Ok(Some(value))
+}
+
+fn load_details(root: &Path) -> LoadedDetails {
+    let mut error = None;
+    let mut read = |name: &str| match read_details_value(root, name) {
+        Ok(value) => value,
+        Err(part_error) => {
+            // An invalid part degrades alone; the other parts
+            // still load.
+            if error.is_none() {
+                error = Some(part_error);
+            }
+            None
+        }
+    };
+    let statistics = read("encyclopedia-statistics.json");
+    let acquisition = read("encyclopedia-acquisition.json");
+    let game_reference = read("encyclopedia-game-reference.json");
+    let (merged, parts) = crate::split_data::merge_details(
+        statistics.as_ref(),
+        acquisition.as_ref(),
+        game_reference.as_ref(),
+    );
+    if merged.is_null() {
+        return LoadedDetails {
+            doc: None,
+            parts,
+            error,
+        };
+    }
+    let doc: DetailsDocument = match serde_json::from_value(merged) {
+        Ok(doc) => doc,
+        Err(part_error) => {
+            return LoadedDetails {
+                doc: None,
+                parts,
+                error: Some(error.unwrap_or_else(|| part_error.to_string())),
+            };
+        }
+    };
     if doc.extra_entries.len() > 20_000 {
-        return Err("Too many game reference entries".into());
+        return LoadedDetails {
+            doc: None,
+            parts,
+            error: Some("Too many game reference entries".into()),
+        };
     }
     for entry in &doc.extra_entries {
         if entry.id.is_empty() || entry.title.is_empty() || entry.category.len() > 20 {
-            return Err("Invalid game reference entry".into());
+            return LoadedDetails {
+                doc: None,
+                parts,
+                error: Some("Invalid game reference entry".into()),
+            };
         }
         if let Some(image) = &entry.image
             && (!crate::common::valid_relative(image) || !image.starts_with("encyclopedia-images/"))
         {
-            return Err("Invalid game reference image".into());
+            return LoadedDetails {
+                doc: None,
+                parts,
+                error: Some("Invalid game reference image".into()),
+            };
         }
     }
-    Ok(Some(doc))
+    LoadedDetails {
+        doc: Some(doc),
+        parts,
+        error,
+    }
 }
 // Resolve imported image paths inside the dataset directory before loading them.
 fn safe_path(root: &Path, name: &str) -> Result<PathBuf, String> {
@@ -2673,10 +2806,14 @@ mod tests {
     fn optional_sourced_details_merge_without_requiring_media() {
         let fixture = Fixture::new();
         std::fs::write(fixture.0.join("encyclopedia.json"), r#"{"schema_version":1,"entries":[{"id":"Fish","title":"Fish","category":["Life"],"body":"Entry"}]}"#).unwrap();
-        std::fs::write(fixture.0.join("encyclopedia-details.json"), r#"{"entries":{"Fish":{"sections":[{"title":"Stats","rows":[{"label":"Health","value":"80","source":"Test fixture component"}],"notes":[{"text":"Synthetic rule","source":"Test fixture rule"}]}],"acquisition":[{"method":"Scan","description":"Synthetic scan target","source":"Test fixture scanner"}],"techtypes":["Fish"]}}}"#).unwrap();
+        std::fs::write(fixture.0.join("encyclopedia-statistics.json"), r#"{"schema_version":1,"entries":{"Fish":{"sections":[{"title":"Stats","rows":[{"label":"Health","value":"80","source":"Test fixture component"}],"notes":[{"text":"Synthetic rule","source":"Test fixture rule"}]}],"techtypes":["Fish"]}}}"#).unwrap();
+        std::fs::write(fixture.0.join("encyclopedia-acquisition.json"), r#"{"schema_version":1,"entries":{"Fish":{"acquisition":[{"method":"Scan","description":"Synthetic scan target","source":"Test fixture scanner"}],"techtypes":["Fish"]}}}"#).unwrap();
         let mut app = Encyclopedia::new(fixture.0.clone());
         assert!(app.error.is_none());
-        assert!(app.details_status.is_none());
+        assert_eq!(
+            app.details_status.as_deref(),
+            Some("Not imported: Game Reference.")
+        );
         assert_eq!(app.entries[0].details.sections[0].rows[0].value, "80");
         assert_eq!(app.entries[0].details.acquisition[0].method, "Scan");
         assert!(matches_query(&app.entries[0], "health"));
@@ -2721,7 +2858,7 @@ mod tests {
         let fixture = Fixture::new();
         std::fs::write(fixture.0.join("encyclopedia.json"), r#"{"schema_version":1,"entries":[{"id":"Fish","title":"Fish","category":[],"body":"Original entry"}]}"#).unwrap();
         std::fs::write(
-            fixture.0.join("encyclopedia-details.json"),
+            fixture.0.join("encyclopedia-statistics.json"),
             r#"{"entries":[]}"#,
         )
         .unwrap();
@@ -2734,10 +2871,14 @@ mod tests {
     fn game_reference_entries_without_pda_text_receive_stats() {
         let fixture = Fixture::new();
         std::fs::write(fixture.0.join("encyclopedia.json"), r#"{"schema_version":1,"entries":[{"id":"Fish","title":"Fish","category":[],"body":"Entry"}]}"#).unwrap();
-        std::fs::write(fixture.0.join("encyclopedia-details.json"), r#"{"schema_version":1,"extra_entries":[{"id":"tech:Knife","title":"Knife","category":["Game Reference","Tools"],"body":"","image":null}],"entries":{"tech:Knife":{"sections":[{"title":"Tool","rows":[{"label":"Damage","value":"Synthetic value","source":"Test rule"}]}]}}}"#).unwrap();
+        std::fs::write(fixture.0.join("encyclopedia-game-reference.json"), r#"{"schema_version":1,"entries":[{"id":"tech:Knife","title":"Knife","category":["Game Reference","Tools"],"body":"","image":null}]}"#).unwrap();
+        std::fs::write(fixture.0.join("encyclopedia-statistics.json"), r#"{"schema_version":1,"entries":{"tech:Knife":{"sections":[{"title":"Tool","rows":[{"label":"Damage","value":"Synthetic value","source":"Test rule"}]}]}}}"#).unwrap();
         let mut app = Encyclopedia::new(fixture.0.clone());
         assert_eq!(app.entries.len(), 2);
-        assert!(app.details_status.is_none());
+        assert_eq!(
+            app.details_status.as_deref(),
+            Some("Not imported: Acquisition.")
+        );
         assert_eq!(app.entries[1].details.sections[0].rows[0].label, "Damage");
         assert!(matches_query(&app.entries[1], "damage"));
         app.selected = Some(1);
@@ -2748,12 +2889,40 @@ mod tests {
         assert!(!output.shapes.is_empty());
     }
     #[test]
+    fn split_details_parts_degrade_independently() {
+        let fixture = Fixture::new();
+        std::fs::write(fixture.0.join("encyclopedia.json"), r#"{"schema_version":1,"entries":[{"id":"Fish","title":"Fish","category":[],"body":"Entry"}]}"#).unwrap();
+        // Statistics and game reference only: no acquisition part.
+        std::fs::write(fixture.0.join("encyclopedia-statistics.json"), r#"{"schema_version":1,"entries":{"Fish":{"sections":[{"title":"Stats","rows":[{"label":"Health","value":"80","source":"Test"}],"notes":[]}],"techtypes":["Fish"]},"tech:Knife":{"sections":[{"title":"Tool","rows":[{"label":"Damage","value":"5","source":"Test"}]}]}}}"#).unwrap();
+        std::fs::write(fixture.0.join("encyclopedia-game-reference.json"), r#"{"schema_version":1,"entries":[{"id":"tech:Knife","title":"Knife","category":["Game Reference","Tools"],"body":"","image":null}]}"#).unwrap();
+        let app = Encyclopedia::new(fixture.0.clone());
+        assert!(app.error.is_none());
+        assert_eq!(app.entries.len(), 2);
+        assert_eq!(app.entries[0].details.sections[0].rows[0].value, "80");
+        assert!(app.entries[0].details.acquisition.is_empty());
+        assert!(!app.acquisition_coverage.complete);
+        assert_eq!(app.entries[1].details.sections[0].rows[0].label, "Damage");
+        assert!(
+            app.details_status
+                .as_deref()
+                .is_some_and(|status| status.contains("Acquisition")),
+            "{:?}",
+            app.details_status
+        );
+        // An invalid acquisition part degrades alone.
+        std::fs::write(fixture.0.join("encyclopedia-acquisition.json"), "{not json").unwrap();
+        let app = Encyclopedia::new(fixture.0.clone());
+        assert!(app.error.is_none());
+        assert_eq!(app.entries[0].details.sections[0].rows[0].value, "80");
+        assert!(app.details_status.is_some());
+    }
+    #[test]
     fn obsolete_model_links_are_ignored_and_entry_stays_readable() {
         let fixture = Fixture::new();
         std::fs::write(fixture.0.join("encyclopedia.json"), r#"{"schema_version":1,"entries":[{"id":"Fish","title":"Fish","category":[],"body":"Original entry"}]}"#).unwrap();
         std::fs::write(
-            fixture.0.join("encyclopedia-details.json"),
-            r#"{"entries":{"Fish":{"model":"encyclopedia-models/fish.bin"}}}"#,
+            fixture.0.join("encyclopedia-statistics.json"),
+            r#"{"schema_version":1,"entries":{"Fish":{"model":"encyclopedia-models/fish.bin"}}}"#,
         )
         .unwrap();
         let mut app = Encyclopedia::new(fixture.0.clone());

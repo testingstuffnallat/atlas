@@ -309,7 +309,11 @@ fn validate_manifest_at(directory: &Path) -> Result<(), String> {
 /// Check writability without touching existing files. Persist only
 /// after validation. Choosing the default folder clears the pointer
 /// (and legacy per-game pointers) instead of writing one.
-fn save_location(pointer: &Path, default: &Path, directory: &Path) -> Result<(), String> {
+pub(crate) fn save_location(
+    pointer: &Path,
+    default: &Path,
+    directory: &Path,
+) -> Result<(), String> {
     if !directory.is_absolute() {
         return Err("Choose an absolute folder path.".into());
     }

@@ -36,6 +36,17 @@ use std::{
 };
 
 /// The imported schema permits additional fields; UI consumers use these typed inputs.
+
+/// Explicit null means "not recorded" in split import files;
+/// collection and rule fields read it as their default.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct BlueprintRoute {
@@ -45,6 +56,7 @@ pub struct BlueprintRoute {
     pub seconds: Option<f64>,
     pub name: Option<String>,
     pub id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub requires: Vec<String>,
     pub is_fragment: Option<bool>,
     pub source: Option<String>,
@@ -55,6 +67,7 @@ pub struct BlueprintRoute {
     pub destroy_after_scan: Option<bool>,
     pub encyclopedia: Option<String>,
     pub unlock_story_goal: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub story_goals: Vec<String>,
 }
 #[derive(Default, Deserialize)]
@@ -68,13 +81,20 @@ pub struct ScannerRules {
 #[serde(default)]
 pub struct Data {
     pub schema_version: u32,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub tech_ids: BTreeMap<String, u64>,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub names: BTreeMap<String, String>,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub default_blueprints: Vec<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub blueprints: BTreeMap<String, Vec<BlueprintRoute>>,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub scanner: ScannerRules,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub fuels: BTreeMap<String, BTreeMap<String, f64>>,
     /// Imported TechData item size per fuel tech, [width, height].
+    #[serde(default, deserialize_with = "null_as_default")]
     pub fuel_item_sizes: BTreeMap<String, [u32; 2]>,
     /// Alias TechType -> canonical TechType for the same item in a
     /// different discovery state (undiscovered creature eggs), from
@@ -82,6 +102,7 @@ pub struct Data {
     /// identity so one egg never appears twice.
     #[serde(skip)]
     pub fuel_aliases: BTreeMap<String, String>,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub reactor_rates: BTreeMap<String, Option<f64>>,
     pub day: Value,
     pub temperature: Value,
@@ -109,6 +130,17 @@ pub struct Data {
     pub generator_rules: Value,
     #[serde(skip)]
     pub icons_revision: u64,
+    /// Which split planning parts were imported (directly or via
+    /// the legacy combined file). An absent part degrades only
+    /// its own feature; the others keep working.
+    #[serde(skip)]
+    pub blueprint_available: bool,
+    #[serde(skip)]
+    pub scanner_available: bool,
+    #[serde(skip)]
+    pub temperature_available: bool,
+    #[serde(skip)]
+    pub fuel_power_available: bool,
 }
 static CACHE: OnceLock<Mutex<BTreeMap<std::path::PathBuf, crate::reference_cache::Cache<Data>>>> =
     OnceLock::new();
@@ -120,91 +152,139 @@ pub fn invalidate(root: &Path) {
     }
 }
 pub(crate) const SUPPORTED_SCHEMA_VERSION: u32 = 1;
+/// Reference files in load order: the four planning split
+/// files, the joins (recipes, icons, placement rules), then the
+/// field-guide parts that carry fuel alias records.
+const FILES: [&str; 9] = [
+    "blueprint-rules.json",
+    "scanner-rules.json",
+    "temperature-rules.json",
+    "fuel-power-rules.json",
+    "recipes.json",
+    "crafting-icons.json",
+    "placement-rules.json",
+    "renewable-rules.json",
+    "garden-rules.json",
+];
 fn validate(index: usize, value: &Value) -> Result<(), String> {
-    if value.is_null() || index > 0 {
-        Ok(())
-    } else {
-        let data: Data = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
-        crate::reference_cache::check_schema_version(
-            "planning.json",
-            data.schema_version,
-            SUPPORTED_SCHEMA_VERSION,
-        )
+    if value.is_null() {
+        return Ok(());
+    }
+    // Each planning part validates on its own: an invalid part
+    // is reported by the cache and treated as absent, never
+    // blocking the other parts.
+    match index {
+        0..=3 => {
+            let data: Data = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+            crate::reference_cache::check_schema_version(
+                FILES[index],
+                data.schema_version,
+                SUPPORTED_SCHEMA_VERSION,
+            )
+        }
+        7..=8 => {
+            let guide: crate::companion_data::Guide =
+                serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+            crate::reference_cache::check_schema_version(
+                FILES[index],
+                guide.schema_version,
+                SUPPORTED_SCHEMA_VERSION,
+            )
+        }
+        _ => Ok(()),
     }
 }
 fn build(values: &[Arc<Value>], revisions: &[u64]) -> Result<Data, String> {
-    if values[0].is_null() {
-        Ok(Data::default())
+    let part = |index: usize| {
+        values
+            .get(index)
+            .map(|value| value.as_ref())
+            .filter(|value| !value.is_null())
+            // A future-schema part degrades alone (validate
+            // already reported it); it never blocks the rest.
+            .filter(|value| {
+                value["schema_version"].as_u64().unwrap_or(0) <= u64::from(SUPPORTED_SCHEMA_VERSION)
+            })
+    };
+    let (merged, parts) = crate::split_data::merge_planning(part(0), part(1), part(2), part(3));
+    let mut data: Data = if merged.is_null() {
+        Data::default()
     } else {
-        let mut data: Data =
-            serde_json::from_value((*values[0]).clone()).map_err(|e| e.to_string())?;
-        crate::reference_cache::check_schema_version(
-            "planning.json",
-            data.schema_version,
-            SUPPORTED_SCHEMA_VERSION,
-        )?;
-        // Old imports carried localized display names as blueprint
-        // targets. Those routes are often the only copy of an event
-        // locked-blueprint reveal (Lifepod 17's), so remap them to
-        // the canonical tech instead of dropping them; only labels
-        // that are ambiguous or unknown are dropped.
-        data.remap_legacy_blueprints();
-        // Construction grouping joins recipes at runtime; sections are
-        // imported independently, so a missing recipes file just means
-        // every blueprint falls into the Other group.
-        if let Some(recipes) = values.get(1).and_then(|v| v.as_array()) {
-            for recipe in recipes {
-                let (Some(tech), Some(category)) =
-                    (recipe["tech_type"].as_str(), recipe["category"].as_str())
-                else {
-                    continue;
-                };
-                let legacy = recipe["legacy"].as_bool().unwrap_or(false);
-                let label = construction_source(category, legacy);
-                // Prefer a current recipe over a legacy one for the group.
-                if !legacy || !data.categories.contains_key(tech) {
-                    data.categories.insert(tech.into(), label.into());
-                }
-            }
-        }
-        if let Some(icons) = values.get(2).and_then(|v| v.as_object()) {
-            for (tech, path) in icons {
-                if !tech.starts_with("__ui__/")
-                    && let Some(path) = path
-                        .as_str()
-                        .filter(|path| crate::crafting_model::valid_icon_path(path))
-                {
-                    data.item_icons.insert(tech.clone(), path.into());
-                }
-            }
-        }
-        if let Some(base_planner) = values.get(3) {
-            data.generator_rules = base_planner["rules"].clone();
-        }
-        if let Some(resources) = values
-            .get(4)
-            .and_then(|guide| guide["resources"].as_array())
-        {
-            for resource in resources {
-                let (Some(canonical), Some(alias)) = (
-                    resource["tech"].as_str().filter(|tech| !tech.is_empty()),
-                    resource["statistics"]["undiscovered_egg_tech"]
-                        .as_str()
-                        .filter(|tech| !tech.is_empty()),
-                ) else {
-                    continue;
-                };
-                if alias != canonical {
-                    data.fuel_aliases
-                        .entry(alias.to_owned())
-                        .or_insert_with(|| canonical.to_owned());
-                }
-            }
-        }
-        data.icons_revision = revisions.get(2).copied().unwrap_or(0);
-        data.build_indexes();
-        Ok(data)
+        serde_json::from_value(merged).map_err(|e| e.to_string())?
+    };
+    crate::reference_cache::check_schema_version(
+        "blueprint-rules.json",
+        data.schema_version,
+        SUPPORTED_SCHEMA_VERSION,
+    )?;
+    data.blueprint_available = parts.blueprint;
+    data.scanner_available = parts.scanner;
+    data.temperature_available = parts.temperature;
+    data.fuel_power_available = parts.fuel_power;
+    if !parts.any() {
+        data.schema_version = 0;
     }
+    // Old imports carried localized display names as blueprint
+    // targets. Those routes are often the only copy of an event
+    // locked-blueprint reveal (Lifepod 17's), so remap them to
+    // the canonical tech instead of dropping them; only labels
+    // that are ambiguous or unknown are dropped.
+    data.remap_legacy_blueprints();
+    // Construction grouping joins recipes at runtime; sections are
+    // imported independently, so a missing recipes file just means
+    // every blueprint falls into the Other group.
+    if let Some(recipes) = values.get(4).and_then(|v| v.as_array()) {
+        for recipe in recipes {
+            let (Some(tech), Some(category)) =
+                (recipe["tech_type"].as_str(), recipe["category"].as_str())
+            else {
+                continue;
+            };
+            let legacy = recipe["legacy"].as_bool().unwrap_or(false);
+            let label = construction_source(category, legacy);
+            // Prefer a current recipe over a legacy one for the group.
+            if !legacy || !data.categories.contains_key(tech) {
+                data.categories.insert(tech.into(), label.into());
+            }
+        }
+    }
+    if let Some(icons) = values.get(5).and_then(|v| v.as_object()) {
+        for (tech, path) in icons {
+            if !tech.starts_with("__ui__/")
+                && let Some(path) = path
+                    .as_str()
+                    .filter(|path| crate::crafting_model::valid_icon_path(path))
+            {
+                data.item_icons.insert(tech.clone(), path.into());
+            }
+        }
+    }
+    if let Some(placement_rules) = values.get(6) {
+        data.generator_rules = placement_rules["rules"].clone();
+    }
+    // Fuel aliases come from hatching records: the renewable
+    // part carries them, the garden subset does not.
+    let (guide, _) = crate::split_data::merge_field_guide(None, part(8), part(7));
+    if let Some(resources) = guide["resources"].as_array() {
+        for resource in resources {
+            let (Some(canonical), Some(alias)) = (
+                resource["tech"].as_str().filter(|tech| !tech.is_empty()),
+                resource["statistics"]["undiscovered_egg_tech"]
+                    .as_str()
+                    .filter(|tech| !tech.is_empty()),
+            ) else {
+                continue;
+            };
+            if alias != canonical {
+                data.fuel_aliases
+                    .entry(alias.to_owned())
+                    .or_insert_with(|| canonical.to_owned());
+            }
+        }
+    }
+    data.icons_revision = revisions.get(5).copied().unwrap_or(0);
+    data.build_indexes();
+    Ok(data)
 }
 /// Construction source label, matching the Crafting menu hierarchy.
 fn construction_source(category: &str, legacy: bool) -> &'static str {
@@ -571,19 +651,7 @@ pub(crate) fn load_state(root: &Path, ctx: &egui::Context) -> crate::reference_c
         .unwrap()
         .entry(root.to_path_buf())
         .or_default()
-        .get(
-            root,
-            &[
-                "planning.json",
-                "recipes.json",
-                "crafting-icons.json",
-                "base-planner.json",
-                "field-guide.json",
-            ],
-            ctx,
-            build,
-            validate,
-        )
+        .get(root, &FILES, ctx, build, validate)
 }
 pub fn load(root: &Path, ctx: &egui::Context) -> Arc<Data> {
     load_state(root, ctx).data
@@ -1099,7 +1167,8 @@ pub struct Tools {
     planner_renewable: bool,
 }
 pub enum Action {
-    Import,
+    /// Import the named section (the absent part's own section).
+    Import(&'static str),
     Map(String),
     Event(String),
     /// Open this blueprint's recipe in Crafting.
@@ -1535,10 +1604,21 @@ impl Tools {
                 crate::ui_polish::loading_row(ui, "Loading tools data…");
                 return;
             }
-            if data.schema_version == 0 {
-                ui.weak("Tools data not imported.");
-                if ui.button("Import tools data…").clicked() {
-                    action = Some(Action::Import)
+            // Each page needs only its own part; an absent part
+            // offers its own import instead of closing both pages.
+            let missing = match page {
+                ToolPage::Blueprints if !data.blueprint_available => {
+                    Some(("Blueprint Rules not imported.", "blueprint-rules"))
+                }
+                ToolPage::Fuel if !data.fuel_power_available => {
+                    Some(("Fuel and Power Rules not imported.", "fuel-power-rules"))
+                }
+                _ => None,
+            };
+            if let Some((label, section)) = missing {
+                ui.weak(label);
+                if ui.button("Import Data").clicked() {
+                    action = Some(Action::Import(section));
                 }
                 return;
             }
@@ -4021,11 +4101,17 @@ impl MapTools {
     pub fn disable_temperature(&mut self) {
         self.temperature = false;
     }
+    /// Force scanner coverage off, used when the Scanner Rules
+    /// import last failed so stale rules never draw.
+    pub fn disable_scanner(&mut self) {
+        self.enabled = false;
+        self.placing = false;
+    }
     pub fn scanner_controls(&mut self, ui: &mut egui::Ui, meta: &atlas_core::Metadata) {
         let data = load(&crate::storage::data_dir(), ui.ctx());
         crate::ui_polish::collapsing_header(ui, "Scanner Room Coverage").show(ui, |ui| {
             if data.scan_rules(0, 0).is_none() {
-                ui.weak("Import the Tools section in Import data.");
+                ui.weak("Import Scanner Rules in Import Data.");
                 return;
             }
             ui.checkbox(&mut self.enabled, "Show Scanner Coverage");
@@ -4128,7 +4214,7 @@ impl MapTools {
             self.target_popup_open = target_popup.inner.is_some();
             let capacity = data.scanner.upgrade_slots.unwrap_or(0).min(100) as u32;
             if capacity == 0 {
-                ui.weak("Reimport the Tools section to read upgrade capacity.");
+                ui.weak("Reimport Scanner Rules to read upgrade capacity.");
             }
             let mut remove = None;
             for (i, scanner) in self.scanners.iter_mut().enumerate() {
@@ -4184,6 +4270,13 @@ impl MapTools {
     }
     pub fn temperature_controls(&mut self, ui: &mut egui::Ui, meta: &atlas_core::Metadata) {
         let data = load(&crate::storage::data_dir(), ui.ctx());
+        if !data.temperature_available {
+            self.temperature = false;
+            crate::ui_polish::collapsing_header(ui, "Temperature").show(ui, |ui| {
+                ui.weak("Import Temperature Rules in Import Data.");
+            });
+            return;
+        }
         crate::ui_polish::collapsing_header(ui, "Temperature").show(ui,|ui|{
    ui.checkbox(&mut self.temperature,"Temperature Overlay")
        .hover_text_once("Estimated water temperature at this layer's terrain height. Local heat sources and Perlin variation are excluded.");
@@ -4555,15 +4648,14 @@ mod tests {
     #[test]
     fn item_icons_ignore_reserved_ui_keys() {
         let icon = format!("crafting-icons/{}.png", "a".repeat(64));
-        let data = build(
-            &[
-                Arc::new(json!({"schema_version": 1})),
-                Arc::new(Value::Null),
-                Arc::new(json!({"__ui__/default": icon.clone(), "__ui__/hand": "../bad.png", "ReactorRod": icon, "reactorrod": format!("crafting-icons/{}.png", "b".repeat(64)), "Other": "../bad.png"})),
-            ],
-            &[0, 0, 7],
-        )
-        .unwrap();
+        let mut values: Vec<Arc<Value>> = (0..9).map(|_| Arc::new(Value::Null)).collect();
+        values[0] = Arc::new(json!({"schema_version": 1}));
+        values[5] = Arc::new(
+            json!({"__ui__/default": icon.clone(), "__ui__/hand": "../bad.png", "ReactorRod": icon, "reactorrod": format!("crafting-icons/{}.png", "b".repeat(64)), "Other": "../bad.png"}),
+        );
+        let mut revisions = [0; 9];
+        revisions[5] = 7;
+        let data = build(&values, &revisions).unwrap();
         assert_eq!(data.item_icon("__ui__/default"), None);
         assert_eq!(data.item_icon("ReactorRod"), Some(icon.as_str()));
         assert_eq!(data.item_icon("REACTORROD"), None);
@@ -4653,12 +4745,21 @@ mod tests {
         assert!(validate(0, &json!({})).is_ok());
         assert!(validate(0, &Value::Null).is_ok());
         let error = validate(0, &json!({"schema_version": 2})).unwrap_err();
-        assert!(error.contains("planning.json"), "{error}");
-        assert!(build(&[Arc::new(json!({"schema_version": 2}))], &[0]).is_err());
-        assert_eq!(
-            build(&[Arc::new(json!({}))], &[0]).unwrap().schema_version,
-            0
-        );
+        assert!(error.contains("blueprint-rules.json"), "{error}");
+        // A future-schema part degrades alone instead of
+        // blocking the whole load.
+        let data = build(&[Arc::new(json!({"schema_version": 2}))], &[0]).unwrap();
+        assert!(!data.blueprint_available);
+        let absent: Vec<Arc<Value>> = (0..11).map(|_| Arc::new(Value::Null)).collect();
+        let data = build(&absent, &[0; 11]).unwrap();
+        assert_eq!(data.schema_version, 0);
+        assert!(!data.blueprint_available && !data.fuel_power_available);
+        // One split part alone loads; the rest degrade in place.
+        let mut values = absent.clone();
+        values[3] = Arc::new(json!({"schema_version":1,"fuels":{"bioreactor":{"Fuel":100}}}));
+        let data = build(&values, &[0; 11]).unwrap();
+        assert!(data.fuel_power_available && !data.blueprint_available);
+        assert_eq!(data.fuels["bioreactor"]["Fuel"], 100.);
     }
     #[test]
     fn blueprint_grouping_duplicates_only_by_unlock_type() {
@@ -4887,7 +4988,7 @@ mod tests {
     }
     #[test]
     fn legacy_localized_blueprint_routes_remap_to_canonical_tech() {
-        // Old planning.json keyed event routes by localized name;
+        // Localized display names keyed some event routes;
         // dropping them hid Lifepod 17's PDA blueprint listing.
         let mut data: Data = serde_json::from_value(json!({
             "tech_ids": {"Constructor": 1, "BaseBioReactor": 2, "Bioreactor": 3,
@@ -5170,10 +5271,12 @@ mod tests {
     fn tool_pages_render_with_imported_rules() {
         let root = std::env::temp_dir().join(format!("atlas-planning-ui-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
-        let rules = serde_json::json!({"schema_version":1,"tech_ids":{"Part":7},"blueprints":{"Part":[{"kind":"scan","tech":"Fragment","count":2,"seconds":3}]},"fuels":{"bioreactor":{"Fuel":100}},"reactor_rates":{"bioreactor":2},"day":{"seconds":100,"sunrise":0.25,"sunset":0.75}});
-        std::fs::write(root.join("planning.json"), rules.to_string()).unwrap();
+        let blueprint = serde_json::json!({"schema_version":1,"tech_ids":{"Part":7},"blueprints":{"Part":[{"kind":"scan","tech":"Fragment","count":2,"seconds":3}]}});
+        std::fs::write(root.join("blueprint-rules.json"), blueprint.to_string()).unwrap();
+        let fuel = serde_json::json!({"schema_version":1,"fuels":{"bioreactor":{"Fuel":100}},"reactor_rates":{"bioreactor":2},"day":{"seconds":100,"sunrise":0.25,"sunset":0.75}});
+        std::fs::write(root.join("fuel-power-rules.json"), fuel.to_string()).unwrap();
         std::fs::write(
-            root.join("base-planner.json"),
+            root.join("placement-rules.json"),
             serde_json::json!({"rules":{"energy":{"solar":{"rate":2,"capacity":80,"max_depth":200,"curve":[{"time":0,"value":0,"inSlope":1,"outSlope":1,"weightedMode":0},{"time":1,"value":1,"inSlope":1,"outSlope":1,"weightedMode":0}]},"thermal":{"rate":2,"capacity":200,"min_temperature":20,"max_temperature":100}}}})
                 .to_string(),
         )

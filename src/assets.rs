@@ -25,7 +25,7 @@ pub const REQUIRED_FILES: &[&str] = &[
     "entity-identifiers.json",
     "object-capabilities.json",
 ];
-/// Legacy core terrain-grid rasters. Loaded only as a complete set
+/// Core terrain-grid rasters. Loaded only as a complete set
 /// for compatibility; the active grids come from the composed view.
 pub const GRID_FILES: &[&str] = &[
     "biomes.bin",
@@ -113,7 +113,44 @@ pub fn bytes(name: &str) -> &'static [u8] {
 pub fn optional_bytes(name: &str) -> Option<&'static [u8]> {
     store().get()?.files.get(name).map(|b| b.as_ref())
 }
-/// Whether a complete legacy core grid set is loaded. Active grids
+/// Stable placement ids parallel to objects.bin/slots.bin
+/// records, when the world section published them.
+pub fn placement_ids() -> Option<&'static (Vec<String>, Vec<String>)> {
+    #[derive(Deserialize)]
+    struct PlacementIds {
+        #[serde(default)]
+        objects: Vec<String>,
+        #[serde(default)]
+        slots: Vec<String>,
+    }
+    static CACHE: [OnceLock<Option<(Vec<String>, Vec<String>)>>; 2] =
+        [OnceLock::new(), OnceLock::new()];
+    let index = ACTIVE.load(std::sync::atomic::Ordering::Acquire);
+    CACHE[index]
+        .get_or_init(|| {
+            let bytes = optional_bytes("placement-ids.json")?;
+            let parsed: PlacementIds = serde_json::from_slice(bytes).ok()?;
+            Some((parsed.objects, parsed.slots))
+        })
+        .as_ref()
+}
+
+/// Visited/marker key for one object record: the stable id when
+/// present, positional only as a v2 fallback.
+pub fn object_key(index: usize) -> String {
+    placement_ids()
+        .and_then(|(objects, _)| objects.get(index).cloned())
+        .unwrap_or_else(|| format!("object:{index}"))
+}
+
+/// Visited/marker key for one slot record.
+pub fn slot_key(index: usize) -> String {
+    placement_ids()
+        .and_then(|(_, slots)| slots.get(index).cloned())
+        .unwrap_or_else(|| format!("slot:{index}"))
+}
+
+/// Whether a complete core grid set is loaded. Active grids
 /// normally come from the composed view instead.
 pub fn has_grids() -> bool {
     GRID_FILES.iter().all(|name| optional_bytes(name).is_some())
@@ -156,9 +193,9 @@ fn read_directory(directory: &Path) -> Result<Store, String> {
         #[serde(default)]
         game_id: String,
     }
-    // Identity decides which files are required, so it is resolved
-    // before anything is read: legacy unlabelled data is the original
-    // game, an unknown id fails closed instead of inheriting its files.
+    // Identity decides which files are required, so it is
+    // resolved before anything is read; an unknown id fails
+    // closed instead of inheriting another game's files.
     let identity = std::fs::File::open(directory.join("metadata.json"))
         .ok()
         .and_then(|f| serde_json::from_reader::<_, WorldIdentity>(std::io::BufReader::new(f)).ok())
@@ -166,11 +203,20 @@ fn read_directory(directory: &Path) -> Result<Store, String> {
     let game = Game::from_legacy_id(identity.as_deref())?;
     let mut paths = Vec::new();
     let mut catalog_path = None;
-    for &name in REQUIRED_FILES.iter().chain(["world-features.json"].iter()) {
+    // Alien arch links and brine pools are independent optional
+    // sections. Each is loaded only when present; absence
+    // degrades that overlay alone and never blocks the world
+    // load. Stable placement ids ride along the same way.
+    const OPTIONAL_FEATURE_FILES: [&str; 3] = [
+        "alien-arch-links.json",
+        "brine-pools.json",
+        "placement-ids.json",
+    ];
+    for &name in REQUIRED_FILES.iter().chain(OPTIONAL_FEATURE_FILES.iter()) {
         if !game.requires_file(name) {
             continue;
         }
-        if name == "world-features.json" && !directory.join(name).exists() {
+        if OPTIONAL_FEATURE_FILES.contains(&name) && !directory.join(name).exists() {
             continue;
         }
         let path = directory.join(name);
@@ -192,8 +238,8 @@ fn read_directory(directory: &Path) -> Result<Store, String> {
             paths.push((name.to_string(), path, metadata.len()));
         }
     }
-    // A complete legacy core grid set may ride along; a partial set
-    // is ignored rather than blocking the world load.
+    // A complete core grid set may ride along; a partial set is
+    // ignored rather than blocking the world load.
     if GRID_FILES.iter().all(|name| {
         std::fs::symlink_metadata(directory.join(name))
             .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
@@ -213,7 +259,53 @@ fn read_directory(directory: &Path) -> Result<Store, String> {
         }
     }
     let catalog_path = catalog_path.ok_or("Missing imported file catalog.json")?;
-    let files = read_files_parallel(&paths)?;
+    let mut files = read_files_parallel(&paths)?;
+    // An invalid optional feature file degrades its overlay
+    // alone: drop it from the store instead of failing the
+    // whole world load. The failed-import record is the
+    // user-facing surface for the bad section; this log line is
+    // the trace.
+    // Per-file (arch ids, brine ids) for the files that passed.
+    let mut feature_ids: BTreeMap<&str, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
+    for name in OPTIONAL_FEATURE_FILES {
+        if name == "placement-ids.json" {
+            continue;
+        }
+        let Some(bytes) = files.get(name) else {
+            continue;
+        };
+        let parsed = serde_json::from_slice::<Value>(bytes)
+            .map_err(|error| error.to_string())
+            .and_then(|value| validate_feature_file(name, &value).map(|_| value));
+        match parsed {
+            Ok(value) => {
+                let ids = |key: &str| {
+                    value[key]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|row| row["id"].as_str().map(str::to_owned))
+                        .collect()
+                };
+                feature_ids.insert(name, (ids("arches"), ids("brine_pools")));
+            }
+            Err(error) => {
+                eprintln!("Ignoring invalid optional {name}: {error}");
+                files.remove(name);
+            }
+        }
+    }
+    // Arch/brine ids must stay unique across the pair; a clash
+    // drops the brine source.
+    let arch_ids = feature_ids
+        .get("alien-arch-links.json")
+        .map(|(arches, _)| arches);
+    if let (Some(arch_ids), Some((_, brine_ids))) = (arch_ids, feature_ids.get("brine-pools.json"))
+        && brine_ids.iter().any(|id| arch_ids.contains(id))
+    {
+        eprintln!("Ignoring brine-pools.json: duplicate world feature ID");
+        files.remove("brine-pools.json");
+    }
     let manifest = directory.join("manifest.json");
     if manifest.exists() {
         validate_manifest(&manifest)?;
@@ -289,12 +381,12 @@ fn validate_manifest(path: &Path) -> Result<(), String> {
     }
     #[derive(Deserialize)]
     struct Header {
-        schema_version: Option<u64>,
+        format_version: Option<u64>,
     }
     let header: Header = serde_json::from_reader(BufReader::new(file.take(MAX_MANIFEST_BYTES + 1)))
         .map_err(|e| format!("Invalid import manifest: {e}"))?;
-    if header.schema_version != Some(1) {
-        return Err("Unsupported import manifest schema; import the game again".into());
+    if header.format_version != Some(2) {
+        return Err("Unsupported import format; reimport in Basic Setup".into());
     }
     Ok(())
 }
@@ -334,8 +426,18 @@ fn coordinates(values: impl IntoIterator<Item = f32>, label: &str) -> Result<(),
         format!("Non-finite coordinates in {label}"),
     )
 }
-/// Bound and validate the optional authored links/volumes before map code consumes them.
-fn validate_world_features(value: &Value) -> Result<(), String> {
+/// Validate one split feature file (`alien-arch-links.json` or
+/// `brine-pools.json`). Returns the record ids, for cross-file
+/// duplicate checks.
+fn validate_feature_file(name: &str, value: &Value) -> Result<BTreeSet<String>, String> {
+    match name {
+        "alien-arch-links.json" => validate_feature_records(value, &["arches"]),
+        "brine-pools.json" => validate_feature_records(value, &["brine_pools"]),
+        _ => Err("Unknown optional feature file".into()),
+    }
+}
+
+fn validate_feature_records(value: &Value, keys: &[&str]) -> Result<BTreeSet<String>, String> {
     fail(
         value["schema_version"].as_u64() == Some(1),
         "Unsupported world features schema",
@@ -350,7 +452,7 @@ fn validate_world_features(value: &Value) -> Result<(), String> {
         })
     };
     let mut ids = BTreeSet::new();
-    for key in ["arches", "brine_pools"] {
+    for &key in keys {
         let rows = value[key]
             .as_array()
             .ok_or("Missing world feature records")?;
@@ -358,7 +460,7 @@ fn validate_world_features(value: &Value) -> Result<(), String> {
         for row in rows {
             let id = row["id"].as_str().ok_or("Missing world feature ID")?;
             fail(
-                !id.is_empty() && ids.insert(id),
+                !id.is_empty() && ids.insert(id.to_owned()),
                 "Duplicate world feature ID",
             )?;
             for field in ["name", "prefab", "source"] {
@@ -385,7 +487,7 @@ fn validate_world_features(value: &Value) -> Result<(), String> {
             }
         }
     }
-    Ok(())
+    Ok(ids)
 }
 // Check cross-file indexes and binary shapes before map code assumes they are trustworthy.
 #[cfg(test)]
@@ -397,9 +499,8 @@ fn validate_files_with_catalog(
     files: &BTreeMap<String, Box<[u8]>>,
     catalog: &BTreeMap<String, CatalogEntry>,
 ) -> Result<(), String> {
-    if files.contains_key("world-features.json") {
-        validate_world_features(&json::<Value>(files, "world-features.json")?)?;
-    }
+    // Optional alien-arch/brine files are validated and dropped
+    // individually in read_directory; they never gate core load.
     let meta: Metadata = json(files, "metadata.json")?;
     meta.game()?;
     fail(
@@ -989,14 +1090,19 @@ mod tests {
     }
     #[test]
     fn optional_world_features_validate_coordinates_and_identity() {
-        let mut data = serde_json::json!({"schema_version":1,"arches":[{"id":"arch","name":"Arch","identifier":"portal","position_xyz":[1,2,3],"prefab":"arch.prefab","source":"fixture"}],"brine_pools":[]});
-        assert!(validate_world_features(&data).is_ok());
+        let mut data = serde_json::json!({"schema_version":1,"arches":[{"id":"arch","name":"Arch","identifier":"portal","position_xyz":[1,2,3],"prefab":"arch.prefab","source":"fixture"}]});
+        // Split files validate only their own records.
+        let arches = serde_json::json!({"schema_version":1,"arches":data["arches"]});
+        assert!(validate_feature_file("alien-arch-links.json", &arches).is_ok());
+        let brine = serde_json::json!({"schema_version":1,"brine_pools":[]});
+        assert!(validate_feature_file("brine-pools.json", &brine).is_ok());
+        assert!(validate_feature_file("brine-pools.json", &arches).is_err());
         data["arches"][0]["position_xyz"] = serde_json::json!([1, 2]);
-        assert!(validate_world_features(&data).is_err());
+        assert!(validate_feature_file("alien-arch-links.json", &data).is_err());
         data["arches"][0]["position_xyz"] = serde_json::json!([1, 2, 3]);
         let duplicate = data["arches"][0].clone();
         data["arches"].as_array_mut().unwrap().push(duplicate);
-        assert!(validate_world_features(&data).is_err());
+        assert!(validate_feature_file("alien-arch-links.json", &data).is_err());
     }
     #[test]
     fn accepts_high_resolution_cache_and_rejects_mixed_grid_sizes() {
@@ -1131,7 +1237,7 @@ mod tests {
         }
         assert!(validate_directory(&root).is_ok());
         // Large valid indexes from terrain/material imports must remain readable.
-        let large = serde_json::json!({"schema_version":1,"files":{"unused":{"sha256":"x".repeat(2*1024*1024)}}});
+        let large = serde_json::json!({"format_version":2,"files":{"unused":{"sha256":"x".repeat(2*1024*1024)}}});
         std::fs::write(
             root.join("manifest.json"),
             serde_json::to_vec(&large).unwrap(),
@@ -1145,11 +1251,11 @@ mod tests {
                 .unwrap_err()
                 .contains("manifest exceeds")
         );
-        std::fs::write(root.join("manifest.json"), br#"{"schema_version":999}"#).unwrap();
+        std::fs::write(root.join("manifest.json"), br#"{"format_version":999}"#).unwrap();
         assert!(
             validate_directory(&root)
                 .unwrap_err()
-                .contains("manifest schema")
+                .contains("Unsupported import format")
         );
         std::fs::remove_dir_all(root).unwrap();
     }

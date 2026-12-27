@@ -385,6 +385,7 @@ pub(crate) struct Unfinished {
     pub(crate) map_3d: bool,
     pub(crate) object_renders: bool,
     pub(crate) alien_arches: bool,
+    pub(crate) brine_pools: bool,
     pub(crate) blueprint_fragments: bool,
     pub(crate) mesh_depth: bool,
     pub(crate) biome_mesh: bool,
@@ -842,7 +843,9 @@ impl DistributionApp {
         let readiness = setup::dataset_readiness(&data, game_profile::active());
         let data_ready = readiness == setup::DatasetReadiness::Ready;
         let profile_error = match &readiness {
-            setup::DatasetReadiness::Repair(message) => Some(message.clone()),
+            setup::DatasetReadiness::Repair(message) | setup::DatasetReadiness::Future(message) => {
+                Some(message.clone())
+            }
             _ => None,
         };
         let error = profile_error.clone();
@@ -2023,6 +2026,12 @@ impl DistributionApp {
                             ui.checkbox(&mut self.unfinished.object_renders, "Object Renders");
                         }
                         ui.checkbox(&mut self.unfinished.alien_arches, "Alien Arches");
+                        // Brine pools are a Subnautica-only section;
+                        // Below Zero never offers the import or the
+                        // overlay.
+                        if game_profile::active() == game_profile::Game::Subnautica {
+                            ui.checkbox(&mut self.unfinished.brine_pools, "Brine Pools");
+                        }
                         ui.checkbox(
                             &mut self.unfinished.blueprint_fragments,
                             "Blueprint Fragments",
@@ -2837,6 +2846,11 @@ impl eframe::App for DistributionApp {
         }
         if self.show_setup_screen {
             self.setup_screen.ui(ctx);
+            if self.setup_screen.restart_requested {
+                self.setup_screen.restart_requested = false;
+                self.restart(ctx);
+                return;
+            }
             if self.setup_screen.back_requested {
                 self.setup_screen.back_requested = false;
                 self.show_setup_screen = false;
@@ -2892,6 +2906,18 @@ impl eframe::App for DistributionApp {
                     atlas.render_props = false;
                     atlas.object_textures = false;
                 }
+                if failed("alien-arch-links") {
+                    atlas.overlays.disable_arches();
+                }
+                if failed("brine-pools") {
+                    atlas.overlays.disable_brine();
+                }
+                if failed("scanner") {
+                    atlas.planning.disable_scanner();
+                }
+                if failed("temperature") {
+                    atlas.planning.disable_temperature();
+                }
                 if failed("map-textures")
                     || failures
                         .contains_key(&crate::map_artifacts::ArtifactRef::palette().failure_key())
@@ -2906,6 +2932,8 @@ impl eframe::App for DistributionApp {
                 }
             }
             atlas.alien_arches_enabled = self.unfinished.alien_arches;
+            atlas.brine_pools_enabled = self.unfinished.brine_pools
+                && game_profile::active() == game_profile::Game::Subnautica;
             atlas.mesh_depth_enabled = self.unfinished.mesh_depth;
             atlas.refresh_mesh_depth();
             atlas.biome_mesh_enabled = self.unfinished.biome_mesh;
@@ -2914,6 +2942,9 @@ impl eframe::App for DistributionApp {
             // instead of this frame loop clearing independent toggles.
             if !atlas.alien_arches_enabled {
                 atlas.overlays.disable_arches();
+            }
+            if !atlas.brine_pools_enabled {
+                atlas.overlays.disable_brine();
             }
             atlas.show_temperature = self.show_temperature;
             if !atlas.show_temperature {
@@ -2930,12 +2961,14 @@ impl eframe::App for DistributionApp {
         }
         match self.screen {
             AppScreen::BasePlanning => {
-                if let Some(import) = failed_section_gate(ctx, "base-planner", "Base Planning") {
+                if let Some(import) = failed_section_gate(ctx, "base-planning", "Base Planning") {
                     if import {
-                        self.open_setup_screen(setup::Setup::section_import("base-planner".into()));
+                        self.open_setup_screen(setup::Setup::section_import(
+                            "base-planning".into(),
+                        ));
                     }
                 } else if self.base_planner.ui(ctx, frame) {
-                    self.open_setup_screen(setup::Setup::section_import("base-planner".into()));
+                    self.open_setup_screen(setup::Setup::section_import("base-planning".into()));
                 }
             }
             AppScreen::Settings => self.settings(ctx),
@@ -2956,7 +2989,14 @@ impl eframe::App for DistributionApp {
                     self.map3d.ui(ctx, frame, None)
                 };
                 if import {
-                    self.open_setup_screen(setup::Setup::section_import("mesh3d".into()));
+                    self.open_setup_screen(setup::Setup::profile_import(
+                        crate::map_imports::Request::new(
+                            "import",
+                            vec![crate::map_artifacts::ArtifactRef::mesh(
+                                crate::map_artifacts::DEFAULT_MESH_ID,
+                            )],
+                        ),
+                    ));
                 }
             }
             AppScreen::Saves => {
@@ -3051,15 +3091,25 @@ impl eframe::App for DistributionApp {
             }
             AppScreen::PlanningTools => {
                 self.companion.sidebar(ctx);
+                // Each tool gates on its own split section only:
+                // a failed part never closes a sibling tool.
                 let gate = match self.companion.view {
-                    companion::View::Food | companion::View::Garden => {
-                        failed_section_gate(ctx, "field-guide", "Field Guide")
-                            .map(|import| (import, "field-guide"))
+                    companion::View::Food => failed_section_gate(ctx, "food", "Food")
+                        .map(|import| (import, "food-rules")),
+                    companion::View::Garden => failed_section_gate(ctx, "garden", "Garden")
+                        .map(|import| (import, "garden-rules")),
+                    companion::View::Resources => {
+                        failed_section_gate(ctx, "renewables", "Renewables")
+                            .map(|import| (import, "renewable-rules"))
                     }
-                    companion::View::Blueprints
-                    | companion::View::Fuel
-                    | companion::View::Commands => failed_section_gate(ctx, "planning", "Planning")
-                        .map(|import| (import, "planning")),
+                    companion::View::Blueprints => {
+                        failed_section_gate(ctx, "blueprints", "Blueprints")
+                            .map(|import| (import, "blueprint-rules"))
+                    }
+                    companion::View::Fuel => failed_section_gate(ctx, "fuel", "Power Generation")
+                        .map(|import| (import, "fuel-power-rules")),
+                    companion::View::Commands => failed_section_gate(ctx, "commands", "Commands")
+                        .map(|import| (import, "command-rules")),
                     _ => None,
                 };
                 if let Some((import, key)) = gate {
@@ -3107,8 +3157,9 @@ impl eframe::App for DistributionApp {
                         },
                     ) {
                         match action {
-                            planning::Action::Import => self
-                                .open_setup_screen(setup::Setup::section_import("planning".into())),
+                            planning::Action::Import(section) => {
+                                self.open_setup_screen(setup::Setup::section_import(section.into()))
+                            }
                             planning::Action::Event(id) => {
                                 self.companion.select_event(id);
                             }

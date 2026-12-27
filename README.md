@@ -70,7 +70,7 @@ Atlas contains a map, encyclopedia, crafting calculator, base planner and a few 
 
 1. Extract the whole ZIP and keep the files together. Open **Atlas.app** (macOS), **Atlas.exe** (Windows) or **Atlas** (Linux).
 2. Point Atlas at your installed game folder. On macOS, select the whole **Subnautica.app** or **SubnauticaZero.app**, especially for audio import.
-3. Choose what to import. A lower-detail map imports much faster, with terrain taking longer. Setup may download extraction tools, pinned by version and checksum. Any other imports not selected on startup can be imported later.
+3. Choose a map resolution and what to import in Basic Setup, or open Advanced Setup for detailed choices. A lower-detail map imports much faster, with terrain taking longer. Setup may download extraction tools, pinned by version and checksum. Any other imports not selected on startup can be imported later.
 4. Import runs in the background, with progress at the bottom of the window. First setup needs internet, disk space and can take some time. After that, Atlas works offline.
 
 > [!WARNING]
@@ -107,7 +107,7 @@ Settings can change this folder. The folder you choose then holds everything Atl
 
 ### Unfinished features
 
-Off by default, enabled individually under **Settings → Unfinished**: the **3D Map** (orbit or first-person terrain, including caves), **Object renders** (models on the map and in PNG exports, import the models first), **Alien arches** overlays, **Blueprint Fragments** (fragment scan list in Blueprints), **Mesh Depth** (surface depth shaded from an imported mesh sidecar, generated from Import Data), **Biome Mesh** (surface biomes rebuilt as polygons instead of the raster, no reimport needed; see [docs/BIOME_MESH.md](docs/BIOME_MESH.md)), and **AI Control (MCP)** (see [docs/MCP.md](docs/MCP.md)). These do not work all that well at the moment and may be laggy or glitchy.
+Off by default, enabled individually under **Settings → Unfinished**: the **3D Map** (orbit or first-person terrain, including caves), **Object renders** (models on the map and in PNG exports, import the models first), **Alien arches** and **Brine pools** overlays (separate Unfinished imports, off by default), **Blueprint Fragments** (fragment scan list in Blueprints), **Mesh Depth** (surface depth shaded from an imported mesh sidecar, generated from Import Data), **Biome Mesh** (surface biomes rebuilt as polygons instead of the raster, no reimport needed; see [docs/BIOME_MESH.md](docs/BIOME_MESH.md)), and **AI Control (MCP)** (see [docs/MCP.md](docs/MCP.md)). These do not work all that well at the moment and may be laggy or glitchy.
 
 **Settings → Debug → Prefer IDs** shows TechType or internal IDs and names instead of titles in list items and entries where that identity is available, with numeric IDs in brackets, for example `PrecursorIonCrystal [42]`. It only changes labels, search still matches titles and IDs, and your own names for markers, plans and sites stay as written.
 

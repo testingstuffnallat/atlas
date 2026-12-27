@@ -262,13 +262,53 @@ impl Planner {
         self.material_calculation = Default::default();
         *self.material_checklist.borrow_mut() = Default::default();
         self.invalidated = true;
-        let result = std::fs::read(self.root.join("base-planner.json"))
-            .map_err(|e| e.to_string())
-            .and_then(|b| {
-                if b.len() > 32 * 1024 * 1024 {
-                    return Err("Base planner catalogue exceeds its supported size".into());
+        // Split documents: catalogue pieces/recipes merged with
+        // placement-rule pieces/rules by tech.
+        let read_doc = |name: &str| {
+            std::fs::read(self.root.join(name))
+                .map_err(|e| e.to_string())
+                .and_then(|b| {
+                    if b.len() > 32 * 1024 * 1024 {
+                        return Err("Base planner catalogue exceeds its supported size".into());
+                    }
+                    serde_json::from_slice::<serde_json::Value>(&b).map_err(|e| e.to_string())
+                })
+        };
+        let result = read_doc("builder-catalogue.json")
+            .and_then(|catalogue| Ok((catalogue, read_doc("placement-rules.json")?)))
+            .and_then(|(catalogue, placement)| {
+                let mut pieces: Vec<serde_json::Value> = Vec::new();
+                let placement_pieces: std::collections::BTreeMap<String, serde_json::Value> =
+                    placement["pieces"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|piece| {
+                            Some((piece["tech"].as_str()?.to_owned(), piece.clone()))
+                        })
+                        .collect();
+                for piece in catalogue["pieces"].as_array().into_iter().flatten() {
+                    let mut merged = piece.clone();
+                    if let (Some(merged), Some(extra)) = (
+                        merged.as_object_mut(),
+                        piece["tech"]
+                            .as_str()
+                            .and_then(|tech| placement_pieces.get(tech))
+                            .and_then(|extra| extra.as_object()),
+                    ) {
+                        for (key, value) in extra {
+                            merged.insert(key.clone(), value.clone());
+                        }
+                    }
+                    pieces.push(merged);
                 }
-                serde_json::from_slice::<Dataset>(&b).map_err(|e| e.to_string())
+                let combined = serde_json::json!({
+                    "schema_version": catalogue["schema_version"],
+                    "pieces": pieces,
+                    "rules": placement["rules"],
+                    "recipes": catalogue["recipes"],
+                });
+                serde_json::from_value::<Dataset>(combined).map_err(|e| e.to_string())
             })
             .and_then(|data| {
                 if data.schema_version != 1 || data.pieces.len() > 2000 {
@@ -2517,7 +2557,7 @@ impl Planner {
                 crate::ui_polish::page_header(ui, "Base Planning");
                 ui.label("Base Planning data not imported.");
                 import = ui.button("Import Base Data").clicked();
-                if self.root.join("base-planner.json").exists() {
+                if self.root.join("builder-catalogue.json").exists() {
                     ui.weak(self.error.as_deref().unwrap_or_default());
                 }
             });

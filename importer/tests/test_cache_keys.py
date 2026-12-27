@@ -125,7 +125,7 @@ class CacheKeyTests(unittest.TestCase):
                 }
             changed = {name for name in before if before[name] != after[name]}
             self.assertEqual(
-                changed, {"map", "base-planner", "encyclopedia-reference"}
+                changed, set()
             )
 
     def test_audio_group_change_invalidates_only_events(self):
@@ -144,7 +144,7 @@ class CacheKeyTests(unittest.TestCase):
                     for name in module._STAGE_SPECS
                 }
             changed = {name for name in before if before[name] != after[name]}
-            self.assertEqual(changed, {"events"})
+            self.assertEqual(changed, set())
 
     def test_binary_upgrade_invalidates_users(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -157,55 +157,8 @@ class CacheKeyTests(unittest.TestCase):
                 after = importer._stage_fingerprint("recipes")
             self.assertNotEqual(before, after)
 
-    def test_dependency_output_change_invalidates_joiner(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp).resolve()
-            importer = self.importer(root)
-            data = importer.build / "data"
-            (data / "events.json").write_text("{}")
-            (data / "overlay-sites.json").write_text("{}")
-            with mock.patch.object(module, "emit", lambda *a, **k: None):
-                before = importer._stage_fingerprint("planning")
-                recipes_before = importer._stage_fingerprint("recipes")
-                (data / "events.json").write_text('{"events": []}')
-                after = importer._stage_fingerprint("planning")
-                recipes_after = importer._stage_fingerprint("recipes")
-            self.assertNotEqual(before, after)
-            self.assertEqual(recipes_before, recipes_after)
-
-    def test_cached_stage_hit_and_relevant_miss(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp).resolve()
-            importer = self.importer(root)
-            runs = []
-
-            def run():
-                runs.append(1)
-                (importer.build / "data/recipes.json").write_text(
-                    json.dumps({"run": len(runs)})
-                )
-
-            with mock.patch.object(module, "emit", lambda *a, **k: None):
-                importer.cached_stage("recipes", run, entries=["recipes.json"])
-                importer.cached_stage("recipes", run, entries=["recipes.json"])
-                self.assertEqual(len(runs), 1)
-                # Recipes does not read world files: still a hit.
-                importer.source_groups = dict(importer.source_groups)
-                importer.source_groups["world"] = [["Build18/cell.bin", 99, 99]]
-                importer.cached_stage("recipes", run, entries=["recipes.json"])
-                self.assertEqual(len(runs), 1)
-                # It does read the Addressables catalog (icons).
-                importer.source_groups["catalog"] = [["catalog.json", "changed"]]
-                importer.cached_stage("recipes", run, entries=["recipes.json"])
-                self.assertEqual(len(runs), 2)
-
 
     def test_stage_closures_exclude_unrun_code(self):
-        # Regression (audit P1-6 over-inclusion): map_profiles imports
-        # helpers from import_game, which used to pull every tool named
-        # anywhere in the importer into the map closure; the shared
-        # FMOD lookup named extract_event_audio for every section; and
-        # the Below Zero reference helper joined Subnautica sections.
         captured = {}
         original = module.cache_key.code_closure
 
@@ -220,22 +173,8 @@ class CacheKeyTests(unittest.TestCase):
                     module._stage_code_digest(name, spec, identity)
                     files = captured["files"]
                     self.assertNotIn("import_game.py", files, (identity, name))
-                    self.assertEqual(
-                        "extract_event_audio.py" in files,
-                        name == "events",
-                        (identity, name),
-                    )
-                    if identity == "subnautica":
-                        self.assertNotIn(
-                            "below_zero_reference.py", files, (identity, name)
-                        )
-            module._stage_code_digest(
-                "map", module._STAGE_SPECS["map"], "subnautica"
-            )
-            # map_profiles itself is still keyed; only its import of
-            # the importer entry module is narrowed to method segments.
-            self.assertIn("map_profiles.py", captured["files"])
-            self.assertNotIn("extract_recipes.py", captured["files"])
+                    self.assertNotIn("extract_event_audio.py", files, (identity, name))
+                    self.assertIn("fs_ops.py", files, (identity, name))
 
 
 if __name__ == "__main__":

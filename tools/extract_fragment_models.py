@@ -27,7 +27,7 @@ from extract_encyclopedia_prefabs import (
 from addressables_catalog import load_game
 from fs_utils import ensure_dir
 from game_layout import bundle_dir
-from model_bundle_cache import BundleCache, TextureCache
+from model_bundle_cache import BundleCache, TextureCache, shared_model_cache
 
 
 def _read_json(path):
@@ -603,13 +603,15 @@ def extract(a):
                 dependency_errors[candidate["prefab"]] = (
                     f"{type(error).__name__}: {error}"
                 )
+    shared = shared_model_cache(getattr(a, "model_cache", None))
     cache = BundleCache(
-        a.work / "bundles",
+        shared / "bundles" if shared else a.work / "bundles",
         bundle_dir(a.game),
         a.assetstudio,
         a.dotnet,
         a.game / "Managed",
         a.schema_probe,
+        canonical=shared is not None,
     )
     prepare_error = None
     try:
@@ -714,11 +716,12 @@ def extract(a):
             texture_ids.update(m["texture_id"] for m in model["appearance"].get("materials", []) if m.get("texture_id"))
             print(json.dumps(dict(event="fragment-model", message="Prepared " + model["variant"])), flush=True)
     textures = TextureCache(
-        a.work / "textures",
+        shared / "textures" if shared else a.work / "textures",
         bundle_dir(a.game),
         a.assetstudio,
         a.dotnet,
         a.game / "Managed",
+        canonical=shared is not None,
     )
     try:
         textures.prepare(texture_bundles, texture_ids)
@@ -822,4 +825,5 @@ if __name__ == "__main__":
     p.add_argument("--enttech", type=Path)
     p.add_argument("--enum", type=Path)
     p.add_argument("--dotnet", default="dotnet")
+    p.add_argument("--model-cache", type=Path)
     extract(p.parse_args())

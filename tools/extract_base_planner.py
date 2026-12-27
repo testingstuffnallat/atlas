@@ -25,7 +25,7 @@ from extract_encyclopedia_prefabs import (
     read_components,
     scalar,
 )
-from model_bundle_cache import BundleCache, batches as _bundle_batches
+from model_bundle_cache import BundleCache, shared_model_cache
 from game_layout import bundle_dir
 from game_profile import profile_for_game_root, profile_from_metadata
 from addressables_catalog import load_game as load_catalog
@@ -370,7 +370,7 @@ def _prepare_bundles(cache, names, workers, factory=None):
     if workers <= 2:
         cache.prepare(names)
         return
-    groups = list(_bundle_batches([cache.bundles / n for n in sorted(set(names))]))
+    groups = cache.groups_for(names)
     calls = min((workers + 1) // 2, len(groups))
     if calls <= 1:
         cache.prepare(names)
@@ -389,6 +389,7 @@ def _prepare_bundles(cache, names, workers, factory=None):
             cache.managed,
             cache.schema_probe,
             extra_dump_types=cache.dump_types,
+            canonical=cache.canonical,
         )
         part.prepare(assigned_names, names)
         return part
@@ -960,10 +961,83 @@ def classify(tech, group, doc):
     return kind, occupancy
 
 
+BASE_PLANNER_PARTS = ("builder-catalogue", "placement-rules", "builder-models")
+# Catalogue-owned piece fields. Everything else on a piece
+# (integrity/power, collision bounds, physics queries,
+# partition offsets) is placement-rules owned, joined by tech.
+# Mesh/icon references stay in the catalogue; the files they
+# name are builder-models owned.
+_CATALOGUE_PIECE_FIELDS = (
+    "opening_cover_mesh", "opening_connection_mesh", "wall_replacement",
+    "id", "tech", "name", "builder_group", "category", "order",
+    "recipe_id", "icon", "mesh", "body_mesh", "mesh_parts",
+    "mesh_variants", "partition_meshes", "bounds", "grid_cells",
+    "connectors", "walls", "wall_slots", "center_slots", "cell_type",
+    "kind", "occupancy", "glass", "face_type", "allowed_on",
+    "constructable", "model_status",
+)
+
+
+def split_document(result, only):
+    """Partition the combined base-planner document by owner.
+
+    Catalogue + placement pieces merge back to the combined
+    pieces by tech; builder-models writes no document at all
+    (only the base-planner-models directory), so it returns the
+    combined result for counts only.
+    """
+    if only == "builder-catalogue":
+        return {
+            "schema_version": result.get("schema_version", 1),
+            "game_id": result.get("game_id"),
+            "cell_size": result.get("cell_size"),
+            "pieces": [
+                {k: piece[k] for k in _CATALOGUE_PIECE_FIELDS if k in piece}
+                for piece in result.get("pieces", [])
+            ],
+            "recipes": result.get("recipes", []),
+            "source_assembly_sha256": result.get("source_assembly_sha256"),
+            "geometry_note": result.get("geometry_note"),
+        }
+    if only == "placement-rules":
+        return {
+            "schema_version": result.get("schema_version", 1),
+            "game_id": result.get("game_id"),
+            "cell_size": result.get("cell_size"),
+            "pieces": [
+                {
+                    "tech": piece.get("tech"),
+                    **{
+                        k: v
+                        for k, v in piece.items()
+                        if k not in _CATALOGUE_PIECE_FIELDS
+                    },
+                }
+                for piece in result.get("pieces", [])
+            ],
+            "rules": result.get("rules", {}),
+            "source_assembly_sha256": result.get("source_assembly_sha256"),
+        }
+    return result
+
+
 def _extract(args):
     game = args.game
     work = args.work
     output = args.output
+    only = getattr(args, "only", None)
+    if only not in (None, *BASE_PLANNER_PARTS):
+        raise ValueError("Unknown base-planner split: " + str(only))
+    # Split modes always assemble geometry: catalogue bounds/mesh
+    # references and placement physics are derived from it, so
+    # --catalog-only (degraded bounds/meshes) is combined-only.
+    catalog_only = bool(getattr(args, "catalog_only", False)) and only is None
+    # Catalogue/rules assembly writes model files only into work,
+    # never into the published output; combined/models publish
+    # base-planner-models under output as before.
+    model_output = (
+        output if only in (None, "builder-models") else work / "split-model-output"
+    )
     ensure_dir(work, parents=True, exist_ok=True)
     ensure_dir(output, parents=True, exist_ok=True)
     evidence = work / "evidence"
@@ -1395,7 +1469,7 @@ def _extract(args):
     hierarchy = {}
     physics = transform_physics = merge_physics = None
     cache = None
-    if not args.catalog_only:
+    if not catalog_only:
         paths = {
             key: "Base/GeneratorPieces/" + generators[key] + ".prefab"
             for key in templates
@@ -1435,14 +1509,16 @@ def _extract(args):
             for records in constructors.values()
             for record in records
         }
+        shared = shared_model_cache(getattr(args, "model_cache", None))
         cache = BundleCache(
-            work / "bundle-cache",
+            shared / "bundles" if shared else work / "bundle-cache",
             bundle_dir(game),
             args.assetstudio,
             args.dotnet,
             game / "Managed",
             args.schema_probe,
             extra_dump_types=COLLIDER_TYPES,
+            canonical=shared is not None,
         )
         # Reactor module bundles join the main cache instead of a second
         # cache root re-exporting overlapping bundles with its own
@@ -1454,7 +1530,9 @@ def _extract(args):
                 for values in [
                     *names.values(),
                     *construction_names.values(),
-                    *module_names.values(),
+                    # Reactor module components feed placement
+                    # power rules only; models mode skips them.
+                    *([] if only == "builder-models" else module_names.values()),
                 ]
                 for name in values
             ],
@@ -1462,13 +1540,15 @@ def _extract(args):
         )
         module_cache = cache
     else:
+        shared = shared_model_cache(getattr(args, "model_cache", None))
         module_cache = BundleCache(
-            work / "power-module-cache",
+            shared / "bundles" if shared else work / "power-module-cache",
             bundle_dir(game),
             args.assetstudio,
             args.dotnet,
             game / "Managed",
             args.schema_probe,
+            canonical=shared is not None,
         )
         _prepare_bundles(
             module_cache,
@@ -1611,9 +1691,11 @@ def _extract(args):
                 }
         return components
 
-    early_jobs = [("model", key, path) for key, path in paths.items()] + [
-        ("module", tech, path) for tech, path in module_paths.items()
-    ]
+    early_jobs = [("model", key, path) for key, path in paths.items()] + (
+        []
+        if only == "builder-models"
+        else [("module", tech, path) for tech, path in module_paths.items()]
+    )
     prefabs = {}
     job_counts = {"model": 0, "prefab": 0}
 
@@ -1746,7 +1828,7 @@ def _extract(args):
         icon_index = json.loads(
             (existing / "crafting-icons.json").read_text(encoding="utf-8-sig")
         )
-    icons = output / "base-planner-models/icons"
+    icons = model_output / "base-planner-models/icons"
     ensure_dir(icons, parents=True, exist_ok=True)
     if not icon_index:
         recipes_file = work / "builder-recipes.json"
@@ -1777,11 +1859,11 @@ def _extract(args):
                 work / "icon-work",
             ]
         )
-        icon_index = {
-            i["tech_type"]: i["icon"]
-            for i in json.loads(recipes_file.read_text(encoding="utf-8-sig"))
-            if i.get("icon")
-        }
+        # Recipes are immutable input; icon links live in the
+        # icons tool's owned index.
+        icon_index = json.loads(
+            (work / "icons/crafting-icons.json").read_text(encoding="utf-8-sig")
+        )
         icon_root = work / "icons"
     else:
         icon_root = existing
@@ -1948,7 +2030,7 @@ def _extract(args):
                     90 if cell == "Connector" else 0,
                 )
             )
-        elif not args.catalog_only:
+        elif not catalog_only:
             path = doc.get("model")
             source = (
                 Path(doc["model_file"])
@@ -2148,7 +2230,7 @@ def _extract(args):
                 if "RoomWaterParkSide" in model_paths
                 else []
             )
-        if cell and not args.catalog_only:
+        if cell and not catalog_only:
             cell_entry = merge_physics(
                 [
                     transform_physics(
@@ -2166,7 +2248,7 @@ def _extract(args):
                     for i, part in enumerate(geometry)
                     if cover_metadata.get(i, {}).get("role") != "exterior_support"
                 ],
-                output / relative,
+                model_output / relative,
             )
             if geometry
             else None
@@ -2190,7 +2272,7 @@ def _extract(args):
             # ceiling and floor pieces so fitting windows/doors never leaves a
             # closed white panel behind them in the planner.
             body_mesh = "base-planner-models/" + tech + "-body.bin"
-            if not combine(geometry[:1], output / body_mesh):
+            if not combine(geometry[:1], model_output / body_mesh):
                 body_mesh = ""
             for part_index, (file, position, yaw) in enumerate(geometry[1:], 1):
                 role = (
@@ -2211,7 +2293,7 @@ def _extract(args):
                 part_path = (
                     "base-planner-models/" + tech + "-part-" + str(part_index) + ".bin"
                 )
-                if file and combine([(file, position, yaw)], output / part_path):
+                if file and combine([(file, position, yaw)], model_output / part_path):
                     part = dict(
                         mesh=part_path,
                         role=role,
@@ -2238,7 +2320,7 @@ def _extract(args):
                                 + str(part_index)
                                 + ".bin"
                             )
-                            if combine([(opened, position, yaw)], output / opened_path):
+                            if combine([(opened, position, yaw)], model_output / opened_path):
                                 part["opened_mesh"] = opened_path
 
                     if role == "wall" and cell != "Corridor":
@@ -2262,7 +2344,7 @@ def _extract(args):
                             )
                             if combine(
                                 [(model_paths[key], position, yaw)],
-                                output / connection_path,
+                                model_output / connection_path,
                             ):
                                 part["connection_mesh"] = connection_path
                     mesh_parts.append(part)
@@ -2270,7 +2352,7 @@ def _extract(args):
             support = model_paths.get(corridor_defs[tech]["support"])
             if support:
                 part_path = "base-planner-models/" + tech + "-foundation-support.bin"
-                if combine([(support, center, 0)], output / part_path):
+                if combine([(support, center, 0)], model_output / part_path):
                     for part in mesh_parts:
                         if part["role"] == "exterior_support":
                             part["foundation_mesh"] = part_path
@@ -2281,12 +2363,12 @@ def _extract(args):
             support = model_paths.get(cell + "AdjustableSupport")
             if support:
                 part_path = "base-planner-models/" + tech + "-support.bin"
-                if combine([(support, center, 0)], output / part_path):
+                if combine([(support, center, 0)], model_output / part_path):
                     mesh_parts.append(dict(mesh=part_path, role="exterior_support"))
             foundation = model_paths.get(cell + "ExteriorFoundationBottom")
             if foundation:
                 part_path = "base-planner-models/" + tech + "-foundation-bottom.bin"
-                if combine([(foundation, center, 0)], output / part_path):
+                if combine([(foundation, center, 0)], model_output / part_path):
                     for part in mesh_parts:
                         if part["role"] == "exterior_floor":
                             part["foundation_mesh"] = part_path
@@ -2300,7 +2382,7 @@ def _extract(args):
             # while the planner's boundary-facing anchors use North=0.
             variant_yaw = 90 if owner == "Observatory" else 0
             if combine(
-                [(model_paths[key], position, variant_yaw)], output / variant_path
+                [(model_paths[key], position, variant_yaw)], model_output / variant_path
             ):
                 mesh_variants[owner] = variant_path
         if tech == "BaseWaterPark":
@@ -2328,18 +2410,18 @@ def _extract(args):
                         for yaw in (0, 90, 180, 270)
                     ]
                 variant_path = "base-planner-models/" + tech + "-" + owner + ".bin"
-                if combine(parts, output / variant_path):
+                if combine(parts, model_output / variant_path):
                     mesh_variants[owner] = variant_path
         if tech == "BaseLadder":
             for owner, parts in ladder_mesh_parts(model_paths, size).items():
                 variant_path = "base-planner-models/" + tech + "-" + owner + ".bin"
-                if combine(parts, output / variant_path):
+                if combine(parts, model_output / variant_path):
                     mesh_variants[owner] = variant_path
         partition_meshes = {}
         if tech in ("BasePartition", "BasePartitionDoor"):
             for key in sorted(k for k in model_paths if k.startswith("Partition")):
                 part_path = "base-planner-models/partition-" + key + ".bin"
-                if combine([(model_paths[key], [0, 0, 0], 0)], output / part_path):
+                if combine([(model_paths[key], [0, 0, 0], 0)], model_output / part_path):
                     partition_meshes[key] = part_path
         opening_meshes = {}
         if cell == "Observatory":
@@ -2350,13 +2432,13 @@ def _extract(args):
                 if key not in model_paths:
                     continue
                 part_path = "base-planner-models/" + tech + "-" + role + ".bin"
-                if combine([(model_paths[key], [0, 0, 0], 0)], output / part_path):
+                if combine([(model_paths[key], [0, 0, 0], 0)], model_output / part_path):
                     opening_meshes[role] = part_path
         icon = icon_index.get(tech)
         icon_path = ""
         if icon and (icon_root / icon).is_file():
             icon_path = "base-planner-models/icons/" + tech + ".png"
-            shutil.copy2(icon_root / icon, output / icon_path)
+            shutil.copy2(icon_root / icon, model_output / icon_path)
         allowed = []
         if occupancy == "center":
             allowed = ["Room", "LargeRoom"]
@@ -2506,7 +2588,7 @@ def _extract(args):
             texture_error.append(error)
 
     texture_thread = None
-    if not args.catalog_only:
+    if not catalog_only and only in (None, "builder-models"):
         status("Preparing base model textures", 0.82)
         texture_thread = threading.Thread(target=textures, daemon=True)
         texture_thread.start()
@@ -2515,7 +2597,16 @@ def _extract(args):
     # publishing a catalog whose placement/power totals are silently
     # empty. The texture thread is still joined before raising.
     try:
-        rules = apply_rules(pieces, base, prefabs, evidence, args, built_components)
+        # Models mode publishes geometry/textures/icons only;
+        # placement/integrity/power rules are not resolved there.
+        # Catalogue mode still applies rules because apply_rules
+        # also normalises catalogue fields (partition kind/
+        # occupancy/allowed_on, face/cell names).
+        rules = (
+            {}
+            if only == "builder-models"
+            else apply_rules(pieces, base, prefabs, evidence, args, built_components)
+        )
     finally:
         if texture_thread is not None:
             texture_thread.join()
@@ -2532,9 +2623,17 @@ def _extract(args):
         geometry_note="Static default cell assemblies; dynamic doors/openings follow planner placement state separately.",
     )
     status("Writing base catalog, connections and model references", 0.97)
-    (output / "base-planner.json").write_text(
-        json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    document = split_document(result, only)
+    filename = {
+        None: "base-planner.json",
+        "builder-catalogue": "builder-catalogue.json",
+        "placement-rules": "placement-rules.json",
+    }.get(only)
+    if filename is not None:
+        (output / filename).write_text(
+            json.dumps(document, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
     print(
         json.dumps(
             dict(
@@ -2545,7 +2644,7 @@ def _extract(args):
         ),
         flush=True,
     )
-    return result
+    return document
 
 
 def extract(args):
@@ -2560,7 +2659,9 @@ def main():
     p.add_argument("--data", type=Path)
     p.add_argument("--events", type=Path)
     p.add_argument("--dotnet", default="dotnet")
+    p.add_argument("--model-cache", type=Path)
     p.add_argument("--catalog-only", action="store_true")
+    p.add_argument("--only", choices=BASE_PLANNER_PARTS)
     p.add_argument("--wait-file", type=Path)
     extract(p.parse_args())
 

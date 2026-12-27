@@ -69,6 +69,69 @@ class BundleTests(unittest.TestCase):
             cache.prepare(["a.bundle"], {"123"})
             self.assertEqual(len(calls), 1)
 
+    def test_canonical_groups_ignore_consumer_subset_and_order(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            bundles = root / "bundles"
+            bundles.mkdir()
+            for i in range(30):
+                (bundles / f"b{i:02d}.bundle").write_bytes(b"x")
+            cache = BundleCache(
+                root / "cache", bundles, root / "tool", "dotnet", root, None,
+                canonical=True,
+            )
+            first = cache.groups_for(["b29.bundle"])
+            second = cache.groups_for(["b29.bundle", "b28.bundle"])
+            self.assertEqual(
+                [[p.name for p in g] for g in first],
+                [[p.name for p in g] for g in second],
+            )
+            self.assertIn("b24.bundle", [p.name for p in first[0]])
+
+    def test_concurrent_canonical_prepare_exports_once(self):
+        import threading
+
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            bundles = root / "bundles"
+            bundles.mkdir()
+            (bundles / "a.bundle").write_bytes(b"a")
+            calls = []
+            lock = threading.Lock()
+
+            def make():
+                cache = TextureCache(
+                    root / "model-cache/textures", bundles, root / "tool",
+                    "dotnet", root, canonical=True,
+                )
+
+                def export(group, destination, options, log):
+                    with lock:
+                        calls.append(options)
+                    p = destination / "CAB-a"
+                    p.mkdir(parents=True, exist_ok=True)
+                    (p / "123.png").write_bytes(b"png")
+
+                cache.cache.run = export
+                return cache
+
+            threads = [
+                threading.Thread(
+                    target=lambda: make().prepare(["a.bundle"], {"123"})
+                )
+                for _ in range(2)
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=10)
+            self.assertEqual(len(calls), 1)
+            # Marker without PNG re-exports.
+            for png in (root / "model-cache").rglob("123.png"):
+                png.unlink()
+            make().prepare(["a.bundle"], {"123"})
+            self.assertEqual(len(calls), 2)
+
     def test_texture_pathid_collision_requires_source_identity(self):
         cache = TextureCache(
             Path("/tmp/cache"), Path("/tmp"), Path("/tmp/tool"), "dotnet", Path("/tmp")

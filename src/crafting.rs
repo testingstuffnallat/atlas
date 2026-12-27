@@ -229,7 +229,12 @@ impl Crafting {
             })
             .and_then(|s| Catalog::parse(&s))
         {
-            Ok(catalog) => {
+            Ok(mut catalog) => {
+                if let Ok(index) =
+                    std::fs::read_to_string(self.data_dir.join("crafting-icons.json"))
+                {
+                    catalog.apply_icon_index(&index);
+                }
                 let evidence = crate::reachability::Evidence::load(&self.data_dir);
                 self.browse = cache::BrowseIndex::new(&catalog, &evidence);
                 self.catalog = catalog;

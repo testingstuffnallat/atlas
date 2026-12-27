@@ -366,7 +366,7 @@ fn overlays_payload(
     });
     let lifepod = capabilities.lifepod_start
         && get("lifepod-start-mask.bin").is_some_and(|mask| mask.len() == 512 * 512);
-    let scanner = json("planning.json").and_then(|value| {
+    let scanner = json("scanner-rules.json").and_then(|value| {
         let scanner = &value["scanner"];
         let triple = |key: &str| {
             scanner[key].as_array().is_some_and(|items| {
@@ -769,6 +769,14 @@ impl Data {
         }
         let core_meta: Metadata = serde_json::from_str(asset_text("metadata.json")?)
             .map_err(|e| format!("Imported metadata is unreadable: {e}"))?;
+        // Same v2 gate as the desktop: legacy data is never
+        // served, it reimports in Basic Setup.
+        let game = core_meta.game()?;
+        if crate::import_registry::dataset_gate(&crate::storage::data_dir_for(game), game)
+            != crate::import_registry::DatasetGate::Ready
+        {
+            return Err("Imported data needs reimport in Basic Setup".into());
+        }
         // Serve the selected map profile when one is chosen: its
         // metadata, biome and depth rasters belong together.
         // Catalogue, objects and slots stay core.
@@ -3241,8 +3249,9 @@ mod tests {
             ("mvb-placement.json", br#"{"width":2,"height":2,"world_size":4096,"origin_xz":[-2048,-2048],"mask_orientation":"row0-maxZ"}"#.to_vec()),
             ("mvb-placement-mask.bin", vec![1, 0, 1, 1]),
             ("lifepod-start-mask.bin", vec![1; 512 * 512]),
-            ("planning.json", br#"{"scanner":{"range":[500,100,10],"interval":[10,30,1],"upgrade_slots":4},"temperature":{"biomes":{}}}"#.to_vec()),
-            ("world-features.json", br#"{"arches":[],"brine_pools":[]}"#.to_vec()),
+            ("scanner-rules.json", br#"{"schema_version":1,"scanner":{"range":[500,100,10],"interval":[10,30,1],"upgrade_slots":4}}"#.to_vec()),
+            ("alien-arch-links.json", br#"{"schema_version":1,"arches":[]}"#.to_vec()),
+            ("brine-pools.json", br#"{"schema_version":1,"brine_pools":[]}"#.to_vec()),
         ]);
         let payload = overlays_payload(&meta, &[0; 16], |name| files.get(name).cloned());
         assert_eq!(payload["world_edge_label"], "Outline Crater");

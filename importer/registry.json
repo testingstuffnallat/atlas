@@ -1,0 +1,1786 @@
+{
+  "format_version": 2,
+  "intermediates": [
+    {
+      "id": "schema-evidence",
+      "label": "Schema evidence",
+      "script": "prepare_schema_evidence",
+      "inputs": []
+    },
+    {
+      "id": "asset-exports",
+      "label": "Asset exports",
+      "script": "prepare_asset_exports",
+      "inputs": []
+    },
+    {
+      "id": "main-scene-dump",
+      "label": "Main scene dump",
+      "script": "prepare_main_scene_dump",
+      "inputs": [
+        "asset-exports"
+      ]
+    },
+    {
+      "id": "techdata",
+      "label": "TechData",
+      "script": "prepare_techdata",
+      "inputs": [
+        "asset-exports"
+      ]
+    },
+    {
+      "id": "prefab-dumps",
+      "label": "Prefab dumps",
+      "script": "prepare_prefab_dumps",
+      "inputs": [
+        "asset-exports",
+        "schema-evidence",
+        "world-decode"
+      ]
+    },
+    {
+      "id": "world-decode",
+      "label": "World decode",
+      "script": "decode_world",
+      "inputs": [
+        "asset-exports",
+        "schema-evidence",
+        "techdata"
+      ]
+    },
+    {
+      "id": "terrain-stream",
+      "label": "Terrain stream",
+      "script": "prepare_terrain_stream",
+      "inputs": [
+        "world-decode"
+      ]
+    },
+    {
+      "id": "pda-entries",
+      "label": "PDA entries",
+      "script": "prepare_pda_entries",
+      "inputs": [
+        "main-scene-dump"
+      ]
+    },
+    {
+      "id": "pda-textures",
+      "label": "PDA textures",
+      "script": "prepare_pda_textures",
+      "inputs": [
+        "asset-exports",
+        "pda-entries"
+      ]
+    },
+    {
+      "id": "prefab-data",
+      "label": "Prefab data",
+      "script": "extract_prefab_data",
+      "inputs": [
+        "prefab-dumps",
+        "schema-evidence",
+        "techdata"
+      ]
+    },
+    {
+      "id": "planning-context",
+      "label": "Planning context",
+      "script": "prepare_planning_context",
+      "inputs": [
+        "main-scene-dump",
+        "schema-evidence",
+        "techdata"
+      ]
+    },
+    {
+      "id": "details-context",
+      "label": "Encyclopedia details context",
+      "script": "prepare_details_context",
+      "inputs": [
+        "prefab-data",
+        "pda-entries",
+        "schema-evidence",
+        "world-decode",
+        "techdata"
+      ]
+    },
+    {
+      "id": "world-feature-census",
+      "label": "World feature census",
+      "script": "prepare_world_feature_census",
+      "inputs": [
+        "prefab-dumps",
+        "world-decode"
+      ]
+    },
+    {
+      "id": "builder-census",
+      "label": "Builder census",
+      "script": "prepare_builder_census",
+      "inputs": [
+        "asset-exports",
+        "schema-evidence",
+        "prefab-data"
+      ]
+    },
+    {
+      "id": "model-cache",
+      "label": "Model cache",
+      "script": "prepare_model_cache",
+      "inputs": [
+        "asset-exports"
+      ]
+    }
+  ],
+  "scripts": [
+    {
+      "id": "prepare_schema_evidence",
+      "path": "importer/scripts/prepare_schema_evidence.py",
+      "purpose": "Schema evidence",
+      "kind": "intermediate",
+      "intermediate": "schema-evidence",
+      "inputs": [],
+      "resource": "assetstudio",
+      "estimate": null
+    },
+    {
+      "id": "prepare_asset_exports",
+      "path": "importer/scripts/prepare_asset_exports.py",
+      "purpose": "Asset exports",
+      "kind": "intermediate",
+      "intermediate": "asset-exports",
+      "inputs": [],
+      "resource": "assetstudio",
+      "estimate": null
+    },
+    {
+      "id": "prepare_main_scene_dump",
+      "path": "importer/scripts/prepare_main_scene_dump.py",
+      "purpose": "Main scene dump",
+      "kind": "intermediate",
+      "intermediate": "main-scene-dump",
+      "inputs": [
+        "asset-exports"
+      ],
+      "resource": "assetstudio",
+      "estimate": null
+    },
+    {
+      "id": "prepare_techdata",
+      "path": "importer/scripts/prepare_techdata.py",
+      "purpose": "TechData",
+      "kind": "intermediate",
+      "intermediate": "techdata",
+      "inputs": [
+        "asset-exports"
+      ],
+      "resource": "assetstudio",
+      "estimate": null
+    },
+    {
+      "id": "prepare_prefab_dumps",
+      "path": "importer/scripts/prepare_prefab_dumps.py",
+      "purpose": "Prefab dumps",
+      "kind": "intermediate",
+      "intermediate": "prefab-dumps",
+      "inputs": [
+        "asset-exports",
+        "schema-evidence",
+        "world-decode"
+      ],
+      "resource": "assetstudio",
+      "estimate": null
+    },
+    {
+      "id": "decode_world",
+      "path": "importer/scripts/decode_world.py",
+      "purpose": "World decode",
+      "kind": "intermediate",
+      "intermediate": "world-decode",
+      "inputs": [
+        "asset-exports",
+        "schema-evidence",
+        "techdata"
+      ],
+      "resource": "cpu",
+      "estimate": null
+    },
+    {
+      "id": "prepare_terrain_stream",
+      "path": "importer/scripts/prepare_terrain_stream.py",
+      "purpose": "Terrain stream",
+      "kind": "intermediate",
+      "intermediate": "terrain-stream",
+      "inputs": [
+        "world-decode"
+      ],
+      "resource": "terrain",
+      "estimate": null
+    },
+    {
+      "id": "prepare_pda_entries",
+      "path": "importer/scripts/prepare_pda_entries.py",
+      "purpose": "PDA entries",
+      "kind": "intermediate",
+      "intermediate": "pda-entries",
+      "inputs": [
+        "main-scene-dump"
+      ],
+      "resource": "assetstudio",
+      "estimate": null
+    },
+    {
+      "id": "prepare_pda_textures",
+      "path": "importer/scripts/prepare_pda_textures.py",
+      "purpose": "PDA textures",
+      "kind": "intermediate",
+      "intermediate": "pda-textures",
+      "inputs": [
+        "asset-exports",
+        "pda-entries"
+      ],
+      "resource": "assetstudio",
+      "estimate": null
+    },
+    {
+      "id": "extract_prefab_data",
+      "path": "importer/scripts/extract_prefab_data.py",
+      "purpose": "Prefab data",
+      "kind": "intermediate",
+      "intermediate": "prefab-data",
+      "inputs": [
+        "prefab-dumps",
+        "schema-evidence",
+        "techdata"
+      ],
+      "resource": "cpu",
+      "estimate": null
+    },
+    {
+      "id": "prepare_planning_context",
+      "path": "importer/scripts/prepare_planning_context.py",
+      "purpose": "Planning context",
+      "kind": "intermediate",
+      "intermediate": "planning-context",
+      "inputs": [
+        "main-scene-dump",
+        "schema-evidence",
+        "techdata"
+      ],
+      "resource": "cpu",
+      "estimate": null
+    },
+    {
+      "id": "prepare_details_context",
+      "path": "importer/scripts/prepare_details_context.py",
+      "purpose": "Encyclopedia details context",
+      "kind": "intermediate",
+      "intermediate": "details-context",
+      "inputs": [
+        "prefab-data",
+        "pda-entries",
+        "schema-evidence",
+        "world-decode"
+      ],
+      "resource": "cpu",
+      "estimate": null
+    },
+    {
+      "id": "prepare_world_feature_census",
+      "path": "importer/scripts/prepare_world_feature_census.py",
+      "purpose": "World feature census",
+      "kind": "intermediate",
+      "intermediate": "world-feature-census",
+      "inputs": [
+        "prefab-dumps",
+        "world-decode"
+      ],
+      "resource": "cpu",
+      "estimate": null
+    },
+    {
+      "id": "prepare_builder_census",
+      "path": "importer/scripts/prepare_builder_census.py",
+      "purpose": "Builder census",
+      "kind": "intermediate",
+      "intermediate": "builder-census",
+      "inputs": [
+        "asset-exports",
+        "schema-evidence",
+        "prefab-data"
+      ],
+      "resource": "assetstudio",
+      "estimate": null
+    },
+    {
+      "id": "prepare_model_cache",
+      "path": "importer/scripts/prepare_model_cache.py",
+      "purpose": "Model cache",
+      "kind": "intermediate",
+      "intermediate": "model-cache",
+      "inputs": [
+        "asset-exports"
+      ],
+      "resource": "assetstudio",
+      "estimate": null
+    },
+    {
+      "id": "assemble_map_objects",
+      "path": "importer/scripts/assemble_map_objects.py",
+      "purpose": "Objects and Biomes",
+      "kind": "section",
+      "section": "world",
+      "inputs": [
+        "world-decode",
+        "prefab-dumps"
+      ],
+      "resource": "cpu",
+      "estimate": null
+    },
+    {
+      "id": "extract_item_data",
+      "path": "importer/scripts/extract_item_data.py",
+      "purpose": "Item Properties and Filters",
+      "kind": "section",
+      "section": "item-data",
+      "inputs": [
+        "world-decode",
+        "prefab-dumps",
+        "schema-evidence",
+        "prefab-data"
+      ],
+      "resource": "cpu",
+      "estimate": null
+    },
+    {
+      "id": "extract_sites",
+      "path": "importer/scripts/extract_sites.py",
+      "purpose": "PDA, Databox, Tablet and Other Sites",
+      "kind": "section",
+      "section": "sites",
+      "inputs": [
+        "world-decode",
+        "prefab-dumps",
+        "main-scene-dump"
+      ],
+      "resource": "cpu",
+      "estimate": null
+    },
+    {
+      "id": "extract_lifepod_mask",
+      "path": "importer/scripts/extract_lifepod_mask.py",
+      "purpose": "Lifepod Spawn Area",
+      "kind": "section",
+      "section": "lifepod",
+      "inputs": [
+        "asset-exports"
+      ],
+      "resource": "cpu",
+      "estimate": null
+    },
+    {
+      "id": "extract_aurora_shape",
+      "path": "importer/scripts/extract_aurora_shape.py",
+      "purpose": "Aurora Shape",
+      "kind": "section",
+      "section": "aurora-shape",
+      "inputs": [
+        "asset-exports",
+        "world-decode"
+      ],
+      "resource": "cpu",
+      "estimate": null
+    },
+    {
+      "id": "extract_aurora_hazards",
+      "path": "importer/scripts/extract_aurora_hazards.py",
+      "purpose": "Aurora Hazards",
+      "kind": "section",
+      "section": "aurora-hazards",
+      "inputs": [
+        "asset-exports",
+        "world-decode",
+        "schema-evidence"
+      ],
+      "resource": "cpu",
+      "estimate": null
+    },
+    {
+      "id": "extract_sea_treader_paths",
+      "path": "importer/scripts/extract_sea_treader_paths.py",
+      "purpose": "Sea Treader Paths",
+      "kind": "section",
+      "section": "sea-treader",
+      "inputs": [
+        "asset-exports",
+        "schema-evidence"
+      ],
+      "resource": "cpu",
+      "estimate": null
+    },
+    {
+      "id": "extract_vehicle_bay",
+      "path": "importer/scripts/extract_vehicle_bay.py",
+      "purpose": "Vehicle Bay Placement",
+      "kind": "section",
+      "section": "vehicle-bay",
+      "inputs": [
+        "asset-exports",
+        "schema-evidence"
+      ],
+      "resource": "cpu",
+      "estimate": null
+    },
+    {
+      "id": "extract_recipes",
+      "path": "importer/scripts/extract_recipes.py",
+      "purpose": "Recipes",
+      "kind": "section",
+      "section": "recipes",
+      "inputs": [
+        "techdata",
+        "schema-evidence"
+      ],
+      "resource": "cpu",
+      "estimate": null
+    },
+    {
+      "id": "extract_icons",
+      "path": "importer/scripts/extract_icons.py",
+      "purpose": "Item Icons",
+      "kind": "section",
+      "section": "icons",
+      "inputs": [
+        "asset-exports"
+      ],
+      "resource": "assetstudio",
+      "estimate": null
+    },
+    {
+      "id": "extract_builder_catalogue",
+      "path": "importer/scripts/extract_builder_catalogue.py",
+      "purpose": "Builder Catalogue",
+      "kind": "section",
+      "section": "builder-catalogue",
+      "inputs": [
+        "builder-census",
+        "prefab-data",
+        "model-cache"
+      ],
+      "resource": "cpu",
+      "estimate": null
+    },
+    {
+      "id": "extract_placement_rules",
+      "path": "importer/scripts/extract_placement_rules.py",
+      "purpose": "Placement Rules",
+      "kind": "section",
+      "section": "placement-rules",
+      "inputs": [
+        "builder-census",
+        "prefab-data",
+        "schema-evidence",
+        "model-cache"
+      ],
+      "resource": "cpu",
+      "estimate": null
+    },
+    {
+      "id": "extract_builder_models",
+      "path": "importer/scripts/extract_builder_models.py",
+      "purpose": "Models",
+      "kind": "section",
+      "section": "builder-models",
+      "inputs": [
+        "builder-census",
+        "model-cache"
+      ],
+      "resource": "assetstudio",
+      "estimate": null
+    },
+    {
+      "id": "extract_blueprint_rules",
+      "path": "importer/scripts/extract_blueprint_rules.py",
+      "purpose": "Blueprint Rules",
+      "kind": "section",
+      "section": "blueprint-rules",
+      "inputs": [
+        "planning-context"
+      ],
+      "resource": "cpu",
+      "estimate": null
+    },
+    {
+      "id": "extract_scanner_rules",
+      "path": "importer/scripts/extract_scanner_rules.py",
+      "purpose": "Scanner Rules",
+      "kind": "section",
+      "section": "scanner-rules",
+      "inputs": [
+        "planning-context"
+      ],
+      "resource": "cpu",
+      "estimate": null
+    },
+    {
+      "id": "extract_temperature_rules",
+      "path": "importer/scripts/extract_temperature_rules.py",
+      "purpose": "Temperature Rules",
+      "kind": "section",
+      "section": "temperature-rules",
+      "inputs": [
+        "planning-context"
+      ],
+      "resource": "cpu",
+      "estimate": null
+    },
+    {
+      "id": "extract_fuel_power_rules",
+      "path": "importer/scripts/extract_fuel_power_rules.py",
+      "purpose": "Fuel and Power Rules",
+      "kind": "section",
+      "section": "fuel-power-rules",
+      "inputs": [
+        "planning-context",
+        "prefab-data"
+      ],
+      "resource": "cpu",
+      "estimate": null
+    },
+    {
+      "id": "extract_commands",
+      "path": "importer/scripts/extract_commands.py",
+      "purpose": "Command Rules",
+      "kind": "section",
+      "section": "command-rules",
+      "inputs": [
+        "schema-evidence",
+        "planning-context"
+      ],
+      "resource": "cpu",
+      "estimate": null
+    },
+    {
+      "id": "extract_food_rules",
+      "path": "importer/scripts/extract_food_rules.py",
+      "purpose": "Food Rules",
+      "kind": "section",
+      "section": "food-rules",
+      "inputs": [
+        "prefab-data",
+        "schema-evidence",
+        "techdata"
+      ],
+      "resource": "cpu",
+      "estimate": null
+    },
+    {
+      "id": "extract_garden_rules",
+      "path": "importer/scripts/extract_garden_rules.py",
+      "purpose": "Garden Rules",
+      "kind": "section",
+      "section": "garden-rules",
+      "inputs": [
+        "prefab-data",
+        "schema-evidence",
+        "techdata"
+      ],
+      "resource": "cpu",
+      "estimate": null
+    },
+    {
+      "id": "extract_renewable_rules",
+      "path": "importer/scripts/extract_renewable_rules.py",
+      "purpose": "Resource Renewal Rules",
+      "kind": "section",
+      "section": "renewable-rules",
+      "inputs": [
+        "prefab-data",
+        "schema-evidence",
+        "techdata"
+      ],
+      "resource": "cpu",
+      "estimate": null
+    },
+    {
+      "id": "extract_encyclopedia_entries",
+      "path": "importer/scripts/extract_encyclopedia_entries.py",
+      "purpose": "Entries",
+      "kind": "section",
+      "section": "encyclopedia-entries",
+      "inputs": [
+        "pda-entries"
+      ],
+      "resource": "cpu",
+      "estimate": null
+    },
+    {
+      "id": "extract_encyclopedia_images",
+      "path": "importer/scripts/extract_encyclopedia_images.py",
+      "purpose": "Images",
+      "kind": "section",
+      "section": "encyclopedia-images",
+      "inputs": [
+        "pda-entries",
+        "pda-textures"
+      ],
+      "resource": "assetstudio",
+      "estimate": null
+    },
+    {
+      "id": "extract_statistics",
+      "path": "importer/scripts/extract_statistics.py",
+      "purpose": "Statistics",
+      "kind": "section",
+      "section": "encyclopedia-statistics",
+      "inputs": [
+        "details-context",
+        "prefab-data"
+      ],
+      "resource": "cpu",
+      "estimate": null
+    },
+    {
+      "id": "extract_acquisition",
+      "path": "importer/scripts/extract_acquisition.py",
+      "purpose": "Acquisition",
+      "kind": "section",
+      "section": "encyclopedia-acquisition",
+      "inputs": [
+        "details-context"
+      ],
+      "resource": "cpu",
+      "estimate": null
+    },
+    {
+      "id": "extract_game_reference",
+      "path": "importer/scripts/extract_game_reference.py",
+      "purpose": "Game Reference",
+      "kind": "section",
+      "section": "encyclopedia-game-reference",
+      "inputs": [
+        "details-context",
+        "schema-evidence"
+      ],
+      "resource": "cpu",
+      "estimate": null
+    },
+    {
+      "id": "extract_events",
+      "path": "importer/scripts/extract_events.py",
+      "purpose": "Event and Radio Entries",
+      "kind": "section",
+      "section": "event-entries",
+      "inputs": [
+        "main-scene-dump",
+        "schema-evidence"
+      ],
+      "resource": "cpu",
+      "estimate": null
+    },
+    {
+      "id": "extract_event_audio",
+      "path": "importer/scripts/extract_event_audio.py",
+      "purpose": "Event Audio and Music",
+      "kind": "section",
+      "section": "audio",
+      "inputs": [
+        "asset-exports"
+      ],
+      "resource": "assetstudio",
+      "estimate": {
+        "bytes": 949170995,
+        "seconds": 60,
+        "basis": "measured"
+      }
+    },
+    {
+      "id": "extract_alien_arch_links",
+      "path": "importer/scripts/extract_alien_arch_links.py",
+      "purpose": "Alien Arch Links",
+      "kind": "section",
+      "section": "alien-arch-links",
+      "inputs": [
+        "world-feature-census",
+        "world-decode"
+      ],
+      "resource": "cpu",
+      "estimate": null
+    },
+    {
+      "id": "extract_brine_pools",
+      "path": "importer/scripts/extract_brine_pools.py",
+      "purpose": "Brine Pools",
+      "kind": "section",
+      "section": "brine-pools",
+      "inputs": [
+        "world-feature-census",
+        "world-decode"
+      ],
+      "resource": "cpu",
+      "estimate": null
+    },
+    {
+      "id": "extract_aurora_models",
+      "path": "importer/scripts/extract_aurora_models.py",
+      "purpose": "Aurora Models and Textures",
+      "kind": "section",
+      "section": "aurora-models",
+      "inputs": [
+        "model-cache",
+        "world-decode"
+      ],
+      "resource": "assetstudio",
+      "estimate": {
+        "bytes": 67947725,
+        "seconds": 90,
+        "basis": "measured"
+      }
+    },
+    {
+      "id": "extract_base_models",
+      "path": "importer/scripts/extract_base_models.py",
+      "purpose": "Alien and Degasi Base Models",
+      "kind": "section",
+      "section": "base-models",
+      "inputs": [
+        "model-cache",
+        "world-decode"
+      ],
+      "resource": "assetstudio",
+      "estimate": {
+        "bytes": 2136788173,
+        "seconds": 300,
+        "basis": "measured"
+      }
+    },
+    {
+      "id": "extract_object_models",
+      "path": "importer/scripts/extract_object_models.py",
+      "purpose": "Wreck, Lifepod and Static Prop Models",
+      "kind": "section",
+      "section": "object-models",
+      "inputs": [
+        "model-cache",
+        "world-decode"
+      ],
+      "resource": "assetstudio",
+      "estimate": {
+        "bytes": 846200832,
+        "seconds": 420,
+        "basis": "measured"
+      }
+    },
+    {
+      "id": "extract_fragment_models",
+      "path": "importer/scripts/extract_fragment_models.py",
+      "purpose": "Fragment Models and Textures",
+      "kind": "section",
+      "section": "fragment-models",
+      "inputs": [
+        "model-cache",
+        "schema-evidence",
+        "world-decode",
+        "planning-context"
+      ],
+      "resource": "assetstudio",
+      "estimate": {
+        "bytes": 101082726,
+        "seconds": 180,
+        "basis": "measured"
+      }
+    },
+    {
+      "id": "extract_palette",
+      "path": "importer/scripts/extract_palette.py",
+      "purpose": "Texture Palette",
+      "kind": "artifact",
+      "inputs": [
+        "asset-exports",
+        "schema-evidence"
+      ],
+      "resource": "assetstudio",
+      "estimate": null
+    },
+    {
+      "id": "build_grid",
+      "path": "importer/scripts/build_grid.py",
+      "purpose": "Terrain Grid",
+      "kind": "artifact",
+      "inputs": [
+        "terrain-stream",
+        "world-decode"
+      ],
+      "resource": "terrain",
+      "estimate": null
+    },
+    {
+      "id": "build_small_caves",
+      "path": "importer/scripts/build_small_caves.py",
+      "purpose": "Small Caves",
+      "kind": "artifact",
+      "inputs": [
+        "terrain-stream",
+        "world-decode"
+      ],
+      "resource": "terrain",
+      "estimate": null
+    },
+    {
+      "id": "build_mesh",
+      "path": "importer/scripts/build_mesh.py",
+      "purpose": "Terrain Mesh",
+      "kind": "artifact",
+      "inputs": [
+        "terrain-stream"
+      ],
+      "resource": "terrain",
+      "estimate": null
+    },
+    {
+      "id": "sample_mapping",
+      "path": "importer/scripts/sample_mapping.py",
+      "purpose": "Texture Mapping",
+      "kind": "artifact",
+      "inputs": [
+        "world-decode"
+      ],
+      "resource": "cpu",
+      "estimate": null
+    },
+    {
+      "id": "build_mesh_depth",
+      "path": "importer/scripts/build_mesh_depth.py",
+      "purpose": "Mesh Depth",
+      "kind": "artifact",
+      "inputs": [],
+      "resource": "terrain",
+      "estimate": null
+    }
+  ],
+  "sections": [
+    {
+      "key": "world",
+      "group": "Map",
+      "label": "Objects and Biomes",
+      "files": [
+        "metadata.json",
+        "objects.bin",
+        "slots.bin",
+        "biomes.bin",
+        "cave-batches.json",
+        "catalog.json",
+        "placement-ids.json"
+      ],
+      "games": [],
+      "script": "assemble_map_objects",
+      "intermediates": [
+        "world-decode",
+        "prefab-dumps"
+      ],
+      "requires": [
+        "sites",
+        "item-data"
+      ],
+      "unfinished": false,
+      "default": true,
+      "estimate": null
+    },
+    {
+      "key": "item-data",
+      "group": "Map",
+      "label": "Item Properties and Filters",
+      "files": [
+        "tech-info.json",
+        "object-capabilities.json",
+        "entity-identifiers.json"
+      ],
+      "games": [],
+      "script": "extract_item_data",
+      "intermediates": [
+        "world-decode",
+        "prefab-dumps",
+        "schema-evidence",
+        "prefab-data"
+      ],
+      "requires": [],
+      "unfinished": false,
+      "default": true,
+      "estimate": null
+    },
+    {
+      "key": "sites",
+      "group": "Map",
+      "label": "PDA, Databox, Tablet and Other Sites",
+      "files": [
+        "overlay-sites.json"
+      ],
+      "games": [],
+      "script": "extract_sites",
+      "intermediates": [
+        "world-decode",
+        "prefab-dumps",
+        "main-scene-dump"
+      ],
+      "requires": [],
+      "unfinished": false,
+      "default": true,
+      "estimate": null
+    },
+    {
+      "key": "lifepod",
+      "group": "Map",
+      "label": "Lifepod Spawn Area",
+      "files": [
+        "lifepod-start-mask.bin"
+      ],
+      "games": [
+        "subnautica"
+      ],
+      "script": "extract_lifepod_mask",
+      "intermediates": [
+        "asset-exports"
+      ],
+      "requires": [],
+      "unfinished": false,
+      "default": true,
+      "estimate": null
+    },
+    {
+      "key": "aurora-shape",
+      "group": "Map",
+      "label": "Aurora Shape",
+      "files": [
+        "aurora-shape.json"
+      ],
+      "games": [
+        "subnautica"
+      ],
+      "script": "extract_aurora_shape",
+      "intermediates": [
+        "asset-exports",
+        "world-decode"
+      ],
+      "requires": [],
+      "unfinished": false,
+      "default": true,
+      "estimate": null
+    },
+    {
+      "key": "aurora-hazards",
+      "group": "Map",
+      "label": "Aurora Hazards",
+      "files": [
+        "aurora-hazards.json"
+      ],
+      "games": [
+        "subnautica"
+      ],
+      "script": "extract_aurora_hazards",
+      "intermediates": [
+        "asset-exports",
+        "world-decode",
+        "schema-evidence"
+      ],
+      "requires": [],
+      "unfinished": false,
+      "default": true,
+      "estimate": null
+    },
+    {
+      "key": "sea-treader",
+      "group": "Map",
+      "label": "Sea Treader Paths",
+      "files": [
+        "sea-treader-paths.json"
+      ],
+      "games": [
+        "subnautica"
+      ],
+      "script": "extract_sea_treader_paths",
+      "intermediates": [
+        "asset-exports",
+        "schema-evidence"
+      ],
+      "requires": [],
+      "unfinished": false,
+      "default": true,
+      "estimate": null
+    },
+    {
+      "key": "vehicle-bay",
+      "group": "Map",
+      "label": "Vehicle Bay Placement",
+      "files": [
+        "mvb-placement.json",
+        "mvb-placement-mask.bin"
+      ],
+      "games": [
+        "subnautica"
+      ],
+      "script": "extract_vehicle_bay",
+      "intermediates": [
+        "asset-exports",
+        "schema-evidence"
+      ],
+      "requires": [],
+      "unfinished": false,
+      "default": true,
+      "estimate": null
+    },
+    {
+      "key": "recipes",
+      "group": "Crafting",
+      "label": "Recipes",
+      "files": [
+        "recipes.json"
+      ],
+      "games": [],
+      "script": "extract_recipes",
+      "intermediates": [
+        "techdata",
+        "schema-evidence"
+      ],
+      "requires": [],
+      "unfinished": false,
+      "default": true,
+      "estimate": null
+    },
+    {
+      "key": "icons",
+      "group": "Crafting",
+      "label": "Item Icons",
+      "files": [
+        "crafting-icons",
+        "crafting-icons.json"
+      ],
+      "games": [],
+      "script": "extract_icons",
+      "intermediates": [
+        "asset-exports"
+      ],
+      "requires": [
+        "recipes"
+      ],
+      "unfinished": false,
+      "default": true,
+      "estimate": null
+    },
+    {
+      "key": "builder-catalogue",
+      "group": "Base Planning",
+      "label": "Builder Catalogue",
+      "files": [
+        "builder-catalogue.json"
+      ],
+      "games": [],
+      "script": "extract_builder_catalogue",
+      "intermediates": [
+        "builder-census",
+        "prefab-data",
+        "model-cache"
+      ],
+      "requires": [],
+      "unfinished": false,
+      "default": true,
+      "estimate": null
+    },
+    {
+      "key": "placement-rules",
+      "group": "Base Planning",
+      "label": "Placement Rules",
+      "files": [
+        "placement-rules.json"
+      ],
+      "games": [],
+      "script": "extract_placement_rules",
+      "intermediates": [
+        "builder-census",
+        "prefab-data",
+        "schema-evidence",
+        "model-cache"
+      ],
+      "requires": [],
+      "unfinished": false,
+      "default": true,
+      "estimate": null
+    },
+    {
+      "key": "builder-models",
+      "group": "Base Planning",
+      "label": "Models",
+      "files": [
+        "base-planner-models"
+      ],
+      "games": [],
+      "script": "extract_builder_models",
+      "intermediates": [
+        "builder-census",
+        "model-cache"
+      ],
+      "requires": [],
+      "unfinished": false,
+      "default": true,
+      "estimate": null
+    },
+    {
+      "key": "blueprint-rules",
+      "group": "Tools",
+      "label": "Blueprint Rules",
+      "files": [
+        "blueprint-rules.json"
+      ],
+      "games": [],
+      "script": "extract_blueprint_rules",
+      "intermediates": [
+        "planning-context"
+      ],
+      "requires": [],
+      "unfinished": false,
+      "default": true,
+      "estimate": null
+    },
+    {
+      "key": "scanner-rules",
+      "group": "Tools",
+      "label": "Scanner Rules",
+      "files": [
+        "scanner-rules.json"
+      ],
+      "games": [],
+      "script": "extract_scanner_rules",
+      "intermediates": [
+        "planning-context"
+      ],
+      "requires": [],
+      "unfinished": false,
+      "default": true,
+      "estimate": null
+    },
+    {
+      "key": "temperature-rules",
+      "group": "Tools",
+      "label": "Temperature Rules",
+      "files": [
+        "temperature-rules.json"
+      ],
+      "games": [],
+      "script": "extract_temperature_rules",
+      "intermediates": [
+        "planning-context"
+      ],
+      "requires": [],
+      "unfinished": false,
+      "default": true,
+      "estimate": null
+    },
+    {
+      "key": "fuel-power-rules",
+      "group": "Tools",
+      "label": "Fuel and Power Rules",
+      "files": [
+        "fuel-power-rules.json"
+      ],
+      "games": [],
+      "script": "extract_fuel_power_rules",
+      "intermediates": [
+        "planning-context",
+        "prefab-data"
+      ],
+      "requires": [],
+      "unfinished": false,
+      "default": true,
+      "estimate": null
+    },
+    {
+      "key": "command-rules",
+      "group": "Tools",
+      "label": "Command Rules",
+      "files": [
+        "commands.json"
+      ],
+      "games": [],
+      "script": "extract_commands",
+      "intermediates": [
+        "schema-evidence",
+        "planning-context"
+      ],
+      "requires": [],
+      "unfinished": false,
+      "default": true,
+      "estimate": null
+    },
+    {
+      "key": "food-rules",
+      "group": "Tools",
+      "label": "Food Rules",
+      "files": [
+        "food-rules.json"
+      ],
+      "games": [],
+      "script": "extract_food_rules",
+      "intermediates": [
+        "prefab-data",
+        "schema-evidence",
+        "techdata"
+      ],
+      "requires": [],
+      "unfinished": false,
+      "default": true,
+      "estimate": null
+    },
+    {
+      "key": "garden-rules",
+      "group": "Tools",
+      "label": "Garden Rules",
+      "files": [
+        "garden-rules.json"
+      ],
+      "games": [],
+      "script": "extract_garden_rules",
+      "intermediates": [
+        "prefab-data",
+        "schema-evidence",
+        "techdata"
+      ],
+      "requires": [],
+      "unfinished": false,
+      "default": true,
+      "estimate": null
+    },
+    {
+      "key": "renewable-rules",
+      "group": "Tools",
+      "label": "Resource Renewal Rules",
+      "files": [
+        "renewable-rules.json"
+      ],
+      "games": [],
+      "script": "extract_renewable_rules",
+      "intermediates": [
+        "prefab-data",
+        "schema-evidence",
+        "techdata"
+      ],
+      "requires": [],
+      "unfinished": false,
+      "default": true,
+      "estimate": null
+    },
+    {
+      "key": "encyclopedia-entries",
+      "group": "Encyclopedia",
+      "label": "Entries",
+      "files": [
+        "encyclopedia.json"
+      ],
+      "games": [],
+      "script": "extract_encyclopedia_entries",
+      "intermediates": [
+        "pda-entries"
+      ],
+      "requires": [],
+      "unfinished": false,
+      "default": true,
+      "estimate": null
+    },
+    {
+      "key": "encyclopedia-images",
+      "group": "Encyclopedia",
+      "label": "Images",
+      "files": [
+        "encyclopedia-images"
+      ],
+      "games": [],
+      "script": "extract_encyclopedia_images",
+      "intermediates": [
+        "pda-entries",
+        "pda-textures"
+      ],
+      "requires": [
+        "encyclopedia-entries"
+      ],
+      "unfinished": false,
+      "default": true,
+      "estimate": null
+    },
+    {
+      "key": "encyclopedia-statistics",
+      "group": "Encyclopedia",
+      "label": "Statistics",
+      "files": [
+        "encyclopedia-statistics.json",
+        "encyclopedia-prefab-data.json"
+      ],
+      "games": [],
+      "script": "extract_statistics",
+      "intermediates": [
+        "details-context",
+        "prefab-data"
+      ],
+      "requires": [],
+      "unfinished": false,
+      "default": true,
+      "estimate": null
+    },
+    {
+      "key": "encyclopedia-acquisition",
+      "group": "Encyclopedia",
+      "label": "Acquisition",
+      "files": [
+        "encyclopedia-acquisition.json"
+      ],
+      "games": [],
+      "script": "extract_acquisition",
+      "intermediates": [
+        "details-context"
+      ],
+      "requires": [],
+      "unfinished": false,
+      "default": true,
+      "estimate": null
+    },
+    {
+      "key": "encyclopedia-game-reference",
+      "group": "Encyclopedia",
+      "label": "Game Reference",
+      "files": [
+        "encyclopedia-game-reference.json"
+      ],
+      "games": [],
+      "script": "extract_game_reference",
+      "intermediates": [
+        "details-context",
+        "schema-evidence"
+      ],
+      "requires": [],
+      "unfinished": false,
+      "default": true,
+      "estimate": null
+    },
+    {
+      "key": "event-entries",
+      "group": "Events",
+      "label": "Event and Radio Entries",
+      "files": [
+        "events.json"
+      ],
+      "games": [],
+      "script": "extract_events",
+      "intermediates": [
+        "main-scene-dump",
+        "schema-evidence"
+      ],
+      "requires": [],
+      "unfinished": false,
+      "default": true,
+      "estimate": null
+    },
+    {
+      "key": "audio",
+      "group": "Events",
+      "label": "Event Audio and Music",
+      "files": [
+        "event-audio",
+        "event-audio.json"
+      ],
+      "games": [],
+      "script": "extract_event_audio",
+      "intermediates": [
+        "asset-exports"
+      ],
+      "requires": [
+        "event-entries"
+      ],
+      "unfinished": false,
+      "default": true,
+      "estimate": {
+        "bytes": 949170995,
+        "seconds": 60,
+        "basis": "measured"
+      }
+    },
+    {
+      "key": "alien-arch-links",
+      "group": "Unfinished",
+      "label": "Alien Arch Links",
+      "files": [
+        "alien-arch-links.json"
+      ],
+      "games": [],
+      "script": "extract_alien_arch_links",
+      "intermediates": [
+        "world-feature-census",
+        "world-decode"
+      ],
+      "requires": [],
+      "unfinished": true,
+      "default": false,
+      "estimate": null
+    },
+    {
+      "key": "brine-pools",
+      "group": "Unfinished",
+      "label": "Brine Pools",
+      "files": [
+        "brine-pools.json"
+      ],
+      "games": [
+        "subnautica"
+      ],
+      "script": "extract_brine_pools",
+      "intermediates": [
+        "world-feature-census",
+        "world-decode"
+      ],
+      "requires": [],
+      "unfinished": true,
+      "default": false,
+      "estimate": null
+    },
+    {
+      "key": "aurora-models",
+      "group": "Unfinished",
+      "label": "Aurora Models and Textures",
+      "files": [
+        "aurora-models"
+      ],
+      "games": [
+        "subnautica"
+      ],
+      "script": "extract_aurora_models",
+      "intermediates": [
+        "model-cache",
+        "world-decode"
+      ],
+      "requires": [],
+      "unfinished": true,
+      "default": false,
+      "estimate": {
+        "bytes": 67947725,
+        "seconds": 90,
+        "basis": "measured"
+      }
+    },
+    {
+      "key": "base-models",
+      "group": "Unfinished",
+      "label": "Alien and Degasi Base Models",
+      "files": [
+        "base-models"
+      ],
+      "games": [
+        "subnautica"
+      ],
+      "script": "extract_base_models",
+      "intermediates": [
+        "model-cache",
+        "world-decode"
+      ],
+      "requires": [],
+      "unfinished": true,
+      "default": false,
+      "estimate": {
+        "bytes": 2136788173,
+        "seconds": 300,
+        "basis": "measured"
+      }
+    },
+    {
+      "key": "object-models",
+      "group": "Unfinished",
+      "label": "Wreck, Lifepod and Static Prop Models",
+      "files": [
+        "object-models"
+      ],
+      "games": [
+        "subnautica"
+      ],
+      "script": "extract_object_models",
+      "intermediates": [
+        "model-cache",
+        "world-decode"
+      ],
+      "requires": [],
+      "unfinished": true,
+      "default": false,
+      "estimate": {
+        "bytes": 846200832,
+        "seconds": 420,
+        "basis": "measured"
+      }
+    },
+    {
+      "key": "fragment-models",
+      "group": "Unfinished",
+      "label": "Fragment Models and Textures",
+      "files": [
+        "fragment-models"
+      ],
+      "games": [],
+      "script": "extract_fragment_models",
+      "intermediates": [
+        "model-cache",
+        "schema-evidence",
+        "world-decode",
+        "planning-context"
+      ],
+      "requires": [],
+      "unfinished": true,
+      "default": false,
+      "estimate": {
+        "bytes": 101082726,
+        "seconds": 180,
+        "basis": "measured"
+      }
+    }
+  ],
+  "checkboxes": [
+    {
+      "id": "map-objects",
+      "label": "Map Objects",
+      "sections": [
+        "world",
+        "item-data",
+        "sites"
+      ],
+      "artifacts": []
+    },
+    {
+      "id": "map-overlays",
+      "label": "Map Overlays",
+      "sections": [
+        "lifepod",
+        "aurora-shape",
+        "aurora-hazards",
+        "sea-treader",
+        "vehicle-bay"
+      ],
+      "artifacts": []
+    },
+    {
+      "id": "map-textures",
+      "label": "Map Textures",
+      "sections": [],
+      "artifacts": [
+        {
+          "kind": "palette",
+          "id": "palette"
+        }
+      ]
+    },
+    {
+      "id": "crafting",
+      "label": "Crafting",
+      "sections": [
+        "recipes",
+        "icons"
+      ],
+      "artifacts": []
+    },
+    {
+      "id": "base-planning",
+      "label": "Base Planning",
+      "sections": [
+        "builder-catalogue",
+        "placement-rules",
+        "builder-models"
+      ],
+      "artifacts": []
+    },
+    {
+      "id": "tools",
+      "label": "Tools",
+      "sections": [
+        "blueprint-rules",
+        "scanner-rules",
+        "temperature-rules",
+        "fuel-power-rules",
+        "command-rules",
+        "food-rules",
+        "garden-rules",
+        "renewable-rules"
+      ],
+      "artifacts": []
+    },
+    {
+      "id": "encyclopedia",
+      "label": "Encyclopedia",
+      "sections": [
+        "encyclopedia-entries",
+        "encyclopedia-images",
+        "encyclopedia-statistics",
+        "encyclopedia-acquisition",
+        "encyclopedia-game-reference"
+      ],
+      "artifacts": []
+    },
+    {
+      "id": "events",
+      "label": "Events",
+      "sections": [
+        "event-entries",
+        "audio"
+      ],
+      "artifacts": []
+    },
+    {
+      "id": "unfinished",
+      "label": "Unfinished",
+      "sections": [
+        "alien-arch-links",
+        "brine-pools",
+        "aurora-models",
+        "base-models",
+        "object-models",
+        "fragment-models"
+      ],
+      "artifacts": []
+    }
+  ],
+  "basic_presets": {
+    "low": {
+      "subnautica": {
+        "sections": [
+          "world",
+          "item-data",
+          "sites",
+          "lifepod",
+          "aurora-shape",
+          "aurora-hazards",
+          "sea-treader",
+          "vehicle-bay"
+        ],
+        "artifacts": [
+          {
+            "kind": "grids",
+            "id": "mini2-4m"
+          },
+          {
+            "kind": "mesh",
+            "id": "mini2-4m"
+          }
+        ]
+      },
+      "below-zero": {
+        "sections": [
+          "world",
+          "item-data",
+          "sites"
+        ],
+        "artifacts": [
+          {
+            "kind": "grids",
+            "id": "full-4m"
+          },
+          {
+            "kind": "mesh",
+            "id": "full-4m"
+          },
+          {
+            "kind": "palette",
+            "id": "palette"
+          },
+          {
+            "kind": "mapping",
+            "id": "full-4m"
+          }
+        ]
+      }
+    },
+    "standard": {
+      "sections": [
+        "world",
+        "item-data",
+        "sites",
+        "lifepod",
+        "aurora-shape",
+        "aurora-hazards",
+        "sea-treader",
+        "vehicle-bay"
+      ],
+      "artifacts": [
+        {
+          "kind": "grids",
+          "id": "full-1m"
+        },
+        {
+          "kind": "mesh",
+          "id": "full-1m"
+        },
+        {
+          "kind": "palette",
+          "id": "palette"
+        },
+        {
+          "kind": "mapping",
+          "id": "full-1m"
+        }
+      ]
+    },
+    "ultra": {
+      "sections": [
+        "world",
+        "item-data",
+        "sites",
+        "lifepod",
+        "aurora-shape",
+        "aurora-hazards",
+        "sea-treader",
+        "vehicle-bay"
+      ],
+      "artifacts": [
+        {
+          "kind": "grids",
+          "id": "full-1m"
+        },
+        {
+          "kind": "mesh",
+          "id": "full-quarter"
+        },
+        {
+          "kind": "palette",
+          "id": "palette"
+        },
+        {
+          "kind": "mapping",
+          "id": "full-quarter"
+        }
+      ]
+    }
+  },
+  "basic_cards": {
+    "crafting": [
+      "recipes",
+      "icons"
+    ],
+    "base-planning": [
+      "builder-catalogue",
+      "placement-rules",
+      "builder-models"
+    ],
+    "tools": [
+      "blueprint-rules",
+      "scanner-rules",
+      "temperature-rules",
+      "fuel-power-rules",
+      "command-rules",
+      "food-rules",
+      "garden-rules",
+      "renewable-rules"
+    ],
+    "encyclopedia": [
+      "encyclopedia-entries",
+      "encyclopedia-images",
+      "encyclopedia-statistics",
+      "encyclopedia-acquisition",
+      "encyclopedia-game-reference"
+    ],
+    "events": [
+      "event-entries",
+      "audio"
+    ]
+  }
+}

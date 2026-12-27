@@ -264,7 +264,7 @@ impl Dashboard {
                 "Import this reference data to start tracking.",
                 match group.as_str() {
                     "PDA Entries" => "encyclopedia-entries",
-                    "Blueprints" => "planning",
+                    "Blueprints" => "blueprint-rules",
                     "Events" => "event-entries",
                     _ => "sites",
                 },

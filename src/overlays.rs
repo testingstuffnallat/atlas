@@ -111,13 +111,15 @@ pub struct Site {
     pub properties: BTreeMap<String, String>,
     #[serde(skip)]
     visit_alias: Option<String>,
+    #[serde(skip)]
+    visit_index: Option<usize>,
 }
 impl Site {
     pub fn visit_key(&self) -> String {
         if let Some(alias) = &self.visit_alias {
             return alias.clone();
         }
-        if self.id.starts_with("object:") {
+        if self.id.starts_with("object:") || self.id.starts_with("obj:") {
             self.id.clone()
         } else {
             format!("site:{}", self.id)
@@ -178,9 +180,17 @@ impl Overlays {
         for site in &mut sites.sites {
             site.name = site_display_name(&site.name);
         }
-        let features: WorldFeatures = atlas_core::assets::optional_bytes("world-features.json")
-            .and_then(|bytes| serde_json::from_slice(bytes).ok())
-            .unwrap_or_default();
+        // Split arch/brine files, one part each. An
+        // unparseable part degrades alone.
+        let feature_value = |name: &str| {
+            atlas_core::assets::optional_bytes(name)
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+        };
+        let merged = crate::split_data::merge_world_features(
+            feature_value("alien-arch-links.json").as_ref(),
+            feature_value("brine-pools.json").as_ref(),
+        );
+        let features: WorldFeatures = serde_json::from_value(merged).unwrap_or_default();
         let arch_layers = features
             .arches
             .iter()
@@ -228,6 +238,7 @@ impl Overlays {
                 source: arch.source.clone(),
                 properties,
                 visit_alias: None,
+                visit_index: None,
             });
         }
         for pool in &features.brine_pools {
@@ -243,6 +254,7 @@ impl Overlays {
                     ("Acidic".into(), pool.acidic.to_string()),
                 ]),
                 visit_alias: None,
+                visit_index: None,
             });
         }
         let site_layers = sites
@@ -332,7 +344,7 @@ impl Overlays {
             }
         }
         for site in &mut self.sites {
-            if site.id.starts_with("object:") {
+            if site.id.starts_with("object:") || site.id.starts_with("obj:") {
                 continue;
             }
             if let Some((index, _)) = positions
@@ -346,7 +358,8 @@ impl Overlays {
                 })
             {
                 let old = site.visit_key();
-                let key = format!("object:{index}");
+                let key = atlas_core::assets::object_key(*index);
+                site.visit_index = Some(*index);
                 if visited.remove(&old) {
                     visited.insert(key.clone());
                 }
@@ -558,6 +571,9 @@ impl Overlays {
     pub fn disable_arches(&mut self) {
         self.arches = false;
     }
+    pub fn disable_brine(&mut self) {
+        self.brine = false;
+    }
     /// Marker Colours legend entries for overlays: only overlays
     /// that are enabled and have imported data to draw. Brine
     /// splits by acidity actually present in the import.
@@ -573,7 +589,7 @@ impl Overlays {
             let arches = ui.checkbox(&mut self.arches, "Alien Arches and Links");
             if self.features.arches.is_empty() {
                 arches.disabled_hover_text_once(
-                    "Import World features in Import data to show alien arches.",
+                    "Import Alien Arch Links in Import Data to show alien arches.",
                 );
             }
         });
@@ -583,7 +599,7 @@ impl Overlays {
             let brine = ui.checkbox(&mut self.brine, "Brine Pools");
             if self.features.brine_pools.is_empty() {
                 brine.disabled_hover_text_once(
-                    "Import World features in Import data to show brine pools.",
+                    "Import Brine Pools in Import Data to show brine pools.",
                 );
             } else {
                 brine.hover_text_once("Green is acidic, blue is not.");
@@ -750,11 +766,7 @@ impl Overlays {
             }
             count += 1;
             // The site carries richer inspection data; suppress its duplicate static dot.
-            if let Some(index) = site
-                .visit_key()
-                .strip_prefix("object:")
-                .and_then(|value| value.parse().ok())
-            {
+            if let Some(index) = site.visit_index {
                 placements.insert(index);
             }
             let color = if visited.contains(&site.visit_key()) {
@@ -992,9 +1004,9 @@ mod tests {
         let mut visited = BTreeSet::from([old.clone()]);
         overlays.link_placements(&meta, &objects, &mut visited);
         let key = overlays.sites[site].visit_key();
-        assert!(key.starts_with("object:"));
+        assert!(key.starts_with("obj:") || key.starts_with("object:"));
         assert!(visited.contains(&key) && !visited.contains(&old));
-        let index: usize = key.strip_prefix("object:").unwrap().parse().unwrap();
+        let index = overlays.sites[site].visit_index.unwrap();
         assert_eq!(
             meta.types[objects[index].entity].prefab,
             overlays.sites[site].prefab

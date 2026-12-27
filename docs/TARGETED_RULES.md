@@ -956,7 +956,7 @@ code.
 - Evidence: the exemption is the literal suffix check in the
   row status, checked 25 December 2026.
 - Remove by: recording per-file optionality in
-  `distribution/data-sections.json` and reading the exemption
+  `importer/registry.json` and reading the exemption
   from the catalog instead of file-name suffixes.
 
 ## Import estimate fallbacks

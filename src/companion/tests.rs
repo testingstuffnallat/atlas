@@ -14,11 +14,19 @@ fn fixture() -> PathBuf {
     let write =
         |name: &str, value: Value| std::fs::write(path.join(name), value.to_string()).unwrap();
     write(
-        "field-guide.json",
-        serde_json::json!({"schema_version":1,"foods":[{"tech":"Food","name":"Test food","food":20,"water":5,"plant_tech":null,"decomposes":true,"decay_rate":0.01},{"tech":"Seed","name":"Test seed","growth_seconds":120,"land":true,"plant_tech":"Plant"}],"resources":[{"tech":"Seed","name":"Test seed","category":"grow","rule":"Can be planted.","statistics":{"growth_seconds":120}}],"survival":{"food_per_second":0.04,"water_per_second":0.06,"decay_floor":-25}}),
+        "food-rules.json",
+        serde_json::json!({"schema_version":1,"foods":[{"tech":"Food","name":"Test food","food":20,"water":5,"plant_tech":null,"decomposes":true,"decay_rate":0.01},{"tech":"Seed","name":"Test seed","growth_seconds":120,"land":true,"plant_tech":"Plant"}],"survival":{"food_per_second":0.04,"water_per_second":0.06,"decay_floor":-25}}),
     );
     write(
-        "planning.json",
+        "garden-rules.json",
+        serde_json::json!({"schema_version":1,"foods":[{"tech":"Seed","name":"Test seed","growth_seconds":120,"land":true,"plant_tech":"Plant"}],"resources":[{"tech":"Seed","name":"Test seed","category":"grow","rule":"Can be planted.","statistics":{"growth_seconds":120}}]}),
+    );
+    write(
+        "renewable-rules.json",
+        serde_json::json!({"schema_version":1,"resources":[{"tech":"Seed","name":"Test seed","category":"grow","rule":"Can be planted.","statistics":{"growth_seconds":120}}]}),
+    );
+    write(
+        "blueprint-rules.json",
         serde_json::json!({"schema_version":1,"tech_ids":{"Part":1},"names":{"Part":"Test part"},"blueprints":{"Part":[{"kind":"scan","tech":"Fragment","count":2,"seconds":4}]}}),
     );
     write(
@@ -26,7 +34,7 @@ fn fixture() -> PathBuf {
         serde_json::json!({"entries":[{"id":"one","title":"Recorded entry","category":["Life"]},{"id":"two","title":"Missing entry","category":["Life"]}]}),
     );
     write(
-        "encyclopedia-details.json",
+        "encyclopedia-acquisition.json",
         serde_json::json!({"entries":{"one":{"acquisition":[{"method":"Default"}]},"two":{"acquisition":[{"method":"Scanning"}]}}}),
     );
     write(
@@ -275,14 +283,14 @@ fn all_tool_views_render_and_empty_data_has_an_import_action() {
         d.view = view;
         let _ = frame(&mut d, &ctx, &root, vec![]);
     }
-    std::fs::remove_file(root.join("field-guide.json")).unwrap();
+    std::fs::remove_file(root.join("food-rules.json")).unwrap();
     d.cache = Default::default();
     d.view = View::Food;
     let (out, _) = frame(&mut d, &ctx, &root, vec![]);
     let p = position(&out, "Import Data");
     assert!(matches!(
         click(&mut d, &ctx, &root, p),
-        Some(Action::Import("field-guide"))
+        Some(Action::Import("food-rules"))
     ));
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -447,10 +455,21 @@ fn food_and_garden_lists_fill_height_and_scroll_to_last_item() {
         })
         .collect();
     std::fs::write(
-        root.join("field-guide.json"),
-        serde_json::json!({"schema_version":1,"foods":foods,"resources":[],
+        root.join("food-rules.json"),
+        serde_json::json!({"schema_version":1,"foods":foods.clone(),"resources":[],
             "survival":{"food_per_second":0.04,"water_per_second":0.06,"decay_floor":-25}})
         .to_string(),
+    )
+    .unwrap();
+    // Garden lists the same sixty crops; no fixture extra item.
+    std::fs::write(
+        root.join("garden-rules.json"),
+        serde_json::json!({"schema_version":1,"foods":foods,"resources":[]}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("renewable-rules.json"),
+        serde_json::json!({"schema_version":1,"resources":[]}).to_string(),
     )
     .unwrap();
     for (size, text_size) in [

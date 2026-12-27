@@ -42,9 +42,11 @@ use atlas_core::{Metadata, REGION_NONE};
 use eframe::egui::Color32;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, Ordering},
 };
 use std::time::Instant;
 
@@ -1206,6 +1208,7 @@ fn generate_into(
 /// chosen data directory. Failure leaves any previous sidecar in
 /// place; the caller decides whether that fails its operation
 /// (explicit generation) or only warns (map import).
+#[cfg(test)]
 pub(crate) fn generate(
     root: &Path,
     options: GenerateOptions,

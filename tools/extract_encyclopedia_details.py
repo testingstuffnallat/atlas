@@ -11,18 +11,8 @@ from pathlib import Path
 from dump_parse import dump_scalar
 from extract_encyclopedia import jsonc, entries_from_dump
 from fauna_aggression import aggression_evidence, merge_evidence
-
-
-def scalar(text, name):
-    return dump_scalar(text, name, indent=r"\s*", json_values=True)
-
-
-def human(name):
-    return (
-        re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", name.replace("_", " "))
-        .strip()
-        .capitalize()
-    )
+from evidence_utils import curve, evaluate, human, number, scalar
+from warper_info import warper_properties
 
 
 def scanner_records(text):
@@ -60,11 +50,6 @@ def unique_scanner_records(text):
         scan = dict(scan, totalFragments=str(max(1, min(30, total))))
         records.append(scan)
     return records
-
-
-def number(text, name):
-    match = re.search(r"\b" + re.escape(name) + r"\s*=\s*(-?[\d.]+)f?\s*;", text)
-    return float(match[1]) if match else None
 
 
 def component_rows(text):
@@ -111,53 +96,6 @@ def component_rows(text):
             elif re.match(r"\[\d+\]", line):
                 path.append((level, line))
     return rows
-
-
-def curve(text, name):
-    found = re.search(
-        r"^\tAnimationCurve " + re.escape(name) + r"\n(.*?)(?=^\t[^\t]|\Z)",
-        text,
-        re.M | re.S,
-    )
-    if not found:
-        return []
-    values = []
-    for block in re.split(r"^\t{4}\[\d+\]\n", found[1], flags=re.M)[1:]:
-        record = {k: scalar(block, k) for k in ("time", "value", "inSlope", "outSlope")}
-        if all(v is not None for v in record.values()):
-            record["weightedMode"] = scalar(block, "weightedMode") or 0
-            values.append(record)
-    return values
-
-
-def evaluate(keys, t):
-    if not keys:
-        return None
-    if any(
-        k.get("weightedMode", 0)
-        or any(
-            not isinstance(k[field], (int, float)) or not math.isfinite(k[field])
-            for field in ("time", "value", "inSlope", "outSlope")
-        )
-        for k in keys
-    ):
-        raise ValueError(
-            "Weighted or non-finite curve requires native Unity evaluation"
-        )
-    if t <= keys[0]["time"]:
-        return keys[0]["value"]
-    if t >= keys[-1]["time"]:
-        return keys[-1]["value"]
-    for a, b in zip(keys, keys[1:]):
-        if a["time"] <= t <= b["time"]:
-            dt = b["time"] - a["time"]
-            u = (t - a["time"]) / dt
-            return (
-                (2 * u**3 - 3 * u * u + 1) * a["value"]
-                + (u**3 - 2 * u * u + u) * dt * a["outSlope"]
-                + (-2 * u**3 + 3 * u * u) * b["value"]
-                + (u**3 - u * u) * dt * b["inSlope"]
-            )
 
 
 def acquisition_routes(text, enum):
@@ -278,6 +216,58 @@ def read(path, default):
     )
 
 
+DETAILS_PARTS = ("statistics", "acquisition", "game-reference")
+
+
+def split_document(document, only):
+    """Exactly the importer/section_splits.py partition shape."""
+    entries = document.get("entries", {})
+    provenance = document.get("provenance", {})
+    if only == "statistics":
+        return {
+            "schema_version": document.get("schema_version", 1),
+            "entries": {
+                entry_id: {
+                    k: v
+                    for k, v in entry.items()
+                    if k in ("sections", "techtypes", "aggression")
+                }
+                for entry_id, entry in entries.items()
+            },
+            "provenance": {
+                k: v for k, v in provenance.items() if k != "acquisition_coverage"
+            },
+        }
+    if only == "acquisition":
+        return {
+            "schema_version": document.get("schema_version", 1),
+            "entries": {
+                entry_id: {
+                    k: v
+                    for k, v in entry.items()
+                    if k in ("acquisition", "techtypes")
+                }
+                for entry_id, entry in entries.items()
+            },
+            "provenance": {
+                k: provenance[k]
+                for k in ("method", "acquisition_coverage")
+                if provenance.get(k) is not None
+            },
+        }
+    if only == "game-reference":
+        return {
+            "schema_version": document.get("schema_version", 1),
+            "entries": document.get("extra_entries", []),
+            "provenance": (
+                {"method": provenance["method"]}
+                if provenance.get("method") is not None
+                else {}
+            ),
+        }
+    return document
+
+
 def build(
     encyclopedia,
     pda,
@@ -290,7 +280,18 @@ def build(
     recipes=None,
     events=None,
     overlay_sites=None,
+    only=None,
 ):
+    if only not in (None, *DETAILS_PARTS):
+        raise ValueError("Unknown encyclopedia-details split: " + str(only))
+    # Sibling derivations are guarded where the split document
+    # (including provenance) is unchanged: statistics skips
+    # acquisition routes, acquisition/game-reference skip
+    # sections/aggression, game-reference skips both. The
+    # tech-to-entry join and extra-entry census stay shared,
+    # because every part's entry set depends on them.
+    want_sections = only in (None, "statistics")
+    want_acquisition = only in (None, "acquisition")
     enum = {
         int(n): s
         for s, n in re.findall(
@@ -357,6 +358,8 @@ def build(
         tech = enum.get(int(scan["key"])) if "key" in scan else None
         if key and tech:
             tech_to_entries[tech].add(key)
+            if not want_acquisition:
+                continue
             seconds = float(scan.get("scanTime", 0))
             total = int(scan.get("totalFragments", 1))
             # PDAScanner.Unlock adds the encyclopedia entry on the
@@ -376,7 +379,7 @@ def build(
                 }
             )
     # Default encyclopedia availability is explicitly serialized, independent of default blueprint ownership.
-    for record in entries_from_dump(pda_text):
+    for record in entries_from_dump(pda_text) if want_acquisition else []:
         key = resolve_entry(record["id"], "PDAData.encyclopedia")
         if record.get("unlocked") and key:
             entries[key]["acquisition"].append(
@@ -394,7 +397,7 @@ def build(
         r"^\tList`1 analysisTech\n(.*?)(?=^\t[^\t]|\Z)", pda_text, re.M | re.S
     )
     analysed = set()
-    if analysis_section:
+    if analysis_section and want_acquisition:
         for block in re.split(
             r"^\t{3}\[\d+\]\n", analysis_section[1], flags=re.M
         )[1:]:
@@ -455,6 +458,7 @@ def build(
                 tech_to_entries[tech[: -len("Spawner")]]
             )
     names = {r["tech_type"]: r["name"] for r in recipe_list}
+    warper_props = warper_properties(prefabs, code_dir) if want_sections else {}
     for tech in sorted(all_tech):
         if not tech_to_entries[tech]:
             key = "tech:" + tech
@@ -475,8 +479,17 @@ def build(
         for key in tech_to_entries[tech]:
             entry = entries[key]
             entry["techtypes"].append(tech)
-            entry["acquisition"].extend(routes.get(tech, []))
+            if want_acquisition:
+                entry["acquisition"].extend(routes.get(tech, []))
+            if not want_sections:
+                continue
             stats = {**info.get("by_tech", {}).get(tech, {})}
+            if tech in ("Warper", "WarperSpawner"):
+                # Item-data tech-info now carries Warper properties;
+                # the dedicated Warper section below owns them here.
+                for label in warper_props.get(tech, {}):
+                    stats.pop(label, None)
+                stats.pop("Object role", None)
             for entity in meta["types"]:
                 if entity["tech"] == tech:
                     stats.update(info.get("by_entity", {}).get(entity["id"], {}))
@@ -547,7 +560,7 @@ def build(
         localized_tech.setdefault(name, r["tech_type"])
     for name in ambiguous:
         localized_tech.pop(name, None)
-    for event in event_list["events"]:
+    for event in event_list["events"] if want_acquisition else []:
         description = event_acquisition_description(event)
         for unlock in event.get("blueprint_unlocks", []):
             tech, mode = unlock.get("tech"), unlock.get("mode")
@@ -587,7 +600,7 @@ def build(
     # Authored placements recovered by the overlay extractor: databox
     # blueprint sites and PDA pickups naming their story log key.
     databox_counts = collections.Counter()
-    for site in site_list:
+    for site in site_list if want_acquisition else []:
         props = site.get("properties", {}) if isinstance(site, dict) else {}
         if site.get("kind") == "DataBox" and props.get("TechType"):
             databox_counts[props["TechType"]] += 1
@@ -599,7 +612,7 @@ def build(
                     "description": "Pick up the authored PDA at " + str(site.get("name", "a recorded site")) + ".",
                     "source": "overlay-sites.json",
                 })
-    for tech, count in databox_counts.items():
+    for tech, count in databox_counts.items() if want_acquisition else []:
         for key in tech_to_entries.get(tech, []):
             entries[key]["acquisition"].append({
                 "method": "Databox",
@@ -607,7 +620,11 @@ def build(
                 "source": "overlay-sites.json / DataboxSpawner",
             })
     # Literal script grants are discovered by Cecil, with their declaring method and IL location.
-    code_grants = read(code_dir / "encyclopedia-code.json", {}).get("grants", [])
+    code_grants = (
+        read(code_dir / "encyclopedia-code.json", {}).get("grants", [])
+        if want_acquisition
+        else []
+    )
     for grant in code_grants:
         key = resolve_entry(grant["entry"], grant.get("source", "encyclopedia-code.json"))
         if key:
@@ -616,7 +633,7 @@ def build(
                 "description": grant["method"],
                 "source": grant["source"],
             })
-    properties = warper_properties(prefabs, code_dir)
+    properties = warper_props
     for key in tech_to_entries.get("Warper", set()) | tech_to_entries.get(
         "WarperSpawner", set()
     ):
@@ -634,7 +651,8 @@ def build(
                     ],
                 }
             )
-    add_rules(entries, tech_to_entries, prefabs, code_dir)
+    if want_sections:
+        add_rules(entries, tech_to_entries, prefabs, code_dir)
     encyclopedia_ids = [e["id"] for e in doc["entries"]]
     for entry in entries.values():
         entry["techtypes"] = sorted(set(entry["techtypes"]))
@@ -675,7 +693,7 @@ def build(
         for site in site_list
         if isinstance(site, dict) and site.get("kind") == "PDA"
     ]
-    return {
+    return split_document({
         "schema_version": 1,
         "entries": entries,
         "extra_entries": extra,
@@ -719,7 +737,7 @@ def build(
                 },
             },
         },
-    }
+    }, only)
 
 
 def add_rules(entries, mapping, prefabs, code):
@@ -877,74 +895,6 @@ def add_rules(entries, mapping, prefabs, code):
             )
 
 
-def warper_properties(prefabs, code_dir):
-    actor = prefabs.get("by_tech", {}).get("Warper", {})
-    spawner = prefabs.get("by_tech", {}).get("WarperSpawner", {})
-    result = {}
-    for component, values in actor.get("scalars", {}).items():
-        for field in (
-            "maxHealth",
-            "health",
-            "biteInterval",
-            "damageThreshold",
-            "minWarpInterval",
-            "maxWarpInterval",
-        ):
-            if field in values:
-                result["Warper actor, " + component + ", " + human(field)] = str(
-                    values[field]
-                )
-    for component, values in spawner.get("scalars", {}).items():
-        if component == "WarperSpawner":
-            for field, value in values.items():
-                if not field.startswith("m_") and isinstance(
-                    value, (int, float, bool, str)
-                ):
-                    result["Spawner, " + human(field)] = str(value)
-    for text in actor.get("documents", {}).get("WarperMeleeAttack", []):
-        keys = curve(text, "attackDamage")
-        if keys:
-            result["Warper actor, Melee damage source"] = (
-                "WarperMeleeAttack.attackDamage evaluated at target infection amount"
-            )
-            try:
-                result["Warper actor, Infection / melee damage"] = "; ".join(
-                    f"{t:g}: {evaluate(keys, t):.4g}"
-                    for t in [0.0, 0.33, 0.5, 0.67, 1.0]
-                )
-            except ValueError:
-                result["Warper actor, Melee curve"] = (
-                    "See serialized curve keys; native Unity evaluation required"
-                )
-    code = (
-        (code_dir / "Warper.cs").read_text(encoding="utf-8-sig")
-        if (code_dir / "Warper.cs").is_file()
-        else ""
-    )
-    if (v := number(code, "kAttackInfectionThreshold")) is not None:
-        result["Warper actor, Attack infection threshold"] = str(v)
-    return result
-
-
-def update_warper_info(info, prefabs, metadata, code_dir):
-    properties = warper_properties(prefabs, code_dir)
-    if not properties:
-        return info
-    by_tech = info.setdefault("by_tech", {})
-    base = {**by_tech.get("Warper", {}), **properties}
-    by_tech["Warper"] = base
-    by_tech["WarperSpawner"] = {
-        **base,
-        "Object role": "Spawn controller; actor statistics describe the Warper it creates",
-    }
-    for entity in metadata.get("types", []):
-        if entity.get("tech") == "WarperSpawner":
-            info.setdefault("by_entity", {})[entity["id"]] = dict(
-                by_tech["WarperSpawner"]
-            )
-    return info
-
-
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in [
@@ -959,6 +909,7 @@ def main():
         p.add_argument("--" + name, type=Path, required=True)
     for name in ["metadata", "tech-info", "recipes", "events", "overlay-sites"]:
         p.add_argument("--" + name, type=Path)
+    p.add_argument("--only", choices=DETAILS_PARTS)
     a = p.parse_args()
     status("Joining Encyclopedia statistics and unlock conditions", 0.05)
     doc = build(
@@ -973,28 +924,19 @@ def main():
         a.recipes,
         a.events,
         a.overlay_sites,
+        only=a.only,
     )
     status("Writing Encyclopedia reference data", 0.95)
+    a.output.parent.mkdir(parents=True, exist_ok=True)
     a.output.write_text(
         json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
-    if a.tech_info and a.tech_info.is_file():
-        a.tech_info.write_text(
-            json.dumps(
-                update_warper_info(
-                    read(a.tech_info, {}),
-                    read(a.prefab_data, {}),
-                    read(a.metadata, {}),
-                    a.code,
-                ),
-                ensure_ascii=False,
-            )
-            + "\n",
-            encoding="utf-8",
-        )
     print(
         json.dumps(
-            {"entries": len(doc["entries"]), "extra_entries": len(doc["extra_entries"])}
+            {
+                "entries": len(doc["entries"]),
+                "extra_entries": len(doc.get("extra_entries", [])),
+            }
         )
     )
 

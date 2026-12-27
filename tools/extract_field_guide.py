@@ -143,7 +143,64 @@ def survival_rules(folder):
     return result
 
 
-def extract(context, code, output, tech_data=None):
+_FOOD_FIELDS = (
+    "tech", "name", "food", "water", "stomach_volume", "charges",
+    "max_charges", "health_value", "cold_meter_value", "remove_on_use",
+    "decay_rate", "decomposes", "plant_tech", "map_tech",
+)
+_GARDEN_FIELDS = (
+    "tech", "name", "growth_seconds", "plant_tech", "map_tech", "land",
+    "water_crop", "seedling", "seed_size", "height_factor",
+    "fruit_interval", "harvest_count", "fruit_capacity", "growth_variants",
+)
+FIELD_GUIDE_PARTS = ("food-rules", "garden-rules", "renewable-rules")
+
+
+def split_document(result, only):
+    """Exactly the importer/section_splits.py partition shape."""
+    foods = result.get("foods", [])
+    resources = result.get("resources", [])
+    coverage = result.get("coverage", {})
+    if only == "food-rules":
+        return {
+            "schema_version": result.get("schema_version", 1),
+            "foods": [
+                {f: food[f] for f in _FOOD_FIELDS if food.get(f) is not None}
+                for food in foods
+            ],
+            **(
+                {"survival": result["survival"]}
+                if isinstance(result.get("survival"), dict)
+                else {}
+            ),
+            "coverage": coverage,
+        }
+    if only == "garden-rules":
+        return {
+            "schema_version": result.get("schema_version", 1),
+            "foods": [
+                {f: food[f] for f in _GARDEN_FIELDS if food.get(f) is not None}
+                for food in foods
+            ],
+            "resources": [
+                r
+                for r in resources
+                if r.get("category") in ("grow", "regrow", "harvest")
+            ],
+            "coverage": coverage,
+        }
+    if only == "renewable-rules":
+        return {
+            "schema_version": result.get("schema_version", 1),
+            "resources": resources,
+            "coverage": coverage,
+        }
+    return result
+
+
+def extract(context, code, output, tech_data=None, only=None):
+    if only not in (None, *FIELD_GUIDE_PARTS):
+        raise ValueError("Unknown field-guide split: " + str(only))
     prefab_data = as_dict(read_json(context / "encyclopedia-prefab-data.json", {}))
     prefabs = {
         tech: record
@@ -154,15 +211,26 @@ def extract(context, code, output, tech_data=None):
         raise ValueError(
             "Import Encyclopedia game-reference data before food and replenishment rules."
         )
+    # Blueprint names/tech_ids now live in the split
+    # blueprint-rules.json; planning.json is only a legacy
+    # fallback when that file is absent (split values win).
     planning = as_dict(read_json(context / "planning.json", {}))
-    names = dict(as_dict(planning.get("names")))
+    blueprint = as_dict(read_json(context / "blueprint-rules.json", {}))
+    names = {
+        **as_dict(planning.get("names")),
+        **as_dict(blueprint.get("names")),
+    }
     enum = {
         int(n): name
         for name, n in re.findall(
             r"^\s*(\w+)\s*=\s*(\d+)", code_text(code, "TechType"), re.M
         )
     }
-    for name, n in as_dict(planning.get("tech_ids")).items():
+    tech_ids = {
+        **as_dict(planning.get("tech_ids")),
+        **as_dict(blueprint.get("tech_ids")),
+    }
+    for name, n in tech_ids.items():
         if isinstance(n, int) and not isinstance(n, bool):
             enum[n] = name
     # Existing recipes also provide localized item names when Planning is absent.
@@ -237,7 +305,7 @@ def extract(context, code, output, tech_data=None):
                     harvest_sources[product].add(source)
     # Knife damage is imported from the tool prefabs, never assumed.
     knife_damage = {}
-    for tool in sorted(prefabs):
+    for tool in sorted(prefabs) if only != "food-rules" else []:
         for component, values in components(tool).items():
             if not re.search(r"knife|blade", component, re.I):
                 continue
@@ -304,11 +372,24 @@ def extract(context, code, output, tech_data=None):
         return target or tech
 
     foods, resources = [], []
-    breed_code = code_text(code, "WaterParkCreature")
-    data_code = code_text(code, "WaterParkCreatureData")
-    period = re.search(r"growingPeriod\s*=>\s*daysToGrow\s*\*\s*([\d.]+)f?", data_code)
-    breed_factor = re.search(
-        r"breedInterval\s*=\s*data\.growingPeriod\s*\*\s*([\d.]+)f?", breed_code
+    # Breeding/hatching statistics belong only to renewable-rules
+    # (coverage counts categories, not these values), so sibling
+    # modes skip the code derivations and carry unknowns.
+    renewable = only in (None, "renewable-rules")
+    breed_code = code_text(code, "WaterParkCreature") if renewable else ""
+    data_code = code_text(code, "WaterParkCreatureData") if renewable else ""
+    period = (
+        re.search(r"growingPeriod\s*=>\s*daysToGrow\s*\*\s*([\d.]+)f?", data_code)
+        if renewable
+        else None
+    )
+    breed_factor = (
+        re.search(
+            r"breedInterval\s*=\s*data\.growingPeriod\s*\*\s*([\d.]+)f?",
+            breed_code,
+        )
+        if renewable
+        else None
     )
     # Containment breeding space is counted in inventory-width units: a
     # creature whose TechData itemSize is 4x4 uses 4 slots, 3x3 uses 3,
@@ -319,8 +400,10 @@ def extract(context, code, output, tech_data=None):
     # exists in either game. Capacity: serialized WaterPark
     # wpPieceCapacity is not in current prefab data, so capacity is
     # parsed from decompiled code only and stays unknown if unproven.
-    park_code = code_text(code, "WaterPark") + "\n" + breed_code
-    containment_capacity, large_capacity = containment_capacity_from_code(park_code)
+    park_code = (code_text(code, "WaterPark") + "\n" + breed_code) if renewable else ""
+    containment_capacity, large_capacity = (
+        containment_capacity_from_code(park_code) if renewable else (None, None)
+    )
 
     def containment_slots(tech, breeding):
         size = tech_entries.get(tech, {}).get("itemSize")
@@ -330,8 +413,13 @@ def extract(context, code, output, tech_data=None):
     day_seconds = float(period[1]) if period else None
     # Egg hatching has its own duration factor in CreatureEgg code;
     # do not borrow the breeding growing-period factor for it.
-    egg_period = re.search(
-        r"([\d.]+)f?\s*\*\s*daysBeforeHatching", code_text(code, "CreatureEgg")
+    egg_period = (
+        re.search(
+            r"([\d.]+)f?\s*\*\s*daysBeforeHatching",
+            code_text(code, "CreatureEgg"),
+        )
+        if renewable
+        else None
     )
     egg_day_seconds = float(egg_period[1]) if egg_period else None
     for tech, record in sorted(prefabs.items()):
@@ -876,10 +964,19 @@ def extract(context, code, output, tech_data=None):
     # Both games have edible items and growable crops. Empty coverage
     # means prefab component extraction failed upstream; publishing
     # it would silently empty the Food and Garden lists.
+    # Each split validates only its own coverage: food-rules must
+    # not fail on missing growth times (and vice versa), and
+    # renewable-rules on either. Combined keeps the full check.
     if (
-        not foods
-        or not any(f["food"] is not None for f in foods)
-        or not any(f["growth_seconds"] is not None for f in foods)
+        (only != "renewable-rules" and not foods)
+        or (
+            only in (None, "food-rules")
+            and not any(f["food"] is not None for f in foods)
+        )
+        or (
+            only in (None, "garden-rules")
+            and not any(f["growth_seconds"] is not None for f in foods)
+        )
     ):
         unresolved = sum(
             len(record.get("unresolved_prefabs", []))
@@ -902,7 +999,8 @@ def extract(context, code, output, tech_data=None):
         schema_version=1,
         foods=foods,
         resources=resources,
-        survival=survival_rules(code),
+        # Survival rates are food-rules only in the split shape.
+        survival=survival_rules(code) if only in (None, "food-rules") else {},
         coverage=dict(
             prefabs=len(prefabs),
             foods=len(foods),
@@ -912,12 +1010,13 @@ def extract(context, code, output, tech_data=None):
             unknown_resources=sum(r["category"] == "unknown" for r in resources),
         ),
     )
+    document = split_document(result, only)
     ensure_dir(output.parent, parents=True, exist_ok=True)
     output.write_text(
-        json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+        json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
         encoding="utf-8",
     )
-    return result
+    return document
 
 
 def main():
@@ -925,8 +1024,11 @@ def main():
     for name in ("context", "code", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--tech-data", type=Path)
+    parser.add_argument("--only", choices=FIELD_GUIDE_PARTS)
     args = parser.parse_args()
-    result = extract(args.context, args.code, args.output, args.tech_data)
+    result = extract(
+        args.context, args.code, args.output, args.tech_data, only=args.only
+    )
     print(json.dumps(dict(event="field-guide", **result["coverage"])))
 
 

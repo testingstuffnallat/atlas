@@ -1008,6 +1008,47 @@ pub(crate) fn load_document(data_dir: &Path) -> Result<Document, String> {
     // event and must not make every valid record unavailable. Genuinely
     // duplicate or malformed named records are still rejected below.
     document.events.retain(|event| !event.id.trim().is_empty());
+    // Audio links live in the audio section's owned index; event
+    // entries themselves carry no audio fields in format v2.
+    #[derive(Deserialize, Default)]
+    struct AudioIndex {
+        #[serde(default)]
+        tracks: BTreeMap<String, AudioRow>,
+        #[serde(default)]
+        extra_events: Vec<Event>,
+        #[serde(default)]
+        media_version: u32,
+    }
+    #[derive(Deserialize, Default)]
+    struct AudioRow {
+        #[serde(default)]
+        audio: Vec<crate::audio::Track>,
+        #[serde(default)]
+        unavailable_audio: Vec<String>,
+    }
+    if let Ok(bytes) = std::fs::read(data_dir.join("event-audio.json"))
+        && bytes.len() <= 64 * 1024 * 1024
+        && let Ok(index) = serde_json::from_slice::<AudioIndex>(&bytes)
+    {
+        let existing: HashSet<String> = document
+            .events
+            .iter()
+            .map(|event| event.id.clone())
+            .collect();
+        document.events.extend(
+            index
+                .extra_events
+                .into_iter()
+                .filter(|event| !existing.contains(&event.id)),
+        );
+        for event in &mut document.events {
+            if let Some(row) = index.tracks.get(&event.id) {
+                event.audio = row.audio.clone();
+                event.unavailable_audio = row.unavailable_audio.clone();
+            }
+        }
+        document.media_version = index.media_version;
+    }
     for event in &mut document.events {
         if event.title.trim().is_empty() {
             event.title = crate::companion_data::pretty(&event.id);

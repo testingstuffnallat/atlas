@@ -29,7 +29,7 @@ This guide describes how Atlas is divided up and the contracts that keep importe
 - `src/encyclopedia.rs`, `src/crafting.rs`, `src/events.rs`, and `src/saves.rs` each own one non-map screen. Keep screen-specific selection and search state inside that screen. Shared save state is passed as an `Arc<serde_json::Value>` snapshot; screens must not independently reread the save folder.
 - `src/crafting_model.rs` builds the recipe graph and material plan. It is intentionally separate from egui rendering so recipe expansion, quantity arithmetic, and checklist completion can be reasoned about independently.
 - `src/audio.rs` reads only the locally imported audio index and files. It guards media paths before opening files and owns playback state.
-- `src/data_manager.rs` presents import/delete actions. `distribution/data-sections.json` is the authored catalog of independently replaceable datasets. Keep that catalog consistent with `importer/data_sections.py`, which resolves dataset ownership, prerequisites, and files for the importer.
+- `src/data_manager.rs` presents import/delete actions. `importer/registry.json` is the one authored registry of sections, scripts, intermediates, checkboxes and Basic presets; Rust embeds it and the Python orchestrator reads it.
 - `src/setup.rs` starts imports and locates app resources and the local Python runtime. Import the user's game into the application data directory; do not treat a working-tree fixture as an installed cache.
 - `importer/import_game.py` coordinates extraction, validation, and publication. Its extractors under `tools/` read local game files and write generated datasets. Publication is staged so a failed import does not replace the last valid data.
 - `distribution/package_release.py` bundles the application and authored tools, then audits the package for game assets. `distribution/tests/` tests the packaging rules.
@@ -67,8 +67,8 @@ When extending save coverage, first confirm the field definitions and serializat
 Imported game-derived files live under each game's `data/` folder inside the chosen Atlas root (the platform default folder, or the custom folder named by the pointer file; see `src/storage.rs`). Personal settings and crafting selections live alongside that directory, not inside an imported dataset. The Import data manager removes or replaces only files owned by the selected catalog section. If a new generated file is added, update all of these places:
 
 1. the relevant extractor and its validation;
-2. `distribution/data-sections.json` and `importer/data_sections.py` ownership;
-3. full import publication and section import behavior in `importer/import_game.py`;
+2. `importer/registry.json` section/script ownership;
+3. the single-purpose script in `importer/scripts/` and its stage in `importer/lib/stages.py`;
 4. release audit exclusions in `distribution/package_release.py` if the file contains game-derived data;
 5. documentation for the import/delete behavior.
 
@@ -105,7 +105,7 @@ Condition checks in `saves.rs` recognize the exact predicate wording emitted by 
 
 `extract_encyclopedia_details.py` joins these records to PDA entries, scanner tables, default/analysis/compound technology unlocks, recipes, story effects and literal encyclopedia grants discovered by Cecil. Defaults are distinct from runtime rules; Warper melee uses its evaluated attack curve, while spawner settings remain separately labelled. Base integrity uses named cell/face tables and the game's depth expression, not a fabricated universal per-part total. Encyclopedia reference data contains statistics and acquisition rules; model viewing and model imports are no longer part of Encyclopedia.
 
-`extract_world_features.py` places prefab-local arch and collider geometry through serialized world-instance transforms. `PrecursorTeleporter.warpToPos` is the direct destination. Destination-only markers do not imply a reverse link. Brine bounds distinguish acid triggers from non-acidic atmosphere volumes. Optional `world-features.json` is validated by the cache loader; old imports remain usable.
+`extract_world_features.py` places prefab-local arch and collider geometry through serialized world-instance transforms. `PrecursorTeleporter.warpToPos` is the direct destination. Destination-only markers do not imply a reverse link. Brine bounds distinguish acid triggers from non-acidic atmosphere volumes. Alien Arch Links and Brine Pools are separate Unfinished imports (`alien-arch-links.json`, Subnautica-only `brine-pools.json`), default off and excluded from ordinary Map completeness; legacy `world-features.json` is recognised and materialised into the split files.
 
 The 3D viewer filters its element buffer on layer changes. The surface keeps its full submerged shell, while enclosed cave floor/ceiling intervals determine cave membership; a 12-metre tolerance accommodates the 8-metre optimized viewing mesh. Vertical range and manual cuts are shader constraints. Borders never substitute sea level for missing terrain heights. `ModelPreview` shares the renderer while owning a separate camera and GPU resources. Reference extraction tests use synthetic data; real game fixtures stay outside this repository.
 
@@ -138,7 +138,7 @@ Successful imports retain reusable model/texture batches and parsed model output
 
 ### Terrain reuse and concurrency
 
-`importer/terrain_cache.py` owns the bounded local result cache. Restore verifies
+The terrain stage owns its bounded local result cache. Restore verifies
 all files before copying them into the private build directory; never hard-link
 mutable build outputs back to this cache. `cleanup_import_work` preserves the
 cache after successful imports. Update its key/version when changing terrain
@@ -250,7 +250,7 @@ terrain and other imported data do not need to be replaced.
 
 ## Planning tools
 
-`tools/extract_planning.py` reads the selected installation's scanner tables, unlock prerequisites, fuel tables, temperature curves and day/night timings. Its `planning.json` is private imported data, never a shipped resource. The independent **Planning** import runs after map/events during initial setup so location and event unlock routes can be joined. Replace Planning after replacing those sources. Missing serialized fields remain unknown.
+`tools/extract_planning.py` reads the selected installation's scanner tables, unlock prerequisites, fuel tables, temperature curves and day/night timings. Its output is partitioned at publish into private Blueprint, Scanner, Temperature, Fuel and Power, and Command Rules imports, never shipped resources. Generation is shared; ownership, status and deletion are per split file. Legacy `planning.json` is recognised. Missing serialized fields remain unknown.
 
 `src/planning.rs` owns blueprint/fuel tools, cached 2D temperature and Scanner Room coverage overlays, and the day/night power integrator. Scanner coverage uses the existing candidate/slot compatibility predicate and full XYZ distance; it does not claim runtime ResourceTracker visibility. Temperature uses imported biome baselines and Hermite curves, excluding local heat targets and Perlin noise. Solar forecasting deliberately declares its smooth daylight approximation. Disconnected planner bases are simulated independently using cached steady-state totals.
 
@@ -261,7 +261,7 @@ Save decoding emits a unique pickupable `inventory_items` ledger with nearest-co
 
 `src/companion.rs` owns the Tools sidebar and user-owned session state. Its views under `src/companion/` share the same cards, secondary text, status colours and native disclosure headers. `companion_data.rs` lazily refreshes small reference tables by path and modification time; missing numerical fields stay `None`. Food input is virtualized and icons are cached. Site comparisons clone a bounded spatial snapshot onto a worker and discard results if the requested sites changed meanwhile.
 
-`tools/extract_field_guide.py` derives nutrition, spoilage, growth, fruit-return intervals and breeding conditions from imported prefab components and the selected game code. The independent `field-guide` import prepares missing Encyclopedia/Planning inputs and publishes only the derived table. It does not assume missing respawn rules prove that resources are finite, or infer seed/fruit relationships from spelling. `plantTechType` can establish a seed-to-mature-plant route, but does not establish harvested quantities.
+`tools/extract_field_guide.py` derives nutrition, spoilage, growth, fruit-return intervals and breeding conditions from imported prefab components and the selected game code. Food, Garden and Resource Renewal Rules are separate imports partitioned from shared field-guide generation; they prepare missing Encyclopedia Statistics prefab input and publish only the selected derived tables. Legacy `field-guide.json` is recognised. It does not assume missing respawn rules prove that resources are finite, or infer seed/fruit relationships from spelling. `plantTechType` can establish a seed-to-mature-plant route, but does not establish harvested quantities.
 
 `tools/save_base_plans.py` decodes the ordered Base cell, face, link, mask and glass arrays. Packed repeated values must retain their order and duplicates, and repeated link/mask byte chunks count in order the same way; `read_save.numbers()` is only for sets of technology IDs. Grid origins, occupied cells, corridor connections and rotated multi-cell rooms use the confirmed saved schema. The declared grid shape is authoritative if an array retains trailing capacity: only its prefix is decoded, the remainder is counted in bounded chunks without expanding or copying it, and one trailing policy applies at every size. Discarded entries proven non-empty are reported rather than silently imported, multi-byte encodings of an empty value still count as empty, and discarded data that is incomplete or invalid, or beyond the per-array classification scan budget, is reported as entries Atlas could not tell were empty rather than guessed either way; malformed data inside the declared prefix still rejects that base. Unsupported positions/furniture are reported rather than guessed. The helper is embedded before the read-only save reader and sent over stdin, avoiding Windows command-length limits. The example save contains no player Base records; synthetic grid fixtures cover conversion instead.
 

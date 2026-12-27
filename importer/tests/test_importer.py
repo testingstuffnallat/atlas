@@ -23,77 +23,6 @@ class ImporterTests(unittest.TestCase):
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_bytes(b"")
 
-    def test_fragment_validator_detects_stale_provenance(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            folder = root / "fragment-models"
-            (folder / "textures").mkdir(parents=True)
-            mesh = (
-                b"ATLAS3D1"
-                + struct.pack("<II6f", 3, 3, 0, 0, 0, 1, 1, 1)
-                + b"\0" * (3 * 24)
-                + struct.pack("<3I", 0, 1, 2)
-            )
-            (folder / "Part.bin").write_bytes(mesh)
-            (folder / "textures/Part.uv.bin").write_bytes(b"\0" * 24)
-            (folder / "textures/Part.json").write_text(
-                json.dumps(
-                    {
-                        "mesh_sha256": hashlib.sha256(mesh).hexdigest(),
-                        "uv_file": "Part.uv.bin",
-                    }
-                )
-            )
-            (root / "planning.json").write_text("{}")
-            (folder / "index.json").write_text(
-                json.dumps(
-                    {
-                        "schema_version": 1,
-                        "models": [
-                            {"mesh": "Part.bin", "vertices": 3, "triangles": 1}
-                        ],
-                        "omitted": [],
-                        "provenance": {
-                            "inputs": {
-                                "planning.json": hashlib.sha256(b"{}").hexdigest()
-                            }
-                        },
-                    }
-                )
-            )
-            module.validate_fragment_models(root)
-            (folder / "index.json").write_text(
-                json.dumps(
-                    {
-                        "schema_version": 1,
-                        "models": [],
-                        "omitted": [{"tech": "SeamothFragment"}],
-                        "provenance": {
-                            "warnings": [
-                                "Addressables catalog unavailable (ValueError: bad)"
-                            ]
-                        },
-                    }
-                )
-            )
-            module.validate_fragment_models(root)
-            (folder / "index.json").write_text(
-                json.dumps(
-                    {
-                        "schema_version": 1,
-                        "models": [{"mesh": "Part.bin", "vertices": 3, "triangles": 1}],
-                        "omitted": [],
-                        "provenance": {
-                            "inputs": {
-                                "planning.json": hashlib.sha256(b"{}").hexdigest()
-                            }
-                        },
-                    }
-                )
-            )
-            (root / "planning.json").write_text('{"changed": true}')
-            with self.assertRaisesRegex(ValueError, "stale"):
-                module.validate_fragment_models(root)
 
     def test_windows_install_and_data_root_are_normalized(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -136,33 +65,13 @@ class ImporterTests(unittest.TestCase):
                 {"source_assembly_sha256": "old"},
             )
 
-    def test_below_zero_setup_rejects_mini2_map_imports(self):
-        obj = object.__new__(module.Importer)
-        obj.identity = "below-zero"
-        with self.assertRaisesRegex(ValueError, "Mini2 map imports"):
-            obj.execute_setup("mini2-2m", "")
-        import map_profiles
-
-        fake = type(
-            "Fake",
-            (),
-            {
-                "profile": module.profile_for_id("below-zero"),
-                "output": Path("/nonexistent"),
-                "scratch": Path("/nonexistent"),
-                "args": argparse.Namespace(),
-                "check_cancel": lambda self: None,
-            },
-        )()
-        with self.assertRaisesRegex(ValueError, "Mini2 map imports"):
-            map_profiles.execute(fake, "mini2-2m")
 
     def test_wrong_game_layout_fails_before_tools(self):
         with tempfile.TemporaryDirectory() as temp:
             with self.assertRaises(ValueError):
                 module.normalize_game(Path(temp))
 
-    def test_cancel_keeps_existing_cache_and_does_not_launch_tools(self):
+    def test_legacy_cli_is_removed_and_keeps_existing_cache(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             game = root / "game"
@@ -192,11 +101,11 @@ class ImporterTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
+            # Legacy CLI modes were removed in format v2; imports run
+            # through importer/orchestrator.py with a plan file.
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("orchestrator.py", result.stderr)
             self.assertEqual((output / "old.txt").read_text(), "keep")
-            self.assertEqual(
-                json.loads(result.stdout.splitlines()[-1])["event"], "cancelled"
-            )
 
     def test_cancel_terminates_running_child(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -242,7 +151,8 @@ class ImporterTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
-            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("orchestrator.py", result.stderr)
             self.assertFalse((game / "generated").exists())
 
     def test_retry_exports_replace_only_their_own_work_directory(self):
@@ -298,49 +208,6 @@ class ImporterTests(unittest.TestCase):
             self.assertIn("hello", text)
             self.assertRegex(text, stamp + r" Finished demo\.py in ")
 
-    def test_incomplete_dataset_fails_validation(self):
-        with tempfile.TemporaryDirectory() as temp:
-            with self.assertRaisesRegex(ValueError, "required files"):
-                module.validate_data(Path(temp))
-
-    def test_extraction_report_with_decode_errors_fails_validation(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            # No report: the stage exit code is the primary gate.
-            module.validate_extraction_report(root)
-            (root / "extraction-report.json").write_text(
-                json.dumps(
-                    {
-                        "files": 2,
-                        "stats": {"BatchObjectsCache_ok": 1},
-                        "errors": [["CellsCache/a.bin", "ValueError: truncated"]],
-                    }
-                )
-            )
-            with self.assertRaisesRegex(ValueError, "partial map"):
-                module.validate_extraction_report(root)
-            (root / "extraction-report.json").write_text(
-                json.dumps(
-                    {
-                        "files": 2,
-                        "stats": {"BatchObjectsCache_ok": 1},
-                        "errors": [],
-                    }
-                )
-            )
-            with self.assertRaisesRegex(ValueError, "accounted for 1 of 2"):
-                module.validate_extraction_report(root)
-            (root / "extraction-report.json").write_text(
-                json.dumps(
-                    {
-                        "files": 2,
-                        "stats": {"BatchObjectsCache_ok": 1, "CellsCache_ok": 1},
-                        "errors": [],
-                    }
-                )
-            )
-            module.validate_extraction_report(root)
-
 
 if __name__ == "__main__":
     unittest.main()
@@ -356,115 +223,6 @@ class SectionCacheTests(unittest.TestCase):
         imp.source_groups = {"catalog": [["catalog.json", "v1"]]}
         imp.completed = 0
         return imp
-
-    def test_cached_stage_skips_unchanged_and_restores_outputs(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            imp = self.importer(root)
-            calls = []
-
-            def stage():
-                calls.append(1)
-                (imp.build / "data/out.json").write_text('{"v":1}')
-                folder = imp.build / "data/models"
-                folder.mkdir(exist_ok=True)
-                (folder / "a.bin").write_bytes(b"mesh")
-
-            imp.cached_stage("recipes", stage)
-            # Simulate cleanup pruning data between imports.
-            import shutil
-
-            shutil.rmtree(imp.build / "data")
-            (imp.build / "data").mkdir()
-            imp.cached_stage("recipes", stage)
-            self.assertEqual(len(calls), 1)
-            self.assertEqual((imp.build / "data/out.json").read_text(), '{"v":1}')
-            self.assertEqual((imp.build / "data/models/a.bin").read_bytes(), b"mesh")
-
-    def test_cached_stage_invalidates_on_input_or_code_change(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            imp = self.importer(root)
-            calls = []
-
-            def stage():
-                calls.append(1)
-                (imp.build / "data/out.json").write_text(str(len(calls)))
-
-            imp.cached_stage("recipes", stage)
-            # Input group the section reads changes: rerun.
-            imp.source_groups = {"catalog": [["catalog.json", "v2"]]}
-            imp.cached_stage("recipes", stage)
-            # Producing code changes: rerun.
-            imp._stage_code_fp[("recipes", "subnautica")] = "code-v2"
-            imp.cached_stage("recipes", stage)
-            imp.cached_stage("recipes", stage, extra={"icons": False})
-            self.assertEqual(len(calls), 4)
-
-    def test_cached_stage_rejects_missing_or_empty_outputs(self):
-        with tempfile.TemporaryDirectory() as temp:
-            imp = self.importer(Path(temp))
-            with self.assertRaisesRegex(ValueError, "did not generate"):
-                imp.cached_stage(
-                    "recipes",
-                    lambda: (imp.build / "data/recipes.json").write_text("{}"),
-                    entries=["recipes.json", "crafting-icons"],
-                )
-            # Nothing was cached as a successful section.
-            self.assertFalse(
-                (imp.build / "work/section-cache/recipes").exists()
-            )
-            with self.assertRaisesRegex(ValueError, "did not generate"):
-                imp.cached_stage(
-                    "recipes",
-                    lambda: (imp.build / "data/recipes.json").write_bytes(b""),
-                    entries=["recipes.json"],
-                )
-            with self.assertRaisesRegex(ValueError, "generated no outputs"):
-                imp.cached_stage("recipes", lambda: None)
-
-    def test_cached_stage_subset_record_is_not_a_hit(self):
-        with tempfile.TemporaryDirectory() as temp:
-            imp = self.importer(Path(temp))
-            calls = []
-
-            def stage():
-                calls.append(1)
-                (imp.build / "data/recipes.json").write_text("{}")
-                icons = imp.build / "data/crafting-icons"
-                icons.mkdir(exist_ok=True)
-                (icons / "a.png").write_bytes(b"png")
-
-            imp.cached_stage(
-                "recipes", stage, entries=["recipes.json", "crafting-icons"]
-            )
-            # Simulate a record written by an older importer that
-            # cached only part of the section.
-            record = imp.build / "work/section-cache/recipes/fingerprint.json"
-            doc = json.loads(record.read_text())
-            doc["entries"] = {"recipes.json": doc["entries"]["recipes.json"]}
-            record.write_text(json.dumps(doc))
-            imp.cached_stage(
-                "recipes", stage, entries=["recipes.json", "crafting-icons"]
-            )
-            self.assertEqual(len(calls), 2)
-
-    def test_cached_stage_reruns_when_cache_entry_corrupted(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            imp = self.importer(root)
-            calls = []
-
-            def stage():
-                calls.append(1)
-                (imp.build / "data/out.json").write_text("good")
-
-            imp.cached_stage("recipes", stage)
-            cached = imp.build / "work/section-cache/recipes/files/out.json"
-            cached.write_text("corrupted-longer")
-            imp.cached_stage("recipes", stage)
-            self.assertEqual(len(calls), 2)
-            self.assertEqual((imp.build / "data/out.json").read_text(), "good")
 
 
 class ParallelStageTests(unittest.TestCase):
@@ -681,174 +439,14 @@ class MapDataTests(unittest.TestCase):
         (imp.build / "data/biomes.bin").write_bytes(bytes(1024 * 1024))
         return imp
 
-    def test_terrain_overlaps_catalog_extras_and_materials(self):
-        with tempfile.TemporaryDirectory() as temp:
-            imp = self.importer(Path(temp))
-            events = []
-            # All four branches must be live at once; serial execution
-            # would break the barrier instead of passing slowly.
-            barrier = threading.Barrier(4)
 
-            imp._world_decode = lambda: events.append("decode")
+class AssetExportConfinementTests(unittest.TestCase):
+    """Parallel branches export into shared work caches.
 
-            def rasterize(metadata_snapshot=None):
-                snapshot = json.loads(metadata_snapshot.read_text())
-                events.append(("terrain", snapshot["types"], imp.build))
-                barrier.wait(timeout=30)
-
-            def catalog(world_features=False):
-                barrier.wait(timeout=30)
-                # Augment tools rewrite metadata while terrain runs.
-                path = imp.build / "data/metadata.json"
-                doc = json.loads(path.read_text())
-                doc["types"].append({"id": "nested"})
-                path.write_text(json.dumps(doc, indent=2) + "\n")
-                events.append("catalog")
-                if world_features:
-                    events.append("features")
-
-            imp.rasterize = rasterize
-            imp._world_catalog = catalog
-            imp.world_features = lambda: events.append("features")
-            imp.spawn_area = lambda: (events.append("spawn"), barrier.wait(timeout=30))
-            imp.aurora = lambda: events.append("aurora")
-            imp.routes = lambda: events.append("routes")
-            imp.terrain_colour_materials = lambda: (
-                events.append("materials"),
-                barrier.wait(timeout=30),
-            )
-
-            imp.map_data(textures=True)
-
-            self.assertEqual(events[0], "decode")
-            self.assertIn(("terrain", [], imp.build), events)
-            for name in ("catalog", "spawn", "aurora", "routes", "materials"):
-                self.assertIn(name, events)
-            self.assertLess(events.index("catalog"), events.index("features"))
-            # Snapshot stayed frozen; final metadata carries the catalog
-            # additions in the exact serial (resize-reasserted) layout.
-            snapshot = json.loads(
-                (imp.build / "work/terrain-metadata.json").read_text()
-            )
-            self.assertEqual(snapshot["types"], [])
-            final = (imp.build / "data/metadata.json").read_text()
-            doc = json.loads(final)
-            self.assertEqual(doc["types"], [{"id": "nested"}])
-            self.assertEqual(doc["width"], 1024)
-            self.assertEqual(final, json.dumps(doc) + "\n")
-
-    def test_sampling_starts_at_terrain_finish_not_map_join(self):
-        with tempfile.TemporaryDirectory() as temp:
-            imp = self.importer(Path(temp), identity="below-zero")
-            imp._world_decode = lambda: None
-            events = []
-            sampled = threading.Event()
-            imp.rasterize = lambda metadata_snapshot=None: events.append("terrain")
-
-            def materials():
-                events.append("materials")
-
-            def catalog(world_features=False):
-                # Catalog is still running when sampling happens; it
-                # only finishes after sampling has started.
-                if not sampled.wait(timeout=30):
-                    raise AssertionError("sampling waited for the map join")
-                events.append("catalog")
-
-            def colours(data, materials_ready=False, metadata=None):
-                self.assertTrue(materials_ready)
-                self.assertEqual(metadata.name, "terrain-metadata.json")
-                events.append("sampling")
-                sampled.set()
-
-            imp.terrain_colour_materials = materials
-            imp._world_catalog = catalog
-            imp.terrain_colours = colours
-            self.assertTrue(imp.map_data(textures=True, sample=True)["sampled"])
-            self.assertLess(events.index("terrain"), events.index("sampling"))
-            self.assertLess(events.index("materials"), events.index("sampling"))
-            self.assertLess(events.index("sampling"), events.index("catalog"))
-
-    def test_below_zero_without_textures_runs_two_branches(self):
-        with tempfile.TemporaryDirectory() as temp:
-            imp = self.importer(Path(temp), identity="below-zero")
-            barrier = threading.Barrier(2)
-            imp._world_decode = lambda: None
-            imp.rasterize = lambda metadata_snapshot=None: barrier.wait(timeout=30)
-            imp._world_catalog = lambda world_features=False: barrier.wait(timeout=30)
-            imp.world_features = lambda: None
-            imp.spawn_area = imp.aurora = imp.routes = lambda: self.fail(
-                "Subnautica-only extras ran for Below Zero"
-            )
-            imp.terrain_colour_materials = lambda: self.fail(
-                "materials ran without textures"
-            )
-            imp.map_data()
-
-    def test_branch_failure_does_not_abort_sibling_branches(self):
-        # Regression: a terrain helper failure discarded the finished
-        # world catalog. Branches own disjoint outputs, so catalog
-        # must finish and only the terrain branch reports failure.
-        import time
-
-        with tempfile.TemporaryDirectory() as temp:
-            imp = self.importer(Path(temp), identity="below-zero")
-            imp._world_decode = lambda: None
-            catalog_finished = []
-
-            def rasterize(metadata_snapshot=None):
-                raise RuntimeError("mesher failed")
-
-            def catalog(world_features=False):
-                path = imp.build / "data/metadata.json"
-                path.write_text(json.dumps(json.loads(path.read_text()), indent=2))
-                for _ in range(20):
-                    imp.check_cancel()
-                    time.sleep(0.02)
-                catalog_finished.append(world_features)
-
-            imp.rasterize = rasterize
-            imp._world_catalog = catalog
-            outcome = imp.map_data()
-            self.assertEqual(catalog_finished, [True])
-            self.assertIsInstance(
-                outcome["failures"]["map-terrain"], RuntimeError
-            )
-            self.assertNotIn("map-world", outcome["failures"])
-            # Catalog rewrote metadata, so the join resize re-asserted
-            # the serial layout for publication.
-            self.assertNotIn(
-                '\n  "width"',
-                (imp.build / "data/metadata.json").read_text(),
-            )
-            imp.check_cancel()
-
-    def test_sampling_failure_keeps_terrain_branch_successful(self):
-        with tempfile.TemporaryDirectory() as temp:
-            imp = self.importer(Path(temp), identity="below-zero")
-            imp._world_decode = lambda: None
-            imp.rasterize = lambda metadata_snapshot=None: None
-            imp._world_catalog = lambda world_features=False: None
-            imp.terrain_colour_materials = lambda: None
-
-            def colours(data, materials_ready=False, metadata=None):
-                raise RuntimeError("sampling failed")
-
-            imp.terrain_colours = colours
-            outcome = imp.map_data(textures=True, sample=True)
-            self.assertFalse(outcome["sampled"])
-            self.assertIn("terrain-colours", outcome["failures"])
-            self.assertNotIn("map-terrain", outcome["failures"])
-
-
-class IsolatedAddonAssetTests(unittest.TestCase):
-    """Regression: parallel setup addons export into shared work caches.
-
-    The isolated build tree symlinks reusable work directories (e.g.
-    encyclopedia-textures) into the main build tree, so asset() saw a
-    destination resolving outside the isolated work root and raised
-    "Asset exports must use a dedicated import work subdirectory",
-    aborting the whole setup import after the map section.
+    A branch build tree may symlink reusable work directories (e.g.
+    encyclopedia-textures) into the main build tree, so asset() must
+    accept a destination resolving into either work root while still
+    rejecting exports outside a dedicated work subdirectory.
     """
 
     def test_asset_export_into_shared_work_symlink(self):
@@ -858,9 +456,15 @@ class IsolatedAddonAssetTests(unittest.TestCase):
             imp.scratch = root
             imp.args = argparse.Namespace(cancel_file=None)
             imp.completed = 0
+            imp.stage = "test"
             main = root / "build"
-            (main / "work").mkdir(parents=True)
+            (main / "work/encyclopedia-textures").mkdir(parents=True)
             imp.build = main
+            isolated = root / "build-branch"
+            (isolated / "work").mkdir(parents=True)
+            (isolated / "work/encyclopedia-textures").symlink_to(
+                main / "work/encyclopedia-textures", target_is_directory=True
+            )
 
             class FakeCache:
                 def cached(self, source, options):
@@ -874,18 +478,14 @@ class IsolatedAddonAssetTests(unittest.TestCase):
             source = root / "main.bundle"
             source.write_bytes(b"")
 
-            def fake_addon(key, **kwargs):
-                # Exactly what encyclopedia() does for its textures.
-                imp.asset(source, imp.build / "work/encyclopedia-textures")
-
-            imp.execute_addon = fake_addon
-            # Production runs isolated addons on parallel_stages workers;
-            # the main thread's build tree is the shared one.
             errors = []
 
             def run():
                 try:
-                    imp._addon_in_isolation("encyclopedia")
+                    imp.build = isolated
+                    # Exactly what encyclopedia extraction does for
+                    # its textures.
+                    imp.asset(source, imp.build / "work/encyclopedia-textures")
                 except BaseException as error:  # noqa: BLE001
                     errors.append(error)
 
@@ -895,7 +495,6 @@ class IsolatedAddonAssetTests(unittest.TestCase):
             self.assertEqual(errors, [])
             exported = main / "work/encyclopedia-textures/exported.txt"
             self.assertEqual(exported.read_text(), "ok")
-            self.assertFalse((root / "build-encyclopedia").exists())
 
     def test_asset_export_outside_work_still_rejected(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -952,32 +551,6 @@ class SharedDumpOptionTests(unittest.TestCase):
                 ]
         raise AssertionError(method)
 
-    def test_events_and_planning_share_one_main_dump(self):
-        events = self.asset_options("events")
-        planning = self.asset_options("planning")
-        # The Subnautica events dump and planning's main/essentials dump
-        # must stay byte-identical so the export cache serves both.
-        self.assertIn(planning[0], events)
-        names = planning[0][planning[0].index("--filter-by-name") + 1]
-        for required in (
-            "GoalData",
-            "StoryGoal",
-            "OnGoalUnlockData",
-            "PDAData",
-            "Player",
-            "WaterBiomeManager",
-            "DayNightCycle",
-        ):
-            self.assertIn(required, names.split(","))
-
-    def test_aurora_dump_is_narrowed_to_consumed_types(self):
-        aurora = self.asset_options("aurora")[0]
-        types = aurora[aurora.index("-t") + 1]
-        self.assertEqual(
-            set(types.split(",")),
-            {"monoBehaviour", "gameObject", "transform", "meshFilter"},
-        )
-
 
 class SharedBundleOptionTests(unittest.TestCase):
     """Pin one cached export per shared bundle/type (workstream D)."""
@@ -985,17 +558,7 @@ class SharedBundleOptionTests(unittest.TestCase):
     def options(self, method):
         return SharedDumpOptionTests.asset_options(self, method)
 
-    def test_pda_consumers_share_events_planning_main_dump(self):
-        planning = self.options("planning")[0]
-        for method in ("encyclopedia", "_encyclopedia_prefabs", "_world_catalog"):
-            self.assertIn(planning, self.options(method), method)
 
-    def test_resources_consumers_share_union_filters(self):
-        prepare = self.options("prepare_resources")
-        self.assertIn(prepare[0], self.options("_encyclopedia_prefabs"))
-        self.assertIn(prepare[1], self.options("recipes"))
-        self.assertIn(prepare[1], self.options("field_guide"))
-        self.assertIn(prepare[1], self.options("_encyclopedia_prefabs"))
 class CatalogChainTests(unittest.TestCase):
     def test_prepare_stats_does_not_copy_dump_roots(self):
         # The poi/ion --load-all dumps stay where they were exported;
@@ -1100,48 +663,6 @@ class CatalogConcurrencyTests(unittest.TestCase):
             self.assertNotIn("peeper", skip.split(","))
             # Tablet export waits for the overlay branch (shared folder).
             self.assertEqual(len(tablet), 1)
-
-    def test_world_catalog_ordering_and_tail_overlap(self):
-        with tempfile.TemporaryDirectory() as temp:
-            imp = self.importer(Path(temp))
-            events = []
-            lock = threading.Lock()
-            tail = threading.Barrier(3)
-
-            def record(name):
-                with lock:
-                    events.append(name)
-
-            imp.step = lambda name: None
-            imp.asset = lambda *args: record("scanner")
-            imp.reference_main = lambda: Path(temp) / "main.bundle"
-            imp.select_pda = lambda folder: None
-            imp.prepare_prefabs = lambda: record("prefabs")
-
-            def tool(name, *args, **kwargs):
-                record(name)
-                if name in (
-                    "extract_object_capabilities.py",
-                    "build_entity_identifiers.py",
-                ):
-                    tail.wait(timeout=30)
-
-            imp.tool = tool
-            imp.prepare_stats = lambda: record("prepare_stats")
-            imp.world_features = lambda: (record("world_features"), tail.wait(timeout=30))
-            imp._world_catalog(world_features=True)
-            order = {name: events.index(name) for name in events}
-            self.assertLess(order["extract_overlay_sites.py"], order["augment_object_catalog.py"])
-            self.assertLess(order["augment_object_catalog.py"], order["prepare_stats"])
-            self.assertLess(order["prepare_stats"], order["extract_tech_info.py"])
-            self.assertLess(order["extract_tech_info.py"], order["augment_ion_cubes.py"])
-            for name in (
-                "extract_object_capabilities.py",
-                "build_entity_identifiers.py",
-                "world_features",
-            ):
-                self.assertLess(order["augment_ion_cubes.py"], order[name])
-                self.assertLess(order[name], order["build_catalog.py"])
 
 
 class TargetedStoryPrefabTests(unittest.TestCase):

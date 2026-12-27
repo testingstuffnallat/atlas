@@ -27,12 +27,25 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+/// In-memory failure record. On disk it is the orchestrator's
+/// flat `{key: {message, failed_at_unix}}` map, shared with
+/// `importer/orchestrator.py`; the older wrapped
+/// `{version, failures}` form is read once and rewritten flat.
+#[derive(Clone, Debug, Default)]
 struct Document {
-    #[serde(default)]
-    version: u32,
-    #[serde(default)]
     failures: BTreeMap<String, Failure>,
+}
+
+/// Normalise orchestrator artifact keys to the Rust failure-key
+/// form (`grids` -> `grid`, `palette:palette` -> `palette`).
+pub fn normalize_key(key: &str) -> String {
+    if key == "map-artifact:palette:palette" {
+        "map-artifact:palette".into()
+    } else if let Some(rest) = key.strip_prefix("map-artifact:grids:") {
+        format!("map-artifact:grid:{rest}")
+    } else {
+        key.to_owned()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -42,7 +55,6 @@ pub struct Failure {
 }
 
 const MAX_BYTES: u64 = 1024 * 1024;
-const CURRENT_VERSION: u32 = 1;
 
 /// State directory for a dataset folder. Normal layout is
 /// `<state>/data`; a legacy flat dataset is the state folder itself,
@@ -95,16 +107,36 @@ fn load(path: &Path) -> Load {
         Ok(bytes) => bytes,
         Err(error) => return Load::Corrupt(error.to_string()),
     };
-    let mut doc = match serde_json::from_slice::<Document>(&bytes) {
-        Ok(doc) => doc,
+    let value: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
         Err(error) => return Load::Corrupt(error.to_string()),
     };
-    if doc.version > CURRENT_VERSION {
-        return Load::Corrupt(format!(
-            "written by a newer Atlas (version {})",
-            doc.version
-        ));
-    }
+    let Some(object) = value.as_object() else {
+        return Load::Corrupt("not a JSON object".into());
+    };
+    // Wrapped legacy form vs the orchestrator's flat map.
+    let failures_value = if object.contains_key("failures") || object.contains_key("version") {
+        if object
+            .get("version")
+            .and_then(|version| version.as_u64())
+            .is_some_and(|version| version > 1)
+        {
+            return Load::Corrupt("written by a newer Atlas".into());
+        }
+        object.get("failures").cloned().unwrap_or_default()
+    } else {
+        value.clone()
+    };
+    let failures: BTreeMap<String, Failure> = match serde_json::from_value(failures_value) {
+        Ok(failures) => failures,
+        Err(error) => return Load::Corrupt(error.to_string()),
+    };
+    let mut doc = Document {
+        failures: failures
+            .into_iter()
+            .map(|(key, failure)| (normalize_key(&key), failure))
+            .collect(),
+    };
     let before = doc.failures.len();
     doc.failures
         .retain(|key, failure| valid_key(key) && failure.message.len() <= 4096);
@@ -170,14 +202,14 @@ pub fn failures_for_data(root: &Path) -> BTreeMap<String, Failure> {
 
 pub fn failed_for_data(root: &Path, key: &str) -> bool {
     match read_document(&path_for_data(root)) {
-        Ok(doc) => doc.failures.contains_key(key),
+        Ok(doc) => doc.failures.contains_key(&normalize_key(key)),
         Err(_) => true,
     }
 }
 
 pub fn failed_in_state(state_dir: &Path, key: &str) -> bool {
     match read_document(&state_dir.join("import-failures.json")) {
-        Ok(doc) => doc.failures.contains_key(key),
+        Ok(doc) => doc.failures.contains_key(&normalize_key(key)),
         Err(_) => true,
     }
 }
@@ -185,7 +217,9 @@ pub fn failed_in_state(state_dir: &Path, key: &str) -> bool {
 /// Any of `keys` failed for this dataset (fail-closed on corrupt).
 pub fn any_failed_for_data(root: &Path, keys: &[&str]) -> bool {
     match read_document(&path_for_data(root)) {
-        Ok(doc) => keys.iter().any(|key| doc.failures.contains_key(*key)),
+        Ok(doc) => keys
+            .iter()
+            .any(|key| doc.failures.contains_key(&normalize_key(key))),
         Err(_) => true,
     }
 }
@@ -268,8 +302,8 @@ fn update(
     let path = state_dir.join("import-failures.json");
     let mut doc = read_document(&path)?;
     change(&mut doc.failures);
-    doc.version = CURRENT_VERSION;
-    crate::persistence::write_json(&path, &doc).map_err(|error| {
+    // Flat orchestrator form, never the wrapped legacy form.
+    crate::persistence::write_json(&path, &doc.failures).map_err(|error| {
         format!(
             "Could not save the failed-import record {}: {error}",
             path.display()
@@ -278,85 +312,88 @@ fn update(
 }
 
 pub fn mark(state_dir: &Path, key: &str, message: &str) -> Result<(), String> {
-    if !valid_key(key) {
+    let key = normalize_key(key);
+    if !valid_key(&key) {
         return Err(format!("Invalid failed-import option key: {key}"));
     }
     let message = message.chars().take(4096).collect::<String>();
+    let failure = Failure {
+        message,
+        failed_at_unix: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+    };
     update(state_dir, |failures| {
-        failures.insert(
-            key.to_owned(),
-            Failure {
-                message,
-                failed_at_unix: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs(),
-            },
-        );
+        failures.insert(key, failure);
     })
 }
 
 pub fn clear(state_dir: &Path, keys: impl IntoIterator<Item = String>) -> Result<(), String> {
-    let keys: Vec<_> = keys.into_iter().filter(|key| valid_key(key)).collect();
+    let keys: Vec<_> = keys
+        .into_iter()
+        .map(|key| normalize_key(&key))
+        .filter(|key| valid_key(key))
+        .collect();
     if keys.is_empty() {
         return Ok(());
     }
     update(state_dir, |failures| {
-        for key in keys {
-            failures.remove(&key);
+        for key in &keys {
+            failures.remove(key);
+            // Also drop the orchestrator's un-normalised form.
+            if key == "map-artifact:palette" {
+                failures.remove("map-artifact:palette:palette");
+            }
+            if let Some(rest) = key.strip_prefix("map-artifact:grid:") {
+                failures.remove(&format!("map-artifact:grids:{rest}"));
+            }
         }
     })
 }
 
-/// Section keys whose failure gates a user-facing feature. A tab is
-/// gated when any key that feeds it last failed, including the
-/// catalog part keys a section import can attempt directly.
+/// Exact section/artifact keys whose failure gates a
+/// user-facing feature. Split parts gate only their own
+/// feature: a failed Statistics import degrades Encyclopedia
+/// statistics, it does not close the Encyclopedia. No legacy
+/// combined keys exist.
 pub fn gate_keys(feature: &str) -> &'static [&'static str] {
     match feature {
-        "encyclopedia" => &[
-            "encyclopedia",
-            "encyclopedia-entries",
-            "encyclopedia-images",
-            "encyclopedia-details",
-        ],
-        "crafting" => &["crafting", "recipes", "icons"],
-        "base-planner" => &["base-planner"],
-        "planning" => &["planning", "fragment-models"],
-        "field-guide" => &["field-guide"],
-        "events" => &["events", "event-entries"],
-        "audio" => &["audio", "event-audio"],
-        "aurora-models" => &["aurora-models", "aurora"],
+        "encyclopedia" => &["encyclopedia-entries"],
+        "encyclopedia-images" => &["encyclopedia-images"],
+        "encyclopedia-statistics" => &["encyclopedia-statistics"],
+        "encyclopedia-acquisition" => &["encyclopedia-acquisition"],
+        "encyclopedia-game-reference" => &["encyclopedia-game-reference"],
+        "crafting" => &["recipes", "icons"],
+        "base-planning" => &["builder-catalogue", "placement-rules", "builder-models"],
+        "blueprints" => &["blueprint-rules"],
+        "scanner" => &["scanner-rules"],
+        "temperature" => &["temperature-rules"],
+        "fuel" => &["fuel-power-rules"],
+        "commands" => &["command-rules"],
+        "food" => &["food-rules"],
+        "garden" => &["garden-rules"],
+        "renewables" => &["renewable-rules"],
+        "alien-arch-links" => &["alien-arch-links"],
+        "brine-pools" => &["brine-pools"],
+        "events" => &["event-entries"],
+        "audio" => &["audio"],
+        "aurora-models" => &["aurora-models"],
         "base-models" => &["base-models"],
         "object-models" => &["object-models"],
-        // Legacy core map keys plus the default modular artifacts.
-        // Non-default artifact failures are recognised by their
-        // `map-artifact:` prefix where rows are rendered.
+        "fragment-models" => &["fragment-models"],
         "map" => &[
-            "map",
-            "map-mesh",
             "world",
-            "terrain",
-            "mesh3d",
             "item-data",
             "sites",
-            "world_features",
             "map-artifact:grid:full-1m",
             "map-artifact:mesh:full-1m",
             "map-artifact:palette",
             "map-artifact:mapping:full-1m",
         ],
-        "map-textures" => &[
-            "map-textures",
-            "terrain-colours",
-            "map-artifact:palette",
-            "map-artifact:mapping:full-1m",
-        ],
-        "map-artifacts" => &[
-            "map-artifact:grid:full-1m",
-            "map-artifact:mesh:full-1m",
-            "map-artifact:palette",
-            "map-artifact:mapping:full-1m",
-        ],
+        "map-textures" | "map-artifacts" => {
+            &["map-artifact:palette", "map-artifact:mapping:full-1m"]
+        }
         _ => &[],
     }
 }
@@ -480,13 +517,49 @@ mod tests {
     }
 
     #[test]
+    fn flat_orchestrator_failures_are_exact_and_clear_per_part() {
+        let root = temp_root("flat-exact");
+        // The orchestrator's flat form, including its artifact
+        // key spellings.
+        std::fs::write(
+            root.join("import-failures.json"),
+            br#"{"blueprint-rules":{"message":"boom","failed_at_unix":1},"map-artifact:grids:full-1m":{"message":"bang","failed_at_unix":2},"map-artifact:palette:palette":{"message":"pop","failed_at_unix":3}}"#,
+        )
+        .unwrap();
+        assert!(failed_in_state(&root, "blueprint-rules"));
+        assert!(!failed_in_state(&root, "scanner-rules"));
+        assert!(failed_in_state(&root, "map-artifact:grid:full-1m"));
+        assert!(failed_in_state(&root, "map-artifact:palette"));
+        assert!(any_failed_for_data(&root, gate_keys("blueprints")));
+        assert!(!any_failed_for_data(&root, gate_keys("encyclopedia")));
+        clear(&root, ["blueprint-rules".into()]).unwrap();
+        assert!(!failed_in_state(&root, "blueprint-rules"));
+        assert!(failed_in_state(&root, "map-artifact:grid:full-1m"));
+        // Written back flat, never wrapped.
+        let written = std::fs::read_to_string(root.join("import-failures.json")).unwrap();
+        assert!(!written.contains("\"failures\""), "{written}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn gate_keys_cover_every_section() {
         for feature in [
             "encyclopedia",
+            "encyclopedia-statistics",
+            "encyclopedia-acquisition",
+            "encyclopedia-game-reference",
             "crafting",
-            "base-planner",
-            "planning",
-            "field-guide",
+            "base-planning",
+            "blueprints",
+            "scanner",
+            "temperature",
+            "fuel",
+            "commands",
+            "food",
+            "garden",
+            "renewables",
+            "alien-arch-links",
+            "brine-pools",
             "events",
             "audio",
             "aurora-models",

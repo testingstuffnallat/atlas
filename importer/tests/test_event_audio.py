@@ -570,12 +570,7 @@ class EventAudioExportArgumentTests(unittest.TestCase):
         worker.step = lambda *args: None
         worker.bundle = lambda prefix: Path(prefix + "hash.bundle")
         worker.reference_main = lambda: Path("main.unity_hash.bundle")
-        sections = SimpleNamespace(
-            read=lambda folder, name: {"events": []},
-            audio_index=lambda document: {"tracks": []},
-        )
-        with patch.object(import_game, "sections", sections):
-            worker.event_audio()
+        worker.event_audio()
         return worker, calls
 
     def test_export_arguments_are_narrowed(self):

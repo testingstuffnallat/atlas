@@ -12,15 +12,14 @@
 //!   mappings/<id>/         index.json, vertex-types.bin, sampling, tiles/
 //!   mesh-depth/<mesh>--<grid>/  manifest.json + strips
 //!   views/<grid|none>--<mesh|none>/  composed runtime root
-//!   migration.json         legacy migration record and suppressions
 //! ```
 //!
 //! Every artifact folder carries an `artifact.json` manifest naming
 //! its kind, id and every owned file with its size and SHA-256.
 //! Readiness is verified against the files on disk (required files,
 //! exact raster/geometry sizes and manifest file sizes), never taken
-//! from a manifest claim alone. Hashes are checked on migration and
-//! publish paths only, so UI status never hashes gigabytes per frame.
+//! from a manifest claim alone. Hashes are checked on publish
+//! paths only, so UI status never hashes gigabytes per frame.
 //!
 //! Grid ids are the catalogue ids with a distinct raster
 //! (`mini2-4m`, `mini2-2m`, `mini2-1m`, `full-4m`, `full-2m`,
@@ -125,6 +124,19 @@ pub fn grid_id_for(id: &str) -> Option<String> {
             grid.source == option.source && grid.raster_resolution == option.raster_resolution
         })
         .map(|grid| grid.id)
+}
+
+/// Mini2 texture mapping is no longer offered or usable:
+/// existing mapping data is retained (and stays deletable), but
+/// it never composes into a view, never counts as usable, and
+/// saved or legacy selections naming it are stripped. Mini2
+/// grids and meshes themselves are unaffected.
+pub fn mapping_offered(id: &str) -> bool {
+    option(id).is_some_and(|option| option.source != "mini2")
+}
+
+pub fn is_mini2_mapping(artifact: &ArtifactRef) -> bool {
+    artifact.kind == ArtifactKind::Mapping && !mapping_offered(&artifact.id)
 }
 
 /// Source label: Full Terrain or Mini2 Scanner.
@@ -279,7 +291,7 @@ impl ArtifactRef {
             kind => format!("map-artifact:{}:{}", kind.as_str(), self.id),
         }
     }
-    /// Migration record key, same shape as the failure key.
+    /// Stable key, same shape as the failure key.
     pub fn key(&self) -> String {
         self.failure_key()
     }
@@ -390,33 +402,18 @@ impl Selection {
             mesh_depth: BTreeSet::new(),
         }
     }
-    /// Migrate a saved pre-modular selection: each selected map
-    /// becomes its grid and mesh, each texture selection becomes a
-    /// mapping plus the shared palette.
-    pub fn from_legacy(maps: &BTreeSet<String>, textures: &BTreeSet<String>) -> Self {
-        Self {
-            grids: maps.iter().filter_map(|id| grid_id_for(id)).collect(),
-            meshes: maps
-                .iter()
-                .filter(|id| option(id).is_some())
-                .cloned()
-                .collect(),
-            palette: !textures.is_empty(),
-            mappings: textures
-                .iter()
-                .filter(|id| option(id).is_some())
-                .cloned()
-                .collect(),
-            mesh_depth: BTreeSet::new(),
-        }
-    }
     pub fn artifacts(&self) -> Vec<ArtifactRef> {
         let mut artifacts: Vec<_> = self.grids.iter().map(|id| ArtifactRef::grid(id)).collect();
         artifacts.extend(self.meshes.iter().map(|id| ArtifactRef::mesh(id)));
         if self.palette {
             artifacts.push(ArtifactRef::palette());
         }
-        artifacts.extend(self.mappings.iter().map(|id| ArtifactRef::mapping(id)));
+        artifacts.extend(
+            self.mappings
+                .iter()
+                .filter(|id| mapping_offered(id))
+                .map(|id| ArtifactRef::mapping(id)),
+        );
         artifacts
     }
     /// Mesh Depth pairs for the opted-in meshes: the selected grid
@@ -459,9 +456,15 @@ pub fn spec_json(
     artifacts: &[ArtifactRef],
     regenerate_dependents: bool,
 ) -> serde_json::Value {
+    // Imports never build a Mini2 mapping; deletes still name
+    // it, so retained data stays removable.
+    let offered: Vec<&ArtifactRef> = artifacts
+        .iter()
+        .filter(|artifact| action != "import" || !is_mini2_mapping(artifact))
+        .collect();
     serde_json::json!({
         "action": action,
-        "artifacts": artifacts.iter().map(|artifact| {
+        "artifacts": offered.iter().map(|artifact| {
             let mut entry = serde_json::json!({
                 "kind": if artifact.kind == ArtifactKind::Grid { "grids" } else { artifact.kind.as_str() },
                 "id": artifact.id,
@@ -965,7 +968,7 @@ fn manifest_file_sha(manifest: &Manifest, path: &str) -> Option<String> {
 }
 
 /// Scan an artifact folder, hash every owned file and write its
-/// `artifact.json`. Used by migration and Mesh Depth publishing;
+/// `artifact.json`. Used by Mesh Depth publishing;
 /// the importer writes the same schema for imported artifacts.
 /// `extra` fields (geometry signatures, fingerprints, resolution)
 /// are merged into the manifest.
@@ -1630,8 +1633,18 @@ fn failed_keys(root: &Path) -> Option<BTreeSet<String>> {
     if doc["version"].as_u64().unwrap_or(0) > 1 {
         return None;
     }
-    let failures = doc["failures"].as_object()?;
-    Some(failures.keys().cloned().collect())
+    // Flat orchestrator form, with the wrapped legacy form read
+    // once; artifact keys normalised to the Rust form.
+    let failures = doc["failures"].as_object().or_else(|| doc.as_object())?;
+    Some(
+        failures
+            .keys()
+            .map(|key| {
+                key.replace("map-artifact:grids:", "map-artifact:grid:")
+                    .replace("map-artifact:palette:palette", "map-artifact:palette")
+            })
+            .collect(),
+    )
 }
 
 fn status_from(
@@ -1641,7 +1654,11 @@ fn status_from(
 ) -> Status {
     let failure_key = artifact.failure_key();
     let failed = match failures {
-        Some(keys) => keys.contains(&failure_key),
+        Some(keys) => {
+            keys.contains(&failure_key)
+                || (artifact.kind == ArtifactKind::MeshDepth
+                    && keys.contains(&format!("map-artifact:mesh-depth:{}", artifact.id)))
+        }
         None => true,
     };
     let ready = verified.verified && !failed;
@@ -1804,12 +1821,16 @@ pub fn statuses_for(game: Game, root: &Path) -> Statuses {
                     status.detail = Some("Texture Mapping Does Not Match The Palette".to_owned());
                 }
             }
-            status.usable = status.ready
+            status.usable = mapping_offered(&option.id)
+                && status.ready
                 && palette.ready
                 && meshes
                     .iter()
                     .any(|mesh| mesh.artifact.id == option.id && mesh.ready);
-            if status.ready && !status.usable && status.detail.is_none() {
+            if status.ready && !mapping_offered(&option.id) {
+                // Retained but not usable or offered.
+                status.detail = Some("Mini2 Texture Mapping Is Not Available".to_owned());
+            } else if status.ready && !status.usable && status.detail.is_none() {
                 status.detail = Some(if !palette.ready {
                     "Texture Palette Is Not Imported".to_owned()
                 } else {
@@ -1917,7 +1938,7 @@ pub fn statuses_for(game: Game, root: &Path) -> Statuses {
 // game and data root, checks only cheap file metadata (existence,
 // size, modification time) at most four times a second, and
 // re-verifies in the background when that stamp changes: import,
-// delete, migration and Failed Import changes all move a manifest,
+// delete and Failed Import changes all move a manifest,
 // index or failure-record stamp. The first load for a game/root
 // verifies synchronously so the panel never offers actions from
 // unverified placeholder statuses.
@@ -1960,7 +1981,6 @@ fn status_stamp(game: Game, root: &Path) -> StatusStamp {
     );
     let artifacts = artifacts_root(root);
     stamp_path(&mut stamp, "artifacts", &artifacts);
-    stamp_path(&mut stamp, "migration", &artifacts.join("migration.json"));
     fn artifact_stamp(stamp: &mut StatusStamp, root: &Path, artifact: &ArtifactRef) {
         let dir = artifact.dir(root);
         let prefix = format!("{}:{}", artifact.kind.as_str(), artifact.id);
@@ -2289,10 +2309,21 @@ pub fn plan_import(
     statuses: &Statuses,
     regenerate_dependents: bool,
 ) -> ImportPlan {
+    // A Mini2 mapping is never imported or regenerated, and is
+    // not listed affected either: it is already unavailable.
+    let requested: Vec<ArtifactRef> = requested
+        .iter()
+        .filter(|artifact| !is_mini2_mapping(artifact))
+        .cloned()
+        .collect();
+    let requested = &requested[..];
     let mut regenerate: Vec<ArtifactRef> = Vec::new();
     let mut affected: Vec<ArtifactRef> = Vec::new();
     for artifact in requested {
         for dependent in dependents(artifact, statuses) {
+            if is_mini2_mapping(&dependent) {
+                continue;
+            }
             if requested.contains(&dependent) {
                 continue;
             }
@@ -2444,7 +2475,9 @@ pub fn compose_view_with_statuses(
         ));
     }
     let include_colours = mesh.is_some_and(|mesh| {
-        statuses.ready(&ArtifactRef::palette()) && statuses.usable(&ArtifactRef::mapping(mesh))
+        mapping_offered(mesh)
+            && statuses.ready(&ArtifactRef::palette())
+            && statuses.usable(&ArtifactRef::mapping(mesh))
     });
     let include_mesh_depth = match (&grid_id, mesh) {
         (Some(grid), Some(mesh)) => statuses.usable(&ArtifactRef::mesh_depth(mesh, grid)),
@@ -2670,571 +2703,6 @@ pub fn publish_mesh_depth(
     result
 }
 
-// ---- Migration record ----
-
-/// `migration.json`, shared with the importer: migrated and
-/// suppressed entries carry their result key; ambiguous, conflicts
-/// and errors are preserved untouched when this side rewrites it.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-struct MigrationRecord {
-    #[serde(default)]
-    version: u32,
-    #[serde(default)]
-    migrated: Vec<serde_json::Value>,
-    #[serde(default)]
-    suppressed: Vec<serde_json::Value>,
-    #[serde(default)]
-    ambiguous: Vec<serde_json::Value>,
-    #[serde(default)]
-    conflicts: Vec<serde_json::Value>,
-    #[serde(default)]
-    errors: Vec<serde_json::Value>,
-    #[serde(default)]
-    updated_at: f64,
-}
-
-impl MigrationRecord {
-    fn suppressed_keys(&self) -> BTreeSet<String> {
-        self.suppressed
-            .iter()
-            .filter_map(|entry| match entry {
-                serde_json::Value::String(key) => Some(key.clone()),
-                serde_json::Value::Object(map) => map
-                    .get("key")
-                    .and_then(|key| key.as_str())
-                    .map(str::to_owned),
-                _ => None,
-            })
-            .collect()
-    }
-    fn migrated_keys(&self) -> BTreeSet<String> {
-        self.migrated
-            .iter()
-            .filter_map(|entry| match entry {
-                serde_json::Value::String(key) => Some(key.clone()),
-                serde_json::Value::Object(map) => map
-                    .get("key")
-                    .and_then(|key| key.as_str())
-                    .map(str::to_owned),
-                _ => None,
-            })
-            .collect()
-    }
-    fn note_migrated(&mut self, artifact: &ArtifactRef, from: &str) {
-        if !self.migrated_keys().contains(&artifact.key()) {
-            self.migrated.push(serde_json::json!({
-                "key": artifact.key(),
-                "kind": if artifact.kind == ArtifactKind::Grid {
-                    "grids"
-                } else {
-                    artifact.kind.as_str()
-                },
-                "id": artifact.id,
-                "grid_id": artifact.grid_id,
-                "from": from,
-            }));
-        }
-    }
-    fn note_suppressed(&mut self, artifact: &ArtifactRef) {
-        if !self.suppressed_keys().contains(&artifact.key()) {
-            self.suppressed.push(serde_json::json!({
-                "key": artifact.key(),
-                "kind": if artifact.kind == ArtifactKind::Grid {
-                    "grids"
-                } else {
-                    artifact.kind.as_str()
-                },
-                "id": artifact.id,
-                "grid_id": artifact.grid_id,
-                "deleted_at": now_unix() as f64,
-            }));
-        }
-    }
-}
-
-fn migration_path(root: &Path) -> PathBuf {
-    artifacts_root(root).join("migration.json")
-}
-
-fn read_migration(root: &Path) -> Result<MigrationRecord, String> {
-    let path = migration_path(root);
-    if !path.exists() {
-        return Ok(MigrationRecord {
-            version: 1,
-            ..Default::default()
-        });
-    }
-    let value = read_json_capped(&path, 1024 * 1024).ok_or_else(|| {
-        format!(
-            "Map artifact migration record {} is unreadable; it was left in place and no legacy data was migrated over it.",
-            path.display()
-        )
-    })?;
-    let record: MigrationRecord = serde_json::from_value(value).map_err(|error| {
-        format!(
-            "Map artifact migration record {} is corrupt ({error}); it was left in place.",
-            path.display()
-        )
-    })?;
-    if record.version > 1 {
-        return Err(format!(
-            "Map artifact migration record {} was written by a newer Atlas.",
-            path.display()
-        ));
-    }
-    Ok(record)
-}
-
-fn write_migration(root: &Path, record: &MigrationRecord) -> Result<(), String> {
-    let mut record = record.clone();
-    record.version = 1;
-    record.updated_at = now_unix() as f64;
-    let value = serde_json::to_value(&record).map_err(|error| error.to_string())?;
-    write_json(&migration_path(root), &value)
-}
-
-/// Record artifacts as deleted, so legacy migration never
-/// resurrects them from the retained legacy folders.
-pub fn note_deleted(root: &Path, artifacts: &[ArtifactRef]) -> Result<(), String> {
-    if artifacts.is_empty() || !root.exists() {
-        return Ok(());
-    }
-    let mut record = read_migration(root)?;
-    for artifact in artifacts {
-        record.note_suppressed(artifact);
-    }
-    write_migration(root, &record)
-}
-
-/// Surgically delete one artifact folder and any composed views
-/// that included it. Dependents are retained. Legacy folders are
-/// never touched, and migration suppression stops resurrection.
-pub fn delete_artifact(root: &Path, artifact: &ArtifactRef) -> Result<(), String> {
-    if !artifact.is_valid() {
-        return Err(format!("Unknown Map Artifact {}", artifact.label()));
-    }
-    let dir = artifact.dir(root);
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-    }
-    let views = artifacts_root(root).join("views");
-    if let Ok(entries) = std::fs::read_dir(&views) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Some((grid, mesh)) = name.split_once("--") else {
-                continue;
-            };
-            let affected = match artifact.kind {
-                ArtifactKind::Grid => grid == artifact.id,
-                ArtifactKind::Mesh | ArtifactKind::Mapping => mesh == artifact.id,
-                ArtifactKind::Palette => mesh != "none",
-                ArtifactKind::MeshDepth => {
-                    mesh == artifact.id && artifact.grid_id.as_deref() == Some(grid)
-                }
-            };
-            if affected {
-                let _ = std::fs::remove_dir_all(entry.path());
-            }
-        }
-    }
-    note_deleted(root, std::slice::from_ref(artifact))
-}
-
-// ---- Legacy migration ----
-
-#[derive(Clone, Debug, Default)]
-pub struct MigrationReport {
-    pub migrated: Vec<ArtifactRef>,
-    pub skipped: Vec<String>,
-    pub warnings: Vec<String>,
-}
-
-/// Legacy source folder for one candidate artifact.
-struct Candidate {
-    artifact: ArtifactRef,
-    source: PathBuf,
-}
-
-fn legacy_candidates(game: Game, root: &Path) -> Vec<Candidate> {
-    let mut candidates = Vec::new();
-    let push_profile = |id: &str, dir: &Path, candidates: &mut Vec<Candidate>| {
-        if GRID_FILES.iter().all(|name| dir.join(name).is_file()) {
-            candidates.push(Candidate {
-                artifact: ArtifactRef::grid(id),
-                source: dir.to_path_buf(),
-            });
-        }
-        if dir.join("mesh3d/terrain.bin").is_file() {
-            candidates.push(Candidate {
-                artifact: ArtifactRef::mesh(id),
-                source: dir.to_path_buf(),
-            });
-        }
-        if dir.join("terrain-colours/index.json").is_file() {
-            candidates.push(Candidate {
-                artifact: ArtifactRef::palette(),
-                source: dir.to_path_buf(),
-            });
-            candidates.push(Candidate {
-                artifact: ArtifactRef::mapping(id),
-                source: dir.to_path_buf(),
-            });
-        }
-        if dir.join("mesh-depth/manifest.json").is_file()
-            && let Some(grid) = grid_id_for(id)
-        {
-            candidates.push(Candidate {
-                artifact: ArtifactRef::mesh_depth(id, &grid),
-                source: dir.to_path_buf(),
-            });
-        }
-    };
-    // Saved profiles first: they name their exact source/detail.
-    for option in options() {
-        let dir = root.join("map-imports").join(&option.id);
-        if dir.is_dir() {
-            let record = read_json_capped(&dir.join("profile.json"), 16 * 1024 * 1024);
-            let record_id = record.as_ref().and_then(|record| record["id"].as_str());
-            if record_id.is_some_and(|id| id != option.id) {
-                continue;
-            }
-            push_profile(&option.id, &dir, &mut candidates);
-        }
-    }
-    // Then the legacy core dataset. Identity needs proof from the
-    // manifest terrain source, the mesh index detail and the raster
-    // width, matching the importer: a sub-metre core mesh must never
-    // be filed under the 1 m id. The palette migrates even when the
-    // core identity is unproven; grids/meshes/mappings do not.
-    let manifest = read_json_capped(&root.join("manifest.json"), 64 * 1024 * 1024);
-    let core_id = manifest.as_ref().and_then(|manifest| {
-        let terrain = &manifest["terrain"];
-        let source_name = terrain["source"].as_str()?;
-        let source = if source_name.contains("CompiledOctreesCache") {
-            "full"
-        } else if source_name.contains("Mini2") || source_name.contains("WorldMeshes") {
-            "mini2"
-        } else {
-            return None;
-        };
-        if !game.capabilities().scanner_terrain && source != "full" {
-            return None;
-        }
-        let index = read_json_capped(&root.join("mesh3d/index.json"), 64 * 1024 * 1024)?;
-        let detail = index["detail_metres"].as_f64().or_else(|| {
-            let mut details = BTreeSet::new();
-            for tile in index["tiles"].as_array()? {
-                if let Some(cell) = tile["cell_metres"].as_f64() {
-                    details.insert(cell.to_bits());
-                }
-            }
-            (details.len() == 1).then(|| f64::from_bits(*details.iter().next().unwrap()))
-        })?;
-        let metadata = read_json_capped(&root.join("metadata.json"), 16 * 1024 * 1024);
-        let resolution = metadata
-            .as_ref()
-            .and_then(|metadata| metadata["width"].as_u64())
-            .or_else(|| terrain["resolution"].as_u64())? as u32;
-        let mut matches = options().into_iter().filter(|option| {
-            option.source == source
-                && option.raster_resolution == resolution
-                && (option.cell_metres - detail).abs() < 1e-9
-        });
-        let matched = matches.next()?;
-        matches.next().is_none().then_some(matched.id)
-    });
-    match core_id {
-        Some(id) => push_profile(&id, root, &mut candidates),
-        None => {
-            if root.join("terrain-colours/index.json").is_file() {
-                candidates.push(Candidate {
-                    artifact: ArtifactRef::palette(),
-                    source: root.to_path_buf(),
-                });
-            }
-        }
-    }
-    // Palette first so mappings can record its fingerprint, then
-    // grids, meshes, mappings and Mesh Depth.
-    candidates.sort_by_key(|candidate| match candidate.artifact.kind {
-        ArtifactKind::Palette => 0,
-        ArtifactKind::Grid => 1,
-        ArtifactKind::Mesh => 2,
-        ArtifactKind::Mapping => 3,
-        ArtifactKind::MeshDepth => 4,
-    });
-    candidates
-}
-
-/// Copy or hardlink one file into staging, verifying size and
-/// SHA-256 against the source. Returns the source hash.
-fn migrate_file(source: &Path, destination: &Path) -> Result<String, String> {
-    let size = file_size(source).ok_or_else(|| format!("{} Is Missing", source.display()))?;
-    let hash = sha256_file(source)?;
-    let linked = link_or_copy(source, destination)?;
-    if file_size(destination) != Some(size) {
-        return Err(format!(
-            "{} Has The Wrong Size After Migration",
-            destination.display()
-        ));
-    }
-    if !linked && sha256_file(destination)? != hash {
-        return Err(format!(
-            "{} Does Not Match Its Source After Migration",
-            destination.display()
-        ));
-    }
-    Ok(hash)
-}
-
-fn migrate_tree(source_dir: &Path, stage_dir: &Path, prefix: &str) -> Result<(), String> {
-    for (relative, size) in collect_files(source_dir) {
-        if size == u64::MAX {
-            return Err(format!("{relative} is a symbolic link"));
-        }
-        if !prefix.is_empty() && !relative.starts_with(prefix) {
-            continue;
-        }
-        migrate_file(&source_dir.join(&relative), &stage_dir.join(&relative))?;
-    }
-    Ok(())
-}
-
-fn migrate_one(root: &Path, artifact: &ArtifactRef, source: &Path) -> Result<(), String> {
-    let parent = artifact
-        .dir(root)
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| artifacts_root(root));
-    std::fs::create_dir_all(&parent).map_err(|error| format!("{}: {error}", parent.display()))?;
-    let stage = unique_sibling(&parent, ".artifact-staging");
-    let result = (|| -> Result<(), String> {
-        std::fs::create_dir_all(&stage).map_err(|error| format!("{}: {error}", stage.display()))?;
-        let mut extra = serde_json::json!({});
-        match artifact.kind {
-            ArtifactKind::Grid => {
-                for name in GRID_FILES {
-                    migrate_file(&source.join(name), &stage.join(name))?;
-                }
-            }
-            ArtifactKind::Mesh => {
-                migrate_tree(source, &stage, "mesh3d/")?;
-                // Record the overview geometry signature from the
-                // sibling mapping when the legacy folder has one.
-                if let Some(index) =
-                    read_json_capped(&source.join("terrain-colours/index.json"), 16 * 1024 * 1024)
-                {
-                    extra["geometry_signature"] = index["geometry_signature"].clone();
-                    extra["source_mesh_sha256"] = index["source_mesh_sha256"].clone();
-                }
-            }
-            ArtifactKind::Palette => {
-                let legacy_index =
-                    read_json_capped(&source.join("terrain-colours/index.json"), 16 * 1024 * 1024)
-                        .ok_or("Texture Palette Materials Are Missing")?;
-                let materials = legacy_index["materials"]
-                    .as_array()
-                    .cloned()
-                    .filter(|materials| !materials.is_empty())
-                    .ok_or("Texture Palette Materials Are Missing")?;
-                let ids =
-                    material_ids(&materials).ok_or("Texture Palette Materials Are Invalid")?;
-                let mut pngs = BTreeSet::new();
-                for material in &materials {
-                    for key in ["main", "side", "cap"] {
-                        if let Some(name) = material_texture(material, key) {
-                            pngs.insert(name);
-                        }
-                    }
-                }
-                for name in &pngs {
-                    migrate_file(
-                        &source.join("terrain-colours").join(name),
-                        &stage.join(name),
-                    )?;
-                }
-                write_json(
-                    &stage.join("index.json"),
-                    &serde_json::json!({
-                        "version": 1,
-                        "materials": materials,
-                        "palette_fingerprint": palette_fingerprint(
-                            &materials,
-                            Some(&stage),
-                        ),
-                        "material_type_ids": ids,
-                    }),
-                )?;
-                extra["material_type_ids"] = serde_json::json!(ids);
-            }
-            ArtifactKind::Mapping => {
-                let index =
-                    read_json_capped(&source.join("terrain-colours/index.json"), 16 * 1024 * 1024)
-                        .ok_or("Texture Mapping Index Is Missing")?;
-                // Geometry check against the legacy mesh header.
-                if let Some((vertices, indices)) = mesh_header(source)
-                    && (index["vertex_count"].as_u64() != Some(vertices)
-                        || index["index_count"].as_u64() != Some(indices))
-                {
-                    return Err("Texture Mapping Does Not Match Its Legacy Mesh".to_owned());
-                }
-                let materials = index["materials"].as_array().cloned().unwrap_or_default();
-                let ids = material_ids(&materials).unwrap_or_default();
-                let fingerprint =
-                    palette_fingerprint(&materials, Some(&source.join("terrain-colours")));
-                let geometry = serde_json::json!({
-                    "version": 1,
-                    "vertex_count": index["vertex_count"].clone(),
-                    "index_count": index["index_count"].clone(),
-                    "geometry_signature": index["geometry_signature"].clone(),
-                    "source_mesh_sha256": index["source_mesh_sha256"].clone(),
-                    "palette_fingerprint": fingerprint,
-                    "material_type_ids": ids,
-                });
-                write_json(&stage.join("index.json"), &geometry)?;
-                migrate_file(
-                    &source.join("terrain-colours/vertex-types.bin"),
-                    &stage.join("vertex-types.bin"),
-                )?;
-                for name in ["material-sampling.json", "material-sampling-index.json"] {
-                    if source.join("terrain-colours").join(name).is_file() {
-                        migrate_file(
-                            &source.join("terrain-colours").join(name),
-                            &stage.join(name),
-                        )?;
-                    }
-                }
-                if source.join("terrain-colours/tiles").is_dir() {
-                    for (relative, size) in collect_files(&source.join("terrain-colours/tiles")) {
-                        if size == u64::MAX {
-                            return Err(format!("{relative} is a symbolic link"));
-                        }
-                        migrate_file(
-                            &source.join("terrain-colours/tiles").join(&relative),
-                            &stage.join("tiles").join(&relative),
-                        )?;
-                    }
-                }
-                extra["geometry_signature"] = index["geometry_signature"].clone();
-                extra["source_mesh_sha256"] = index["source_mesh_sha256"].clone();
-            }
-            ArtifactKind::MeshDepth => {
-                for (relative, size) in collect_files(&source.join("mesh-depth")) {
-                    if size == u64::MAX {
-                        return Err(format!("{relative} is a symbolic link"));
-                    }
-                    migrate_file(
-                        &source.join("mesh-depth").join(&relative),
-                        &stage.join(&relative),
-                    )?;
-                }
-                let verified = verify_mesh_depth(&stage);
-                if !verified.verified {
-                    return Err(verified
-                        .detail
-                        .unwrap_or_else(|| "Mesh Depth Sidecar Is Invalid".to_owned()));
-                }
-                extra["resolution"] = serde_json::json!(verified.resolution);
-                extra["mesh_terrain_sha256"] = serde_json::json!(
-                    read_manifest(&ArtifactRef::mesh(&artifact.id).dir(root))
-                        .and_then(|m| manifest_file_sha(&m, "mesh3d/terrain.bin"))
-                );
-                extra["grid_depth_sha256"] = serde_json::json!(
-                    artifact
-                        .grid_id
-                        .as_deref()
-                        .and_then(|grid| read_manifest(&ArtifactRef::grid(grid).dir(root)))
-                        .and_then(|m| manifest_file_sha(&m, "depth-surface.bin"))
-                );
-            }
-        }
-        let verified = verify_artifact_dir(&stage, artifact);
-        if !verified.verified {
-            return Err(verified
-                .detail
-                .unwrap_or_else(|| "Migrated Artifact Did Not Verify".to_owned()));
-        }
-        refresh_artifact_manifest(&stage, artifact, &extra)?;
-        activate_dir(&stage, &artifact.dir(root))
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_dir_all(&stage);
-    }
-    result
-}
-
-/// Migrate legacy core/profile map data into modular artifacts.
-/// Legacy folders are retained untouched; each artifact is
-/// hardlinked or copied, size/hash/geometry verified, and recorded
-/// in `migration.json`. Completed and suppressed (deleted)
-/// artifacts are never re-migrated. Failures are reported per
-/// artifact and leave the legacy data as the fallback.
-pub fn ensure_migrated(game: Game, root: &Path) -> Result<MigrationReport, String> {
-    let mut report = MigrationReport::default();
-    if !root.is_dir() {
-        return Ok(report);
-    }
-    let mut record = read_migration(root)?;
-    let candidates = legacy_candidates(game, root);
-    if candidates.is_empty() && !migration_path(root).exists() {
-        return Ok(report);
-    }
-    let mut changed = false;
-    let mut attempted: BTreeSet<String> = BTreeSet::new();
-    let mut pending_warnings: BTreeMap<String, String> = BTreeMap::new();
-    let suppressed = record.suppressed_keys();
-    let migrated = record.migrated_keys();
-    for candidate in candidates {
-        let key = candidate.artifact.key();
-        if suppressed.contains(&key) {
-            if attempted.insert(key.clone()) {
-                report.skipped.push(format!(
-                    "{} Was Deleted And Stays Deleted",
-                    candidate.artifact.label()
-                ));
-            }
-            continue;
-        }
-        if migrated.contains(&key) {
-            continue;
-        }
-        // Already imported as an artifact: record and move on.
-        let existing = verify_artifact_dir(&candidate.artifact.dir(root), &candidate.artifact);
-        if existing.verified {
-            record.note_migrated(&candidate.artifact, "existing");
-            changed = true;
-            continue;
-        }
-        // A failed source does not block the next legacy source for
-        // the same artifact (a profile, then the core dataset).
-        match migrate_one(root, &candidate.artifact, &candidate.source) {
-            Ok(()) => {
-                pending_warnings.remove(&key);
-                record.note_migrated(&candidate.artifact, &candidate.source.display().to_string());
-                changed = true;
-                report.migrated.push(candidate.artifact);
-            }
-            Err(error) => {
-                if attempted.insert(key.clone()) {
-                    pending_warnings.insert(
-                        key,
-                        format!(
-                            "{} Could Not Be Migrated From {}: {error}. Legacy Data Was Retained.",
-                            candidate.artifact.label(),
-                            candidate.source.display()
-                        ),
-                    );
-                }
-            }
-        }
-    }
-    report.warnings.extend(pending_warnings.into_values());
-    if changed || !migration_path(root).exists() {
-        write_migration(root, &record)?;
-    }
-    Ok(report)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3260,7 +2728,7 @@ mod tests {
 
     /// Legacy mini2-4m profile folder: grid rasters, mesh, merged
     /// terrain-colours and a Mesh Depth sidecar.
-    fn write_legacy_profile(dir: &Path) {
+    fn write_profile_files(dir: &Path) {
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(
             dir.join("metadata.json"),
@@ -3325,6 +2793,58 @@ mod tests {
         .unwrap();
     }
 
+    /// Direct v2 artifact folders for mini2-4m: grid, mesh,
+    /// palette, mapping and Mesh Depth, no legacy profile.
+    fn write_artifacts(root: &Path) {
+        let staging = root.join("staging-profile");
+        write_profile_files(&staging);
+        fn copy_tree(from: &Path, to: &Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let target = to.join(entry.file_name());
+                if entry.path().is_dir() {
+                    copy_tree(&entry.path(), &target);
+                } else {
+                    std::fs::copy(entry.path(), target).unwrap();
+                }
+            }
+        }
+        let grid = ArtifactRef::grid("mini2-4m").dir(root);
+        std::fs::create_dir_all(&grid).unwrap();
+        for entry in std::fs::read_dir(&staging).unwrap() {
+            let entry = entry.unwrap();
+            if entry.path().is_file() {
+                std::fs::copy(entry.path(), grid.join(entry.file_name())).unwrap();
+            }
+        }
+        copy_tree(
+            &staging.join("mesh3d"),
+            &ArtifactRef::mesh("mini2-4m").dir(root).join("mesh3d"),
+        );
+        let palette = ArtifactRef::palette().dir(root);
+        std::fs::create_dir_all(&palette).unwrap();
+        std::fs::copy(
+            staging.join("terrain-colours/albedo.png"),
+            palette.join("albedo.png"),
+        )
+        .unwrap();
+        std::fs::write(
+            palette.join("index.json"),
+            r#"{"version":1,"materials":[{"type":1,"main":"albedo.png"}]}"#,
+        )
+        .unwrap();
+        copy_tree(
+            &staging.join("terrain-colours"),
+            &ArtifactRef::mapping("mini2-4m").dir(root),
+        );
+        copy_tree(
+            &staging.join("mesh-depth"),
+            &ArtifactRef::mesh_depth("mini2-4m", "mini2-4m").dir(root),
+        );
+        let _ = std::fs::remove_dir_all(staging);
+    }
+
     #[test]
     fn catalogue_labels_and_below_zero_has_no_mini2() {
         assert_eq!(mesh_options(Game::Subnautica).len(), 9);
@@ -3386,60 +2906,6 @@ mod tests {
     }
 
     #[test]
-    fn migration_splits_legacy_profile_and_suppresses_deletes() {
-        let root = temp_root("migration");
-        let profile = root.join("map-imports/mini2-4m");
-        write_legacy_profile(&profile);
-        let report = ensure_migrated(Game::Subnautica, &root).unwrap();
-        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
-        assert_eq!(report.migrated.len(), 5, "{:?}", report.migrated);
-        // Legacy retained untouched.
-        assert!(profile.join("terrain-colours/index.json").is_file());
-        let statuses = statuses_for(Game::Subnautica, &root);
-        assert!(statuses.ready(&ArtifactRef::grid("mini2-4m")));
-        assert!(statuses.ready(&ArtifactRef::mesh("mini2-4m")));
-        assert!(statuses.ready(&ArtifactRef::palette()));
-        assert!(statuses.usable(&ArtifactRef::mapping("mini2-4m")));
-        assert!(statuses.usable(&ArtifactRef::mesh_depth("mini2-4m", "mini2-4m")));
-        assert!(statuses.palette.bytes > 0);
-        // Palette and mapping are split, not duplicated whole.
-        assert!(
-            ArtifactRef::palette()
-                .dir(&root)
-                .join("index.json")
-                .is_file()
-        );
-        assert!(
-            ArtifactRef::palette()
-                .dir(&root)
-                .join("albedo.png")
-                .is_file()
-        );
-        let mapping_index = read_json_capped(
-            &ArtifactRef::mapping("mini2-4m")
-                .dir(&root)
-                .join("index.json"),
-            1024 * 1024,
-        )
-        .unwrap();
-        assert!(mapping_index.get("materials").is_none());
-        assert!(mapping_index["palette_fingerprint"].is_string());
-        // Second run migrates nothing.
-        let again = ensure_migrated(Game::Subnautica, &root).unwrap();
-        assert!(again.migrated.is_empty());
-        // Deleting the palette is surgical and stays deleted.
-        delete_artifact(&root, &ArtifactRef::palette()).unwrap();
-        let after = ensure_migrated(Game::Subnautica, &root).unwrap();
-        assert!(after.migrated.is_empty());
-        let statuses = statuses_for(Game::Subnautica, &root);
-        assert!(!statuses.ready(&ArtifactRef::palette()));
-        assert!(statuses.ready(&ArtifactRef::mapping("mini2-4m")));
-        assert!(!statuses.usable(&ArtifactRef::mapping("mini2-4m")));
-        assert!(root.join("map-artifacts/migration.json").is_file());
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
     fn cached_statuses_reuse_verification_until_metadata_changes() {
         let root = temp_root("status-cache");
         let (first, refreshing) = statuses_cached(Game::Subnautica, &root);
@@ -3458,7 +2924,7 @@ mod tests {
         // the refreshed statuses replace the stale ones.
         std::fs::write(
             root.join("import-failures.json"),
-            r#"{"version":1,"failures":{"map-artifact:palette":{"message":"boom","failed_at_unix":1}}}"#,
+            r#"{"map-artifact:palette":{"message":"boom","failed_at_unix":1}}"#,
         )
         .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(300));
@@ -3479,25 +2945,21 @@ mod tests {
     }
 
     #[test]
-    fn compose_view_merges_colours_and_matching_mesh_depth_only() {
+    fn compose_view_excludes_mini2_colours_and_keeps_mesh_depth() {
         let root = temp_root("compose");
-        write_legacy_profile(&root.join("map-imports/mini2-4m"));
-        ensure_migrated(Game::Subnautica, &root).unwrap();
+        write_artifacts(&root);
         let view = compose_view(&root, Some("mini2-4m"), Some("mini2-4m")).unwrap();
         assert!(view.ends_with("views/mini2-4m--mini2-4m"));
         assert!(view.join("depth-surface.bin").is_file());
         assert!(view.join("mesh3d/terrain.bin").is_file());
         assert!(view.join("mesh-depth/manifest.json").is_file());
-        let index =
-            read_json_capped(&view.join("terrain-colours/index.json"), 1024 * 1024).unwrap();
-        assert_eq!(index["materials"].as_array().unwrap().len(), 1);
-        assert!(view.join("terrain-colours/albedo.png").is_file());
-        assert!(view.join("terrain-colours/vertex-types.bin").is_file());
+        // Mini2 mapping never composes colours into the view.
+        assert!(!view.join("terrain-colours").exists());
         let profile = read_json_capped(&view.join("profile.json"), 1024 * 1024).unwrap();
         assert_eq!(profile["grid_id"], "mini2-4m");
         assert_eq!(profile["mesh_id"], "mini2-4m");
         assert_eq!(profile["source"], "mini2");
-        assert_eq!(profile["textures_ready"], true);
+        assert_eq!(profile["textures_ready"], false);
         // Reuse: same view, no rebuild error.
         assert_eq!(
             compose_view(&root, Some("mini2-4m"), Some("mini2-4m")).unwrap(),
@@ -3519,8 +2981,7 @@ mod tests {
     #[test]
     fn status_verifies_files_not_manifest_claims() {
         let root = temp_root("verify");
-        write_legacy_profile(&root.join("map-imports/mini2-4m"));
-        ensure_migrated(Game::Subnautica, &root).unwrap();
+        write_artifacts(&root);
         // Truncate a grid raster: readiness must fall.
         let grid = ArtifactRef::grid("mini2-4m").dir(&root);
         sparse(&grid.join("depth-surface.bin"), 12);
@@ -3531,7 +2992,7 @@ mod tests {
         // A failed-import record gates a verified artifact.
         std::fs::write(
             root.join("import-failures.json"),
-            r#"{"version":1,"failures":{"map-artifact:mesh:mini2-4m":{"message":"boom","failed_at_unix":1}}}"#,
+            r#"{"map-artifact:mesh:mini2-4m":{"message":"boom","failed_at_unix":1}}"#,
         )
         .unwrap();
         let statuses = statuses_for(Game::Subnautica, &root);
@@ -3545,21 +3006,33 @@ mod tests {
     #[test]
     fn planning_names_prerequisites_and_dependents() {
         let root = temp_root("plan");
-        write_legacy_profile(&root.join("map-imports/mini2-4m"));
-        ensure_migrated(Game::Subnautica, &root).unwrap();
+        write_artifacts(&root);
         let statuses = statuses_for(Game::Subnautica, &root);
-        // Mesh reimport regenerates mapping and Mesh Depth.
+        // Mesh reimport regenerates Mesh Depth, never the
+        // retained Mini2 mapping.
         let plan = plan_import(&[ArtifactRef::mesh("mini2-4m")], &statuses, true);
         assert!(plan.prerequisites.is_empty());
-        assert!(plan.regenerate.contains(&ArtifactRef::mapping("mini2-4m")));
+        assert!(!plan.regenerate.contains(&ArtifactRef::mapping("mini2-4m")));
         assert!(
             plan.regenerate
                 .contains(&ArtifactRef::mesh_depth("mini2-4m", "mini2-4m"))
         );
-        // Without regeneration they are affected, not deleted.
+        // Without regeneration Mesh Depth is affected; the
+        // Mini2 mapping is already unavailable, so unlisted.
         let plan = plan_import(&[ArtifactRef::mesh("mini2-4m")], &statuses, false);
         assert!(plan.regenerate.is_empty());
-        assert_eq!(plan.affected.len(), 2);
+        assert_eq!(
+            plan.affected,
+            vec![ArtifactRef::mesh_depth("mini2-4m", "mini2-4m")]
+        );
+        // Requesting a Mini2 mapping import plans nothing.
+        let plan = plan_import(&[ArtifactRef::mapping("mini2-4m")], &statuses, true);
+        assert!(plan.artifacts().is_empty());
+        let spec = spec_json("import", &[ArtifactRef::mapping("mini2-4m")], true);
+        assert_eq!(spec["artifacts"].as_array().unwrap().len(), 0);
+        // Deleting it stays possible.
+        let spec = spec_json("delete", &[ArtifactRef::mapping("mini2-4m")], false);
+        assert_eq!(spec["artifacts"].as_array().unwrap().len(), 1);
         let delete = plan_delete(&[ArtifactRef::palette()], &statuses);
         assert_eq!(delete.affected, vec![ArtifactRef::mapping("mini2-4m")]);
         // Missing prerequisites are auto-imported for a mapping.
@@ -3577,17 +3050,7 @@ mod tests {
     }
 
     #[test]
-    fn selection_migrates_legacy_maps_and_textures() {
-        let maps: BTreeSet<String> = ["full-half".into(), "mini2-2m".into()]
-            .into_iter()
-            .collect();
-        let textures: BTreeSet<String> = ["full-half".into()].into_iter().collect();
-        let selection = Selection::from_legacy(&maps, &textures);
-        assert!(selection.grids.contains("full-1m"));
-        assert!(selection.grids.contains("mini2-2m"));
-        assert!(selection.meshes.contains("full-half"));
-        assert!(selection.palette);
-        assert!(selection.mappings.contains("full-half"));
+    fn fresh_selection_is_the_default_artifacts() {
         let fresh = Selection::fresh(Game::BelowZero);
         assert_eq!(fresh.artifacts(), fresh_default_artifacts(Game::BelowZero));
     }

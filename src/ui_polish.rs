@@ -664,14 +664,6 @@ pub fn hideable_side_panel<R>(
             egui::Stroke::new(2.0_f32, ACCENT()),
         );
     }
-    eprintln!(
-        "HANDLE rect={:?} hovered={} dragged={} delta={:?} contains={}",
-        handle.rect,
-        handle.hovered(),
-        handle.dragged(),
-        handle.drag_delta(),
-        handle.contains_pointer()
-    );
     if handle.drag_started() {
         state.restore_width = width;
         state.drag_raw_width = Some(width);
@@ -2624,29 +2616,6 @@ pub fn badge_wrapped(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Res
     response.hover_text_once(text)
 }
 
-/// Badge that never squeezes its text into the remaining row
-/// width: in a wrapped row it moves whole below the label when
-/// it does not fit beside it, instead of wrapping per word into
-/// a tall narrow pill. Setup dashboard badges use this.
-pub fn badge_inline(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
-    let response = egui::Frame::new()
-        .fill(color.gamma_multiply(0.12))
-        .inner_margin(egui::Margin::symmetric(
-            (BADGE_HORIZONTAL_PADDING / 2.0) as i8,
-            3,
-        ))
-        .corner_radius(BADGE_RADIUS)
-        .show(ui, |ui| {
-            ui.add(
-                egui::Label::new(RichText::new(text).small().strong().color(color))
-                    .wrap_mode(egui::TextWrapMode::Extend)
-                    .selectable(false),
-            );
-        })
-        .response;
-    response.hover_text_once(text)
-}
-
 pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
     let response = egui::Frame::new()
         .fill(color.gamma_multiply(0.12))
@@ -3020,52 +2989,6 @@ pub fn text_width(ui: &egui::Ui, text: &str) -> f32 {
         )
         .size()
         .x
-}
-
-/// Width a badge showing `text` needs, padding included, so
-/// callers can decide whether it fits beside a label or must go
-/// below it instead of overflowing the row.
-pub fn badge_width(ui: &egui::Ui, text: &str) -> f32 {
-    ui.painter()
-        .layout_no_wrap(
-            text.to_owned(),
-            egui::TextStyle::Small.resolve(ui.style()),
-            Color32::WHITE,
-        )
-        .size()
-        .x
-        + BADGE_HORIZONTAL_PADDING
-        + 6.0
-}
-
-/// Whether a badge fits beside a checkbox label within
-/// `available` width. Callers render the badge below the label
-/// when it does not, because a badge frame in a wrapped row
-/// reports the remaining width and paints overflowing instead
-/// of wrapping whole.
-pub fn badge_fits_beside_checkbox(
-    ui: &egui::Ui,
-    label: &str,
-    badge_text: &str,
-    available: f32,
-) -> bool {
-    CHECKBOX_BOX_MIN
-        + CHECKBOX_SPACING
-        + text_width(ui, label)
-        + SPACE_XS
-        + badge_width(ui, badge_text)
-        <= available
-}
-
-/// Whether a badge fits beside a plain text label within
-/// `available` width, as above.
-pub fn badge_fits_beside_text(
-    ui: &egui::Ui,
-    label: &str,
-    badge_text: &str,
-    available: f32,
-) -> bool {
-    text_width(ui, label) + SPACE_XS + badge_width(ui, badge_text) <= available
 }
 
 /// Paint one line of text inside `rect`, truncating with an ellipsis.
@@ -4422,7 +4345,7 @@ mod tests {
     fn hideable_panel_hides_past_minimum_and_reopens_from_edge_tab() {
         let ctx = egui::Context::default();
         let mut state = HideablePanel::new(360.0);
-        let mut frame = |state: &mut HideablePanel, events: Vec<egui::Event>| {
+        let frame = |state: &mut HideablePanel, events: Vec<egui::Event>| {
             ctx.run(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(

@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from PIL import Image
-from extract_crafting_icons import attach_icons, export_atlas_icons
+from extract_crafting_icons import export_atlas_icons, missing_recipe_icons
 
 
 class IconCoverageTests(unittest.TestCase):
@@ -26,13 +26,13 @@ class IconCoverageTests(unittest.TestCase):
             (source / "assets.xml").write_text(xml + "</Assets>", encoding="utf-8")
             index = export_atlas_icons(source, output)
             recipes = [{"tech_type": "CookedFish"}]
-            self.assertEqual(attach_icons(recipes, source, output), [])
+            self.assertEqual(missing_recipe_icons(recipes, index), [])
             self.assertEqual(set(index), {name.casefold() for name in names})
             self.assertEqual(
                 json.loads((output / "crafting-icons.json").read_text()), index
             )
             self.assertTrue(all((output / path).is_file() for path in index.values()))
-            self.assertEqual(recipes[0]["icon"], index["cookedfish"])
+            self.assertNotIn("icon", recipes[0])
 
 
 if __name__ == "__main__":

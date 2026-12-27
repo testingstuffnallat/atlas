@@ -46,17 +46,16 @@ VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8-sig"))[
 def _catalog_data_names():
     """Generated dataset names from the one authored catalog.
 
-    The audit used to hand-list these beside distribution/
-    data-sections.json; the two lists had already drifted (catalog
+    The audit used to hand-list these beside importer/registry.json; the two lists had already drifted (catalog
     datasets the audit did not reject). Deriving from the catalog means
     a new section is rejected from packages automatically.
     """
-    sections = json.loads(
-        (ROOT / "distribution/data-sections.json").read_text(encoding="utf-8-sig")
+    registry = json.loads(
+        (ROOT / "importer/registry.json").read_text(encoding="utf-8-sig")
     )
     names = set()
-    for section in sections:
-        for entry in section.get("files", []) + section.get("requires", []):
+    for section in registry["sections"]:
+        for entry in section.get("files", []):
             names.add(entry.replace("\\", "/").rsplit("/", 1)[-1].lower())
     return names
 
@@ -65,7 +64,16 @@ def _catalog_data_names():
 # intermediates, save-derived files) still must never ship.
 EXTRA_DATA_NAMES = {
     "base-planner.json",
+    "mesh3d",
+    "terrain-colours",
+    "map-artifacts",
+    "sections",
+    "placement-ids.json",
+    # Legacy combined files (split parts are catalog-owned above).
     "planning.json",
+    "field-guide.json",
+    "encyclopedia-details.json",
+    "world-features.json",
     "encyclopedia-textures.json",
     "encyclopedia-models.json",
     "gameinfo.json",
@@ -267,6 +275,7 @@ NATIVE_ALLOWLIST = {
         "cache_key.py",
         "drillable_rules.py",
         "dump_parse.py",
+        "evidence_utils.py",
         "event_text.py",
         "extract_aurora_hazards.py",
         "extract_aurora_models.py",
@@ -312,22 +321,28 @@ NATIVE_ALLOWLIST = {
         "prepare_placeholder_census.py",
         "transforms.py",
         "vehicle_bay_mask.py",
+        "warper_info.py",
     },
     "importer": {
-        "data_sections.py",
+        "fs_ops.py",
         "import_game.py",
-        "import_sizes.py",
-        "manage_data.py",
         "map_artifacts.py",
-        "map_profiles.py",
-        "script_progress.py",
-        "terrain_cache.py",
+        "orchestrator.py",
+        "registry.json",
         "timing.py",
+    } | {
+        "lib/" + name
+        for name in (
+            "__init__.py", "context.py", "dataset.py", "registry.py",
+            "planning_context.py", "script_main.py", "stages.py",
+        )
+    } | {
+        "scripts/" + path.name
+        for path in (ROOT / "importer/scripts").glob("*.py")
     },
     "distribution": {
         "bootstrap_tools.py",
         "build-tools.json",
-        "data-sections.json",
         "map-import-options.json",
         "python-requirements.lock",
         "tool-catalog.json",

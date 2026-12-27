@@ -235,12 +235,35 @@ fn sanitise_materials(materials: &mut [Material]) -> Vec<String> {
     }
     repairs
 }
+/// A composed or legacy profile root proven to be Mini2: its
+/// texture mapping is retained on disk but never offered, so
+/// Terrain Textures, PNG export and 3D all read unavailable
+/// even for a stale view composed before the disable.
+fn mini2_root(root: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(root.join("profile.json")) else {
+        return false;
+    };
+    if bytes.len() > 1024 * 1024 {
+        return false;
+    }
+    let Ok(profile) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    if profile["source"].as_str() == Some("mini2") {
+        return true;
+    }
+    ["mesh_id", "id"].into_iter().any(|key| {
+        profile[key]
+            .as_str()
+            .is_some_and(|id| id.starts_with("mini2-"))
+    })
+}
+
 /// Whether a composed view can offer Terrain Textures: mesh,
 /// mapping and palette must all be present. Bounded metadata checks
 /// only; `load` still validates geometry, types and images.
-/// Stamp-cached `available`: called every Map frame while Terrain
-/// Textures is on, it previously re-read and re-parsed two indexes
-/// per frame. Four metadata stamps detect external changes.
+/// Stamp-cached: called every Map frame while Terrain Textures is
+/// on, it previously re-read and re-parsed two indexes per frame.
 pub fn available(root: &Path) -> bool {
     fn stamp(path: &Path) -> (u64, u128) {
         std::fs::metadata(path)
@@ -266,12 +289,14 @@ pub fn available(root: &Path) -> bool {
         stamp(&root.join("mesh3d/index.json")),
         // Palette image presence is part of availability.
         stamp(&dir),
+        stamp(&root.join("profile.json")),
     );
     static CACHE: std::sync::OnceLock<
         std::sync::Mutex<
             Option<(
                 (
                     std::path::PathBuf,
+                    (u64, u128),
                     (u64, u128),
                     (u64, u128),
                     (u64, u128),
@@ -298,6 +323,9 @@ pub fn available(root: &Path) -> bool {
 }
 
 fn available_uncached(root: &Path) -> bool {
+    if mini2_root(root) {
+        return false;
+    }
     if !root.join("mesh3d/terrain.bin").is_file() {
         return false;
     }
@@ -365,6 +393,9 @@ fn available_uncached(root: &Path) -> bool {
 }
 
 pub fn load(root: &Path, nv: usize, ni: usize) -> Result<Data, String> {
+    if mini2_root(root) {
+        return Err("Mini2 Texture Mapping Is Not Available".into());
+    }
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let dir = root
         .join("terrain-colours")
@@ -661,6 +692,9 @@ pub struct TileMaterials {
 }
 impl TileMaterials {
     pub fn open(root: &Path) -> Result<Option<Self>, String> {
+        if mini2_root(root) {
+            return Ok(None);
+        }
         let dir = root.join("terrain-colours");
         let path = dir.join("material-sampling-index.json");
         if !path.is_file() {

@@ -13,7 +13,7 @@ use runner::{
     ImportMode, ImportOptions, Message, QueuedImport, import_log_history_dir, import_queue,
 };
 #[cfg(test)]
-use runner::{profile_arguments, read_lines_lossy, validate_bootstrap_ready};
+use runner::{read_lines_lossy, validate_bootstrap_ready};
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
@@ -172,12 +172,12 @@ const REQUIRED_RESOURCES: &[&str] = &[
     "distribution/bootstrap_tools.py",
     "distribution/tool-catalog.json",
     "distribution/build-tools.json",
-    "distribution/data-sections.json",
+    "importer/registry.json",
+    "importer/orchestrator.py",
     "importer/import_game.py",
-    "importer/manage_data.py",
-    "importer/data_sections.py",
+    "importer/fs_ops.py",
     "importer/map_artifacts.py",
-    "importer/map_profiles.py",
+    "importer/lib/planning_context.py",
     "tools/build_catalog.py",
     "tools/extract_world.py",
     "tools/extract_events.py",
@@ -387,6 +387,17 @@ pub fn normalize_game_for(
     }
     Ok(root)
 }
+/// Basic Setup map resolution preset. Exact artifact sets are
+/// applied by `Setup::apply_basic_selection`; Unfinished data
+/// (including Alien Arch Links and Brine Pools) is never part of
+/// a preset.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BasicPreset {
+    Low,
+    Standard,
+    Ultra,
+}
+
 pub struct Setup {
     profile: crate::game_profile::Game,
     game: String,
@@ -437,6 +448,37 @@ pub struct Setup {
     progress: f32,
     scripts: Option<serde_json::Value>,
     show_options: bool,
+    /// Import Data imports start immediately on entry, with no
+    /// confirmation or plan list; a validation failure clears
+    /// this and opens the options form instead.
+    auto_start: bool,
+    /// Advanced Setup group open state, seeded from the shared
+    /// defaults on every Setup construction.
+    open_groups: std::collections::BTreeMap<String, bool>,
+    /// Basic Setup is the default first-setup screen; Advanced
+    /// Setup is the detailed dashboard behind its top-right
+    /// button, and Back there returns here. Import Data section
+    /// imports never use Basic.
+    basic_available: bool,
+    basic_view: bool,
+    /// Advanced edits made after leaving Basic: Back keeps them
+    /// and Start imports them instead of reapplying the preset.
+    advanced_edited: bool,
+    basic_snapshot: Option<(
+        std::collections::BTreeSet<String>,
+        atlas_core::map_artifacts::Selection,
+    )>,
+    legacy_reimport: bool,
+    basic_preset: BasicPreset,
+    /// Crafting, Base Planning, Tools, Encyclopedia, Events.
+    basic_cards: [bool; 5],
+    basic_show_log: bool,
+    /// Imported-data (Atlas root) folder field in Basic Setup.
+    data_folder: String,
+    picking_data_folder: bool,
+    /// Set when Basic Setup saved a new Atlas root; the app
+    /// restarts so every cache resolves under the new root.
+    pub restart_requested: bool,
 }
 /// Restore the last setup selection. Modular selections save
 /// grids, meshes, palette, mappings and Mesh Depth meshes;
@@ -499,7 +541,17 @@ fn saved_selection(
                     .collect(),
                 meshes: pick("meshes").into_iter().filter(valid_mesh).collect(),
                 palette: saved["palette"].as_bool().unwrap_or(false),
-                mappings: pick("mappings").into_iter().filter(valid_mesh).collect(),
+                // Mini2 mapping is disabled entirely; saved
+                // Mini2 mappings drop instead of reappearing.
+                mappings: pick("mappings")
+                    .into_iter()
+                    .filter(|id| {
+                        valid_mesh(id)
+                            && crate::map_imports::options_for(profile)
+                                .iter()
+                                .any(|option| &option.id == id && option.source != "mini2")
+                    })
+                    .collect(),
                 mesh_depth: pick("mesh_depth_meshes")
                     .into_iter()
                     .filter(valid_mesh)
@@ -512,35 +564,6 @@ fn saved_selection(
             };
             return (selection, resolution, memory, sections);
         }
-        let valid: std::collections::BTreeSet<String> = crate::map_imports::options_for(profile)
-            .into_iter()
-            .map(|o| o.id)
-            .collect();
-        let maps: std::collections::BTreeSet<String> =
-            pick("maps").intersection(&valid).cloned().collect();
-        let mut textures: std::collections::BTreeSet<String> =
-            pick("textures").intersection(&maps).cloned().collect();
-        // Selections saved before this game's texture default
-        // existed carry no version and an empty texture set the user
-        // never chose; migrate those once. Versioned saves, and
-        // games where textures were always the default, respect an
-        // empty set as a deliberate choice.
-        if saved["version"].as_u64().unwrap_or(0) < 2
-            && profile.capabilities().migrate_empty_texture_selection
-            && textures.is_empty()
-        {
-            textures = maps.clone();
-        }
-        let mut selection = atlas_core::map_artifacts::Selection::from_legacy(&maps, &textures);
-        if saved["mesh_depth"].as_bool().unwrap_or(false) {
-            selection.mesh_depth = selection.meshes.clone();
-        }
-        return (
-            selection,
-            resolution,
-            memory,
-            crate::data_manager::default_setup_sections(profile),
-        );
     }
     (
         atlas_core::map_artifacts::Selection::fresh(profile),
@@ -549,57 +572,37 @@ fn saved_selection(
         crate::data_manager::default_setup_sections(profile),
     )
 }
-/// Whether a dataset can open normally, needs first import, or
-/// needs repair. A valid manifest for this game plus metadata is
-/// ready even when individual sections failed: those sections gate
-/// themselves. Corrupt, oversized, wrong-game or unknown-game
-/// manifests and missing metadata are repair states, never a
-/// silently half-open dataset.
+/// Whether a dataset can open normally, needs first import or
+/// reimport, or must fail closed. The v2 gate decides: Legacy
+/// opens Basic Setup for reimport with the old data untouched
+/// until the v2 import succeeds; Repair and Future never open
+/// as a half-usable dataset.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DatasetReadiness {
     Missing,
+    Legacy,
     Ready,
     Repair(String),
+    Future(String),
 }
 
 pub fn dataset_readiness(data: &Path, game: crate::game_profile::Game) -> DatasetReadiness {
-    let manifest_path = data.join("manifest.json");
-    let metadata = match std::fs::metadata(&manifest_path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return DatasetReadiness::Missing;
-        }
-        Err(error) => {
-            return DatasetReadiness::Repair(format!(
-                "Imported data manifest cannot be read ({error}). Import again to repair this dataset."
-            ));
-        }
-    };
-    if !metadata.is_file() || metadata.len() > 4 * 1024 * 1024 {
-        return DatasetReadiness::Repair(
-            "Imported data manifest is missing or too large. Import again to repair this dataset."
-                .into(),
-        );
+    use crate::import_registry::DatasetGate;
+    match crate::import_registry::dataset_gate(data, game) {
+        DatasetGate::Missing => DatasetReadiness::Missing,
+        DatasetGate::Legacy => DatasetReadiness::Legacy,
+        DatasetGate::Future => DatasetReadiness::Future(
+            "This imported data uses a newer format. Update Atlas to use it.".into(),
+        ),
+        DatasetGate::Repair => DatasetReadiness::Repair(
+            "This imported data is incomplete or belongs to another game. Choose the matching game, or reimport into an empty folder.".into(),
+        ),
+        // A v2 dataset is usable once the world metadata the map
+        // opens with is present; a sections-only dataset still
+        // opens Basic Setup rather than a broken map.
+        DatasetGate::Ready if data.join("metadata.json").is_file() => DatasetReadiness::Ready,
+        DatasetGate::Ready => DatasetReadiness::Missing,
     }
-    let manifest = std::fs::read(&manifest_path)
-        .map_err(|error| format!("Imported data manifest cannot be read ({error})."))
-        .and_then(|bytes| {
-            serde_json::from_slice::<serde_json::Value>(&bytes)
-                .map_err(|error| format!("Imported data manifest is corrupt ({error})."))
-        })
-        .and_then(|value| crate::game_profile::validate_manifest(&value, game));
-    if let Err(error) = manifest {
-        return DatasetReadiness::Repair(format!(
-            "{error} Import again to repair this dataset, or choose the matching game or data folder. Nothing has been overwritten."
-        ));
-    }
-    if !data.join("metadata.json").is_file() {
-        return DatasetReadiness::Repair(
-            "Imported data is missing metadata.json, so the dataset is incomplete. Import again to repair it."
-                .into(),
-        );
-    }
-    DatasetReadiness::Ready
 }
 
 impl Setup {
@@ -614,7 +617,7 @@ impl Setup {
     pub fn first_import_for(profile: crate::game_profile::Game, error: Option<String>) -> Self {
         let (sender, receiver) = mpsc::sync_channel(256);
         let selection = saved_selection(profile);
-        Self {
+        let mut setup = Self {
             profile,
             game: crate::persistence::load_state::<Option<String>>(
                 &profile.state_at(&app_dir()).join("import-path.json"),
@@ -684,7 +687,44 @@ impl Setup {
             progress: 0.,
             scripts: None,
             show_options: false,
+            auto_start: false,
+            open_groups: std::collections::BTreeMap::new(),
+            basic_available: true,
+            basic_view: true,
+            advanced_edited: false,
+            basic_snapshot: None,
+            legacy_reimport: false,
+            basic_preset: BasicPreset::Standard,
+            basic_cards: [true; 5],
+            basic_show_log: false,
+            data_folder: app_dir().display().to_string(),
+            picking_data_folder: false,
+            restart_requested: false,
+        };
+        // Restore the last Basic choices (Standard, all cards on
+        // for a fresh install), so a storage-folder restart
+        // returns to the same Basic Setup.
+        if let Some(saved) = crate::persistence::load_state::<Option<serde_json::Value>>(
+            &profile.state_at(&app_dir()).join("setup-selection.json"),
+            None,
+        ) {
+            setup.basic_preset = match saved["basic_preset"].as_str() {
+                Some("low") => BasicPreset::Low,
+                Some("ultra") => BasicPreset::Ultra,
+                _ => BasicPreset::Standard,
+            };
+            if let Some(cards) = saved["basic_cards"].as_array() {
+                for (slot, value) in setup.basic_cards.iter_mut().zip(cards) {
+                    *slot = value.as_bool().unwrap_or(true);
+                }
+            }
         }
+        setup.legacy_reimport = matches!(
+            dataset_readiness(&crate::storage::data_dir_for(profile), profile),
+            DatasetReadiness::Legacy
+        );
+        setup.apply_basic_selection();
+        setup
     }
     #[cfg(test)]
     pub(crate) fn test_activity(
@@ -716,7 +756,10 @@ impl Setup {
     }
     pub fn encyclopedia_import_for(profile: crate::game_profile::Game) -> Self {
         let mut setup = Self::first_import_for(profile, None);
+        setup.basic_available = false;
+        setup.basic_view = false;
         setup.mode = ImportMode::Encyclopedia;
+        setup.auto_start = true;
         setup
     }
     pub fn crafting_import() -> Self {
@@ -724,7 +767,10 @@ impl Setup {
     }
     pub fn crafting_import_for(profile: crate::game_profile::Game) -> Self {
         let mut setup = Self::first_import_for(profile, None);
+        setup.basic_available = false;
+        setup.basic_view = false;
         setup.mode = ImportMode::Crafting;
+        setup.auto_start = true;
         setup
     }
     pub fn events_import() -> Self {
@@ -732,7 +778,10 @@ impl Setup {
     }
     pub fn events_import_for(profile: crate::game_profile::Game) -> Self {
         let mut setup = Self::first_import_for(profile, None);
+        setup.basic_available = false;
+        setup.basic_view = false;
         setup.mode = ImportMode::Events;
+        setup.auto_start = true;
         setup
     }
     pub fn section_import(key: String) -> Self {
@@ -742,7 +791,29 @@ impl Setup {
     /// game: background/Data Manager jobs carry their own game.
     pub fn section_import_for(profile: crate::game_profile::Game, key: String) -> Self {
         let mut setup = Self::first_import_for(profile, None);
-        if key != "all" {
+        setup.basic_available = false;
+        setup.basic_view = false;
+        // Composite Map rows import their exact sections plus
+        // transitive prerequisites, through the setup-sections
+        // path. Every other key keeps its section routing,
+        // including All and Map. Imports start immediately.
+        let composite: Option<&[&str]> = match key.as_str() {
+            "map-objects" => Some(&crate::data_manager::MAP_OBJECTS_KEYS),
+            "map-overlays" => Some(&crate::data_manager::MAP_OVERLAYS_KEYS),
+            _ => None,
+        };
+        if let Some(keys) = composite {
+            let mut sections = std::collections::BTreeSet::new();
+            for key in crate::data_manager::parts_for_keys(profile, keys)
+                .into_iter()
+                .map(|part| part.key.clone())
+            {
+                crate::data_manager::toggle_setup_section(&mut sections, profile, &key, true);
+            }
+            setup.mode = ImportMode::Sections(sections);
+            setup.auto_start = true;
+        } else {
+            setup.auto_start = true;
             setup.mode = ImportMode::Section(key);
         }
         setup
@@ -755,7 +826,13 @@ impl Setup {
         request: crate::map_imports::Request,
     ) -> Self {
         let mut setup = Self::first_import_for(profile, None);
+        setup.basic_available = false;
+        setup.basic_view = false;
         setup.regenerate_dependents = true;
+        // Imports and generation start immediately; deletion
+        // asks once, in the confirmation dialog on entry.
+        setup.auto_start = request.action != "delete";
+        setup.confirm_delete = request.action == "delete";
         setup.mode = ImportMode::Profile(request);
         setup
     }
@@ -818,12 +895,7 @@ impl Setup {
                 };
                 Some((request.action.clone(), plan))
             }
-            ImportMode::Section(key)
-                if matches!(
-                    key.as_str(),
-                    "terrain" | "mesh3d" | "terrain-colours" | "map" | "all"
-                ) =>
-            {
+            ImportMode::Section(key) if matches!(key.as_str(), "map" | "all") => {
                 let requested = crate::map_imports::section_artifacts(
                     key,
                     self.terrain_full,
@@ -866,6 +938,12 @@ impl Setup {
                 "mesh_depth": !self.selection.mesh_depth.is_empty(),
                 "mesh_depth_resolution": self.mesh_depth_resolution,
                 "mesh_depth_memory_mb": self.mesh_depth_memory_mb,
+                "basic_preset": match self.basic_preset {
+                    BasicPreset::Low => "low",
+                    BasicPreset::Standard => "standard",
+                    BasicPreset::Ultra => "ultra",
+                },
+                "basic_cards": self.basic_cards,
             }),
         );
     }
@@ -892,16 +970,15 @@ impl Setup {
                     })
             }
             ImportMode::Section(key) => {
-                matches!(key.as_str(), "terrain" | "mesh3d" | "map" | "all")
+                matches!(key.as_str(), "map" | "all")
             }
             _ => false,
         }
     }
     fn mesh_depth_opted_in(&self) -> bool {
-        self.mesh_depth_explicit()
-            || !self.selection.mesh_depth.is_empty()
-            || matches!(&self.mode, ImportMode::Profile(request)
-                if request.action == "reimport" && self.regenerate_dependents)
+        // Explicit selection only: a mesh/grid reimport never
+        // silently regenerates Mesh Depth.
+        self.mesh_depth_explicit() || !self.selection.mesh_depth.is_empty()
     }
     fn mesh_depth_snapshot(&self) -> Option<crate::mesh_depth::GenerateOptions> {
         (self.mesh_depth_feature && self.mesh_depth_applies() && self.mesh_depth_opted_in()).then(
@@ -914,282 +991,453 @@ impl Setup {
             },
         )
     }
-    /// Mesh Depth Map opt-in, resolution and memory budget. Shown
-    /// only while Enable Mesh Depth is on, in Full setup, map
-    /// profile imports, map section imports and explicit
-    /// generation for an existing import.
-    /// One exact catalogue section checkbox with estimate/status
-    /// badges. Toggling applies visible dependency rules.
-    fn section_checkbox(
-        selected_sections: &mut std::collections::BTreeSet<String>,
-        profile: crate::game_profile::Game,
+    fn group_open(&mut self, key: &str, default_open: bool) -> bool {
+        *self
+            .open_groups
+            .entry(key.to_owned())
+            .or_insert(default_open)
+    }
+
+    /// Status, Time and Size for exact section keys, matching
+    /// Import Data: actual size when present, estimate otherwise,
+    /// unknown honest.
+    fn keys_info(
+        &self,
+        keys: &[&str],
+        statuses: &std::collections::BTreeMap<String, crate::data_manager::SectionState>,
+    ) -> crate::data_manager::RowInfo {
+        let supported: Vec<String> = crate::data_manager::parts_for_keys(self.profile, keys)
+            .into_iter()
+            .map(|part| part.key.clone())
+            .collect();
+        let supported_refs: Vec<&str> = supported.iter().map(String::as_str).collect();
+        let state = crate::data_manager::aggregate_state(statuses, &supported_refs);
+        let imported_current: std::collections::BTreeSet<String> = supported
+            .iter()
+            .filter(|key| {
+                statuses.get(*key).is_some_and(|state| {
+                    state.status == crate::data_manager::SectionStatus::Imported
+                })
+            })
+            .cloned()
+            .collect();
+        let estimate =
+            crate::estimates::aggregate_for(self.profile, &supported, &[], &imported_current);
+        crate::data_manager::RowInfo::from_state(state, estimate, false)
+    }
+
+    /// Group info combining section keys and map artifacts (Map
+    /// and Unfinished with Mesh Depth): worst status wins, size
+    /// is actual when present else the summed estimate, time is
+    /// the slowest estimate.
+    fn combined_info(
+        &self,
+        keys: &[&str],
+        artifacts: &[atlas_core::map_artifacts::ArtifactRef],
+        statuses: &std::collections::BTreeMap<String, crate::data_manager::SectionState>,
+        artifact_statuses: &atlas_core::map_artifacts::Statuses,
+    ) -> crate::data_manager::RowInfo {
+        let section_info = self.keys_info(keys, statuses);
+        if artifacts.is_empty() {
+            return section_info;
+        }
+        let artifact_info = crate::map_imports::artifacts_info(
+            self.profile,
+            artifacts,
+            Some(artifact_statuses),
+            self.mesh_depth_resolution,
+        );
+        let status = if section_info.status == "Failed Import"
+            || artifact_info.status == "Failed Import"
+        {
+            "Failed Import"
+        } else if section_info.status == "Stale" || artifact_info.status == "Stale" {
+            "Stale"
+        } else if section_info.status == "Imported" && artifact_info.status == "Imported" {
+            "Imported"
+        } else if section_info.status == "Not Imported" && artifact_info.status == "Not Imported" {
+            "Not Imported"
+        } else {
+            "Partial"
+        };
+        // Actual sizes are already in each info's size column
+        // when present; estimates only fill the missing side.
+        // Summing the two columns is not possible from text, so
+        // recompute from states and estimates directly.
+        let supported: Vec<&str> = crate::data_manager::parts_for_keys(self.profile, keys)
+            .into_iter()
+            .map(|part| part.key.as_str())
+            .collect();
+        let section_state = crate::data_manager::aggregate_state(statuses, &supported);
+        let section_bytes = section_state.map_or(0, |state| state.bytes);
+        let artifact_bytes: u64 = artifacts
+            .iter()
+            .filter_map(|artifact| artifact_statuses.get(artifact))
+            .filter(|status| status.present)
+            .map(|status| status.bytes)
+            .sum();
+        let supported_owned: Vec<String> = supported.iter().map(|key| key.to_string()).collect();
+        let (estimate_bytes, estimate_seconds, unknown) = crate::estimates::aggregate_for(
+            self.profile,
+            &supported_owned,
+            &[],
+            &Default::default(),
+        );
+        let plan = atlas_core::map_artifacts::plan_import(artifacts, artifact_statuses, true);
+        let (artifact_estimate_bytes, artifact_estimate_seconds, artifact_unknown) =
+            crate::map_imports::plan_estimate(
+                self.profile,
+                &plan,
+                artifact_statuses,
+                "reimport",
+                self.mesh_depth_resolution,
+            );
+        let actual = section_bytes + artifact_bytes;
+        let size = if actual > 0 {
+            crate::format::size_bytes(actual)
+        } else if estimate_bytes + artifact_estimate_bytes > 0.0 {
+            format!(
+                "~{}",
+                crate::estimates::size_range(estimate_bytes + artifact_estimate_bytes)
+            )
+        } else {
+            "Unknown".into()
+        };
+        let seconds = estimate_seconds.max(artifact_estimate_seconds);
+        let time = if seconds > 0.0 {
+            let range = crate::estimates::time_range(seconds);
+            if unknown || artifact_unknown {
+                format!("~{range}, Some Unknown")
+            } else {
+                format!("~{range}")
+            }
+        } else {
+            "Unknown".into()
+        };
+        crate::data_manager::RowInfo::new(status, time, size)
+    }
+
+    /// One selectable section row: checkbox, label, Status, Time
+    /// and Size columns. Toggling applies dependency rules.
+    fn section_row(
+        &mut self,
         ui: &mut egui::Ui,
         part: &crate::data_manager::Part,
-        status: Option<crate::data_manager::SectionState>,
+        statuses: &std::collections::BTreeMap<String, crate::data_manager::SectionState>,
     ) -> bool {
-        let below_zero = profile == crate::game_profile::Game::BelowZero;
-        let mut selected = selected_sections.contains(&part.key);
-        // Badge sits inline beside the label and goes below it
-        // only when the column is too narrow for both, so a long
-        // label can never overlap or squeeze it into an ellipsis.
-        let badge = crate::map_imports::section_status_label(status).or_else(|| {
-            crate::estimates::section_known(&part.key, below_zero).map(|_| {
-                let estimate = crate::estimates::section_estimate(&part.key, below_zero);
-                let inferred = crate::estimates::section_inferred(&part.key, below_zero);
-                (
-                    if inferred {
-                        format!("~{estimate}")
-                    } else {
-                        estimate
-                    },
-                    crate::ui_polish::MUTED(),
-                )
-            })
-        });
-        let cell_width = ui.available_width();
-        let changed = crate::map_imports::checkbox_with_badge(
+        let info = self.keys_info(&[&part.key], statuses);
+        let label = crate::data_manager::display_label(part).to_owned();
+        let mut selected = self.setup_sections.contains(&part.key);
+        let mut changed = false;
+        crate::data_manager::columns_row(
             ui,
-            &mut selected,
-            &crate::identifiers::id_label(&part.label, &part.key),
-            badge,
-            cell_width,
+            &info,
+            0.0,
+            |ui, width| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(width);
+                        changed = crate::ui_polish::checkbox_row_compact(ui, &mut selected, &label)
+                            .changed();
+                    },
+                );
+            },
+            |_| {},
         );
         if changed {
             crate::data_manager::toggle_setup_section(
-                selected_sections,
-                profile,
+                &mut self.setup_sections,
+                self.profile,
                 &part.key,
                 selected,
             );
+            self.save_selection();
         }
         changed
     }
 
-    /// Selected estimate for one group: bytes sum, time is the
-    /// slowest selected part (parts import in parallel), unknown
-    /// parts flagged rather than counted as free.
-    fn group_estimate_label(&self, group: &str) -> Option<String> {
-        let selected: Vec<_> = crate::data_manager::setup_parts(self.profile)
-            .into_iter()
-            .filter(|part| {
-                part.group == group
-                    && !crate::data_manager::is_unfinished_part(&part.key)
-                    && self.setup_sections.contains(&part.key)
-            })
-            .collect();
-        self.parts_estimate_label(selected)
+    /// One informational component row: label and columns, no
+    /// checkbox. Crafting and Base Planning components select
+    /// through their group checkbox only.
+    fn component_row(&self, ui: &mut egui::Ui, label: &str, info: &crate::data_manager::RowInfo) {
+        crate::data_manager::columns_row(
+            ui,
+            info,
+            0.0,
+            |ui, width| {
+                crate::ui_polish::list_label(ui, width, egui::RichText::new(label), label);
+            },
+            |_| {},
+        );
     }
 
-    fn unfinished_estimate_label(&self) -> Option<String> {
-        let selected: Vec<_> = crate::data_manager::setup_parts(self.profile)
-            .into_iter()
-            .filter(|part| {
-                crate::data_manager::is_unfinished_part(&part.key)
-                    && self.setup_sections.contains(&part.key)
-            })
-            .collect();
-        let mut label = self.parts_estimate_label(selected);
-        if self.mesh_depth_feature && !self.selection.mesh_depth.is_empty() {
-            let (bytes, seconds) = crate::estimates::mesh_depth(self.mesh_depth_resolution);
-            let count = self.selection.mesh_depth.len() as f64;
-            let mesh_depth = format!(
-                "~{}",
-                crate::estimates::total_estimate(bytes * count, seconds * count)
-            );
-            label = Some(match label {
-                Some(existing) => format!("{existing}, Mesh Depth {mesh_depth}"),
-                None => format!("Mesh Depth {mesh_depth}"),
-            });
-        }
-        label
-    }
-
-    fn parts_estimate_label(&self, selected: Vec<&crate::data_manager::Part>) -> Option<String> {
-        if selected.is_empty() {
-            return None;
-        }
-        let mut bytes = 0.0;
-        let mut seconds = 0.0_f64;
-        let mut unknown = false;
-        for part in selected {
-            match crate::estimates::section_known(&part.key, self.below_zero()) {
-                Some((part_bytes, part_seconds)) => {
-                    bytes += part_bytes;
-                    seconds = seconds.max(part_seconds);
-                }
-                None => unknown = true,
-            }
-        }
-        Some(if bytes == 0.0 && seconds == 0.0 {
-            "Estimate Unknown".into()
-        } else if unknown {
-            format!(
-                "~{}, Some Unknown",
-                crate::estimates::total_estimate(bytes, seconds)
-            )
-        } else {
-            format!("~{}", crate::estimates::total_estimate(bytes, seconds))
-        })
-    }
-
-    /// Exact section checkboxes in structural rows of `columns`
-    /// equal cells: each row's cells allocated side by side so
-    /// labels/badges wrap inside their own column and never
-    /// overlap the neighbouring column. Two columns stack to one
-    /// when a cell would be too narrow for label plus badge.
-    /// Returns true on change.
-    fn section_rows(
-        selected_sections: &mut std::collections::BTreeSet<String>,
-        profile: crate::game_profile::Game,
+    /// Group card header: collapsing triangle, optional group
+    /// checkbox, title, Status, Time and Size. Returns
+    /// (open, group checkbox new value when toggled).
+    fn group_header(
+        &mut self,
         ui: &mut egui::Ui,
-        parts: &[&crate::data_manager::Part],
-        statuses: &std::collections::BTreeMap<String, crate::data_manager::SectionState>,
-        columns: usize,
-    ) -> bool {
-        let mut changed = false;
-        let gap = crate::ui_polish::SPACE_SM;
-        let available = ui.available_width();
-        let columns = if columns >= 2 && available >= 640.0 && parts.len() > 1 {
-            2
-        } else {
-            1
-        };
-        let cell_width = if columns == 2 {
-            ((available - gap) / 2.0).min(760.0)
-        } else {
-            available.min(760.0)
-        };
-        for row in parts.chunks(columns) {
-            ui.horizontal_top(|ui| {
-                // Exact cell accounting: no item spacing and no
-                // trailing gap, or the row is wider than its card
-                // and the card grows a little every frame.
-                ui.spacing_mut().item_spacing.x = 0.0;
-                for (index, part) in row.iter().enumerate() {
-                    if index > 0 {
-                        ui.add_space(gap);
-                    }
+        key: &str,
+        title: &str,
+        default_open: bool,
+        info: &crate::data_manager::RowInfo,
+        group_checkbox: Option<bool>,
+    ) -> (bool, Option<bool>) {
+        let mut open = self.group_open(key, default_open);
+        let mut checkbox_value = group_checkbox.unwrap_or(false);
+        let mut checkbox_changed = false;
+        let mut toggle = false;
+        crate::data_manager::columns_row(
+            ui,
+            info,
+            0.0,
+            |ui, width| {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    toggle = crate::data_manager::triangle_toggle(ui, open);
+                    let title_width = (width - 18.0).max(24.0);
                     ui.allocate_ui_with_layout(
-                        egui::vec2(cell_width, 0.0),
+                        egui::vec2(title_width, 0.0),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
-                            ui.set_width(cell_width);
-                            changed |= Self::section_checkbox(
-                                selected_sections,
-                                profile,
-                                ui,
-                                part,
-                                statuses.get(&part.key).copied(),
-                            );
+                            ui.set_width(title_width);
+                            if group_checkbox.is_some() {
+                                checkbox_changed = crate::ui_polish::checkbox_row_compact(
+                                    ui,
+                                    &mut checkbox_value,
+                                    egui::RichText::new(title).strong(),
+                                )
+                                .changed();
+                            } else {
+                                crate::ui_polish::list_label(
+                                    ui,
+                                    title_width,
+                                    egui::RichText::new(title).strong(),
+                                    title,
+                                );
+                            }
                         },
                     );
-                }
-            });
+                });
+            },
+            |_| {},
+        );
+        if toggle {
+            open = !open;
+            self.open_groups.insert(key.to_owned(), open);
         }
-        changed
+        (open, checkbox_changed.then_some(checkbox_value))
     }
 
-    /// Compact group card of exact section checkboxes under a
-    /// plain heading with the group total: ordinary groups stay
-    /// visible on the one-screen dashboard, so they do not
-    /// collapse. `columns` is one in the dashboard's right
-    /// column, two when the dashboard stacks at narrow widths.
+    /// Selectable-rows group card (Tools, Encyclopedia, Events).
     fn section_group(
         &mut self,
         ui: &mut egui::Ui,
-        group: &str,
+        key: &str,
         title: &str,
+        keys: &[&str],
+        default_open: bool,
         statuses: &std::collections::BTreeMap<String, crate::data_manager::SectionState>,
-        columns: usize,
     ) {
-        let parts: Vec<_> = crate::data_manager::setup_parts(self.profile)
-            .into_iter()
-            .filter(|part| {
-                part.group == group
-                    && part.key != "world"
-                    && !crate::data_manager::is_unfinished_part(&part.key)
-            })
-            .collect();
-        if parts.is_empty() {
-            return;
-        }
+        let info = self.keys_info(keys, statuses);
         crate::ui_polish::card_compact(ui, |ui| {
-            let total = self.group_estimate_label(group);
-            crate::map_imports::heading_with_badge(ui, title, total);
-            if Self::section_rows(
-                &mut self.setup_sections,
-                self.profile,
-                ui,
-                &parts,
-                statuses,
-                columns,
-            ) {
-                self.save_selection();
+            let (open, _) = self.group_header(ui, key, title, default_open, &info, None);
+            if open {
+                ui.separator();
+                crate::data_manager::columns_header(ui, "", 0.0);
+                for part in crate::data_manager::parts_for_keys(self.profile, keys) {
+                    self.section_row(ui, part, statuses);
+                }
             }
         });
     }
 
-    /// Collapsed Unfinished card at the bottom of advanced setup:
-    /// unfinished model sections plus, when Settings enables it,
-    /// per-mesh Mesh Depth selection and generation controls.
+    /// Crafting: group checkbox, component list collapsed and
+    /// non-selectable by default.
+    fn crafting_group(
+        &mut self,
+        ui: &mut egui::Ui,
+        statuses: &std::collections::BTreeMap<String, crate::data_manager::SectionState>,
+    ) {
+        let keys = &crate::data_manager::CRAFTING_KEYS;
+        let info = self.keys_info(keys, statuses);
+        let selected = keys.iter().all(|key| self.setup_sections.contains(*key));
+        crate::ui_polish::card_compact(ui, |ui| {
+            let (open, toggled) =
+                self.group_header(ui, "crafting", "Crafting", false, &info, Some(selected));
+            if let Some(value) = toggled {
+                for key in keys {
+                    crate::data_manager::toggle_setup_section(
+                        &mut self.setup_sections,
+                        self.profile,
+                        key,
+                        value,
+                    );
+                }
+                self.save_selection();
+            }
+            if open {
+                ui.separator();
+                crate::data_manager::columns_header(ui, "", 0.0);
+                for part in crate::data_manager::parts_for_keys(self.profile, keys) {
+                    let info = self.keys_info(&[&part.key], statuses);
+                    self.component_row(ui, crate::data_manager::display_label(part), &info);
+                }
+            }
+        });
+    }
+
+    /// Base Planning: group checkbox, Builder Catalogue,
+    /// Placement Rules and Models collapsed and non-selectable.
+    fn base_group(
+        &mut self,
+        ui: &mut egui::Ui,
+        statuses: &std::collections::BTreeMap<String, crate::data_manager::SectionState>,
+    ) {
+        let info = self.keys_info(&crate::data_manager::BASE_KEYS, statuses);
+        let selected = crate::data_manager::BASE_KEYS
+            .iter()
+            .all(|key| self.setup_sections.contains(*key));
+        crate::ui_polish::card_compact(ui, |ui| {
+            let (open, toggled) = self.group_header(
+                ui,
+                "base-planning",
+                "Base Planning",
+                false,
+                &info,
+                Some(selected),
+            );
+            if let Some(value) = toggled {
+                for key in crate::data_manager::BASE_KEYS {
+                    crate::data_manager::toggle_setup_section(
+                        &mut self.setup_sections,
+                        self.profile,
+                        key,
+                        value,
+                    );
+                }
+                self.save_selection();
+            }
+            if open {
+                ui.separator();
+                crate::data_manager::columns_header(ui, "", 0.0);
+                // Real sections with real status, time and size.
+                for part in crate::data_manager::parts_for_keys(
+                    self.profile,
+                    &crate::data_manager::BASE_KEYS,
+                ) {
+                    self.section_row(ui, part, statuses);
+                }
+            }
+        });
+    }
+
+    /// Collapsed Unfinished card: one row each for Alien Arch
+    /// Links, Brine Pools and the model sections, plus Mesh
+    /// Depth while its feature is enabled. All default off.
     fn unfinished_group(
         &mut self,
         ui: &mut egui::Ui,
         statuses: &std::collections::BTreeMap<String, crate::data_manager::SectionState>,
         artifact_statuses: &atlas_core::map_artifacts::Statuses,
-        columns: usize,
     ) {
-        let parts: Vec<_> = crate::data_manager::setup_parts(self.profile)
-            .into_iter()
-            .filter(|part| crate::data_manager::is_unfinished_part(&part.key))
-            .collect();
-        let selected_count = parts
-            .iter()
-            .filter(|part| self.setup_sections.contains(&part.key))
-            .count()
-            + if self.mesh_depth_feature {
-                self.selection.mesh_depth.len()
-            } else {
-                0
-            };
+        let keys = &crate::data_manager::UNFINISHED_KEYS;
+        let mesh_depth_artifacts: Vec<_> = if self.mesh_depth_feature {
+            self.selection.mesh_depth_pairs()
+        } else {
+            Vec::new()
+        };
+        let info = self.combined_info(keys, &mesh_depth_artifacts, statuses, artifact_statuses);
         crate::ui_polish::card_compact(ui, |ui| {
-            let mut heading = format!("Unfinished – {selected_count} Selected");
-            if let Some(total) = self.unfinished_estimate_label() {
-                heading.push_str(&format!(", {total}"));
-            }
-            crate::ui_polish::collapsing_header(ui, &heading)
-                .id_salt("setup-unfinished")
-                .default_open(false)
-                .show(ui, |ui| {
-                    if Self::section_rows(
-                        &mut self.setup_sections,
+            let (open, _) = self.group_header(ui, "unfinished", "Unfinished", false, &info, None);
+            if open {
+                ui.separator();
+                crate::data_manager::columns_header(ui, "", 0.0);
+                for part in crate::data_manager::parts_for_keys(self.profile, keys) {
+                    self.section_row(ui, part, statuses);
+                }
+                if self.mesh_depth_feature {
+                    let artifacts = if mesh_depth_artifacts.is_empty() {
+                        vec![atlas_core::map_artifacts::ArtifactRef::mesh_depth(
+                            atlas_core::map_artifacts::DEFAULT_MESH_ID,
+                            atlas_core::map_artifacts::DEFAULT_GRID_ID,
+                        )]
+                    } else {
+                        mesh_depth_artifacts.clone()
+                    };
+                    let info = crate::map_imports::artifacts_info(
                         self.profile,
+                        &artifacts,
+                        Some(artifact_statuses),
+                        self.mesh_depth_resolution,
+                    );
+                    let mut selected = !self.selection.mesh_depth.is_empty();
+                    let mut changed = false;
+                    crate::data_manager::columns_row(
                         ui,
-                        &parts,
-                        statuses,
-                        columns,
-                    ) {
+                        &info,
+                        0.0,
+                        |ui, width| {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(width, 0.0),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.set_width(width);
+                                    changed = crate::ui_polish::checkbox_row_compact(
+                                        ui,
+                                        &mut selected,
+                                        "Mesh Depth",
+                                    )
+                                    .changed();
+                                },
+                            );
+                        },
+                        |_| {},
+                    );
+                    if changed {
+                        if selected {
+                            // Mesh Depth follows the selected
+                            // meshes, or Full Terrain 1 m, and
+                            // seeds their grids, Map Objects and
+                            // Map Overlays.
+                            let meshes: Vec<String> = if self.selection.meshes.is_empty() {
+                                vec![atlas_core::map_artifacts::DEFAULT_MESH_ID.to_owned()]
+                            } else {
+                                self.selection.meshes.iter().cloned().collect()
+                            };
+                            for mesh in &meshes {
+                                self.selection.mesh_depth.insert(mesh.clone());
+                                self.selection.meshes.insert(mesh.clone());
+                                if let Some(grid) = atlas_core::map_artifacts::grid_id_for(mesh) {
+                                    self.selection.grids.insert(grid);
+                                }
+                            }
+                            self.seed_map_sections();
+                        } else {
+                            self.selection.mesh_depth.clear();
+                        }
                         self.save_selection();
                     }
-                    if self.mesh_depth_feature {
-                        if crate::map_imports::mesh_depth_selection_controls(
-                            ui,
-                            self.profile,
-                            Some(artifact_statuses),
-                            &mut self.selection,
-                            self.mesh_depth_resolution,
-                        ) {
-                            if !self.selection.mesh_depth.is_empty()
-                                && !self.setup_sections.contains("world")
-                            {
-                                self.setup_sections.insert("world".into());
-                            }
-                            self.save_selection();
-                        }
-                        self.mesh_depth_controls(ui);
-                    }
-                });
+                    self.mesh_depth_controls(ui);
+                }
+            }
         });
+    }
+
+    /// Checking a grid, mesh, mapping or Mesh Depth auto-selects
+    /// Map Objects and Map Overlays.
+    fn seed_map_sections(&mut self) {
+        for key in crate::data_manager::MAP_OBJECTS_KEYS {
+            self.setup_sections.insert(key.to_owned());
+        }
+        for part in crate::data_manager::parts_for_keys(
+            self.profile,
+            &crate::data_manager::MAP_OVERLAYS_KEYS,
+        ) {
+            self.setup_sections.insert(part.key.clone());
+        }
     }
 
     /// Mesh Depth resolution and memory budget. The per-mesh
@@ -1203,8 +1451,10 @@ impl Setup {
         if !self.mesh_depth_opted_in() && !matches!(self.mode, ImportMode::Full) {
             return;
         }
-        ui.separator();
-        ui.strong("Mesh Depth");
+        if !matches!(self.mode, ImportMode::Full) {
+            ui.separator();
+            ui.strong("Mesh Depth");
+        }
         let mut changed = false;
         crate::ui_polish::labelled_combo_box(
             ui,
@@ -1238,11 +1488,7 @@ impl Setup {
         if changed {
             self.save_selection();
         }
-        let (bytes, seconds) = crate::estimates::mesh_depth(self.mesh_depth_resolution);
-        ui.weak(format!(
-            "{} per Mesh",
-            crate::estimates::option_estimate(bytes, seconds)
-        ));
+        ui.weak("Unknown Time And Size per Mesh");
     }
     pub fn start_saved(&mut self, ctx: &egui::Context) -> bool {
         self.start(ctx);
@@ -1259,23 +1505,15 @@ impl Setup {
             self.error = Some("Select at least one map artifact or data section.".into());
             return;
         }
-        // Dependent regeneration is not optional in the import
-        // flow: mesh reimports regenerate existing mappings and
-        // Mesh Depth sidecars automatically.
+        // Dependent mappings regenerate on reimport; Mesh Depth
+        // never does silently, only when explicitly selected.
         self.regenerate_dependents = true;
         if let ImportMode::Profile(request) = &mut self.mode {
             request.regenerate_dependents = true;
         }
         let deletion =
             matches!(&self.mode, ImportMode::Profile(request) if request.action == "delete");
-        // Explicit Mesh Depth generation needs no game folder when
-        // its mesh and grid are already imported; missing
-        // prerequisites are imported first, which does need it.
-        let explicit_mesh_depth = self.mesh_depth_explicit()
-            && self
-                .artifact_plan()
-                .is_some_and(|(_, plan)| plan.prerequisites.is_empty());
-        let game = if deletion || explicit_mesh_depth {
+        let game = if deletion {
             Ok(PathBuf::new())
         } else {
             normalize_game_for(self.profile, Path::new(&self.game))
@@ -1325,6 +1563,31 @@ impl Setup {
                     data: crate::storage::data_dir_for(self.profile),
                     scratch: app_dir().join("import-work").join(self.profile.id()),
                     mode: self.mode.clone(),
+                    basic: (matches!(self.mode, ImportMode::Full)
+                        && self.basic_available
+                        && self.basic_view
+                        && !self.advanced_edited)
+                        .then(|| {
+                            (
+                                match self.basic_preset {
+                                    BasicPreset::Low => "low",
+                                    BasicPreset::Standard => "standard",
+                                    BasicPreset::Ultra => "ultra",
+                                }
+                                .to_owned(),
+                                [
+                                    "crafting",
+                                    "base-planning",
+                                    "tools",
+                                    "encyclopedia",
+                                    "events",
+                                ]
+                                .iter()
+                                .zip(self.basic_cards)
+                                .map(|(card, enabled)| (card.to_string(), enabled))
+                                .collect(),
+                            )
+                        }),
                     mesh_depth: self.mesh_depth_snapshot(),
                     cancel_file: self.cancel_file.clone(),
                     log_file: self.log_file.clone(),
@@ -1349,6 +1612,9 @@ impl Setup {
         match &self.mode {
             ImportMode::Full => true,
             ImportMode::Section(key) => crate::data_manager::affects_map(key),
+            ImportMode::Sections(keys) => {
+                keys.iter().any(|key| crate::data_manager::affects_map(key))
+            }
             _ => false,
         }
     }
@@ -1452,11 +1718,16 @@ impl Setup {
                     self.progress = value.clamp(0., 1.);
                 }
                 Message::Log(line) => self.push(line),
-                Message::Warning(message) => self.warning = Some(message),
                 Message::Folder(path) => {
                     self.picking = false;
                     if let Some(path) = path {
                         self.game = path;
+                    }
+                }
+                Message::DataFolder(path) => {
+                    self.picking_data_folder = false;
+                    if let Some(path) = path {
+                        self.data_folder = path;
                     }
                 }
                 Message::Finished(result) => {
@@ -1504,23 +1775,40 @@ impl Setup {
                     "import",
                     self.mesh_depth_resolution,
                 );
-                let sections: Vec<_> = self.setup_sections.iter().map(String::as_str).collect();
-                let (bytes, seconds) = crate::estimates::full_import(
-                    &[(artifact_bytes, artifact_seconds)],
-                    &sections,
-                    self.below_zero(),
+                let sections: Vec<String> = self.setup_sections.iter().cloned().collect();
+                let section_statuses = crate::data_manager::section_statuses_cached(
+                    self.profile,
+                    &crate::storage::data_dir_for(self.profile),
                 );
-                let unknown = unknown
-                    || sections.iter().any(|key| {
-                        crate::estimates::section_known(key, self.below_zero()).is_none()
-                    });
-                (bytes, seconds, unknown)
+                let imported_current: std::collections::BTreeSet<String> = sections
+                    .iter()
+                    .filter(|key| {
+                        section_statuses.get(*key).is_some_and(|state| {
+                            state.status == crate::data_manager::SectionStatus::Imported
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                let (section_bytes, section_seconds, section_unknown) =
+                    crate::estimates::aggregate_for(
+                        self.profile,
+                        &sections,
+                        &[],
+                        &imported_current,
+                    );
+                // Bootstrap counts only when a tool download is
+                // actually needed.
+                let tools_ready = app_dir().join("tools/tool-config.json").is_file();
+                let (_, _, bootstrap_unknown) =
+                    crate::estimates::bootstrap(self.download && !tools_ready);
+                (
+                    artifact_bytes + section_bytes,
+                    artifact_seconds.max(section_seconds),
+                    unknown || section_unknown || bootstrap_unknown,
+                )
             }
             ImportMode::Section(key) => {
-                if matches!(
-                    key.as_str(),
-                    "terrain" | "mesh3d" | "terrain-colours" | "map" | "all"
-                ) {
+                if matches!(key.as_str(), "map" | "all") {
                     let Some((_, plan)) = self.artifact_plan() else {
                         return (0., 0., true);
                     };
@@ -1536,24 +1824,44 @@ impl Setup {
                     let unknown = unknown || matches!(key.as_str(), "map" | "all");
                     return (bytes, seconds, unknown);
                 }
-                match crate::estimates::section_known(key, self.below_zero()) {
-                    Some((bytes, seconds)) => (bytes, seconds, false),
-                    None => (0., 0., true),
-                }
+                // Group and composite keys aggregate their exact
+                // parts; unknown parts stay flagged.
+                let valid: std::collections::BTreeSet<String> =
+                    crate::data_manager::setup_parts(self.profile)
+                        .into_iter()
+                        .map(|part| part.key.clone())
+                        .collect();
+                let members: Vec<String> =
+                    crate::data_manager::section_option_keys(self.profile, key)
+                        .into_iter()
+                        .filter(|member| valid.contains(member))
+                        .collect();
+                crate::estimates::aggregate_for(self.profile, &members, &[], &Default::default())
             }
-            ImportMode::Encyclopedia => {
-                let (bytes, seconds) = crate::estimates::section("encyclopedia", self.below_zero());
-                (bytes, seconds, false)
-            }
-            ImportMode::Crafting => {
-                let (bytes, seconds) = crate::estimates::section("crafting", self.below_zero());
-                (bytes, seconds, false)
-            }
-            // Events total includes audio.
-            ImportMode::Events => {
-                let (bytes, seconds) = crate::estimates::section("events", self.below_zero());
-                (bytes, seconds, false)
-            }
+            ImportMode::Sections(sections) => crate::estimates::aggregate_for(
+                self.profile,
+                &sections.iter().cloned().collect::<Vec<_>>(),
+                &[],
+                &Default::default(),
+            ),
+            ImportMode::Encyclopedia => crate::estimates::aggregate_for(
+                self.profile,
+                &crate::data_manager::member_section_keys(self.profile, "encyclopedia"),
+                &[],
+                &Default::default(),
+            ),
+            ImportMode::Crafting => crate::estimates::aggregate_for(
+                self.profile,
+                &crate::data_manager::member_section_keys(self.profile, "crafting"),
+                &[],
+                &Default::default(),
+            ),
+            ImportMode::Events => crate::estimates::aggregate_for(
+                self.profile,
+                &crate::data_manager::member_section_keys(self.profile, "events"),
+                &[],
+                &Default::default(),
+            ),
         }
     }
     pub fn has_activity(&self) -> bool {
@@ -1572,6 +1880,26 @@ impl Setup {
                 format!("{}, {action}", request.title())
             }
             ImportMode::Section(key) if key == "tools" => "Tools".into(),
+            ImportMode::Section(key) if key == "map-objects" => "Map Objects".into(),
+            ImportMode::Section(key) if key == "map-overlays" => "Map Overlays".into(),
+            ImportMode::Sections(keys)
+                if crate::data_manager::MAP_OBJECTS_KEYS
+                    .iter()
+                    .all(|key| keys.contains(*key)) =>
+            {
+                "Map Objects".into()
+            }
+            ImportMode::Sections(keys)
+                if crate::data_manager::parts_for_keys(
+                    self.profile,
+                    &crate::data_manager::MAP_OVERLAYS_KEYS,
+                )
+                .iter()
+                .all(|part| keys.contains(&part.key)) =>
+            {
+                "Map Overlays".into()
+            }
+            ImportMode::Sections(_) => "Import Data".into(),
             ImportMode::Section(key) => crate::data_manager::parts_for(self.profile)
                 .into_iter()
                 .find(|p| p.key == *key)
@@ -1860,7 +2188,7 @@ impl Setup {
         if let Some(error) = &self.error {
             crate::ui_polish::error_label(ui, error);
         }
-        if !self.running && ui.button("Change Options").clicked() {
+        if !self.running && !self.basic_available && ui.button("Change Options").clicked() {
             self.show_options = true;
         }
         ui.separator();
@@ -1909,18 +2237,84 @@ impl Setup {
             remaining,
         )
     }
+    /// Prominent footer button label for this job.
+    fn primary_action_label(&mut self) -> &'static str {
+        match &self.mode {
+            ImportMode::Profile(request) if request.action == "delete" => "Delete\u{2026}",
+            ImportMode::Profile(request) if request.action == "generate" => "Generate",
+            ImportMode::Profile(request) if request.action == "reimport" => "Reimport",
+            ImportMode::Profile(_) => "Import",
+            ImportMode::Section(key)
+                if crate::import_failures::failed_in_state(&self.state_dir(), key) =>
+            {
+                "Import"
+            }
+            _ => {
+                // Reimport once any selected data is already
+                // imported; Import on a fresh dataset.
+                let statuses = crate::data_manager::section_statuses_cached(
+                    self.profile,
+                    &crate::storage::data_dir_for(self.profile),
+                );
+                if statuses
+                    .values()
+                    .any(|state| state.status != crate::data_manager::SectionStatus::NotImported)
+                {
+                    "Reimport"
+                } else {
+                    "Import"
+                }
+            }
+        }
+    }
+
     pub fn ui(&mut self, ctx: &egui::Context) {
         if self.statuses_refreshing {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         self.poll();
+        // Import Data imports start immediately, with no
+        // confirmation or plan list. A validation failure opens
+        // the Setup options form with the error instead.
+        if self.auto_start && !self.running {
+            self.auto_start = false;
+            self.start(ctx);
+            if !self.running && self.error.is_some() {
+                self.show_options = true;
+            }
+        }
+        // Basic Setup is the default first-setup screen; its log
+        // view is the existing progress view with a way back.
+        if self.basic_available && self.basic_view && matches!(self.mode, ImportMode::Full) {
+            if self.basic_show_log
+                && (self.running || !self.logs.is_empty() || self.error.is_some())
+            {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if ui.button("Back to Basic Setup").clicked() {
+                        self.basic_show_log = false;
+                    }
+                    ui.separator();
+                    self.progress_view(ui, ctx);
+                });
+            } else {
+                self.basic_show_log = false;
+                self.basic_ui(ctx);
+            }
+            return;
+        }
         // A failed import stays on the progress view (error, stopped
         // steps, log) until the user chooses to change options; it
         // must not silently fall back to the options form.
         if self.running || ((!self.logs.is_empty() || self.error.is_some()) && !self.show_options) {
             egui::CentralPanel::default().show(ctx, |ui| {
                 if ui.button("Back").clicked() {
-                    self.back_requested = true;
+                    if self.basic_available && matches!(self.mode, ImportMode::Full) {
+                        self.basic_view = true;
+                        self.basic_show_log = false;
+                        self.show_options = false;
+                    } else {
+                        self.back_requested = true;
+                    }
                 }
                 ui.separator();
                 self.progress_view(ui, ctx);
@@ -1929,9 +2323,8 @@ impl Setup {
         }
         // Options form: sticky header and footer around a dashboard
         // that scrolls only when the window or text size leaves too
-        // little room. A map-import deletion never starts on entry:
-        // the user confirms with the explicit Delete button in the
-        // footer (Cancel is Back).
+        // little room. A map-import deletion asks once, in the
+        // confirmation dialog on entry; cancelling goes Back.
         let explicit_ready = self.mesh_depth_explicit()
             && self
                 .artifact_plan()
@@ -1940,7 +2333,19 @@ impl Setup {
             ui.spacing_mut().item_spacing.y = crate::ui_polish::SPACE_XS;
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Back").clicked() {
-                    self.back_requested = true;
+                    if self.basic_available && matches!(self.mode, ImportMode::Full) {
+                        // Back keeps Advanced edits: compare with
+                        // the Basic snapshot instead of reapplying
+                        // the preset over them.
+                        if let Some((sections, selection)) = &self.basic_snapshot
+                            && (sections != &self.setup_sections || selection != &self.selection)
+                        {
+                            self.advanced_edited = true;
+                        }
+                        self.basic_view = true;
+                    } else {
+                        self.back_requested = true;
+                    }
                 }
                 // Extend, not the wrapping heading: a wrap-mode
                 // label in a wrapped row allocates the full row
@@ -1955,8 +2360,18 @@ impl Setup {
                 {
                     self.selection = atlas_core::map_artifacts::Selection::fresh(self.profile);
                     self.setup_sections = crate::data_manager::default_setup_sections(self.profile);
+                    self.basic_preset = BasicPreset::Standard;
+                    self.basic_cards = [true; 5];
+                    self.open_groups.clear();
                     self.save_selection();
                 }
+                crate::ui_polish::path_label(
+                    ui,
+                    &format!(
+                        "Imported data folder: {}",
+                        crate::storage::data_dir_for(self.profile).display()
+                    ),
+                );
             });
             if !explicit_ready {
                 ui.add_enabled_ui(!self.running, |ui| {
@@ -2000,99 +2415,74 @@ impl Setup {
                     });
                 });
             }
-            crate::ui_polish::path_label(
-                ui,
-                &format!(
-                    "Imported data folder: {}",
-                    crate::storage::data_dir_for(self.profile).display()
-                ),
-            );
         });
         egui::TopBottomPanel::bottom("setup-footer").show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = crate::ui_polish::SPACE_XS;
-            // Reserve the floating game switcher's corner so it can
-            // never cover the Import button or Tool Locations.
-            let width = (ui.available_width()
-                - crate::game_profile::switcher_width())
-            .max(24.0);
-            ui.allocate_ui_with_layout(
-                egui::vec2(width, 0.0),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.set_width(width);
-                    if let Some(error) = &self.error {
-                        crate::ui_polish::error_label(ui, error);
-                    }
-                    ui.add_enabled_ui(!self.running, |ui| {
-                        let action = match &self.mode {
-                            ImportMode::Profile(request) if request.action == "delete" => {
-                                "Delete Map Data\u{2026}"
-                            }
-                            ImportMode::Profile(request) if request.action == "generate" => {
-                                "Generate Mesh Depth"
-                            }
-                            ImportMode::Profile(request) if request.action == "reimport" => {
-                                "Reimport Map Data"
-                            }
-                            ImportMode::Profile(_) => "Import Map Data",
-                            ImportMode::Section(key)
-                                if crate::import_failures::failed_in_state(
-                                    &self.state_dir(),
-                                    key,
-                                ) =>
-                            {
-                                "Import"
-                            }
-                            _ => "Import Data",
+            if let Some(error) = &self.error {
+                crate::ui_polish::error_label(ui, error);
+            }
+            ui.add_enabled_ui(!self.running, |ui| {
+                let action = self.primary_action_label();
+                let (bytes, seconds, unknown) = self.estimate();
+                let deleting = matches!(
+                    &self.mode,
+                    ImportMode::Profile(request) if request.action == "delete"
+                );
+                // Prominent centred Import, Reimport, Generate or
+                // Delete button above the bottom toolbar, with the
+                // centred total time and size beneath it.
+                let mut start_clicked = false;
+                ui.vertical_centered(|ui| {
+                    let button = egui::Button::new(egui::RichText::new(action).strong())
+                        .min_size(egui::vec2(
+                            280.0_f32.min(ui.available_width().max(24.0)),
+                            crate::ui_polish::row_height(ui) * 1.3,
+                        ));
+                    let start = if deleting {
+                        ui.add(crate::ui_polish::danger_button(action).min_size(egui::vec2(
+                            280.0_f32.min(ui.available_width().max(24.0)),
+                            crate::ui_polish::row_height(ui) * 1.3,
+                        )))
+                    } else {
+                        ui.add(button)
+                    };
+                    start_clicked = start.clicked();
+                    if !deleting {
+                        let estimate = if bytes == 0. && seconds == 0. && unknown {
+                            "Unknown Time And Size".to_owned()
+                        } else if unknown {
+                            format!(
+                                "{}, Some Estimates Unknown",
+                                crate::estimates::total_estimate(bytes, seconds)
+                            )
+                        } else {
+                            crate::estimates::total_estimate(bytes, seconds)
                         };
-                        let (bytes, seconds, unknown) = self.estimate();
-                        let deleting = matches!(
-                            &self.mode,
-                            ImportMode::Profile(request) if request.action == "delete"
-                        );
-                        let mut start_clicked = false;
-                        ui.horizontal_wrapped(|ui| {
-                            if !explicit_ready {
+                        ui.weak(estimate);
+                    }
+                });
+                // Bottom toolbar: download-tools checkbox and Tool
+                // Locations, reserving the floating game
+                // switcher's corner so nothing overlaps it.
+                if !explicit_ready {
+                    let width = (ui.available_width()
+                        - crate::game_profile::switcher_width())
+                    .max(24.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(width);
+                            ui.horizontal_wrapped(|ui| {
                                 ui.checkbox(
                                     &mut self.download,
                                     "Download missing extraction tools and prepare a private Python environment",
                                 );
-                            }
-                            let start = if deleting {
-                                ui.add(crate::ui_polish::danger_button(action))
-                            } else {
-                                ui.button(action)
-                            };
-                            start_clicked = start.clicked();
-                            if !deleting {
-                                let estimate = if bytes == 0. && seconds == 0. && unknown {
-                                    "Unknown Size And Time".to_owned()
-                                } else if unknown {
-                                    format!(
-                                        "{}, Some Estimates Unknown",
-                                        crate::estimates::total_estimate(bytes, seconds)
-                                    )
-                                } else {
-                                    crate::estimates::total_estimate(bytes, seconds)
-                                };
-                                // Extend so the label takes its text
-                                // width in the wrapped row instead of
-                                // the full row width over the controls.
-                                ui.add(
-                                    egui::Label::new(egui::RichText::new(estimate).weak())
-                                        .wrap_mode(egui::TextWrapMode::Extend),
-                                );
-                            }
-                        });
-                        if !explicit_ready {
+                            });
                             crate::ui_polish::collapsing_header(ui, "Tool Locations").show(
                                 ui,
                                 |ui| {
                                     ui.label("Leave AssetStudio and .NET blank to use the private tools cache or an installed runtime.");
-                                    // Explicit measured label column, not a Grid:
-                                    // grid columns bootstrap from the previous
-                                    // frame and collapsed to per-character wrapping
-                                    // inside the wrap-mode scroll area.
                                     let label_width =
                                         ["Python", "AssetStudio CLI DLL", ".NET executable"]
                                             .iter()
@@ -2121,58 +2511,56 @@ impl Setup {
                                     );
                                 },
                             );
-                        }
-                        if start_clicked {
-                            if deleting {
-                                self.confirm_delete = true;
-                            } else {
-                                self.start(ctx);
+                        },
+                    );
+                }
+                if start_clicked {
+                    if deleting {
+                        self.confirm_delete = true;
+                    } else {
+                        self.start(ctx);
+                    }
+                }
+                if self.confirm_delete {
+                    let plan = self.artifact_plan();
+                    let confirm_title =
+                        format!("{} – {}", self.profile.label(), self.job_title());
+                    let mut confirmed = false;
+                    let mut cancelled = false;
+                    crate::ui_polish::dialog_window(
+                        ctx,
+                        "Delete Map Data?",
+                        None,
+                        crate::ui_polish::DialogOptions::default().anchor_center(),
+                        |ui| {
+                            ui.label(confirm_title.clone());
+                            if let Some((plan_action, plan)) = &plan {
+                                for line in crate::map_imports::plan_lines(plan, plan_action) {
+                                    ui.label(line);
+                                }
                             }
-                        }
-                        if self.confirm_delete {
-                            let plan = self.artifact_plan();
-                            let confirm_title =
-                                format!("{} – {}", self.profile.label(), self.job_title());
-                            let mut confirmed = false;
-                            let mut cancelled = false;
-                            crate::ui_polish::dialog_window(
-                                ctx,
-                                "Delete Map Data?",
-                                None,
-                                crate::ui_polish::DialogOptions::default().anchor_center(),
-                                |ui| {
-                                    ui.label(confirm_title.clone());
-                                    if let Some((plan_action, plan)) = &plan {
-                                        for line in
-                                            crate::map_imports::plan_lines(plan, plan_action)
-                                        {
-                                            ui.label(line);
-                                        }
-                                    }
-                                    ui.colored_label(crate::ui_polish::RED(), "Only The Selected Artifacts Are Deleted. Dependents Are Kept And Become Unavailable.");
-                                    crate::ui_polish::button_group(ui, |ui| {
-                                        if ui.button("Cancel").clicked() {
-                                            cancelled = true;
-                                        }
-                                        let confirm = ui.add(
-                                            crate::ui_polish::danger_button("Delete Map Data"),
-                                        );
-                                        if confirm.clicked() {
-                                            confirmed = true;
-                                        }
-                                    });
-                                },
-                            );
-                            if confirmed {
-                                self.confirm_delete = false;
-                                self.start(ctx);
-                            } else if cancelled {
-                                self.confirm_delete = false;
-                            }
-                        }
-                    });
-                },
-            );
+                            ui.colored_label(crate::ui_polish::RED(), "Only The Selected Artifacts Are Deleted. Dependents Are Kept And Become Unavailable.");
+                            crate::ui_polish::button_group(ui, |ui| {
+                                if ui.button("Cancel").clicked() {
+                                    cancelled = true;
+                                }
+                                let confirm =
+                                    ui.add(crate::ui_polish::danger_button("Delete Map Data"));
+                                if confirm.clicked() {
+                                    confirmed = true;
+                                }
+                            });
+                        },
+                    );
+                    if confirmed {
+                        self.confirm_delete = false;
+                        self.start(ctx);
+                    } else if cancelled {
+                        self.confirm_delete = false;
+                        self.back_requested = true;
+                    }
+                }
+            });
         });
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = crate::ui_polish::SPACE_XS;
@@ -2190,7 +2578,7 @@ impl Setup {
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
                                 ui.set_width(width);
-                                if matches!(&self.mode, ImportMode::Section(key) if ["terrain", "mesh3d", "terrain-colours", "map", "all"].contains(&key.as_str())) {
+                                if matches!(&self.mode, ImportMode::Section(key) if ["map", "all"].contains(&key.as_str())) {
                                     crate::ui_polish::labelled_combo_box(
                                         ui,
                                         "Terrain Source",
@@ -2270,132 +2658,857 @@ impl Setup {
         });
     }
 
-    /// Advanced Setup dashboard: Map Data in the left column,
-    /// ordinary groups and collapsed Unfinished in the right, so
-    /// every checkbox, status and estimate is visible without
-    /// scrolling at normal window sizes. Narrow widths stack Map
-    /// Data above the groups and the dashboard scrolls.
-    fn full_dashboard(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        crate::map_imports::trigger_migration(
-            ctx,
+    /// Apply the Basic preset and data cards exactly: Map
+    /// Objects and ordinary Map Overlays always, never
+    /// Unfinished (Alien Arch Links and Brine Pools included),
+    /// required tools auto-download.
+    fn apply_basic_selection(&mut self) {
+        let below_zero = self.below_zero();
+        let (grid, mesh, palette, mapping): (&str, &str, bool, Option<&str>) =
+            match (self.basic_preset, below_zero) {
+                (BasicPreset::Low, false) => ("mini2-4m", "mini2-4m", false, None),
+                (BasicPreset::Low, true) => ("full-4m", "full-4m", true, Some("full-4m")),
+                (BasicPreset::Standard, _) => ("full-1m", "full-1m", true, Some("full-1m")),
+                (BasicPreset::Ultra, _) => ("full-1m", "full-quarter", true, Some("full-quarter")),
+            };
+        self.selection = atlas_core::map_artifacts::Selection {
+            grids: [grid.to_owned()].into_iter().collect(),
+            meshes: [mesh.to_owned()].into_iter().collect(),
+            palette,
+            mappings: mapping
+                .map(|id| [id.to_owned()].into_iter().collect())
+                .unwrap_or_default(),
+            mesh_depth: Default::default(),
+        };
+        let mut sections = std::collections::BTreeSet::new();
+        let add = |sections: &mut std::collections::BTreeSet<String>, keys: &[&str]| {
+            for part in crate::data_manager::parts_for_keys(self.profile, keys) {
+                crate::data_manager::toggle_setup_section(sections, self.profile, &part.key, true);
+            }
+        };
+        add(&mut sections, &crate::data_manager::MAP_OBJECTS_KEYS);
+        add(&mut sections, &crate::data_manager::MAP_OVERLAYS_KEYS);
+        let cards: [&[&str]; 5] = [
+            &crate::data_manager::CRAFTING_KEYS,
+            &crate::data_manager::BASE_KEYS,
+            &crate::data_manager::TOOLS_KEYS,
+            &crate::data_manager::ENCYCLOPEDIA_KEYS,
+            &crate::data_manager::EVENTS_KEYS,
+        ];
+        for (enabled, keys) in self.basic_cards.iter().zip(cards) {
+            if *enabled {
+                add(&mut sections, keys);
+            }
+        }
+        self.setup_sections = sections;
+        self.download = true;
+    }
+
+    fn basic_card_keys(index: usize) -> &'static [&'static str] {
+        match index {
+            0 => &crate::data_manager::CRAFTING_KEYS,
+            1 => &crate::data_manager::BASE_KEYS,
+            2 => &crate::data_manager::TOOLS_KEYS,
+            3 => &crate::data_manager::ENCYCLOPEDIA_KEYS,
+            _ => &crate::data_manager::EVENTS_KEYS,
+        }
+    }
+
+    /// Aggregate badge state for a Basic card: Imported,
+    /// Partial, Failed Import or Stale; None when absent.
+    fn basic_card_state(&self, index: usize) -> Option<crate::data_manager::SectionStatus> {
+        let statuses = crate::data_manager::section_statuses_cached(
             self.profile,
             &crate::storage::data_dir_for(self.profile),
         );
-        let statuses = self.statuses();
-        let section_statuses = crate::data_manager::section_statuses_cached(
+        let keys: Vec<&str> =
+            crate::data_manager::parts_for_keys(self.profile, Self::basic_card_keys(index))
+                .iter()
+                .map(|part| part.key.as_str())
+                .collect();
+        crate::data_manager::aggregate_state(&statuses, &keys).map(|state| state.status)
+    }
+
+    fn basic_preset_state(
+        &mut self,
+        preset: BasicPreset,
+    ) -> Option<crate::data_manager::SectionStatus> {
+        use crate::data_manager::SectionStatus;
+        let below_zero = self.below_zero();
+        let (grid, mesh, palette, mapping): (&str, &str, bool, Option<&str>) =
+            match (preset, below_zero) {
+                (BasicPreset::Low, false) => ("mini2-4m", "mini2-4m", false, None),
+                (BasicPreset::Low, true) => ("full-4m", "full-4m", true, Some("full-4m")),
+                (BasicPreset::Standard, _) => ("full-1m", "full-1m", true, Some("full-1m")),
+                (BasicPreset::Ultra, _) => ("full-1m", "full-quarter", true, Some("full-quarter")),
+            };
+        let mut artifacts = vec![
+            atlas_core::map_artifacts::ArtifactRef::grid(grid),
+            atlas_core::map_artifacts::ArtifactRef::mesh(mesh),
+        ];
+        if palette {
+            artifacts.push(atlas_core::map_artifacts::ArtifactRef::palette());
+        }
+        if let Some(mapping) = mapping {
+            artifacts.push(atlas_core::map_artifacts::ArtifactRef::mapping(mapping));
+        }
+        let artifact_statuses = self.statuses();
+        let statuses = crate::data_manager::section_statuses_cached(
             self.profile,
             &crate::storage::data_dir_for(self.profile),
         );
-        let map_extras: Vec<_> = crate::data_manager::setup_parts(self.profile)
-            .into_iter()
-            .filter(|part| {
-                part.group == "Map"
-                    && part.key != "world"
-                    && !crate::data_manager::is_unfinished_part(&part.key)
-            })
+        let mut keys: Vec<&str> = crate::data_manager::MAP_OBJECTS_KEYS.to_vec();
+        keys.extend(crate::data_manager::MAP_OVERLAYS_KEYS);
+        let supported: Vec<&str> = crate::data_manager::parts_for_keys(self.profile, &keys)
+            .iter()
+            .map(|part| part.key.as_str())
             .collect();
+        let section_state =
+            crate::data_manager::aggregate_state(&statuses, &supported).map(|state| state.status);
+        let artifact_failed = artifacts.iter().any(|artifact| {
+            artifact_statuses
+                .get(artifact)
+                .is_some_and(|status| status.failed)
+        });
+        let artifact_present = artifacts.iter().any(|artifact| {
+            artifact_statuses
+                .get(artifact)
+                .is_some_and(|status| status.present)
+        });
+        let artifacts_ready = artifacts
+            .iter()
+            .all(|artifact| artifact_statuses.usable(artifact));
+        if artifact_failed || section_state == Some(SectionStatus::FailedImport) {
+            Some(SectionStatus::FailedImport)
+        } else if section_state == Some(SectionStatus::Stale) {
+            Some(SectionStatus::Stale)
+        } else if section_state == Some(SectionStatus::Imported) && artifacts_ready {
+            Some(SectionStatus::Imported)
+        } else if section_state.is_some() || artifact_present {
+            Some(SectionStatus::Partial)
+        } else {
+            None
+        }
+    }
+
+    /// Reimport when any selected Basic data is imported,
+    /// partial, failed or stale (including a legacy dataset).
+    fn basic_action_label(&mut self) -> &'static str {
+        let preset = self.basic_preset;
+        if self.legacy_reimport
+            || self.basic_preset_state(preset).is_some()
+            || (0..5).any(|index| self.basic_cards[index] && self.basic_card_state(index).is_some())
+        {
+            "Reimport"
+        } else {
+            "Import"
+        }
+    }
+
+    fn basic_current_step(&self) -> String {
+        if self.queued {
+            return "Queued".into();
+        }
+        if let Some((label, _, _)) = self
+            .steps()
+            .into_iter()
+            .find(|(_, state, _)| state == "active")
+        {
+            return label;
+        }
+        self.logs
+            .back()
+            .cloned()
+            .unwrap_or_else(|| "Preparing".into())
+    }
+
+    /// Reserved image area on a Basic card: a blank Atlas-styled
+    /// placeholder panel, no illustration and no text.
+    fn basic_placeholder(ui: &mut egui::Ui, height: f32) {
+        let width = ui.available_width().max(24.0);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(
+            rect,
+            crate::ui_polish::CARD_RADIUS,
+            crate::ui_polish::CARD_FILL(),
+        );
+        painter.rect_stroke(
+            rect,
+            crate::ui_polish::CARD_RADIUS,
+            egui::Stroke::new(1_f32, crate::ui_polish::CARD_STROKE()),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    /// Basic Setup: the default first-setup screen. One screen
+    /// at normal desktop size, stacking and scrolling vertically
+    /// when narrow, never a horizontal scrollbar.
+    fn basic_ui(&mut self, ctx: &egui::Context) {
+        let running = self.running;
+        // Bottom area: prominent centred Import/Reimport with
+        // the real total beneath, or the single overall progress
+        // bar while running; Show Log bottom-right.
+        egui::TopBottomPanel::bottom("basic-footer").show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = crate::ui_polish::SPACE_XS;
+            if running {
+                let step = self.basic_current_step();
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(step.clone());
+                    ui.weak(self.eta_text());
+                });
+                let fraction = self.overall_fraction();
+                let status = fraction.map_or_else(
+                    || "Preparing…".to_owned(),
+                    |fraction| format!("{}%", (fraction * 100.) as usize),
+                );
+                crate::ui_polish::bar_row(
+                    ui,
+                    None,
+                    fraction,
+                    &status,
+                    crate::ui_polish::BAR_HEIGHT_LG,
+                );
+                ui.add(
+                    egui::Label::new(egui::RichText::new(format!("Importing: {step}")).weak())
+                        .truncate(),
+                )
+                .hover_text_once(format!("Importing: {step}"));
+                ui.horizontal(|ui| {
+                    let cancel =
+                        ui.add_enabled(!self.cancelling, egui::Button::new("Cancel Import"));
+                    if cancel.clicked() {
+                        self.request_cancel();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // Reserve the game switcher's corner.
+                        ui.add_space(crate::game_profile::switcher_width());
+                        if ui.button("Show Log").clicked() {
+                            self.basic_show_log = true;
+                        }
+                    });
+                });
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            } else {
+                if let Some(error) = self.error.clone() {
+                    // Failure: red banner, short explanation, log.
+                    egui::Frame::new()
+                        .fill(crate::ui_polish::RED().gamma_multiply(0.14))
+                        .stroke(egui::Stroke::new(1_f32, crate::ui_polish::RED()))
+                        .inner_margin(crate::ui_polish::SPACE_SM)
+                        .corner_radius(crate::ui_polish::CARD_RADIUS)
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.colored_label(crate::ui_polish::RED(), error);
+                                if ui.button("Go to Log").clicked() {
+                                    self.basic_show_log = true;
+                                }
+                            });
+                        });
+                }
+                let action = self.basic_action_label();
+                let (bytes, seconds, unknown) = self.estimate();
+                let mut start_clicked = false;
+                ui.vertical_centered(|ui| {
+                    let start = ui.add(
+                        egui::Button::new(egui::RichText::new(action).strong()).min_size(
+                            egui::vec2(
+                                280.0_f32.min(ui.available_width().max(24.0)),
+                                crate::ui_polish::row_height(ui) * 1.3,
+                            ),
+                        ),
+                    );
+                    start_clicked = start.clicked();
+                    let estimate = if bytes == 0. && seconds == 0. && unknown {
+                        "Unknown Time And Size".to_owned()
+                    } else if unknown {
+                        format!(
+                            "{}, Some Estimates Unknown",
+                            crate::estimates::total_estimate(bytes, seconds)
+                        )
+                    } else {
+                        crate::estimates::total_estimate(bytes, seconds)
+                    };
+                    ui.weak(estimate);
+                });
+                if !self.logs.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_space(crate::game_profile::switcher_width());
+                            if ui.button("Show Log").clicked() {
+                                self.basic_show_log = true;
+                            }
+                        });
+                    });
+                }
+                if start_clicked {
+                    self.basic_start(ctx);
+                }
+            }
+        });
+        egui::CentralPanel::default().show(ctx, |ui| {
+            crate::ui_polish::dashboard_scroll(ui, "basic-setup-scroll", |ui| {
+                ui.spacing_mut().item_spacing.y = crate::ui_polish::SPACE_SM;
+                // Advanced Setup top-right; Back exits Basic.
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!running, egui::Button::new("Back"))
+                        .clicked()
+                    {
+                        self.back_requested = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(!running, egui::Button::new("Advanced Setup"))
+                            .clicked()
+                        {
+                            self.basic_snapshot =
+                                Some((self.setup_sections.clone(), self.selection.clone()));
+                            self.basic_view = false;
+                        }
+                    });
+                });
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("Set Up Atlas for {}", self.profile.label()))
+                            .heading(),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+                if self.legacy_reimport {
+                    crate::ui_polish::badge(ui, "Reimport Required", crate::ui_polish::GOLD());
+                }
+                ui.add_enabled_ui(!running, |ui| {
+                    ui.strong("Game data location");
+                    ui.horizontal(|ui| {
+                        let reserved = crate::ui_polish::button_width(ui, "Browse")
+                            + ui.spacing().item_spacing.x;
+                        crate::ui_polish::path_field(
+                            ui,
+                            &mut self.game,
+                            reserved,
+                            Some(&format!(
+                                "Select your {} game data folder",
+                                self.profile.label()
+                            )),
+                        );
+                        let browse = ui.add_enabled(!self.picking, egui::Button::new("Browse"));
+                        if browse.clicked() {
+                            self.picking = true;
+                            let tx = self.sender.clone();
+                            let ctx = ctx.clone();
+                            thread::spawn(move || {
+                                let _ = tx.send(Message::Folder(
+                                    crate::dialogs::pick(crate::dialogs::Kind::GameFolder)
+                                        .ok()
+                                        .flatten(),
+                                ));
+                                ctx.request_repaint();
+                            });
+                        }
+                    });
+                    ui.strong("Imported data location");
+                    ui.horizontal(|ui| {
+                        let reserved = crate::ui_polish::button_width(ui, "Browse")
+                            + ui.spacing().item_spacing.x;
+                        crate::ui_polish::path_field(ui, &mut self.data_folder, reserved, None);
+                        let browse =
+                            ui.add_enabled(!self.picking_data_folder, egui::Button::new("Browse"));
+                        if browse.clicked() {
+                            self.picking_data_folder = true;
+                            let tx = self.sender.clone();
+                            let ctx = ctx.clone();
+                            thread::spawn(move || {
+                                let _ = tx.send(Message::DataFolder(
+                                    crate::dialogs::pick(crate::dialogs::Kind::DataFolder)
+                                        .ok()
+                                        .flatten(),
+                                ));
+                                ctx.request_repaint();
+                            });
+                        }
+                    });
+                    self.basic_resolution_cards(ui);
+                    self.basic_data_cards(ui);
+                });
+            });
+        });
+    }
+
+    fn basic_resolution_cards(&mut self, ui: &mut egui::Ui) {
+        crate::ui_polish::card(ui, |ui| {
+            ui.strong("Choose Map Resolution");
+            let below_zero = self.below_zero();
+            let presets = [
+                (
+                    BasicPreset::Low,
+                    "Low",
+                    if below_zero {
+                        "Uses the world mesh"
+                    } else {
+                        "Uses scanner mesh"
+                    },
+                    "4 m / pixel",
+                ),
+                (
+                    BasicPreset::Standard,
+                    "Standard",
+                    "Uses the world mesh",
+                    "1 m / pixel",
+                ),
+                (
+                    BasicPreset::Ultra,
+                    "Ultra",
+                    "Uses the world mesh",
+                    "¼ m / pixel",
+                ),
+            ];
+            let imported: Vec<Option<crate::data_manager::SectionStatus>> = presets
+                .iter()
+                .map(|(preset, ..)| self.basic_preset_state(*preset))
+                .collect();
+            let columns = if ui.available_width() >= 760.0 { 3 } else { 1 };
+            let mut chosen = None;
+            ui.columns(columns, |cols| {
+                for (index, ((preset, label, subtitle, resolution), col)) in
+                    presets.iter().zip(cols.iter_mut()).enumerate()
+                {
+                    let selected = self.basic_preset == *preset;
+                    let response = egui::Frame::new()
+                        .fill(crate::ui_polish::CARD_FILL())
+                        .stroke(egui::Stroke::new(
+                            if selected { 2_f32 } else { 1_f32 },
+                            if selected {
+                                crate::ui_polish::ACCENT()
+                            } else {
+                                crate::ui_polish::CARD_STROKE()
+                            },
+                        ))
+                        .inner_margin(crate::ui_polish::SPACE_SM)
+                        .corner_radius(crate::ui_polish::CARD_RADIUS)
+                        .show(col, |ui| {
+                            ui.set_width(ui.available_width());
+                            Self::basic_placeholder(ui, 72.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let _ = ui.radio(selected, *label);
+                                if let Some(state) = imported[index] {
+                                    crate::ui_polish::badge(
+                                        ui,
+                                        state.label(),
+                                        match state {
+                                            crate::data_manager::SectionStatus::Imported => {
+                                                crate::ui_polish::GREEN()
+                                            }
+                                            crate::data_manager::SectionStatus::FailedImport => {
+                                                crate::ui_polish::RED()
+                                            }
+                                            _ => crate::ui_polish::GOLD(),
+                                        },
+                                    );
+                                }
+                            });
+                            ui.weak(*subtitle);
+                            ui.colored_label(crate::ui_polish::ACCENT(), *resolution);
+                        })
+                        .response
+                        .interact(egui::Sense::click());
+                    if response.clicked() {
+                        chosen = Some(*preset);
+                    }
+                }
+            });
+            if let Some(preset) = chosen {
+                self.basic_preset = preset;
+                self.advanced_edited = false;
+                self.apply_basic_selection();
+            }
+        });
+    }
+
+    fn basic_data_cards(&mut self, ui: &mut egui::Ui) {
+        crate::ui_polish::card(ui, |ui| {
+            ui.strong("Choose Data to Import");
+            let cards = [
+                ("Crafting", "Recipes and materials"),
+                ("Base Planning", "Structures and pieces"),
+                ("Tools", "Equipment and upgrades"),
+                ("Encyclopedia", "Entries and reference data"),
+                ("Events", "Triggers and event data"),
+            ];
+            let imported: Vec<Option<crate::data_manager::SectionStatus>> =
+                (0..5).map(|index| self.basic_card_state(index)).collect();
+            let columns = if ui.available_width() >= 1100.0 {
+                5
+            } else if ui.available_width() >= 640.0 {
+                3
+            } else {
+                1
+            };
+            let mut toggled = None;
+            // Rows of cards so narrow widths stack without a
+            // horizontal scrollbar.
+            for row_start in (0..5).step_by(columns) {
+                let row_end = (row_start + columns).min(5);
+                ui.columns(row_end - row_start, |cols| {
+                    for (offset, col) in cols.iter_mut().enumerate() {
+                        let index = row_start + offset;
+                        let (label, subtitle) = cards[index];
+                        let selected = self.basic_cards[index];
+                        let response = egui::Frame::new()
+                            .fill(crate::ui_polish::CARD_FILL())
+                            .stroke(egui::Stroke::new(
+                                if selected { 2_f32 } else { 1_f32 },
+                                if selected {
+                                    crate::ui_polish::ACCENT()
+                                } else {
+                                    crate::ui_polish::CARD_STROKE()
+                                },
+                            ))
+                            .inner_margin(crate::ui_polish::SPACE_SM)
+                            .corner_radius(crate::ui_polish::CARD_RADIUS)
+                            .show(col, |ui| {
+                                ui.set_width(ui.available_width());
+                                Self::basic_placeholder(ui, 56.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    let mut checked = selected;
+                                    ui.checkbox(&mut checked, label);
+                                    if let Some(state) = imported[index] {
+                                        crate::ui_polish::badge(
+                                            ui,
+                                            state.label(),
+                                            match state {
+                                                crate::data_manager::SectionStatus::Imported => {
+                                                    crate::ui_polish::GREEN()
+                                                }
+                                                crate::data_manager::SectionStatus::FailedImport => {
+                                                    crate::ui_polish::RED()
+                                                }
+                                                _ => crate::ui_polish::GOLD(),
+                                            },
+                                        );
+                                    }
+                                });
+                                ui.weak(subtitle);
+                            })
+                            .response
+                            .interact(egui::Sense::click());
+                        if response.clicked() {
+                            toggled = Some(index);
+                        }
+                    }
+                });
+            }
+            if let Some(index) = toggled {
+                self.basic_cards[index] = !self.basic_cards[index];
+                self.advanced_edited = false;
+                self.apply_basic_selection();
+            }
+        });
+    }
+
+    /// Start from Basic: exact preset/cards, tools auto-download.
+    /// A changed imported-data folder is saved as the Atlas root
+    /// and Atlas restarts into Basic with the same choices,
+    /// because every cache resolves under the root per process.
+    fn basic_start(&mut self, ctx: &egui::Context) {
+        if !self.advanced_edited {
+            self.apply_basic_selection();
+        }
+        self.error = None;
+        let chosen = Path::new(self.data_folder.trim());
+        if chosen != app_dir() {
+            match crate::storage::save_location(
+                &crate::storage::pointer_path(),
+                &default_app_dir(),
+                chosen,
+            ) {
+                Ok(()) => {
+                    self.save_selection();
+                    if normalize_game_for(self.profile, Path::new(&self.game)).is_ok() {
+                        crate::persistence::save(
+                            &self.state_dir().join("import-path.json"),
+                            &self.game,
+                        );
+                    }
+                    self.restart_requested = true;
+                }
+                Err(error) => self.error = Some(error),
+            }
+            return;
+        }
+        self.start(ctx);
+    }
+
+    /// Advanced Setup dashboard, one screen: Map expanded across
+    /// the top; below it Crafting, Base Planning and Tools on the
+    /// left, Encyclopedia, Events and Unfinished on the right.
+    /// Narrow widths stack and the dashboard scrolls. No
+    /// horizontal scrollbar and no explainer text.
+    fn full_dashboard(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
+        let artifact_statuses = self.statuses();
+        let statuses = crate::data_manager::section_statuses_cached(
+            self.profile,
+            &crate::storage::data_dir_for(self.profile),
+        );
+        self.map_group(ui, &statuses, &artifact_statuses);
         let available = ui.available_width();
         let gap = crate::ui_polish::SPACE_MD;
         let two_columns = available >= 1100.0;
-        let left_width = if two_columns {
-            (available - gap) * 0.57
+        let column_width = if two_columns {
+            (available - gap) / 2.0
         } else {
             available
         };
-        let right_width = if two_columns {
-            available - gap - left_width
-        } else {
-            available
-        };
-        // Right-column groups use one section column; stacked at
-        // narrow widths they use two where they fit.
-        let group_columns = if two_columns { 1 } else { 2 };
-        let mut world_selected = self.setup_sections.contains("world");
-        let profile = self.profile;
-        let mut changed = false;
-        let mut render_map = |setup: &mut Self, ui: &mut egui::Ui| {
-            changed = crate::map_imports::selection_controls(
+        let left = |setup: &mut Self, ui: &mut egui::Ui| {
+            setup.crafting_group(ui, &statuses);
+            setup.base_group(ui, &statuses);
+            setup.section_group(
                 ui,
-                setup.profile,
-                Some(&statuses),
-                &mut setup.selection,
-                setup.mesh_depth_feature,
-                setup.mesh_depth_resolution,
-                Some((&mut world_selected, section_statuses.get("world").copied())),
-                |ui| {
-                    Self::section_rows(
-                        &mut setup.setup_sections,
-                        profile,
-                        ui,
-                        &map_extras,
-                        &section_statuses,
-                        2,
-                    )
-                },
+                "tools",
+                "Tools",
+                &crate::data_manager::TOOLS_KEYS,
+                true,
+                &statuses,
             );
         };
-        let render_groups = |setup: &mut Self, ui: &mut egui::Ui| {
-            for (group, title) in [
-                ("Encyclopedia", "Encyclopedia"),
-                ("Crafting", "Crafting"),
-                ("Events", "Events"),
-                ("Base Planning", "Base Planning"),
-                ("Planning", "Tools"),
-            ] {
-                setup.section_group(ui, group, title, &section_statuses, group_columns);
-            }
-            setup.unfinished_group(ui, &section_statuses, &statuses, group_columns);
+        let right = |setup: &mut Self, ui: &mut egui::Ui| {
+            setup.section_group(
+                ui,
+                "encyclopedia",
+                "Encyclopedia",
+                &crate::data_manager::ENCYCLOPEDIA_KEYS,
+                true,
+                &statuses,
+            );
+            setup.section_group(
+                ui,
+                "events",
+                "Events",
+                &crate::data_manager::EVENTS_KEYS,
+                true,
+                &statuses,
+            );
+            setup.unfinished_group(ui, &statuses, &artifact_statuses);
         };
         if two_columns {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.allocate_ui_with_layout(
-                    egui::vec2(left_width, 0.0),
+                    egui::vec2(column_width, 0.0),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
-                        ui.set_width(left_width);
-                        render_map(self, ui);
+                        ui.set_width(column_width);
+                        left(self, ui);
                     },
                 );
                 ui.add_space(gap);
                 ui.allocate_ui_with_layout(
-                    egui::vec2(right_width, 0.0),
+                    egui::vec2(column_width, 0.0),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
-                        ui.set_width(right_width);
-                        render_groups(self, ui);
+                        ui.set_width(column_width);
+                        right(self, ui);
                     },
                 );
             });
         } else {
-            render_map(self, ui);
-            render_groups(self, ui);
+            left(self, ui);
+            right(self, ui);
         }
-        // Objects and Biomes is the visible prerequisite for Grids
-        // and Mesh: checking either auto-checks it, unchecking it
-        // unchecks them and their dependents.
-        if world_selected != self.setup_sections.contains("world") {
-            crate::data_manager::toggle_setup_section(
-                &mut self.setup_sections,
+    }
+
+    /// Map card: Objects, Overlays and Textures rows above the
+    /// Source, Terrain Grid, Terrain Mesh and Texture Mapping
+    /// table, expanded across the top of Setup.
+    fn map_group(
+        &mut self,
+        ui: &mut egui::Ui,
+        statuses: &std::collections::BTreeMap<String, crate::data_manager::SectionState>,
+        artifact_statuses: &atlas_core::map_artifacts::Statuses,
+    ) {
+        let mut map_keys: Vec<&str> = crate::data_manager::MAP_OBJECTS_KEYS.to_vec();
+        map_keys.extend(
+            crate::data_manager::parts_for_keys(
                 self.profile,
-                "world",
-                world_selected,
-            );
-            if !world_selected {
-                self.selection.grids.clear();
-                self.selection.meshes.clear();
-                self.selection.mappings.clear();
-                self.selection.mesh_depth.clear();
+                &crate::data_manager::MAP_OVERLAYS_KEYS,
+            )
+            .into_iter()
+            .map(|part| part.key.as_str()),
+        );
+        // Group status, time and size cover the seamless default
+        // set: Objects, Overlays, Textures and Full Terrain 1 m
+        // grid, mesh and mapping.
+        let default_artifacts = atlas_core::map_artifacts::fresh_default_artifacts(self.profile);
+        let info = self.combined_info(&map_keys, &default_artifacts, statuses, artifact_statuses);
+        crate::ui_polish::card_compact(ui, |ui| {
+            let (open, _) = self.group_header(ui, "map", "Map", true, &info, None);
+            if !open {
+                return;
             }
-        }
-        if (!self.selection.grids.is_empty() || !self.selection.meshes.is_empty())
-            && !self.setup_sections.contains("world")
-        {
-            self.setup_sections.insert("world".into());
-        }
-        if changed {
-            self.save_selection();
-        }
+            ui.separator();
+            crate::data_manager::columns_header(ui, "", 0.0);
+            // Map Objects: world, item data and sites composite.
+            let objects_info = self.keys_info(&crate::data_manager::MAP_OBJECTS_KEYS, statuses);
+            let mut objects = crate::data_manager::MAP_OBJECTS_KEYS
+                .iter()
+                .all(|key| self.setup_sections.contains(*key));
+            let mut objects_changed = false;
+            crate::data_manager::columns_row(
+                ui,
+                &objects_info,
+                0.0,
+                |ui, width| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(width);
+                            objects_changed = crate::ui_polish::checkbox_row_compact(
+                                ui,
+                                &mut objects,
+                                "Map Objects",
+                            )
+                            .changed();
+                        },
+                    );
+                },
+                |_| {},
+            );
+            if objects_changed {
+                if objects {
+                    for key in crate::data_manager::MAP_OBJECTS_KEYS {
+                        self.setup_sections.insert(key.to_owned());
+                    }
+                } else {
+                    // Unchecking Objects unchecks dependents,
+                    // overlays and every terrain artifact.
+                    for key in crate::data_manager::MAP_OBJECTS_KEYS {
+                        crate::data_manager::toggle_setup_section(
+                            &mut self.setup_sections,
+                            self.profile,
+                            key,
+                            false,
+                        );
+                    }
+                    for part in crate::data_manager::parts_for_keys(
+                        self.profile,
+                        &crate::data_manager::MAP_OVERLAYS_KEYS,
+                    ) {
+                        self.setup_sections.remove(&part.key);
+                    }
+                    self.selection.grids.clear();
+                    self.selection.meshes.clear();
+                    self.selection.mappings.clear();
+                    self.selection.mesh_depth.clear();
+                }
+                self.save_selection();
+            }
+            // Map Overlays: supported extras only, seeding the
+            // world when checked. Alien Arch Links and Brine
+            // Pools are Unfinished, never overlays.
+            let overlay_parts = crate::data_manager::parts_for_keys(
+                self.profile,
+                &crate::data_manager::MAP_OVERLAYS_KEYS,
+            );
+            if !overlay_parts.is_empty() {
+                let overlay_keys: Vec<&str> =
+                    overlay_parts.iter().map(|part| part.key.as_str()).collect();
+                let overlays_info = self.keys_info(&overlay_keys, statuses);
+                let mut overlays = overlay_keys
+                    .iter()
+                    .all(|key| self.setup_sections.contains(*key));
+                let mut overlays_changed = false;
+                crate::data_manager::columns_row(
+                    ui,
+                    &overlays_info,
+                    0.0,
+                    |ui, width| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(width, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_width(width);
+                                overlays_changed = crate::ui_polish::checkbox_row_compact(
+                                    ui,
+                                    &mut overlays,
+                                    "Map Overlays",
+                                )
+                                .changed();
+                            },
+                        );
+                    },
+                    |_| {},
+                );
+                if overlays_changed {
+                    if overlays {
+                        self.setup_sections.insert("world".into());
+                        for key in &overlay_keys {
+                            self.setup_sections.insert((*key).to_owned());
+                        }
+                    } else {
+                        for key in &overlay_keys {
+                            self.setup_sections.remove(*key);
+                        }
+                    }
+                    self.save_selection();
+                }
+            }
+            // Map Textures: the shared palette. Unchecking it
+            // unchecks every mapping; checking a mapping checks
+            // it and the exact mesh.
+            let textures_info = crate::map_imports::artifact_info(
+                self.profile,
+                &atlas_core::map_artifacts::ArtifactRef::palette(),
+                Some(artifact_statuses),
+                self.mesh_depth_resolution,
+            );
+            let mut textures = self.selection.palette;
+            let mut textures_changed = false;
+            crate::data_manager::columns_row(
+                ui,
+                &textures_info,
+                0.0,
+                |ui, width| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(width);
+                            textures_changed = crate::ui_polish::checkbox_row_compact(
+                                ui,
+                                &mut textures,
+                                "Map Textures",
+                            )
+                            .changed();
+                        },
+                    );
+                },
+                |_| {},
+            );
+            if textures_changed {
+                crate::map_imports::apply_selection_change(
+                    &mut self.selection,
+                    &atlas_core::map_artifacts::ArtifactRef::palette(),
+                    textures,
+                );
+                self.save_selection();
+            }
+            let (changed, added) = crate::map_imports::selection_table(
+                ui,
+                self.profile,
+                Some(artifact_statuses),
+                &mut self.selection,
+                self.mesh_depth_resolution,
+            );
+            if added {
+                // Grid and mesh auto-select Map Overlays and seed
+                // Map Objects.
+                self.seed_map_sections();
+            }
+            if changed {
+                self.save_selection();
+            }
+        });
     }
 }
 #[cfg(test)]
@@ -2419,17 +3532,34 @@ mod tests {
             dataset_readiness(&root, game),
             DatasetReadiness::Repair(_)
         ));
-        std::fs::write(root.join("manifest.json"), r#"{"game_id":"below-zero"}"#).unwrap();
-        assert!(matches!(
-            dataset_readiness(&root, game),
-            DatasetReadiness::Repair(_)
-        ));
+        // Legacy format opens Basic Setup for reimport.
         std::fs::write(root.join("manifest.json"), r#"{"game_id":"subnautica"}"#).unwrap();
-        // Missing metadata is repair, not ready.
+        assert_eq!(dataset_readiness(&root, game), DatasetReadiness::Legacy);
+        std::fs::write(
+            root.join("manifest.json"),
+            r#"{"format_version":3,"game_id":"subnautica"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            dataset_readiness(&root, game),
+            DatasetReadiness::Future(_)
+        ));
+        std::fs::write(
+            root.join("manifest.json"),
+            r#"{"format_version":2,"game_id":"below-zero"}"#,
+        )
+        .unwrap();
         assert!(matches!(
             dataset_readiness(&root, game),
             DatasetReadiness::Repair(_)
         ));
+        std::fs::write(
+            root.join("manifest.json"),
+            r#"{"format_version":2,"game_id":"subnautica"}"#,
+        )
+        .unwrap();
+        // Ready also needs the world metadata the map opens with.
+        assert_eq!(dataset_readiness(&root, game), DatasetReadiness::Missing);
         std::fs::write(root.join("metadata.json"), "{}").unwrap();
         assert_eq!(dataset_readiness(&root, game), DatasetReadiness::Ready);
         let _ = std::fs::remove_dir_all(root);
@@ -2448,8 +3578,8 @@ mod tests {
     fn terrain_detail_is_available_for_full_and_terrain_imports_only() {
         for (mode, visible, source_visible) in [
             (ImportMode::Full, false, false),
-            (ImportMode::Section("terrain".into()), true, true),
-            (ImportMode::Section("mesh3d".into()), true, true),
+            (ImportMode::Section("terrain".into()), false, false),
+            (ImportMode::Section("mesh3d".into()), false, false),
             (ImportMode::Crafting, false, false),
             (
                 ImportMode::Profile(crate::map_imports::Request::new(
@@ -2462,6 +3592,7 @@ mod tests {
         ] {
             let mut setup = Setup::first_import(None);
             setup.mode = mode;
+            setup.auto_start = false;
             let ctx = egui::Context::default();
             let output = ctx.run(
                 egui::RawInput {
@@ -2496,12 +3627,8 @@ mod tests {
                 .into_iter()
                 .map(|part| part.key.clone())
                 .collect();
-            // Parity: setup covers every Import Data part, with
-            // terrain/mesh/textures represented by Map Data.
-            assert_eq!(
-                import_data.difference(&setup).cloned().collect::<Vec<_>>(),
-                vec!["mesh3d", "terrain", "terrain-colours"]
-            );
+            // Parity: both are exactly the registry sections.
+            assert_eq!(import_data, setup);
             let defaults = crate::data_manager::default_setup_sections(game);
             for part in crate::data_manager::setup_parts(game) {
                 assert_eq!(
@@ -2513,28 +3640,28 @@ mod tests {
             }
             assert!(defaults.contains("world"));
             assert!(!defaults.contains("fragment-models"));
+            assert!(!defaults.contains("alien-arch-links"));
+            assert!(!defaults.contains("brine-pools"));
             if game == crate::game_profile::Game::BelowZero {
                 assert!(!setup.contains("aurora-models"));
                 assert!(!setup.contains("lifepod"));
             }
         }
-        // Dependency toggling is visible and transitive.
+        // Registry requires only: icons pull recipes, food
+        // rules pull nothing.
         let game = crate::game_profile::Game::Subnautica;
         let mut selected = std::collections::BTreeSet::new();
-        crate::data_manager::toggle_setup_section(&mut selected, game, "field-guide", true);
-        for key in ["field-guide", "encyclopedia-details", "planning", "world"] {
-            assert!(selected.contains(key), "{key}");
-        }
-        crate::data_manager::toggle_setup_section(&mut selected, game, "world", false);
-        assert!(!selected.contains("field-guide"));
-        assert!(!selected.contains("encyclopedia-details"));
-        // Legacy grouped selections expand to exact parts.
+        crate::data_manager::toggle_setup_section(&mut selected, game, "icons", true);
+        assert!(selected.contains("recipes"));
+        crate::data_manager::toggle_setup_section(&mut selected, game, "food-rules", true);
+        assert!(!selected.contains("encyclopedia-statistics"));
+        // Checkbox selections expand to exact parts.
         let expanded = crate::data_manager::expand_setup_sections(
             game,
             ["encyclopedia".into(), "crafting".into(), "events".into()],
         );
-        assert_eq!(expanded.len(), 7);
-        assert!(expanded.contains("encyclopedia-details"));
+        assert_eq!(expanded.len(), 9);
+        assert!(expanded.contains("encyclopedia-statistics"));
         assert!(expanded.contains("icons"));
         assert!(expanded.contains("audio"));
     }
@@ -2563,28 +3690,186 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let mut setup = Setup::first_import(None);
+        // Basic Setup is the default first screen.
+        let basic_labels = render(&mut setup);
+        for label in [
+            "Advanced Setup",
+            "Game data location",
+            "Imported data location",
+            "Choose Map Resolution",
+            "Low",
+            "Standard",
+            "Ultra",
+            "Uses scanner mesh",
+            "Choose Data to Import",
+            "Crafting",
+            "Base Planning",
+            "Tools",
+            "Encyclopedia",
+            "Events",
+        ] {
+            assert!(
+                basic_labels.iter().any(|shown| shown == label),
+                "Basic {label}: {basic_labels:?}"
+            );
+        }
+        assert!(!basic_labels.iter().any(|shown| shown == "Unfinished"));
+        setup.basic_view = false;
+        // Seed defaults explicitly: first_import restores the
+        // saved selection, and ambient state must not decide this.
+        setup.setup_sections = crate::data_manager::default_setup_sections(setup.profile);
         assert_eq!(
             setup.setup_sections,
             crate::data_manager::default_setup_sections(setup.profile)
         );
         let labels = render(&mut setup);
+        // Map expanded across the top; Tools, Encyclopedia and
+        // Events expanded below; Crafting, Base Planning and
+        // Unfinished collapsed, so their component rows hide.
         for label in [
-            "Objects and Biomes",
-            "Texture Palette",
-            "Item Properties and Filters",
-            "PDA, Databox, Tablet and Other Sites",
+            "Map",
+            "Map Objects",
+            "Map Overlays",
+            "Map Textures",
+            "Source",
+            "Terrain Grid",
+            "Terrain Mesh",
+            "Texture Mapping",
+            "Disabled",
+            "Status",
+            "Time",
+            "Size",
+            "Crafting",
+            "Base Planning",
+            "Tools",
+            "Blueprint Rules",
+            "Scanner Rules",
+            "Temperature Rules",
+            "Fuel and Power Rules",
+            "Command Rules",
+            "Food Rules",
+            "Garden Rules",
+            "Resource Renewal Rules",
+            "Encyclopedia",
             "Entries",
-            "Statistics and Acquisition Rules",
-            "Recipes",
-            "Item Icons",
-            "Event and Radio Entries",
-            "Event Audio and Music",
-            "Builder Catalogue, Placement Rules and Models",
-            "Blueprint, Scanner, Temperature, Fuel and Command Rules",
-            "Farming, Food and Resource Renewal",
+            "Images",
+            "Statistics",
+            "Acquisition",
+            "Game Reference",
+            "Events",
+            "Audio",
+            "Unfinished",
         ] {
             assert!(labels.iter().any(|shown| shown == label), "{label}");
         }
+        for label in [
+            "Recipes",
+            "Item Icons",
+            "Builder Catalogue",
+            "Placement Rules",
+            "Alien Arch Links",
+            "Brine Pools",
+        ] {
+            assert!(!labels.iter().any(|shown| shown == label), "{label} shown");
+        }
+    }
+
+    #[test]
+    fn basic_presets_are_exact_and_never_unfinished() {
+        for (game, preset, grid, mesh, palette, mapping) in [
+            (
+                crate::game_profile::Game::Subnautica,
+                BasicPreset::Low,
+                "mini2-4m",
+                "mini2-4m",
+                false,
+                None,
+            ),
+            (
+                crate::game_profile::Game::Subnautica,
+                BasicPreset::Standard,
+                "full-1m",
+                "full-1m",
+                true,
+                Some("full-1m"),
+            ),
+            (
+                crate::game_profile::Game::Subnautica,
+                BasicPreset::Ultra,
+                "full-1m",
+                "full-quarter",
+                true,
+                Some("full-quarter"),
+            ),
+            (
+                crate::game_profile::Game::BelowZero,
+                BasicPreset::Low,
+                "full-4m",
+                "full-4m",
+                true,
+                Some("full-4m"),
+            ),
+            (
+                crate::game_profile::Game::BelowZero,
+                BasicPreset::Ultra,
+                "full-1m",
+                "full-quarter",
+                true,
+                Some("full-quarter"),
+            ),
+        ] {
+            let mut setup = Setup::first_import_for(game, None);
+            setup.basic_preset = preset;
+            setup.basic_cards = [true; 5];
+            setup.apply_basic_selection();
+            assert_eq!(
+                setup.selection.grids,
+                [grid.to_owned()].into_iter().collect()
+            );
+            assert_eq!(
+                setup.selection.meshes,
+                [mesh.to_owned()].into_iter().collect()
+            );
+            assert_eq!(setup.selection.palette, palette);
+            assert_eq!(
+                setup.selection.mappings,
+                mapping
+                    .map(|id| [id.to_owned()].into_iter().collect())
+                    .unwrap_or_default()
+            );
+            assert!(setup.selection.mesh_depth.is_empty());
+            assert!(setup.download);
+            for key in [
+                "world",
+                "item-data",
+                "sites",
+                "recipes",
+                "builder-catalogue",
+                "blueprint-rules",
+                "encyclopedia-entries",
+                "event-entries",
+            ] {
+                assert!(setup.setup_sections.contains(key), "{key}");
+            }
+            for key in crate::data_manager::UNFINISHED_KEYS {
+                assert!(
+                    !setup.setup_sections.contains(key),
+                    "{key} unfinished in Basic"
+                );
+            }
+            if game == crate::game_profile::Game::Subnautica {
+                for key in crate::data_manager::MAP_OVERLAYS_KEYS {
+                    assert!(setup.setup_sections.contains(key), "{key} overlay");
+                }
+            }
+        }
+        // Cards off removes their data; map objects/overlays stay.
+        let mut setup = Setup::first_import(None);
+        setup.basic_cards = [false; 5];
+        setup.apply_basic_selection();
+        assert!(setup.setup_sections.contains("world"));
+        assert!(!setup.setup_sections.contains("recipes"));
+        assert!(!setup.setup_sections.contains("event-entries"));
     }
 
     #[test]
@@ -2617,6 +3902,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let mut setup = Setup::first_import(None);
+        setup.basic_view = false;
         setup.selection.mesh_depth.clear();
         setup.mesh_depth_resolution = crate::mesh_depth::DEFAULT_RESOLUTION;
         setup.mesh_depth_memory_mb = crate::mesh_depth::DEFAULT_MEMORY_MB;
@@ -2632,11 +3918,11 @@ mod tests {
         setup.selection.mesh_depth.clear();
         let labels = render(&mut setup);
         assert!(
-            labels
-                .iter()
-                .any(|label| label.starts_with("Unfinished – 0 Selected")),
+            labels.iter().any(|label| label == "Unfinished"),
             "{labels:?}"
         );
+        // Collapsed Unfinished hides the Mesh Depth row.
+        assert!(!labels.iter().any(|label| label == "Mesh Depth"));
         assert!(setup.mesh_depth_snapshot().is_none());
         setup.selection.mesh_depth.insert("full-1m".into());
         let snapshot = setup.mesh_depth_snapshot().unwrap();
@@ -2651,12 +3937,13 @@ mod tests {
             )],
         ));
         explicit.mesh_depth_feature = true;
+        explicit.auto_start = false;
         explicit.selection.mesh_depth.clear();
         explicit.mesh_depth_resolution = 4096;
         assert!(explicit.mesh_depth_snapshot().is_some());
         assert!(explicit.label().contains("Mesh Depth"));
         let labels = render(&mut explicit);
-        assert!(labels.iter().any(|label| label == "Generate Mesh Depth"));
+        assert!(labels.iter().any(|label| label == "Generate"));
         assert!(labels.iter().any(|label| label == "Choose Folder…"));
         let (bytes, seconds, _) = explicit.estimate();
         let (sidecar_bytes, sidecar_seconds) = crate::estimates::mesh_depth(4096);
@@ -2682,14 +3969,21 @@ mod tests {
                 |ctx| setup.ui(ctx),
             ));
         }
-        // Entering the page must not start the deletion silently; the
-        // explicit Delete button is the confirmation.
+        // Entering the page must not start the deletion silently;
+        // the single confirmation dialog is already open.
         assert!(!setup.running);
-        assert!(output.unwrap().shapes.iter().any(|shape| matches!(
-            &shape.shape,
-            egui::Shape::Text(text) if text.galley.text() == "Delete Map Data\u{2026}"
-        )));
-        assert!(!setup.confirm_delete);
+        assert!(setup.confirm_delete);
+        let labels: Vec<_> = output
+            .unwrap()
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(labels.iter().any(|label| label == "Delete Map Data?"));
+        assert!(labels.iter().any(|label| label == "Delete Map Data"));
     }
     #[test]
     fn map_import_starts_without_confirmation_or_plan_list() {
@@ -2714,6 +4008,10 @@ mod tests {
                 |ctx| setup.ui(ctx),
             )
         };
+        // The import starts immediately on entry: the invalid
+        // game path fails validation and opens Setup with the
+        // error, no confirmation or plan list intervening, and
+        // dependent regeneration has been forced on.
         let output = render(&mut setup, vec![]);
         let labels: Vec<_> = output
             .shapes
@@ -2723,48 +4021,16 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(labels.iter().any(|label| label == "Reimport Map Data"));
+        assert!(setup.error.is_some());
+        assert!(!setup.running);
+        assert!(setup.show_options);
+        assert!(labels.iter().any(|label| label == "Reimport"));
         assert!(!labels.iter().any(|label| {
             label == "Confirm Import"
                 || label == "Regenerate Dependents"
                 || label.starts_with("Import: ")
                 || label.starts_with("Reimport: ")
         }));
-        let pos = output
-            .shapes
-            .iter()
-            .find_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.text() == "Reimport Map Data" => {
-                    Some(text.pos + text.galley.size() * 0.5)
-                }
-                _ => None,
-            })
-            .unwrap();
-        render(
-            &mut setup,
-            vec![
-                egui::Event::PointerMoved(pos),
-                egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed: true,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ],
-        );
-        render(
-            &mut setup,
-            vec![egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers: egui::Modifiers::NONE,
-            }],
-        );
-        // The invalid game path fails inside start() immediately;
-        // no confirmation state intervenes, and dependent
-        // regeneration has been forced on.
-        assert!(setup.error.is_some());
         assert!(!setup.confirm_delete);
         assert!(setup.regenerate_dependents);
         assert!(matches!(
@@ -2775,13 +4041,18 @@ mod tests {
     #[test]
     fn initial_checklist_mesh_texture_dependency_is_interactive() {
         let mut setup = Setup::first_import(None);
+        setup.basic_view = false;
         // Seed the fresh-install selection explicitly: Setup::first_import
         // reads the saved selection from the real state folder, and
         // ambient state on the test machine must not decide this.
-        setup.selection = atlas_core::map_artifacts::Selection::from_legacy(
-            &["mini2-2m".into()].into_iter().collect(),
-            &["mini2-2m".into()].into_iter().collect(),
-        );
+        setup.selection = atlas_core::map_artifacts::Selection {
+            grids: ["mini2-2m".into()].into_iter().collect(),
+            meshes: ["mini2-2m".into()].into_iter().collect(),
+            palette: false,
+            mappings: Default::default(),
+            mesh_depth: Default::default(),
+        };
+        setup.setup_sections.clear();
         let ctx = egui::Context::default();
         let render = |setup: &mut Setup, events| {
             ctx.run(
@@ -2811,14 +4082,19 @@ mod tests {
         assert!(!labels.iter().any(|(s, _)| s == "Terrain Source"
             || s == "Terrain Detail"
             || s == "Show Map Imports"));
-        assert!(labels.iter().any(|(s, _)| s == "Map Data"));
-        assert!(labels.iter().any(|(s, _)| s == "Texture Palette"));
-        assert!(labels.iter().any(|(s, _)| s == "Terrain Grids"));
+        assert!(labels.iter().any(|(s, _)| s == "Map"));
+        assert!(labels.iter().any(|(s, _)| s == "Map Objects"));
+        assert!(labels.iter().any(|(s, _)| s == "Map Overlays"));
+        assert!(labels.iter().any(|(s, _)| s == "Map Textures"));
+        assert!(labels.iter().any(|(s, _)| s == "Disabled"));
+        assert!(labels.iter().any(|(s, _)| s == "Terrain Grid"));
         assert!(labels.iter().any(|(s, _)| s == "Terrain Mesh"));
         assert!(labels.iter().any(|(s, _)| s == "Texture Mapping"));
-        // Detail labels repeat across table columns; pick the
-        // occurrence in the requested column of the first source row.
-        let click = |setup: &mut Setup, label: &str, column: usize| {
+        // Detail labels repeat across sources and columns.
+        // "4 m" occurrences in reading order: Mini2 grid, Mini2
+        // mesh, Full grid, Full mesh, Full mapping (Mini2
+        // mapping is Disabled, with no detail label).
+        let click = |setup: &mut Setup, label: &str, occurrence: usize| {
             let output = render(setup, vec![]);
             let mut positions: Vec<_> = output
                 .shapes
@@ -2835,12 +4111,7 @@ mod tests {
                     .unwrap()
                     .then(a.x.partial_cmp(&b.x).unwrap())
             });
-            let first_row_y = positions.first().unwrap().y;
-            let pos = positions
-                .into_iter()
-                .filter(|pos| (pos.y - first_row_y).abs() < 2.0)
-                .nth(column)
-                .unwrap();
+            let pos = positions.into_iter().nth(occurrence).unwrap();
             render(
                 setup,
                 vec![
@@ -2863,41 +4134,40 @@ mod tests {
                 }],
             );
         };
-        assert!(!setup.selection.meshes.contains("mini2-4m"));
-        click(&mut setup, "4 m", 2);
-        assert!(setup.selection.meshes.contains("mini2-4m"));
-        assert!(setup.selection.mappings.contains("mini2-4m"));
+        assert!(!setup.selection.meshes.contains("full-4m"));
+        // Full Terrain 4 m mapping: requires Map Textures and
+        // the exact mesh, and seeds Map Objects and Overlays.
+        click(&mut setup, "4 m", 4);
+        assert!(setup.selection.meshes.contains("full-4m"));
+        assert!(setup.selection.mappings.contains("full-4m"));
         assert!(setup.selection.palette);
-        click(&mut setup, "4 m", 1);
-        assert!(!setup.selection.meshes.contains("mini2-4m"));
-        assert!(!setup.selection.mappings.contains("mini2-4m"));
+        for key in [
+            "world",
+            "item-data",
+            "sites",
+            "lifepod",
+            "aurora-shape",
+            "aurora-hazards",
+        ] {
+            assert!(setup.setup_sections.contains(key), "{key} not seeded");
+        }
+        // Unchecking the exact mesh unchecks its mapping.
+        click(&mut setup, "4 m", 3);
+        assert!(!setup.selection.meshes.contains("full-4m"));
+        assert!(!setup.selection.mappings.contains("full-4m"));
         assert!(setup.selection.meshes.contains("mini2-2m"));
-        assert!(setup.selection.mappings.contains("mini2-2m"));
     }
     #[test]
-    fn profile_requests_have_exact_cli_and_preserve_core_reload_boundary() {
+    fn profile_requests_preserve_core_reload_boundary() {
         let request = crate::map_imports::Request::new(
             "reimport",
             vec![atlas_core::map_artifacts::ArtifactRef::mapping(
                 "full-quarter",
             )],
         );
-        let setup = Setup::profile_import(request.clone());
+        let setup = Setup::profile_import(request);
         assert!(!setup.changes_map());
         assert_eq!(setup.changed_profile().as_deref(), Some("full-quarter"));
-        let mut command = crate::process::command("python");
-        profile_arguments(&mut command, &request);
-        let args: Vec<_> = command
-            .get_args()
-            .map(|v| v.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(args.len(), 2);
-        assert_eq!(args[0], "--map-artifacts");
-        let spec: serde_json::Value = serde_json::from_str(&args[1]).unwrap();
-        assert_eq!(spec["action"], "reimport");
-        assert_eq!(spec["regenerate_dependents"], true);
-        assert_eq!(spec["artifacts"][0]["kind"], "mapping");
-        assert_eq!(spec["artifacts"][0]["id"], "full-quarter");
     }
     #[test]
     fn setup_identity_is_independent_of_active_game() {
@@ -3323,6 +4593,7 @@ mod progress_tests {
     #[test]
     fn import_view_groups_steps_and_log_fills_panel() {
         let mut setup = Setup::first_import(None);
+        setup.basic_view = false;
         setup.running = true;
         setup.progress = f32::NAN;
         setup.scripts = Some(serde_json::json!({
@@ -3398,6 +4669,7 @@ mod progress_tests {
         // over "Preparing…" and the current-operation percentage sat on
         // the bar. Status text now lives outside the bars.
         let mut setup = Setup::first_import(None);
+        setup.basic_view = false;
         setup.running = true;
         setup.progress = f32::NAN;
         setup.scripts = None;
@@ -3467,6 +4739,7 @@ mod progress_tests {
     #[test]
     fn forwarded_script_log_updates_overall_bar_without_visible_json() {
         let mut setup = Setup::first_import(None);
+        setup.basic_view = false;
         setup.push(r#"{"event":"script-progress","script_index":2,"script_total":3,"script_progress":0.38}"#.into());
         assert!(setup.logs.is_empty());
         assert_eq!(setup.scripts.as_ref().unwrap()["script_total"], 3);
@@ -3572,6 +4845,7 @@ print(json.dumps({"event":"timing","message":"Total importer time: 12m 34s"}))
         let full: Vec<_> = (0..1500).map(|i| format!("[00:00:01] line {i}")).collect();
         std::fs::write(&path, full.join("\n")).unwrap();
         let mut setup = Setup::first_import(None);
+        setup.basic_view = false;
         setup.log_file = path.clone();
         for line in &full {
             setup.push(line.clone());
@@ -3627,6 +4901,7 @@ print(json.dumps({"event":"timing","message":"Total importer time: 12m 34s"}))
     #[test]
     fn failed_import_marks_remaining_steps_as_not_run() {
         let mut setup = Setup::first_import(None);
+        setup.basic_view = false;
         setup.running = false;
         setup.error = Some("same file".into());
         setup.scripts = Some(serde_json::json!({

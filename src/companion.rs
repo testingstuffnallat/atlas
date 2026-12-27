@@ -526,11 +526,11 @@ impl Dashboard {
         atlas: Option<&crate::Atlas>,
         action: &mut Option<Action>,
     ) {
-        if data.guide.schema_version == 0 {
+        if !data.renewable_available {
             Self::import_hint(
                 ui,
-                "Import food and resource rules from your game.",
-                "field-guide",
+                "Import Resource Renewal Rules from your game.",
+                "renewable-rules",
                 action,
             );
             return;
@@ -1085,6 +1085,12 @@ fn amount(value: Option<f64>, suffix: &str) -> String {
 #[path = "companion/tests.rs"]
 mod tests;
 
+fn read_json(root: &Path, name: &str) -> Option<Value> {
+    std::fs::read(root.join(name))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+}
+
 impl Dashboard {
     pub(crate) fn mcp_state(&mut self, args: &Value, root: &Path) -> Result<Value, String> {
         if let Some(view) = args["view"].as_str() {
@@ -1103,10 +1109,12 @@ impl Dashboard {
                 _ => return Err("Unknown companion view".into()),
             };
         }
-        let guide: Value = std::fs::read(root.join("field-guide.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let guide: Value = crate::split_data::merge_field_guide(
+            read_json(root, "food-rules.json").as_ref(),
+            read_json(root, "garden-rules.json").as_ref(),
+            read_json(root, "renewable-rules.json").as_ref(),
+        )
+        .0;
         let mut scenario = self.farm.clone();
         if let Some(hours) = args["hours"].as_f64() {
             scenario.hours = hours;

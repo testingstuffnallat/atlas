@@ -216,6 +216,7 @@ pub(crate) struct Atlas {
     pub(crate) start_area: bool,
     pub(crate) object_renders_enabled: bool,
     pub(crate) alien_arches_enabled: bool,
+    pub(crate) brine_pools_enabled: bool,
     pub(crate) render_wrecks: bool,
     pub(crate) render_lifepods: bool,
     pub(crate) render_props: bool,
@@ -764,6 +765,7 @@ impl Atlas {
             start_area: false,
             object_renders_enabled: false,
             alien_arches_enabled: false,
+            brine_pools_enabled: false,
             overlays,
             render_wrecks: false,
             render_lifepods: false,
@@ -2372,7 +2374,7 @@ impl Atlas {
                             .weak(),
                     );
                 }
-                (p.position, p.source, format!("object:{i}"))
+                (p.position, p.source, atlas_core::assets::object_key(i))
             }
             Pick::Slot(i) => {
                 let s = self.slots[i];
@@ -2395,7 +2397,7 @@ impl Atlas {
                         .join(", "),
                     s.density
                 ));
-                (s.position, s.source, format!("slot:{i}"))
+                (s.position, s.source, atlas_core::assets::slot_key(i))
             }
         };
         crate::ui_polish::coordinates(ui, pos);

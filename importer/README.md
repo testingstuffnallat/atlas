@@ -108,7 +108,7 @@ are resolved within PDAData's source serialized file, rather than by name alone.
 
 ## Crafting and Events
 
-Full imports also generate `recipes.json` and `events.json`. `--crafting-only` and `--events-only` atomically add or replace one tab's data in an existing cache; these modes are mutually exclusive with `--encyclopedia-only`. The selected game assembly must match the map import, and unrelated map/encyclopedia files are preserved. SchemaProbe reads CraftData and requested story types as metadata without executing game code.
+Imports run through `importer/orchestrator.py --plan-file PLAN.json`. Each checkbox or Basic preset maps to exact single-purpose scripts under `importer/scripts/` plus named cached intermediates; prerequisites are intermediates, never sibling sections. SchemaProbe reads CraftData and requested story types as metadata without executing game code.
 
 > [!WARNING]
 > Full-terrain import loads game assemblies and calls the game voxel mesher in-process, and event-audio import loads the native FMOD library, so a modded installation should be treated as code execution during import.
@@ -117,16 +117,14 @@ Recipe definitions come from TechData and CraftData. Radio transcripts come from
 
 Crafting imports also export the Items SpriteAtlas to private `crafting-icons/` PNGs. Events imports resolve serialized PDA/FMOD references and associated runtime music, then use the installed game’s native FMOD library to render private `event-audio/` WAVs without opening an audio device. The managed binding supplies the ABI version. Depth-gated previews record their parameter values; silent cues are marked dynamically and are not offered as blank audio. These media folders are included in cache hashes and excluded from release/source archives.
 
-`--section KEY` independently replaces a dataset or section. Keys and ownership are authored in `distribution/data-sections.json`. Partial caches are supported; metadata links are repaired when recipes/entries or media are replaced. `importer/manage_data.py --data PATH --delete KEY` deletes only the selected dataset paths, updates their manifest and media links, and atomically replaces the cache. Personal state is stored outside this folder.
+Dataset format is version 2. Each section publishes atomically to `sections/<key>/` with a `section.json` manifest (script, fingerprint, source-game fingerprint, file sizes and hashes); the flat files at the dataset root are a composed runtime view, never authoritative. Map grids, meshes, palette, mappings and Mesh Depth stay modular under `map-artifacts/`. Older datasets are incompatible: Atlas opens Basic Setup prefilled, leaves the old dataset untouched until a version 2 import succeeds, and preserves saves, settings, preferences and markers outside the dataset. Status is Imported, Partial, Not Imported, Failed Import or Stale (source game or script changed). Alien Arch Links and Brine Pools are Unfinished, default off. Personal state is stored outside this folder.
 
 ## Optional terrain materials
 
 Source rules, appearance, verification figures and runtime diagnostics are in
 [docs/TERRAIN_COLOURS.md](../docs/TERRAIN_COLOURS.md).
 
-`--section terrain-colours` imports the shared Texture Palette and the
-Texture Mapping for the selected Terrain Mesh, auto-including that mesh if
-missing. Palette materials/PNGs live in `map-artifacts/palette/`; mapping
+Map Textures imports the shared Texture Palette; Texture Mapping is per Terrain Mesh and auto-includes that mesh and the palette. Mini2 Scanner Mesh has no Texture Mapping. Palette materials/PNGs live in `map-artifacts/palette/`; mapping
 bindings live in `map-artifacts/mappings/<mesh>/` and bind to the exact mesh
 through vertex/index counts, SHA-256, FNV-1a fingerprint and the palette
 material-type fingerprint. Replacing the mesh regenerates or invalidates its

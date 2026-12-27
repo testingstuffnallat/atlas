@@ -340,6 +340,15 @@ impl Options {
             self.texture = false;
             self.mesh_depth = false;
         }
+        // Mini2 texture mapping is not offered: a saved or
+        // queued texture option for a Mini2 mesh is stripped.
+        if self
+            .mesh
+            .as_deref()
+            .is_some_and(|mesh| !crate::map_artifacts::mapping_offered(mesh))
+        {
+            self.texture = false;
+        }
         if self.texture && self.mesh_depth {
             self.mesh_depth = false;
             self.mesh_depth_key.clear();

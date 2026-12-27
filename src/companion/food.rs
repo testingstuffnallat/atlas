@@ -13,13 +13,19 @@ impl Dashboard {
         root: &Path,
         action: &mut Option<Action>,
     ) {
-        if data.guide.schema_version == 0 {
-            Self::import_hint(
-                ui,
-                "Import food and growing rules from your installed game.",
-                "field-guide",
-                action,
-            );
+        // Food and Garden each need only their own part.
+        let missing = if self.food_mode == 0 && !data.food_available {
+            Some(("Import Food Rules from your installed game.", "food-rules"))
+        } else if self.food_mode != 0 && !data.garden_available {
+            Some((
+                "Import Garden Rules from your installed game.",
+                "garden-rules",
+            ))
+        } else {
+            None
+        };
+        if let Some((label, section)) = missing {
+            Self::import_hint(ui, label, section, action);
             return;
         }
         ui.horizontal(|ui| {

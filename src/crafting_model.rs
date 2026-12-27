@@ -165,6 +165,20 @@ impl Catalog {
         }
         Ok(catalog)
     }
+    /// Join the icons section's owned index onto recipe items.
+    /// Recipes themselves carry no icon links in format v2.
+    pub fn apply_icon_index(&mut self, json: &str) {
+        let Ok(index) = serde_json::from_str::<BTreeMap<String, String>>(json) else {
+            return;
+        };
+        for item in self.items.values_mut() {
+            item.icon = index
+                .get(&item.tech_type)
+                .or_else(|| index.get(&item.tech_type.to_lowercase()))
+                .filter(|path| valid_icon_path(path))
+                .cloned();
+        }
+    }
     pub fn expand(&self, id: &str, quantity: u64) -> Result<Node, String> {
         self.walk(id, quantity, &mut BTreeSet::new())
     }

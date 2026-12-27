@@ -17,7 +17,7 @@ from extract_encyclopedia_prefabs import (
     build_model,
 )
 from extract_aurora_models import preview
-from model_bundle_cache import BundleCache, TextureCache
+from model_bundle_cache import BundleCache, TextureCache, shared_model_cache
 from game_layout import bundle_dir
 from game_world import world_dir
 from fs_utils import ensure_dir
@@ -321,13 +321,15 @@ def extract(a):
         cid: prefab_dependencies(catalog, e["prefab"], prepared)
         for cid, e in targets.items()
     }
+    shared = shared_model_cache(getattr(a, "model_cache", None))
     cache = BundleCache(
-        a.work / "bundles",
+        shared / "bundles" if shared else a.work / "bundles",
         bundle_dir(a.game),
         a.assetstudio,
         a.dotnet,
         a.game / "Managed",
         a.schema_probe,
+        canonical=shared is not None,
     )
     cache.prepare({n for names in dependencies.values() for n in names})
     # World metadata contains placed roots only. Nested hulls/fittings live in prefabs.db.
@@ -489,11 +491,12 @@ def extract(a):
             flush=True,
         )
     tex = TextureCache(
-        a.work / "textures",
+        shared / "textures" if shared else a.work / "textures",
         bundle_dir(a.game),
         a.assetstudio,
         a.dotnet,
         a.game / "Managed",
+        canonical=shared is not None,
     )
     tex.prepare(tex_bundles, textures)
     output_tex = a.output / "textures"
@@ -839,6 +842,7 @@ if __name__ == "__main__":
         p.add_argument("--" + key, type=Path, required=True)
     p.add_argument("--categories", default="alien,degasi")
     p.add_argument("--dotnet", default="dotnet")
+    p.add_argument("--model-cache", type=Path)
     p.add_argument(
         "--prefab-stems", help="Optional developer validation subset, comma-separated"
     )

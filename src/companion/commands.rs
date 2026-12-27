@@ -134,7 +134,7 @@ impl Dashboard {
     fn load_commands(&mut self, root: &Path) {
         let path = root.join("commands.json");
         // Keyed by path, modification time and length, not path
-        // alone: a Planning reimport replaces commands.json at the
+        // alone: a Command Rules reimport replaces commands.json at the
         // same path, and the previous catalogue (without allowed
         // values, say) must not keep showing until a restart.
         let stamp = std::fs::metadata(&path)
@@ -184,7 +184,7 @@ impl Dashboard {
             Self::import_hint(
                 ui,
                 "Import console commands from your game.",
-                "planning",
+                "command-rules",
                 action,
             );
             return;
@@ -455,7 +455,7 @@ mod tests {
         let mut dashboard = Dashboard::default();
         dashboard.load_commands(&root);
         assert!(dashboard.commands[0].parameters[0].values.is_empty());
-        // A Planning reimport replaces commands.json at the same
+        // A Command Rules reimport replaces commands.json at the same
         // path, now with the TechType value domain.
         let new = br#"{"schema_version":1,"value_domains":{"TechType":["Titanium","Copper"]},"commands":[{"name":"give","usage":"give <TechType: TechType>","parameters":[{"name":"TechType","type":"TechType","optional":false,"domain":"TechType"}],"sources":[]}],"failures":[]}"#;
         std::fs::write(root.join("commands.json"), new).unwrap();
