@@ -401,14 +401,9 @@ fn overlays_payload(
                 .collect()
         })
         .unwrap_or_default();
-    let import_tiles = get("mesh3d/index.json")
-        .and_then(|bytes| crate::grids::parse_import_tiles(&bytes))
-        .map(|tiles| {
-            tiles
-                .into_iter()
-                .map(|tile| serde_json::json!({"key": tile.key, "bounds": tile.bounds}))
-                .collect::<Vec<_>>()
-        });
+    // Grids only: import tile footprints are mesh data and are
+    // never served. The field stays null for the page.
+    let import_tiles: Option<Vec<serde_json::Value>> = None;
     let derived_cells = |cells: Option<Vec<crate::grids::DerivedGridCell>>| {
         cells.map(|cells| {
             cells
@@ -779,6 +774,17 @@ impl Data {
         // Catalogue, objects and slots stay core.
         let profile = assets::loaded_directory().is_none_or(|core| core != root)
             && root.join("metadata.json").is_file();
+        // Fail closed without a complete Terrain Grids set.
+        let grids_present = if profile {
+            assets::GRID_FILES
+                .iter()
+                .all(|name| root.join(name).is_file())
+        } else {
+            assets::has_grids()
+        };
+        if !grids_present {
+            return Err("No Terrain Grids".into());
+        }
         let meta: Metadata = if profile {
             let bytes = std::fs::read(root.join("metadata.json"))
                 .map_err(|e| format!("Imported metadata is unreadable: {e}"))?;
@@ -804,6 +810,9 @@ impl Data {
         } else {
             core_meta
         };
+        if meta.width == 0 || meta.height == 0 {
+            return Err("No Terrain Grids".into());
+        }
         let pixels = validate_meta(&meta)?;
         let depth_bytes = pixels
             .checked_mul(4)
@@ -1040,17 +1049,20 @@ impl Data {
             .map_err(|e| format!("Imported tech info is unreadable: {e}"))?;
         let sites_json = sites_json(asset_text("overlay-sites.json")?, &meta, &batches)?;
         let overlays_json = serde_json::to_vec(&overlays_payload(&meta, biomes, |name| {
-            assets::optional_bytes(name)
-                .map(<[u8]>::to_vec)
-                .or_else(|| {
-                    // The detail tile index is not part of the loaded
-                    // asset cache; read only that one bounded file from
-                    // the imported folder for the Import Tile Grid.
-                    (name == "mesh3d/index.json")
-                        .then(|| std::fs::read(root.join(name)).ok())
-                        .flatten()
-                        .filter(|bytes| bytes.len() <= 32 * 1024 * 1024)
-                })
+            // Grids only: mesh, texture and Mesh Depth files are
+            // never read, even if present in the composed view.
+            if name.starts_with("mesh3d/")
+                || name.starts_with("terrain-colours/")
+                || name.starts_with("mesh-depth/")
+            {
+                return None;
+            }
+            if profile && assets::GRID_FILES.contains(&name) {
+                return std::fs::read(root.join(name))
+                    .ok()
+                    .filter(|bytes| bytes.len() <= 256 * 1024 * 1024);
+            }
+            assets::optional_bytes(name).map(<[u8]>::to_vec)
         }))
         .map_err(|e| e.to_string())?;
         Ok(Self {
@@ -3031,6 +3043,18 @@ mod tests {
         );
         assert_eq!(
             route(&data, "/terrain-colours.bin", "").status,
+            "404 Not Found"
+        );
+        assert_eq!(
+            route(&data, "/mesh3d/terrain.bin", "").status,
+            "404 Not Found"
+        );
+        assert_eq!(
+            route(&data, "/mesh3d/index.json", "").status,
+            "404 Not Found"
+        );
+        assert_eq!(
+            route(&data, "/terrain-colours/index.json", "").status,
             "404 Not Found"
         );
         assert_eq!(route(&data, "/save.json", "").status, "404 Not Found");

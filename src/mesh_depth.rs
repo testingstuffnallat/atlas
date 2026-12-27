@@ -205,22 +205,16 @@ impl Status {
     pub(crate) fn is_available(&self) -> bool {
         matches!(self, Self::Available { .. })
     }
-    /// Short user-facing note for Map Options and the web map.
-    /// Every non-available state says the height grid is in use and
-    /// where a sidecar can be generated.
+    /// Short user-facing note. Detailed reasons stay in logs.
     pub(crate) fn note(&self) -> String {
         match self {
             Self::Available { resolution, bytes } => format!(
-                "Mesh Depth sidecar ready, {resolution} × {resolution}, {}. Surface only.",
+                "Mesh Depth Ready – {resolution} × {resolution}, {}",
                 crate::format::size_bytes(*bytes)
             ),
-            Self::Missing => "No Mesh Depth sidecar for this map import, so the height grid is used. Generate one in Import Data, Map Imports, Mesh Depth.".into(),
-            Self::Stale(reason) => format!(
-                "Mesh Depth sidecar is stale ({reason}), so the height grid is used. Regenerate it in Import Data, Map Imports, Mesh Depth."
-            ),
-            Self::Invalid(reason) => format!(
-                "Mesh Depth sidecar is unusable ({reason}), so the height grid is used. Regenerate it in Import Data, Map Imports, Mesh Depth."
-            ),
+            Self::Missing => "No Mesh Depth Sidecar".into(),
+            Self::Stale(_) => "Mesh Depth Stale".into(),
+            Self::Invalid(_) => "Mesh Depth Invalid".into(),
         }
     }
 }
@@ -522,7 +516,14 @@ fn signatures(root: &Path, meta: &Metadata) -> Result<Signatures, String> {
         let mut files = mesh_files(root)?;
         files.sort_by(|a, b| a.0.cmp(&b.0));
         for (file, entry) in &files {
-            mesh.text(&file.display().to_string());
+            // Relative name only: generation may run on the artifact
+            // root while discovery runs on the composed view.
+            mesh.text(
+                entry
+                    .as_ref()
+                    .map(|entry| entry.file.as_str())
+                    .unwrap_or("mesh3d/terrain.bin"),
+            );
             mesh.u64(
                 std::fs::metadata(file)
                     .map_err(|e| format!("{}: {e}", file.display()))?
@@ -562,17 +563,6 @@ fn signatures(root: &Path, meta: &Metadata) -> Result<Signatures, String> {
 
 pub(crate) fn sidecar_dir(root: &Path) -> PathBuf {
     root.join("mesh-depth")
-}
-
-/// Compressed size and resolution from the manifest alone, for
-/// Import Data size reporting. `None` when no manifest is readable.
-pub(crate) fn manifest_info(root: &Path) -> Option<(u64, usize)> {
-    let bytes = std::fs::read(sidecar_dir(root).join("manifest.json")).ok()?;
-    if bytes.len() > 1024 * 1024 {
-        return None;
-    }
-    let manifest: Manifest = serde_json::from_slice(&bytes).ok()?;
-    Some((manifest.compressed_bytes, manifest.resolution))
 }
 
 /// Discover and validate the sidecar for a map profile. Validation
@@ -1223,6 +1213,12 @@ pub(crate) fn generate(
     cancelled: &AtomicBool,
 ) -> Result<Manifest, String> {
     let options = options.sanitized();
+    if !root.join("mesh3d/terrain.bin").is_file() && !root.join("mesh3d/index.json").is_file() {
+        return Err("No Terrain Mesh".into());
+    }
+    if !root.join("biomes.bin").is_file() || !root.join("depth-surface.bin").is_file() {
+        return Err("No Terrain Grids".into());
+    }
     let (meta, biomes, grid) = load_profile(root)?;
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let temporary = root.join(format!(
@@ -1253,7 +1249,15 @@ pub(crate) fn generate(
         {
             return Err("map import changed during Mesh Depth generation".into());
         }
+        // A composed view links mesh-depth to the pair artifact;
+        // publish through the link so the artifact is updated.
         let target = sidecar_dir(root);
+        let target =
+            if std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                target.canonicalize().unwrap_or(target)
+            } else {
+                target
+            };
         let backup = temporary.join("previous");
         if target.is_dir() {
             std::fs::rename(&target, &backup).map_err(|e| e.to_string())?;
@@ -2023,6 +2027,81 @@ pub(crate) fn benchmark() -> Result<String, String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn status_notes_are_short() {
+        assert_eq!(Status::Missing.note(), "No Mesh Depth Sidecar");
+        assert_eq!(Status::Stale("x".into()).note(), "Mesh Depth Stale");
+        assert_eq!(Status::Invalid("x".into()).note(), "Mesh Depth Invalid");
+        assert!(
+            Status::Available {
+                resolution: 8192,
+                bytes: 1024
+            }
+            .note()
+            .starts_with("Mesh Depth Ready – 8192 × 8192")
+        );
+    }
+
+    #[test]
+    fn signatures_do_not_depend_on_root_path() {
+        // Generation on the artifact root and discovery on the
+        // composed view must agree.
+        let meta: Metadata = serde_json::from_value(serde_json::json!({
+            "width": 2, "height": 2, "world_size": 4096.0,
+            "origin": [-2048.0, 0.0, -2048.0],
+            "biomes": ["void"], "types": [], "sources": [],
+            "slot_biomes": {}, "candidates": {}
+        }))
+        .unwrap();
+        let mut roots = Vec::new();
+        for name in ["artifact", "view"] {
+            let root = std::env::temp_dir().join(format!(
+                "atlas-mesh-depth-sig-{name}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("mesh3d")).unwrap();
+            std::fs::write(
+                root.join("mesh3d/index.json"),
+                serde_json::json!({"version":1,"tiles":[{
+                    "key":"batch-0","file":"tile.bin","bounds":[0,0,0,1,1,1],
+                    "vertices":3,"indices":3,"cell_metres":1.0
+                }]})
+                .to_string(),
+            )
+            .unwrap();
+            std::fs::write(root.join("mesh3d/tile.bin"), b"tile").unwrap();
+            std::fs::write(root.join("depth-surface.bin"), vec![0u8; 16]).unwrap();
+            std::fs::write(root.join("biomes.bin"), vec![0u8; 4]).unwrap();
+            roots.push(root);
+        }
+        let a = signatures(&roots[0], &meta).unwrap();
+        let b = signatures(&roots[1], &meta).unwrap();
+        assert_eq!(a.mesh, b.mesh);
+        assert_eq!(a.surface, b.surface);
+        // No mesh or no grids: generation fails short, discovery
+        // reports missing rather than crashing.
+        let empty =
+            std::env::temp_dir().join(format!("atlas-mesh-depth-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&empty);
+        std::fs::create_dir_all(&empty).unwrap();
+        assert_eq!(
+            generate(
+                &empty,
+                GenerateOptions::default(),
+                &mut |_, _| {},
+                &AtomicBool::new(false),
+            )
+            .unwrap_err(),
+            "No Terrain Mesh"
+        );
+        assert_eq!(discover(&empty, &meta).1, Status::Missing);
+        for root in roots {
+            std::fs::remove_dir_all(root).unwrap();
+        }
+        std::fs::remove_dir_all(empty).unwrap();
+    }
+
     fn tri(v: [[f32; 3]; 3]) -> Triangle {
         Triangle { v }
     }
@@ -2359,7 +2438,7 @@ mod tests {
         let (sidecar, status) = discover(&root, &meta);
         assert!(sidecar.is_none());
         assert_eq!(status, Status::Missing);
-        assert!(status.note().contains("height grid is used"));
+        assert_eq!(status.note(), "No Mesh Depth Sidecar");
 
         let cancelled = AtomicBool::new(false);
         let mut progress = Vec::new();

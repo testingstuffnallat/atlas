@@ -699,7 +699,7 @@ mod tests {
 
     /// Exercise the actual independently simplified sections without changing imports.
     #[test]
-    #[ignore = "requires a local Full Mesh import in ATLAS_SEAM_DATA"]
+    #[ignore = "requires a local Full Terrain import in ATLAS_SEAM_DATA"]
     fn imported_neighbours_share_boundary_positions() {
         let root = PathBuf::from(std::env::var_os("ATLAS_SEAM_DATA").unwrap());
         let source = source(&root).unwrap().unwrap();
