@@ -933,11 +933,25 @@ impl Crafting {
             );
             return;
         }
-        let spare_open = crate::ui_polish::collapsing_is_open(ui, "crafting-spare-items", false);
-        let spare_height = crate::ui_polish::row_height(ui)
-            + ui.spacing().item_spacing.y
-            + if spare_open { 180.0 } else { 0.0 }
-            + crate::game_profile::switcher_clearance();
+        // Reserve only the spare section itself: heading height
+        // while collapsed, then its measured rows while expanded
+        // (capped, with the footer scrolling past the cap). The
+        // floating switcher is avoided horizontally, not with a
+        // permanent empty band beneath the heading.
+        let footer_width = (ui.available_width()
+            - crate::game_profile::switcher_width()
+            - crate::ui_polish::SCROLLBAR_INSET)
+            .max(24.0);
+        let spare_openness =
+            crate::ui_polish::collapsing_openness(ui, "crafting-spare-items", false);
+        let (footer_height, spare_body_height) = crate::crafting_model_cache::spare_items_height(
+            ui,
+            &self.catalog,
+            calculation,
+            spare_openness,
+            footer_width,
+        );
+        let spare_height = ui.spacing().item_spacing.y + footer_height;
         let split_height = (ui.available_height() - spare_height).max(0.0);
         let (split_rect, _) = ui.allocate_exact_size(
             egui::vec2(ui.available_width().max(0.0), split_height),
@@ -982,24 +996,30 @@ impl Crafting {
             true,
         );
         ui.add_space(ui.spacing().item_spacing.y);
-        // One spare list beneath the split. It always renders in
-        // the same bounded footer scroll, so expanding it keeps a
-        // stable collapsing identity and long lists scroll there
-        // instead of pushing the split off the panel.
-        let footer_height = (spare_height - ui.spacing().item_spacing.y).max(0.0);
+        // One spare list beneath the split, in a footer exactly
+        // as tall as the section currently is. Expanding keeps a
+        // stable collapsing identity; only a list past the body
+        // cap scrolls there instead of pushing the split away.
         self.both_spare_open = crate::ui_polish::vertical_scroll_area()
             .id_salt("crafting-both-spare-scroll")
             .auto_shrink([false, false])
             .max_width(ui.available_width())
             .max_height(footer_height)
             .show(ui, |ui| {
+                ui.set_width(footer_width);
+                ui.set_max_width(footer_width);
                 let open = crate::crafting_model_cache::spare_items_ui(
                     ui,
                     &self.catalog,
                     calculation,
                     "crafting-spare-items",
                 );
-                ui.add_space(crate::game_profile::switcher_clearance());
+                if spare_body_height > crate::crafting_model_cache::SPARE_ITEMS_MAX_BODY_HEIGHT {
+                    // Scrollable trailing clearance only: the last
+                    // rows can scroll clear of the floating
+                    // switcher without reserving visible height.
+                    ui.add_space(crate::game_profile::switcher_clearance());
+                }
                 open
             })
             .inner;
@@ -1660,6 +1680,64 @@ mod tests {
         assert_eq!(bottom.height(), 300.0);
         assert_eq!(bottom.top() - top.bottom(), 1.0);
         assert_eq!(top.width(), bottom.width());
+    }
+    #[test]
+    fn spare_items_footer_reserves_only_heading_then_measured_rows() {
+        let catalog = Catalog {
+            items: Default::default(),
+        };
+        let calculation = |rows: usize| cache::Calculation {
+            nodes: Vec::new(),
+            levels: Default::default(),
+            spare_items: rows as u64,
+            spare_breakdown: (0..rows)
+                .map(|index| (format!("item-{index:02}"), 1))
+                .collect(),
+        };
+        let heights = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = heights.clone();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let mut values = captured.lock().unwrap();
+                        values.push(crate::ui_polish::row_height(ui));
+                        values.push(ui.spacing().item_spacing.y);
+                        for (rows, openness) in [(1, 0.0), (1, 1.0), (40, 1.0), (0, 1.0)] {
+                            values.push(
+                                crate::crafting_model_cache::spare_items_height(
+                                    ui,
+                                    &catalog,
+                                    &calculation(rows),
+                                    openness,
+                                    600.0,
+                                )
+                                .0,
+                            );
+                        }
+                    });
+            },
+        );
+        let values = heights.lock().unwrap();
+        let (heading, spacing, collapsed, one_row, many_rows, zero) = (
+            values[0], values[1], values[2], values[3], values[4], values[5],
+        );
+        assert_eq!(collapsed, heading);
+        assert!(one_row > collapsed && one_row < collapsed + 60.0);
+        assert_eq!(
+            many_rows,
+            heading + spacing + crate::crafting_model_cache::SPARE_ITEMS_MAX_BODY_HEIGHT
+        );
+        assert_eq!(zero, heading);
     }
     #[test]
     fn game_categories_group_builder_modules_and_launch_parts() {

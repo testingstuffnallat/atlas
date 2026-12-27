@@ -4200,6 +4200,21 @@ pub fn collapsing_is_open(
     .is_open()
 }
 
+/// Animated openness for a custom collapsing header, for callers
+/// reserving exactly the space its body currently occupies.
+pub fn collapsing_openness(
+    ui: &egui::Ui,
+    id_salt: impl std::hash::Hash,
+    default_open: bool,
+) -> f32 {
+    egui::collapsing_header::CollapsingState::load_with_default_open(
+        ui.ctx(),
+        ui.make_persistent_id(id_salt),
+        default_open,
+    )
+    .openness(ui.ctx())
+}
+
 /// Collapsing header for tree rows whose header content is itself
 /// interactive (a checklist row, a selectable name with buttons):
 /// the shared triangle in its fixed slot toggles, the content

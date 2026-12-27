@@ -84,19 +84,12 @@ impl ChecklistCache {
     }
 }
 
-/// Collapsible spare-items list shared by Crafting (Hierarchy and
-/// Materials by Step) and Base Planner materials: grey heading,
-/// normal collapsing arrow, whole heading row toggles, plain grey
-/// rows with no icons, badges or selection. Duplicates combined,
-/// alphabetical by the displayed (Prefer IDs aware) name. A zero
-/// total still shows the heading, with no rows.
-pub(crate) fn spare_items_ui(
-    ui: &mut eframe::egui::Ui,
-    catalog: &Catalog,
-    calculation: &Calculation,
-    id_salt: &str,
-) -> bool {
-    use eframe::egui;
+/// Maximum expanded spare-list body height in Crafting Both.
+/// Longer lists scroll inside the footer instead of taking more
+/// height from the two panes.
+pub(crate) const SPARE_ITEMS_MAX_BODY_HEIGHT: f32 = 180.0;
+
+fn spare_item_rows(catalog: &Catalog, calculation: &Calculation) -> Vec<(String, u64)> {
     let mut rows: BTreeMap<String, u64> = BTreeMap::new();
     for (id, count) in &calculation.spare_breakdown {
         if *count == 0 {
@@ -116,12 +109,83 @@ pub(crate) fn spare_items_ui(
     }
     let mut sorted: Vec<(String, u64)> = rows.into_iter().collect();
     sorted.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    sorted
+}
+
+fn spare_items_title(calculation: &Calculation) -> String {
+    format!(
+        "{} Spare Items",
+        crate::format::grouped(calculation.spare_items)
+    )
+}
+
+/// Exact footer height for the spare-items section at `width`,
+/// plus the uncapped expanded body height. Collapsed, this is
+/// only the heading; expanding adds only the measured plain-text
+/// rows, capped at [`SPARE_ITEMS_MAX_BODY_HEIGHT`] so a long list
+/// scrolls in the footer. `openness` follows the collapsing
+/// animation, so the panes reclaim or yield space smoothly.
+pub(crate) fn spare_items_height(
+    ui: &eframe::egui::Ui,
+    catalog: &Catalog,
+    calculation: &Calculation,
+    openness: f32,
+    width: f32,
+) -> (f32, f32) {
+    use eframe::egui;
+    let width = width.max(0.0);
+    let title_height = crate::ui_polish::wrapped_text_height(
+        ui,
+        egui::RichText::new(spare_items_title(calculation))
+            .color(crate::ui_polish::MUTED())
+            .into(),
+        (width - crate::ui_polish::COLLAPSING_INDENT).max(24.0),
+        egui::TextStyle::Button,
+    );
+    let heading_height = crate::ui_polish::row_height(ui).max(title_height + 2.0);
+    let rows = spare_item_rows(catalog, calculation);
+    let row_width = (width - crate::ui_polish::COLLAPSING_INDENT).max(24.0);
+    let mut body_height = 0.0;
+    for (index, (name, count)) in rows.iter().enumerate() {
+        if index > 0 {
+            body_height += ui.spacing().item_spacing.y;
+        }
+        body_height += crate::ui_polish::wrapped_text_height(
+            ui,
+            egui::RichText::new(format!("{}x {}", crate::format::grouped(*count), name))
+                .color(crate::ui_polish::MUTED())
+                .into(),
+            row_width,
+            egui::TextStyle::Body,
+        );
+    }
+    let openness = openness.clamp(0.0, 1.0);
+    if openness <= 0.0 || rows.is_empty() {
+        return (heading_height, body_height);
+    }
+    let expanded =
+        heading_height + ui.spacing().item_spacing.y + body_height.min(SPARE_ITEMS_MAX_BODY_HEIGHT);
+    let animated = heading_height + openness * (ui.spacing().item_spacing.y + body_height);
+    (animated.min(expanded), body_height)
+}
+
+/// Collapsible spare-items list shared by Crafting (Hierarchy and
+/// Materials by Step) and Base Planner materials: grey heading,
+/// normal collapsing arrow, whole heading row toggles, plain grey
+/// rows with no icons, badges or selection. Duplicates combined,
+/// alphabetical by the displayed (Prefer IDs aware) name. A zero
+/// total still shows the heading, with no rows.
+pub(crate) fn spare_items_ui(
+    ui: &mut eframe::egui::Ui,
+    catalog: &Catalog,
+    calculation: &Calculation,
+    id_salt: &str,
+) -> bool {
+    use eframe::egui;
+    let sorted = spare_item_rows(catalog, calculation);
     crate::ui_polish::collapsing_header_plain_rich(
         ui,
-        &format!(
-            "{} Spare Items",
-            crate::format::grouped(calculation.spare_items)
-        ),
+        &spare_items_title(calculation),
         crate::ui_polish::MUTED(),
     )
     .id_salt(id_salt)
