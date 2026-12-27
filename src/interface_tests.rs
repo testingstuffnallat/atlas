@@ -397,6 +397,9 @@ fn settings_debug_shows_depth_map_settings_button() {
         map_restart: false,
         selected_terrain_grids: None,
         selected_terrain_mesh: None,
+        terrain_selection_explicit: true,
+        terrain_selection_failed: false,
+        terrain_selection_attempted: (None, None),
         map_choices: None,
         map_error: None,
         profile_error: None,
@@ -405,6 +408,7 @@ fn settings_debug_shows_depth_map_settings_button() {
         game_icons: Default::default(),
         map_load_job: None,
         pending_terrain_pair: None,
+        pending_terrain_explicit: false,
         map_load_generation: 0,
     };
     let mut render = |events| {
@@ -784,6 +788,9 @@ fn top_tabs_switch_screens_and_preserve_map_state() {
         map_restart: false,
         selected_terrain_grids: None,
         selected_terrain_mesh: None,
+        terrain_selection_explicit: true,
+        terrain_selection_failed: false,
+        terrain_selection_attempted: (None, None),
         map_choices: None,
         map_error: None,
         profile_error: None,
@@ -792,6 +799,7 @@ fn top_tabs_switch_screens_and_preserve_map_state() {
         game_icons: Default::default(),
         map_load_job: None,
         pending_terrain_pair: None,
+        pending_terrain_explicit: false,
         map_load_generation: 0,
     };
     apply_atlas_theme(&ctx, 22.0);

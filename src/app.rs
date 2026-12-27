@@ -267,12 +267,35 @@ pub(crate) fn preference_terrain_pair(
     };
     let had_selection = raw.0.is_some() || raw.1.is_some();
     let pair = validate_terrain_pair(raw, grids, meshes, scanner_terrain);
-    if had_selection && pair.0.is_none() && pair.1.is_none() {
-        // Stored artifacts were deleted; fall back to the default
-        // pair rather than an empty map. Explicit None/None stays.
+    if pair.0.is_none()
+        && pair.1.is_none()
+        && (had_selection || preferences["terrain_selection_explicit"].as_bool() != Some(true))
+    {
+        // Stored artifacts were deleted, or None/None was persisted
+        // by an older build as a load-failure fallback rather than
+        // a deliberate toolbar choice. Fall back to the default
+        // pair; deliberate None/None carries the explicit marker.
         return default_terrain_pair(grids, meshes, scanner_terrain);
     }
     pair
+}
+
+fn terrain_selection_preferences(
+    selected: &TerrainPair,
+    attempted: &TerrainPair,
+    selection_failed: bool,
+    explicit: bool,
+) -> serde_json::Value {
+    let pair = if selection_failed {
+        attempted
+    } else {
+        selected
+    };
+    serde_json::json!({
+        "selected_terrain_grids": pair.0,
+        "selected_terrain_mesh": pair.1,
+        "terrain_selection_explicit": explicit,
+    })
 }
 
 /// Map view state worth restoring next launch: which layer/cave slice,
@@ -458,6 +481,9 @@ pub(crate) struct DistributionApp {
     pub(crate) profile_error: Option<String>,
     pub(crate) selected_terrain_grids: Option<String>,
     pub(crate) selected_terrain_mesh: Option<String>,
+    pub(crate) terrain_selection_explicit: bool,
+    pub(crate) terrain_selection_failed: bool,
+    pub(crate) terrain_selection_attempted: TerrainPair,
     pub(crate) map_choices: Option<(Vec<String>, Vec<String>)>,
     pub(crate) map_error: Option<String>,
     pub(crate) saves: saves::Saves,
@@ -465,6 +491,7 @@ pub(crate) struct DistributionApp {
     pub(crate) game_icons: game_icon::Icons,
     pub(crate) map_load_job: Option<std::sync::mpsc::Receiver<MapLoadResult>>,
     pub(crate) pending_terrain_pair: Option<TerrainPair>,
+    pub(crate) pending_terrain_explicit: bool,
     pub(crate) map_load_generation: u64,
 }
 pub(crate) enum MapLoadResult {
@@ -479,6 +506,8 @@ pub(crate) enum MapLoadResult {
 pub(crate) struct InitialMap {
     atlas: Atlas,
     pair: TerrainPair,
+    attempted_pair: TerrainPair,
+    selection_failed: bool,
     error: Option<String>,
 }
 fn depth_unapplied(applied: maps::DepthParams, pending: Option<maps::DepthParams>) -> bool {
@@ -515,12 +544,15 @@ fn load_initial_map(
     if let Ok(view) = serde_json::from_value::<MapViewState>(preferences["map_view"].clone()) {
         view.apply(&mut atlas);
     }
+    let attempted_pair = pair.clone();
     let mut pair = pair;
     let mut error = None;
+    let mut selection_failed = false;
     let composed = crate::map_artifacts::compose_view(data, pair.0.as_deref(), pair.1.as_deref())
         .and_then(|root| atlas.select_map_profile(ctx, &root));
     if let Err(message) = composed {
         error = Some(message);
+        selection_failed = true;
         pair = (None, None);
         // Clear any legacy core grids so stale terrain never shows
         // as the active selection.
@@ -535,7 +567,13 @@ fn load_initial_map(
     {
         atlas.tech_info = info;
     }
-    Ok(InitialMap { atlas, pair, error })
+    Ok(InitialMap {
+        atlas,
+        pair,
+        attempted_pair,
+        selection_failed,
+        error,
+    })
 }
 impl DistributionApp {
     pub(crate) fn companion_action(&mut self, ctx: &egui::Context, action: companion::Action) {
@@ -831,15 +869,25 @@ impl DistributionApp {
             &mesh_choices,
             game_profile::capabilities().scanner_terrain,
         );
+        let terrain_selection_attempted = pair.clone();
+        let terrain_selection_explicit = preferences["terrain_selection_explicit"].as_bool()
+            == Some(true)
+            || pair.0.is_some()
+            || pair.1.is_some();
+        let mut terrain_selection_failed = false;
         if let Some(atlas) = &mut atlas {
             let composed =
                 crate::map_artifacts::compose_view(&data, pair.0.as_deref(), pair.1.as_deref())
                     .and_then(|root| atlas.select_map_profile(ctx, &root));
-            if let Err(message) = composed {
-                error = Some(message);
-                pair = (None, None);
-                if let Ok(root) = crate::map_artifacts::compose_view(&data, None, None) {
-                    let _ = atlas.select_map_profile(ctx, &root);
+            match composed {
+                Ok(()) => error = None,
+                Err(message) => {
+                    error = Some(message);
+                    terrain_selection_failed = true;
+                    pair = (None, None);
+                    if let Ok(root) = crate::map_artifacts::compose_view(&data, None, None) {
+                        let _ = atlas.select_map_profile(ctx, &root);
+                    }
                 }
             }
             atlas.selected_terrain_grids = pair.0.clone();
@@ -930,6 +978,9 @@ impl DistributionApp {
             profile_error,
             selected_terrain_grids: pair.0.clone(),
             selected_terrain_mesh: pair.1.clone(),
+            terrain_selection_explicit,
+            terrain_selection_failed,
+            terrain_selection_attempted,
             map_choices: None,
             map_error: error,
             saves: Default::default(),
@@ -937,6 +988,7 @@ impl DistributionApp {
             game_icons: Default::default(),
             map_load_job: None,
             pending_terrain_pair: None,
+            pending_terrain_explicit: false,
             map_load_generation: 0,
         };
         if can_start_map_load {
@@ -944,7 +996,28 @@ impl DistributionApp {
         }
         app
     }
+    fn recover_default_terrain_selection(&mut self, data: &std::path::Path) {
+        if self.terrain_selection_failed
+            || (!self.terrain_selection_explicit
+                && self.selected_terrain_grids.is_none()
+                && self.selected_terrain_mesh.is_none())
+        {
+            let (grids, meshes) = terrain_choices(data);
+            let pair = default_terrain_pair(
+                &grids,
+                &meshes,
+                game_profile::capabilities().scanner_terrain,
+            );
+            if pair.0.is_some() || pair.1.is_some() {
+                self.selected_terrain_grids = pair.0.clone();
+                self.selected_terrain_mesh = pair.1.clone();
+                self.terrain_selection_attempted = pair;
+                self.terrain_selection_failed = false;
+            }
+        }
+    }
     fn start_initial_map_load(&mut self, ctx: &egui::Context, data: std::path::PathBuf) {
+        self.recover_default_terrain_selection(&data);
         let context = ctx.clone();
         let preferences = self.preferences.clone();
         let pair = (
@@ -958,7 +1031,22 @@ impl DistributionApp {
         }));
     }
     pub(crate) fn save_preferences(&self) {
-        let mut known = serde_json::json!({"text_size":self.text_size,"theme":self.theme_name.key(),"theme_dark":self.theme_dark,"marker_scale":self.marker_scale,"wrap_list_entries":self.wrap_list_entries,"list_entry_scale":self.list_entry_scale,"show_temperature":self.show_temperature,"display":self.display,"unfinished":self.unfinished,"selected_terrain_grids":self.selected_terrain_grids,"selected_terrain_mesh":self.selected_terrain_mesh});
+        let mut known = serde_json::json!({"text_size":self.text_size,"theme":self.theme_name.key(),"theme_dark":self.theme_dark,"marker_scale":self.marker_scale,"wrap_list_entries":self.wrap_list_entries,"list_entry_scale":self.list_entry_scale,"show_temperature":self.show_temperature,"display":self.display,"unfinished":self.unfinished});
+        if let Some(selection) = terrain_selection_preferences(
+            &(
+                self.selected_terrain_grids.clone(),
+                self.selected_terrain_mesh.clone(),
+            ),
+            &self.terrain_selection_attempted,
+            self.terrain_selection_failed,
+            self.terrain_selection_explicit,
+        )
+        .as_object()
+        {
+            for (key, value) in selection {
+                known[key] = value.clone();
+            }
+        }
         // Only write the atlas-owned toggles when an atlas actually
         // loaded. Writing defaults for a failed load used to reset a
         // stored false to true; leaving the keys out of `known` keeps
@@ -1058,11 +1146,11 @@ impl DistributionApp {
                 let root = loaded.atlas.map_data_root.clone();
                 self.selected_terrain_grids = loaded.pair.0.clone();
                 self.selected_terrain_mesh = loaded.pair.1.clone();
+                self.terrain_selection_attempted = loaded.attempted_pair;
+                self.terrain_selection_failed = loaded.selection_failed;
                 self.atlas = Some(loaded.atlas);
                 self.map3d.set_root(root);
-                if let Some(error) = loaded.error {
-                    self.map_error = Some(error);
-                }
+                self.map_error = loaded.error;
                 crate::runtime_log::event("map.load.complete", || {
                     serde_json::json!({
                         "grids": self.selected_terrain_grids,
@@ -1099,6 +1187,9 @@ impl DistributionApp {
                             self.map3d.set_root(root);
                             self.selected_terrain_grids = pair.0.clone();
                             self.selected_terrain_mesh = pair.1.clone();
+                            self.terrain_selection_attempted = pair.clone();
+                            self.terrain_selection_failed = false;
+                            self.terrain_selection_explicit = self.pending_terrain_explicit;
                             self.map_error = None;
                             crate::runtime_log::event(
                                 "map.profile.loaded",
@@ -1325,6 +1416,14 @@ impl DistributionApp {
         }
     }
     pub(crate) fn select_terrain_pair(&mut self, ctx: &egui::Context, pair: TerrainPair) {
+        self.select_terrain_pair_with_explicit(ctx, pair, true);
+    }
+    fn select_terrain_pair_with_explicit(
+        &mut self,
+        ctx: &egui::Context,
+        pair: TerrainPair,
+        explicit: bool,
+    ) {
         if self.map_load_job.is_some() {
             return;
         }
@@ -1359,6 +1458,9 @@ impl DistributionApp {
             self.map3d.set_root(root);
             self.selected_terrain_grids = pair.0.clone();
             self.selected_terrain_mesh = pair.1.clone();
+            self.terrain_selection_attempted = pair.clone();
+            self.terrain_selection_failed = false;
+            self.terrain_selection_explicit = explicit;
             self.map_error = None;
             crate::runtime_log::event(
                 "map.profile.cache_hit",
@@ -1373,6 +1475,7 @@ impl DistributionApp {
         let generation = self.map_load_generation.wrapping_add(1);
         self.map_load_generation = generation;
         self.pending_terrain_pair = Some(pair.clone());
+        self.pending_terrain_explicit = explicit;
         crate::runtime_log::event("map.profile.select", || {
             serde_json::json!({
                 "grids": pair.0,
@@ -1420,11 +1523,13 @@ impl DistributionApp {
             || current.0.as_deref() == Some(changed_id)
             || current.1.as_deref() == Some(changed_id)
             || validated != current;
-        if validated != current {
-            let pair = if validated.0.is_none()
-                && validated.1.is_none()
-                && (current.0.is_some() || current.1.is_some())
-            {
+        let recover_default = validated.0.is_none()
+            && validated.1.is_none()
+            && ((current.0.is_some() || current.1.is_some())
+                || self.terrain_selection_failed
+                || !self.terrain_selection_explicit);
+        if validated != current || recover_default {
+            let pair = if recover_default {
                 default_terrain_pair(
                     &grids,
                     &meshes,
@@ -1433,10 +1538,12 @@ impl DistributionApp {
             } else {
                 validated
             };
-            self.select_terrain_pair(ctx, pair);
+            let explicit = self.terrain_selection_explicit && !recover_default;
+            self.select_terrain_pair_with_explicit(ctx, pair, explicit);
             self.map3d.reload();
         } else if affects_selection {
-            self.select_terrain_pair(ctx, current);
+            let explicit = self.terrain_selection_explicit;
+            self.select_terrain_pair_with_explicit(ctx, current, explicit);
             // A reimport can replace files under the same artifact id.
             self.map3d.reload();
         }
@@ -3364,7 +3471,22 @@ mod game_parity_tests {
             ),
             (None, Some("full-half".into()))
         );
-        // Explicit neither stays neither.
+        // Deliberate neither stays neither.
+        assert_eq!(
+            preference_terrain_pair(
+                &serde_json::json!({
+                    "selected_terrain_grids": null,
+                    "selected_terrain_mesh": null,
+                    "terrain_selection_explicit": true
+                }),
+                &grids,
+                &meshes,
+                true,
+            ),
+            (None, None)
+        );
+        // Unmarked neither is the older load-failure fallback and
+        // recovers the default pair when artifacts are ready.
         assert_eq!(
             preference_terrain_pair(
                 &serde_json::json!({
@@ -3375,7 +3497,22 @@ mod game_parity_tests {
                 &meshes,
                 true,
             ),
-            (None, None)
+            (Some("full-1m".into()), Some("full-1m".into()))
+        );
+        // Saving a failure fallback preserves the attempted pair,
+        // never explicit nulls.
+        assert_eq!(
+            terrain_selection_preferences(
+                &(None, None),
+                &(Some("full-1m".into()), Some("full-1m".into())),
+                true,
+                false,
+            ),
+            serde_json::json!({
+                "selected_terrain_grids": "full-1m",
+                "selected_terrain_mesh": "full-1m",
+                "terrain_selection_explicit": false
+            })
         );
         // Same-source pairing: mismatched mesh drops, grids stay.
         assert_eq!(
