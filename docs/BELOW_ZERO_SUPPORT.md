@@ -7,7 +7,7 @@ The analysis below records the investigation before implementation.
 
 Implementation status (8 November 2026):
 
-- Shared Map, Encyclopedia, Crafting, Base Planning, Tools and Events navigation
+- Shared Map, Crafting, Base Planning, Tools, Encyclopedia and Events navigation
   now serves both isolated game profiles. Original Subnautica storage is preserved.
 - Below Zero uses current GameDataV2/PDADataV2 and source-qualified dependencies,
   including binary Addressables catalogs. Imported story branches, ordering,

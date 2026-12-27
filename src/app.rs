@@ -27,10 +27,10 @@ fn primary_tabs(
     [
         (AppScreen::Map, "Map"),
         (AppScreen::Map3d, "3D Map"),
-        (AppScreen::Encyclopedia, "Encyclopedia"),
         (AppScreen::Crafting, "Crafting"),
         (AppScreen::BasePlanning, "Base Planning"),
         (AppScreen::PlanningTools, "Tools"),
+        (AppScreen::Encyclopedia, "Encyclopedia"),
         (AppScreen::Events, "Events"),
     ]
     .into_iter()
@@ -3649,10 +3649,10 @@ mod game_parity_tests {
             below_zero,
             [
                 "Map",
-                "Encyclopedia",
                 "Crafting",
                 "Base Planning",
                 "Tools",
+                "Encyclopedia",
                 "Events"
             ]
         );
