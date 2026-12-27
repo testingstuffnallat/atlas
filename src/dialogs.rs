@@ -8,6 +8,7 @@ pub enum Kind {
     DataFolder,
     OpenPlan,
     SavePlan,
+    SavePlanNamed(String),
     SaveModel(String),
 }
 pub fn spawn(kind: Kind, ctx: egui::Context) -> Receiver<Result<Option<String>, String>> {
@@ -18,8 +19,9 @@ pub fn pick(kind: Kind) -> Result<Option<String>, String> {
         Kind::GameFolder => pick_directory(0),
         Kind::SaveFolder => pick_directory(1),
         Kind::DataFolder => pick_directory(2),
-        Kind::OpenPlan => pick_plan(false),
-        Kind::SavePlan => pick_plan(true),
+        Kind::OpenPlan => pick_plan(false, None),
+        Kind::SavePlan => pick_plan(true, None),
+        Kind::SavePlanNamed(name) => pick_plan(true, Some(&name)),
         Kind::SaveModel(name) => pick_model(&name),
     }
 }
@@ -35,11 +37,38 @@ fn decode_output(output: io::Result<Output>) -> Result<Option<String>, String> {
         .to_owned();
     Ok((!path.is_empty()).then_some(path))
 }
-fn pick_plan(save: bool) -> Result<Option<String>, String> {
-    #[cfg(target_os="macos")]
-   let output=crate::process::command("osascript").args(["-e",if save{"POSIX path of (choose file name with prompt \"Export Atlas base plan\" default name \"My Base.atlasplan\")"}else{"POSIX path of (choose file with prompt \"Open Atlas base plan\")"}]).output();
-    #[cfg(target_os="windows")]
-   let output=crate::process::command("powershell").args(["-NoProfile","-STA","-Command",if save{"[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.SaveFileDialog; $d.Filter='Atlas base plans (*.atlasplan)|*.atlasplan'; $d.FileName='My Base.atlasplan'; if($d.ShowDialog() -eq 'OK'){[Console]::WriteLine($d.FileName)}"}else{"[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.OpenFileDialog; $d.Filter='Atlas base plans (*.atlasplan)|*.atlasplan|All files (*.*)|*.*'; if($d.ShowDialog() -eq 'OK'){[Console]::WriteLine($d.FileName)}"}]).output();
+fn pick_plan(save: bool, name: Option<&str>) -> Result<Option<String>, String> {
+    let filename = default_plan_filename(name.unwrap_or("My Base"));
+    #[cfg(target_os = "macos")]
+    let output = {
+        let escaped = filename.replace('\\', "\\\\").replace('"', "\\\"");
+        crate::process::command("osascript")
+            .args([
+                "-e",
+                &if save {
+                    format!("POSIX path of (choose file name with prompt \"Export Atlas base plan\" default name \"{escaped}\")")
+                } else {
+                    "POSIX path of (choose file with prompt \"Open Atlas base plan\")".into()
+                },
+            ])
+            .output()
+    };
+    #[cfg(target_os = "windows")]
+    let output = {
+        let escaped = filename.replace('\'', "''");
+        crate::process::command("powershell")
+            .args([
+                "-NoProfile",
+                "-STA",
+                "-Command",
+                &if save {
+                    format!("[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.SaveFileDialog; $d.Filter='Atlas base plans (*.atlasplan)|*.atlasplan'; $d.FileName='{escaped}'; if($d.ShowDialog() -eq 'OK'){{[Console]::WriteLine($d.FileName)}}")
+                } else {
+                    "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.OpenFileDialog; $d.Filter='Atlas base plans (*.atlasplan)|*.atlasplan|All files (*.*)|*.*'; if($d.ShowDialog() -eq 'OK'){{[Console]::WriteLine($d.FileName)}}".into()
+                },
+            ])
+            .output()
+    };
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let output = {
         let mut c = crate::process::command("zenity");
@@ -48,12 +77,31 @@ fn pick_plan(save: bool) -> Result<Option<String>, String> {
             c.args([
                 "--save",
                 "--confirm-overwrite",
-                "--filename=My Base.atlasplan",
+                &format!("--filename={filename}"),
             ]);
         }
         c.output()
     };
     decode_output(output)
+}
+pub(crate) fn default_plan_filename(name: &str) -> String {
+    let stem: String = name
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .take(100)
+        .collect();
+    let stem = stem.trim().trim_matches('.').trim_end_matches(".atlasplan");
+    format!(
+        "{}.atlasplan",
+        if stem.is_empty() { "My Base" } else { stem }
+    )
 }
 pub(crate) fn default_model_filename(name: &str) -> String {
     let stem: String = name
@@ -174,6 +222,12 @@ mod tests {
     fn model_filename_is_safe_and_glb() {
         assert_eq!(default_model_filename("Home/Base"), "Home_Base.glb");
         assert_eq!(default_model_filename("  "), "Atlas Base.glb");
+    }
+    #[test]
+    fn plan_filename_is_safe_and_atlasplan() {
+        assert_eq!(default_plan_filename("Home/Base"), "Home_Base.atlasplan");
+        assert_eq!(default_plan_filename("Home.atlasplan"), "Home.atlasplan");
+        assert_eq!(default_plan_filename("  "), "My Base.atlasplan");
     }
     #[test]
     fn selected_cancelled_and_unavailable_dialogs_are_distinct() {

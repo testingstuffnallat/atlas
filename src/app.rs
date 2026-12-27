@@ -2236,7 +2236,7 @@ impl DistributionApp {
                             self.depth_window_open = true;
                         }
                         crate::ui_polish::button_group(ui, |ui| {
-                            ui.label("Export Progress View")
+                            crate::ui_polish::field_label(ui, "Export Progress View")
                                 .hover_text_once("Minimal shows the current section over the live preview. Full also renders the preview at higher resolution with the section grid and coordinates; the resolution is decided when an export is queued.");
                             for mode in [
                                 debug::ExportPreviewDebug::Off,
@@ -2249,7 +2249,7 @@ impl DistributionApp {
                             }
                         });
                         crate::ui_polish::button_group(ui, |ui| {
-                            ui.label("Map Render Debug");
+                            crate::ui_polish::field_label(ui, "Map Render Debug");
                             for mode in [
                                 debug::MapRenderDebug::Off,
                                 debug::MapRenderDebug::Minimal,
@@ -2261,7 +2261,7 @@ impl DistributionApp {
                             }
                         });
                         crate::ui_polish::button_group(ui, |ui| {
-                            ui.label("Web Map")
+                            crate::ui_polish::field_label(ui, "Web Map")
                                 .hover_text_once("Serve the 2D map in your browser from the imported map data, on this computer only. No terrain textures, object models or save data.");
                             // A dead accept loop must not leave a live-looking URL behind.
                             let web_map_failure =

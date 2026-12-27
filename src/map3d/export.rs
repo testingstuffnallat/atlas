@@ -1847,7 +1847,7 @@ impl Viewer {
                     }
                     if atlas.meta.capabilities().aurora && self.export_options.aurora {
                         crate::ui_polish::button_group(ui, |ui| {
-                            ui.label("Aurora:");
+                            crate::ui_polish::field_label(ui, "Aurora");
                             ui.selectable_value(
                                 &mut self.export_options.exploded,
                                 false,

@@ -280,38 +280,6 @@ impl Library {
 }
 
 /// Draw icons with lines so they work without platform-dependent emoji fonts.
-fn plan_icon(ui: &mut egui::Ui, trash: bool) -> egui::Response {
-    // At least the 28px icon-button minimum, scaling with text size.
-    let size = crate::ui_polish::row_height(ui).max(28.);
-    let response = ui.add_sized([size, size], egui::Button::new(""));
-    let c = response.rect.center();
-    let stroke = egui::Stroke::new(1.4_f32, ui.visuals().text_color());
-    let line = |a: [f32; 2], b: [f32; 2]| {
-        let scale = size / 22.0;
-        ui.painter().line_segment(
-            [
-                c + egui::vec2(a[0] * scale, a[1] * scale),
-                c + egui::vec2(b[0] * scale, b[1] * scale),
-            ],
-            stroke,
-        );
-    };
-    if trash {
-        line([-6., -4.], [6., -4.]);
-        line([-2., -7.], [2., -7.]);
-        line([-5., -2.], [-4., 6.]);
-        line([-4., 6.], [4., 6.]);
-        line([4., 6.], [5., -2.]);
-        line([-1.5, -1.], [-1.5, 4.]);
-        line([1.5, -1.], [1.5, 4.]);
-    } else {
-        line([0., -6.], [0., 6.]);
-        line([-3., -6.], [3., -6.]);
-        line([-3., 6.], [3., 6.]);
-    }
-    response
-}
-
 /// Large-room partitions cannot be placed yet. Every load path suspends
 /// them into `disabled_partitions` (kept in the plan, excluded from
 /// materials/energy totals); that must never happen silently, so all
@@ -534,12 +502,21 @@ impl Planner {
                 for path in self.library.files.clone() {
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if plan_icon(ui, true).hover_text_once("Delete Plan").clicked() {
+                            if crate::ui_polish::base_icon_button(
+                                ui,
+                                crate::ui_polish::BaseIcon::Remove,
+                                "Delete Plan",
+                            )
+                            .clicked()
+                            {
                                 self.library.delete = Some(path.clone());
                             }
-                            if plan_icon(ui, false)
-                                .hover_text_once("Rename Plan")
-                                .clicked()
+                            if crate::ui_polish::base_icon_button(
+                                ui,
+                                crate::ui_polish::BaseIcon::Rename,
+                                "Rename Plan",
+                            )
+                            .clicked()
                             {
                                 self.library.rename = Some((
                                     path.clone(),

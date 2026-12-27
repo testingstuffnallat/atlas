@@ -1732,7 +1732,7 @@ impl Tools {
                     crate::ui_polish::search_field(ui, &mut self.search, "Search blueprints…");
                     ui.add_space(crate::ui_polish::SPACE_XS);
                     crate::ui_polish::button_group(ui, |ui| {
-                        ui.label("Group");
+                        crate::ui_polish::field_label(ui, "Group");
                         for (key, label) in [
                             ("unlock", "Unlock Type"),
                             ("construction", "Construction"),

@@ -1102,7 +1102,7 @@ pub fn page_header(ui: &mut egui::Ui, title: &str) {
 pub fn theme_picker(ui: &mut egui::Ui, name: &mut ThemeName, dark: &mut bool) -> bool {
     let mut changed = false;
     ui.horizontal_wrapped(|ui| {
-        ui.label("Theme");
+        field_label(ui, "Theme");
         egui::ComboBox::from_id_salt("theme-name")
             .selected_text(name.label())
             .show_ui(ui, |ui| {
@@ -2381,6 +2381,102 @@ pub fn group_header_row(
 /// wrapped layout can only move a whole button below its neighbours.
 /// Use for button-only and segmented groups; rows mixing labels,
 /// fields or sliders keep their own measured layout.
+/// Non-interactive field label beside selector option buttons:
+/// smaller and muted so it never reads as another option.
+pub fn field_label(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.label(RichText::new(text).small().color(MUTED()))
+}
+/// Square icon actions for base rows, one shared size and drawing
+/// style. Order in rows: Rename, Save, Share, Export 3D, Remove.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BaseIcon {
+    Rename,
+    Save,
+    Share,
+    Export3d,
+    Remove,
+}
+pub fn base_icon_size(ui: &egui::Ui) -> f32 {
+    row_height(ui).max(28.)
+}
+pub fn base_icon_button(ui: &mut egui::Ui, icon: BaseIcon, tooltip: &str) -> egui::Response {
+    let size = base_icon_size(ui);
+    let response = ui.add_sized([size, size], egui::Button::new(""));
+    let c = response.rect.center();
+    let unit = size * 0.32;
+    let color = if icon == BaseIcon::Remove {
+        RED()
+    } else {
+        ui.visuals().text_color()
+    };
+    let stroke = egui::Stroke::new(1.4_f32, color);
+    let p = |x: f32, y: f32| c + egui::vec2(x * unit, y * unit);
+    let line = |a: (f32, f32), b: (f32, f32)| {
+        ui.painter()
+            .line_segment([p(a.0, a.1), p(b.0, b.1)], stroke);
+    };
+    let rect = |a: (f32, f32), b: (f32, f32)| {
+        ui.painter().rect_stroke(
+            egui::Rect::from_two_pos(p(a.0, a.1), p(b.0, b.1)),
+            1.,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+    };
+    match icon {
+        BaseIcon::Rename => {
+            // Short text cursor with caps.
+            line((0., -0.55), (0., 0.55));
+            line((-0.3, -0.55), (0.3, -0.55));
+            line((-0.3, 0.55), (0.3, 0.55));
+        }
+        BaseIcon::Save => {
+            // Floppy disk.
+            rect((-0.75, -0.8), (0.75, 0.8));
+            rect((-0.4, -0.8), (0.35, -0.25));
+            rect((-0.45, 0.15), (0.45, 0.8));
+        }
+        BaseIcon::Share => {
+            for (x, y) in [(-0.6, 0.), (0.6, -0.65), (0.6, 0.65)] {
+                ui.painter().circle_stroke(p(x, y), unit * 0.28, stroke);
+            }
+            line((-0.35, -0.15), (0.35, -0.5));
+            line((-0.35, 0.15), (0.35, 0.5));
+        }
+        BaseIcon::Export3d => {
+            // Cube.
+            let top = (0., -0.85);
+            let upper_left = (-0.75, -0.42);
+            let upper_right = (0.75, -0.42);
+            let lower_left = (-0.75, 0.42);
+            let lower_right = (0.75, 0.42);
+            let bottom = (0., 0.85);
+            for (a, b) in [
+                (top, upper_left),
+                (top, upper_right),
+                (upper_left, lower_left),
+                (upper_right, lower_right),
+                (lower_left, bottom),
+                (lower_right, bottom),
+                (upper_left, (0., 0.)),
+                (upper_right, (0., 0.)),
+                ((0., 0.), bottom),
+            ] {
+                line(a, b);
+            }
+        }
+        BaseIcon::Remove => {
+            line((-0.7, -0.45), (0.7, -0.45));
+            line((-0.25, -0.75), (0.25, -0.75));
+            line((-0.55, -0.2), (-0.42, 0.75));
+            line((-0.42, 0.75), (0.42, 0.75));
+            line((0.42, 0.75), (0.55, -0.2));
+            line((-0.18, -0.05), (-0.14, 0.5));
+            line((0.18, -0.05), (0.14, 0.5));
+        }
+    }
+    response.hover_text_once(tooltip)
+}
 pub fn button_group<R>(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui) -> R) -> R {
     ui.horizontal_wrapped(|ui| {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);

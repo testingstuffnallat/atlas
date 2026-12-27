@@ -11,19 +11,6 @@ mod tracked;
 use crate::ui_polish::HoverTextOnce as _;
 use tracked::Tracked;
 
-/// Small Remove button sized from its measured text so it can never
-/// wrap ("Remo / ve") beside a truncating name label.
-fn remove_button(ui: &mut egui::Ui) -> bool {
-    // Single-item removal stays instant but red (danger_small_button),
-    // sized from measured text so it never wraps at large text sizes.
-    let width = crate::ui_polish::small_button_width(ui, "Remove");
-    ui.add_sized(
-        [width, crate::ui_polish::row_height(ui)],
-        crate::ui_polish::danger_small_button("Remove").wrap_mode(egui::TextWrapMode::Extend),
-    )
-    .clicked()
-}
-
 use crate::base_planner_rules::{self as rules, Attachment, Piece, Placement};
 use crate::crafting_model::{Catalog, Checklist, Node, Plan as MaterialPlan};
 use crate::map3d::planner::{Instance, View};
@@ -164,6 +151,8 @@ pub struct Planner {
     library: saves::Library,
     model_picker: Option<std::sync::mpsc::Receiver<Result<Option<String>, String>>>,
     pending_models: VecDeque<PreparedModel>,
+    share_picker: Option<std::sync::mpsc::Receiver<Result<Option<String>, String>>>,
+    pending_shares: VecDeque<(String, Plan)>,
     model_export: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     history: edit::History,
     derived: std::cell::RefCell<DerivedCache>,
@@ -228,6 +217,8 @@ impl Planner {
             library: saves::Library::new(state_dir.join("base-plans")),
             model_picker: None,
             pending_models: VecDeque::new(),
+            share_picker: None,
+            pending_shares: VecDeque::new(),
             model_export: None,
             history: edit::History::default(),
             derived: Default::default(),
@@ -940,7 +931,57 @@ impl Planner {
         self.pump_model_exports(ctx);
         Ok(())
     }
+    /// Share one base as an individual .atlasplan file through a
+    /// save dialogue. No upload: the file is written locally only.
+    fn begin_share(&mut self, ctx: &egui::Context, name: String, plan: Plan) {
+        self.pending_shares.push_back((name, plan));
+        self.pump_shares(ctx);
+    }
+    fn pump_shares(&mut self, ctx: &egui::Context) {
+        if self.share_picker.is_some() {
+            return;
+        }
+        let Some((name, _)) = self.pending_shares.front() else {
+            return;
+        };
+        self.share_picker = Some(crate::dialogs::spawn(
+            crate::dialogs::Kind::SavePlanNamed(name.clone()),
+            ctx.clone(),
+        ));
+    }
+    fn poll_shares(&mut self, ctx: &egui::Context) {
+        if let Some(result) = crate::worker::poll(&mut self.share_picker) {
+            match result.map_err(str::to_owned).and_then(|r| r) {
+                Ok(Some(path)) => {
+                    if let Some((name, plan)) = self.pending_shares.pop_front() {
+                        let mut shared = crate::companion_model::SharedPlan::empty(name.clone());
+                        shared.base = serde_json::to_value(&plan).ok();
+                        let message = shared
+                            .encode()
+                            .and_then(|bytes| {
+                                crate::persistence::write_bytes(Path::new(&path), &bytes)
+                            })
+                            .map(|()| format!("Shared {name} to {path}."))
+                            .unwrap_or_else(|error| error);
+                        self.message.set(message);
+                    }
+                }
+                Ok(None) => {
+                    self.pending_shares.pop_front();
+                }
+                Err(error) => {
+                    self.pending_shares.pop_front();
+                    self.message.set(error);
+                }
+            }
+            self.pump_shares(ctx);
+        }
+        if self.share_picker.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    }
     pub fn poll_model_export(&mut self, ctx: &egui::Context) -> Option<String> {
+        self.poll_shares(ctx);
         if let Some(result) = crate::worker::poll(&mut self.model_picker) {
             match result.map_err(str::to_owned).and_then(|r| r) {
                 Ok(Some(path)) => {
@@ -1111,11 +1152,7 @@ impl Planner {
             base_header.show_header(ui, |ui| {
                 ui.horizontal_top(|ui| {
                     let icon = crate::ui_polish::row_height(ui).max(28.);
-                    let reserved = icon
-                        + crate::ui_polish::small_button_width(ui, "Save")
-                        + crate::ui_polish::small_button_width(ui, "Export 3D")
-                        + crate::ui_polish::small_button_width(ui, "Remove")
-                        + ui.spacing().item_spacing.x * 4.0;
+                    let reserved = icon * 5.0 + ui.spacing().item_spacing.x * 5.0;
                     if crate::ui_polish::selectable_row_sized(
                         ui,
                         selected,
@@ -1134,62 +1171,34 @@ impl Planner {
                             members.first().copied(),
                         );
                     }
-                    let response = ui.add_sized([icon, icon], egui::Button::new(""));
-                    let center = response.rect.center();
-                    let stroke = egui::Stroke::new(1.4_f32, ui.visuals().text_color());
-                    let half = icon * 0.3;
-                    ui.painter().line_segment(
-                        [
-                            center + egui::vec2(0., -half),
-                            center + egui::vec2(0., half),
-                        ],
-                        stroke,
-                    );
-                    for y in [-half, half] {
-                        ui.painter().line_segment(
-                            [
-                                center + egui::vec2(-half / 2., y),
-                                center + egui::vec2(half / 2., y),
-                            ],
-                            stroke,
-                        );
-                    }
-                    if response.clicked() {
+                    use crate::ui_polish::BaseIcon;
+                    if crate::ui_polish::base_icon_button(ui, BaseIcon::Rename, "Rename Base")
+                        .clicked()
+                    {
                         self.renaming_base = Some((base_id, name.clone()));
                     }
-                    response.hover_text_once("Rename Base");
-                    if ui
-                        .add_sized(
-                            [
-                                crate::ui_polish::small_button_width(ui, "Save"),
-                                crate::ui_polish::row_height(ui),
-                            ],
-                            egui::Button::new("Save")
-                                .small()
-                                .wrap_mode(egui::TextWrapMode::Extend),
-                        )
-                        .clicked()
+                    if crate::ui_polish::base_icon_button(ui, BaseIcon::Save, "Save Base").clicked()
                     {
                         let snapshot = self.snapshot(Some(&members));
                         self.library.begin_save(name.clone(), snapshot);
                     }
-                    if ui
-                        .add_sized(
-                            [
-                                crate::ui_polish::small_button_width(ui, "Export 3D"),
-                                crate::ui_polish::row_height(ui),
-                            ],
-                            egui::Button::new("Export 3D")
-                                .small()
-                                .wrap_mode(egui::TextWrapMode::Extend),
-                        )
+                    if crate::ui_polish::base_icon_button(ui, BaseIcon::Share, "Share Base")
+                        .clicked()
+                    {
+                        let snapshot = self.snapshot(Some(&members));
+                        let ctx = ui.ctx().clone();
+                        self.begin_share(&ctx, name.clone(), snapshot);
+                    }
+                    if crate::ui_polish::base_icon_button(ui, BaseIcon::Export3d, "Export 3D")
                         .clicked()
                     {
                         let snapshot = self.snapshot(Some(&members));
                         let ctx = ui.ctx().clone();
                         self.begin_model_export(&ctx, name.clone(), &snapshot);
                     }
-                    if remove_button(ui) {
+                    if crate::ui_polish::base_icon_button(ui, BaseIcon::Remove, "Remove Base")
+                        .clicked()
+                    {
                         remove.extend(ids.clone());
                     }
                 });
@@ -1242,7 +1251,13 @@ impl Planner {
                                     Some(id),
                                 );
                             }
-                            if remove_button(ui) {
+                            if crate::ui_polish::base_icon_button(
+                                ui,
+                                crate::ui_polish::BaseIcon::Remove,
+                                "Remove Piece",
+                            )
+                            .clicked()
+                            {
                                 remove.extend(ids.clone());
                             }
                         });
@@ -1260,7 +1275,7 @@ impl Planner {
                                     &name,
                                     &name,
                                     (ui.available_width()
-                                        - crate::ui_polish::small_button_width(ui, "Remove")
+                                        - crate::ui_polish::base_icon_size(ui)
                                         - ui.spacing().item_spacing.x)
                                         .max(0.),
                                     None,
@@ -1275,7 +1290,13 @@ impl Planner {
                                         Some(id),
                                     );
                                 }
-                                if remove_button(ui) {
+                                if crate::ui_polish::base_icon_button(
+                                    ui,
+                                    crate::ui_polish::BaseIcon::Remove,
+                                    "Remove Piece",
+                                )
+                                .clicked()
+                                {
                                     remove.insert(child);
                                 }
                             });
@@ -1589,11 +1610,17 @@ impl Planner {
                             crate::identifiers::tech_label(&attachment.tech, &attachment.tech)
                         });
                     let width = (ui.available_width()
-                        - crate::ui_polish::small_button_width(ui, "Remove")
+                        - crate::ui_polish::base_icon_size(ui)
                         - ui.spacing().item_spacing.x)
                         .max(0.);
                     crate::ui_polish::list_label(ui, width, egui::RichText::new(&name), &name);
-                    if remove_button(ui) {
+                    if crate::ui_polish::base_icon_button(
+                        ui,
+                        crate::ui_polish::BaseIcon::Remove,
+                        "Remove Piece",
+                    )
+                    .clicked()
+                    {
                         remove = Some(attachment.id);
                     }
                 });

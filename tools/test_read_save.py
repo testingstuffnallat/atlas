@@ -483,3 +483,31 @@ class CoverageHonestyTests(unittest.TestCase):
             self.assertTrue(
                 any("saved base" in w for w in value["coverage"]["warnings"])
             )
+
+    def test_save_labels_resolve_tech_and_entry_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            (data / "blueprint-rules.json").write_text(json.dumps({
+                "tech_ids": {"Fragment": 801, "Part": 7},
+                "names": {"Fragment": "Fragment", "Part": "Part"},
+                "blueprints": {"Part": [{"kind": "scan", "tech": "Fragment", "count": 3}]},
+            }))
+            (data / "encyclopedia.json").write_text(json.dumps({
+                "entries": [{"id": "Fish", "title": "Peeper"}]
+            }))
+            (data / "events.json").write_text(json.dumps({
+                "events": [{"id": "RadioA", "title": "Hello\nWorld"}]
+            }))
+            result = {
+                "known_tech": [7, 999],
+                "partial_scans": [{"tech": 801, "progress": 0, "unlocked": 0}],
+                "encyclopedia": ["Fish"],
+                "completed_goals": ["OnPlayRadioA"],
+            }
+            labels = reader.save_labels(data, result, {})
+            self.assertEqual(labels["tech_labels"]["801"]["tech"], "Fragment")
+            self.assertEqual(labels["tech_labels"]["801"]["required"], 3)
+            self.assertEqual(labels["tech_labels"]["801"]["target"], "Part")
+            self.assertNotIn("999", labels["tech_labels"])
+            self.assertEqual(labels["entry_labels"]["Fish"], "Peeper")
+            self.assertEqual(labels["entry_labels"]["OnPlayRadioA"], "Hello")
