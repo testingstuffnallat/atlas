@@ -4621,6 +4621,10 @@ class Importer:
             parts = [part for part in parts if part["key"] not in excluded]
         if skip_textures:
             parts = [part for part in parts if part["key"] != "terrain-colours"]
+        local = self.__dict__.setdefault("_local", threading.local())
+        exact = getattr(local, "setup_exact_ids", None)
+        if exact is not None:
+            parts = [part for part in parts if part["key"] in exact]
         return [
             part["key"] for part in parts if part["key"] != "fragment-models"
         ]
@@ -4792,6 +4796,12 @@ class Importer:
                 p for p in parts
                 if p["key"] not in ("terrain", "mesh3d", "terrain-colours")
             ]
+        exact_ids = getattr(local, "setup_exact_ids", None)
+        if exact_ids is not None:
+            # Advanced setup: publish exactly the visible selection.
+            # Coupled generation may produce sibling files in the
+            # build tree, but only selected parts are owned/published.
+            parts = [p for p in parts if p["key"] in exact_ids]
         manifest = sections.read(self.output, "manifest.json", {})
         assembly = hashlib.sha256(
             (self.game / "Managed/Assembly-CSharp.dll").read_bytes()
@@ -4996,6 +5006,7 @@ class Importer:
                         for entry in artifact_plan["generate"]
                     )
                     outcome = self.map_data(
+                        selected=exact_ids,
                         textures=(
                             palette_wanted
                             if artifact_spec is not None
@@ -6022,7 +6033,7 @@ class Importer:
                 raise real[0]
             raise ordered[0]
 
-    def _setup_nodes(self, extra, map_run, profiles=()):
+    def _setup_nodes(self, extra, map_run, profiles=(), map_needed=True):
         """Setup sections as a dependency DAG alongside the map.
 
         True-input audit (generation, before the serialised publish):
@@ -6054,8 +6065,11 @@ class Importer:
         of poisoning the consumer, matching how their tools already
         handle those inputs being absent.
         """
+        # Exact catalogue parts map to generation nodes; grouped
+        # nodes (encyclopedia/crafting/events/map) publish only the
+        # exact parts in `extra` via thread-local setup_exact_ids.
         events_key = None
-        if "events" in extra or {"event-entries", "audio"} <= extra:
+        if {"event-entries", "audio"} <= extra:
             events_key = "events"
         elif "event-entries" in extra:
             events_key = "event-entries"
@@ -6069,20 +6083,16 @@ class Importer:
             # Standalone Below Zero sections prepare event entries first;
             # keep that as an explicit node instead of a recursive call.
             events_key = "event-entries"
-        present = {"map"}
-        for key in (
-            "crafting",
-            "encyclopedia",
-            "aurora-models",
-            "base-models",
-            "object-models",
-            "planning",
-            "fragment-models",
-            "field-guide",
-            "base-planner",
-        ):
-            if key in extra:
-                present.add(key)
+        present = {"map"} if map_needed else set()
+        node_for = {
+            "recipes": "crafting",
+            "icons": "crafting",
+            "encyclopedia-entries": "encyclopedia",
+            "encyclopedia-images": "encyclopedia",
+            "encyclopedia-details": "encyclopedia",
+        }
+        for key in extra:
+            present.add(node_for.get(key, key))
         if events_key:
             present.add(events_key)
 
@@ -6114,14 +6124,22 @@ class Importer:
                     )
                 )
             )
-            return lambda wait: self._addon_in_isolation(
-                key,
-                wait_for=wait,
-                scheduled=True,
-                scheduled_supplies=supplies,
-            )
+            def run(wait, key=key, supplies=supplies):
+                local = self.__dict__.setdefault("_local", threading.local())
+                local.setup_exact_ids = set(extra)
+                try:
+                    return self._addon_in_isolation(
+                        key,
+                        wait_for=wait,
+                        scheduled=True,
+                        scheduled_supplies=supplies,
+                    )
+                finally:
+                    local.setup_exact_ids = None
 
-        nodes = [("map", [], {}, lambda wait: map_run())]
+            return run
+
+        nodes = [("map", [], {}, lambda wait: map_run())] if map_needed else []
         # Extra map profiles start once the core map publishes and
         # overlap the addon sections; see _profile_in_isolation for how
         # activation stays safe against concurrent publication.
@@ -6247,7 +6265,14 @@ class Importer:
             )
         for key in ("base-models", "object-models"):
             if key in present:
-                nodes.append((key, ["map"], {}, addon(key, supplied_by=("map",))))
+                nodes.append(
+                    (
+                        key,
+                        deps("map"),
+                        {},
+                        addon(key, supplied_by=deps("map")),
+                    )
+                )
         if "fragment-models" in present:
             # Schema/EntTech work is game-only and starts with the
             # map; the extractor joins on map/planning, then reads a
@@ -6299,37 +6324,10 @@ class Importer:
                 f"Mini2 map imports are not available for {self.profile.label}; "
                 "choose a Full Terrain map import."
             )
-        extra = set(filter(None, addons.split(",")))
-        if not self.profile.object_renders and extra & {
-            "aurora-models",
-            "base-models",
-            "object-models",
-        }:
-            raise ValueError(
-                f"Map Object Renders are not enabled for {self.profile.label}."
-            )
-        if "field-guide" in extra:
-            extra.update(("encyclopedia", "planning"))
-        if "audio" in extra:
-            extra.add("event-entries")
-        if extra - {
-            "encyclopedia",
-            "crafting",
-            "events",
-            "event-entries",
-            "audio",
-            "aurora-models",
-            "base-models",
-            "object-models",
-            "planning",
-            "fragment-models",
-            "field-guide",
-            "base-planner",
-        }:
-            raise ValueError("Unknown setup data section")
+        extra = self._exact_setup_sections(addons)
         # Audio needs native files outside a copied Data folder. Fail before costly
         # terrain/model extraction when audio was explicitly requested.
-        if extra & {"events", "audio"}:
+        if "audio" in extra:
             self.tool("extract_event_audio.py", "--game", self.game, "--check-library")
             self._audio_library_checked = True
         # One union SchemaProbe pass for every selected section. Without it
@@ -6344,8 +6342,15 @@ class Importer:
         if "field-guide" in extra:
             schema_types.append(FIELD_GUIDE_TYPES)
         self.schema(
-            events=bool(extra & {"events", "event-entries", "audio"}),
-            reference="encyclopedia" in extra,
+            events=bool(extra & {"event-entries", "audio"}),
+            reference=bool(
+                extra
+                & {
+                    "encyclopedia-entries",
+                    "encyclopedia-images",
+                    "encyclopedia-details",
+                }
+            ),
             types=",".join(schema_types) or None,
         )
         self._size_context = {
@@ -6481,6 +6486,42 @@ class Importer:
             output=str(self.output),
         )
 
+    # Legacy grouped setup keys expand to exact catalogue parts;
+    # advanced setup sends exact keys and nothing is added beyond
+    # the visible selection.
+    _SETUP_SECTION_ALIASES = {
+        "encyclopedia": (
+            "encyclopedia-entries",
+            "encyclopedia-images",
+            "encyclopedia-details",
+        ),
+        "crafting": ("recipes", "icons"),
+        "events": ("event-entries", "audio"),
+    }
+
+    def _exact_setup_sections(self, addons):
+        extra = set()
+        for key in filter(None, (addons or "").split(",")):
+            extra.update(self._SETUP_SECTION_ALIASES.get(key, (key,)))
+        catalogue = {
+            part["key"]: part
+            for part in sections.CATALOG
+            if self.profile.id in part.get("games", ["subnautica", "below-zero"])
+            and part["key"] not in ("terrain", "mesh3d", "terrain-colours")
+        }
+        unknown = extra - set(catalogue)
+        if unknown:
+            raise ValueError(
+                "Unknown setup data section: " + ", ".join(sorted(unknown))
+            )
+        if not self.profile.object_renders and extra & {
+            "aurora-models", "base-models", "object-models",
+        }:
+            raise ValueError(
+                f"Map Object Renders are not enabled for {self.profile.label}."
+            )
+        return extra
+
     def execute_setup_artifacts(self, spec, addons=""):
         """Full setup with modular map artifacts beside core sections.
 
@@ -6498,24 +6539,8 @@ class Importer:
         scanner = bool(self.profile.scanner_terrain)
         map_artifacts.migrate(self.output)
         planned = map_artifacts.plan(self.output, spec, scanner=scanner, allow_empty=True)
-        extra = set(filter(None, (addons or "").split(",")))
-        if not self.profile.object_renders and extra & {
-            "aurora-models", "base-models", "object-models",
-        }:
-            raise ValueError(
-                f"Map Object Renders are not enabled for {self.profile.label}."
-            )
-        if "field-guide" in extra:
-            extra.update(("encyclopedia", "planning"))
+        extra = self._exact_setup_sections(addons)
         if "audio" in extra:
-            extra.add("event-entries")
-        if extra - {
-            "encyclopedia", "crafting", "events", "event-entries",
-            "audio", "aurora-models", "base-models", "object-models",
-            "planning", "fragment-models", "field-guide", "base-planner",
-        }:
-            raise ValueError("Unknown setup data section")
-        if extra & {"events", "audio"}:
             self.tool(
                 "extract_event_audio.py", "--game", self.game,
                 "--check-library",
@@ -6527,8 +6552,15 @@ class Importer:
         if "field-guide" in extra:
             schema_types.append(FIELD_GUIDE_TYPES)
         self.schema(
-            events=bool(extra & {"events", "event-entries", "audio"}),
-            reference="encyclopedia" in extra,
+            events=bool(extra & {"event-entries", "audio"}),
+            reference=bool(
+                extra
+                & {
+                    "encyclopedia-entries",
+                    "encyclopedia-images",
+                    "encyclopedia-details",
+                }
+            ),
             types=",".join(schema_types) or None,
         )
         selected_ids = [
@@ -6571,15 +6603,28 @@ class Importer:
             local.artifact_spec = spec
             local.artifact_plan = planned
             local.artifact_failed = []
+            local.setup_exact_ids = set(extra)
             try:
                 self.execute_addon("map", skip_textures=True)
             finally:
                 local.artifact_spec = None
                 local.artifact_plan = None
+                local.setup_exact_ids = None
 
+        map_needed = bool(spec["artifacts"]) or bool(
+            extra
+            & {
+                "world", "item-data", "sites", "world_features",
+                "lifepod", "aurora", "sea-treader", "vehicle-bay",
+            }
+        )
         setup_error = None
         try:
-            self._parallel_dag(self._setup_nodes(extra, map_run, profiles=[]))
+            self._parallel_dag(
+                self._setup_nodes(
+                    extra, map_run, profiles=[], map_needed=map_needed
+                )
+            )
         except BaseException as error:  # noqa: BLE001 - re-raised below
             setup_error = error
         finally:
@@ -6888,7 +6933,7 @@ class Importer:
             counts=counts,
         )
 
-    def map_data(self, textures=False, sample=False, artifact_spec=None):
+    def map_data(self, textures=False, sample=False, artifact_spec=None, selected=None):
         """Build the map with terrain overlapped against independent work.
 
         Serial head (_world_decode) produces everything terrain needs:
@@ -6969,12 +7014,15 @@ class Importer:
 
         def extras():
             # Each extra owns disjoint files; isolate them from each
-            # other as well as from terrain/catalog.
+            # other as well as from terrain/catalog. Exact setup
+            # generates only selected extras.
             for part_ids, run in (
                 (("lifepod",), self.spawn_area),
                 (("aurora",), self.aurora),
                 (("sea-treader", "vehicle-bay"), self.routes),
             ):
+                if selected is not None and not set(part_ids) & selected:
+                    continue
                 try:
                     run()
                 except BaseException as error:  # noqa: BLE001 - recorded
@@ -7044,11 +7092,15 @@ class Importer:
                     return
                 sampled.append(True)
 
-        branches = [
-            ("map-terrain", terrain),
-            ("map-world", catalog),
-        ]
-        if self.profile.map_extras:
+        branches = [("map-terrain", terrain)]
+        if selected is None or selected & {
+            "world", "sites", "item-data", "world_features",
+        }:
+            branches.append(("map-world", catalog))
+        if self.profile.map_extras and (
+            selected is None
+            or selected & {"lifepod", "aurora", "sea-treader", "vehicle-bay"}
+        ):
             branches.append(("map-extras", extras))
         if textures:
             branches.append(("map-materials", materials))

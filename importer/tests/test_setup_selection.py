@@ -679,7 +679,17 @@ class ColdSetupPrerequisites(unittest.TestCase):
                 lambda key, **kwargs: captured.update({key: kwargs})
             )
             nodes = worker._setup_nodes(
-                {"encyclopedia", "crafting", "events", "planning", "field-guide"},
+                {
+                    "encyclopedia-entries",
+                    "encyclopedia-images",
+                    "encyclopedia-details",
+                    "recipes",
+                    "icons",
+                    "event-entries",
+                    "audio",
+                    "planning",
+                    "field-guide",
+                },
                 lambda: None,
             )
             field_guide = next(node for node in nodes if node[0] == "field-guide")
@@ -687,6 +697,30 @@ class ColdSetupPrerequisites(unittest.TestCase):
             supplies = captured["field-guide"]["scheduled_supplies"]
             self.assertIn("encyclopedia-prefab-data.json", supplies)
             self.assertIn("planning.json", supplies)
+
+    def test_exact_setup_sections_expand_only_legacy_aliases(self):
+        with tempfile.TemporaryDirectory() as temp:
+            worker, _calls = self.worker(Path(temp))
+            self.assertEqual(
+                worker._exact_setup_sections("encyclopedia,recipes,world"),
+                {
+                    "encyclopedia-entries",
+                    "encyclopedia-images",
+                    "encyclopedia-details",
+                    "recipes",
+                    "world",
+                },
+            )
+            self.assertEqual(
+                worker._exact_setup_sections("field-guide"),
+                {"field-guide"},
+            )
+            with self.assertRaises(ValueError):
+                worker._exact_setup_sections("terrain")
+            nodes = worker._setup_nodes(
+                {"recipes"}, lambda: None, map_needed=False
+            )
+            self.assertEqual([node[0] for node in nodes], ["crafting"])
 
     def test_setup_nodes_fragment_models_join_map_and_planning(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -740,7 +774,7 @@ class PartialPublishTests(unittest.TestCase):
     def test_map_terrain_failure_publishes_world_catalog(self):
         with tempfile.TemporaryDirectory() as temp:
             worker, published = self.worker(Path(temp))
-            def map_data(textures=False, sample=False):
+            def map_data(textures=False, sample=False, **kwargs):
                 for name in (
                     "metadata.json", "objects.bin", "slots.bin", "biomes.bin",
                     "cave-batches.json", "catalog.json", "tech-info.json",

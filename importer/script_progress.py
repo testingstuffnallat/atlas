@@ -151,19 +151,32 @@ def plan(args, profile):
             result += terrain(option["source"]) + (
                 ["extract_terrain_colours.py"] if option["id"] in textured else []
             )
-        extra = set(args.setup_sections.split(","))
-        if "field-guide" in extra:
-            extra.update(("encyclopedia", "planning"))
+        extra = set(filter(None, args.setup_sections.split(",")))
+        aliases = {
+            "encyclopedia": {
+                "encyclopedia-entries",
+                "encyclopedia-images",
+                "encyclopedia-details",
+            },
+            "crafting": {"recipes", "icons"},
+            "events": {"event-entries", "audio"},
+        }
+        for alias, parts in aliases.items():
+            if alias in extra:
+                extra.discard(alias)
+                extra.update(parts)
         for key in (
-            "encyclopedia",
-            "crafting",
             "aurora-models",
             "base-models",
             "object-models",
         ):
             if key in extra:
                 result += addon(key)
-        if "events" in extra or {"event-entries", "audio"} <= extra:
+        if extra & aliases["encyclopedia"]:
+            result += addon("encyclopedia")
+        if extra & aliases["crafting"]:
+            result += addon("crafting")
+        if {"event-entries", "audio"} <= extra:
             result += addon("events")
         elif "event-entries" in extra:
             result += addon("event-entries")
