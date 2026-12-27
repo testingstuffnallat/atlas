@@ -470,6 +470,10 @@ pub struct Setup {
     )>,
     legacy_reimport: bool,
     basic_preset: BasicPreset,
+    /// Preset actually attempted in this Setup, so a failure badge
+    /// belongs to that preset only, not every preset sharing the
+    /// same Map Objects and Map Overlays sections.
+    basic_attempted_preset: Option<BasicPreset>,
     /// Crafting, Base Planning, Tools, Encyclopedia, Events.
     basic_cards: [bool; 5],
     basic_show_log: bool,
@@ -605,6 +609,55 @@ pub fn dataset_readiness(data: &Path, game: crate::game_profile::Game) -> Datase
     }
 }
 
+/// Existing game folder for Setup prefill. Saved and recorded paths
+/// win; otherwise only a validated installation in a standard
+/// location is offered, never a guessed empty or wrong-game path.
+fn existing_game_folder(profile: crate::game_profile::Game) -> String {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut push_saved = |path: PathBuf| {
+        if let Some(saved) = crate::persistence::load_state::<Option<String>>(&path, None)
+            .filter(|saved| !saved.trim().is_empty())
+        {
+            candidates.push(PathBuf::from(saved));
+        }
+    };
+    push_saved(profile.state_at(&app_dir()).join("import-path.json"));
+    if let Some(parent) = crate::storage::data_dir_for(profile).parent() {
+        push_saved(profile.state_at(parent).join("import-path.json"));
+    }
+    if let Some(source) = std::fs::read(crate::storage::data_dir_for(profile).join("manifest.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|value| {
+            value
+                .get("source_game")
+                .and_then(|path| path.as_str())
+                .map(PathBuf::from)
+        })
+    {
+        candidates.push(source);
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let install = match profile {
+            crate::game_profile::Game::Subnautica => "Subnautica",
+            crate::game_profile::Game::BelowZero => "SubnauticaZero",
+        };
+        candidates.push(home.join("Desktop").join(install));
+        candidates.push(
+            home.join("Library/Application Support/Steam/steamapps/common")
+                .join(install),
+        );
+        if let Some(relative) = profile.capabilities().mac_steam_app {
+            candidates.push(home.join(relative));
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|candidate| normalize_game_for(profile, candidate).is_ok())
+        .map(|candidate| candidate.display().to_string())
+        .unwrap_or_default()
+}
+
 impl Setup {
     /// First-import setup for the active game: the full setup
     /// screen form, as opposed to the Import Data tab, which only
@@ -619,38 +672,7 @@ impl Setup {
         let selection = saved_selection(profile);
         let mut setup = Self {
             profile,
-            game: crate::persistence::load_state::<Option<String>>(
-                &profile.state_at(&app_dir()).join("import-path.json"),
-                None,
-            )
-            .or_else(|| {
-                std::fs::read(crate::storage::data_dir_for(profile).join("manifest.json"))
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                    .and_then(|value| {
-                        value
-                            .get("source_game")
-                            .and_then(|p| p.as_str())
-                            .map(str::to_owned)
-                    })
-            })
-            .unwrap_or_else(|| {
-                if cfg!(target_os = "macos") {
-                    profile
-                        .capabilities()
-                        .mac_steam_app
-                        .and_then(|relative| {
-                            std::env::var_os("HOME")
-                                .map(PathBuf::from)
-                                .map(|home| home.join(relative))
-                        })
-                        .filter(|p| p.is_dir())
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_default()
-                } else {
-                    String::new()
-                }
-            }),
+            game: existing_game_folder(profile),
             mode: ImportMode::Full,
             python: python_default(&resources()),
             assetstudio: String::new(),
@@ -695,6 +717,7 @@ impl Setup {
             basic_snapshot: None,
             legacy_reimport: false,
             basic_preset: BasicPreset::Standard,
+            basic_attempted_preset: None,
             basic_cards: [true; 5],
             basic_show_log: false,
             data_folder: app_dir().display().to_string(),
@@ -1722,6 +1745,12 @@ impl Setup {
                     self.picking = false;
                     if let Some(path) = path {
                         self.game = path;
+                        if normalize_game_for(self.profile, Path::new(&self.game)).is_ok() {
+                            crate::persistence::save(
+                                &self.state_dir().join("import-path.json"),
+                                &self.game,
+                            );
+                        }
                     }
                 }
                 Message::DataFolder(path) => {
@@ -1866,6 +1895,30 @@ impl Setup {
     }
     pub fn has_activity(&self) -> bool {
         self.running || !self.logs.is_empty() || self.error.is_some() || self.ready
+    }
+    /// Open this job's progress and log details. Basic Setup shows
+    /// the log view; other modes show the progress view instead of
+    /// the options form.
+    pub fn show_details(&mut self) {
+        if self.basic_available && matches!(self.mode, ImportMode::Full) {
+            self.basic_view = true;
+            self.basic_show_log = true;
+        } else {
+            self.show_options = false;
+        }
+    }
+    /// Dismiss a finished job's status-bar entry without navigating
+    /// away from the current screen. The log file remains on disk.
+    pub fn dismiss_finished(&mut self) {
+        if self.running {
+            return;
+        }
+        self.logs.clear();
+        self.log_lines_total = 0;
+        self.error = None;
+        self.ready = false;
+        self.scripts = None;
+        self.basic_show_log = false;
     }
     fn job_title(&self) -> String {
         match &self.mode {
@@ -2321,9 +2374,9 @@ impl Setup {
             });
             return;
         }
-        // Options form: sticky header and footer around a dashboard
-        // that scrolls only when the window or text size leaves too
-        // little room. A map-import deletion asks once, in the
+        // Options form: sticky header and footer around one
+        // full-width column of cards that scrolls vertically. A
+        // map-import deletion asks once, in the
         // confirmation dialog on entry; cancelling goes Back.
         let explicit_ready = self.mesh_depth_explicit()
             && self
@@ -2332,17 +2385,22 @@ impl Setup {
         egui::TopBottomPanel::top("setup-header").show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = crate::ui_polish::SPACE_XS;
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Back").clicked() {
-                    if self.basic_available && matches!(self.mode, ImportMode::Full) {
-                        // Back keeps Advanced edits: compare with
-                        // the Basic snapshot instead of reapplying
-                        // the preset over them.
+                let basic_setup = self.basic_available && matches!(self.mode, ImportMode::Full);
+                if ui
+                    .button(if basic_setup { "Basic Setup" } else { "Back" })
+                    .clicked()
+                {
+                    if basic_setup {
+                        // Basic Setup keeps Advanced edits: compare
+                        // with the Basic snapshot instead of
+                        // reapplying the preset over them.
                         if let Some((sections, selection)) = &self.basic_snapshot
                             && (sections != &self.setup_sections || selection != &self.selection)
                         {
                             self.advanced_edited = true;
                         }
                         self.basic_view = true;
+                        self.basic_show_log = false;
                     } else {
                         self.back_requested = true;
                     }
@@ -2428,23 +2486,15 @@ impl Setup {
                     &self.mode,
                     ImportMode::Profile(request) if request.action == "delete"
                 );
-                // Prominent centred Import, Reimport, Generate or
-                // Delete button above the bottom toolbar, with the
-                // centred total time and size beneath it.
+                // Plain Advanced footer: action and total on the
+                // left, in the pre-rework toolbar style. The centred
+                // prominent button belongs to Basic Setup only.
                 let mut start_clicked = false;
-                ui.vertical_centered(|ui| {
-                    let button = egui::Button::new(egui::RichText::new(action).strong())
-                        .min_size(egui::vec2(
-                            280.0_f32.min(ui.available_width().max(24.0)),
-                            crate::ui_polish::row_height(ui) * 1.3,
-                        ));
+                ui.horizontal_wrapped(|ui| {
                     let start = if deleting {
-                        ui.add(crate::ui_polish::danger_button(action).min_size(egui::vec2(
-                            280.0_f32.min(ui.available_width().max(24.0)),
-                            crate::ui_polish::row_height(ui) * 1.3,
-                        )))
+                        ui.add(crate::ui_polish::danger_button(action))
                     } else {
-                        ui.add(button)
+                        ui.button(action)
                     };
                     start_clicked = start.clicked();
                     if !deleting {
@@ -2898,8 +2948,28 @@ impl Setup {
                         .inner_margin(crate::ui_polish::SPACE_SM)
                         .corner_radius(crate::ui_polish::CARD_RADIUS)
                         .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.colored_label(crate::ui_polish::RED(), error);
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_top(|ui| {
+                                let button_width = crate::ui_polish::button_width(ui, "Go to Log");
+                                let label_width = (ui.available_width()
+                                    - button_width
+                                    - ui.spacing().item_spacing.x)
+                                    .max(24.0);
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(label_width, 0.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.set_width(label_width);
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(error)
+                                                    .color(crate::ui_polish::RED()),
+                                            )
+                                            .wrap()
+                                            .halign(egui::Align::Min),
+                                        );
+                                    },
+                                );
                                 if ui.button("Go to Log").clicked() {
                                     self.basic_show_log = true;
                                 }
@@ -2931,8 +3001,10 @@ impl Setup {
                     };
                     ui.weak(estimate);
                 });
-                if !self.logs.is_empty() {
+                if !self.logs.is_empty() || self.error.is_some() {
+                    ui.separator();
                     ui.horizontal(|ui| {
+                        ui.weak("Import Log");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.add_space(crate::game_profile::switcher_width());
                             if ui.button("Show Log").clicked() {
@@ -2949,14 +3021,8 @@ impl Setup {
         egui::CentralPanel::default().show(ctx, |ui| {
             crate::ui_polish::dashboard_scroll(ui, "basic-setup-scroll", |ui| {
                 ui.spacing_mut().item_spacing.y = crate::ui_polish::SPACE_SM;
-                // Advanced Setup top-right; Back exits Basic.
+                // Advanced Setup top-right. Basic Setup has no Back.
                 ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(!running, egui::Button::new("Back"))
-                        .clicked()
-                    {
-                        self.back_requested = true;
-                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add_enabled(!running, egui::Button::new("Advanced Setup"))
@@ -3063,9 +3129,15 @@ impl Setup {
                     "¼ m / pixel",
                 ),
             ];
+            let attempted = self.basic_attempted_preset.unwrap_or(self.basic_preset);
             let imported: Vec<Option<crate::data_manager::SectionStatus>> = presets
                 .iter()
-                .map(|(preset, ..)| self.basic_preset_state(*preset))
+                .map(|(preset, ..)| {
+                    self.basic_preset_state(*preset).filter(|state| {
+                        *preset == attempted
+                            || *state != crate::data_manager::SectionStatus::FailedImport
+                    })
+                })
                 .collect();
             let columns = if ui.available_width() >= 760.0 { 3 } else { 1 };
             let mut chosen = None;
@@ -3088,7 +3160,7 @@ impl Setup {
                         .corner_radius(crate::ui_polish::CARD_RADIUS)
                         .show(col, |ui| {
                             ui.set_width(ui.available_width());
-                            Self::basic_placeholder(ui, 72.0);
+                            Self::basic_placeholder(ui, 48.0);
                             ui.horizontal_wrapped(|ui| {
                                 let _ = ui.radio(selected, *label);
                                 if let Some(state) = imported[index] {
@@ -3135,8 +3207,14 @@ impl Setup {
                 ("Encyclopedia", "Entries and reference data"),
                 ("Events", "Triggers and event data"),
             ];
-            let imported: Vec<Option<crate::data_manager::SectionStatus>> =
-                (0..5).map(|index| self.basic_card_state(index)).collect();
+            let imported: Vec<Option<crate::data_manager::SectionStatus>> = (0..5)
+                .map(|index| {
+                    self.basic_card_state(index).filter(|state| {
+                        self.basic_cards[index]
+                            || *state != crate::data_manager::SectionStatus::FailedImport
+                    })
+                })
+                .collect();
             let columns = if ui.available_width() >= 1100.0 {
                 5
             } else if ui.available_width() >= 640.0 {
@@ -3168,7 +3246,7 @@ impl Setup {
                             .corner_radius(crate::ui_polish::CARD_RADIUS)
                             .show(col, |ui| {
                                 ui.set_width(ui.available_width());
-                                Self::basic_placeholder(ui, 56.0);
+                                Self::basic_placeholder(ui, 40.0);
                                 ui.horizontal_wrapped(|ui| {
                                     let mut checked = selected;
                                     ui.checkbox(&mut checked, label);
@@ -3211,6 +3289,7 @@ impl Setup {
     /// and Atlas restarts into Basic with the same choices,
     /// because every cache resolves under the root per process.
     fn basic_start(&mut self, ctx: &egui::Context) {
+        self.basic_attempted_preset = Some(self.basic_preset);
         if !self.advanced_edited {
             self.apply_basic_selection();
         }
@@ -3239,11 +3318,9 @@ impl Setup {
         self.start(ctx);
     }
 
-    /// Advanced Setup dashboard, one screen: Map expanded across
-    /// the top; below it Crafting, Base Planning and Tools on the
-    /// left, Encyclopedia, Events and Unfinished on the right.
-    /// Narrow widths stack and the dashboard scrolls. No
-    /// horizontal scrollbar and no explainer text.
+    /// Advanced Setup: one full-width column of cards in reading
+    /// order. The page scrolls vertically; columns size from their
+    /// contents so ordinary desktop rows do not wrap.
     fn full_dashboard(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
         let artifact_statuses = self.statuses();
         let statuses = crate::data_manager::section_statuses_cached(
@@ -3251,70 +3328,33 @@ impl Setup {
             &crate::storage::data_dir_for(self.profile),
         );
         self.map_group(ui, &statuses, &artifact_statuses);
-        let available = ui.available_width();
-        let gap = crate::ui_polish::SPACE_MD;
-        let two_columns = available >= 1100.0;
-        let column_width = if two_columns {
-            (available - gap) / 2.0
-        } else {
-            available
-        };
-        let left = |setup: &mut Self, ui: &mut egui::Ui| {
-            setup.crafting_group(ui, &statuses);
-            setup.base_group(ui, &statuses);
-            setup.section_group(
-                ui,
-                "tools",
-                "Tools",
-                &crate::data_manager::TOOLS_KEYS,
-                true,
-                &statuses,
-            );
-        };
-        let right = |setup: &mut Self, ui: &mut egui::Ui| {
-            setup.section_group(
-                ui,
-                "encyclopedia",
-                "Encyclopedia",
-                &crate::data_manager::ENCYCLOPEDIA_KEYS,
-                true,
-                &statuses,
-            );
-            setup.section_group(
-                ui,
-                "events",
-                "Events",
-                &crate::data_manager::EVENTS_KEYS,
-                true,
-                &statuses,
-            );
-            setup.unfinished_group(ui, &statuses, &artifact_statuses);
-        };
-        if two_columns {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                ui.allocate_ui_with_layout(
-                    egui::vec2(column_width, 0.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.set_width(column_width);
-                        left(self, ui);
-                    },
-                );
-                ui.add_space(gap);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(column_width, 0.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.set_width(column_width);
-                        right(self, ui);
-                    },
-                );
-            });
-        } else {
-            left(self, ui);
-            right(self, ui);
-        }
+        self.crafting_group(ui, &statuses);
+        self.base_group(ui, &statuses);
+        self.section_group(
+            ui,
+            "tools",
+            "Tools",
+            &crate::data_manager::TOOLS_KEYS,
+            true,
+            &statuses,
+        );
+        self.section_group(
+            ui,
+            "encyclopedia",
+            "Encyclopedia",
+            &crate::data_manager::ENCYCLOPEDIA_KEYS,
+            true,
+            &statuses,
+        );
+        self.section_group(
+            ui,
+            "events",
+            "Events",
+            &crate::data_manager::EVENTS_KEYS,
+            true,
+            &statuses,
+        );
+        self.unfinished_group(ui, &statuses, &artifact_statuses);
     }
 
     /// Map card: Objects, Overlays and Textures rows above the

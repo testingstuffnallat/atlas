@@ -529,16 +529,34 @@ impl RowInfo {
 /// readable widths and compress proportionally at narrow widths
 /// instead of introducing a horizontal scrollbar. `trailing` is
 /// the width reserved after Size (Import Data action buttons).
-pub fn row_widths(available: f32, trailing: f32) -> (f32, f32, f32, f32) {
+pub fn row_widths(
+    ui: &egui::Ui,
+    info: &RowInfo,
+    available: f32,
+    trailing: f32,
+) -> (f32, f32, f32, f32) {
     let gap = crate::ui_polish::SPACE_SM;
     let fixed = trailing + gap * if trailing > 0.0 { 4.0 } else { 3.0 };
     let room = (available - fixed).max(0.0);
-    let mut status = 104.0_f32;
-    let mut time = 92.0_f32;
-    let mut size = 104.0_f32;
-    let label_min = 72.0;
+    // Size each value column from its actual text (and heading), so
+    // ordinary desktop rows never wrap "Not Imported" or an estimate.
+    // The label takes all remaining width. Only a genuinely narrow
+    // window compresses the value columns, and then proportionally.
+    // Canonical longest values keep every header and row aligned;
+    // a longer actual value still widens its own column.
+    let content = |values: &[&str]| {
+        values
+            .iter()
+            .map(|value| crate::ui_polish::text_width(ui, value))
+            .fold(0.0_f32, f32::max)
+            + crate::ui_polish::SPACE_XS
+    };
+    let mut status = content(&["Status", "Failed Import", &info.status]);
+    let mut time = content(&["Time", "~10-20min, Some Unknown", &info.time]);
+    let mut size = content(&["Size", "~831MB-1.5GB", &info.size]);
+    let label_min = 160.0_f32.min(room * 0.35);
     if room < label_min + status + time + size {
-        let scale = ((room - label_min) / (status + time + size)).clamp(0.45, 1.0);
+        let scale = ((room - label_min) / (status + time + size)).clamp(0.35, 1.0);
         status *= scale;
         time *= scale;
         size *= scale;
@@ -559,7 +577,8 @@ pub fn columns_row(
     trailing_content: impl FnOnce(&mut egui::Ui),
 ) {
     let available = ui.available_width().max(0.0);
-    let (label_width, status_width, time_width, size_width) = row_widths(available, trailing);
+    let (label_width, status_width, time_width, size_width) =
+        row_widths(ui, info, available, trailing);
     let gap = crate::ui_polish::SPACE_SM;
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
@@ -1281,17 +1300,7 @@ impl Manager {
                 if let Some(a) = map_action {
                     action = Some(a);
                 }
-                // Below Map: Crafting, Base Planning and Tools on
-                // the left; Encyclopedia, Events and Unfinished on
-                // the right. Narrow widths stack.
-                let available = ui.available_width();
-                let gap = crate::ui_polish::SPACE_MD;
-                let two_columns = available >= 1100.0;
-                let column_width = if two_columns {
-                    (available - gap) / 2.0
-                } else {
-                    available
-                };
+                // One full-width column of cards, in reading order.
                 let left = |manager: &mut Self, ui: &mut egui::Ui| {
                     let mut action = None;
                     // Crafting and Base Planning components are
@@ -1478,38 +1487,11 @@ impl Manager {
                     }
                     action
                 };
-                if two_columns {
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(column_width, 0.0),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                ui.set_width(column_width);
-                                if let Some(a) = left(self, ui) {
-                                    action = Some(a);
-                                }
-                            },
-                        );
-                        ui.add_space(gap);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(column_width, 0.0),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                ui.set_width(column_width);
-                                if let Some(a) = right(self, ui) {
-                                    action = Some(a);
-                                }
-                            },
-                        );
-                    });
-                } else {
-                    if let Some(a) = left(self, ui) {
-                        action = Some(a);
-                    }
-                    if let Some(a) = right(self, ui) {
-                        action = Some(a);
-                    }
+                if let Some(a) = left(self, ui) {
+                    action = Some(a);
+                }
+                if let Some(a) = right(self, ui) {
+                    action = Some(a);
                 }
             });
         });

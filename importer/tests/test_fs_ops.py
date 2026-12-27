@@ -57,6 +57,36 @@ class CleanupTests(unittest.TestCase):
                 (build / "work/model-cache/bundles/batch/complete.json").is_file()
             )
 
+    def test_cleanup_tolerates_missing_build_path(self):
+        with tempfile.TemporaryDirectory() as t:
+            scratch = Path(t) / "import-work"
+            (scratch / "build/work/asset-export-cache").mkdir(parents=True)
+            sections.cleanup_import_work(scratch, None)
+            sections.cleanup_import_work(None, None)
+
+    def test_context_close_never_masks_import_result(self):
+        from lib.context import ImportContext
+
+        with tempfile.TemporaryDirectory() as t:
+            context = ImportContext({
+                "game_id": "subnautica",
+                "output": str(Path(t) / "data"),
+                "scratch": str(Path(t) / "scratch"),
+            })
+            context.succeeded = True
+
+            class BrokenImporter:
+                def stop_monitor(self):
+                    raise RuntimeError("monitor boom")
+
+                def close(self):
+                    raise RuntimeError("close boom")
+
+            context._importer = BrokenImporter()
+            context.close()
+            self.assertIsNone(context._importer)
+
+
 class SameFileTests(unittest.TestCase):
     def test_copy_file_skips_hardlinked_metadata(self):
         import os

@@ -473,10 +473,18 @@ pub fn artifacts_info(
 /// column proportionally instead of stacking whole columns, so a
 /// detail remains one structural row across Grid, Mesh and
 /// Mapping at every width, with no horizontal scrollbar.
+fn sources_label_width(ui: &egui::Ui) -> f32 {
+    ["Source", "Mini2 Scanner", "Full Terrain"]
+        .iter()
+        .map(|label| crate::ui_polish::text_width(ui, label))
+        .fold(0.0_f32, f32::max)
+        + crate::ui_polish::SPACE_SM
+}
+
 fn table_widths(ui: &egui::Ui, columns: &[MapColumn]) -> Vec<f32> {
     let available = ui.available_width().max(0.0);
     let spacing = ui.spacing().item_spacing.x * columns.len() as f32;
-    let source_width = (available * 0.13).clamp(84.0, 128.0).min(available);
+    let source_width = sources_label_width(ui).min(available);
     let remaining = (available - source_width - spacing).max(0.0);
     let mut widths = vec![source_width];
     widths.extend(columns.iter().map(|_| remaining / columns.len() as f32));
@@ -564,9 +572,18 @@ fn map_data_table(
 fn cell_info(ui: &mut egui::Ui, info: &crate::data_manager::RowInfo) {
     let available = ui.available_width().max(0.0);
     let gap = crate::ui_polish::SPACE_SM;
-    let status_width = (available * 0.36).clamp(52.0, 104.0);
-    let time_width = (available * 0.30).clamp(44.0, 92.0);
-    let size_width = (available - status_width - time_width - gap * 2.0).max(40.0);
+    let content =
+        |value: &str| crate::ui_polish::text_width(ui, value) + crate::ui_polish::SPACE_XS;
+    let mut status_width = content("Failed Import").max(content(&info.status));
+    let mut time_width = content("~10-20min").max(content(&info.time));
+    let mut size_width = content("~831MB-1.5GB").max(content(&info.size));
+    let needed = status_width + time_width + size_width + gap * 3.0;
+    if needed > available && needed > 0.0 {
+        let scale = (available / needed).clamp(0.35, 1.0);
+        status_width *= scale;
+        time_width *= scale;
+        size_width *= scale;
+    }
     for (width, text, color) in [
         (status_width, &info.status, info.status_color),
         (time_width, &info.time, crate::ui_polish::MUTED()),
@@ -601,7 +618,10 @@ fn selection_detail_row(
     let mut value = checked;
     let mut changed = false;
     let info = artifact_info(game, artifact, statuses, mesh_depth_resolution);
-    let label_width = (ui.available_width() * 0.24).clamp(48.0, 84.0);
+    let label_width = (crate::ui_polish::text_width(ui, label)
+        + crate::ui_polish::row_height(ui)
+        + crate::ui_polish::SPACE_SM)
+        .min(ui.available_width().max(24.0));
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.allocate_ui_with_layout(
@@ -763,7 +783,8 @@ fn panel_detail_row(
         Some(statuses),
         crate::mesh_depth::DEFAULT_RESOLUTION,
     );
-    let label_width = (ui.available_width() * 0.18).clamp(40.0, 72.0);
+    let label_width = (crate::ui_polish::text_width(ui, label) + crate::ui_polish::SPACE_SM)
+        .min(ui.available_width().max(24.0));
     let one_line = ui.available_width() >= 520.0;
     let mut buttons = |ui: &mut egui::Ui| {
         if let Some(action) = action_buttons(ui, busy, ready, present, false)

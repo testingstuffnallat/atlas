@@ -1367,9 +1367,11 @@ impl DistributionApp {
         });
         if let Some(id) = details {
             if let Some(index) = id {
-                let selected = self.background_imports.remove(index);
+                let mut selected = self.background_imports.remove(index);
+                selected.show_details();
                 self.open_setup_screen(selected);
             } else {
+                self.setup_screen.show_details();
                 self.show_setup_screen = true;
             }
         } else if let Some((id, running)) = cancel {
@@ -1384,9 +1386,10 @@ impl DistributionApp {
             } else if running {
                 self.setup_screen.request_cancel();
             } else {
-                let profile = self.setup_screen.profile();
-                self.setup_screen = setup::Setup::first_import_for(profile, None);
-                self.show_setup_screen = false;
+                // Close dismisses the finished status entry; it
+                // does not navigate away from Basic Setup or
+                // whichever screen is currently shown.
+                self.setup_screen.dismiss_finished();
             }
         }
         self.setup_screen.cancel_confirmation(ctx);

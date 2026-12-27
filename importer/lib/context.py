@@ -90,20 +90,30 @@ class ImportContext:
         return importer
 
     def close(self) -> None:
-        if self._importer is not None:
+        # Cleanup must never mask the import result or a section
+        # failure. Each step is best-effort and reported as a warning.
+        importer, self._importer = self._importer, None
+        if importer is None:
+            return
+        try:
+            importer.stop_monitor()
+        except Exception as error:  # noqa: BLE001 - cleanup warning
+            print(f"Import cleanup warning: {error}", flush=True)
+        if self.succeeded:
             try:
-                self._importer.stop_monitor()
-                if self.succeeded:
-                    # Retain reusable caches (including the shared
-                    # model cache); discard unrelated exports.
-                    import fs_ops
+                # Retain reusable caches (including the shared model
+                # cache); discard unrelated exports. Use the known
+                # shared build path directly: thread-local importer
+                # state is not reliable on the closing thread.
+                import fs_ops
 
-                    fs_ops.cleanup_import_work(
-                        self.scratch, self._importer.build
-                    )
-            finally:
-                self._importer.close()
-            self._importer = None
+                fs_ops.cleanup_import_work(self.scratch, self.scratch / "build")
+            except Exception as error:  # noqa: BLE001 - cleanup warning
+                print(f"Import cleanup warning: {error}", flush=True)
+        try:
+            importer.close()
+        except Exception as error:  # noqa: BLE001 - cleanup warning
+            print(f"Import cleanup warning: {error}", flush=True)
 
     def check_cancel(self) -> None:
         if self.cancel_file and self.cancel_file.exists():

@@ -29,6 +29,7 @@ import os
 import shutil
 import sys
 import threading
+import traceback
 import time
 import uuid
 from pathlib import Path
@@ -315,15 +316,23 @@ def run_import(plan: dict, registry: Registry) -> dict:
                 progress.update(node_id, "done", 1.0)
             except BaseException as error:  # noqa: BLE001 - reported per node
                 results[node_id] = "failed"
-                errors[node_id] = str(error)
+                detail = "".join(
+                    traceback.format_exception(type(error), error, error.__traceback__)
+                ).strip()
+                message = str(error) or type(error).__name__
+                errors[node_id] = message
                 progress.update(node_id, "failed", 0.0)
+                print(f"Failed Import: {node_id}: {message}", flush=True)
+                print(detail, flush=True)
                 if node["kind"] == "section":
-                    _record_failure(plan, output, node["section"], str(error))
-                    emit("section-failed", key=node["section"], message=f"Failed Import: {node['section']}", detail=str(error))
+                    _record_failure(plan, output, node["section"], message)
+                    emit("section-failed", key=node["section"], message=f"Failed Import: {node['section']}: {message}", detail=detail)
                 elif node["kind"] == "artifact":
                     key = f"map-artifact:{node['artifact']['kind']}:{node['artifact']['id']}"
-                    _record_failure(plan, output, key, str(error))
-                    emit("section-failed", key=key, message=f"Failed Import: {key}", detail=str(error))
+                    _record_failure(plan, output, key, message)
+                    emit("section-failed", key=key, message=f"Failed Import: {key}: {message}", detail=detail)
+                else:
+                    emit("section-failed", key=node_id, message=f"Failed Import: {node_id}: {message}", detail=detail)
 
     try:
         # DAG scheduling: a node runs when its dependencies finish.
@@ -384,7 +393,7 @@ def run_import(plan: dict, registry: Registry) -> dict:
         else:
             with context.locks["publish"]:
                 dataset.compose_view(output, registry)
-        context.succeeded = True
+        context.succeeded = not failed_sections and not failed_artifacts
         return {
             "sections": expanded["sections"],
             "artifacts": expanded["artifacts"],
@@ -468,9 +477,17 @@ def main(argv=None) -> int:
                     "error",
                     stage="Import failed",
                     message="Some import sections failed: "
-                    + ", ".join(result["failed_sections"])
-                    + ", ".join(
-                        f"{a['kind']}:{a['id']}" for a in result["failed_artifacts"]
+                    + "; ".join(
+                        f"{key}: {result['errors'].get('section:' + key, 'failed')}"
+                        for key in result["failed_sections"]
+                    )
+                    + ("; " if result["failed_sections"] and result["failed_artifacts"] else "")
+                    + "; ".join(
+                        f"{a['kind']}:{a['id']}: "
+                        + result["errors"].get(
+                            f"artifact:{a['kind']}:{a['id']}", "failed"
+                        )
+                        for a in result["failed_artifacts"]
                     ),
                     detail=json.dumps(result["errors"], indent=2),
                 )

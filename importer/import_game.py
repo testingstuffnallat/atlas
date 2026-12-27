@@ -966,27 +966,44 @@ class Importer:
     @property
     def log(self):
         local = self.__dict__.setdefault("_local", threading.local())
-        return getattr(local, "log", self.__dict__.get("_log"))
+        scratch = self.__dict__.get("scratch")
+        return getattr(
+            local,
+            "log",
+            self.__dict__.get("_log")
+            or (scratch / "import.log" if scratch is not None else None),
+        )
 
     @log.setter
     def log(self, value):
         local = self.__dict__.setdefault("_local", threading.local())
         local.log = value
-        if threading.current_thread() is threading.main_thread():
+        scratch = self.__dict__.get("scratch")
+        if scratch is not None and value == scratch / "import.log":
             self.__dict__["_log"] = value
 
     @property
     def build(self):
         # Parallel setup addons each generate into an isolated build tree;
-        # the main thread's build holds shared evidence and caches.
+        # the shared build holds shared evidence and caches. Scripts run
+        # on orchestrator worker threads, so the shared tree must be
+        # visible from every thread, not only the thread that happened
+        # to construct the importer.
         local = self.__dict__.setdefault("_local", threading.local())
-        return getattr(local, "build", self.__dict__.get("_build"))
+        scratch = self.__dict__.get("scratch")
+        return getattr(
+            local,
+            "build",
+            self.__dict__.get("_build")
+            or (scratch / "build" if scratch is not None else None),
+        )
 
     @build.setter
     def build(self, value):
         local = self.__dict__.setdefault("_local", threading.local())
         local.build = value
-        if threading.current_thread() is threading.main_thread():
+        scratch = self.__dict__.get("scratch")
+        if scratch is not None and value == scratch / "build":
             self.__dict__["_build"] = value
 
     @property
@@ -2955,10 +2972,21 @@ class Importer:
             "-g",
             "none",
         )
-        self.tool(
-            "extract_startmask.py",
-            next((self.build / "work/start-texture").rglob("RandomStart.png")),
+        candidates = sorted(
+            (self.build / "work/start-texture").rglob("RandomStart.png")
         )
+        if len(candidates) != 1:
+            exported = sorted(
+                path.relative_to(self.build / "work/start-texture").as_posix()
+                for path in (self.build / "work/start-texture").rglob("*")
+                if path.is_file()
+            )
+            raise RuntimeError(
+                "Expected one RandomStart.png in the lifepod mask export; "
+                f"found {len(candidates)}. Exported files: "
+                + (", ".join(exported[:20]) or "none")
+            )
+        self.tool("extract_startmask.py", candidates[0])
 
 
     def _structure_data(self):

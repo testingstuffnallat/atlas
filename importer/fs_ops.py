@@ -450,7 +450,10 @@ def cleanup_import_work(scratch, build, defer=True, logger=None):
     Capability prefab dumps are retained: the encyclopedia stage
     reuses them through the shared work link on reimport.
     """
-    scratch, build = Path(scratch), Path(build)
+    if scratch is None:
+        return
+    scratch = Path(scratch)
+    build = Path(build) if build is not None else scratch / "build"
     work = build / "work"
     data = build / "data"
     keep_work = {
