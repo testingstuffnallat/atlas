@@ -12,7 +12,7 @@ use crate::base_planner_rules::{
     sanitize_floorplan, sanitize_ring, world,
 };
 use crate::ui_polish::HoverTextOnce as _;
-use eframe::egui::{self, Color32, Stroke};
+use eframe::egui::{self, Color32, Pos2, Rect};
 use std::collections::{BTreeSet, HashMap};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -920,39 +920,153 @@ fn alpha(color: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }
 
-/// Draw the floorplan plus its Overall/level slider. The caller owns
-/// the selection state so Saved Bases, Base Sharing and the planner
-/// floating preview each keep their own.
-pub fn show(
-    ui: &mut egui::Ui,
-    pieces: &(impl PieceLookup + ?Sized),
-    placements: &[Placement],
-    attachments: &[Attachment],
-    state: &mut FloorplanState,
-    height: f32,
-    _compact: bool,
-) {
-    let composed = compose(pieces, placements, attachments, state.show_interior);
-    if composed.entries.is_empty() {
-        return;
+/// Explicit unfeathered mesh for all floorplan geometry.
+///
+/// Imported silhouettes contain dense, sharp and nearly collinear
+/// vertices. Submitting their sliver triangles and outline segments
+/// to egui's feathered shape tessellator moves anti-aliasing vertices
+/// far from the silhouette, drawing long lines across the card. A
+/// raw mesh has no feathering: every vertex below is either a
+/// projected silhouette point, a bounded stroke offset, or a point
+/// clipped to the floorplan rectangle.
+struct FloorplanMesh {
+    mesh: egui::Mesh,
+    clip: Rect,
+}
+
+impl FloorplanMesh {
+    fn new(clip: Rect) -> Self {
+        Self {
+            mesh: egui::Mesh::default(),
+            clip,
+        }
     }
-    state.selection = state.selection.min(composed.levels.len());
-    let selected_level = state
-        .selection
-        .checked_sub(1)
-        .and_then(|index| composed.levels.get(index).copied());
 
-    let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), height),
-        egui::Sense::hover(),
-    );
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(
-        rect,
-        crate::ui_polish::CARD_RADIUS,
-        crate::ui_polish::TEXT_EDIT_FILL(),
-    );
+    fn add_polygon(&mut self, points: &[Pos2], color: Color32) {
+        let clipped = clip_polygon(points, self.clip);
+        if clipped.len() < 3 {
+            return;
+        }
+        let base = self.mesh.vertices.len() as u32;
+        for point in &clipped {
+            self.mesh.colored_vertex(*point, color);
+        }
+        for index in 1..clipped.len() - 1 {
+            self.mesh
+                .indices
+                .extend([base, base + index as u32, base + index as u32 + 1]);
+        }
+    }
 
+    fn add_segment(&mut self, a: Pos2, b: Pos2, width: f32, color: Color32) {
+        let delta = b - a;
+        let length = delta.length();
+        if !length.is_finite() || length <= f32::EPSILON {
+            self.add_disc(a, width * 0.5, color);
+            return;
+        }
+        let side = egui::vec2(-delta.y, delta.x) / length * (width * 0.5);
+        self.add_polygon(&[a - side, b - side, b + side, a + side], color);
+    }
+
+    fn add_disc(&mut self, center: Pos2, radius: f32, color: Color32) {
+        if !radius.is_finite() || radius <= 0.0 {
+            return;
+        }
+        let points: Vec<Pos2> = (0..16)
+            .map(|index| {
+                let angle = index as f32 / 16.0 * std::f32::consts::TAU;
+                center + egui::vec2(angle.cos(), angle.sin()) * radius
+            })
+            .collect();
+        self.add_polygon(&points, color);
+    }
+
+    /// Outline a ring with bounded stroke quads and disc joins/caps.
+    /// No miter is ever extrapolated from a sharp vertex.
+    fn add_ring(&mut self, points: &[Pos2], width: f32, color: Color32) {
+        if points.len() < 2 {
+            return;
+        }
+        for (a, b) in points.iter().zip(points.iter().cycle().skip(1)) {
+            self.add_segment(*a, *b, width, color);
+            self.add_disc(*a, width * 0.5, color);
+        }
+    }
+
+    fn add_filled_outline(
+        &mut self,
+        points: &[Pos2],
+        fill: Color32,
+        stroke_width: f32,
+        stroke: Color32,
+    ) {
+        self.add_polygon(points, fill);
+        self.add_ring(points, stroke_width, stroke);
+    }
+}
+
+/// Sutherland–Hodgman clip to the floorplan rectangle, so no mesh
+/// vertex can land outside the card even for a marker centred on
+/// its edge.
+fn clip_polygon(points: &[Pos2], clip: Rect) -> Vec<Pos2> {
+    let mut output: Vec<Pos2> = points
+        .iter()
+        .copied()
+        .filter(|point| point.x.is_finite() && point.y.is_finite())
+        .collect();
+    // (axis, bound, keep greater-or-equal)
+    for (axis, bound, keep_above) in [
+        (0usize, clip.left(), true),
+        (0, clip.right(), false),
+        (1, clip.top(), true),
+        (1, clip.bottom(), false),
+    ] {
+        if output.is_empty() {
+            break;
+        }
+        let coordinate = |point: Pos2| if axis == 0 { point.x } else { point.y };
+        let inside = |point: Pos2| {
+            if keep_above {
+                coordinate(point) >= bound
+            } else {
+                coordinate(point) <= bound
+            }
+        };
+        let mut clipped = Vec::with_capacity(output.len() + 1);
+        for (current, next) in output.iter().zip(output.iter().cycle().skip(1)) {
+            let (current, next) = (*current, *next);
+            if inside(current) {
+                clipped.push(current);
+            }
+            if inside(current) != inside(next) {
+                let span = coordinate(next) - coordinate(current);
+                if span.abs() > f32::EPSILON {
+                    let fraction = (bound - coordinate(current)) / span;
+                    clipped.push(current + (next - current) * fraction);
+                }
+            }
+        }
+        output = clipped;
+    }
+    output
+}
+
+struct FloorplanGeometry {
+    mesh: egui::Mesh,
+    center: [f32; 2],
+    scale: f32,
+    entry_alphas: Vec<u8>,
+}
+
+/// Compose the whole floorplan into one unfeathered mesh. Draw order
+/// (lower levels first, interiors above rooms, joins last) is the
+/// triangle order inside the mesh, so alpha blending is unchanged.
+fn floorplan_geometry(
+    composed: &Composed,
+    rect: Rect,
+    selected_level: Option<i32>,
+) -> FloorplanGeometry {
     let mut min = [f32::INFINITY; 2];
     let mut max = [f32::NEG_INFINITY; 2];
     for entry in &composed.entries {
@@ -1006,27 +1120,32 @@ pub fn show(
             .position(|candidate| *candidate == level)
             .unwrap_or(0)
     };
-    let entry_alpha = |entry: &Entry| -> u8 {
-        if let Some(level) = selected_level {
-            return if entry.levels.contains(&level) {
-                235
-            } else {
-                0
-            };
-        }
-        if composed.levels.len() <= 1 {
-            return 235;
-        }
-        let rank = entry
-            .levels
-            .iter()
-            .map(|level| level_rank(*level))
-            .max()
-            .unwrap_or(0);
-        let fraction = rank as f32 / (composed.levels.len() - 1) as f32;
-        (55.0 + fraction * 180.0) as u8
-    };
+    let entry_alphas: Vec<u8> = composed
+        .entries
+        .iter()
+        .map(|entry| {
+            if let Some(level) = selected_level {
+                return if entry.levels.contains(&level) {
+                    235
+                } else {
+                    0
+                };
+            }
+            if composed.levels.len() <= 1 {
+                return 235;
+            }
+            let rank = entry
+                .levels
+                .iter()
+                .map(|level| level_rank(*level))
+                .max()
+                .unwrap_or(0);
+            let fraction = rank as f32 / (composed.levels.len() - 1) as f32;
+            (55.0 + fraction * 180.0) as u8
+        })
+        .collect();
 
+    let mut builder = FloorplanMesh::new(rect);
     let mut draw_order: Vec<usize> = (0..composed.entries.len()).collect();
     draw_order.sort_by_key(|index| {
         let entry = &composed.entries[*index];
@@ -1037,7 +1156,7 @@ pub fn show(
     });
     for index in draw_order {
         let entry = &composed.entries[index];
-        let fill_alpha = entry_alpha(entry);
+        let fill_alpha = entry_alphas[index];
         if fill_alpha == 0 {
             continue;
         }
@@ -1053,39 +1172,37 @@ pub fn show(
             continue;
         }
         if entry.polygons.is_empty() {
+            // Unknown/modded piece marker.
             let point = project([entry.position[0], entry.position[2]]);
             let radius = (scale * 1.1).clamp(3.0, 9.0);
-            painter.circle_filled(point, radius, alpha(base, fill_alpha));
-            painter.circle_stroke(point, radius, Stroke::new(1.2_f32, alpha(base, 255)));
-            painter.line_segment(
-                [
-                    point + egui::vec2(-radius * 0.55, -radius * 0.55),
-                    point + egui::vec2(radius * 0.55, radius * 0.55),
-                ],
-                Stroke::new(1.2_f32, alpha(Color32::WHITE, fill_alpha)),
+            builder.add_disc(point, radius, alpha(base, fill_alpha));
+            let ring: Vec<Pos2> = (0..24)
+                .map(|step| {
+                    let angle = step as f32 / 24.0 * std::f32::consts::TAU;
+                    point + egui::vec2(angle.cos(), angle.sin()) * radius
+                })
+                .collect();
+            builder.add_ring(&ring, 1.2, alpha(base, 255));
+            builder.add_segment(
+                point + egui::vec2(-radius * 0.55, -radius * 0.55),
+                point + egui::vec2(radius * 0.55, radius * 0.55),
+                1.2,
+                alpha(Color32::WHITE, fill_alpha),
             );
             continue;
         }
         for (exterior, holes) in &entry.polygons {
+            let fill = alpha(
+                base,
+                fill_alpha.saturating_sub(if entry.interior { 45 } else { 105 }),
+            );
             for triangle in triangulate_polygon(exterior, holes) {
-                painter.add(egui::Shape::convex_polygon(
-                    triangle.iter().map(|point| project(*point)).collect(),
-                    alpha(
-                        base,
-                        fill_alpha.saturating_sub(if entry.interior { 45 } else { 105 }),
-                    ),
-                    Stroke::NONE,
-                ));
+                let points: Vec<Pos2> = triangle.iter().map(|point| project(*point)).collect();
+                builder.add_polygon(&points, fill);
             }
             for ring in std::iter::once(exterior).chain(holes.iter()) {
-                // Individual clipped segments with round vertex caps:
-                // a joined path creates long miter spikes at the
-                // dense, sharp vertices in imported silhouettes.
-                let stroke = Stroke::new(1.4_f32, alpha(base, fill_alpha));
-                for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
-                    painter.line_segment([project(*a), project(*b)], stroke);
-                    painter.circle_filled(project(*a), 0.7, alpha(base, fill_alpha));
-                }
+                let points: Vec<Pos2> = ring.iter().map(|point| project(*point)).collect();
+                builder.add_ring(&points, 1.4, alpha(base, fill_alpha));
             }
         }
     }
@@ -1106,18 +1223,19 @@ pub fn show(
         let point = project([join.position[0], join.position[2]]);
         if join.vertical {
             let radius = (scale * 0.85).clamp(4.0, 10.0);
-            let diamond = vec![
+            let diamond = [
                 point + egui::vec2(0.0, -radius),
                 point + egui::vec2(radius, 0.0),
                 point + egui::vec2(0.0, radius),
                 point + egui::vec2(-radius, 0.0),
             ];
-            painter.add(egui::Shape::convex_polygon(
-                diamond,
+            builder.add_filled_outline(
+                &diamond,
                 alpha(crate::ui_polish::GREEN(), 220),
-                Stroke::new(1.2_f32, Color32::WHITE),
-            ));
-            painter.circle_filled(point, 1.8, Color32::WHITE);
+                1.2,
+                Color32::WHITE,
+            );
+            builder.add_disc(point, 1.8, Color32::WHITE);
         } else {
             // Connector neck/door spans the actual gap between the
             // two silhouettes (or wall faces), not a fixed length.
@@ -1132,14 +1250,14 @@ pub fn show(
             let direction = (end - start).normalized();
             let side = egui::vec2(-direction.y, direction.x);
             let width = (scale * 0.55).clamp(2.5, 8.0);
-            let corners = vec![
+            let corners = [
                 start - side * width,
                 end - side * width,
                 end + side * width,
                 start + side * width,
             ];
-            painter.add(egui::Shape::convex_polygon(
-                corners,
+            builder.add_filled_outline(
+                &corners,
                 alpha(
                     if join.door {
                         crate::ui_polish::GOLD()
@@ -1148,9 +1266,61 @@ pub fn show(
                     },
                     225,
                 ),
-                Stroke::new(1.0_f32, Color32::WHITE),
-            ));
+                1.0,
+                Color32::WHITE,
+            );
         }
+    }
+
+    FloorplanGeometry {
+        mesh: builder.mesh,
+        center,
+        scale,
+        entry_alphas,
+    }
+}
+
+/// Draw the floorplan plus its Overall/level slider. The caller owns
+/// the selection state so Saved Bases, Base Sharing and the planner
+/// floating preview each keep their own.
+pub fn show(
+    ui: &mut egui::Ui,
+    pieces: &(impl PieceLookup + ?Sized),
+    placements: &[Placement],
+    attachments: &[Attachment],
+    state: &mut FloorplanState,
+    height: f32,
+    _compact: bool,
+) {
+    let composed = compose(pieces, placements, attachments, state.show_interior);
+    if composed.entries.is_empty() {
+        return;
+    }
+    state.selection = state.selection.min(composed.levels.len());
+    let selected_level = state
+        .selection
+        .checked_sub(1)
+        .and_then(|index| composed.levels.get(index).copied());
+
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        egui::Sense::hover(),
+    );
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(
+        rect,
+        crate::ui_polish::CARD_RADIUS,
+        crate::ui_polish::TEXT_EDIT_FILL(),
+    );
+
+    let FloorplanGeometry {
+        mesh,
+        center,
+        scale,
+        entry_alphas,
+    } = floorplan_geometry(&composed, rect, selected_level);
+    if !mesh.indices.is_empty() {
+        painter.add(egui::Shape::mesh(mesh));
     }
 
     if composed.needs_reimport {
@@ -1196,8 +1366,8 @@ pub fn show(
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, entry)| {
-                entry_alpha(entry) > 0
+            .filter(|(index, entry)| {
+                entry_alphas[*index] > 0
                     && (entry.polygons.iter().any(|(exterior, holes)| {
                         point_in_ring(world, exterior)
                             && !holes.iter().any(|hole| point_in_ring(world, hole))
@@ -1233,7 +1403,8 @@ pub fn show(
         if composed
             .entries
             .iter()
-            .any(|entry| entry.exterior && entry_alpha(entry) > 0)
+            .enumerate()
+            .any(|(index, entry)| entry.exterior && entry_alphas[index] > 0)
         {
             crate::ui_polish::badge(ui, "Exterior Components", crate::ui_polish::GOLD());
         }
@@ -1642,6 +1813,179 @@ mod tests {
         assert!(moonpool.floorplan.polygons[0].holes.is_empty());
         let room = find_piece(&prepared.pieces, "BaseRoom").unwrap();
         assert!(room.floorplan.polygons[0].holes.is_empty());
+    }
+
+    fn assert_mesh_inside(mesh: &egui::Mesh, rect: Rect) {
+        assert!(!mesh.indices.is_empty());
+        assert_eq!(mesh.indices.len() % 3, 0);
+        assert!(
+            mesh.indices
+                .iter()
+                .all(|index| (*index as usize) < mesh.vertices.len())
+        );
+        for vertex in &mesh.vertices {
+            assert!(
+                vertex.pos.x >= rect.left() - 0.01
+                    && vertex.pos.x <= rect.right() + 0.01
+                    && vertex.pos.y >= rect.top() - 0.01
+                    && vertex.pos.y <= rect.bottom() + 0.01,
+                "vertex {:?} outside {rect:?}",
+                vertex.pos
+            );
+        }
+    }
+
+    #[test]
+    fn floorplan_mesh_vertices_stay_inside_card_for_slivers_and_markers() {
+        // Dense sharp/sliver silhouettes plus an unknown marker and
+        // joins: the exact inputs whose feathered egui shapes used
+        // to shoot lines across the whole floorplan card.
+        let sliver = shaped_piece(
+            "BaseLargeRoom",
+            (0..6)
+                .flat_map(|x| (0..3).map(move |z| [x, 0, z]))
+                .collect(),
+            vec![
+                [-1.68, -1.72],
+                [26.68, -1.72],
+                [26.60, -1.70],
+                [2.55, 11.40],
+                [2.45, 11.72],
+                [-1.68, 11.72],
+            ],
+            vec![connector([27.5, 0.0, 5.0], [1, 0, 0])],
+        );
+        let moonpool = shaped_piece(
+            "BaseMoonpool",
+            (0..4)
+                .flat_map(|x| (0..3).map(move |z| [x, 0, z]))
+                .collect(),
+            vec![
+                [-1.08, -1.26],
+                [16.08, -1.26],
+                [16.08, 11.26],
+                [-1.08, 11.26],
+            ],
+            vec![connector([-2.5, 0.0, 5.0], [-1, 0, 0])],
+        );
+        let pieces = vec![sliver, moonpool];
+        let mut placements = Vec::new();
+        let mut id = 1;
+        for row in 0..3 {
+            for column in 0..3 {
+                placements.push(placed(
+                    id,
+                    "BaseLargeRoom",
+                    [
+                        column as f32 * 30.0,
+                        row as f32 * CELL_SIZE[1],
+                        row as f32 * 15.0,
+                    ],
+                    (column % 4) as u8,
+                ));
+                id += 1;
+                placements.push(placed(
+                    id,
+                    "BaseMoonpool",
+                    [column as f32 * 30.0 + 30.0, 0.0, row as f32 * 15.0],
+                    0,
+                ));
+                id += 1;
+            }
+        }
+        placements.push(placed(id, "ModdedPiece", [45.0, 0.0, 7.0], 0));
+        let composed = compose(&pieces, &placements, &[], false);
+        // Small card forces clipping as well as bounded strokes.
+        let rect = Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(360.0, 240.0));
+        for selected in [None, Some(0), Some(1), Some(2)] {
+            let geometry = floorplan_geometry(&composed, rect, selected);
+            assert_mesh_inside(&geometry.mesh, rect);
+        }
+    }
+
+    #[test]
+    fn real_catalogue_floorplan_mesh_stays_inside_card_and_silhouettes() {
+        let Ok(path) = std::env::var("ATLAS_FLOORPLAN_CATALOGUE") else {
+            return;
+        };
+        let document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let prepared =
+            crate::base_planner_rules::prepare_catalogue_documents(&document, None).unwrap();
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+
+        // Each named silhouette alone: every mesh vertex must stay
+        // within its projected polygon bounds plus half the 1.4pt
+        // outline width. Feathered sliver triangles violated this by
+        // hundreds of points.
+        for tech in [
+            "BaseLargeRoom",
+            "BaseMoonpool",
+            "BaseRoom",
+            "BaseObservatory",
+        ] {
+            let composed = compose(
+                &prepared.pieces,
+                &[placed(1, tech, [0.0, 0.0, 0.0], 0)],
+                &[],
+                false,
+            );
+            let geometry = floorplan_geometry(&composed, rect, None);
+            assert_mesh_inside(&geometry.mesh, rect);
+            let project = |point: [f32; 2]| {
+                rect.center()
+                    + egui::vec2(
+                        (point[0] - geometry.center[0]) * geometry.scale,
+                        -(point[1] - geometry.center[1]) * geometry.scale,
+                    )
+            };
+            let mut bounds = Rect::NOTHING;
+            for entry in &composed.entries {
+                for (exterior, _) in &entry.polygons {
+                    for point in exterior {
+                        bounds =
+                            bounds.union(Rect::from_center_size(project(*point), egui::Vec2::ZERO));
+                    }
+                }
+            }
+            let allowed = bounds.expand(0.71);
+            for vertex in &geometry.mesh.vertices {
+                assert!(
+                    allowed.contains(vertex.pos),
+                    "{tech} vertex {:?} outside silhouette {allowed:?}",
+                    vertex.pos
+                );
+            }
+        }
+
+        // Dense composition of the named pieces, stacked, rotated,
+        // with interior shown and an unknown marker, on a small card.
+        let mut placements = Vec::new();
+        let mut id = 1;
+        for row in 0..3 {
+            for (tech, x, z, yaw) in [
+                ("BaseLargeRoom", 0.0, 0.0, 0u8),
+                ("BaseMoonpool", 30.0, 0.0, 0),
+                ("BaseRoom", 5.0, -15.0, 1),
+                ("BaseObservatory", -5.0, 5.0, 0),
+                ("Fabricator", 5.0, 5.0, 1),
+            ] {
+                placements.push(placed(
+                    id,
+                    tech,
+                    [x, row as f32 * CELL_SIZE[1], z + row as f32 * 18.0],
+                    yaw,
+                ));
+                id += 1;
+            }
+        }
+        placements.push(placed(id, "ModdedPiece", [15.0, 0.0, 7.0], 0));
+        let composed = compose(&prepared.pieces, &placements, &[], true);
+        let small = Rect::from_min_size(egui::pos2(4.0, 8.0), egui::vec2(360.0, 240.0));
+        for selected in [None, Some(0), Some(1), Some(2)] {
+            let geometry = floorplan_geometry(&composed, small, selected);
+            assert_mesh_inside(&geometry.mesh, small);
+        }
     }
 
     #[test]
