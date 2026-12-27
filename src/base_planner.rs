@@ -24,14 +24,7 @@ use std::{
     sync::Arc,
 };
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct Dataset {
-    schema_version: u32,
-    pieces: rules::PieceCatalog,
-    rules: serde_json::Value,
-    recipes: serde_json::Value,
-}
+type Dataset = rules::PreparedCatalogue;
 fn full_daylight() -> f32 {
     1.
 }
@@ -280,52 +273,11 @@ impl Planner {
         let result = read_doc("builder-catalogue.json")
             .and_then(|catalogue| Ok((catalogue, read_doc("placement-rules.json")?)))
             .and_then(|(catalogue, placement)| {
-                let mut pieces: Vec<serde_json::Value> = Vec::new();
-                let placement_pieces: std::collections::BTreeMap<String, serde_json::Value> =
-                    placement["pieces"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|piece| {
-                            Some((piece["tech"].as_str()?.to_owned(), piece.clone()))
-                        })
-                        .collect();
-                for piece in catalogue["pieces"].as_array().into_iter().flatten() {
-                    let mut merged = piece.clone();
-                    if let (Some(merged), Some(extra)) = (
-                        merged.as_object_mut(),
-                        piece["tech"]
-                            .as_str()
-                            .and_then(|tech| placement_pieces.get(tech))
-                            .and_then(|extra| extra.as_object()),
-                    ) {
-                        for (key, value) in extra {
-                            merged.insert(key.clone(), value.clone());
-                        }
-                    }
-                    pieces.push(merged);
-                }
-                let combined = serde_json::json!({
-                    "schema_version": catalogue["schema_version"],
-                    "pieces": pieces,
-                    "rules": placement["rules"],
-                    "recipes": catalogue["recipes"],
-                });
-                serde_json::from_value::<Dataset>(combined).map_err(|e| e.to_string())
+                rules::prepare_catalogue_documents(&catalogue, Some(&placement))
             })
             .and_then(|data| {
-                if data.schema_version != 1 || data.pieces.len() > 2000 {
+                if data.schema_version != 1 {
                     return Err("Unsupported base planner dataset".into());
-                }
-                let mut seen = BTreeSet::new();
-                for p in &data.pieces {
-                    if p.key().is_empty()
-                        || !seen.insert(p.key().to_owned())
-                        || p.bounds.iter().any(|v| !v.is_finite())
-                        || !p.floorplan.is_valid()
-                    {
-                        return Err("Invalid base planner piece metadata".into());
-                    }
                 }
                 let catalog = Catalog::parse(&data.recipes.to_string())?;
                 Ok((data, catalog))

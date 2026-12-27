@@ -1852,6 +1852,101 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn builder_catalogue_without_current_floorplans_is_stale() {
+        let root = std::env::temp_dir().join(format!(
+            "atlas-manager-builder-catalogue-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let folder = root.join("sections/builder-catalogue");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            root.join("manifest.json"),
+            br#"{"format_version":2,"game_id":"subnautica","source_fingerprint":"fp"}"#,
+        )
+        .unwrap();
+        let write_catalogue = |document: serde_json::Value| {
+            let bytes = serde_json::to_vec(&document).unwrap();
+            std::fs::write(folder.join("builder-catalogue.json"), &bytes).unwrap();
+            std::fs::write(root.join("builder-catalogue.json"), &bytes).unwrap();
+            std::fs::write(
+                folder.join("section.json"),
+                serde_json::json!({
+                    "format_version": 2,
+                    "section": "builder-catalogue",
+                    "source_fingerprint": "fp",
+                    "bytes": bytes.len(),
+                    "completed_unix": 1,
+                    "files": [{
+                        "path": "builder-catalogue.json",
+                        "bytes": bytes.len(),
+                        "files": 1
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        let piece = |polygons: serde_json::Value| {
+            serde_json::json!({
+                "schema_version": 1,
+                "floorplan_version": crate::base_planner_rules::FLOORPLAN_VERSION,
+                "pieces": [{
+                    "tech": "BaseRoom",
+                    "name": "Multipurpose room",
+                    "builder_group": "BasePieces",
+                    "kind": "base_cell",
+                    "bounds": [0, -1, 0, 10, 1, 10],
+                    "floorplan": {
+                        "polygons": polygons,
+                        "ports": [],
+                        "y_bounds": [-1, 1]
+                    }
+                }],
+                "recipes": []
+            })
+        };
+        write_catalogue(piece(serde_json::json!([])));
+        assert_eq!(
+            crate::import_registry::section_statuses(
+                &root,
+                atlas_core::Game::Subnautica
+            )["builder-catalogue"]
+                .status,
+            SectionStatus::Stale
+        );
+        let mut old = piece(serde_json::json!([{
+            "exterior": [[0,0],[10,0],[10,10],[0,10]],
+            "holes": []
+        }]));
+        old["floorplan_version"] = serde_json::json!(1);
+        write_catalogue(old);
+        assert_eq!(
+            crate::import_registry::section_statuses(
+                &root,
+                atlas_core::Game::Subnautica
+            )["builder-catalogue"]
+                .status,
+            SectionStatus::Stale
+        );
+        write_catalogue(piece(serde_json::json!([{
+            "exterior": [[0,0],[10,0],[10,10],[0,10]],
+            "holes": []
+        }])));
+        assert_eq!(
+            crate::import_registry::section_statuses(
+                &root,
+                atlas_core::Game::Subnautica
+            )["builder-catalogue"]
+                .status,
+            SectionStatus::Imported
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn disconnected_delete_worker_restores_controls_and_reports_the_target() {
         let mut manager = Manager::default();
         let (tx, rx) = mpsc::channel();

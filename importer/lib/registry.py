@@ -63,6 +63,9 @@ def validate(registry: dict) -> None:
                 raise ValueError(f"Script {script['id']} needs unknown {intermediate}")
         if script["kind"] == "section" and script["section"] not in section_keys:
             raise ValueError(f"Script {script['id']} names an unknown section")
+        for name in script.get("fingerprint_files", []):
+            if not isinstance(name, str) or name.startswith("/") or ".." in Path(name).parts:
+                raise ValueError(f"Script {script['id']} has invalid fingerprint file")
     for intermediate in intermediates:
         if intermediate["script"] not in script_ids:
             raise ValueError(f"Intermediate {intermediate['id']} has no script")
@@ -227,6 +230,9 @@ class Registry:
                 "depends_on": dependencies,
                 "resource": self.scripts[row["script"]]["resource"],
                 "estimate": self.scripts[row["script"]].get("estimate"),
+                "fingerprint_files": self.scripts[row["script"]].get(
+                    "fingerprint_files", []
+                ),
             }
             return node_id
 
@@ -245,6 +251,9 @@ class Registry:
                 "depends_on": dependencies,
                 "resource": self.scripts[section["script"]]["resource"],
                 "estimate": section.get("estimate"),
+                "fingerprint_files": self.scripts[section["script"]].get(
+                    "fingerprint_files", []
+                ),
             }
         artifact_scripts = {
             "palette": "extract_palette",
@@ -318,6 +327,9 @@ class Registry:
                 "depends_on": dependencies,
                 "resource": self.scripts[script]["resource"],
                 "estimate": self.scripts[script].get("estimate"),
+                "fingerprint_files": self.scripts[script].get(
+                    "fingerprint_files", []
+                ),
             }
         return list(nodes.values())
 

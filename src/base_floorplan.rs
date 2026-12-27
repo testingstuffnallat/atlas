@@ -7,28 +7,38 @@
 //! route/door marker, but not a footprint.
 
 use crate::base_planner_rules::{
-    Attachment, CELL_SIZE, Piece, PieceLookup, Placement, attachment_transform, find_piece, rotate,
-    world,
+    Attachment, CELL_SIZE, Piece, PieceLookup, Placement, attachment_transform, find_piece,
+    ladder_render_transform, occupied_cells, partition_visual, ring_area, rotate,
+    sanitize_floorplan, sanitize_ring, world,
 };
 use crate::ui_polish::HoverTextOnce as _;
-use eframe::egui::{self, Color32, Pos2, Stroke};
+use eframe::egui::{self, Color32, Stroke};
 use std::collections::{BTreeSet, HashMap};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FloorplanState {
     /// 0 is Overall; 1.. are levels from bottom to top.
     pub selection: usize,
+    /// Session-only experiment toggle; each surface owns its state
+    /// and it is never persisted.
+    pub show_interior: bool,
 }
 
 #[derive(Clone, Debug)]
 struct Entry {
     name: String,
+    tech: String,
+    cell_type: String,
     exterior: bool,
+    interior: bool,
     unknown: bool,
+    missing_shape: bool,
     position: [f32; 3],
     levels: BTreeSet<i32>,
     polygons: Vec<(Vec<[f32; 2]>, Vec<Vec<[f32; 2]>>)>,
     ports: Vec<([f32; 3], [f32; 3])>,
+    walls: Vec<([f32; 3], [f32; 3])>,
+    cells: BTreeSet<[i32; 3]>,
 }
 
 #[derive(Clone, Debug)]
@@ -38,6 +48,8 @@ struct Join {
     levels: BTreeSet<i32>,
     vertical: bool,
     door: bool,
+    endpoints: Option<[[f32; 2]; 2]>,
+    entries: Option<(usize, usize)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -45,6 +57,7 @@ struct Composed {
     entries: Vec<Entry>,
     joins: Vec<Join>,
     levels: Vec<i32>,
+    needs_reimport: bool,
 }
 
 fn level_of_y(y: f32) -> i32 {
@@ -69,85 +82,230 @@ fn entry_levels(piece: Option<&Piece>, placement: &Placement) -> BTreeSet<i32> {
     BTreeSet::from([level_of_y(center_y)])
 }
 
+fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (0..3)
+        .map(|axis| (a[axis] - b[axis]).powi(2))
+        .sum::<f32>()
+        .sqrt()
+}
+
+fn dedup_connectors(
+    piece: &Piece,
+    placement: &Placement,
+    include_floorplan_ports: bool,
+) -> Vec<([f32; 3], [f32; 3])> {
+    let mut out: Vec<([f32; 3], [f32; 3])> = Vec::new();
+    let sources = if include_floorplan_ports {
+        piece
+            .connectors
+            .iter()
+            .chain(piece.floorplan.ports.iter())
+            .collect::<Vec<_>>()
+    } else {
+        piece.walls.iter().collect::<Vec<_>>()
+    };
+    for connector in sources {
+        if connector.kind != "connection" {
+            continue;
+        }
+        let position = world(connector.position, placement);
+        let normal = rotate(connector.normal.map(|value| value as f32), placement.yaw);
+        if !out.iter().any(|(existing_position, existing_normal)| {
+            distance(position, *existing_position) < 0.01
+                && (0..3).all(|axis| (normal[axis] - existing_normal[axis]).abs() < 0.01)
+        }) {
+            out.push((position, normal));
+        }
+    }
+    out
+}
+
+fn add_join(joins: &mut Vec<Join>, join: Join) {
+    if let Some(existing) = joins.iter_mut().find(|existing| {
+        existing.vertical == join.vertical
+            && distance(existing.position, join.position) < 0.35
+            && (join.vertical
+                || (0..3).all(|axis| {
+                    (existing.normal[axis].abs() - join.normal[axis].abs()).abs() < 0.01
+                }))
+    }) {
+        existing.levels.extend(join.levels);
+        existing.door |= join.door;
+        if existing.endpoints.is_none() {
+            existing.endpoints = join.endpoints;
+        }
+        if existing.entries.is_none() {
+            existing.entries = join.entries;
+        }
+        return;
+    }
+    joins.push(join);
+}
+
+fn segment_intersection_t(
+    origin: [f32; 2],
+    direction: [f32; 2],
+    a: [f32; 2],
+    b: [f32; 2],
+) -> Option<f32> {
+    let edge = [b[0] - a[0], b[1] - a[1]];
+    let denominator = direction[0] * edge[1] - direction[1] * edge[0];
+    if denominator.abs() < 1e-9 {
+        return None;
+    }
+    let delta = [a[0] - origin[0], a[1] - origin[1]];
+    let t = (delta[0] * edge[1] - delta[1] * edge[0]) / denominator;
+    let u = (delta[0] * direction[1] - delta[1] * direction[0]) / denominator;
+    (t > 0.01 && (0.0..=1.0).contains(&u)).then_some(t)
+}
+
+fn ray_to_silhouette(entry: &Entry, origin: [f32; 2], direction: [f32; 2]) -> Option<[f32; 2]> {
+    let mut nearest: Option<f32> = None;
+    for (exterior, holes) in &entry.polygons {
+        for ring in std::iter::once(exterior).chain(holes.iter()) {
+            for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+                if let Some(t) = segment_intersection_t(origin, direction, *a, *b)
+                    && nearest.is_none_or(|current| t < current)
+                {
+                    nearest = Some(t);
+                }
+            }
+        }
+    }
+    nearest.map(|t| {
+        // Extend slightly into the silhouette so antialiasing cannot
+        // leave a visible gap at the join.
+        let t = t + 0.15;
+        [origin[0] + direction[0] * t, origin[1] + direction[1] * t]
+    })
+}
+
+fn neck_endpoints(
+    entries: &[Entry],
+    a: usize,
+    b: usize,
+    midpoint: [f32; 3],
+    normal: [f32; 3],
+) -> Option<[[f32; 2]; 2]> {
+    if normal[1].abs() > 0.5 {
+        return None;
+    }
+    let origin = [midpoint[0], midpoint[2]];
+    let direction = [normal[0], normal[2]];
+    let length = direction[0].hypot(direction[1]);
+    if length < 0.01 {
+        return None;
+    }
+    let direction = [direction[0] / length, direction[1] / length];
+    let fallback = |sign: f32| {
+        [
+            origin[0] + direction[0] * sign * 2.75,
+            origin[1] + direction[1] * sign * 2.75,
+        ]
+    };
+    Some([
+        ray_to_silhouette(&entries[a], origin, [-direction[0], -direction[1]])
+            .unwrap_or_else(|| fallback(-1.0)),
+        ray_to_silhouette(&entries[b], origin, direction).unwrap_or_else(|| fallback(1.0)),
+    ])
+}
+
+fn transformed_polygons(
+    piece: &Piece,
+    position: [f32; 3],
+    yaw_degrees: f32,
+) -> Vec<(Vec<[f32; 2]>, Vec<Vec<[f32; 2]>>)> {
+    let mut floorplan = piece.floorplan.clone();
+    sanitize_floorplan(&mut floorplan);
+    if !floorplan.is_valid() {
+        return Vec::new();
+    }
+    let angle = yaw_degrees.to_radians();
+    let (sin, cos) = angle.sin_cos();
+    floorplan
+        .polygons
+        .iter()
+        .map(|polygon| {
+            let transform = |ring: &[[f32; 2]]| {
+                ring.iter()
+                    .map(|point| {
+                        // Match rules::rotate quarter turns, extended
+                        // to authored attachment yaw in degrees.
+                        [
+                            point[0] * cos + point[1] * sin + position[0],
+                            -point[0] * sin + point[1] * cos + position[2],
+                        ]
+                    })
+                    .collect::<Vec<_>>()
+            };
+            (
+                transform(&polygon.exterior),
+                polygon.holes.iter().map(|hole| transform(hole)).collect(),
+            )
+        })
+        .collect()
+}
+
 fn compose(
     pieces: &(impl PieceLookup + ?Sized),
     placements: &[Placement],
     attachments: &[Attachment],
+    show_interior: bool,
 ) -> Composed {
     let mut entries = Vec::new();
     for placement in placements.iter().take(5000) {
-        if !placement.position.iter().all(|v| v.is_finite()) {
+        if !placement.position.iter().all(|value| value.is_finite()) {
             continue;
         }
         let piece = find_piece(pieces, &placement.tech);
-        if let Some(piece) = piece
-            && !piece.is_floorplan_piece()
-        {
+        let interior = piece.is_some_and(|piece| piece.is_interior_floorplan_piece());
+        if interior && !show_interior {
             continue;
         }
-        let polygons = piece
-            .filter(|piece| piece.floorplan.is_valid())
-            .map(|piece| {
-                piece
-                    .floorplan
-                    .polygons
-                    .iter()
-                    .map(|polygon| {
-                        let transform = |ring: &[[f32; 2]]| {
-                            ring.iter()
-                                .map(|point| {
-                                    let rotated = rotate([point[0], 0.0, point[1]], placement.yaw);
-                                    [
-                                        rotated[0] + placement.position[0],
-                                        rotated[2] + placement.position[2],
-                                    ]
-                                })
-                                .collect::<Vec<_>>()
-                        };
-                        (
-                            transform(&polygon.exterior),
-                            polygon.holes.iter().map(|hole| transform(hole)).collect(),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let ports = piece
-            .map(|piece| {
-                let source = if piece.floorplan.ports.is_empty() {
-                    &piece.connectors
-                } else {
-                    &piece.floorplan.ports
-                };
-                source
-                    .iter()
-                    .filter(|port| port.kind == "connection")
-                    .map(|port| {
-                        (
-                            world(port.position, placement),
-                            rotate(port.normal.map(|v| v as f32), placement.yaw),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let polygons = piece.map_or_else(Vec::new, |piece| {
+            transformed_polygons(piece, placement.position, placement.yaw as f32 * 90.0)
+        });
+        let missing_shape = piece.is_some_and(|piece| {
+            piece.has_usable_geometry() && (piece.is_floorplan_piece() || show_interior)
+        }) && polygons.is_empty();
         entries.push(Entry {
             name: piece.map_or_else(|| placement.tech.clone(), |piece| piece.display_label()),
+            tech: placement.tech.clone(),
+            cell_type: piece.map_or_else(String::new, |piece| piece.cell_type.clone()),
             exterior: piece.is_some_and(|piece| piece.kind == "exterior"),
-            unknown: polygons.is_empty(),
+            interior,
+            unknown: piece.is_none(),
+            missing_shape,
             position: placement.position,
             levels: entry_levels(piece, placement),
             polygons,
-            ports,
+            ports: if interior {
+                Vec::new()
+            } else {
+                piece.map_or_else(Vec::new, |piece| dedup_connectors(piece, placement, true))
+            },
+            walls: if interior {
+                Vec::new()
+            } else {
+                piece.map_or_else(Vec::new, |piece| dedup_connectors(piece, placement, false))
+            },
+            cells: if interior {
+                BTreeSet::new()
+            } else {
+                piece.map_or_else(BTreeSet::new, |piece| occupied_cells(piece, placement))
+            },
         });
     }
 
-    // Pair authored ports exactly as placement snapping does: opposite
-    // normals at the same world point. Unpaired ports stay closed and
-    // draw nothing.
+    let mut joins = Vec::new();
+
+    // Exact socket pairs first: current connectors and imported
+    // floorplan ports are unioned and deduplicated, so a connector
+    // correction is never hidden by an older port copy.
     #[derive(Clone, Copy)]
     struct PortRef {
         entry: usize,
+        index: usize,
         position: [f32; 3],
         normal: [f32; 3],
     }
@@ -155,51 +313,273 @@ fn compose(
         .iter()
         .enumerate()
         .flat_map(|(entry, item)| {
-            item.ports.iter().map(move |(position, normal)| PortRef {
-                entry,
-                position: *position,
-                normal: *normal,
-            })
+            item.ports
+                .iter()
+                .enumerate()
+                .map(move |(index, (position, normal))| PortRef {
+                    entry,
+                    index,
+                    position: *position,
+                    normal: *normal,
+                })
         })
         .collect();
-    let mut used = vec![false; ports.len()];
-    let mut joins = Vec::new();
+    let mut socket_candidates = Vec::new();
     for (i, a) in ports.iter().enumerate() {
-        if used[i] {
+        for (j, b) in ports.iter().enumerate().skip(i + 1) {
+            if a.entry == b.entry
+                || !(0..3).all(|axis| (a.normal[axis] + b.normal[axis]).abs() < 0.01)
+            {
+                continue;
+            }
+            let separation = distance(a.position, b.position);
+            if separation < 0.35 {
+                socket_candidates.push((separation, i, j));
+            }
+        }
+    }
+    socket_candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut used_ports = BTreeSet::new();
+    for (_, i, j) in socket_candidates {
+        let (a, b) = (ports[i], ports[j]);
+        if !used_ports.insert((a.entry, a.index)) || !used_ports.insert((b.entry, b.index)) {
             continue;
         }
-        let partner = ports.iter().enumerate().find(|(j, b)| {
-            *j != i
-                && !used[*j]
-                && b.entry != a.entry
-                && (0..3).all(|axis| (a.normal[axis] + b.normal[axis]).abs() < 0.01)
-                && (0..3)
-                    .map(|axis| (a.position[axis] - b.position[axis]).powi(2))
-                    .sum::<f32>()
-                    .sqrt()
-                    < 0.06
-        });
-        if let Some((j, b)) = partner {
-            used[i] = true;
-            used[j] = true;
-            let vertical = a.normal[1].abs() > 0.5;
-            let mut levels = entries[a.entry].levels.clone();
-            levels.extend(entries[b.entry].levels.iter().copied());
-            joins.push(Join {
-                position: a.position,
+        let position = std::array::from_fn(|axis| (a.position[axis] + b.position[axis]) * 0.5);
+        let vertical = a.normal[1].abs() > 0.5;
+        let mut levels = entries[a.entry].levels.clone();
+        levels.extend(entries[b.entry].levels.iter().copied());
+        add_join(
+            &mut joins,
+            Join {
+                position,
                 normal: a.normal,
                 levels,
                 vertical,
                 door: false,
-            });
+                endpoints: neck_endpoints(&entries, a.entry, b.entry, position, a.normal),
+                entries: Some((a.entry, b.entry)),
+            },
+        );
+    }
+
+    // Wall-slot pairs cover pieces whose socket copies disagree or
+    // are absent. Facing walls must align laterally; the neck spans
+    // the actual wall faces rather than a fixed screen length.
+    #[derive(Clone, Copy)]
+    struct WallRef {
+        entry: usize,
+        index: usize,
+        position: [f32; 3],
+        normal: [f32; 3],
+    }
+    let walls: Vec<WallRef> = entries
+        .iter()
+        .enumerate()
+        .flat_map(|(entry, item)| {
+            item.walls
+                .iter()
+                .enumerate()
+                .map(move |(index, (position, normal))| WallRef {
+                    entry,
+                    index,
+                    position: *position,
+                    normal: *normal,
+                })
+        })
+        .collect();
+    let mut wall_candidates = Vec::new();
+    for (i, a) in walls.iter().enumerate() {
+        if a.normal[1].abs() > 0.5 {
+            continue;
+        }
+        for (j, b) in walls.iter().enumerate().skip(i + 1) {
+            if a.entry == b.entry
+                || b.normal[1].abs() > 0.5
+                || !(0..3).all(|axis| (a.normal[axis] + b.normal[axis]).abs() < 0.01)
+                || (a.position[1] - b.position[1]).abs() > 0.4
+            {
+                continue;
+            }
+            let delta: [f32; 3] = std::array::from_fn(|axis| b.position[axis] - a.position[axis]);
+            let separation = (0..3).map(|axis| delta[axis] * a.normal[axis]).sum::<f32>();
+            let lateral = (0..3)
+                .map(|axis| delta[axis] - a.normal[axis] * separation)
+                .map(|value| value * value)
+                .sum::<f32>()
+                .sqrt();
+            if (-0.1..=6.5).contains(&separation) && lateral < 0.4 {
+                wall_candidates.push((lateral + separation.abs() * 0.01, i, j));
+            }
+        }
+    }
+    wall_candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut used_walls = BTreeSet::new();
+    for (_, i, j) in wall_candidates {
+        let (a, b) = (walls[i], walls[j]);
+        if !used_walls.insert((a.entry, a.index)) || !used_walls.insert((b.entry, b.index)) {
+            continue;
+        }
+        let position = std::array::from_fn(|axis| (a.position[axis] + b.position[axis]) * 0.5);
+        let mut levels = entries[a.entry].levels.clone();
+        levels.extend(entries[b.entry].levels.iter().copied());
+        add_join(
+            &mut joins,
+            Join {
+                position,
+                normal: a.normal,
+                levels,
+                vertical: false,
+                door: false,
+                endpoints: Some([
+                    [a.position[0], a.position[2]],
+                    [b.position[0], b.position[2]],
+                ]),
+                entries: Some((a.entry, b.entry)),
+            },
+        );
+    }
+
+    // Occupied-cell adjacency is the fallback for stacked rooms and
+    // pieces without usable socket/wall evidence. Foundations and
+    // exterior components do not create room joins merely by touching.
+    for a_index in 0..entries.len() {
+        for b_index in a_index + 1..entries.len() {
+            let (a, b) = (&entries[a_index], &entries[b_index]);
+            if a.exterior
+                || b.exterior
+                || a.cell_type == "Foundation"
+                || b.cell_type == "Foundation"
+                || a.cells.is_empty()
+                || b.cells.is_empty()
+            {
+                continue;
+            }
+            let mut horizontal_faces = Vec::new();
+            let mut stacked_cells = Vec::new();
+            for cell in &a.cells {
+                for axis in [0usize, 2usize] {
+                    for sign in [-1i32, 1] {
+                        let mut neighbour = *cell;
+                        neighbour[axis] += sign;
+                        if b.cells.contains(&neighbour) {
+                            let mut face = [0.0; 3];
+                            for dimension in 0..3 {
+                                face[dimension] = cell[dimension] as f32 * CELL_SIZE[dimension];
+                            }
+                            face[axis] += sign as f32 * CELL_SIZE[axis] * 0.5;
+                            horizontal_faces.push((axis, sign, face));
+                        }
+                    }
+                }
+                let above = [cell[0], cell[1] + 1, cell[2]];
+                let below = [cell[0], cell[1] - 1, cell[2]];
+                if b.cells.contains(&above) || b.cells.contains(&below) {
+                    stacked_cells.push(*cell);
+                }
+            }
+            if !stacked_cells.is_empty() {
+                let centroid = [
+                    stacked_cells
+                        .iter()
+                        .map(|cell| cell[0] as f32 * CELL_SIZE[0])
+                        .sum::<f32>()
+                        / stacked_cells.len() as f32,
+                    (a.position[1] + b.position[1]) * 0.5,
+                    stacked_cells
+                        .iter()
+                        .map(|cell| cell[2] as f32 * CELL_SIZE[2])
+                        .sum::<f32>()
+                        / stacked_cells.len() as f32,
+                ];
+                let already = joins.iter().any(|join| {
+                    join.vertical
+                        && join.entries.is_some_and(|pair| {
+                            pair == (a_index, b_index) || pair == (b_index, a_index)
+                        })
+                });
+                if !already {
+                    let mut levels = a.levels.clone();
+                    levels.extend(b.levels.iter().copied());
+                    add_join(
+                        &mut joins,
+                        Join {
+                            position: centroid,
+                            normal: [0.0, 1.0, 0.0],
+                            levels,
+                            vertical: true,
+                            door: false,
+                            endpoints: None,
+                            entries: Some((a_index, b_index)),
+                        },
+                    );
+                }
+            }
+            // One fallback neck per shared direction, at the centroid
+            // of that direction's shared faces.
+            for axis in [0usize, 2usize] {
+                for sign in [-1i32, 1] {
+                    let faces: Vec<[f32; 3]> = horizontal_faces
+                        .iter()
+                        .filter(|(face_axis, face_sign, _)| {
+                            *face_axis == axis && *face_sign == sign
+                        })
+                        .map(|(_, _, face)| *face)
+                        .collect();
+                    if faces.is_empty() {
+                        continue;
+                    }
+                    let centroid = std::array::from_fn(|dimension| {
+                        faces.iter().map(|face| face[dimension]).sum::<f32>() / faces.len() as f32
+                    });
+                    let mut normal = [0.0; 3];
+                    normal[axis] = sign as f32;
+                    let already = joins.iter().any(|join| {
+                        !join.vertical
+                            && join.entries.is_some_and(|pair| {
+                                pair == (a_index, b_index) || pair == (b_index, a_index)
+                            })
+                            && (join.normal[axis].abs() - 1.0).abs() < 0.01
+                    });
+                    if already {
+                        continue;
+                    }
+                    let mut levels = a.levels.clone();
+                    levels.extend(b.levels.iter().copied());
+                    add_join(
+                        &mut joins,
+                        Join {
+                            position: centroid,
+                            normal,
+                            levels,
+                            vertical: false,
+                            door: false,
+                            endpoints: neck_endpoints(&entries, a_index, b_index, centroid, normal),
+                            entries: Some((a_index, b_index)),
+                        },
+                    );
+                }
+            }
         }
     }
 
-    // Ladder/bulkhead attachments are interiors, so no shape; mark only
-    // the route or door they create.
+    // Ladder, bulkhead and hatch attachments have no footprint; mark
+    // only the route or door they create.
     let placement_by_id: HashMap<u64, &Placement> = placements
         .iter()
         .map(|placement| (placement.id, placement))
+        .collect();
+    let entry_by_placement: HashMap<u64, usize> = placements
+        .iter()
+        .filter_map(|placement| {
+            entries
+                .iter()
+                .position(|entry| {
+                    entry.tech == placement.tech
+                        && distance(entry.position, placement.position) < 0.01
+                })
+                .map(|index| (placement.id, index))
+        })
         .collect();
     for attachment in attachments.iter().take(5000) {
         let Some(piece) = find_piece(pieces, &attachment.tech) else {
@@ -207,7 +587,14 @@ fn compose(
         };
         let ladder = piece.occupancy == "ladder";
         let bulkhead = piece.occupancy == "bulkhead";
-        if !ladder && !bulkhead {
+        let hatch = piece.occupancy == "wall"
+            && (piece.key() == "BaseHatch"
+                || piece
+                    .extra
+                    .get("face_type")
+                    .and_then(|value| value.as_str())
+                    == Some("Hatch"));
+        if !ladder && !bulkhead && !hatch {
             continue;
         }
         let Some(parent) = placement_by_id.get(&attachment.parent_id) else {
@@ -216,7 +603,20 @@ fn compose(
         let position = attachment_transform(pieces, parent, piece, attachment.wall_slot)
             .map(|(position, _)| position)
             .unwrap_or(parent.position);
-        let parent_levels = find_piece(pieces, &parent.tech)
+        let parent_piece = find_piece(pieces, &parent.tech);
+        let normal = if ladder {
+            [0.0, 1.0, 0.0]
+        } else {
+            parent_piece
+                .and_then(|owner| {
+                    attachment
+                        .wall_slot
+                        .and_then(|slot| owner.walls.get(slot))
+                        .map(|wall| rotate(wall.normal.map(|value| value as f32), parent.yaw))
+                })
+                .unwrap_or([1.0, 0.0, 0.0])
+        };
+        let parent_levels = parent_piece
             .map(|owner| entry_levels(Some(owner), parent))
             .unwrap_or_else(|| BTreeSet::from([level_of_y(parent.position[1])]));
         let levels = if ladder {
@@ -225,13 +625,112 @@ fn compose(
         } else {
             parent_levels
         };
-        joins.push(Join {
-            position,
-            normal: [0.0, if ladder { 1.0 } else { 0.0 }, 0.0],
-            levels,
-            vertical: ladder,
-            door: bulkhead,
+        let endpoints = (!ladder).then(|| {
+            let direction = [normal[0], normal[2]];
+            [
+                [
+                    position[0] - direction[0] * 1.25,
+                    position[2] - direction[1] * 1.25,
+                ],
+                [
+                    position[0] + direction[0] * 1.25,
+                    position[2] + direction[1] * 1.25,
+                ],
+            ]
         });
+        add_join(
+            &mut joins,
+            Join {
+                position,
+                normal,
+                levels,
+                vertical: ladder,
+                door: bulkhead || hatch,
+                endpoints,
+                entries: entry_by_placement
+                    .get(&attachment.parent_id)
+                    .map(|index| (*index, *index)),
+            },
+        );
+    }
+
+    if show_interior {
+        for attachment in attachments.iter().take(5000) {
+            let Some(piece) = find_piece(pieces, &attachment.tech) else {
+                continue;
+            };
+            if !piece.is_interior_floorplan_piece() {
+                continue;
+            }
+            let Some(parent) = placement_by_id.get(&attachment.parent_id) else {
+                continue;
+            };
+            let transform = if piece.occupancy == "ladder" {
+                ladder_render_transform(pieces, placements, parent, piece, attachment.wall_slot)
+            } else if piece.occupancy == "partition" {
+                attachment.wall_slot.and_then(|slot| {
+                    let owner = find_piece(pieces, &parent.tech)?;
+                    let cell = *owner.grid_cells.get(slot / 4)?;
+                    let normals = [[0, 0, 1], [0, 0, -1], [1, 0, 0], [-1, 0, 0]];
+                    let normal = normals[slot % 4];
+                    let local = std::array::from_fn(|axis| {
+                        cell[axis] as f32 * CELL_SIZE[axis]
+                            + normal[axis] as f32 * CELL_SIZE[axis] * 0.5
+                    });
+                    let world_normal = rotate(normal.map(|value| value as f32), parent.yaw);
+                    Some((
+                        world(local, parent),
+                        world_normal[0].atan2(world_normal[2]).to_degrees(),
+                    ))
+                })
+            } else if piece.occupancy == "partition_door" {
+                attachment
+                    .wall_slot
+                    .and_then(|slot| {
+                        partition_visual(
+                            pieces,
+                            placements,
+                            attachments,
+                            attachment.parent_id,
+                            slot / 4,
+                        )
+                    })
+                    .map(|visual| (visual.door_position, visual.door_yaw))
+                    .or_else(|| attachment_transform(pieces, parent, piece, attachment.wall_slot))
+            } else {
+                attachment_transform(pieces, parent, piece, attachment.wall_slot)
+            };
+            let Some((position, yaw)) = transform else {
+                // Free furniture attachments carry no saved position;
+                // never invent one.
+                continue;
+            };
+            let polygons = transformed_polygons(piece, position, yaw);
+            let parent_levels = find_piece(pieces, &parent.tech)
+                .map(|owner| entry_levels(Some(owner), parent))
+                .unwrap_or_else(|| BTreeSet::from([level_of_y(parent.position[1])]));
+            let levels = if piece.occupancy == "ladder" {
+                let lower = parent_levels.iter().next().copied().unwrap_or(0);
+                BTreeSet::from([lower, lower + 1])
+            } else {
+                parent_levels
+            };
+            entries.push(Entry {
+                name: piece.display_label(),
+                tech: attachment.tech.clone(),
+                cell_type: piece.cell_type.clone(),
+                exterior: false,
+                interior: true,
+                unknown: false,
+                missing_shape: piece.has_usable_geometry() && polygons.is_empty(),
+                position,
+                levels,
+                polygons,
+                ports: Vec::new(),
+                walls: Vec::new(),
+                cells: BTreeSet::new(),
+            });
+        }
     }
 
     let levels = entries
@@ -240,10 +739,12 @@ fn compose(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
+    let needs_reimport = entries.iter().any(|entry| entry.missing_shape);
     Composed {
         entries,
         joins,
         levels,
+        needs_reimport,
     }
 }
 
@@ -256,19 +757,58 @@ fn signed_area(points: &[[f32; 2]]) -> f32 {
         * 0.5
 }
 
+fn cross(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f32 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
 fn point_in_triangle(point: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> bool {
-    let cross = |p: [f32; 2], q: [f32; 2], r: [f32; 2]| {
-        (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
-    };
     let signs = [cross(a, b, point), cross(b, c, point), cross(c, a, point)];
     // Strictly inside only: bridged holes repeat vertices, and a
     // point on an ear edge must not block clipping that ear.
-    signs.iter().all(|v| *v > 1e-6) || signs.iter().all(|v| *v < -1e-6)
+    signs.iter().all(|value| *value > 1e-6) || signs.iter().all(|value| *value < -1e-6)
 }
 
-/// Ear-clip one simple ring. Imported silhouettes are simplified and
-/// bounded, so this stays small; a malformed ring yields no fill rather
-/// than looping forever.
+fn point_in_ring(point: [f32; 2], ring: &[[f32; 2]]) -> bool {
+    let mut inside = false;
+    for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+        if (a[1] > point[1]) != (b[1] > point[1]) {
+            let x = a[0] + (point[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+            if point[0] < x {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+fn segments_cross(a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2]) -> bool {
+    let first = cross(a, b, c) * cross(a, b, d);
+    let second = cross(c, d, a) * cross(c, d, b);
+    first < -1e-9 && second < -1e-9
+}
+
+fn bridge_is_visible(
+    from: [f32; 2],
+    to: [f32; 2],
+    exterior: &[[f32; 2]],
+    holes: &[Vec<[f32; 2]>],
+) -> bool {
+    let midpoint = [(from[0] + to[0]) * 0.5, (from[1] + to[1]) * 0.5];
+    if !point_in_ring(midpoint, exterior) || holes.iter().any(|hole| point_in_ring(midpoint, hole))
+    {
+        return false;
+    }
+    std::iter::once(exterior)
+        .chain(holes.iter().map(Vec::as_slice))
+        .all(|ring| {
+            ring.iter()
+                .zip(ring.iter().cycle().skip(1))
+                .all(|(a, b)| !segments_cross(from, to, *a, *b))
+        })
+}
+
+/// Ear-clip one sanitised simple ring. A malformed ring yields no
+/// fill rather than looping forever or spilling outside the shape.
 fn triangulate_ring(points: &[[f32; 2]]) -> Vec<[[f32; 2]; 3]> {
     if points.len() < 3 {
         return Vec::new();
@@ -287,8 +827,7 @@ fn triangulate_ring(points: &[[f32; 2]]) -> Vec<[[f32; 2]; 3]> {
             let current = order[index];
             let next = order[(index + 1) % order.len()];
             let (a, b, c) = (points[previous], points[current], points[next]);
-            let cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
-            if cross <= 1e-9 {
+            if cross(a, b, c) <= 1e-9 {
                 continue;
             }
             if order.iter().any(|other| {
@@ -312,41 +851,49 @@ fn triangulate_ring(points: &[[f32; 2]]) -> Vec<[[f32; 2]; 3]> {
     triangles
 }
 
-/// Bridge each hole into the exterior ring, then ear-clip. The bridge
-/// is traversed twice in opposite directions, which keeps the hole
-/// unfilled without needing a general polygon tessellator dependency.
+/// Bridge each hole through a visible segment, ear-clip, then verify
+/// triangulated area against polygon area. Any failure returns no
+/// fill; the separately drawn outline remains accurate.
 fn triangulate_polygon(exterior: &[[f32; 2]], holes: &[Vec<[f32; 2]>]) -> Vec<[[f32; 2]; 3]> {
-    let mut ring = exterior.to_vec();
+    let exterior = sanitize_ring(exterior);
+    if exterior.is_empty() {
+        return Vec::new();
+    }
+    let holes: Vec<Vec<[f32; 2]>> = holes
+        .iter()
+        .map(|hole| sanitize_ring(hole))
+        .filter(|hole| ring_area(hole) >= crate::base_planner_rules::FLOORPLAN_MIN_HOLE_AREA)
+        .collect();
+    let expected = ring_area(&exterior) - holes.iter().map(|hole| ring_area(hole)).sum::<f32>();
+    if expected <= 0.0 {
+        return Vec::new();
+    }
+    let mut ring = exterior.clone();
     if signed_area(&ring) < 0.0 {
         ring.reverse();
     }
-    for hole in holes {
-        if hole.len() < 3 {
-            continue;
-        }
+    for hole in &holes {
         let mut hole = hole.clone();
         if signed_area(&hole) > 0.0 {
             hole.reverse();
         }
-        let hole_start = hole
-            .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a[0].total_cmp(&b[0]))
-            .map(|(index, _)| index)
-            .unwrap_or(0);
-        let hole_point = hole[hole_start];
-        let Some(outer_index) = ring
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| {
-                let distance =
-                    |p: &[f32; 2]| (p[0] - hole_point[0]).powi(2) + (p[1] - hole_point[1]).powi(2);
-                distance(a).total_cmp(&distance(b))
-            })
-            .map(|(index, _)| index)
-        else {
-            continue;
+        let mut best: Option<(f32, usize, usize)> = None;
+        for (hole_index, hole_point) in hole.iter().enumerate() {
+            for (outer_index, outer_point) in ring.iter().enumerate() {
+                if !bridge_is_visible(*hole_point, *outer_point, &exterior, &holes) {
+                    continue;
+                }
+                let distance = (hole_point[0] - outer_point[0]).powi(2)
+                    + (hole_point[1] - outer_point[1]).powi(2);
+                if best.is_none_or(|(current, _, _)| distance < current) {
+                    best = Some((distance, hole_index, outer_index));
+                }
+            }
+        }
+        let Some((_, hole_start, outer_index)) = best else {
+            return Vec::new();
         };
+        let hole_point = hole[hole_start];
         let outer_point = ring[outer_index];
         let mut bridged = ring[..=outer_index].to_vec();
         for offset in 0..hole.len() {
@@ -357,20 +904,16 @@ fn triangulate_polygon(exterior: &[[f32; 2]], holes: &[Vec<[f32; 2]>]) -> Vec<[[
         bridged.extend_from_slice(&ring[outer_index + 1..]);
         ring = bridged;
     }
-    triangulate_ring(&ring)
-}
-
-fn point_in_ring(point: [f32; 2], ring: &[[f32; 2]]) -> bool {
-    let mut inside = false;
-    for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
-        if (a[1] > point[1]) != (b[1] > point[1]) {
-            let x = a[0] + (point[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
-            if point[0] < x {
-                inside = !inside;
-            }
-        }
+    let triangles = triangulate_ring(&ring);
+    let area: f32 = triangles
+        .iter()
+        .map(|triangle| signed_area(triangle).abs())
+        .sum();
+    if (area - expected).abs() > (expected * 0.002).max(0.02) {
+        Vec::new()
+    } else {
+        triangles
     }
-    inside
 }
 
 fn alpha(color: Color32, alpha: u8) -> Color32 {
@@ -389,7 +932,7 @@ pub fn show(
     height: f32,
     _compact: bool,
 ) {
-    let composed = compose(pieces, placements, attachments);
+    let composed = compose(pieces, placements, attachments, state.show_interior);
     if composed.entries.is_empty() {
         return;
     }
@@ -413,7 +956,7 @@ pub fn show(
     let mut min = [f32::INFINITY; 2];
     let mut max = [f32::NEG_INFINITY; 2];
     for entry in &composed.entries {
-        if entry.polygons.is_empty() {
+        if entry.unknown && entry.polygons.is_empty() {
             min[0] = min[0].min(entry.position[0] - 2.5);
             max[0] = max[0].max(entry.position[0] + 2.5);
             min[1] = min[1].min(entry.position[2] - 2.5);
@@ -427,6 +970,22 @@ pub fn show(
                 max[1] = max[1].max(point[1]);
             }
         }
+    }
+    for join in &composed.joins {
+        let mut points = vec![[join.position[0], join.position[2]]];
+        if let Some(endpoints) = join.endpoints {
+            points.extend(endpoints);
+        }
+        for point in points {
+            min[0] = min[0].min(point[0]);
+            max[0] = max[0].max(point[0]);
+            min[1] = min[1].min(point[1]);
+            max[1] = max[1].max(point[1]);
+        }
+    }
+    if !min[0].is_finite() {
+        min = [-2.5, -2.5];
+        max = [2.5, 2.5];
     }
     let span = [(max[0] - min[0]).max(5.0), (max[1] - min[1]).max(5.0)];
     let scale = ((rect.width() - 24.0) / span[0])
@@ -470,12 +1029,11 @@ pub fn show(
 
     let mut draw_order: Vec<usize> = (0..composed.entries.len()).collect();
     draw_order.sort_by_key(|index| {
-        composed.entries[*index]
-            .levels
-            .iter()
-            .next()
-            .copied()
-            .unwrap_or(0)
+        let entry = &composed.entries[*index];
+        (
+            entry.interior,
+            entry.levels.iter().next().copied().unwrap_or(0),
+        )
     });
     for index in draw_order {
         let entry = &composed.entries[index];
@@ -483,11 +1041,17 @@ pub fn show(
         if fill_alpha == 0 {
             continue;
         }
-        let base = if entry.exterior {
+        let base = if entry.interior {
+            crate::ui_polish::PINK()
+        } else if entry.exterior {
             crate::ui_polish::GOLD()
         } else {
             crate::ui_polish::ACCENT()
         };
+        if entry.missing_shape || (entry.polygons.is_empty() && !entry.unknown) {
+            // Known zero-geometry pieces have no invented footprint.
+            continue;
+        }
         if entry.polygons.is_empty() {
             let point = project([entry.position[0], entry.position[2]]);
             let radius = (scale * 1.1).clamp(3.0, 9.0);
@@ -506,23 +1070,34 @@ pub fn show(
             for triangle in triangulate_polygon(exterior, holes) {
                 painter.add(egui::Shape::convex_polygon(
                     triangle.iter().map(|point| project(*point)).collect(),
-                    alpha(base, fill_alpha.saturating_sub(105)),
+                    alpha(
+                        base,
+                        fill_alpha.saturating_sub(if entry.interior { 45 } else { 105 }),
+                    ),
                     Stroke::NONE,
                 ));
             }
             for ring in std::iter::once(exterior).chain(holes.iter()) {
-                let points: Vec<Pos2> = ring.iter().map(|point| project(*point)).collect();
-                if points.len() >= 2 {
-                    painter.add(egui::Shape::closed_line(
-                        points,
-                        Stroke::new(1.4_f32, alpha(base, fill_alpha)),
-                    ));
+                // Individual clipped segments with round vertex caps:
+                // a joined path creates long miter spikes at the
+                // dense, sharp vertices in imported silhouettes.
+                let stroke = Stroke::new(1.4_f32, alpha(base, fill_alpha));
+                for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+                    painter.line_segment([project(*a), project(*b)], stroke);
+                    painter.circle_filled(project(*a), 0.7, alpha(base, fill_alpha));
                 }
             }
         }
     }
 
+    let has_shape = composed
+        .entries
+        .iter()
+        .any(|entry| !entry.polygons.is_empty());
     for join in &composed.joins {
+        if composed.needs_reimport && !has_shape {
+            break;
+        }
         if let Some(level) = selected_level
             && !join.levels.contains(&level)
         {
@@ -544,17 +1119,24 @@ pub fn show(
             ));
             painter.circle_filled(point, 1.8, Color32::WHITE);
         } else {
-            // Connector neck/door: a short filled bridge across the
-            // shared port, oriented along the port normal.
-            let normal = egui::vec2(join.normal[0], -join.normal[2]).normalized();
-            let side = egui::vec2(-normal.y, normal.x);
-            let length = (scale * 1.5).clamp(5.0, 18.0);
-            let width = (scale * 0.85).clamp(3.5, 11.0);
+            // Connector neck/door spans the actual gap between the
+            // two silhouettes (or wall faces), not a fixed length.
+            let (start, end) = join.endpoints.map_or_else(
+                || {
+                    let normal = egui::vec2(join.normal[0], -join.normal[2]).normalized();
+                    let length = (scale * 1.5).clamp(5.0, 18.0);
+                    (point - normal * length, point + normal * length)
+                },
+                |endpoints| (project(endpoints[0]), project(endpoints[1])),
+            );
+            let direction = (end - start).normalized();
+            let side = egui::vec2(-direction.y, direction.x);
+            let width = (scale * 0.55).clamp(2.5, 8.0);
             let corners = vec![
-                point - normal * length - side * width,
-                point + normal * length - side * width,
-                point + normal * length + side * width,
-                point - normal * length + side * width,
+                start - side * width,
+                end - side * width,
+                end + side * width,
+                start + side * width,
             ];
             painter.add(egui::Shape::convex_polygon(
                 corners,
@@ -571,6 +1153,29 @@ pub fn show(
         }
     }
 
+    if composed.needs_reimport {
+        let has_shape = composed
+            .entries
+            .iter()
+            .any(|entry| !entry.polygons.is_empty());
+        crate::ui_polish::painted_label(
+            &painter,
+            if has_shape {
+                rect.left_top() + egui::vec2(8.0, 8.0)
+            } else {
+                rect.center()
+            },
+            if has_shape {
+                egui::Align2::LEFT_TOP
+            } else {
+                egui::Align2::CENTER_CENTER
+            },
+            "Reimport Builder Catalogue",
+            crate::ui_polish::diagram_font(ui, 0.72),
+            crate::ui_polish::GOLD(),
+            (rect.width() - 16.0).max(1.0),
+        );
+    }
     crate::ui_polish::painted_label(
         &painter,
         rect.left_bottom() + egui::vec2(8.0, -8.0),
@@ -587,19 +1192,23 @@ pub fn show(
             center[0] + (pointer.x - rect.center().x) / scale,
             center[1] - (pointer.y - rect.center().y) / scale,
         ];
-        if let Some(entry) = composed.entries.iter().rev().find(|entry| {
-            entry_alpha(entry) > 0
-                && (entry.polygons.iter().any(|(exterior, holes)| {
-                    point_in_ring(world, exterior)
-                        && !holes.iter().any(|hole| point_in_ring(world, hole))
-                }) || (entry.polygons.is_empty()
-                    && (world[0] - entry.position[0]).hypot(world[1] - entry.position[2]) < 2.5))
-        }) {
-            response.clone().hover_text_once(if entry.unknown {
-                format!("{} – no imported shape", entry.name)
-            } else {
-                entry.name.clone()
-            });
+        if let Some((_, entry)) = composed
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                entry_alpha(entry) > 0
+                    && (entry.polygons.iter().any(|(exterior, holes)| {
+                        point_in_ring(world, exterior)
+                            && !holes.iter().any(|hole| point_in_ring(world, hole))
+                    }) || (entry.unknown
+                        && entry.polygons.is_empty()
+                        && (world[0] - entry.position[0]).hypot(world[1] - entry.position[2])
+                            < 2.5))
+            })
+            .max_by_key(|(index, entry)| (entry.interior, *index))
+        {
+            response.clone().hover_text_once(entry.name.clone());
         }
     }
 
@@ -620,6 +1229,7 @@ pub fn show(
             crate::ui_polish::text_width(ui, "Level 99"),
             "base-floorplan-level",
         );
+        ui.checkbox(&mut state.show_interior, "Show Interior");
         if composed
             .entries
             .iter()
@@ -717,7 +1327,7 @@ mod tests {
             placed(5, "Radio", [0.0, 0.0, 0.0], 0),
             placed(6, "ModdedPiece", [20.0, 0.0, 0.0], 0),
         ];
-        let composed = compose(&pieces, &placements, &[]);
+        let composed = compose(&pieces, &placements, &[], false);
         assert_eq!(composed.entries.len(), 5);
         assert!(composed.entries.iter().any(|entry| entry.exterior));
         assert!(composed.entries.iter().any(|entry| entry.unknown));
@@ -749,6 +1359,291 @@ mod tests {
         ) || signed_area(triangle).abs() < 0.01));
     }
 
+    fn shaped_piece(
+        tech: &str,
+        cells: Vec<[i32; 3]>,
+        exterior: Vec<[f32; 2]>,
+        connectors: Vec<Connector>,
+    ) -> Piece {
+        let mut piece = piece(tech, "BasePieces", "base_cell");
+        piece.grid_cells = cells;
+        piece.floorplan.polygons = vec![FloorplanPolygon {
+            exterior,
+            holes: Vec::new(),
+        }];
+        piece.connectors = connectors.clone();
+        piece.floorplan.ports = connectors;
+        piece
+    }
+
+    fn connector(position: [f32; 3], normal: [i32; 3]) -> Connector {
+        Connector {
+            position,
+            normal,
+            kind: "connection".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn screenshot_base_joins_reach_silhouettes_and_stack() {
+        let large_cells: Vec<[i32; 3]> = (0..6)
+            .flat_map(|x| (0..3).map(move |z| [x, 0, z]))
+            .collect();
+        let large = shaped_piece(
+            "BaseLargeRoom",
+            large_cells,
+            vec![
+                [-1.68, -1.72],
+                [26.68, -1.72],
+                [26.68, 11.72],
+                [-1.68, 11.72],
+            ],
+            vec![
+                connector([27.5, 0.0, 5.0], [1, 0, 0]),
+                connector([-2.5, 0.0, 5.0], [-1, 0, 0]),
+                connector([10.0, 0.0, -2.5], [0, 0, -1]),
+            ],
+        );
+        let moonpool = shaped_piece(
+            "BaseMoonpool",
+            (0..4)
+                .flat_map(|x| (0..3).map(move |z| [x, 0, z]))
+                .collect(),
+            vec![
+                [-1.08, -1.26],
+                [16.08, -1.26],
+                [16.08, 11.26],
+                [-1.08, 11.26],
+            ],
+            vec![connector([-2.5, 0.0, 5.0], [-1, 0, 0])],
+        );
+        let observatory = shaped_piece(
+            "BaseObservatory",
+            vec![[0, 0, 0]],
+            vec![[-2.69, -2.91], [2.5, -2.91], [2.5, 2.91], [-2.69, 2.91]],
+            vec![connector([2.5, 0.0, 0.0], [1, 0, 0])],
+        );
+        let mut room = shaped_piece(
+            "BaseRoom",
+            (0..3)
+                .flat_map(|x| (0..3).map(move |z| [x, 0, z]))
+                .collect(),
+            vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
+            vec![connector([5.0, 0.0, 12.5], [0, 0, 1])],
+        );
+        room.walls = vec![connector([10.0, 0.0, 5.0], [1, 0, 0])];
+        let mut hatch = piece("BaseHatch", "BasePieces", "face");
+        hatch.occupancy = "wall".into();
+        hatch
+            .extra
+            .insert("face_type".into(), serde_json::json!("Hatch"));
+        let pieces = vec![large, moonpool, observatory, room, hatch];
+        let placements = vec![
+            placed(1, "BaseLargeRoom", [0.0, 0.0, 0.0], 0),
+            placed(2, "BaseLargeRoom", [0.0, CELL_SIZE[1], 0.0], 0),
+            placed(3, "BaseMoonpool", [30.0, 0.0, 0.0], 0),
+            placed(4, "BaseObservatory", [-5.0, 0.0, 5.0], 0),
+            placed(5, "BaseRoom", [5.0, 0.0, -15.0], 0),
+        ];
+        let attachments = vec![Attachment {
+            id: 1,
+            parent_id: 5,
+            tech: "BaseHatch".into(),
+            wall_slot: Some(0),
+            ..Default::default()
+        }];
+        let composed = compose(&pieces, &placements, &attachments, false);
+        assert!(!composed.needs_reimport);
+        assert_eq!(composed.levels, vec![0, 1]);
+        assert_eq!(composed.joins.len(), 5, "{:?}", composed.joins);
+        assert_eq!(
+            composed.joins.iter().filter(|join| join.vertical).count(),
+            1
+        );
+        assert_eq!(composed.joins.iter().filter(|join| join.door).count(), 1);
+        let moonpool_join = composed
+            .joins
+            .iter()
+            .find(|join| (join.position[0] - 27.5).abs() < 0.01)
+            .unwrap();
+        let endpoints = moonpool_join.endpoints.unwrap();
+        assert!(endpoints[0][0] <= 26.68, "{endpoints:?}");
+        assert!(endpoints[1][0] >= 28.92, "{endpoints:?}");
+    }
+
+    #[test]
+    fn show_interior_adds_free_and_attached_shapes_but_markers_always() {
+        let mut room = shaped_piece(
+            "BaseRoom",
+            (0..3)
+                .flat_map(|x| (0..3).map(move |z| [x, 0, z]))
+                .collect(),
+            vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
+            Vec::new(),
+        );
+        room.cell_type = "Room".into();
+        room.walls = vec![connector([10.0, 0.0, 5.0], [1, 0, 0])];
+        let mut fabricator = piece("Fabricator", "InteriorModules", "interior");
+        fabricator.occupancy = "free".into();
+        fabricator.floorplan.polygons = vec![FloorplanPolygon {
+            exterior: vec![[-0.5, -1.0], [0.5, -1.0], [0.5, 1.0], [-0.5, 1.0]],
+            holes: Vec::new(),
+        }];
+        let mut hatch = piece("BaseHatch", "BasePieces", "face");
+        hatch.occupancy = "wall".into();
+        hatch
+            .extra
+            .insert("face_type".into(), serde_json::json!("Hatch"));
+        let mut ladder = piece("BaseLadder", "InteriorPieces", "face");
+        ladder.occupancy = "ladder".into();
+        let mut sign = piece("Sign", "Miscellaneous", "interior");
+        sign.bounds = [0.0; 6];
+        sign.floorplan.polygons.clear();
+        let pieces = vec![room, fabricator, hatch, ladder, sign];
+        let placements = vec![
+            placed(1, "BaseRoom", [0.0, 0.0, 0.0], 0),
+            placed(2, "Fabricator", [5.0, 0.0, 5.0], 1),
+            placed(3, "Sign", [2.0, 0.0, 2.0], 0),
+        ];
+        let attachments = vec![
+            Attachment {
+                id: 1,
+                parent_id: 1,
+                tech: "BaseHatch".into(),
+                wall_slot: Some(0),
+                ..Default::default()
+            },
+            Attachment {
+                id: 2,
+                parent_id: 1,
+                tech: "BaseLadder".into(),
+                wall_slot: Some(0),
+                ..Default::default()
+            },
+        ];
+        let hidden = compose(&pieces, &placements, &attachments, false);
+        assert_eq!(hidden.entries.len(), 1);
+        assert_eq!(hidden.joins.len(), 2);
+        assert!(hidden.joins.iter().any(|join| join.door));
+        assert!(hidden.joins.iter().any(|join| join.vertical));
+
+        let shown = compose(&pieces, &placements, &attachments, true);
+        assert_eq!(
+            shown.entries.iter().filter(|entry| entry.interior).count(),
+            4
+        );
+        let fabricator = shown
+            .entries
+            .iter()
+            .find(|entry| entry.tech == "Fabricator")
+            .unwrap();
+        let points = &fabricator.polygons[0].0;
+        let x_span = points.iter().map(|point| point[0]).fold(f32::MIN, f32::max)
+            - points.iter().map(|point| point[0]).fold(f32::MAX, f32::min);
+        let z_span = points.iter().map(|point| point[1]).fold(f32::MIN, f32::max)
+            - points.iter().map(|point| point[1]).fold(f32::MAX, f32::min);
+        assert!((x_span - 2.0).abs() < 0.01);
+        assert!((z_span - 1.0).abs() < 0.01);
+        let hatch = shown
+            .entries
+            .iter()
+            .find(|entry| entry.tech == "BaseHatch")
+            .unwrap();
+        assert_eq!(hatch.position, [10.0, 0.0, 5.0]);
+        assert_eq!(hatch.levels, BTreeSet::from([0]));
+        let ladder = shown
+            .entries
+            .iter()
+            .find(|entry| entry.tech == "BaseLadder")
+            .unwrap();
+        assert_eq!(ladder.levels, BTreeSet::from([0, 1]));
+        let sign = shown
+            .entries
+            .iter()
+            .find(|entry| entry.tech == "Sign")
+            .unwrap();
+        assert!(sign.polygons.is_empty());
+        assert!(!sign.missing_shape);
+        assert!(!shown.needs_reimport);
+    }
+
+    #[test]
+    fn missing_structural_shape_requests_catalogue_reimport() {
+        let mut room = piece("BaseRoom", "BasePieces", "base_cell");
+        room.floorplan.polygons.clear();
+        let composed = compose(
+            &[room],
+            &[placed(1, "BaseRoom", [0.0, 0.0, 0.0], 0)],
+            &[],
+            false,
+        );
+        assert!(composed.needs_reimport);
+        assert!(composed.entries[0].missing_shape);
+        assert!(!composed.entries[0].unknown);
+    }
+
+    #[test]
+    fn real_catalogue_triangulation_area_when_supplied() {
+        let Ok(path) = std::env::var("ATLAS_FLOORPLAN_CATALOGUE") else {
+            return;
+        };
+        let document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let prepared =
+            crate::base_planner_rules::prepare_catalogue_documents(&document, None).unwrap();
+        let structural: Vec<&Piece> = prepared
+            .pieces
+            .iter()
+            .filter(|piece| piece.is_floorplan_piece())
+            .collect();
+        assert_eq!(structural.len(), 20);
+        for piece in structural {
+            assert!(!piece.floorplan.polygons.is_empty(), "{}", piece.tech);
+            for polygon in &piece.floorplan.polygons {
+                let triangles = triangulate_polygon(&polygon.exterior, &polygon.holes);
+                assert!(!triangles.is_empty(), "{}", piece.tech);
+                let expected = ring_area(&polygon.exterior)
+                    - polygon
+                        .holes
+                        .iter()
+                        .map(|hole| ring_area(hole))
+                        .sum::<f32>();
+                let area: f32 = triangles
+                    .iter()
+                    .map(|triangle| signed_area(triangle).abs())
+                    .sum();
+                assert!(
+                    (area - expected).abs() <= (expected * 0.002).max(0.02),
+                    "{} area {area} expected {expected}",
+                    piece.tech
+                );
+            }
+        }
+        assert_eq!(
+            prepared
+                .pieces
+                .iter()
+                .filter(|piece| piece.is_interior_floorplan_piece())
+                .count(),
+            47
+        );
+        assert_eq!(
+            prepared
+                .pieces
+                .iter()
+                .filter(|piece| !piece.has_usable_geometry())
+                .count(),
+            1
+        );
+        let large = find_piece(&prepared.pieces, "BaseLargeRoom").unwrap();
+        assert_eq!(large.floorplan.polygons.len(), 1);
+        let moonpool = find_piece(&prepared.pieces, "BaseMoonpool").unwrap();
+        assert!(moonpool.floorplan.polygons[0].holes.is_empty());
+        let room = find_piece(&prepared.pieces, "BaseRoom").unwrap();
+        assert!(room.floorplan.polygons[0].holes.is_empty());
+    }
+
     #[test]
     fn spanning_grid_cells_assign_every_level() {
         let mut connector = piece("BaseConnector", "BasePieces", "base_cell");
@@ -757,6 +1652,7 @@ mod tests {
             &[connector],
             &[placed(1, "BaseConnector", [0.0, 0.0, 0.0], 0)],
             &[],
+            false,
         );
         assert_eq!(composed.levels, vec![0, 1]);
         assert_eq!(composed.entries[0].levels, BTreeSet::from([0, 1]));

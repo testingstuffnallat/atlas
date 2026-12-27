@@ -177,8 +177,14 @@ pub struct Dashboard {
     commands_value_search: std::collections::BTreeMap<String, String>,
     /// Commands tool filter: include commands the game never
     /// registers (or registers with no handler). Hidden by default.
-    floorplan_catalog: Vec<crate::base_planner_rules::Piece>,
-    floorplan_stamp: Option<(PathBuf, Option<std::time::SystemTime>, u64)>,
+    floorplan_catalog: crate::base_planner_rules::PieceCatalog,
+    floorplan_stamp: Option<(
+        PathBuf,
+        Option<std::time::SystemTime>,
+        u64,
+        Option<std::time::SystemTime>,
+        u64,
+    )>,
     saved_floorplan: crate::base_floorplan::FloorplanState,
     saved_floorplan_key: String,
     shared_floorplan: crate::base_floorplan::FloorplanState,
@@ -268,7 +274,7 @@ impl Default for Dashboard {
             commands_error: None,
             commands_failures: 0,
             commands_value_search: Default::default(),
-            floorplan_catalog: Vec::new(),
+            floorplan_catalog: Default::default(),
             floorplan_stamp: None,
             saved_floorplan: Default::default(),
             saved_floorplan_key: String::new(),
@@ -301,7 +307,7 @@ impl Dashboard {
         self.commands_error = None;
         self.commands_failures = 0;
         self.commands_value_search.clear();
-        self.floorplan_catalog.clear();
+        self.floorplan_catalog = Default::default();
         self.floorplan_stamp = None;
         self.saved_floorplan = Default::default();
         self.saved_floorplan_key.clear();
@@ -310,27 +316,43 @@ impl Dashboard {
     }
 
     fn load_floorplan_catalog(&mut self, root: &Path) {
-        let path = root.join("builder-catalogue.json");
-        let metadata = std::fs::metadata(&path).ok();
+        let catalogue_path = root.join("builder-catalogue.json");
+        let placement_path = root.join("placement-rules.json");
+        let stamp_for = |path: &Path| {
+            let metadata = std::fs::metadata(path).ok();
+            (
+                metadata.as_ref().and_then(|meta| meta.modified().ok()),
+                metadata.map(|meta| meta.len()).unwrap_or(0),
+            )
+        };
+        let catalogue_stamp = stamp_for(&catalogue_path);
+        let placement_stamp = stamp_for(&placement_path);
         let stamp = (
-            path.clone(),
-            metadata.as_ref().and_then(|meta| meta.modified().ok()),
-            metadata.map(|meta| meta.len()).unwrap_or(0),
+            catalogue_path.clone(),
+            catalogue_stamp.0,
+            catalogue_stamp.1,
+            placement_stamp.0,
+            placement_stamp.1,
         );
         if self.floorplan_stamp.as_ref() == Some(&stamp) {
             return;
         }
         self.floorplan_stamp = Some(stamp);
-        self.floorplan_catalog = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .and_then(|document| document["pieces"].as_array().cloned())
-            .map(|pieces| {
-                pieces
-                    .into_iter()
-                    .filter_map(|piece| serde_json::from_value(piece).ok())
-                    .filter(|piece: &crate::base_planner_rules::Piece| piece.floorplan.is_valid())
-                    .collect()
+        let read = |path: &Path| {
+            std::fs::read(path)
+                .ok()
+                .filter(|bytes| bytes.len() <= 32 * 1024 * 1024)
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        };
+        self.floorplan_catalog = read(&catalogue_path)
+            .and_then(|catalogue| {
+                let placement = read(&placement_path);
+                crate::base_planner_rules::prepare_catalogue_documents(
+                    &catalogue,
+                    placement.as_ref(),
+                )
+                .ok()
+                .map(|prepared| prepared.pieces)
             })
             .unwrap_or_default();
     }

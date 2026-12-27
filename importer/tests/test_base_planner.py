@@ -35,6 +35,16 @@ class PlannerOwnershipTests(unittest.TestCase):
             ["builder-catalogue", "placement-rules", "builder-models"],
         )
         self.assertEqual(expanded["artifacts"], [])
+        nodes = registry.script_plan(expanded)
+        catalogue = next(
+            node for node in nodes if node.get("section") == "builder-catalogue"
+        )
+        self.assertIn(
+            "tools/extract_base_planner.py", catalogue["fingerprint_files"]
+        )
+        self.assertIn(
+            "tools/base_planner_rules.py", catalogue["fingerprint_files"]
+        )
 
 
 class BuilderParserTests(unittest.TestCase):

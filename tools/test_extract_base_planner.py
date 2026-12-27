@@ -492,13 +492,108 @@ class FloorplanTests(unittest.TestCase):
             self.assertEqual(floorplan["ports"], ports)
             self.assertEqual(floorplan["y_bounds"], [-2.0, 2.0])
 
-    def test_only_base_pieces_and_exterior_components_get_shapes(self):
+    def test_structural_and_interior_floorplan_classification(self):
         self.assertTrue(planner.floorplan_piece("BasePieces", "base_cell"))
         self.assertTrue(planner.floorplan_piece("ExteriorModules", "exterior"))
-        self.assertFalse(planner.floorplan_piece("BasePieces", "face"))
-        self.assertFalse(planner.floorplan_piece("BasePieces", "module"))
-        self.assertFalse(planner.floorplan_piece("InteriorModules", "module"))
-        self.assertFalse(planner.floorplan_piece("Miscellaneous", "interior"))
+        for group, kind in [
+            ("BasePieces", "face"),
+            ("BasePieces", "module"),
+            ("InteriorModules", "interior"),
+            ("InteriorPieces", "module"),
+            ("InteriorPieces", "face"),
+            ("Miscellaneous", "interior"),
+            ("Miscellaneous", "face"),
+        ]:
+            self.assertFalse(planner.floorplan_piece(group, kind))
+            self.assertTrue(planner.interior_floorplan_piece(group, kind))
+
+    def test_floorplan_cleanup_removes_strips_and_seam_holes(self):
+        from shapely.geometry import Polygon
+
+        main = Polygon(
+            [(0, 0), (10, 0), (10, 0), (10, 10), (5, 10), (0, 10)],
+            holes=[
+                [(1, 1), (1.1, 1), (1.1, 1.1), (1, 1.1)],
+                [(4, 4), (6, 4), (6, 6), (4, 6)],
+            ],
+        )
+        strip = Polygon([(0, 11), (4, 11), (4, 11.05), (0, 11.05)])
+        records = planner._clean_floorplan_polygons([main, strip])
+        self.assertEqual(len(records), 1)
+        self.assertEqual(len(records[0]["holes"]), 1)
+        self.assertEqual(records[0]["exterior"].count([10.0, 0.0]), 1)
+        self.assertNotIn([5.0, 10.0], records[0]["exterior"])
+
+    def test_floorplan_validation_names_piece_and_counts(self):
+        piece = {
+            "tech": "BaseRoom",
+            "name": "Multipurpose room",
+            "builder_group": "BasePieces",
+            "kind": "base_cell",
+            "bounds": [0, -1, 0, 10, 1, 10],
+            "grid_cells": [[1, 0, 1]],
+            "floorplan": {"polygons": [], "ports": [], "y_bounds": [0, 0]},
+        }
+        with self.assertRaisesRegex(ValueError, "Multipurpose room.*BaseRoom"):
+            planner.validate_floorplans([piece])
+        piece["floorplan"] = {
+            "polygons": [
+                {
+                    "exterior": [[0, 0], [10, 0], [10, 10], [0, 10]],
+                    "holes": [[[4, 4], [6, 4], [6, 6], [4, 6]]],
+                }
+            ],
+            "ports": [
+                {"position": [10, 0, 5], "normal": [1, 0, 0], "kind": "connection"}
+            ],
+            "y_bounds": [-1, 1],
+        }
+        self.assertEqual(
+            planner.validate_floorplans([piece]),
+            {
+                "structural_pieces": 1,
+                "interior_pieces": 0,
+                "footprints": 1,
+                "interior_footprints": 0,
+                "zero_geometry_pieces": 0,
+                "polygons": 1,
+                "holes": 1,
+                "ports": 1,
+            },
+        )
+
+    def test_floorplan_validation_counts_interior_and_zero_geometry(self):
+        interior = {
+            "tech": "Fabricator",
+            "name": "Fabricator",
+            "builder_group": "InteriorModules",
+            "kind": "interior",
+            "bounds": [-0.5, 0, -0.5, 0.5, 1, 0.5],
+            "grid_cells": [],
+            "floorplan": {
+                "polygons": [
+                    {
+                        "exterior": [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]],
+                        "holes": [],
+                    }
+                ],
+                "ports": [],
+                "y_bounds": [0, 1],
+            },
+        }
+        sign = {
+            "tech": "Sign",
+            "name": "Sign",
+            "builder_group": "Miscellaneous",
+            "kind": "interior",
+            "bounds": [0, 0, 0, 0, 0, 0],
+            "grid_cells": [],
+            "floorplan": {"polygons": [], "ports": [], "y_bounds": [0, 0]},
+        }
+        counts = planner.validate_floorplans([interior, sign])
+        self.assertEqual(counts["interior_pieces"], 2)
+        self.assertEqual(counts["interior_footprints"], 1)
+        self.assertEqual(counts["zero_geometry_pieces"], 1)
 
     def test_floorplan_is_catalogue_owned_in_split(self):
         result = {
@@ -515,6 +610,7 @@ class FloorplanTests(unittest.TestCase):
         }
         catalogue = planner.split_document(result, "builder-catalogue")
         rules = planner.split_document(result, "placement-rules")
+        self.assertEqual(catalogue["floorplan_version"], planner.FLOORPLAN_VERSION)
         self.assertIn("floorplan", catalogue["pieces"][0])
         self.assertNotIn("floorplan", rules["pieces"][0])
 

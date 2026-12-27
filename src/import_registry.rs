@@ -67,6 +67,8 @@ pub struct Script {
     #[serde(default)]
     pub inputs: Vec<String>,
     #[serde(default)]
+    pub fingerprint_files: Vec<String>,
+    #[serde(default)]
     pub estimate: Option<Estimate>,
 }
 
@@ -714,7 +716,11 @@ pub fn tree_size(path: &Path) -> (u64, u64) {
 /// files present is Partial (Failed with a failure record), a
 /// failure at or after completion is Failed, missing outputs
 /// are Partial, size/count mismatch or a source-fingerprint
-/// mismatch against the root manifest is Stale.
+/// mismatch against the root manifest is Stale. Builder Catalogue
+/// is also Stale when its floorplan version is old or any structural
+/// piece with usable geometry lacks a valid footprint, so Basic,
+/// Advanced and Import Data
+/// all prompt the same Builder Catalogue-only reimport.
 pub fn section_statuses(root: &Path, game: atlas_core::Game) -> BTreeMap<String, SectionState> {
     let gate = dataset_gate(root, game);
     let failures = crate::import_failures::failures_for_data(root);
@@ -780,6 +786,39 @@ pub fn section_statuses(root: &Path, game: atlas_core::Game) -> BTreeMap<String,
         statuses.insert(part.key.clone(), state);
     }
     statuses
+}
+
+fn builder_catalogue_current(folder: &Path) -> bool {
+    let path = folder.join("builder-catalogue.json");
+    let Ok(bytes) = std::fs::read(&path) else {
+        return false;
+    };
+    if bytes.len() > 32 * 1024 * 1024 {
+        return false;
+    }
+    let Ok(document) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    if document["floorplan_version"].as_u64() != Some(crate::base_planner_rules::FLOORPLAN_VERSION)
+    {
+        return false;
+    }
+    let Ok(prepared) = crate::base_planner_rules::prepare_catalogue_documents(&document, None)
+    else {
+        return false;
+    };
+    let mut structural = 0usize;
+    for piece in prepared.pieces.iter() {
+        if piece.is_floorplan_piece() {
+            structural += 1;
+        }
+        if piece.has_usable_geometry()
+            && (piece.floorplan.polygons.is_empty() || !piece.floorplan.is_valid())
+        {
+            return false;
+        }
+    }
+    structural > 0
 }
 
 fn ready_section_state(
@@ -851,6 +890,9 @@ fn ready_section_state(
     if let (Some(root), Some(section)) = (root_fingerprint, section_fingerprint)
         && root != section
     {
+        return state(SectionStatus::Stale);
+    }
+    if part.key == "builder-catalogue" && !builder_catalogue_current(folder) {
         return state(SectionStatus::Stale);
     }
     state(SectionStatus::Imported)

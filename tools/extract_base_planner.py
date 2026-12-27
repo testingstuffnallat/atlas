@@ -821,31 +821,133 @@ def _combine(parts, path):
     return bounds
 
 
-def floorplan_piece(group, kind):
-    """Only structural base pieces and exterior components get footprints.
+# Bump whenever floorplan generation or its record shape changes.
+# Atlas compares this with its expected version and marks an older
+# Builder Catalogue Stale instead of drawing missing/noisy shapes.
+FLOORPLAN_VERSION = 2
+# Decorative strips beside a structural silhouette (for example the
+# eight 0.20-0.24 m2 Large Room strips beside its 361 m2 outline) are
+# not floorplan features. The largest polygon is always retained, so
+# genuinely small exterior components keep their only footprint.
+FLOORPLAN_MIN_SECONDARY_AREA = 0.35
+FLOORPLAN_MIN_SECONDARY_FRACTION = 0.02
+# Near-zero holes are mesh seams. Real openings are far larger; the
+# Vertical Connector opening in the current catalogue is 0.802 m2.
+FLOORPLAN_MIN_HOLE_AREA = 0.10
 
-    Face/module/interior attachments (hatches, windows, ladders,
-    bulkheads, furniture and similar) deliberately have no shape;
-    the floorplan may still mark an actual door or vertical route.
-    """
+
+def floorplan_piece(group, kind):
+    """Structural/exterior pieces, whose shapes are always shown."""
     return group in ("BasePieces", "ExteriorModules") and kind in (
         "base_cell",
         "exterior",
     )
 
 
+def interior_floorplan_piece(group, kind):
+    """Every non-structural catalogue piece is an interior shape.
+
+    This includes InteriorModules, InteriorPieces, Miscellaneous and
+    face/module base components such as hatches, windows, domes,
+    ladders, bulkheads, partitions and wall planters. Their shapes
+    are generated whenever assembled geometry exists and shown only
+    by the floorplan Show Interior experiment.
+    """
+    return not floorplan_piece(group, kind)
+
+
+def _ring_area(points):
+    return abs(
+        sum(
+            a[0] * b[1] - b[0] * a[1]
+            for a, b in zip(points, points[1:] + points[:1])
+        )
+        / 2.0
+    )
+
+
 def _floorplan_ring(coords):
-    points = [[round(float(x), 3), round(float(z), 3)] for x, z in coords]
-    if len(points) > 1 and points[0] == points[-1]:
+    """Round and sanitise one ring without changing its silhouette.
+
+    Duplicate/closing points, near-zero segments, collinear points and
+    backtracking spikes are removed. Those points are harmless in a
+    polygon record but produced long stroke spikes when the outline
+    was drawn as one joined path.
+    """
+    points = []
+    for x, z in coords:
+        point = [round(float(x), 3), round(float(z), 3)]
+        if not all(math.isfinite(value) for value in point):
+            return []
+        if not points or math.dist(point, points[-1]) > 0.005:
+            points.append(point)
+    if len(points) > 1 and math.dist(points[0], points[-1]) <= 0.005:
         points.pop()
-    # Rounding can collapse adjacent simplification vertices.
-    deduped = []
-    for point in points:
-        if not deduped or point != deduped[-1]:
-            deduped.append(point)
-    if len(deduped) > 1 and deduped[0] == deduped[-1]:
-        deduped.pop()
-    return deduped if len(deduped) >= 3 else []
+
+    changed = True
+    while changed and len(points) > 3:
+        changed = False
+        kept = []
+        for index, point in enumerate(points):
+            previous = points[index - 1]
+            following = points[(index + 1) % len(points)]
+            if math.dist(previous, following) <= 0.005:
+                changed = True
+                continue
+            edge = [following[0] - previous[0], following[1] - previous[1]]
+            length2 = edge[0] * edge[0] + edge[1] * edge[1]
+            if length2 <= 0.005**2:
+                changed = True
+                continue
+            fraction = (
+                (point[0] - previous[0]) * edge[0]
+                + (point[1] - previous[1]) * edge[1]
+            ) / length2
+            distance = abs(
+                edge[0] * (point[1] - previous[1])
+                - edge[1] * (point[0] - previous[0])
+            ) / math.sqrt(length2)
+            if 0.0 <= fraction <= 1.0 and distance <= 0.002:
+                changed = True
+                continue
+            kept.append(point)
+        points = kept
+    return points if len(points) >= 3 and _ring_area(points) > 1e-9 else []
+
+
+def _clean_floorplan_polygons(polygons):
+    records = []
+    for polygon in polygons:
+        if polygon.is_empty or not polygon.is_valid or polygon.area <= 0:
+            continue
+        exterior = _floorplan_ring(polygon.exterior.coords)
+        if not exterior:
+            continue
+        holes = []
+        for hole in polygon.interiors:
+            ring = _floorplan_ring(hole.coords)
+            if ring and _ring_area(ring) >= FLOORPLAN_MIN_HOLE_AREA:
+                holes.append(ring)
+        records.append({"exterior": exterior, "holes": holes})
+    if not records:
+        return []
+    largest = max(_ring_area(record["exterior"]) for record in records)
+    records = [
+        record
+        for record in records
+        if _ring_area(record["exterior"]) == largest
+        or _ring_area(record["exterior"]) >= FLOORPLAN_MIN_SECONDARY_AREA
+        or _ring_area(record["exterior"])
+        >= largest * FLOORPLAN_MIN_SECONDARY_FRACTION
+    ]
+    records.sort(
+        key=lambda record: (
+            -_ring_area(record["exterior"]),
+            min(point[0] for point in record["exterior"]),
+            min(point[1] for point in record["exterior"]),
+        )
+    )
+    return records
 
 
 def floorplan_from_geometry(parts, ports=()):
@@ -853,10 +955,10 @@ def floorplan_from_geometry(parts, ports=()):
 
     This is the actual top-down outline, not a bounding box: round
     rooms stay round, corridor arms stay narrow and a moonpool ring
-    keeps its opening as a polygon hole. Support legs are excluded by
-    the caller, matching the planner bounds; foundations themselves
-    are structural pieces and are included. Decorative trim that is
-    part of the assembled visible model remains part of the outline.
+    keeps its opening in the silhouette. Support legs are excluded by
+    the caller, matching the planner bounds. Tiny decorative polygons
+    and mesh-seam holes are removed by the documented thresholds
+    above; the largest polygon is always retained.
     """
     from shapely import Polygon, union_all
     from shapely.geometry import MultiPolygon
@@ -893,37 +995,22 @@ def floorplan_from_geometry(parts, ports=()):
     if not triangles:
         return {"polygons": [], "ports": [], "y_bounds": [0.0, 0.0]}
     shape = union_all(triangles)
+    if not shape.is_valid:
+        shape = shape.buffer(0)
     # A small tolerance removes mesh tessellation steps while keeping
     # authored curves and narrow exterior components recognisable.
     shape = shape.simplify(0.025, preserve_topology=True)
+    if not shape.is_valid:
+        shape = shape.buffer(0)
     polygons = (
         list(shape.geoms)
         if isinstance(shape, MultiPolygon)
         else [shape]
         if shape.geom_type == "Polygon"
-        else []
-    )
-    records = []
-    for polygon in polygons:
-        if polygon.is_empty or polygon.area < 0.002:
-            continue
-        exterior = _floorplan_ring(polygon.exterior.coords)
-        if not exterior:
-            continue
-        holes = [
-            ring
-            for ring in (_floorplan_ring(hole.coords) for hole in polygon.interiors)
-            if ring
-        ]
-        records.append({"exterior": exterior, "holes": holes})
-    records.sort(
-        key=lambda record: (
-            min(point[0] for point in record["exterior"]),
-            min(point[1] for point in record["exterior"]),
-        )
+        else [geom for geom in getattr(shape, "geoms", []) if geom.geom_type == "Polygon"]
     )
     return {
-        "polygons": records,
+        "polygons": _clean_floorplan_polygons(polygons),
         "ports": [dict(port) for port in ports],
         "y_bounds": [
             round(y_min, 3) if math.isfinite(y_min) else 0.0,
@@ -931,6 +1018,133 @@ def floorplan_from_geometry(parts, ports=()):
         ],
     }
 
+
+def validate_floorplans(pieces):
+    """Fail Builder Catalogue import rather than publish bad shapes.
+
+    Every structural/exterior piece with assembled model bounds must
+    have a finite, positive-area footprint inside those bounds (with
+    a small rounding allowance), plausible vertical bounds and finite
+    connection ports. Counts are returned for the import log.
+    """
+    counts = {
+        "structural_pieces": 0,
+        "interior_pieces": 0,
+        "footprints": 0,
+        "interior_footprints": 0,
+        "zero_geometry_pieces": 0,
+        "polygons": 0,
+        "holes": 0,
+        "ports": 0,
+    }
+    for piece in pieces:
+        structural = floorplan_piece(piece.get("builder_group"), piece.get("kind"))
+        if structural:
+            counts["structural_pieces"] += 1
+        else:
+            counts["interior_pieces"] += 1
+        name = piece.get("name") or piece.get("tech") or "unknown piece"
+        tech = piece.get("tech") or name
+        bounds = piece.get("bounds") or []
+        has_geometry = len(bounds) == 6 and any(abs(float(v)) > 1e-9 for v in bounds)
+        floorplan = piece.get("floorplan") or {}
+        polygons = floorplan.get("polygons") or []
+        if has_geometry and not polygons:
+            raise ValueError(
+                f"Builder Catalogue floorplan generation failed for {name} ({tech}): "
+                "assembled geometry produced no footprint"
+            )
+        if not polygons:
+            if not has_geometry:
+                # No invented footprint for a piece with no usable
+                # assembled geometry (for example Sign); count it so
+                # the omission is visible in the import log.
+                counts["zero_geometry_pieces"] += 1
+            continue
+        points = []
+        for polygon in polygons:
+            exterior = polygon.get("exterior") or []
+            holes = polygon.get("holes") or []
+            if len(exterior) < 3 or _ring_area(exterior) <= 0:
+                raise ValueError(
+                    f"Builder Catalogue floorplan generation failed for {name} ({tech}): "
+                    "invalid footprint polygon"
+                )
+            for hole in holes:
+                if len(hole) < 3 or _ring_area(hole) < FLOORPLAN_MIN_HOLE_AREA:
+                    raise ValueError(
+                        f"Builder Catalogue floorplan generation failed for {name} ({tech}): "
+                        "invalid footprint hole"
+                    )
+                points.extend(hole)
+            points.extend(exterior)
+            counts["polygons"] += 1
+            counts["holes"] += len(holes)
+        if not points or not all(
+            math.isfinite(float(value)) for point in points for value in point
+        ):
+            raise ValueError(
+                f"Builder Catalogue floorplan generation failed for {name} ({tech}): "
+                "non-finite footprint"
+            )
+        if has_geometry:
+            allowance = 0.05
+            if (
+                min(point[0] for point in points) < bounds[0] - allowance
+                or min(point[1] for point in points) < bounds[2] - allowance
+                or max(point[0] for point in points) > bounds[3] + allowance
+                or max(point[1] for point in points) > bounds[5] + allowance
+            ):
+                raise ValueError(
+                    f"Builder Catalogue floorplan generation failed for {name} ({tech}): "
+                    "footprint lies outside assembled model bounds"
+                )
+            cells = piece.get("grid_cells") or []
+            if cells:
+                # Occupied-cell footprint, allowing authored silhouettes
+                # to overhang the 5 m cell grid (rooms and moonpools do).
+                cell_x = [cell[0] * 5.0 - 2.5 for cell in cells] + [
+                    cell[0] * 5.0 + 2.5 for cell in cells
+                ]
+                cell_z = [cell[2] * 5.0 - 2.5 for cell in cells] + [
+                    cell[2] * 5.0 + 2.5 for cell in cells
+                ]
+                if (
+                    max(point[0] for point in points) < min(cell_x) - 2.5
+                    or min(point[0] for point in points) > max(cell_x) + 2.5
+                    or max(point[1] for point in points) < min(cell_z) - 2.5
+                    or min(point[1] for point in points) > max(cell_z) + 2.5
+                ):
+                    raise ValueError(
+                        f"Builder Catalogue floorplan generation failed for {name} ({tech}): "
+                        "footprint does not overlap occupied cells"
+                    )
+        y_bounds = floorplan.get("y_bounds") or []
+        if (
+            len(y_bounds) != 2
+            or not all(math.isfinite(float(value)) for value in y_bounds)
+            or y_bounds[0] > y_bounds[1]
+        ):
+            raise ValueError(
+                f"Builder Catalogue floorplan generation failed for {name} ({tech}): "
+                "invalid vertical bounds"
+            )
+        ports = floorplan.get("ports") or []
+        for port in ports:
+            position = port.get("position") or []
+            normal = port.get("normal") or []
+            if len(position) != 3 or len(normal) != 3 or not all(
+                math.isfinite(float(value)) for value in [*position, *normal]
+            ):
+                raise ValueError(
+                    f"Builder Catalogue floorplan generation failed for {name} ({tech}): "
+                    "invalid connection port"
+                )
+        counts["footprints"] += 1
+        if not structural:
+            counts["interior_footprints"] += 1
+        counts["ports"] += len(ports)
+    return counts
 
 def planner_surface(doc):
     """Flood/fog volumes have shaders, not visible building surfaces."""
@@ -1100,6 +1314,7 @@ def split_document(result, only):
     if only == "builder-catalogue":
         return {
             "schema_version": result.get("schema_version", 1),
+            "floorplan_version": result.get("floorplan_version", FLOORPLAN_VERSION),
             "game_id": result.get("game_id"),
             "cell_size": result.get("cell_size"),
             "pieces": [
@@ -2578,17 +2793,13 @@ def _extract(args):
         glass_flag = (
             doc.get("scalars", {}).get("BaseAddCorridorGhost", {}).get("isGlass")
         )
-        floorplan = (
-            floorplan_from_geometry(
-                [
-                    part
-                    for i, part in enumerate(geometry)
-                    if cover_metadata.get(i, {}).get("role") != "exterior_support"
-                ],
-                connections,
-            )
-            if floorplan_piece(group, kind)
-            else {"polygons": [], "ports": [], "y_bounds": [0.0, 0.0]}
+        floorplan = floorplan_from_geometry(
+            [
+                part
+                for i, part in enumerate(geometry)
+                if cover_metadata.get(i, {}).get("role") != "exterior_support"
+            ],
+            connections,
         )
         piece = dict(
             **opening_meshes,
@@ -2736,8 +2947,14 @@ def _extract(args):
             texture_thread.join()
     if texture_error:
         raise texture_error[0]
+    floorplan_counts = (
+        validate_floorplans(pieces)
+        if only in (None, "builder-catalogue")
+        else {}
+    )
     result = dict(
         schema_version=1,
+        floorplan_version=FLOORPLAN_VERSION,
         game_id=profile.id,
         cell_size=size,
         pieces=pieces,
@@ -2764,6 +2981,8 @@ def _extract(args):
                 event="base-planner",
                 pieces=len(pieces),
                 models=sum(bool(p["mesh"]) for p in pieces),
+                floorplan_version=FLOORPLAN_VERSION,
+                floorplan_counts=floorplan_counts,
             )
         ),
         flush=True,

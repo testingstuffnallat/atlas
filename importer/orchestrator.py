@@ -171,9 +171,22 @@ def _fingerprint(context: ImportContext, node: dict) -> str:
     digest = hashlib.sha256()
     digest.update(context.source_fingerprint.encode())
     digest.update(node["id"].encode())
-    for path in (HERE / "scripts" / f"{node['script']}.py", HERE / "lib/stages.py", HERE / "registry.json"):
+    paths = [
+        HERE / "scripts" / f"{node['script']}.py",
+        HERE / "lib/stages.py",
+        HERE / "registry.json",
+    ]
+    # Declared extractor dependencies (for Builder Catalogue, the
+    # Base Planning extractor and the modules it imports) are part
+    # of the section fingerprint, so changing floorplan generation
+    # cannot leave an old section looking current.
+    paths.extend(HERE.parent / name for name in node.get("fingerprint_files", []))
+    for path in paths:
+        digest.update(str(path.relative_to(HERE.parent)).encode())
         if path.is_file():
             digest.update(path.read_bytes())
+        else:
+            digest.update(b"<missing>")
     return digest.hexdigest()
 
 

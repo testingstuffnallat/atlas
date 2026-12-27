@@ -214,6 +214,7 @@ pub struct Palette {
     pub green: Color32,
     pub gold: Color32,
     pub red: Color32,
+    pub pink: Color32,
     pub panel_fill: Color32,
     pub window_fill: Color32,
     pub card_fill: Color32,
@@ -248,6 +249,7 @@ pub fn palette(theme: ThemeName, dark: bool) -> Palette {
             green: c(91, 220, 155),
             gold: c(248, 197, 95),
             red: c(247, 124, 128),
+            pink: c(255, 105, 180),
             panel_fill: c(9, 28, 43),
             window_fill: c(10, 36, 52),
             card_fill: c(6, 35, 48),
@@ -286,6 +288,11 @@ pub fn palette(theme: ThemeName, dark: bool) -> Palette {
             Color32::from_rgb(247, 124, 128)
         } else {
             Color32::from_rgb(190, 35, 45)
+        },
+        pink: if dark {
+            Color32::from_rgb(255, 105, 180)
+        } else {
+            Color32::from_rgb(199, 21, 133)
         },
         panel_fill: mix(base, base, 0.),
         window_fill: mix(base, toward, 0.06),
@@ -387,6 +394,7 @@ token!(ACCENT, accent);
 token!(GREEN, green);
 token!(GOLD, gold);
 token!(RED, red);
+token!(PINK, pink);
 token!(PANEL_FILL, panel_fill);
 token!(WINDOW_FILL, window_fill);
 token!(CARD_FILL, card_fill);

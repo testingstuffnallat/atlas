@@ -319,7 +319,7 @@ fn write_share(path: &Path, plan: &SharedPlan) -> Result<(), String> {
 
 pub(super) fn base_floorplan(
     ui: &mut egui::Ui,
-    catalog: &[crate::base_planner_rules::Piece],
+    catalog: &crate::base_planner_rules::PieceCatalog,
     plan: &Value,
     state: &mut crate::base_floorplan::FloorplanState,
 ) {

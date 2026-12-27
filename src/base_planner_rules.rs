@@ -7,6 +7,17 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const CELL_SIZE: [f32; 3] = [5.0, 3.5, 5.0];
+/// Current imported floorplan record version. Keep in step with
+/// `FLOORPLAN_VERSION` in tools/extract_base_planner.py; an older
+/// Builder Catalogue is Stale rather than silently drawn.
+pub const FLOORPLAN_VERSION: u64 = 2;
+/// Secondary decorative polygons below both limits are removed at
+/// import and again during catalogue preparation for older imports.
+/// The largest polygon is always retained for small exterior pieces.
+pub const FLOORPLAN_MIN_SECONDARY_AREA: f32 = 0.35;
+pub const FLOORPLAN_MIN_SECONDARY_FRACTION: f32 = 0.02;
+/// Holes below this area are mesh seams, not openings.
+pub const FLOORPLAN_MIN_HOLE_AREA: f32 = 0.10;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -38,27 +49,154 @@ pub struct Floorplan {
 impl Floorplan {
     pub fn is_valid(&self) -> bool {
         self.y_bounds.iter().all(|v| v.is_finite())
+            && self.y_bounds[0] <= self.y_bounds[1]
             && self.polygons.len() <= 64
             && self.ports.len() <= 64
             && self.polygons.iter().all(|polygon| {
                 polygon.exterior.len() >= 3
                     && polygon.exterior.len() <= 2048
+                    && ring_area(&polygon.exterior) > 0.0
                     && polygon.holes.len() <= 64
                     && polygon
                         .exterior
                         .iter()
                         .chain(polygon.holes.iter().flatten())
                         .all(|point| point.iter().all(|v| v.is_finite()))
-                    && polygon
+                    && polygon.holes.iter().all(|hole| {
+                        hole.len() >= 3
+                            && hole.len() <= 2048
+                            && ring_area(hole) >= FLOORPLAN_MIN_HOLE_AREA
+                    })
+            })
+            && self.ports.iter().all(|port| {
+                port.position.iter().all(|v| v.is_finite()) && port.normal.iter().any(|v| *v != 0)
+            })
+    }
+    pub fn area(&self) -> f32 {
+        self.polygons
+            .iter()
+            .map(|polygon| {
+                ring_area(&polygon.exterior)
+                    - polygon
                         .holes
                         .iter()
-                        .all(|hole| hole.len() >= 3 && hole.len() <= 2048)
+                        .map(|hole| ring_area(hole))
+                        .sum::<f32>()
             })
-            && self
-                .ports
-                .iter()
-                .all(|port| port.position.iter().all(|v| v.is_finite()))
+            .sum()
     }
+}
+
+pub fn ring_area(points: &[[f32; 2]]) -> f32 {
+    if points.len() < 3 {
+        return 0.0;
+    }
+    points
+        .iter()
+        .zip(points.iter().cycle().skip(1))
+        .map(|(a, b)| a[0] * b[1] - b[0] * a[1])
+        .sum::<f32>()
+        .abs()
+        * 0.5
+}
+
+pub fn sanitize_ring(points: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    let mut out: Vec<[f32; 2]> = Vec::new();
+    for point in points {
+        if !point.iter().all(|value| value.is_finite()) {
+            return Vec::new();
+        }
+        if out
+            .last()
+            .is_none_or(|last| (point[0] - last[0]).hypot(point[1] - last[1]) > 0.005)
+        {
+            out.push(*point);
+        }
+    }
+    if out.len() > 1
+        && (out[0][0] - out[out.len() - 1][0]).hypot(out[0][1] - out[out.len() - 1][1]) <= 0.005
+    {
+        out.pop();
+    }
+    loop {
+        if out.len() <= 3 {
+            break;
+        }
+        let mut kept = Vec::with_capacity(out.len());
+        let mut changed = false;
+        for index in 0..out.len() {
+            let previous = out[(index + out.len() - 1) % out.len()];
+            let point = out[index];
+            let following = out[(index + 1) % out.len()];
+            if (previous[0] - following[0]).hypot(previous[1] - following[1]) <= 0.005 {
+                changed = true;
+                continue;
+            }
+            let edge = [following[0] - previous[0], following[1] - previous[1]];
+            let length2 = edge[0] * edge[0] + edge[1] * edge[1];
+            if length2 <= 0.005_f32.powi(2) {
+                changed = true;
+                continue;
+            }
+            let fraction =
+                ((point[0] - previous[0]) * edge[0] + (point[1] - previous[1]) * edge[1]) / length2;
+            let distance =
+                (edge[0] * (point[1] - previous[1]) - edge[1] * (point[0] - previous[0])).abs()
+                    / length2.sqrt();
+            if (0.0..=1.0).contains(&fraction) && distance <= 0.002 {
+                changed = true;
+                continue;
+            }
+            kept.push(point);
+        }
+        out = kept;
+        if !changed {
+            break;
+        }
+    }
+    if out.len() >= 3 && ring_area(&out) > 0.0 {
+        out
+    } else {
+        Vec::new()
+    }
+}
+
+/// One catalogue-preparation path for planner, Saved Bases and Base
+/// Sharing. Older imports get the same ring cleanup and decorative
+/// polygon/hole removal as a fresh import, without rewriting data.
+pub fn sanitize_floorplan(floorplan: &mut Floorplan) {
+    let mut polygons = Vec::new();
+    for polygon in &floorplan.polygons {
+        let exterior = sanitize_ring(&polygon.exterior);
+        if exterior.is_empty() {
+            continue;
+        }
+        let holes = polygon
+            .holes
+            .iter()
+            .map(|hole| sanitize_ring(hole))
+            .filter(|hole| ring_area(hole) >= FLOORPLAN_MIN_HOLE_AREA)
+            .collect();
+        polygons.push(FloorplanPolygon { exterior, holes });
+    }
+    if let Some(largest) = polygons
+        .iter()
+        .map(|polygon| ring_area(&polygon.exterior))
+        .max_by(f32::total_cmp)
+    {
+        polygons.retain(|polygon| {
+            let area = ring_area(&polygon.exterior);
+            area == largest
+                || area >= FLOORPLAN_MIN_SECONDARY_AREA
+                || area >= largest * FLOORPLAN_MIN_SECONDARY_FRACTION
+        });
+        polygons.sort_by(|a, b| ring_area(&b.exterior).total_cmp(&ring_area(&a.exterior)));
+    }
+    floorplan.polygons = polygons;
+    floorplan.ports.retain(|port| {
+        port.position.iter().all(|value| value.is_finite())
+            && port.normal.iter().any(|value| *value != 0)
+    });
 }
 
 /// Imported record shared with the catalog and rendering layer. Unknown fields
@@ -122,6 +260,14 @@ impl Piece {
             "BasePieces" | "ExteriorModules"
         ) && matches!(self.kind.as_str(), "base_cell" | "exterior")
     }
+    /// Every other catalogue piece gets an interior footprint when
+    /// it has usable assembled geometry; shown only by Show Interior.
+    pub fn is_interior_floorplan_piece(&self) -> bool {
+        !self.is_floorplan_piece()
+    }
+    pub fn has_usable_geometry(&self) -> bool {
+        self.bounds.iter().any(|value| value.abs() > 1e-9)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -169,6 +315,7 @@ pub struct Candidate {
 /// imported values win. Numeric hull values still come from the imported
 /// Base.FaceHullStrength table.
 pub fn normalize_piece(piece: &mut Piece) {
+    sanitize_floorplan(&mut piece.floorplan);
     // Older Below Zero catalogues labelled Control Room mesh parts by
     // assuming wall covers were the final geometry entries. Its module
     // geometry actually follows the covers, so the first cover became
@@ -329,6 +476,107 @@ impl<const N: usize> PieceLookup for [Piece; N] {
         self.as_slice().lookup(key)
     }
 }
+#[derive(Clone, Debug, Default)]
+pub struct PreparedCatalogue {
+    pub schema_version: u32,
+    pub floorplan_version: u64,
+    pub pieces: PieceCatalog,
+    pub rules: serde_json::Value,
+    pub recipes: serde_json::Value,
+}
+
+const CATALOGUE_OWNED_FIELDS: &[&str] = &[
+    "opening_cover_mesh",
+    "opening_connection_mesh",
+    "wall_replacement",
+    "id",
+    "tech",
+    "name",
+    "builder_group",
+    "category",
+    "order",
+    "recipe_id",
+    "icon",
+    "mesh",
+    "body_mesh",
+    "mesh_parts",
+    "mesh_variants",
+    "partition_meshes",
+    "bounds",
+    "grid_cells",
+    "connectors",
+    "walls",
+    "wall_slots",
+    "center_slots",
+    "cell_type",
+    "kind",
+    "occupancy",
+    "glass",
+    "face_type",
+    "allowed_on",
+    "constructable",
+    "model_status",
+    "floorplan",
+];
+
+/// Merge Builder Catalogue with Placement Rules exactly once, for
+/// Base Planner, Saved Bases and Base Sharing. Placement fields may
+/// add rule evidence, but can never overwrite catalogue-owned shape,
+/// connector, wall, cell or identity fields. PieceCatalog
+/// construction then applies the same normalisation/sanitisation.
+pub fn prepare_catalogue_documents(
+    catalogue: &serde_json::Value,
+    placement: Option<&serde_json::Value>,
+) -> Result<PreparedCatalogue, String> {
+    let placement_pieces: BTreeMap<String, serde_json::Value> = placement
+        .and_then(|document| document["pieces"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|piece| Some((piece["tech"].as_str()?.to_owned(), piece.clone())))
+        .collect();
+    let mut pieces = Vec::new();
+    for piece in catalogue["pieces"].as_array().into_iter().flatten() {
+        let mut merged = piece.clone();
+        if let (Some(merged), Some(extra)) = (
+            merged.as_object_mut(),
+            piece["tech"]
+                .as_str()
+                .and_then(|tech| placement_pieces.get(tech))
+                .and_then(|extra| extra.as_object()),
+        ) {
+            for (key, value) in extra {
+                if !CATALOGUE_OWNED_FIELDS.contains(&key.as_str()) {
+                    merged.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        pieces.push(merged);
+    }
+    let pieces: Vec<Piece> = serde_json::from_value(serde_json::Value::Array(pieces))
+        .map_err(|error| error.to_string())?;
+    if pieces.len() > 2000 {
+        return Err("Unsupported base planner dataset".into());
+    }
+    let mut seen = BTreeSet::new();
+    for piece in &pieces {
+        if piece.key().is_empty()
+            || !seen.insert(piece.key().to_owned())
+            || piece.bounds.iter().any(|value| !value.is_finite())
+        {
+            return Err("Invalid base planner piece metadata".into());
+        }
+    }
+    Ok(PreparedCatalogue {
+        schema_version: catalogue["schema_version"].as_u64().unwrap_or(0) as u32,
+        floorplan_version: catalogue["floorplan_version"].as_u64().unwrap_or(0),
+        pieces: PieceCatalog::from(pieces),
+        rules: placement
+            .map(|document| document["rules"].clone())
+            .unwrap_or(serde_json::Value::Null),
+        recipes: catalogue["recipes"].clone(),
+    })
+}
+
 pub fn find_piece<'a>(pieces: &'a (impl PieceLookup + ?Sized), key: &str) -> Option<&'a Piece> {
     pieces.lookup(key)
 }
@@ -2151,6 +2399,50 @@ mod tests {
             water_park.allowed_on,
             ["Room", "LargeRoom", "LargeRoomRotated"]
         );
+    }
+    #[test]
+    fn catalogue_preparation_sanitises_and_protects_floorplan() {
+        let catalogue = serde_json::json!({
+            "schema_version": 1,
+            "floorplan_version": FLOORPLAN_VERSION,
+            "pieces": [{
+                "tech": "BaseLargeRoom",
+                "name": "Large room",
+                "builder_group": "BasePieces",
+                "kind": "base_cell",
+                "bounds": [0, -1, 0, 10, 1, 10],
+                "floorplan": {
+                    "polygons": [
+                        {
+                            "exterior": [[0,0],[10,0],[10,0],[10,10],[5,10],[0,10]],
+                            "holes": [
+                                [[1,1],[1.1,1],[1.1,1.1],[1,1.1]],
+                                [[4,4],[6,4],[6,6],[4,6]]
+                            ]
+                        },
+                        {"exterior": [[0,11],[4,11],[4,11.05],[0,11.05]], "holes": []}
+                    ],
+                    "ports": [],
+                    "y_bounds": [-1, 1]
+                }
+            }],
+            "recipes": []
+        });
+        let placement = serde_json::json!({
+            "pieces": [{
+                "tech": "BaseLargeRoom",
+                "floorplan": {"polygons": [], "ports": [], "y_bounds": [0, 0]},
+                "integrity": 42
+            }],
+            "rules": {"energy": {}}
+        });
+        let prepared = prepare_catalogue_documents(&catalogue, Some(&placement)).unwrap();
+        assert_eq!(prepared.floorplan_version, FLOORPLAN_VERSION);
+        let piece = find_piece(&prepared.pieces, "BaseLargeRoom").unwrap();
+        assert_eq!(piece.floorplan.polygons.len(), 1);
+        assert_eq!(piece.floorplan.polygons[0].holes.len(), 1);
+        assert!(!piece.floorplan.polygons[0].exterior.contains(&[5.0, 10.0]));
+        assert_eq!(piece.integrity, 42.0);
     }
     #[test]
     fn cell_validation_rejects_rounded_occupancy_that_does_not_match_render_geometry() {

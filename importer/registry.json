@@ -363,6 +363,20 @@
         "schema-evidence",
         "prefab-data"
       ],
+      "fingerprint_files": [
+        "tools/extract_base_planner.py",
+        "tools/base_planner_rules.py",
+        "tools/base_planner_textures.py",
+        "tools/base_planner_skin.py",
+        "tools/extract_recipes.py",
+        "tools/extract_encyclopedia_prefabs.py",
+        "tools/model_bundle_cache.py",
+        "tools/game_layout.py",
+        "tools/game_profile.py",
+        "tools/addressables_catalog.py",
+        "tools/fs_utils.py",
+        "tools/import_status.py"
+      ],
       "resource": "assetstudio",
       "estimate": {
         "bytes": 0,
@@ -569,6 +583,20 @@
         "prefab-data",
         "model-cache"
       ],
+      "fingerprint_files": [
+        "tools/extract_base_planner.py",
+        "tools/base_planner_rules.py",
+        "tools/base_planner_textures.py",
+        "tools/base_planner_skin.py",
+        "tools/extract_recipes.py",
+        "tools/extract_encyclopedia_prefabs.py",
+        "tools/model_bundle_cache.py",
+        "tools/game_layout.py",
+        "tools/game_profile.py",
+        "tools/addressables_catalog.py",
+        "tools/fs_utils.py",
+        "tools/import_status.py"
+      ],
       "resource": "cpu",
       "estimate": {
         "bytes": 20000000,
@@ -588,6 +616,20 @@
         "schema-evidence",
         "model-cache"
       ],
+      "fingerprint_files": [
+        "tools/extract_base_planner.py",
+        "tools/base_planner_rules.py",
+        "tools/base_planner_textures.py",
+        "tools/base_planner_skin.py",
+        "tools/extract_recipes.py",
+        "tools/extract_encyclopedia_prefabs.py",
+        "tools/model_bundle_cache.py",
+        "tools/game_layout.py",
+        "tools/game_profile.py",
+        "tools/addressables_catalog.py",
+        "tools/fs_utils.py",
+        "tools/import_status.py"
+      ],
       "resource": "cpu",
       "estimate": {
         "bytes": 10000000,
@@ -604,6 +646,20 @@
       "inputs": [
         "builder-census",
         "model-cache"
+      ],
+      "fingerprint_files": [
+        "tools/extract_base_planner.py",
+        "tools/base_planner_rules.py",
+        "tools/base_planner_textures.py",
+        "tools/base_planner_skin.py",
+        "tools/extract_recipes.py",
+        "tools/extract_encyclopedia_prefabs.py",
+        "tools/model_bundle_cache.py",
+        "tools/game_layout.py",
+        "tools/game_profile.py",
+        "tools/addressables_catalog.py",
+        "tools/fs_utils.py",
+        "tools/import_status.py"
       ],
       "resource": "assetstudio",
       "estimate": {
