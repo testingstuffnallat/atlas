@@ -1670,7 +1670,7 @@ impl Viewer {
                         .as_ref()
                         .map(|(_, choices)| choices.clone())
                         .unwrap_or_default();
-                    let pair = (
+                    let mut pair = (
                         self.export_options.grids.clone(),
                         self.export_options.mesh.clone(),
                     );
@@ -1709,18 +1709,9 @@ impl Viewer {
                             mesh_depth_resolution,
                         ));
                     }
-                    let (_, _, texture_available, mesh_depth_resolution) =
+                    let (_, _, mut texture_available, mut mesh_depth_resolution) =
                         self.export_pair_cache.clone().unwrap_or_default();
-                    let grid_source = pair
-                        .0
-                        .as_deref()
-                        .and_then(crate::map_artifacts::option)
-                        .map(|option| option.source.as_str());
-                    let mesh_source = pair
-                        .1
-                        .as_deref()
-                        .and_then(crate::map_artifacts::option)
-                        .map(|option| option.source.as_str());
+                    let original_pair = pair.clone();
                     crate::ui_polish::labelled_combo_box(
                         ui,
                         "Terrain Grids",
@@ -1730,29 +1721,27 @@ impl Viewer {
                             .as_deref()
                             .unwrap_or("None"),
                         |ui| {
-                            if ui
-                                .selectable_value(&mut self.export_options.grids, None, "None")
-                                .changed()
-                            {
-                                self.export_options.large_acknowledged = false;
-                            }
+                            ui.selectable_value(&mut self.export_options.grids, None, "None");
                             for id in &grid_choices {
-                                let source = crate::map_artifacts::option(id)
-                                    .map(|option| option.source.as_str());
-                                if mesh_source.is_none_or(|mesh| source == Some(mesh))
-                                    && ui
-                                        .selectable_value(
-                                            &mut self.export_options.grids,
-                                            Some(id.clone()),
-                                            crate::app::terrain_grids_label(id),
-                                        )
-                                        .changed()
-                                {
-                                    self.export_options.large_acknowledged = false;
-                                }
+                                ui.selectable_value(
+                                    &mut self.export_options.grids,
+                                    Some(id.clone()),
+                                    crate::app::terrain_grids_label(id),
+                                );
                             }
                         },
                     );
+                    if self.export_options.grids != original_pair.0 {
+                        pair = crate::app::terrain_pair_after_grid_selection(
+                            &original_pair,
+                            self.export_options.grids.clone(),
+                            &mesh_choices,
+                        );
+                        self.export_options.grids = pair.0.clone();
+                        self.export_options.mesh = pair.1.clone();
+                        self.export_options.large_acknowledged = false;
+                    }
+                    let original_pair = pair.clone();
                     crate::ui_polish::labelled_combo_box(
                         ui,
                         "Terrain Mesh",
@@ -1762,29 +1751,48 @@ impl Viewer {
                             .as_deref()
                             .unwrap_or("None"),
                         |ui| {
-                            if ui
-                                .selectable_value(&mut self.export_options.mesh, None, "None")
-                                .changed()
-                            {
-                                self.export_options.large_acknowledged = false;
-                            }
+                            ui.selectable_value(&mut self.export_options.mesh, None, "None");
                             for id in &mesh_choices {
-                                let source = crate::map_artifacts::option(id)
-                                    .map(|option| option.source.as_str());
-                                if grid_source.is_none_or(|grid| source == Some(grid))
-                                    && ui
-                                        .selectable_value(
-                                            &mut self.export_options.mesh,
-                                            Some(id.clone()),
-                                            crate::app::terrain_mesh_label(id),
-                                        )
-                                        .changed()
-                                {
-                                    self.export_options.large_acknowledged = false;
-                                }
+                                ui.selectable_value(
+                                    &mut self.export_options.mesh,
+                                    Some(id.clone()),
+                                    crate::app::terrain_mesh_label(id),
+                                );
                             }
                         },
                     );
+                    if self.export_options.mesh != original_pair.1 {
+                        pair = crate::app::terrain_pair_after_mesh_selection(
+                            &original_pair,
+                            self.export_options.mesh.clone(),
+                            &grid_choices,
+                        );
+                        self.export_options.grids = pair.0.clone();
+                        self.export_options.mesh = pair.1.clone();
+                        self.export_options.large_acknowledged = false;
+                    }
+                    if pair
+                        != (
+                            self.export_pair_cache
+                                .as_ref()
+                                .and_then(|(grids, _, _, _)| grids.clone()),
+                            self.export_pair_cache
+                                .as_ref()
+                                .and_then(|(_, mesh, _, _)| mesh.clone()),
+                        )
+                    {
+                        // Availability belongs to the previous pair
+                        // until the next frame recomposes this one.
+                        texture_available = false;
+                        mesh_depth_resolution = None;
+                        if pair
+                            .1
+                            .as_deref()
+                            .is_some_and(|mesh| !crate::map_artifacts::mapping_offered(mesh))
+                        {
+                            self.export_options.texture = false;
+                        }
+                    }
                     if pair.0.is_none() && pair.1.is_none() {
                         ui.weak("No Terrain Selected");
                     }

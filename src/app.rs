@@ -156,6 +156,83 @@ fn artifact_source(id: &str) -> Option<&str> {
     crate::map_artifacts::option(id).map(|option| option.source.as_str())
 }
 
+fn terrain_grid_detail_metres(id: &str) -> Option<f64> {
+    crate::map_artifacts::option(id).map(|option| 4096.0 / option.raster_resolution.max(1) as f64)
+}
+
+fn terrain_mesh_detail_metres(id: &str) -> Option<f64> {
+    crate::map_artifacts::option(id)
+        .map(|option| option.detail_numerator as f64 / option.detail_denominator.max(1) as f64)
+}
+
+fn closest_terrain_companion(
+    selected: &str,
+    selected_detail: f64,
+    choices: &[String],
+    detail: fn(&str) -> Option<f64>,
+) -> Option<String> {
+    let source = artifact_source(selected)?;
+    choices
+        .iter()
+        .filter(|id| artifact_source(id) == Some(source))
+        .filter_map(|id| detail(id).map(|detail| (id, detail)))
+        .min_by(|(_, left), (_, right)| {
+            let left_distance = (left / selected_detail).ln().abs();
+            let right_distance = (right / selected_detail).ln().abs();
+            left_distance
+                .total_cmp(&right_distance)
+                .then_with(|| left.total_cmp(right))
+        })
+        .map(|(id, _)| id.clone())
+}
+
+/// Apply a Terrain Grids selector choice. Every ready grid is
+/// selectable; choosing another source moves an active mesh to the
+/// closest ready mesh from that source instead of hiding the grid
+/// until the mesh is first set to None. Same-source choices and
+/// None leave the mesh exactly as it was.
+pub(crate) fn terrain_pair_after_grid_selection(
+    current: &TerrainPair,
+    selected: Option<String>,
+    mesh_choices: &[String],
+) -> TerrainPair {
+    let mesh = match (&selected, &current.1) {
+        (Some(grid), Some(mesh))
+            if artifact_source(grid).is_some()
+                && artifact_source(grid) != artifact_source(mesh) =>
+        {
+            terrain_grid_detail_metres(grid).and_then(|detail| {
+                closest_terrain_companion(grid, detail, mesh_choices, terrain_mesh_detail_metres)
+            })
+        }
+        _ => current.1.clone(),
+    };
+    (selected, mesh)
+}
+
+/// Apply a Terrain Mesh selector choice, mirroring
+/// `terrain_pair_after_grid_selection` for the grid companion.
+/// Sub-metre meshes therefore move an other-source grid to the
+/// closest ready grid, normally that source's 1 m grid.
+pub(crate) fn terrain_pair_after_mesh_selection(
+    current: &TerrainPair,
+    selected: Option<String>,
+    grid_choices: &[String],
+) -> TerrainPair {
+    let grid = match (&current.0, &selected) {
+        (Some(grid), Some(mesh))
+            if artifact_source(mesh).is_some()
+                && artifact_source(grid) != artifact_source(mesh) =>
+        {
+            terrain_mesh_detail_metres(mesh).and_then(|detail| {
+                closest_terrain_companion(mesh, detail, grid_choices, terrain_grid_detail_metres)
+            })
+        }
+        _ => current.0.clone(),
+    };
+    (grid, selected)
+}
+
 /// Available artifact ids for the active game. Adapter over the
 /// map-artifacts API so signature changes land in one place.
 pub(crate) fn terrain_choices(data: &std::path::Path) -> (Vec<String>, Vec<String>) {
@@ -1672,16 +1749,7 @@ impl DistributionApp {
             // are reached through Import Data.
             return pair;
         }
-        let grid_source = pair
-            .0
-            .as_deref()
-            .and_then(artifact_source)
-            .map(str::to_owned);
-        let mesh_source = pair
-            .1
-            .as_deref()
-            .and_then(artifact_source)
-            .map(str::to_owned);
+        let original_pair = pair.clone();
         ui.label("Terrain Grids");
         egui::ComboBox::from_id_salt("selected_terrain_grids")
             .selected_text(
@@ -1693,14 +1761,13 @@ impl DistributionApp {
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut pair.0, None, "None");
                 for id in &grid_choices {
-                    if mesh_source
-                        .as_deref()
-                        .is_none_or(|source| artifact_source(id) == Some(source))
-                    {
-                        ui.selectable_value(&mut pair.0, Some(id.clone()), terrain_grids_label(id));
-                    }
+                    ui.selectable_value(&mut pair.0, Some(id.clone()), terrain_grids_label(id));
                 }
             });
+        if pair.0 != original_pair.0 {
+            pair = terrain_pair_after_grid_selection(&original_pair, pair.0, &mesh_choices);
+        }
+        let original_pair = pair.clone();
         ui.label("Terrain Mesh");
         egui::ComboBox::from_id_salt("selected_terrain_mesh")
             .selected_text(
@@ -1712,14 +1779,12 @@ impl DistributionApp {
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut pair.1, None, "None");
                 for id in &mesh_choices {
-                    if grid_source
-                        .as_deref()
-                        .is_none_or(|source| artifact_source(id) == Some(source))
-                    {
-                        ui.selectable_value(&mut pair.1, Some(id.clone()), terrain_mesh_label(id));
-                    }
+                    ui.selectable_value(&mut pair.1, Some(id.clone()), terrain_mesh_label(id));
                 }
             });
+        if pair.1 != original_pair.1 {
+            pair = terrain_pair_after_mesh_selection(&original_pair, pair.1, &grid_choices);
+        }
         if ui.button("Manage Map Imports").clicked() {
             self.screen = AppScreen::ImportData;
         }
@@ -3756,6 +3821,131 @@ mod game_parity_tests {
         assert!(merged.get("selected_map_profile").is_none());
         assert_eq!(merged["selected_terrain_grids"], "full-1m");
         assert!(merged["selected_terrain_mesh"].is_null());
+    }
+    #[test]
+    fn terrain_selector_source_switch_moves_companion_to_closest_detail() {
+        let grids = vec![
+            "mini2-4m".to_owned(),
+            "mini2-1m".to_owned(),
+            "full-4m".to_owned(),
+            "full-2m".to_owned(),
+            "full-1m".to_owned(),
+        ];
+        let meshes = vec![
+            "mini2-4m".to_owned(),
+            "mini2-2m".to_owned(),
+            "full-4m".to_owned(),
+            "full-1m".to_owned(),
+            "full-half".to_owned(),
+            "full-quarter".to_owned(),
+        ];
+
+        // Exact detail wins in both directions.
+        assert_eq!(
+            terrain_pair_after_grid_selection(
+                &(Some("full-4m".into()), Some("full-4m".into())),
+                Some("mini2-4m".into()),
+                &meshes,
+            ),
+            (Some("mini2-4m".into()), Some("mini2-4m".into()))
+        );
+        assert_eq!(
+            terrain_pair_after_mesh_selection(
+                &(Some("mini2-4m".into()), Some("mini2-4m".into())),
+                Some("full-4m".into()),
+                &grids,
+            ),
+            (Some("full-4m".into()), Some("full-4m".into()))
+        );
+
+        // Closest detail is used when the exact companion was not
+        // imported, including a sub-metre mesh moving to a 1 m grid.
+        assert_eq!(
+            terrain_pair_after_grid_selection(
+                &(Some("full-1m".into()), Some("full-1m".into())),
+                Some("mini2-1m".into()),
+                &meshes,
+            ),
+            (Some("mini2-1m".into()), Some("mini2-2m".into()))
+        );
+        assert_eq!(
+            terrain_pair_after_mesh_selection(
+                &(Some("mini2-4m".into()), Some("mini2-4m".into())),
+                Some("full-quarter".into()),
+                &grids,
+            ),
+            (Some("full-1m".into()), Some("full-quarter".into()))
+        );
+
+        // No imported companion from the new source means None,
+        // rather than retaining a mismatched pair.
+        assert_eq!(
+            terrain_pair_after_grid_selection(
+                &(Some("full-1m".into()), Some("full-1m".into())),
+                Some("mini2-1m".into()),
+                &["full-1m".to_owned()],
+            ),
+            (Some("mini2-1m".into()), None)
+        );
+        assert_eq!(
+            terrain_pair_after_mesh_selection(
+                &(Some("full-1m".into()), Some("full-1m".into())),
+                Some("mini2-2m".into()),
+                &["full-1m".to_owned()],
+            ),
+            (None, Some("mini2-2m".into()))
+        );
+
+        // Same-source resolution remains independent, and None or
+        // an already-absent companion leaves the other side alone.
+        assert_eq!(
+            terrain_pair_after_grid_selection(
+                &(Some("full-1m".into()), Some("full-quarter".into())),
+                Some("full-4m".into()),
+                &meshes,
+            ),
+            (Some("full-4m".into()), Some("full-quarter".into()))
+        );
+        assert_eq!(
+            terrain_pair_after_mesh_selection(
+                &(Some("full-4m".into()), Some("full-1m".into())),
+                Some("full-half".into()),
+                &grids,
+            ),
+            (Some("full-4m".into()), Some("full-half".into()))
+        );
+        assert_eq!(
+            terrain_pair_after_grid_selection(
+                &(Some("full-1m".into()), Some("full-1m".into())),
+                None,
+                &meshes,
+            ),
+            (None, Some("full-1m".into()))
+        );
+        assert_eq!(
+            terrain_pair_after_mesh_selection(
+                &(Some("full-1m".into()), Some("full-1m".into())),
+                None,
+                &grids,
+            ),
+            (Some("full-1m".into()), None)
+        );
+        assert_eq!(
+            terrain_pair_after_grid_selection(
+                &(Some("full-1m".into()), None),
+                Some("mini2-4m".into()),
+                &meshes,
+            ),
+            (Some("mini2-4m".into()), None)
+        );
+        assert_eq!(
+            terrain_pair_after_mesh_selection(
+                &(None, Some("full-1m".into())),
+                Some("mini2-4m".into()),
+                &grids,
+            ),
+            (None, Some("mini2-4m".into()))
+        );
     }
     #[test]
     fn trim_map_edge_preference_defaults_and_preserves_explicit_choices() {
