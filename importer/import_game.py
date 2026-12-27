@@ -6577,10 +6577,38 @@ class Importer:
                 local.artifact_spec = None
                 local.artifact_plan = None
 
+        setup_error = None
         try:
             self._parallel_dag(self._setup_nodes(extra, map_run, profiles=[]))
+        except BaseException as error:  # noqa: BLE001 - re-raised below
+            setup_error = error
         finally:
             self.args.keep_work = keep_work
+            # Grid artifacts were generated from pre-catalog seed
+            # metadata while core catalog augmentation appended
+            # entity types. Once setup publishing has settled,
+            # synchronise compatible grids from published core so
+            # their metadata matches except raster dimensions.
+            # Runtime also repairs prefix metadata, so a sync
+            # failure must not mask the setup outcome.
+            try:
+                map_artifacts.sync_grid_metadata(
+                    self.output,
+                    lock=self.__dict__.setdefault(
+                        "_publish_lock", threading.Lock()
+                    ),
+                )
+            except Exception as error:  # noqa: BLE001 - reported, not fatal
+                emit(
+                    stage="Finalising import",
+                    message=(
+                        "Grid metadata synchronisation failed; "
+                        f"runtime repair will be used: {error}"
+                    ),
+                    progress=None,
+                )
+        if setup_error is not None:
+            raise setup_error
         if not keep_work:
             started = time.monotonic()
             sections.cleanup_import_work(

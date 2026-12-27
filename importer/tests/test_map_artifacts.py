@@ -475,6 +475,60 @@ class Execute(unittest.TestCase):
             ))
             self.assertEqual(outcome["failed"], {})
 
+    def test_sync_grid_metadata_uses_published_core_catalogue(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            core = {
+                "game_id": "subnautica",
+                "width": 0,
+                "height": 0,
+                "world_size": 4096.0,
+                "origin": [-2048.0, 0.0, -2048.0],
+                "biomes": ["void", "safeShallows"],
+                "types": [
+                    {"id": "first", "name": "First"},
+                    {"id": "appended", "name": "Appended"},
+                ],
+                "sources": ["core"],
+                "slot_biomes": {"1": "safeShallows"},
+                "candidates": {"1": [{"entity": 1}]},
+            }
+            (root / "metadata.json").write_text(json.dumps(core))
+            folder = artifacts.artifact_path(root, "grids", "full-4m")
+            folder.mkdir(parents=True)
+            stale = dict(core, width=1024, height=1024)
+            stale["types"] = core["types"][:1]
+            stale["sources"] = ["stale"]
+            (folder / "metadata.json").write_text(json.dumps(stale))
+            (folder / "artifact.json").write_text(json.dumps({
+                "version": 1,
+                "kind": "grids",
+                "id": "full-4m",
+                "bytes": 10,
+                "files": [{
+                    "path": "metadata.json",
+                    "bytes": 10,
+                    "sha256": "stale",
+                }],
+                "source_fingerprint": "kept",
+            }))
+
+            outcome = artifacts.sync_grid_metadata(root)
+
+            self.assertEqual(outcome, {"synced": ["full-4m"], "skipped": []})
+            synced = json.loads((folder / "metadata.json").read_text())
+            expected = dict(core, width=1024, height=1024)
+            self.assertEqual(synced, expected)
+            artifact = json.loads((folder / "artifact.json").read_text())
+            entry = artifact["files"][0]
+            self.assertEqual(entry["bytes"], (folder / "metadata.json").stat().st_size)
+            self.assertEqual(
+                entry["sha256"],
+                hashlib.sha256((folder / "metadata.json").read_bytes()).hexdigest(),
+            )
+            self.assertEqual(artifact["bytes"], entry["bytes"])
+            self.assertEqual(artifact["source_fingerprint"], "kept")
+
 
 if __name__ == "__main__":
     unittest.main()

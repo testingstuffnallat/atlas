@@ -397,20 +397,19 @@ pub(crate) fn prepare_map_profile(
             }
             let meta: Metadata = serde_json::from_slice(&metadata)
                 .map_err(|e| format!("Invalid map metadata: {e}"))?;
-            if meta.game() != core_meta.game()
-                || meta.origin != core_meta.origin
-                || meta.world_size != core_meta.world_size
-                || meta.biomes != core_meta.biomes
-                || meta.types.len() != core_meta.types.len()
-                || meta
-                    .types
-                    .iter()
-                    .zip(&core_meta.types)
-                    .any(|(a, b)| a.id != b.id)
-            {
-                return Err("This map import belongs to different game data".into());
+            if grids_available {
+                Metadata::merged_grid_metadata(&core_meta, &meta)?
+            } else {
+                // Mesh-only and empty views carry core metadata,
+                // whose grid dimensions may be zero. Validate the
+                // same identity/catalogue-prefix rule without
+                // treating those dimensions as a grid.
+                let mut identity = meta;
+                identity.width = identity.width.max(1);
+                identity.height = identity.height.max(1);
+                Metadata::merged_grid_metadata(&core_meta, &identity)?;
+                core_meta.clone()
             }
-            meta
         }
         Err(_) if !grids_available => core_meta.clone(),
         Err(e) => return Err(format!("Cannot read map metadata: {e}")),

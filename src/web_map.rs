@@ -793,20 +793,7 @@ impl Data {
             }
             let meta: Metadata = serde_json::from_slice(&bytes)
                 .map_err(|e| format!("Imported metadata is unreadable: {e}"))?;
-            if meta.game() != core_meta.game()
-                || meta.origin != core_meta.origin
-                || meta.world_size != core_meta.world_size
-                || meta.biomes != core_meta.biomes
-                || meta.types.len() != core_meta.types.len()
-                || meta
-                    .types
-                    .iter()
-                    .zip(&core_meta.types)
-                    .any(|(a, b)| a.id != b.id)
-            {
-                return Err("This map import belongs to different game data".into());
-            }
-            meta
+            Metadata::merged_grid_metadata(&core_meta, &meta)?
         } else {
             core_meta
         };

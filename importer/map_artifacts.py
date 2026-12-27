@@ -627,6 +627,114 @@ def describe(folder, kind, identity=None, grid_id=None, fingerprint=None,
     return doc
 
 
+def _metadata_game_id(metadata):
+    return metadata.get("game_id") or "subnautica"
+
+
+def _metadata_type_ids(metadata):
+    return [
+        entry.get("id") if isinstance(entry, dict) else None
+        for entry in metadata.get("types", [])
+    ]
+
+
+def _write_json_atomic(path, document):
+    temporary = path.with_name(path.name + ".tmp-" + uuid.uuid4().hex)
+    try:
+        temporary.write_text(
+            json.dumps(document, indent=2) + "\n", encoding="utf-8"
+        )
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def sync_grid_metadata(root, core_metadata=None, lock=None):
+    """Synchronise grid metadata from published core metadata.
+
+    Full setup snapshots grid seed metadata before catalog
+    augmentation appends entity types to core. Once core has
+    published, each compatible grid artifact receives the complete
+    core catalogue resized to its own raster dimensions, and its
+    artifact manifest entry is updated. Incompatible grids are left
+    untouched and reported as skipped; runtime validation remains
+    responsible for rejecting genuinely different game data.
+    """
+    root = Path(root)
+    if core_metadata is None:
+        core_metadata = _read_json(root / "metadata.json", None)
+    if not isinstance(core_metadata, dict):
+        return {"synced": [], "skipped": list(GRID_IDS)}
+    core_types = _metadata_type_ids(core_metadata)
+
+    def run():
+        synced, skipped = [], []
+        for identity in GRID_IDS:
+            folder = artifact_path(root, "grids", identity)
+            metadata_path = folder / "metadata.json"
+            if not metadata_path.is_file():
+                continue
+            grid_metadata = _read_json(metadata_path, None)
+            if not isinstance(grid_metadata, dict):
+                skipped.append(identity)
+                continue
+            grid_types = _metadata_type_ids(grid_metadata)
+            compatible = (
+                _metadata_game_id(grid_metadata)
+                == _metadata_game_id(core_metadata)
+                and grid_metadata.get("origin") == core_metadata.get("origin")
+                and grid_metadata.get("world_size")
+                == core_metadata.get("world_size")
+                and grid_metadata.get("biomes") == core_metadata.get("biomes")
+                and len(grid_types) <= len(core_types)
+                and grid_types == core_types[:len(grid_types)]
+            )
+            if not compatible:
+                skipped.append(identity)
+                continue
+            resolution = BY_ID[identity]["raster_resolution"]
+            document = dict(core_metadata)
+            document["width"] = resolution
+            document["height"] = resolution
+            if grid_metadata == document:
+                synced.append(identity)
+                continue
+            _write_json_atomic(metadata_path, document)
+            artifact_path_json = folder / "artifact.json"
+            artifact = _read_json(artifact_path_json, None)
+            if isinstance(artifact, dict):
+                files = artifact.get("files")
+                if isinstance(files, list):
+                    entry = next(
+                        (
+                            item for item in files
+                            if isinstance(item, dict)
+                            and item.get("path") == "metadata.json"
+                        ),
+                        None,
+                    )
+                    if entry is None:
+                        entry = {"path": "metadata.json"}
+                        files.append(entry)
+                    entry["bytes"] = metadata_path.stat().st_size
+                    entry["sha256"] = _sha256(metadata_path)
+                    artifact["bytes"] = sum(
+                        item.get("bytes", 0)
+                        for item in files
+                        if isinstance(item, dict)
+                        and isinstance(item.get("bytes"), int)
+                    )
+                artifact["updated_at"] = time.time()
+                _write_json_atomic(artifact_path_json, artifact)
+            synced.append(identity)
+        return {"synced": synced, "skipped": skipped}
+
+    if lock is None:
+        return run()
+    with lock:
+        return run()
+
+
 def plan(root, spec, scanner=True, allow_empty=False):
     """Dependency plan for a spec against the artifacts actually present.
 

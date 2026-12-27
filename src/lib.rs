@@ -548,6 +548,37 @@ impl Metadata {
             Err(_) => Vec::new(),
         }
     }
+    /// Merge grid dimensions into core metadata after proving both
+    /// describe the same world. Entity types and the rest of the
+    /// catalogue are core-owned: full setup snapshots grid seed
+    /// metadata before catalog augmentation appends types to core,
+    /// so a grid type list that is a prefix of core is the same
+    /// catalogue at an earlier stage, not different game data.
+    pub fn merged_grid_metadata(core: &Metadata, grid: &Metadata) -> Result<Metadata, String> {
+        let pixels = grid
+            .width
+            .checked_mul(grid.height)
+            .filter(|pixels| *pixels > 0 && *pixels <= 4096 * 4096)
+            .ok_or("Unsupported map dimensions")?;
+        let _ = pixels;
+        if grid.game() != core.game()
+            || grid.origin != core.origin
+            || grid.world_size != core.world_size
+            || grid.biomes != core.biomes
+            || grid.types.len() > core.types.len()
+            || grid
+                .types
+                .iter()
+                .zip(&core.types)
+                .any(|(grid_type, core_type)| grid_type.id != core_type.id)
+        {
+            return Err("This map import belongs to different game data".into());
+        }
+        let mut merged = core.clone();
+        merged.width = grid.width;
+        merged.height = grid.height;
+        Ok(merged)
+    }
 }
 #[derive(Clone, Deserialize)]
 pub struct Entity {
@@ -668,6 +699,46 @@ pub fn eligible(candidate: &Candidate, slot: &Slot) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn grid_metadata_prefix_types_merge_core_catalogue() {
+        let core: Metadata = serde_json::from_value(serde_json::json!({
+            "game_id":"subnautica","width":0,"height":0,"world_size":4096.0,
+            "origin":[-2048.0,0.0,-2048.0],"biomes":["void","safeShallows"],
+            "types":[
+                {"id":"first","name":"First","prefab":"First","tech":""},
+                {"id":"appended","name":"Appended","prefab":"Appended","tech":""}
+            ],
+            "sources":["core"],"slot_biomes":{"1":"safeShallows"},
+            "candidates":{"1":[{"entity":1,"count":1,"weight":1.0,"slot":0}]}
+        }))
+        .unwrap();
+        let mut grid = core.clone();
+        grid.width = 1024;
+        grid.height = 1024;
+        grid.types.truncate(1);
+        grid.sources = vec!["stale".into()];
+        grid.slot_biomes.clear();
+        grid.candidates.clear();
+        let merged = Metadata::merged_grid_metadata(&core, &grid).unwrap();
+        assert_eq!((merged.width, merged.height), (1024, 1024));
+        assert_eq!(merged.types.len(), 2);
+        assert_eq!(merged.types[1].id, "appended");
+        assert_eq!(merged.sources, ["core"]);
+        assert_eq!(merged.candidates["1"][0].entity, 1);
+
+        let mut non_prefix = grid.clone();
+        non_prefix.types[0].id = "other".into();
+        assert!(Metadata::merged_grid_metadata(&core, &non_prefix).is_err());
+        let mut different_game = grid.clone();
+        different_game.game_id = "below-zero".into();
+        assert!(Metadata::merged_grid_metadata(&core, &different_game).is_err());
+        let mut different_origin = grid.clone();
+        different_origin.origin[0] += 1.0;
+        assert!(Metadata::merged_grid_metadata(&core, &different_origin).is_err());
+        let mut different_biomes = grid;
+        different_biomes.biomes.push("extra".into());
+        assert!(Metadata::merged_grid_metadata(&core, &different_biomes).is_err());
+    }
     #[test]
     fn missing_layer_names_never_fall_back_to_subnautica() {
         // A BZ import without recorded layer names must still label
