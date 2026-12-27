@@ -574,9 +574,11 @@ fn cell_info(ui: &mut egui::Ui, info: &crate::data_manager::RowInfo) {
     let gap = crate::ui_polish::SPACE_SM;
     let content =
         |value: &str| crate::ui_polish::text_width(ui, value) + crate::ui_polish::SPACE_XS;
-    let mut status_width = content("Failed Import").max(content(&info.status));
-    let mut time_width = content("~10-20min").max(content(&info.time));
-    let mut size_width = content("~831MB-1.5GB").max(content(&info.size));
+    // Size from the actual values so sub-metre cells keep
+    // "Not Imported" on one line at normal desktop width.
+    let mut status_width = content(&info.status);
+    let mut time_width = content(&info.time);
+    let mut size_width = content(&info.size);
     let needed = status_width + time_width + size_width + gap * 3.0;
     if needed > available && needed > 0.0 {
         let scale = (available / needed).clamp(0.35, 1.0);
@@ -1224,13 +1226,13 @@ mod tests {
             "Full Terrain",
             "Disabled",
             "Not Imported",
-            "Unknown",
             "1/2 m",
         ] {
             assert!(labels.iter().any(|label| label == expected), "{expected}");
         }
         // Mesh Depth management lives in Unfinished, not Map Imports.
         assert!(!labels.iter().any(|label| label == "Mesh Depth"));
+        assert!(!labels.iter().any(|label| label.contains("Unknown")));
         assert!(!labels.iter().any(|label| label.contains("Full Mesh")));
         assert!(!labels.iter().any(|label| label.contains("Map Artifacts")));
         assert!(!labels.iter().any(|label| label.contains("inferred")));

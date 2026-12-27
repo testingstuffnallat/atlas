@@ -643,13 +643,19 @@ class OrchestratorTests(unittest.TestCase):
         with patch.object(orchestrator, "emit",
                           lambda event, **values: events.append(values)):
             progress = orchestrator.Progress(nodes)
-            progress.update("a", "running", 0.5)
+            progress.update("a", "running", reset=True)
+            # No real count yet: indeterminate, no invented 5%.
+            self.assertIsNone(events[-1]["steps"][0]["fraction"])
+            self.assertAlmostEqual(events[-1]["script_progress"], 0.0)
+            progress.report("a", 0.5, "1 / 2")
             progress.update("a", "done")
         self.assertAlmostEqual(events[-2]["script_progress"], 0.375)
+        self.assertEqual(events[-2]["steps"][0]["detail"], "1 / 2")
         self.assertAlmostEqual(events[-1]["script_progress"], 0.75)
         steps = {step["id"]: step for step in events[-1]["steps"]}
         self.assertEqual(steps["a"]["state"], "done")
         self.assertEqual(steps["b"]["state"], "pending")
+        self.assertIsNone(steps["b"]["fraction"])
 
 
 class PlacementIdTests(unittest.TestCase):

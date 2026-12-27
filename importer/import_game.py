@@ -963,6 +963,23 @@ class Importer:
         local = self.__dict__.setdefault("_local", threading.local())
         local.stage = value
 
+    def set_progress_sink(self, node_id, sink):
+        local = self.__dict__.setdefault("_local", threading.local())
+        local.node = node_id
+        local.progress_sink = sink
+
+    def clear_progress_sink(self):
+        local = self.__dict__.setdefault("_local", threading.local())
+        local.node = None
+        local.progress_sink = None
+
+    def report_progress(self, fraction, detail=None):
+        local = self.__dict__.setdefault("_local", threading.local())
+        sink = getattr(local, "progress_sink", None)
+        node_id = getattr(local, "node", None)
+        if sink is not None and node_id is not None:
+            sink(node_id, fraction, detail)
+
     @property
     def log(self):
         local = self.__dict__.setdefault("_local", threading.local())
@@ -1307,6 +1324,9 @@ class Importer:
                         if match and int(match[2]) > 0:
                             done, total = map(int, match.groups())
                             activity = f"Exporting assets: {done:,} / {total:,}"
+                            self.report_progress(
+                                done / total, f"{done:,} / {total:,}"
+                            )
                             emit(
                                 stage=self.stage,
                                 message=activity,
@@ -1332,6 +1352,17 @@ class Importer:
                         or not 0 <= fraction <= 1
                     ):
                         fraction = None
+                    if (
+                        isinstance(done, (int, float))
+                        and isinstance(total, (int, float))
+                        and total > 0
+                    ):
+                        # Only a real completed/total count feeds the
+                        # per-step bar. Fixed stage-marker fractions
+                        # in tool status records do not.
+                        self.report_progress(
+                            done / total, f"{int(done):,} / {int(total):,}"
+                        )
                     title = {
                         "model-batch": "Reading model bundles",
                         "texture-batch": "Reading texture bundles",
@@ -1992,7 +2023,7 @@ class Importer:
                 )
                 if materials.exists():
                     shutil.rmtree(materials)
-                staging.replace(materials)
+                fs_ops.replace_with_retry(staging, materials)
             finally:
                 if staging.exists():
                     shutil.rmtree(staging)
@@ -2891,6 +2922,7 @@ class Importer:
         errors_lock = threading.Lock()
         parent_local = self.__dict__.setdefault("_local", threading.local())
         parent_node = getattr(parent_local, "node", None)
+        parent_sink = getattr(parent_local, "progress_sink", None)
 
         def worker(name, run):
             self.log = self.scratch / ("import-" + name + ".log")
@@ -2898,6 +2930,7 @@ class Importer:
             self.build = build
             local = self.__dict__.setdefault("_local", threading.local())
             local.node = parent_node
+            local.progress_sink = parent_sink
             self._set_abort_stack(
                 parent_stack if collect_errors else (*parent_stack, abort)
             )

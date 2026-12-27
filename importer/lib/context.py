@@ -34,6 +34,7 @@ class ImportContext:
         self.terrain_streams = {}
         self._seeded = False
         self.succeeded = False
+        self._progress_local = threading.local()
         self.source_fingerprint = plan.get("source_fingerprint") or ""
 
     @property
@@ -78,6 +79,10 @@ class ImportContext:
             if not args.dotnet:
                 args.dotnet = config.get("dotnet")
         importer = import_game.Importer(args)
+        node_id = getattr(self._progress_local, "node_id", None)
+        sink = getattr(self._progress_local, "sink", None)
+        if node_id is not None and sink is not None:
+            importer.set_progress_sink(node_id, sink)
         importer.start_monitor()
         if not self.source_fingerprint:
             self.source_fingerprint = hashlib.sha256(
@@ -88,6 +93,18 @@ class ImportContext:
                 ).encode()
             ).hexdigest()
         return importer
+
+    def set_progress_sink(self, node_id: str, sink) -> None:
+        self._progress_local.node_id = node_id
+        self._progress_local.sink = sink
+        if self._importer is not None:
+            self._importer.set_progress_sink(node_id, sink)
+
+    def clear_progress_sink(self) -> None:
+        self._progress_local.node_id = None
+        self._progress_local.sink = None
+        if self._importer is not None:
+            self._importer.clear_progress_sink()
 
     def close(self) -> None:
         # Cleanup must never mask the import result or a section

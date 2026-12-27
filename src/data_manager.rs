@@ -551,9 +551,9 @@ pub fn row_widths(
             .fold(0.0_f32, f32::max)
             + crate::ui_polish::SPACE_XS
     };
-    let mut status = content(&["Status", "Failed Import", &info.status]);
-    let mut time = content(&["Time", "~10-20min, Some Unknown", &info.time]);
-    let mut size = content(&["Size", "~831MB-1.5GB", &info.size]);
+    let mut status = content(&["Failed Import", &info.status]);
+    let mut time = content(&["~10-20min", &info.time]);
+    let mut size = content(&["~831MB-1.5GB", &info.size]);
     let label_min = 160.0_f32.min(room * 0.35);
     if room < label_min + status + time + size {
         let scale = ((room - label_min) / (status + time + size)).clamp(0.35, 1.0);
@@ -622,20 +622,6 @@ pub fn columns_row(
             );
         }
     });
-}
-
-/// Column headings matching `columns_row`, for the top of a card.
-pub fn columns_header(ui: &mut egui::Ui, first: &str, trailing: f32) {
-    let info = RowInfo::new("Status", "Time".into(), "Size".into());
-    columns_row(
-        ui,
-        &info,
-        trailing,
-        |ui, _| {
-            ui.strong(first);
-        },
-        |_| {},
-    );
 }
 
 /// Collapsing triangle in its fixed slot; returns true on click.
@@ -1142,8 +1128,6 @@ impl Manager {
                 open = !open;
             }
             if open {
-                ui.separator();
-                columns_header(ui, "", trailing);
                 if let Some(child) = body(self, ui) {
                     action = Some(child);
                 }
@@ -1285,21 +1269,26 @@ impl Manager {
                         ) {
                             action = Some(Action::Profile(request));
                         }
-                        if let Some(request) = crate::map_imports::panel(
-                            ui,
-                            game,
-                            root,
-                            manager.is_busy(),
-                            mesh_depth_enabled,
-                        ) {
-                            action = Some(Action::Profile(request));
-                        }
                         action
                     },
                 );
                 if let Some(a) = map_action {
                     action = Some(a);
                 }
+                // Terrain settings in their own card, below Map
+                // options, matching Advanced Setup.
+                crate::ui_polish::card_compact(ui, |ui| {
+                    ui.strong("Terrain");
+                    if let Some(request) = crate::map_imports::panel(
+                        ui,
+                        game,
+                        root,
+                        self.is_busy(),
+                        mesh_depth_enabled,
+                    ) {
+                        action = Some(Action::Profile(request));
+                    }
+                });
                 // One full-width column of cards, in reading order.
                 let left = |manager: &mut Self, ui: &mut egui::Ui| {
                     let mut action = None;

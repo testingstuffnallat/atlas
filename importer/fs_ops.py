@@ -6,8 +6,23 @@ deferred deletion, scratch cleanup, exclusive locks).
 """
 
 import json
+import os
 import threading
+import time
 from pathlib import Path
+
+
+def replace_with_retry(source, target):
+    """Rename with a bounded retry for transient Windows
+    PermissionError (antivirus/open handles); final failure raises."""
+    for attempt in range(10):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError:
+            if attempt == 9:
+                raise
+            time.sleep(0.2 * (attempt + 1))
 
 
 def _parallel(items, work, progress=None, workers=None):
@@ -170,7 +185,7 @@ def link_dir(source, destination, runner=None, platform=None):
     if runner is not None:
         runner(command)
     else:
-        subprocess.run(command, check=True, capture_output=True, text=True)
+        subprocess.run(command, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if not destination.is_dir():
         raise OSError("Junction was not created: " + str(destination))
     return "junction"
@@ -361,7 +376,7 @@ def defer_remove(path, logger=None, background=True, trash_root=None):
         with _deferred_lock:
             _deferred_active.add(_deferred_key(trash))
     try:
-        path.replace(trash)
+        replace_with_retry(path, trash)
     except OSError as error:
         log(
             f"Deferred removal rename failed for {path.name} ({error}); "

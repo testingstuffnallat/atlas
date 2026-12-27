@@ -395,7 +395,9 @@ pub fn normalize_game_for(
 enum BasicPreset {
     Low,
     Standard,
-    Ultra,
+    // Shown as High; the saved/registry ID stays "ultra" so
+    // existing selections keep working.
+    High,
 }
 
 pub struct Setup {
@@ -612,6 +614,53 @@ pub fn dataset_readiness(data: &Path, game: crate::game_profile::Game) -> Datase
 /// Existing game folder for Setup prefill. Saved and recorded paths
 /// win; otherwise only a validated installation in a standard
 /// location is offered, never a guessed empty or wrong-game path.
+/// Standard install locations checked on a fresh run. Every
+/// candidate is validated by `normalize_game_for`, so a wrong
+/// guess (for example an Epic folder name) is harmless. Pure so
+/// Windows paths can be simulated in tests on any platform.
+fn standard_install_candidates(
+    install: &str,
+    home: Option<&Path>,
+    user_profile: Option<&Path>,
+    program_files_x86: Option<&Path>,
+    program_files: Option<&Path>,
+    steam_libraries: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(home) = home {
+        candidates.push(home.join("Desktop").join(install));
+        candidates.push(
+            home.join("Library/Application Support/Steam/steamapps/common")
+                .join(install),
+        );
+    }
+    if let Some(profile) = user_profile {
+        candidates.push(profile.join("Desktop").join(install));
+    }
+    for root in [program_files_x86, program_files].into_iter().flatten() {
+        candidates.push(root.join("Steam/steamapps/common").join(install));
+        candidates.push(root.join("Epic Games").join(install));
+    }
+    for library in steam_libraries {
+        candidates.push(library.join("steamapps/common").join(install));
+    }
+    candidates
+}
+
+/// Library roots from Steam's `libraryfolders.vdf` `"path"` rows.
+fn steam_library_paths(vdf: &str) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for line in vdf.lines() {
+        let mut fields = line.split('"').filter(|field| !field.trim().is_empty());
+        if fields.next().is_some_and(|key| key.trim() == "path")
+            && let Some(value) = fields.next()
+        {
+            paths.push(PathBuf::from(value.replace("\\\\", "\\")));
+        }
+    }
+    paths
+}
+
 fn existing_game_folder(profile: crate::game_profile::Game) -> String {
     let mut candidates: Vec<PathBuf> = Vec::new();
     let mut push_saved = |path: PathBuf| {
@@ -637,19 +686,32 @@ fn existing_game_folder(profile: crate::game_profile::Game) -> String {
     {
         candidates.push(source);
     }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        let install = match profile {
-            crate::game_profile::Game::Subnautica => "Subnautica",
-            crate::game_profile::Game::BelowZero => "SubnauticaZero",
-        };
-        candidates.push(home.join("Desktop").join(install));
-        candidates.push(
-            home.join("Library/Application Support/Steam/steamapps/common")
-                .join(install),
-        );
-        if let Some(relative) = profile.capabilities().mac_steam_app {
-            candidates.push(home.join(relative));
+    let install = match profile {
+        crate::game_profile::Game::Subnautica => "Subnautica",
+        crate::game_profile::Game::BelowZero => "SubnauticaZero",
+    };
+    let env_path = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    // Extra Steam libraries from libraryfolders.vdf, when present.
+    let mut steam_libraries: Vec<PathBuf> = Vec::new();
+    for root in [env_path("ProgramFiles(x86)"), env_path("ProgramFiles")]
+        .into_iter()
+        .flatten()
+    {
+        let vdf = root.join("Steam/steamapps/libraryfolders.vdf");
+        if let Ok(text) = std::fs::read_to_string(&vdf) {
+            steam_libraries.extend(steam_library_paths(&text));
         }
+    }
+    candidates.extend(standard_install_candidates(
+        install,
+        env_path("HOME").as_deref(),
+        env_path("USERPROFILE").as_deref(),
+        env_path("ProgramFiles(x86)").as_deref(),
+        env_path("ProgramFiles").as_deref(),
+        &steam_libraries,
+    ));
+    if let (Some(home), Some(relative)) = (env_path("HOME"), profile.capabilities().mac_steam_app) {
+        candidates.push(home.join(relative));
     }
     candidates
         .into_iter()
@@ -733,7 +795,7 @@ impl Setup {
         ) {
             setup.basic_preset = match saved["basic_preset"].as_str() {
                 Some("low") => BasicPreset::Low,
-                Some("ultra") => BasicPreset::Ultra,
+                Some("ultra") => BasicPreset::High,
                 _ => BasicPreset::Standard,
             };
             if let Some(cards) = saved["basic_cards"].as_array() {
@@ -964,7 +1026,7 @@ impl Setup {
                 "basic_preset": match self.basic_preset {
                     BasicPreset::Low => "low",
                     BasicPreset::Standard => "standard",
-                    BasicPreset::Ultra => "ultra",
+                    BasicPreset::High => "ultra",
                 },
                 "basic_cards": self.basic_cards,
             }),
@@ -1268,8 +1330,6 @@ impl Setup {
         crate::ui_polish::card_compact(ui, |ui| {
             let (open, _) = self.group_header(ui, key, title, default_open, &info, None);
             if open {
-                ui.separator();
-                crate::data_manager::columns_header(ui, "", 0.0);
                 for part in crate::data_manager::parts_for_keys(self.profile, keys) {
                     self.section_row(ui, part, statuses);
                 }
@@ -1302,8 +1362,6 @@ impl Setup {
                 self.save_selection();
             }
             if open {
-                ui.separator();
-                crate::data_manager::columns_header(ui, "", 0.0);
                 for part in crate::data_manager::parts_for_keys(self.profile, keys) {
                     let info = self.keys_info(&[&part.key], statuses);
                     self.component_row(ui, crate::data_manager::display_label(part), &info);
@@ -1344,8 +1402,6 @@ impl Setup {
                 self.save_selection();
             }
             if open {
-                ui.separator();
-                crate::data_manager::columns_header(ui, "", 0.0);
                 // Real sections with real status, time and size.
                 for part in crate::data_manager::parts_for_keys(
                     self.profile,
@@ -1376,8 +1432,6 @@ impl Setup {
         crate::ui_polish::card_compact(ui, |ui| {
             let (open, _) = self.group_header(ui, "unfinished", "Unfinished", false, &info, None);
             if open {
-                ui.separator();
-                crate::data_manager::columns_header(ui, "", 0.0);
                 for part in crate::data_manager::parts_for_keys(self.profile, keys) {
                     self.section_row(ui, part, statuses);
                 }
@@ -1595,7 +1649,7 @@ impl Setup {
                                 match self.basic_preset {
                                     BasicPreset::Low => "low",
                                     BasicPreset::Standard => "standard",
-                                    BasicPreset::Ultra => "ultra",
+                                    BasicPreset::High => "ultra",
                                 }
                                 .to_owned(),
                                 [
@@ -1991,8 +2045,11 @@ impl Setup {
             .as_ref()
             .map(|v| (v["script_progress"].as_f64().unwrap_or(0.) as f32).clamp(0., 1.))
     }
-    /// (label, state, fraction) per planned step from script telemetry.
-    fn steps(&self) -> Vec<(String, String, f32)> {
+    /// (label, state, fraction, detail) per planned step from
+    /// script telemetry. Fraction is `None` while a running step
+    /// has no real completed/total count yet: it shows Running
+    /// rather than an invented percentage.
+    fn steps(&self) -> Vec<(String, String, Option<f32>, Option<String>)> {
         self.scripts
             .as_ref()
             .and_then(|v| v["steps"].as_array())
@@ -2003,7 +2060,10 @@ impl Setup {
                         (
                             step_label(step["name"].as_str().unwrap_or("")),
                             step["state"].as_str().unwrap_or("pending").to_owned(),
-                            (step["fraction"].as_f64().unwrap_or(0.) as f32).clamp(0., 1.),
+                            step["fraction"]
+                                .as_f64()
+                                .map(|fraction| (fraction as f32).clamp(0., 1.)),
+                            step["detail"].as_str().map(str::to_owned),
                         )
                     })
                     .collect()
@@ -2027,7 +2087,10 @@ impl Setup {
             return;
         }
         let steps = self.steps();
-        let done = steps.iter().filter(|(_, state, _)| state == "done").count();
+        let done = steps
+            .iter()
+            .filter(|(_, state, _, _)| state == "done")
+            .count();
         ui.horizontal(|ui| {
             ui.strong("Overall Import");
             if !steps.is_empty() {
@@ -2052,8 +2115,8 @@ impl Setup {
                 });
             }
         });
-        // Status text outside the bar: egui's animated bar paints its
-        // spinner arc over in-bar text at low progress.
+        // Percentage inside the bar at the left, matching Basic
+        // Setup and the bottom status bar.
         let fraction = self.overall_fraction();
         let status = fraction.map_or_else(
             || "Preparing…".to_owned(),
@@ -2068,9 +2131,9 @@ impl Setup {
         if steps.is_empty() {
             return;
         }
-        let done: Vec<_> = steps.iter().filter(|(_, s, _)| s == "done").collect();
-        let active: Vec<_> = steps.iter().filter(|(_, s, _)| s == "active").collect();
-        let pending: Vec<_> = steps.iter().filter(|(_, s, _)| s == "pending").collect();
+        let done: Vec<_> = steps.iter().filter(|(_, s, _, _)| s == "done").collect();
+        let active: Vec<_> = steps.iter().filter(|(_, s, _, _)| s == "active").collect();
+        let pending: Vec<_> = steps.iter().filter(|(_, s, _, _)| s == "pending").collect();
         if !done.is_empty() {
             crate::ui_polish::collapsing_header(
                 ui,
@@ -2081,17 +2144,24 @@ impl Setup {
                 ),
             )
             .show(ui, |ui| {
-                for (label, _, _) in &done {
+                for (label, _, _, _) in &done {
                     ui.weak(label.as_str());
                 }
             });
         }
-        for (label, _, fraction) in &active {
+        for (label, _, fraction, detail) in &active {
+            let status = match (fraction, detail) {
+                (Some(fraction), Some(detail)) => {
+                    format!("{}%, {detail}", (fraction * 100.) as usize)
+                }
+                (Some(fraction), None) => format!("{}%", (fraction * 100.) as usize),
+                (None, _) => "Running".to_owned(),
+            };
             crate::ui_polish::bar_row(
                 ui,
                 Some(label),
-                Some(*fraction),
-                &format!("{}%", (fraction * 100.) as usize),
+                *fraction,
+                &status,
                 crate::ui_polish::BAR_HEIGHT,
             );
         }
@@ -2105,7 +2175,10 @@ impl Setup {
                 ),
             );
         } else if !pending.is_empty() {
-            let names: Vec<_> = pending.iter().map(|(label, _, _)| label.as_str()).collect();
+            let names: Vec<_> = pending
+                .iter()
+                .map(|(label, _, _, _)| label.as_str())
+                .collect();
             let next = format!("Next: {}", names.join(", "));
             ui.add(egui::Label::new(egui::RichText::new(&next).weak()).truncate())
                 .hover_text_once(next);
@@ -2384,30 +2457,17 @@ impl Setup {
                 .is_some_and(|(_, plan)| plan.prerequisites.is_empty());
         egui::TopBottomPanel::top("setup-header").show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = crate::ui_polish::SPACE_XS;
-            ui.horizontal_wrapped(|ui| {
+            // One header row: the folder path truncates so the
+            // title, Reset Defaults and top-right Basic Setup
+            // button keep their places without wrapping.
+            ui.horizontal(|ui| {
                 let basic_setup = self.basic_available && matches!(self.mode, ImportMode::Full);
-                if ui
-                    .button(if basic_setup { "Basic Setup" } else { "Back" })
-                    .clicked()
-                {
-                    if basic_setup {
-                        // Basic Setup keeps Advanced edits: compare
-                        // with the Basic snapshot instead of
-                        // reapplying the preset over them.
-                        if let Some((sections, selection)) = &self.basic_snapshot
-                            && (sections != &self.setup_sections || selection != &self.selection)
-                        {
-                            self.advanced_edited = true;
-                        }
-                        self.basic_view = true;
-                        self.basic_show_log = false;
-                    } else {
-                        self.back_requested = true;
-                    }
+                if !basic_setup && ui.button("Back").clicked() {
+                    self.back_requested = true;
                 }
                 // Extend, not the wrapping heading: a wrap-mode
                 // label in a wrapped row allocates the full row
-                // width and paints over the Back button.
+                // width and paints over neighbouring controls.
                 ui.add(
                     egui::Label::new(egui::RichText::new(self.mode.title()).heading())
                         .wrap_mode(egui::TextWrapMode::Extend),
@@ -2423,13 +2483,43 @@ impl Setup {
                     self.open_groups.clear();
                     self.save_selection();
                 }
-                crate::ui_polish::path_label(
-                    ui,
-                    &format!(
-                        "Imported data folder: {}",
-                        crate::storage::data_dir_for(self.profile).display()
-                    ),
+                let imported_folder = format!(
+                    "Imported data folder: {}",
+                    crate::storage::data_dir_for(self.profile).display()
                 );
+                if basic_setup {
+                    // Basic Setup mirrors Advanced Setup on the
+                    // Basic screen: top-right, explicitly opening
+                    // Basic. Reserve its width so the folder path
+                    // truncates instead of painting under it.
+                    let reserved = crate::ui_polish::button_width(ui, "Basic Setup")
+                        + ui.spacing().item_spacing.x;
+                    let path_width = (ui.available_width() - reserved).max(0.);
+                    crate::ui_polish::truncated_label(
+                        ui,
+                        path_width,
+                        egui::RichText::new(&imported_folder).weak(),
+                        &imported_folder,
+                    );
+                    let mut basic_clicked = false;
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        basic_clicked = ui.button("Basic Setup").clicked();
+                    });
+                    if basic_clicked {
+                        // Basic Setup keeps Advanced edits: compare
+                        // with the Basic snapshot instead of
+                        // reapplying the preset over them.
+                        if let Some((sections, selection)) = &self.basic_snapshot
+                            && (sections != &self.setup_sections || selection != &self.selection)
+                        {
+                            self.advanced_edited = true;
+                        }
+                        self.basic_view = true;
+                        self.basic_show_log = false;
+                    }
+                } else {
+                    crate::ui_polish::path_label(ui, &imported_folder);
+                }
             });
             if !explicit_ready {
                 ui.add_enabled_ui(!self.running, |ui| {
@@ -2719,7 +2809,7 @@ impl Setup {
                 (BasicPreset::Low, false) => ("mini2-4m", "mini2-4m", false, None),
                 (BasicPreset::Low, true) => ("full-4m", "full-4m", true, Some("full-4m")),
                 (BasicPreset::Standard, _) => ("full-1m", "full-1m", true, Some("full-1m")),
-                (BasicPreset::Ultra, _) => ("full-1m", "full-quarter", true, Some("full-quarter")),
+                (BasicPreset::High, _) => ("full-1m", "full-quarter", true, Some("full-quarter")),
             };
         self.selection = atlas_core::map_artifacts::Selection {
             grids: [grid.to_owned()].into_iter().collect(),
@@ -2790,7 +2880,7 @@ impl Setup {
                 (BasicPreset::Low, false) => ("mini2-4m", "mini2-4m", false, None),
                 (BasicPreset::Low, true) => ("full-4m", "full-4m", true, Some("full-4m")),
                 (BasicPreset::Standard, _) => ("full-1m", "full-1m", true, Some("full-1m")),
-                (BasicPreset::Ultra, _) => ("full-1m", "full-quarter", true, Some("full-quarter")),
+                (BasicPreset::High, _) => ("full-1m", "full-quarter", true, Some("full-quarter")),
             };
         let mut artifacts = vec![
             atlas_core::map_artifacts::ArtifactRef::grid(grid),
@@ -2859,10 +2949,10 @@ impl Setup {
         if self.queued {
             return "Queued".into();
         }
-        if let Some((label, _, _)) = self
+        if let Some((label, _, _, _)) = self
             .steps()
             .into_iter()
-            .find(|(_, state, _)| state == "active")
+            .find(|(_, state, _, _)| state == "active")
         {
             return label;
         }
@@ -2904,7 +2994,7 @@ impl Setup {
             if running {
                 let step = self.basic_current_step();
                 ui.horizontal_wrapped(|ui| {
-                    ui.strong(step.clone());
+                    ui.strong(step);
                     ui.weak(self.eta_text());
                 });
                 let fraction = self.overall_fraction();
@@ -2919,11 +3009,6 @@ impl Setup {
                     &status,
                     crate::ui_polish::BAR_HEIGHT_LG,
                 );
-                ui.add(
-                    egui::Label::new(egui::RichText::new(format!("Importing: {step}")).weak())
-                        .truncate(),
-                )
-                .hover_text_once(format!("Importing: {step}"));
                 ui.horizontal(|ui| {
                     if ui.button("Show Log").clicked() {
                         self.basic_show_log = true;
@@ -3118,18 +3203,28 @@ impl Setup {
                     } else {
                         "Uses scanner mesh"
                     },
+                    // Below Zero Low is Full Terrain 4 m with
+                    // palette and mapping; Subnautica Low is the
+                    // Mini2 scanner mesh, which has no mapping.
+                    if below_zero {
+                        "Includes Terrain Textures"
+                    } else {
+                        "No Terrain Textures"
+                    },
                     "4 m / pixel",
                 ),
                 (
                     BasicPreset::Standard,
                     "Standard",
                     "Uses the world mesh",
+                    "Includes Terrain Textures",
                     "1 m / pixel",
                 ),
                 (
-                    BasicPreset::Ultra,
-                    "Ultra",
+                    BasicPreset::High,
+                    "High",
                     "Uses the world mesh",
+                    "Includes Terrain Textures",
                     "¼ m / pixel",
                 ),
             ];
@@ -3146,7 +3241,7 @@ impl Setup {
             let columns = if ui.available_width() >= 760.0 { 3 } else { 1 };
             let mut chosen = None;
             ui.columns(columns, |cols| {
-                for (index, ((preset, label, subtitle, resolution), col)) in
+                for (index, ((preset, label, subtitle, textures, resolution), col)) in
                     presets.iter().zip(cols.iter_mut()).enumerate()
                 {
                     let selected = self.basic_preset == *preset;
@@ -3184,6 +3279,7 @@ impl Setup {
                                 }
                             });
                             ui.weak(*subtitle);
+                            ui.weak(*textures);
                             ui.colored_label(crate::ui_polish::ACCENT(), *resolution);
                         })
                         .response
@@ -3361,9 +3457,9 @@ impl Setup {
         self.unfinished_group(ui, &statuses, &artifact_statuses);
     }
 
-    /// Map card: Objects, Overlays and Textures rows above the
-    /// Source, Terrain Grid, Terrain Mesh and Texture Mapping
-    /// table, expanded across the top of Setup.
+    /// Map options card (Objects, Overlays, Textures), then the
+    /// Terrain card with the Source, Terrain Grid, Terrain Mesh
+    /// and Texture Mapping table.
     fn map_group(
         &mut self,
         ui: &mut egui::Ui,
@@ -3389,8 +3485,6 @@ impl Setup {
             if !open {
                 return;
             }
-            ui.separator();
-            crate::data_manager::columns_header(ui, "", 0.0);
             // Map Objects: world, item data and sites composite.
             let objects_info = self.keys_info(&crate::data_manager::MAP_OBJECTS_KEYS, statuses);
             let mut objects = crate::data_manager::MAP_OBJECTS_KEYS
@@ -3537,6 +3631,19 @@ impl Setup {
                 );
                 self.save_selection();
             }
+        });
+        // Terrain settings in their own card, below Map options.
+        let terrain_artifacts: Vec<_> = default_artifacts
+            .iter()
+            .filter(|artifact| artifact.kind != atlas_core::map_artifacts::ArtifactKind::Palette)
+            .cloned()
+            .collect();
+        let terrain_info = self.combined_info(&[], &terrain_artifacts, statuses, artifact_statuses);
+        crate::ui_polish::card_compact(ui, |ui| {
+            let (open, _) = self.group_header(ui, "terrain", "Terrain", true, &terrain_info, None);
+            if !open {
+                return;
+            }
             let (changed, added) = crate::map_imports::selection_table(
                 ui,
                 self.profile,
@@ -3558,6 +3665,38 @@ impl Setup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_install_candidates_cover_steam_epic_and_desktop() {
+        let candidates = standard_install_candidates(
+            "SubnauticaZero",
+            None,
+            Some(Path::new(r"C:\Users\maddy")),
+            Some(Path::new(r"C:\Program Files (x86)")),
+            Some(Path::new(r"C:\Program Files")),
+            &[PathBuf::from(r"D:\SteamLibrary")],
+        );
+        let shown: Vec<String> = candidates
+            .iter()
+            .map(|path| path.display().to_string().replace('\\', "/"))
+            .collect();
+        for expected in [
+            "C:/Users/maddy/Desktop/SubnauticaZero",
+            "C:/Program Files (x86)/Steam/steamapps/common/SubnauticaZero",
+            "C:/Program Files (x86)/Epic Games/SubnauticaZero",
+            "C:/Program Files/Steam/steamapps/common/SubnauticaZero",
+            "D:/SteamLibrary/steamapps/common/SubnauticaZero",
+        ] {
+            assert!(
+                shown.iter().any(|path| path == expected),
+                "{expected}: {shown:?}"
+            );
+        }
+        let libraries =
+            steam_library_paths("\"path\"\t\t\"D:\\\\SteamLibrary\"\n\"label\"\t\t\"x\"");
+        assert_eq!(libraries, vec![PathBuf::from(r"D:\SteamLibrary")]);
+    }
+
     #[test]
     fn dataset_readiness_states() {
         let root = std::env::temp_dir().join(format!(
@@ -3733,8 +3872,40 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
+        let render_positions = |setup: &mut Setup| {
+            let ctx = egui::Context::default();
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1450.0, 4000.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| setup.ui(ctx),
+            );
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => {
+                        Some((text.galley.text().to_owned(), text.pos, text.galley.size()))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
         let mut setup = Setup::first_import(None);
         // Basic Setup is the default first screen.
+        let basic_positions = render_positions(&mut setup);
+        let advanced_button = basic_positions
+            .iter()
+            .find(|(label, _, _)| label == "Advanced Setup")
+            .expect("Advanced Setup button");
+        assert!(
+            advanced_button.1.x > 1200. && advanced_button.1.y < 80.,
+            "Advanced Setup must be top-right: {advanced_button:?}"
+        );
         let basic_labels = render(&mut setup);
         for label in [
             "Advanced Setup",
@@ -3743,8 +3914,10 @@ mod tests {
             "Choose Map Resolution",
             "Low",
             "Standard",
-            "Ultra",
+            "High",
             "Uses scanner mesh",
+            "No Terrain Textures",
+            "Includes Terrain Textures",
             "Choose Data to Import",
             "Crafting",
             "Base Planning",
@@ -3757,6 +3930,7 @@ mod tests {
                 "Basic {label}: {basic_labels:?}"
             );
         }
+        assert!(!basic_labels.iter().any(|shown| shown == "Ultra"));
         assert!(!basic_labels.iter().any(|shown| shown == "Unfinished"));
         setup.basic_view = false;
         // Seed defaults explicitly: first_import restores the
@@ -3765,6 +3939,31 @@ mod tests {
         assert_eq!(
             setup.setup_sections,
             crate::data_manager::default_setup_sections(setup.profile)
+        );
+        let positions = render_positions(&mut setup);
+        let basic_button = positions
+            .iter()
+            .find(|(label, _, _)| label == "Basic Setup")
+            .unwrap_or_else(|| {
+                panic!(
+                    "Basic Setup button missing: {:?}",
+                    positions
+                        .iter()
+                        .filter(|(_, pos, _)| pos.y < 160.)
+                        .collect::<Vec<_>>()
+                )
+            });
+        let title = positions
+            .iter()
+            .find(|(label, _, _)| label == "Set Up Atlas")
+            .expect("Advanced Setup title");
+        assert!(
+            basic_button.1.x > 1200. && basic_button.1.y < 80.,
+            "Basic Setup must be top-right: {basic_button:?}"
+        );
+        assert!(
+            title.1.x < 100. && (title.1.y - basic_button.1.y).abs() < 20.,
+            "Advanced title and Basic Setup must share the header row: title {title:?}, button {basic_button:?}"
         );
         let labels = render(&mut setup);
         // Map expanded across the top; Tools, Encyclopedia and
@@ -3780,9 +3979,7 @@ mod tests {
             "Terrain Mesh",
             "Texture Mapping",
             "Disabled",
-            "Status",
-            "Time",
-            "Size",
+            "Terrain",
             "Crafting",
             "Base Planning",
             "Tools",
@@ -3807,6 +4004,9 @@ mod tests {
             assert!(labels.iter().any(|shown| shown == label), "{label}");
         }
         for label in [
+            "Status",
+            "Time",
+            "Size",
             "Recipes",
             "Item Icons",
             "Builder Catalogue",
@@ -3839,7 +4039,7 @@ mod tests {
             ),
             (
                 crate::game_profile::Game::Subnautica,
-                BasicPreset::Ultra,
+                BasicPreset::High,
                 "full-1m",
                 "full-quarter",
                 true,
@@ -3855,7 +4055,7 @@ mod tests {
             ),
             (
                 crate::game_profile::Game::BelowZero,
-                BasicPreset::Ultra,
+                BasicPreset::High,
                 "full-1m",
                 "full-quarter",
                 true,
@@ -4645,9 +4845,9 @@ mod progress_tests {
             "remaining_seconds": 300,
             "steps": [
                 {"name": "extract_world.py", "state": "done", "fraction": 1.0},
-                {"name": "extract_encyclopedia.py", "state": "active", "fraction": 0.5},
-                {"name": "extract_recipes.py", "state": "active", "fraction": 0.25},
-                {"name": "extract_events.py", "state": "pending", "fraction": 0.0}
+                {"name": "extract_encyclopedia.py", "state": "active", "fraction": 0.5, "detail": "1 / 2"},
+                {"name": "extract_recipes.py", "state": "active", "fraction": null, "detail": null},
+                {"name": "extract_events.py", "state": "pending", "fraction": null, "detail": null}
             ]
         }));
         for i in 0..80 {
@@ -4692,6 +4892,9 @@ mod progress_tests {
         let log = find("Import Log").1;
         assert!(overall.y < encyclopedia.y && encyclopedia.y < recipes.y);
         assert!(recipes.y < operation.y && operation.y < log.y);
+        assert!(texts.iter().any(|(t, _, _)| t == "50%, 1 / 2"), "{texts:?}");
+        assert!(texts.iter().any(|(t, _, _)| t == "Running"), "{texts:?}");
+        assert!(!texts.iter().any(|(t, _, _)| t == "5%"), "{texts:?}");
         assert!(texts.iter().any(|(t, _, _)| t.contains("1 step complete")));
         assert!(texts.iter().any(|(t, _, _)| t.starts_with("Next:")));
         // Spinner text starts after the reserved spinner square, no overlap.
@@ -4710,8 +4913,8 @@ mod progress_tests {
     #[test]
     fn preparing_bars_do_not_overlap_at_narrow_width() {
         // Photo regression: the animated overall bar painted its spinner
-        // over "Preparing…" and the current-operation percentage sat on
-        // the bar. Status text now lives outside the bars.
+        // over "Preparing…". Status text now sits inside the bar at
+        // the left without overlapping neighbouring labels.
         let mut setup = Setup::first_import(None);
         setup.basic_view = false;
         setup.running = true;
@@ -4772,12 +4975,21 @@ mod progress_tests {
                 );
             }
         }
-        // Preparing/Working sit right of their bars, not on them: their
-        // left edge is past the panel midpoint at this width.
-        for name in ["Preparing…", "Working…"] {
-            let rect = texts.iter().find(|(text, _)| text == name).unwrap().1;
-            assert!(rect.left() > 210., "{name} at {}", rect.left());
-        }
+        // Preparing/Working sit inside their bars at the left:
+        // Preparing at the panel edge, Working just right of the
+        // Current operation label.
+        let preparing = texts
+            .iter()
+            .find(|(text, _)| text == "Preparing…")
+            .unwrap()
+            .1;
+        assert!(preparing.left() < 30., "Preparing… at {}", preparing.left());
+        let working = texts.iter().find(|(text, _)| text == "Working…").unwrap().1;
+        assert!(
+            working.left() > 100. && working.left() < 210.,
+            "Working… at {}",
+            working.left()
+        );
     }
 
     #[test]

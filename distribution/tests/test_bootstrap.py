@@ -74,6 +74,56 @@ class BootstrapTests(unittest.TestCase):
                 b.unpack(root / "unsafe.tar", root / "output2", b.Reporter())
             self.assertFalse((root / "outside").exists())
 
+
+    def test_windows_unsafe_archive_names_are_rejected(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            for index, name in enumerate(
+                ["CON", "aux.txt", "COM1", "lpt9.dll", "name.", "name ", "a<b", "a|b"]
+            ):
+                archive = root / f"unsafe{index}.zip"
+                with zipfile.ZipFile(archive, "w") as z:
+                    z.writestr(name, "bad")
+                with self.assertRaises(b.SetupError, msg=name):
+                    b.unpack(archive, root / f"out{index}", b.Reporter())
+            archive = root / "collide.zip"
+            with zipfile.ZipFile(archive, "w") as z:
+                z.writestr("Tool.dll", "one")
+                z.writestr("tool.dll", "two")
+            with self.assertRaises(b.SetupError):
+                b.unpack(archive, root / "collide-out", b.Reporter())
+
+    def test_swap_directory_keeps_old_tree_until_new_lands(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            target = root / "tools"
+            target.mkdir()
+            (target / "old.txt").write_text("old")
+            staging = root / "tools.installing"
+            staging.mkdir()
+            (staging / "new.txt").write_text("new")
+            b.swap_directory(staging, target)
+            self.assertEqual((target / "new.txt").read_text(), "new")
+            self.assertFalse((target / "old.txt").exists())
+            self.assertFalse((root / "tools.previous").exists())
+            # A failed swap restores the previous tree.
+            staging.mkdir()
+            (staging / "newer.txt").write_text("newer")
+            real_replace = Path.replace
+
+            def failing_replace(self, other):
+                if self == staging:
+                    raise PermissionError("locked")
+                return real_replace(self, other)
+
+            with (
+                mock.patch.object(Path, "replace", failing_replace),
+                mock.patch.object(b.time, "sleep", lambda _: None),
+            ):
+                with self.assertRaises(PermissionError):
+                    b.swap_directory(staging, target)
+            self.assertEqual((target / "new.txt").read_text(), "new")
+
     def test_cancellation_prevents_tool_work(self):
         with tempfile.TemporaryDirectory() as t:
             flag = Path(t) / "cancel"

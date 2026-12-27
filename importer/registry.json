@@ -143,7 +143,11 @@
       "intermediate": "schema-evidence",
       "inputs": [],
       "resource": "assetstudio",
-      "estimate": null
+      "estimate": {
+        "bytes": 0,
+        "seconds": 20,
+        "basis": "estimated"
+      }
     },
     {
       "id": "prepare_asset_exports",
@@ -153,7 +157,11 @@
       "intermediate": "asset-exports",
       "inputs": [],
       "resource": "assetstudio",
-      "estimate": null
+      "estimate": {
+        "bytes": 0,
+        "seconds": 60,
+        "basis": "estimated"
+      }
     },
     {
       "id": "prepare_main_scene_dump",
@@ -165,7 +173,11 @@
         "asset-exports"
       ],
       "resource": "assetstudio",
-      "estimate": null
+      "estimate": {
+        "bytes": 0,
+        "seconds": 30,
+        "basis": "estimated"
+      }
     },
     {
       "id": "prepare_techdata",
@@ -177,7 +189,11 @@
         "asset-exports"
       ],
       "resource": "assetstudio",
-      "estimate": null
+      "estimate": {
+        "bytes": 0,
+        "seconds": 20,
+        "basis": "estimated"
+      }
     },
     {
       "id": "prepare_prefab_dumps",
@@ -191,7 +207,11 @@
         "world-decode"
       ],
       "resource": "assetstudio",
-      "estimate": null
+      "estimate": {
+        "bytes": 0,
+        "seconds": 30,
+        "basis": "estimated"
+      }
     },
     {
       "id": "decode_world",
@@ -205,7 +225,11 @@
         "techdata"
       ],
       "resource": "cpu",
-      "estimate": null
+      "estimate": {
+        "bytes": 0,
+        "seconds": 30,
+        "basis": "estimated"
+      }
     },
     {
       "id": "prepare_terrain_stream",
@@ -217,7 +241,11 @@
         "world-decode"
       ],
       "resource": "terrain",
-      "estimate": null
+      "estimate": {
+        "bytes": 0,
+        "seconds": 319,
+        "basis": "measured"
+      }
     },
     {
       "id": "prepare_pda_entries",
@@ -229,7 +257,11 @@
         "main-scene-dump"
       ],
       "resource": "assetstudio",
-      "estimate": null
+      "estimate": {
+        "bytes": 0,
+        "seconds": 5,
+        "basis": "estimated"
+      }
     },
     {
       "id": "prepare_pda_textures",
@@ -242,7 +274,11 @@
         "pda-entries"
       ],
       "resource": "assetstudio",
-      "estimate": null
+      "estimate": {
+        "bytes": 0,
+        "seconds": 20,
+        "basis": "estimated"
+      }
     },
     {
       "id": "extract_prefab_data",
@@ -256,7 +292,11 @@
         "techdata"
       ],
       "resource": "cpu",
-      "estimate": null
+      "estimate": {
+        "bytes": 0,
+        "seconds": 109,
+        "basis": "measured"
+      }
     },
     {
       "id": "prepare_planning_context",
@@ -270,7 +310,11 @@
         "techdata"
       ],
       "resource": "cpu",
-      "estimate": null
+      "estimate": {
+        "bytes": 0,
+        "seconds": 30,
+        "basis": "estimated"
+      }
     },
     {
       "id": "prepare_details_context",
@@ -285,7 +329,11 @@
         "world-decode"
       ],
       "resource": "cpu",
-      "estimate": null
+      "estimate": {
+        "bytes": 0,
+        "seconds": 30,
+        "basis": "estimated"
+      }
     },
     {
       "id": "prepare_world_feature_census",
@@ -298,7 +346,11 @@
         "world-decode"
       ],
       "resource": "cpu",
-      "estimate": null
+      "estimate": {
+        "bytes": 0,
+        "seconds": 30,
+        "basis": "estimated"
+      }
     },
     {
       "id": "prepare_builder_census",
@@ -312,7 +364,11 @@
         "prefab-data"
       ],
       "resource": "assetstudio",
-      "estimate": null
+      "estimate": {
+        "bytes": 0,
+        "seconds": 60,
+        "basis": "estimated"
+      }
     },
     {
       "id": "prepare_model_cache",
@@ -324,7 +380,11 @@
         "asset-exports"
       ],
       "resource": "assetstudio",
-      "estimate": null
+      "estimate": {
+        "bytes": 0,
+        "seconds": 60,
+        "basis": "estimated"
+      }
     },
     {
       "id": "assemble_map_objects",
@@ -337,7 +397,11 @@
         "prefab-dumps"
       ],
       "resource": "cpu",
-      "estimate": null
+      "estimate": {
+        "bytes": 80000000,
+        "seconds": 30,
+        "basis": "estimated"
+      }
     },
     {
       "id": "extract_item_data",
@@ -352,7 +416,11 @@
         "prefab-data"
       ],
       "resource": "cpu",
-      "estimate": null
+      "estimate": {
+        "bytes": 30000000,
+        "seconds": 40,
+        "basis": "estimated"
+      }
     },
     {
       "id": "extract_sites",
@@ -366,7 +434,11 @@
         "main-scene-dump"
       ],
       "resource": "cpu",
-      "estimate": null
+      "estimate": {
+        "bytes": 5000000,
+        "seconds": 17,
+        "basis": "measured"
+      }
     },
     {
       "id": "extract_lifepod_mask",
@@ -378,7 +450,11 @@
         "asset-exports"
       ],
       "resource": "cpu",
-      "estimate": null
+      "estimate": {
+        "bytes": 1000000,
+        "seconds": 3,
+        "basis": "measured"
+      }
     },
     {
       "id": "extract_aurora_shape",
@@ -391,7 +467,11 @@
         "world-decode"
       ],
       "resource": "cpu",
-      "estimate": null
+      "estimate": {
+        "bytes": 20000000,
+        "seconds": 15,
+        "basis": "measured"
+      }
     },
     {
       "id": "extract_aurora_hazards",
@@ -405,7 +485,11 @@
         "schema-evidence"
       ],
       "resource": "cpu",
-      "estimate": null
+      "estimate": {
+        "bytes": 5000000,
+        "seconds": 90,
+        "basis": "estimated"
+      }
     },
     {
       "id": "extract_sea_treader_paths",
@@ -418,7 +502,11 @@
         "schema-evidence"
       ],
       "resource": "cpu",
-      "estimate": null
+      "estimate": {
+        "bytes": 1000000,
+        "seconds": 1,
+        "basis": "measured"
+      }
     },
     {
       "id": "extract_vehicle_bay",
@@ -431,7 +519,11 @@
         "schema-evidence"
       ],
       "resource": "cpu",
-      "estimate": null
+      "estimate": {
+        "bytes": 1000000,
+        "seconds": 1,
+        "basis": "measured"
+      }
     },
     {
       "id": "extract_recipes",
@@ -444,7 +536,11 @@
         "schema-evidence"
       ],
       "resource": "cpu",
-      "estimate": null
+      "estimate": {
+        "bytes": 2000000,
+        "seconds": 1,
+        "basis": "measured"
+      }
     },
     {
       "id": "extract_icons",
@@ -456,7 +552,11 @@
         "asset-exports"
       ],
       "resource": "assetstudio",
-      "estimate": null
+      "estimate": {
+        "bytes": 80000000,
+        "seconds": 5,
+        "basis": "measured"
+      }
     },
     {
       "id": "extract_builder_catalogue",
@@ -470,7 +570,11 @@
         "model-cache"
       ],
       "resource": "cpu",
-      "estimate": null
+      "estimate": {
+        "bytes": 20000000,
+        "seconds": 27,
+        "basis": "measured"
+      }
     },
     {
       "id": "extract_placement_rules",
@@ -485,7 +589,11 @@
         "model-cache"
       ],
       "resource": "cpu",
-      "estimate": null
+      "estimate": {
+        "bytes": 10000000,
+        "seconds": 35,
+        "basis": "measured"
+      }
     },
     {
       "id": "extract_builder_models",
@@ -498,7 +606,11 @@
         "model-cache"
       ],
       "resource": "assetstudio",
-      "estimate": null
+      "estimate": {
+        "bytes": 800000000,
+        "seconds": 134,
+        "basis": "measured"
+      }
     },
     {
       "id": "extract_blueprint_rules",
@@ -510,7 +622,11 @@
         "planning-context"
       ],
       "resource": "cpu",
-      "estimate": null
+      "estimate": {
+        "bytes": 5000000,
+        "seconds": 10,
+        "basis": "estimated"
+      }
     },
     {
       "id": "extract_scanner_rules",
@@ -522,7 +638,11 @@
         "planning-context"
       ],
       "resource": "cpu",
-      "estimate": null
+      "estimate": {
+        "bytes": 2000000,
+        "seconds": 5,
+        "basis": "estimated"
+      }
     },
     {
       "id": "extract_temperature_rules",
@@ -534,7 +654,11 @@
         "planning-context"
       ],
       "resource": "cpu",
-      "estimate": null
+      "estimate": {
+        "bytes": 2000000,
+        "seconds": 5,
+        "basis": "estimated"
+      }
     },
     {
       "id": "extract_fuel_power_rules",
@@ -547,7 +671,11 @@
         "prefab-data"
       ],
       "resource": "cpu",
-      "estimate": null
+      "estimate": {
+        "bytes": 5000000,
+        "seconds": 10,
+        "basis": "estimated"
+      }
     },
     {
       "id": "extract_commands",
@@ -560,7 +688,11 @@
         "planning-context"
       ],
       "resource": "cpu",
-      "estimate": null
+      "estimate": {
+        "bytes": 2000000,
+        "seconds": 12,
+        "basis": "measured"
+      }
     },
     {
       "id": "extract_food_rules",
@@ -574,7 +706,11 @@
         "techdata"
       ],
       "resource": "cpu",
-      "estimate": null
+      "estimate": {
+        "bytes": 2000000,
+        "seconds": 5,
+        "basis": "estimated"
+      }
     },
     {
       "id": "extract_garden_rules",
@@ -588,7 +724,11 @@
         "techdata"
       ],
       "resource": "cpu",
-      "estimate": null
+      "estimate": {
+        "bytes": 2000000,
+        "seconds": 5,
+        "basis": "estimated"
+      }
     },
     {
       "id": "extract_renewable_rules",
@@ -602,7 +742,11 @@
         "techdata"
       ],
       "resource": "cpu",
-      "estimate": null
+      "estimate": {
+        "bytes": 2000000,
+        "seconds": 5,
+        "basis": "estimated"
+      }
     },
     {
       "id": "extract_encyclopedia_entries",
@@ -614,7 +758,11 @@
         "pda-entries"
       ],
       "resource": "cpu",
-      "estimate": null
+      "estimate": {
+        "bytes": 10000000,
+        "seconds": 1,
+        "basis": "measured"
+      }
     },
     {
       "id": "extract_encyclopedia_images",
@@ -627,7 +775,11 @@
         "pda-textures"
       ],
       "resource": "assetstudio",
-      "estimate": null
+      "estimate": {
+        "bytes": 150000000,
+        "seconds": 1,
+        "basis": "measured"
+      }
     },
     {
       "id": "extract_statistics",
@@ -640,7 +792,11 @@
         "prefab-data"
       ],
       "resource": "cpu",
-      "estimate": null
+      "estimate": {
+        "bytes": 10000000,
+        "seconds": 10,
+        "basis": "estimated"
+      }
     },
     {
       "id": "extract_acquisition",
@@ -652,7 +808,11 @@
         "details-context"
       ],
       "resource": "cpu",
-      "estimate": null
+      "estimate": {
+        "bytes": 10000000,
+        "seconds": 10,
+        "basis": "estimated"
+      }
     },
     {
       "id": "extract_game_reference",
@@ -665,7 +825,11 @@
         "schema-evidence"
       ],
       "resource": "cpu",
-      "estimate": null
+      "estimate": {
+        "bytes": 50000000,
+        "seconds": 15,
+        "basis": "estimated"
+      }
     },
     {
       "id": "extract_events",
@@ -678,7 +842,11 @@
         "schema-evidence"
       ],
       "resource": "cpu",
-      "estimate": null
+      "estimate": {
+        "bytes": 20000000,
+        "seconds": 110,
+        "basis": "estimated"
+      }
     },
     {
       "id": "extract_event_audio",
@@ -692,7 +860,7 @@
       "resource": "assetstudio",
       "estimate": {
         "bytes": 949170995,
-        "seconds": 60,
+        "seconds": 58,
         "basis": "measured"
       }
     },
@@ -707,7 +875,11 @@
         "world-decode"
       ],
       "resource": "cpu",
-      "estimate": null
+      "estimate": {
+        "bytes": 1000000,
+        "seconds": 10,
+        "basis": "estimated"
+      }
     },
     {
       "id": "extract_brine_pools",
@@ -720,7 +892,11 @@
         "world-decode"
       ],
       "resource": "cpu",
-      "estimate": null
+      "estimate": {
+        "bytes": 5000000,
+        "seconds": 10,
+        "basis": "estimated"
+      }
     },
     {
       "id": "extract_aurora_models",
@@ -802,7 +978,11 @@
         "schema-evidence"
       ],
       "resource": "assetstudio",
-      "estimate": null
+      "estimate": {
+        "bytes": 211829960,
+        "seconds": 30,
+        "basis": "measured"
+      }
     },
     {
       "id": "build_grid",
@@ -814,7 +994,11 @@
         "world-decode"
       ],
       "resource": "terrain",
-      "estimate": null
+      "estimate": {
+        "bytes": 613558444,
+        "seconds": 12,
+        "basis": "measured"
+      }
     },
     {
       "id": "build_small_caves",
@@ -826,7 +1010,11 @@
         "world-decode"
       ],
       "resource": "terrain",
-      "estimate": null
+      "estimate": {
+        "bytes": 20000000,
+        "seconds": 11,
+        "basis": "measured"
+      }
     },
     {
       "id": "build_mesh",
@@ -837,7 +1025,11 @@
         "terrain-stream"
       ],
       "resource": "terrain",
-      "estimate": null
+      "estimate": {
+        "bytes": 1939067019,
+        "seconds": 22,
+        "basis": "measured"
+      }
     },
     {
       "id": "sample_mapping",
@@ -848,7 +1040,11 @@
         "world-decode"
       ],
       "resource": "cpu",
-      "estimate": null
+      "estimate": {
+        "bytes": 91054532,
+        "seconds": 34,
+        "basis": "measured"
+      }
     },
     {
       "id": "build_mesh_depth",
@@ -857,7 +1053,11 @@
       "kind": "artifact",
       "inputs": [],
       "resource": "terrain",
-      "estimate": null
+      "estimate": {
+        "bytes": 200000000,
+        "seconds": 60,
+        "basis": "estimated"
+      }
     }
   ],
   "sections": [
@@ -886,7 +1086,11 @@
       ],
       "unfinished": false,
       "default": true,
-      "estimate": null
+      "estimate": {
+        "bytes": 80000000,
+        "seconds": 30,
+        "basis": "estimated"
+      }
     },
     {
       "key": "item-data",
@@ -908,7 +1112,11 @@
       "requires": [],
       "unfinished": false,
       "default": true,
-      "estimate": null
+      "estimate": {
+        "bytes": 30000000,
+        "seconds": 40,
+        "basis": "estimated"
+      }
     },
     {
       "key": "sites",
@@ -927,7 +1135,11 @@
       "requires": [],
       "unfinished": false,
       "default": true,
-      "estimate": null
+      "estimate": {
+        "bytes": 5000000,
+        "seconds": 17,
+        "basis": "measured"
+      }
     },
     {
       "key": "lifepod",
@@ -946,7 +1158,11 @@
       "requires": [],
       "unfinished": false,
       "default": true,
-      "estimate": null
+      "estimate": {
+        "bytes": 1000000,
+        "seconds": 3,
+        "basis": "measured"
+      }
     },
     {
       "key": "aurora-shape",
@@ -966,7 +1182,11 @@
       "requires": [],
       "unfinished": false,
       "default": true,
-      "estimate": null
+      "estimate": {
+        "bytes": 20000000,
+        "seconds": 15,
+        "basis": "measured"
+      }
     },
     {
       "key": "aurora-hazards",
@@ -987,7 +1207,11 @@
       "requires": [],
       "unfinished": false,
       "default": true,
-      "estimate": null
+      "estimate": {
+        "bytes": 5000000,
+        "seconds": 90,
+        "basis": "estimated"
+      }
     },
     {
       "key": "sea-treader",
@@ -1007,7 +1231,11 @@
       "requires": [],
       "unfinished": false,
       "default": true,
-      "estimate": null
+      "estimate": {
+        "bytes": 1000000,
+        "seconds": 1,
+        "basis": "measured"
+      }
     },
     {
       "key": "vehicle-bay",
@@ -1028,7 +1256,11 @@
       "requires": [],
       "unfinished": false,
       "default": true,
-      "estimate": null
+      "estimate": {
+        "bytes": 1000000,
+        "seconds": 1,
+        "basis": "measured"
+      }
     },
     {
       "key": "recipes",
@@ -1046,7 +1278,11 @@
       "requires": [],
       "unfinished": false,
       "default": true,
-      "estimate": null
+      "estimate": {
+        "bytes": 2000000,
+        "seconds": 1,
+        "basis": "measured"
+      }
     },
     {
       "key": "icons",
@@ -1066,7 +1302,11 @@
       ],
       "unfinished": false,
       "default": true,
-      "estimate": null
+      "estimate": {
+        "bytes": 80000000,
+        "seconds": 5,
+        "basis": "measured"
+      }
     },
     {
       "key": "builder-catalogue",
@@ -1085,7 +1325,11 @@
       "requires": [],
       "unfinished": false,
       "default": true,
-      "estimate": null
+      "estimate": {
+        "bytes": 20000000,
+        "seconds": 27,
+        "basis": "measured"
+      }
     },
     {
       "key": "placement-rules",
@@ -1105,7 +1349,11 @@
       "requires": [],
       "unfinished": false,
       "default": true,
-      "estimate": null
+      "estimate": {
+        "bytes": 10000000,
+        "seconds": 35,
+        "basis": "measured"
+      }
     },
     {
       "key": "builder-models",
@@ -1123,7 +1371,11 @@
       "requires": [],
       "unfinished": false,
       "default": true,
-      "estimate": null
+      "estimate": {
+        "bytes": 800000000,
+        "seconds": 134,
+        "basis": "measured"
+      }
     },
     {
       "key": "blueprint-rules",
@@ -1140,7 +1392,11 @@
       "requires": [],
       "unfinished": false,
       "default": true,
-      "estimate": null
+      "estimate": {
+        "bytes": 5000000,
+        "seconds": 10,
+        "basis": "estimated"
+      }
     },
     {
       "key": "scanner-rules",
@@ -1157,7 +1413,11 @@
       "requires": [],
       "unfinished": false,
       "default": true,
-      "estimate": null
+      "estimate": {
+        "bytes": 2000000,
+        "seconds": 5,
+        "basis": "estimated"
+      }
     },
     {
       "key": "temperature-rules",
@@ -1174,7 +1434,11 @@
       "requires": [],
       "unfinished": false,
       "default": true,
-      "estimate": null
+      "estimate": {
+        "bytes": 2000000,
+        "seconds": 5,
+        "basis": "estimated"
+      }
     },
     {
       "key": "fuel-power-rules",
@@ -1192,7 +1456,11 @@
       "requires": [],
       "unfinished": false,
       "default": true,
-      "estimate": null
+      "estimate": {
+        "bytes": 5000000,
+        "seconds": 10,
+        "basis": "estimated"
+      }
     },
     {
       "key": "command-rules",
@@ -1210,7 +1478,11 @@
       "requires": [],
       "unfinished": false,
       "default": true,
-      "estimate": null
+      "estimate": {
+        "bytes": 2000000,
+        "seconds": 12,
+        "basis": "measured"
+      }
     },
     {
       "key": "food-rules",
@@ -1229,7 +1501,11 @@
       "requires": [],
       "unfinished": false,
       "default": true,
-      "estimate": null
+      "estimate": {
+        "bytes": 2000000,
+        "seconds": 5,
+        "basis": "estimated"
+      }
     },
     {
       "key": "garden-rules",
@@ -1248,7 +1524,11 @@
       "requires": [],
       "unfinished": false,
       "default": true,
-      "estimate": null
+      "estimate": {
+        "bytes": 2000000,
+        "seconds": 5,
+        "basis": "estimated"
+      }
     },
     {
       "key": "renewable-rules",
@@ -1267,7 +1547,11 @@
       "requires": [],
       "unfinished": false,
       "default": true,
-      "estimate": null
+      "estimate": {
+        "bytes": 2000000,
+        "seconds": 5,
+        "basis": "estimated"
+      }
     },
     {
       "key": "encyclopedia-entries",
@@ -1284,7 +1568,11 @@
       "requires": [],
       "unfinished": false,
       "default": true,
-      "estimate": null
+      "estimate": {
+        "bytes": 10000000,
+        "seconds": 1,
+        "basis": "measured"
+      }
     },
     {
       "key": "encyclopedia-images",
@@ -1304,7 +1592,11 @@
       ],
       "unfinished": false,
       "default": true,
-      "estimate": null
+      "estimate": {
+        "bytes": 150000000,
+        "seconds": 1,
+        "basis": "measured"
+      }
     },
     {
       "key": "encyclopedia-statistics",
@@ -1323,7 +1615,11 @@
       "requires": [],
       "unfinished": false,
       "default": true,
-      "estimate": null
+      "estimate": {
+        "bytes": 10000000,
+        "seconds": 10,
+        "basis": "estimated"
+      }
     },
     {
       "key": "encyclopedia-acquisition",
@@ -1340,7 +1636,11 @@
       "requires": [],
       "unfinished": false,
       "default": true,
-      "estimate": null
+      "estimate": {
+        "bytes": 10000000,
+        "seconds": 10,
+        "basis": "estimated"
+      }
     },
     {
       "key": "encyclopedia-game-reference",
@@ -1358,7 +1658,11 @@
       "requires": [],
       "unfinished": false,
       "default": true,
-      "estimate": null
+      "estimate": {
+        "bytes": 50000000,
+        "seconds": 15,
+        "basis": "estimated"
+      }
     },
     {
       "key": "event-entries",
@@ -1376,7 +1680,11 @@
       "requires": [],
       "unfinished": false,
       "default": true,
-      "estimate": null
+      "estimate": {
+        "bytes": 20000000,
+        "seconds": 110,
+        "basis": "estimated"
+      }
     },
     {
       "key": "audio",
@@ -1398,7 +1706,7 @@
       "default": true,
       "estimate": {
         "bytes": 949170995,
-        "seconds": 60,
+        "seconds": 58,
         "basis": "measured"
       }
     },
@@ -1418,7 +1726,11 @@
       "requires": [],
       "unfinished": true,
       "default": false,
-      "estimate": null
+      "estimate": {
+        "bytes": 1000000,
+        "seconds": 10,
+        "basis": "estimated"
+      }
     },
     {
       "key": "brine-pools",
@@ -1438,7 +1750,11 @@
       "requires": [],
       "unfinished": true,
       "default": false,
-      "estimate": null
+      "estimate": {
+        "bytes": 5000000,
+        "seconds": 10,
+        "basis": "estimated"
+      }
     },
     {
       "key": "aurora-models",

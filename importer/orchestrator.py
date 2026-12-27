@@ -56,7 +56,13 @@ class Progress:
     def __init__(self, nodes: list[dict]):
         self.nodes = nodes
         self.state = {node["id"]: "pending" for node in nodes}
-        self.fraction = {node["id"]: 0.0 for node in nodes}
+        # None is honest indeterminate: a running script with no
+        # real completed/total count yet contributes nothing to the
+        # weighted overall instead of a fixed invented percentage.
+        self.fraction = {node["id"]: None for node in nodes}
+        self.detail = {node["id"]: None for node in nodes}
+        self._reported_at = {}
+        self._reported_fraction = {}
         self.lock = threading.Lock()
         self.started = time.monotonic()
         weights = []
@@ -70,16 +76,58 @@ class Progress:
             for index, node in enumerate(nodes)
         }
 
-    def update(self, node_id: str, state: str, fraction: float | None = None) -> None:
+    def report(self, node_id: str, fraction: float, detail: str | None = None) -> None:
+        """Real intra-script progress from a completed/total count.
+
+        A script may run several counted operations in sequence, so
+        the reported fraction is monotonic within the node and capped
+        below complete until the node itself finishes. Updates are
+        throttled so a fast count cannot flood the UI.
+        """
+        fraction = max(0.0, min(0.99, fraction))
+        with self.lock:
+            if self.state.get(node_id) != "running":
+                return
+            previous = self.fraction[node_id] or 0.0
+            fraction = max(previous, fraction)
+            now = time.monotonic()
+            last_at = self._reported_at.get(node_id, 0.0)
+            last_fraction = self._reported_fraction.get(node_id, -1.0)
+            self.fraction[node_id] = fraction
+            if detail:
+                self.detail[node_id] = detail
+            if fraction - last_fraction < 0.01 and now - last_at < 1.0:
+                return
+            self._reported_at[node_id] = now
+            self._reported_fraction[node_id] = fraction
+        self.update(node_id, "running")
+
+    def update(
+        self,
+        node_id: str,
+        state: str,
+        fraction: float | None = None,
+        *,
+        reset: bool = False,
+    ) -> None:
         with self.lock:
             self.state[node_id] = state
+            if reset:
+                self.fraction[node_id] = None
+                self.detail[node_id] = None
+                self._reported_at.pop(node_id, None)
+                self._reported_fraction.pop(node_id, None)
             if fraction is not None:
                 self.fraction[node_id] = max(0.0, min(1.0, fraction))
             if state == "done":
                 self.fraction[node_id] = 1.0
+                self.detail[node_id] = None
+            elif state == "failed":
+                self.fraction[node_id] = None
+                self.detail[node_id] = None
             total = sum(self.weight.values()) or 1.0
             done = sum(
-                self.weight[node_id] * self.fraction[node_id]
+                self.weight[node_id] * (self.fraction[node_id] or 0.0)
                 for node_id in self.weight
             )
             overall = done / total
@@ -107,6 +155,7 @@ class Progress:
                         "id": node["id"],
                         "state": "active" if self.state[node["id"]] == "running" else self.state[node["id"]],
                         "fraction": self.fraction[node["id"]],
+                        "detail": self.detail[node["id"]],
                     }
                     for node in self.nodes
                 ],
@@ -158,7 +207,7 @@ def _record_failure_locked(plan: dict, output: Path, key: str, message: str | No
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + f".tmp-{uuid.uuid4().hex}")
     temporary.write_text(json.dumps(failures, indent=2) + "\n", encoding="utf-8")
-    os.replace(temporary, path)
+    dataset.replace_with_retry(temporary, path)
 
 
 def _publish_artifact(context: ImportContext, node: dict, staging: Path) -> None:
@@ -192,12 +241,12 @@ def _publish_artifact(context: ImportContext, node: dict, staging: Path) -> None
     backup = destination.with_name(destination.name + f".old-{uuid.uuid4().hex}")
     had_previous = destination.exists()
     if had_previous:
-        os.replace(destination, backup)
+        dataset.replace_with_retry(destination, backup)
     try:
-        os.replace(staging, destination)
+        dataset.replace_with_retry(staging, destination)
     except BaseException:
         if had_previous and backup.exists() and not destination.exists():
-            os.replace(backup, destination)
+            dataset.replace_with_retry(backup, destination)
         raise
     if backup.exists():
         shutil.rmtree(backup, ignore_errors=True)
@@ -264,7 +313,7 @@ def run_import(plan: dict, registry: Registry) -> dict:
         scripts=[node["id"] for node in nodes],
         estimate=registry.estimate(expanded),
     )
-    progress.update(nodes[0]["id"], "pending", 0.0) if nodes else None
+    progress.update(nodes[0]["id"], "pending", reset=True) if nodes else None
 
     # Old data is untouched until a v2 import succeeds: when the
     # dataset is not already v2, build into a sibling staging dataset
@@ -298,11 +347,12 @@ def run_import(plan: dict, registry: Registry) -> dict:
                 f"{dep}: {errors.get(dep, 'failed')}"
                 for dep in failed_dependencies
             )
-            progress.update(node_id, "failed", 0.0)
+            progress.update(node_id, "failed")
             return
-        progress.update(node_id, "running", 0.05)
+        progress.update(node_id, "running", reset=True)
         semaphore = semaphores.get(node["resource"], semaphores["cpu"])
         with semaphore:
+            context.set_progress_sink(node_id, progress.report)
             try:
                 context.check_cancel()
                 module = _script_module(node["script"])
@@ -347,7 +397,7 @@ def run_import(plan: dict, registry: Registry) -> dict:
                 ).strip()
                 message = str(error) or type(error).__name__
                 errors[node_id] = message
-                progress.update(node_id, "failed", 0.0)
+                progress.update(node_id, "failed")
                 print(f"Failed Import: {node_id}: {message}", flush=True)
                 print(detail, flush=True)
                 if node["kind"] == "section":
@@ -359,6 +409,8 @@ def run_import(plan: dict, registry: Registry) -> dict:
                     emit("section-failed", key=key, message=f"Failed Import: {key}: {message}", detail=detail)
                 else:
                     emit("section-failed", key=node_id, message=f"Failed Import: {node_id}: {message}", detail=detail)
+            finally:
+                context.clear_progress_sink()
 
     try:
         # DAG scheduling: a node runs when its dependencies finish.
@@ -389,7 +441,7 @@ def run_import(plan: dict, registry: Registry) -> dict:
                             "Unschedulable import plan: waiting on "
                             + ", ".join(blockers or ["unknown dependency"])
                         )
-                        progress.update(node_id, "failed", 0.0)
+                        progress.update(node_id, "failed")
                     break
                 done, _ = concurrent.futures.wait(
                     futures, return_when=concurrent.futures.FIRST_COMPLETED
@@ -416,12 +468,12 @@ def run_import(plan: dict, registry: Registry) -> dict:
                 backup = output.with_name(output.name + f".old-{uuid.uuid4().hex}")
                 had_previous = output.exists()
                 if had_previous:
-                    os.replace(output, backup)
+                    dataset.replace_with_retry(output, backup)
                 try:
-                    os.replace(staging_dataset, output)
+                    dataset.replace_with_retry(staging_dataset, output)
                 except BaseException:
                     if had_previous and backup.exists() and not output.exists():
-                        os.replace(backup, output)
+                        dataset.replace_with_retry(backup, output)
                     raise
                 if backup.exists():
                     shutil.rmtree(backup, ignore_errors=True)
@@ -480,7 +532,7 @@ def run_delete(plan: dict, registry: Registry) -> dict:
         }[kind]
         if folder.exists():
             trash = folder.with_name(folder.name + f".delete-{uuid.uuid4().hex}")
-            os.replace(folder, trash)
+            dataset.replace_with_retry(folder, trash)
             shutil.rmtree(trash, ignore_errors=True)
         _record_failure(plan, output, f"map-artifact:{kind}:{identity}", None)
     if gate == "ready":

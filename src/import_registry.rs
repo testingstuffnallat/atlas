@@ -336,9 +336,48 @@ pub fn expand_selection(
 
 /// Registry estimate for an expanded selection: bytes sum over
 /// script nodes, time is the critical path through the script
-/// DAG (intermediates deduplicated). Unmeasured nodes contribute
-/// nothing and flag `unknown`; already-imported current sections
-/// estimate zero. Returns (bytes, seconds, unknown).
+/// DAG (intermediates deduplicated). Every node carries a rough
+/// estimate (measured where the 2026-12-27 cold Standard import
+/// log identifies it, scaled otherwise), so totals never show
+/// Unknown; already-imported current sections estimate zero.
+/// Returns (bytes, seconds, unknown).
+/// Rough per-detail scaling for map artifacts. Registry artifact
+/// estimates are the measured Full Terrain 1 m values; other
+/// details scale by expected data volume, and the Mini2 scanner
+/// source is a small fraction of Full Terrain.
+fn scaled_artifact_estimate(kind: &str, id: &str, estimate: Option<Estimate>) -> Option<Estimate> {
+    let estimate = estimate?;
+    let mini2 = id.starts_with("mini2");
+    let detail = id.rsplit('-').next().unwrap_or("");
+    let factor = match (kind, detail) {
+        ("palette", _) => 1.0,
+        ("grids", "4m") => 0.08,
+        ("grids", "2m") => 0.3,
+        ("grids", _) => 1.0,
+        ("mesh" | "mapping" | "mesh-depth", "4m") => 0.07,
+        ("mesh" | "mapping" | "mesh-depth", "2m") => 0.28,
+        ("mesh" | "mapping" | "mesh-depth", "1m") => 1.0,
+        ("mesh" | "mapping" | "mesh-depth", "half") => 3.2,
+        ("mesh" | "mapping" | "mesh-depth", "third") => 6.0,
+        ("mesh" | "mapping" | "mesh-depth", "quarter") => 10.0,
+        _ => 1.0,
+    } * if mini2 { 0.05 } else { 1.0 };
+    Some(Estimate {
+        bytes: estimate
+            .bytes
+            .map(|bytes| (bytes as f64 * factor).round() as u64),
+        seconds: estimate.seconds.map(|seconds| seconds * factor.max(0.1)),
+    })
+}
+
+fn script_estimate(id: &str) -> Option<Estimate> {
+    registry()
+        .scripts
+        .iter()
+        .find(|script| script.id == id)
+        .and_then(|script| script.estimate)
+}
+
 pub fn estimate(
     game: atlas_core::Game,
     sections: &[String],
@@ -420,12 +459,36 @@ pub fn estimate(
             let stream_id = format!("intermediate:terrain-stream:{source}");
             if !nodes.contains_key(&stream_id) {
                 let world_decode = add_intermediate("world-decode", &mut nodes);
-                nodes.insert(stream_id.clone(), (None, vec![world_decode], None));
+                let stream_estimate = script_estimate("prepare_terrain_stream").map(|e| Estimate {
+                    bytes: e.bytes,
+                    seconds: e.seconds.map(|seconds| {
+                        if source == "mini2" {
+                            seconds * 0.08
+                        } else {
+                            seconds
+                        }
+                    }),
+                });
+                nodes.insert(
+                    stream_id.clone(),
+                    (stream_estimate, vec![world_decode], None),
+                );
             }
             dependencies.push(stream_id.clone());
             if entry.kind == "grids" {
                 let cave_id = format!("artifact:small-caves:{}", entry.id);
-                nodes.insert(cave_id.clone(), (None, vec![stream_id], None));
+                nodes.insert(
+                    cave_id.clone(),
+                    (
+                        scaled_artifact_estimate(
+                            "grids",
+                            &entry.id,
+                            script_estimate("build_small_caves"),
+                        ),
+                        vec![stream_id],
+                        None,
+                    ),
+                );
                 dependencies.push(cave_id);
             }
         } else if let Some(script) = script {
@@ -448,7 +511,11 @@ pub fn estimate(
         nodes.insert(
             format!("artifact:{}:{}", entry.kind, entry.id),
             (
-                script.and_then(|script| script.estimate),
+                scaled_artifact_estimate(
+                    &entry.kind,
+                    &entry.id,
+                    script.and_then(|script| script.estimate),
+                ),
                 dependencies,
                 None,
             ),

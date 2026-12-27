@@ -1,13 +1,14 @@
 //! Planning estimates for import size/time, shown before an import runs.
 //!
 //! Estimates are registry-driven: each script/section carries a
-//! measured estimate or `null` in `importer/registry.json`.
-//! Unmeasured work reads Unknown, never an invented centre.
+//! rough estimate in `importer/registry.json`, measured from the
+//! 2026-12-27 cold Standard import where the log identifies it
+//! and scaled otherwise, so no row reads Unknown.
 //! Bytes sum over script nodes; time is the critical path
 //! through the script DAG, not the slowest single section and
 //! not a sequential sum. Already-imported current sections
 //! estimate zero. Tool bootstrap counts only when a download
-//! is actually needed, and is itself unmeasured.
+//! is actually needed.
 
 use std::time::Instant;
 pub fn time(seconds: f64) -> String {
@@ -132,26 +133,27 @@ pub fn aggregate<'a>(
     aggregate_for(game, &exact, &[], &Default::default())
 }
 
-/// One section or checkbox estimate, or `None` when any part
-/// of it is unmeasured in the registry.
+/// One section or checkbox estimate; `None` only if a registry
+/// estimate is missing.
 #[cfg(test)]
 pub fn section_known(key: &str, below_zero: bool) -> Option<(f64, f64)> {
     let (bytes, seconds, unknown) = aggregate([key], below_zero);
     (!unknown).then_some((bytes, seconds))
 }
 
-/// Mesh Depth has no measured registry estimate yet.
+/// Mesh Depth registry estimate placeholder for tests.
 #[cfg(test)]
 pub fn mesh_depth(_resolution: usize) -> (f64, f64) {
     (0.0, 0.0)
 }
 
 /// Tool bootstrap estimate: counted only when a download is
-/// needed, and unmeasured, so it flags Unknown rather than
-/// inventing a centre. Returns (bytes, seconds, unknown).
+/// needed. Measured on the 2026-12-27 cold Standard import:
+/// 151,875,985 bytes of tools, 13s of setup. Returns
+/// (bytes, seconds, unknown).
 pub fn bootstrap(download_needed: bool) -> (f64, f64, bool) {
     if download_needed {
-        (0.0, 0.0, true)
+        (151_875_985.0, 13.0, false)
     } else {
         (0.0, 0.0, false)
     }
@@ -162,20 +164,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unmeasured_sections_are_unknown() {
-        assert_eq!(section_known("recipes", false), None);
+    fn every_section_has_a_rough_estimate() {
+        let (bytes, seconds) = section_known("recipes", false).expect("recipes estimate");
+        assert!(bytes > 0.0 && seconds > 0.0);
         let (_, _, unknown) = aggregate(["recipes"], false);
-        assert!(unknown);
+        assert!(!unknown);
     }
 
     #[test]
     fn measured_sections_use_registry_estimates() {
-        // Audio itself is measured; its intermediates are not,
-        // so the total still flags Unknown.
         let (bytes, seconds, unknown) = aggregate(["audio"], false);
         assert!(bytes > 900_000_000.0);
-        assert!(seconds >= 60.0);
-        assert!(unknown);
+        assert!(seconds >= 58.0);
+        assert!(!unknown);
     }
 
     #[test]
@@ -193,6 +194,6 @@ mod tests {
     #[test]
     fn bootstrap_counts_only_when_download_needed() {
         assert_eq!(bootstrap(false), (0.0, 0.0, false));
-        assert!(bootstrap(true).2);
+        assert_eq!(bootstrap(true), (151_875_985.0, 13.0, false));
     }
 }

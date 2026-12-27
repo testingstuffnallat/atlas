@@ -3070,14 +3070,27 @@ pub fn list_label(
     response.hover_text_once(full_text)
 }
 
-/// Paint a progress bar with a visible background track.
+/// Paint a progress bar with a visible background track and an
+/// optional in-bar label.
 ///
 /// Atlas sets egui's extreme background to the panel fill for
 /// scrollbar tracks, which makes `egui::ProgressBar`'s own track
 /// invisible and leaves only its minimum-width fill blob at zero.
 /// Painting the track and fill directly keeps the full bar readable
 /// at every fraction, including 0%.
-pub fn paint_progress_bar(ui: &egui::Ui, rect: egui::Rect, fraction: f32, fill: Color32) {
+/// Paint a progress bar with its percentage/status inside the bar,
+/// left-aligned with normal text padding. The part of the text over
+/// the fill uses black or white, whichever contrasts with that fill;
+/// the part over the track uses the theme text colour. Splitting the
+/// text at the fill boundary keeps it readable at every fraction and
+/// in every theme, including while the fill crosses the text.
+pub fn paint_progress_bar_label(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    fraction: f32,
+    fill: Color32,
+    label: Option<&str>,
+) {
     let painter = ui.painter();
     painter.rect_filled(rect, BAR_RADIUS, TEXT_EDIT_FILL());
     painter.rect_stroke(
@@ -3091,18 +3104,73 @@ pub fn paint_progress_bar(ui: &egui::Ui, rect: egui::Rect, fraction: f32, fill: 
     } else {
         0.
     };
-    if fraction > 0. {
-        let width = (rect.width() * fraction).max((BAR_RADIUS as f32 * 2.).min(rect.width()));
-        let fill_rect = egui::Rect::from_min_size(rect.min, egui::vec2(width, rect.height()));
+    let fill_width = if fraction > 0. {
+        (rect.width() * fraction).max((BAR_RADIUS as f32 * 2.).min(rect.width()))
+    } else {
+        0.
+    };
+    if fill_width > 0. {
+        let fill_rect = egui::Rect::from_min_size(rect.min, egui::vec2(fill_width, rect.height()));
         painter.rect_filled(fill_rect, BAR_RADIUS, fill);
+    }
+    let Some(label) = label.filter(|label| !label.is_empty()) else {
+        return;
+    };
+    let small = egui::TextStyle::Small.resolve(ui.style()).size;
+    let font = egui::FontId::proportional(small.min((rect.height() - 3.).max(9.)));
+    let max_width = (rect.width() - TEXT_PAD * 2.).max(0.);
+    let job = egui::WidgetText::from(RichText::new(label).size(font.size)).into_layout_job(
+        ui.style(),
+        egui::FontSelection::FontId(font),
+        egui::Align::Min,
+    );
+    let mut job = (*job).clone();
+    job.wrap.max_width = max_width;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = painter.layout_job(job);
+    let pos = egui::pos2(
+        rect.left() + TEXT_PAD,
+        rect.center().y - galley.size().y / 2.,
+    );
+    let text_rect = egui::Rect::from_min_size(pos, galley.size());
+    let fill_edge = rect.left() + fill_width;
+    if fill_edge <= text_rect.left() {
+        painter.with_clip_rect(rect).galley(pos, galley, TEXT());
+    } else if fill_edge >= text_rect.right() {
+        painter
+            .with_clip_rect(rect)
+            .galley(pos, galley, contrasting_text(fill));
+    } else {
+        let fill_clip = egui::Rect::from_min_max(rect.min, egui::pos2(fill_edge, rect.bottom()));
+        let track_clip = egui::Rect::from_min_max(egui::pos2(fill_edge, rect.top()), rect.max);
+        painter
+            .with_clip_rect(fill_clip)
+            .galley(pos, galley.clone(), contrasting_text(fill));
+        painter
+            .with_clip_rect(track_clip)
+            .galley(pos, galley, TEXT());
+    }
+}
+
+fn contrasting_text(background: Color32) -> Color32 {
+    let luminance = 0.2126 * background.r() as f32
+        + 0.7152 * background.g() as f32
+        + 0.0722 * background.b() as f32;
+    if luminance > 140. {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
     }
 }
 
 /// Label, progress bar and status text on one row with exact rects.
 ///
-/// Percentage/status text sits outside the bar, never inside it. The
-/// label truncates and the bar flexes, so nothing overlaps at any
-/// width.
+/// On a standard or headline bar the percentage/status sits inside
+/// the bar at the left, so a floating control over the bar's right
+/// end cannot cover it. The thin resource-meter bar is too short for
+/// in-bar text, so its status stays outside at the right. The label
+/// truncates and the bar flexes, so nothing overlaps at any width.
 pub fn bar_row(
     ui: &mut egui::Ui,
     label: Option<&str>,
@@ -3125,15 +3193,32 @@ pub fn bar_row_fill(
     let width = ui.available_width();
     let height = bar_height.max(row_height(ui));
     let gap = ROW_GAP;
-    let status_width = (text_width(ui, status) + 2.).min(width * 0.4);
+    let status_inside = bar_height >= BAR_HEIGHT;
+    let status_width = if status_inside {
+        0.
+    } else {
+        (text_width(ui, status) + 2.).min(width * 0.4)
+    };
     let label_width = label.map_or(0., |_| {
         (width * 0.32)
             .clamp(0., 230.)
             .min((width - status_width - gap * 2. - 80.).max(0.))
     });
-    let bar_width =
-        (width - status_width - label_width - gap * if label.is_some() { 2. } else { 1. })
-            .max(BAR_MIN_WIDTH);
+    let bar_width = (width
+        - status_width
+        - label_width
+        - gap
+            * if label.is_some() || !status_inside {
+                1.
+            } else {
+                0.
+            }
+        - if label.is_some() && !status_inside {
+            gap
+        } else {
+            0.
+        })
+    .max(BAR_MIN_WIDTH);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     let mut x = rect.left();
     if let Some(label) = label {
@@ -3146,17 +3231,20 @@ pub fn bar_row_fill(
         egui::pos2(x, rect.center().y - bar_height / 2.),
         egui::vec2(bar_width, bar_height),
     );
-    paint_progress_bar(
+    paint_progress_bar_label(
         ui,
         bar_rect,
         fraction.unwrap_or(0.),
         fill.unwrap_or(ACCENT()),
+        status_inside.then_some(status),
     );
-    let status_rect = egui::Rect::from_min_size(
-        egui::pos2(rect.right() - status_width, rect.top()),
-        egui::vec2(status_width, height),
-    );
-    paint_truncated(ui, status_rect, RichText::new(status), true);
+    if !status_inside {
+        let status_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.right() - status_width, rect.top()),
+            egui::vec2(status_width, height),
+        );
+        paint_truncated(ui, status_rect, RichText::new(status), true);
+    }
 }
 
 // ------------------------------------------------------------------ slider
@@ -4955,6 +5043,27 @@ mod tests {
         let fills: Vec<_> = rects.iter().filter(|rect| rect.fill == ACCENT()).collect();
         assert_eq!(fills.len(), 1, "0% must not paint a fill blob");
         assert!(fills[0].rect.width() > BAR_MIN_WIDTH);
+        let tracks: Vec<_> = rects
+            .iter()
+            .filter(|rect| rect.fill == TEXT_EDIT_FILL())
+            .collect();
+        for (label, track) in ["0 of 3 scans", "1 of 3 scans"].iter().zip(&tracks) {
+            let text = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == *label => Some(text),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing in-bar status {label}"));
+            assert!(
+                (text.pos.x - track.rect.left() - TEXT_PAD).abs() < 0.5,
+                "{label} must sit inside the bar at the left: text {:?}, track {:?}",
+                text.pos,
+                track.rect
+            );
+            assert!(text.pos.x + text.galley.size().x <= track.rect.right());
+        }
     }
 
     #[test]

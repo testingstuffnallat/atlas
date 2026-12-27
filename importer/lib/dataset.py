@@ -26,6 +26,21 @@ from pathlib import Path
 
 FORMAT_VERSION = 2
 
+def replace_with_retry(source, target) -> None:
+    """os.replace with a bounded retry: on Windows a rename can
+    transiently fail with PermissionError while antivirus or an
+    open handle holds the target. Rollback semantics in callers
+    are unchanged; the final failure still raises."""
+    for attempt in range(10):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError:
+            if attempt == 9:
+                raise
+            time.sleep(0.2 * (attempt + 1))
+
+
 
 def _read_json(path: Path) -> dict | None:
     try:
@@ -41,7 +56,7 @@ def _write_json_atomic(path: Path, value: dict) -> None:
     temporary.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
     with temporary.open("rb") as handle:
         os.fsync(handle.fileno())
-    os.replace(temporary, path)
+    replace_with_retry(temporary, path)
 
 
 def gate(root: Path, game_id: str) -> str:
@@ -180,12 +195,12 @@ def publish_section(
     backup = destination.with_name(destination.name + f".old-{uuid.uuid4().hex}")
     had_previous = destination.exists()
     if had_previous:
-        os.replace(destination, backup)
+        replace_with_retry(destination, backup)
     try:
-        os.replace(staging, destination)
+        replace_with_retry(staging, destination)
     except BaseException:
         if had_previous and backup.exists() and not destination.exists():
-            os.replace(backup, destination)
+            replace_with_retry(backup, destination)
         raise
     if backup.exists():
         shutil.rmtree(backup, ignore_errors=True)
@@ -202,13 +217,13 @@ def delete_sections(root: Path, keys: list[str], registry) -> None:
             if not folder.exists():
                 continue
             trash = folder.with_name(folder.name + f".delete-{uuid.uuid4().hex}")
-            os.replace(folder, trash)
+            replace_with_retry(folder, trash)
             moved.append((folder, trash))
         compose_view(root, registry)
     except BaseException:
         for folder, trash in reversed(moved):
             if trash.exists() and not folder.exists():
-                os.replace(trash, folder)
+                replace_with_retry(trash, folder)
         raise
     for _folder, trash in moved:
         shutil.rmtree(trash, ignore_errors=True)
