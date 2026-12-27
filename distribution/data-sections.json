@@ -16,7 +16,7 @@
   {
     "key": "terrain",
     "group": "Map",
-    "label": "Terrain mesh and cave depth",
+    "label": "Terrain Grids",
     "files": [
       "depth-islands.bin",
       "depth-surface.bin",
@@ -39,7 +39,7 @@
   {
     "key": "mesh3d",
     "group": "Map",
-    "label": "3D terrain mesh",
+    "label": "Terrain Mesh",
     "files": [
       "mesh3d"
     ],
@@ -51,7 +51,7 @@
   {
     "key": "terrain-colours",
     "group": "Map",
-    "label": "Terrain textures",
+    "label": "Texture Palette and Mapping",
     "files": [
       "terrain-colours"
     ],

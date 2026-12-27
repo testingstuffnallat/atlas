@@ -123,20 +123,20 @@ pub fn remaining(start: Instant, progress: f32) -> String {
 /// Map mesh/textures estimate for one map option.
 ///
 /// Subnautica centres are measured published profile sizes from
-/// 2026-12-25: the full import supplied Full Mesh 1 m, then the
+/// 2026-12-25: the full import supplied Full Terrain 1 m, then the
 /// all-resolutions profile import supplied every other Mini2 and
-/// Full Mesh profile. Profile mesh bytes include the duplicated
+/// Full Terrain profile. Profile mesh bytes include the duplicated
 /// raster/depth/cave entries stored in each profile folder, and
 /// texture bytes are the profile terrain-colours tree. Times are
 /// the sequential profile durations from that run, split using the
 /// logged material-sampling and texture-deduplication stages; the
 /// first Mini2 profile included an export-cache miss and later
 /// profiles reused it, so the coarse range factors still apply.
-/// Full Mesh 1 m time is the 282.1s map stage from the preceding
+/// Full Terrain 1 m time is the 282.1s map stage from the preceding
 /// full import, where parallel sections contended with it.
 ///
-/// Below Zero has only a measured Full Mesh 1 m centre. Its other
-/// Full Mesh profiles scale that centre by the measured Subnautica
+/// Below Zero has only a measured Full Terrain 1 m centre. Its other
+/// Full Terrain profiles scale that centre by the measured Subnautica
 /// profile ratios and remain inferred until a Below Zero
 /// all-resolutions import is measured. Mini2 is not offered there.
 pub fn map(cell: f64, full: bool, textures: bool, below_zero: bool) -> (f64, f64) {
@@ -185,7 +185,7 @@ pub fn map(cell: f64, full: bool, textures: bool, below_zero: bool) -> (f64, f64
         }
     };
     if below_zero {
-        // Measured Below Zero Full Mesh 1 m centre, 2026-12-24:
+        // Measured Below Zero Full Terrain 1 m centre, 2026-12-24:
         // mesh 1.71GiB plus 557MiB textures. Other profiles retain
         // the measured Subnautica ratios above.
         let sn_full_1m = SUBNAUTICA[5];
@@ -214,6 +214,124 @@ pub fn mesh_depth(resolution: usize) -> (f64, f64) {
     let bytes = pixels * 4.0 / 3.0;
     let seconds = 80.0 * pixels / (8192.0_f64).powi(2);
     (bytes, seconds.max(10.0))
+}
+
+/// One modular map artifact's estimate. `None` is unknown: no
+/// measured or defensibly inferred centre exists, and the UI must
+/// say so instead of inventing a number.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ArtifactEstimate {
+    pub bytes: Option<f64>,
+    pub seconds: Option<f64>,
+    /// Derived from a measured combined centre or a formula, not
+    /// measured for this artifact alone.
+    pub inferred: bool,
+}
+
+/// Exact raster bytes for one terrain grid: six f32 height planes,
+/// biomes, small-cave surface groups and ceilings, and the cave
+/// interval offsets. Metadata and cave intervals themselves are
+/// small and unmeasured, so the total stays inferred.
+pub fn grid_raster_bytes(raster_resolution: u32) -> f64 {
+    let pixels = (raster_resolution as f64).powi(2);
+    pixels * (6.0 * 4.0 + 1.0 + 1.0 + 4.0) + (pixels + 1.0) * 4.0
+}
+
+/// Separated grid/mesh/palette/mapping estimates.
+///
+/// The measured profile centres combine grid rasters with mesh
+/// geometry, and palette PNGs with per-mesh bindings. Grid bytes
+/// come from the raster formula; mesh bytes are the measured
+/// combined centre minus that formula, an inferred remainder, and
+/// mesh time keeps the combined centre because the raster/mesh
+/// time split was never measured. Palette and mapping alone are
+/// unknown: only their combined centre (`combined_textures`) was
+/// measured, so estimating one without the other would invent a
+/// split.
+pub fn artifact(
+    kind: &str,
+    cell: f64,
+    full: bool,
+    raster_resolution: u32,
+    below_zero: bool,
+) -> ArtifactEstimate {
+    match kind {
+        "grid" => ArtifactEstimate {
+            bytes: Some(grid_raster_bytes(raster_resolution)),
+            seconds: None,
+            inferred: true,
+        },
+        "mesh" => {
+            let (combined_bytes, combined_seconds) = map(cell, full, false, below_zero);
+            ArtifactEstimate {
+                bytes: Some((combined_bytes - grid_raster_bytes(raster_resolution)).max(0.0)),
+                seconds: Some(combined_seconds),
+                inferred: true,
+            }
+        }
+        "palette" | "mapping" => ArtifactEstimate {
+            bytes: None,
+            seconds: None,
+            inferred: true,
+        },
+        _ => ArtifactEstimate {
+            bytes: None,
+            seconds: None,
+            inferred: false,
+        },
+    }
+}
+
+/// Measured palette-plus-mapping centre for one mesh, for when
+/// both are missing or requested together.
+pub fn combined_textures(cell: f64, full: bool, below_zero: bool) -> (f64, f64) {
+    let with = map(cell, full, true, below_zero);
+    let without = map(cell, full, false, below_zero);
+    (with.0 - without.0, with.1 - without.1)
+}
+
+/// Short estimate label beside one artifact row: time and size
+/// when both are known, size only for grids, `Unknown` for the
+/// palette/mapping split, with inferred centres labelled.
+pub fn artifact_label(estimate: ArtifactEstimate) -> String {
+    let label = match (estimate.bytes, estimate.seconds) {
+        (Some(bytes), Some(seconds)) => option_estimate(bytes, seconds),
+        (Some(bytes), None) => size_range(bytes),
+        _ => return "Unknown".into(),
+    };
+    if estimate.inferred {
+        format!("{label}, inferred")
+    } else {
+        label
+    }
+}
+
+/// Total for a set of artifact estimates plus an optional combined
+/// palette/mapping centre. Returns (bytes, seconds, any_unknown):
+/// unknown parts contribute nothing and are flagged, never
+/// silently treated as free.
+pub fn artifacts_total(
+    estimates: &[ArtifactEstimate],
+    combined_textures: Option<(f64, f64)>,
+) -> (f64, f64, bool) {
+    let mut bytes = 0.0;
+    let mut seconds = 0.0;
+    let mut unknown = false;
+    for estimate in estimates {
+        match estimate.bytes {
+            Some(value) => bytes += value,
+            None => unknown = true,
+        }
+        match estimate.seconds {
+            Some(value) => seconds += value,
+            None => unknown = true,
+        }
+    }
+    if let Some((texture_bytes, texture_seconds)) = combined_textures {
+        bytes += texture_bytes;
+        seconds += texture_seconds;
+    }
+    (bytes, seconds, unknown)
 }
 
 /// One addon section's cold-cache estimate: (bytes, seconds).
@@ -352,17 +470,15 @@ pub fn full_import(maps: &[(f64, f64)], sections: &[&str], below_zero: bool) -> 
         bytes += map_bytes;
         map_seconds += seconds;
     }
-    if let Some((first_map_bytes, _)) = maps.first() {
-        // The first selected map in catalogue order also supplies
-        // the core terrain, so a fresh dataset stores that profile
-        // twice: once in map-imports and once as core mesh3d and
-        // terrain-colours. The measured 2026-12-25 Subnautica full
-        // import leaves 44,453,742 further shared-core bytes after
-        // selected maps and sections are accounted for. Add the
-        // duplicate and shared core once, not once per map. Below
-        // Zero shared core is inferred from Subnautica until its
-        // full import is measured the same way.
-        bytes += first_map_bytes + 44_453_742.;
+    if !maps.is_empty() {
+        // Modular artifacts are stored once: the selected grid,
+        // mesh, palette and mapping are the map data, with no
+        // duplicated core profile. The measured 2026-12-25
+        // Subnautica full import leaves 44,453,742 shared-core
+        // bytes after selected maps and sections are accounted
+        // for. Below Zero shared core is inferred from Subnautica
+        // until its full import is measured the same way.
+        bytes += 44_453_742.;
     }
     let mut first_group = 0.0_f64;
     let mut second_group = 0.0_f64;
@@ -434,7 +550,7 @@ mod tests {
         let full_1m = map(1., true, true, true);
         assert_eq!(full_1m.0, (1751. + 557.) * 1_048_576.);
         assert_eq!(full_1m.1, 292.);
-        // Full Mesh 4 m keeps the measured Subnautica mesh ratio
+        // Full Terrain 4 m keeps the measured Subnautica mesh ratio
         // rather than the old cell power law.
         let full_4m_mesh = map(4., true, false, true).0;
         let expected = 1751. * 1_048_576. * 243_367_733. / 2_552_956_396.;
@@ -475,9 +591,11 @@ mod tests {
         );
         // Measured 2026-12-25: dataset 7,184,040,908 bytes plus
         // tools 151,875,986 bytes is about 6.83GiB, including the
-        // duplicated core Full Mesh 1 m profile.
+        // duplicated core Full Terrain 1 m profile. Modular
+        // storage keeps one copy, so the centre drops by that
+        // profile (about 2.66GiB) to roughly 4.2GiB.
         assert!(
-            (6.5..=7.1).contains(&(bytes / 1_073_741_824.)),
+            (3.9..=4.5).contains(&(bytes / 1_073_741_824.)),
             "bytes {bytes}"
         );
     }
@@ -564,6 +682,35 @@ mod tests {
         assert!(section_inferred("base-models", true));
         assert!(!section_inferred("base-models", false));
         assert!(!section_inferred("encyclopedia", true));
+    }
+
+    #[test]
+    fn artifact_estimates_are_separated_and_honest() {
+        // Grid bytes are the raster formula; grid time is unknown.
+        let grid = artifact("grid", 1., true, 4096, false);
+        assert_eq!(grid.bytes, Some(grid_raster_bytes(4096)));
+        assert_eq!(grid.seconds, None);
+        assert!(grid.inferred);
+        assert!(artifact_label(grid).contains("inferred"));
+        // Mesh is the inferred remainder of the measured combined
+        // centre, so grid + mesh reconstructs it.
+        let mesh = artifact("mesh", 1., true, 4096, false);
+        let combined = map(1., true, false, false);
+        assert!((grid.bytes.unwrap() + mesh.bytes.unwrap() - combined.0).abs() < 1.);
+        assert_eq!(mesh.seconds, Some(combined.1));
+        assert!(mesh.inferred);
+        // Palette and mapping alone are unknown, never invented;
+        // only their combined centre was measured.
+        for kind in ["palette", "mapping"] {
+            let estimate = artifact(kind, 1., true, 4096, false);
+            assert_eq!(estimate.bytes, None, "{kind}");
+            assert_eq!(artifact_label(estimate), "Unknown", "{kind}");
+        }
+        let textures = combined_textures(1., true, false);
+        assert_eq!(textures.0, 302_601_482.);
+        let (bytes, _, unknown) = artifacts_total(&[grid, mesh], Some(textures));
+        assert!((bytes - map(1., true, true, false).0).abs() < 1.);
+        assert!(unknown, "grid time remains unknown in the total");
     }
 
     #[test]

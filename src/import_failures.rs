@@ -328,7 +328,9 @@ pub fn gate_keys(feature: &str) -> &'static [&'static str] {
         "aurora-models" => &["aurora-models", "aurora"],
         "base-models" => &["base-models"],
         "object-models" => &["object-models"],
-        // Legacy core map: the whole-map and core part keys.
+        // Legacy core map keys plus the default modular artifacts.
+        // Non-default artifact failures are recognised by their
+        // `map-artifact:` prefix where rows are rendered.
         "map" => &[
             "map",
             "map-mesh",
@@ -338,8 +340,23 @@ pub fn gate_keys(feature: &str) -> &'static [&'static str] {
             "item-data",
             "sites",
             "world_features",
+            "map-artifact:grid:full-1m",
+            "map-artifact:mesh:full-1m",
+            "map-artifact:palette",
+            "map-artifact:mapping:full-1m",
         ],
-        "map-textures" => &["map-textures", "terrain-colours"],
+        "map-textures" => &[
+            "map-textures",
+            "terrain-colours",
+            "map-artifact:palette",
+            "map-artifact:mapping:full-1m",
+        ],
+        "map-artifacts" => &[
+            "map-artifact:grid:full-1m",
+            "map-artifact:mesh:full-1m",
+            "map-artifact:palette",
+            "map-artifact:mapping:full-1m",
+        ],
         _ => &[],
     }
 }
@@ -477,6 +494,7 @@ mod tests {
             "object-models",
             "map",
             "map-textures",
+            "map-artifacts",
         ] {
             assert!(!gate_keys(feature).is_empty(), "{feature} has no gate keys");
         }

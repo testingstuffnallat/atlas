@@ -176,6 +176,7 @@ const REQUIRED_RESOURCES: &[&str] = &[
     "importer/import_game.py",
     "importer/manage_data.py",
     "importer/data_sections.py",
+    "importer/map_artifacts.py",
     "importer/map_profiles.py",
     "tools/build_catalog.py",
     "tools/extract_world.py",
@@ -428,14 +429,18 @@ pub struct Setup {
     dotnet: String,
     terrain_resolution: u32,
     terrain_full: bool,
-    setup_maps: std::collections::BTreeSet<String>,
-    setup_textures: std::collections::BTreeSet<String>,
+    selection: atlas_core::map_artifacts::Selection,
     setup_sections: std::collections::BTreeSet<String>,
+    /// Confirmation dialog state and the dependent-regeneration
+    /// choice it edits (mesh reimports default to regenerating
+    /// existing mappings and Mesh Depth sidecars).
+    confirm_start: bool,
+    regenerate_dependents: bool,
+    statuses_cache: Option<(std::time::Instant, atlas_core::map_artifacts::Statuses)>,
     /// Settings → Unfinished → Enable Mesh Depth, synced by the app.
     /// Import Mesh Depth controls are hidden while it is off, the
     /// same gate as the Map Options toggle.
     pub(crate) mesh_depth_feature: bool,
-    mesh_depth: bool,
     mesh_depth_resolution: usize,
     mesh_depth_memory_mb: usize,
     warning: Option<String>,
@@ -467,22 +472,15 @@ pub struct Setup {
     scripts: Option<serde_json::Value>,
     show_options: bool,
 }
-/// Restore the last setup map/texture selection. Without this, reopening
-/// setup silently re-checked the default map import even after the
-/// user had unchecked it, so it imported again.
+/// Restore the last setup selection. Modular selections save
+/// grids, meshes, palette, mappings and Mesh Depth meshes;
+/// pre-modular saves (`maps`/`textures`) migrate: each map becomes
+/// its grid and mesh, each texture selection a mapping plus the
+/// shared palette. Without this, reopening setup silently
+/// re-checked defaults the user had unchecked.
 fn saved_selection(
     profile: crate::game_profile::Game,
-) -> (
-    std::collections::BTreeSet<String>,
-    std::collections::BTreeSet<String>,
-    bool,
-    usize,
-    usize,
-) {
-    let valid: std::collections::BTreeSet<String> = crate::map_imports::options_for(profile)
-        .into_iter()
-        .map(|o| o.id)
-        .collect();
+) -> (atlas_core::map_artifacts::Selection, usize, usize) {
     // A corrupt selection is backed up and reported, never silently
     // replaced with defaults that the next save would overwrite.
     let saved: Option<serde_json::Value> = crate::persistence::load_state(
@@ -497,13 +495,53 @@ fn saved_selection(
                     items
                         .iter()
                         .filter_map(|v| v.as_str())
-                        .filter(|id| valid.contains(*id))
                         .map(str::to_owned)
                         .collect()
                 })
                 .unwrap_or_default()
         };
-        let maps = pick("maps");
+        let resolution = saved["mesh_depth_resolution"]
+            .as_u64()
+            .map(|value| value as usize)
+            .filter(|value| crate::mesh_depth::PRODUCT_RESOLUTIONS.contains(value))
+            .unwrap_or(crate::mesh_depth::DEFAULT_RESOLUTION);
+        let memory = saved["mesh_depth_memory_mb"]
+            .as_u64()
+            .map(|value| value as usize)
+            .unwrap_or(crate::mesh_depth::DEFAULT_MEMORY_MB)
+            .clamp(128, 4096);
+        if saved["version"].as_u64().unwrap_or(0) >= 4 {
+            let valid_mesh = |id: &String| {
+                crate::map_imports::options_for(profile)
+                    .iter()
+                    .any(|option| &option.id == id)
+            };
+            let selection = atlas_core::map_artifacts::Selection {
+                grids: pick("grids")
+                    .into_iter()
+                    .filter_map(|id| atlas_core::map_artifacts::grid_id_for(&id))
+                    .filter(|id| {
+                        atlas_core::map_artifacts::grid_options(profile)
+                            .iter()
+                            .any(|option| &option.id == id)
+                    })
+                    .collect(),
+                meshes: pick("meshes").into_iter().filter(valid_mesh).collect(),
+                palette: saved["palette"].as_bool().unwrap_or(false),
+                mappings: pick("mappings").into_iter().filter(valid_mesh).collect(),
+                mesh_depth: pick("mesh_depth_meshes")
+                    .into_iter()
+                    .filter(valid_mesh)
+                    .collect(),
+            };
+            return (selection, resolution, memory);
+        }
+        let valid: std::collections::BTreeSet<String> = crate::map_imports::options_for(profile)
+            .into_iter()
+            .map(|o| o.id)
+            .collect();
+        let maps: std::collections::BTreeSet<String> =
+            pick("maps").intersection(&valid).cloned().collect();
         let mut textures: std::collections::BTreeSet<String> =
             pick("textures").intersection(&maps).cloned().collect();
         // Selections saved before this game's texture default
@@ -517,69 +555,18 @@ fn saved_selection(
         {
             textures = maps.clone();
         }
-        let mesh_depth = saved["mesh_depth"].as_bool().unwrap_or(false);
-        let resolution = saved["mesh_depth_resolution"]
-            .as_u64()
-            .map(|value| value as usize)
-            .filter(|value| crate::mesh_depth::PRODUCT_RESOLUTIONS.contains(value))
-            .unwrap_or(crate::mesh_depth::DEFAULT_RESOLUTION);
-        let memory = saved["mesh_depth_memory_mb"]
-            .as_u64()
-            .map(|value| value as usize)
-            .unwrap_or(crate::mesh_depth::DEFAULT_MEMORY_MB)
-            .clamp(128, 4096);
-        return (maps, textures, mesh_depth, resolution, memory);
+        let mut selection = atlas_core::map_artifacts::Selection::from_legacy(&maps, &textures);
+        if saved["mesh_depth"].as_bool().unwrap_or(false) {
+            selection.mesh_depth = selection.meshes.clone();
+        }
+        return (selection, resolution, memory);
     }
-    let capabilities = profile.capabilities();
-    let default = capabilities.default_map_profile.to_owned();
     (
-        [default.clone()].into_iter().collect(),
-        if capabilities.default_map_textures {
-            [default].into_iter().collect()
-        } else {
-            Default::default()
-        },
-        false,
+        atlas_core::map_artifacts::Selection::fresh(profile),
         crate::mesh_depth::DEFAULT_RESOLUTION,
         crate::mesh_depth::DEFAULT_MEMORY_MB,
     )
 }
-/// One fixed-width Mesh/Textures column. The exact rect is reserved
-/// before drawing, because a shrink-to-content child ui would let
-/// varying estimate lengths move the next column's checkbox.
-fn map_checkbox_column(
-    ui: &mut egui::Ui,
-    width: f32,
-    checked: &mut bool,
-    label: &str,
-    estimate: &str,
-) -> (bool, egui::Rect) {
-    let mut changed = false;
-    let mut checkbox_rect = egui::Rect::NOTHING;
-    // Whole cell toggles, estimate text included; the checkbox
-    // itself sits on top and keeps its own click.
-    let cell_rect = egui::Rect::from_min_size(
-        ui.cursor().min,
-        egui::vec2(width, crate::ui_polish::row_height(ui)),
-    );
-    let cell_response = ui
-        .interact(cell_rect, ui.next_auto_id(), egui::Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    ui.horizontal(|ui| {
-        ui.set_min_width(width);
-        ui.set_max_width(width);
-        let response = ui.checkbox(checked, label);
-        changed = response.changed();
-        checkbox_rect = response.rect;
-        ui.weak(estimate);
-    });
-    if cell_response.clicked() {
-        *checked = !*checked;
-        changed = true;
-    }
-    (changed, checkbox_rect)
-}
-
 /// Whether a dataset can open normally, needs first import, or
 /// needs repair. A valid manifest for this game plus metadata is
 /// ready even when individual sections failed: those sections gate
@@ -685,12 +672,13 @@ impl Setup {
             dotnet: String::new(),
             terrain_resolution: 2048,
             terrain_full: !profile.capabilities().scanner_terrain,
-            setup_maps: selection.0,
-            setup_textures: selection.1,
+            selection: selection.0,
             mesh_depth_feature: false,
-            mesh_depth: selection.2,
-            mesh_depth_resolution: selection.3,
-            mesh_depth_memory_mb: selection.4,
+            mesh_depth_resolution: selection.1,
+            mesh_depth_memory_mb: selection.2,
+            confirm_start: false,
+            regenerate_dependents: true,
+            statuses_cache: None,
             warning: None,
             setup_sections: OTHER_DATA_OPTIONS
                 .iter()
@@ -789,14 +777,94 @@ impl Setup {
         request: crate::map_imports::Request,
     ) -> Self {
         let mut setup = Self::first_import_for(profile, None);
+        setup.regenerate_dependents = request.regenerate_dependents;
         setup.mode = ImportMode::Profile(request);
         setup
     }
     pub fn changed_profile(&self) -> Option<String> {
         if let ImportMode::Profile(request) = &self.mode {
-            Some(request.id.clone())
+            if request.artifacts.len() == 1
+                && request.artifacts[0].kind != atlas_core::map_artifacts::ArtifactKind::Palette
+            {
+                Some(request.primary_id())
+            } else {
+                Some("all".into())
+            }
         } else {
             None
+        }
+    }
+    /// Verified artifact statuses for this job's game and data
+    /// root, cached briefly so the form does not re-verify tile
+    /// trees on every frame.
+    fn statuses(&mut self) -> atlas_core::map_artifacts::Statuses {
+        if let Some((at, statuses)) = &self.statuses_cache
+            && at.elapsed() < std::time::Duration::from_secs(1)
+        {
+            return statuses.clone();
+        }
+        let statuses = atlas_core::map_artifacts::statuses_for(
+            self.profile,
+            &crate::storage::data_dir_for(self.profile),
+        );
+        self.statuses_cache = Some((std::time::Instant::now(), statuses.clone()));
+        statuses
+    }
+    /// The artifact plan this job will run, for confirmation and
+    /// estimates. Full setup requests the selected artifacts plus
+    /// opted-in Mesh Depth pairs; routed core sections request
+    /// their artifacts; other modes request none.
+    fn artifact_plan(&mut self) -> Option<(String, atlas_core::map_artifacts::ImportPlan)> {
+        let statuses = self.statuses();
+        let mode = self.mode.clone();
+        match &mode {
+            ImportMode::Full => {
+                let mut requested = self.selection.artifacts();
+                if self.mesh_depth_feature {
+                    requested.extend(self.selection.mesh_depth_pairs());
+                }
+                Some((
+                    "import".into(),
+                    atlas_core::map_artifacts::plan_import(
+                        &requested,
+                        &statuses,
+                        self.regenerate_dependents,
+                    ),
+                ))
+            }
+            ImportMode::Profile(request) => {
+                let plan = if request.is_delete() {
+                    atlas_core::map_artifacts::plan_delete(&request.artifacts, &statuses)
+                } else {
+                    atlas_core::map_artifacts::plan_import(
+                        &request.artifacts,
+                        &statuses,
+                        self.regenerate_dependents,
+                    )
+                };
+                Some((request.action.clone(), plan))
+            }
+            ImportMode::Section(key)
+                if matches!(
+                    key.as_str(),
+                    "terrain" | "mesh3d" | "terrain-colours" | "map" | "all"
+                ) =>
+            {
+                let requested = crate::map_imports::section_artifacts(
+                    key,
+                    self.terrain_full,
+                    self.terrain_resolution,
+                );
+                Some((
+                    "import".into(),
+                    atlas_core::map_artifacts::plan_import(
+                        &requested,
+                        &statuses,
+                        self.regenerate_dependents,
+                    ),
+                ))
+            }
+            _ => None,
         }
     }
     pub(crate) fn mcp_configure(&mut self, game_path: Option<&str>) -> Result<(), String> {
@@ -814,10 +882,13 @@ impl Setup {
         crate::persistence::save(
             &self.state_dir().join("setup-selection.json"),
             &serde_json::json!({
-                "version": 3,
-                "maps": self.setup_maps,
-                "textures": self.setup_textures,
-                "mesh_depth": self.mesh_depth,
+                "version": 4,
+                "grids": self.selection.grids,
+                "meshes": self.selection.meshes,
+                "palette": self.selection.palette,
+                "mappings": self.selection.mappings,
+                "mesh_depth_meshes": self.selection.mesh_depth,
+                "mesh_depth": !self.selection.mesh_depth.is_empty(),
                 "mesh_depth_resolution": self.mesh_depth_resolution,
                 "mesh_depth_memory_mb": self.mesh_depth_memory_mb,
             }),
@@ -826,14 +897,24 @@ impl Setup {
 
     fn mesh_depth_explicit(&self) -> bool {
         matches!(&self.mode, ImportMode::Profile(request)
-            if request.part == "mesh-depth" && request.action == "generate")
+        if request.action == "generate"
+            && request.artifacts.iter().any(|artifact| {
+                artifact.kind == atlas_core::map_artifacts::ArtifactKind::MeshDepth
+            }))
     }
     fn mesh_depth_applies(&self) -> bool {
         match &self.mode {
             ImportMode::Full => true,
             ImportMode::Profile(request) => {
                 request.action != "delete"
-                    && matches!(request.part.as_str(), "mesh" | "all" | "mesh-depth")
+                    && request.artifacts.iter().any(|artifact| {
+                        matches!(
+                            artifact.kind,
+                            atlas_core::map_artifacts::ArtifactKind::Mesh
+                                | atlas_core::map_artifacts::ArtifactKind::Grid
+                                | atlas_core::map_artifacts::ArtifactKind::MeshDepth
+                        )
+                    })
             }
             ImportMode::Section(key) => {
                 matches!(key.as_str(), "terrain" | "mesh3d" | "map" | "all")
@@ -841,17 +922,22 @@ impl Setup {
             _ => false,
         }
     }
+    fn mesh_depth_opted_in(&self) -> bool {
+        self.mesh_depth_explicit()
+            || !self.selection.mesh_depth.is_empty()
+            || matches!(&self.mode, ImportMode::Profile(request)
+                if request.action == "reimport" && self.regenerate_dependents)
+    }
     fn mesh_depth_snapshot(&self) -> Option<crate::mesh_depth::GenerateOptions> {
-        (self.mesh_depth_feature
-            && self.mesh_depth_applies()
-            && (self.mesh_depth || self.mesh_depth_explicit()))
-        .then(|| {
-            crate::mesh_depth::GenerateOptions {
-                resolution: self.mesh_depth_resolution,
-                memory_mb: self.mesh_depth_memory_mb,
-            }
-            .sanitized()
-        })
+        (self.mesh_depth_feature && self.mesh_depth_applies() && self.mesh_depth_opted_in()).then(
+            || {
+                crate::mesh_depth::GenerateOptions {
+                    resolution: self.mesh_depth_resolution,
+                    memory_mb: self.mesh_depth_memory_mb,
+                }
+                .sanitized()
+            },
+        )
     }
     /// Mesh Depth Map opt-in, resolution and memory budget. Shown
     /// only while Enable Mesh Depth is on, in Full setup, map
@@ -917,71 +1003,57 @@ impl Setup {
         });
     }
 
+    /// Mesh Depth resolution and memory budget. The per-mesh
+    /// opt-in lives in the modular selection controls and Import
+    /// Data rows; this only sizes generation. Shown only while
+    /// Enable Mesh Depth is on.
     fn mesh_depth_controls(&mut self, ui: &mut egui::Ui) {
         if !self.mesh_depth_feature || !self.mesh_depth_applies() {
             return;
         }
+        if !self.mesh_depth_opted_in() && !matches!(self.mode, ImportMode::Full) {
+            return;
+        }
         ui.separator();
         ui.strong("Mesh Depth");
-        let explicit = self.mesh_depth_explicit();
-        if !explicit {
-            let mut changed = false;
-            ui.horizontal_wrapped(|ui| {
-                changed = ui
-                    .checkbox(&mut self.mesh_depth, "Mesh Depth Map")
-                    .hover_text_once("After the map import, generate a surface depth sidecar from the imported mesh. Failure warns and leaves the map import complete.")
-                    .changed();
-                let (bytes, seconds) =
-                    crate::estimates::mesh_depth(self.mesh_depth_resolution);
-                ui.weak(format!(
-                    "{} per map",
-                    crate::estimates::option_estimate(bytes, seconds)
-                ));
-            });
-            if changed {
-                self.save_selection();
-            }
+        let mut changed = false;
+        crate::ui_polish::labelled_combo_box(
+            ui,
+            "Mesh Depth Resolution",
+            format!(
+                "{} × {}",
+                self.mesh_depth_resolution, self.mesh_depth_resolution
+            ),
+            |ui| {
+                for resolution in crate::mesh_depth::PRODUCT_RESOLUTIONS {
+                    changed |= ui
+                        .selectable_value(
+                            &mut self.mesh_depth_resolution,
+                            resolution,
+                            format!("{resolution} × {resolution}"),
+                        )
+                        .changed();
+                }
+            },
+        );
+        changed |= crate::ui_polish::slider(
+            ui,
+            egui::Slider::new(&mut self.mesh_depth_memory_mb, 128..=4096)
+                .step_by(128.0)
+                .text("Mesh Depth Memory")
+                .suffix(" MB"),
+            "Mesh Depth Memory",
+            "4096 MB",
+        )
+        .changed();
+        if changed {
+            self.save_selection();
         }
-        if self.mesh_depth || explicit {
-            let mut changed = false;
-            crate::ui_polish::labelled_combo_box(
-                ui,
-                "Mesh Depth Resolution",
-                format!(
-                    "{} × {}",
-                    self.mesh_depth_resolution, self.mesh_depth_resolution
-                ),
-                |ui| {
-                    for resolution in crate::mesh_depth::PRODUCT_RESOLUTIONS {
-                        changed |= ui
-                            .selectable_value(
-                                &mut self.mesh_depth_resolution,
-                                resolution,
-                                format!("{resolution} × {resolution}"),
-                            )
-                            .changed();
-                    }
-                },
-            );
-            changed |= crate::ui_polish::slider(
-                ui,
-                egui::Slider::new(&mut self.mesh_depth_memory_mb, 128..=4096)
-                    .step_by(128.0)
-                    .text("Mesh Depth Memory")
-                    .suffix(" MB"),
-                "Mesh Depth Memory",
-                "4096 MB",
-            )
-            .changed();
-            if changed {
-                self.save_selection();
-            }
-            let (bytes, seconds) = crate::estimates::mesh_depth(self.mesh_depth_resolution);
-            ui.weak(format!(
-                "{} per map",
-                crate::estimates::option_estimate(bytes, seconds)
-            ));
-        }
+        let (bytes, seconds) = crate::estimates::mesh_depth(self.mesh_depth_resolution);
+        ui.weak(format!(
+            "{} per Mesh",
+            crate::estimates::option_estimate(bytes, seconds)
+        ));
     }
     pub fn start_saved(&mut self, ctx: &egui::Context) -> bool {
         self.start(ctx);
@@ -991,13 +1063,28 @@ impl Setup {
         if self.running {
             return;
         }
-        if matches!(self.mode, ImportMode::Full) && self.setup_maps.is_empty() {
-            self.error = Some("Select at least one map import.".into());
+        if matches!(self.mode, ImportMode::Full)
+            && self.selection.is_empty()
+            && self.setup_sections.is_empty()
+        {
+            self.error = Some("Select at least one map artifact or data section.".into());
             return;
+        }
+        // Sync the confirmation's regeneration choice into the
+        // queued request, so background and foreground jobs carry
+        // the same decision.
+        if let ImportMode::Profile(request) = &mut self.mode {
+            request.regenerate_dependents = self.regenerate_dependents;
         }
         let deletion =
             matches!(&self.mode, ImportMode::Profile(request) if request.action == "delete");
-        let explicit_mesh_depth = self.mesh_depth_explicit();
+        // Explicit Mesh Depth generation needs no game folder when
+        // its mesh and grid are already imported; missing
+        // prerequisites are imported first, which does need it.
+        let explicit_mesh_depth = self.mesh_depth_explicit()
+            && self
+                .artifact_plan()
+                .is_some_and(|(_, plan)| plan.prerequisites.is_empty());
         let game = if deletion || explicit_mesh_depth {
             Ok(PathBuf::new())
         } else {
@@ -1006,13 +1093,13 @@ impl Setup {
         match game {
             Err(error) => self.error = Some(error),
             Ok(game) => {
-                if !deletion && !explicit_mesh_depth {
+                if !deletion && !self.mesh_depth_explicit() {
                     crate::persistence::save(
                         &self.state_dir().join("import-path.json"),
                         &self.game,
                     );
                 }
-                if matches!(self.mode, ImportMode::Full) || explicit_mesh_depth {
+                if matches!(self.mode, ImportMode::Full) || self.mesh_depth_explicit() {
                     self.save_selection();
                 }
                 self.running = true;
@@ -1037,8 +1124,7 @@ impl Setup {
                     game,
                     terrain_resolution: self.terrain_resolution,
                     terrain_full: self.terrain_full,
-                    setup_maps: self.setup_maps.clone(),
-                    setup_textures: self.setup_textures.clone(),
+                    selection: self.selection.clone(),
                     setup_sections: self.setup_sections.clone(),
                     python: self.python.clone(),
                     assetstudio: self.assetstudio.clone(),
@@ -1199,125 +1285,81 @@ impl Setup {
             }
         }
     }
-    fn estimate(&self) -> (f64, f64) {
-        if self.mesh_depth_explicit() {
-            let count = match &self.mode {
-                ImportMode::Profile(request) if request.id == "all" => {
-                    crate::map_imports::options_for(self.profile).len()
-                }
-                _ => 1,
-            };
-            let (bytes, seconds) = crate::estimates::mesh_depth(self.mesh_depth_resolution);
-            return (bytes * count as f64, seconds * count as f64);
-        }
-        let options = crate::map_imports::options_for(self.profile);
-        let mut result = (0., 0.);
-        let mut add = |estimate: (f64, f64)| {
-            result.0 += estimate.0;
-            result.1 += estimate.1;
-        };
-        match &self.mode {
-            ImportMode::Profile(request) => {
-                if request.action == "delete" {
-                    return (0., 1.);
-                }
-                for o in &options {
-                    if request.id == "all" || request.id == o.id {
-                        let (bytes, time) = crate::estimates::map(
-                            o.cell_metres,
-                            o.source == "full",
-                            request.part != "mesh",
-                            self.below_zero(),
-                        );
-                        add(if request.part == "textures" {
-                            let (mesh_bytes, mesh_time) = crate::estimates::map(
-                                o.cell_metres,
-                                o.source == "full",
-                                false,
-                                self.below_zero(),
-                            );
-                            (bytes - mesh_bytes, time - mesh_time)
-                        } else {
-                            (bytes, time)
-                        });
-                    }
-                }
+    /// (bytes, seconds, any_unknown). Confirmation estimates count
+    /// only missing prerequisites and requested/regenerated parts.
+    fn estimate(&mut self) -> (f64, f64, bool) {
+        let statuses = self.statuses();
+        let mode = self.mode.clone();
+        match &mode {
+            ImportMode::Profile(_) => {
+                let Some((action, plan)) = self.artifact_plan() else {
+                    return (0., 0., true);
+                };
+                crate::map_imports::plan_estimate(
+                    self.profile,
+                    &plan,
+                    &statuses,
+                    &action,
+                    self.mesh_depth_resolution,
+                )
             }
             ImportMode::Full => {
-                let maps: Vec<_> = options
-                    .iter()
-                    .filter(|o| self.setup_maps.contains(&o.id))
-                    .map(|o| {
-                        crate::estimates::map(
-                            o.cell_metres,
-                            o.source == "full",
-                            self.setup_textures.contains(&o.id),
-                            self.below_zero(),
-                        )
-                    })
-                    .collect();
+                let Some((_, plan)) = self.artifact_plan() else {
+                    return (0., 0., true);
+                };
+                let (artifact_bytes, artifact_seconds, unknown) = crate::map_imports::plan_estimate(
+                    self.profile,
+                    &plan,
+                    &statuses,
+                    "import",
+                    self.mesh_depth_resolution,
+                );
                 let sections: Vec<_> = self.setup_sections.iter().map(String::as_str).collect();
-                add(crate::estimates::full_import(
-                    &maps,
+                let (bytes, seconds) = crate::estimates::full_import(
+                    &[(artifact_bytes, artifact_seconds)],
                     &sections,
                     self.below_zero(),
-                ));
+                );
+                (bytes, seconds, unknown)
             }
             ImportMode::Section(key) => {
-                if matches!(key.as_str(), "map" | "terrain" | "mesh3d" | "all") {
-                    // Legacy core map estimate derives from the
-                    // measured profile for the chosen source/detail,
-                    // not an invented section centre.
-                    let cell = 4096.0 / self.terrain_resolution as f64;
-                    add(crate::estimates::map(
-                        cell,
-                        self.terrain_full,
-                        key != "mesh3d",
-                        self.below_zero(),
-                    ));
-                } else if key == "terrain-colours" {
-                    let cell = 4096.0 / self.terrain_resolution as f64;
-                    let with =
-                        crate::estimates::map(cell, self.terrain_full, true, self.below_zero());
-                    let without =
-                        crate::estimates::map(cell, self.terrain_full, false, self.below_zero());
-                    add((with.0 - without.0, with.1 - without.1));
-                } else {
-                    add(crate::estimates::section(key, self.below_zero()));
+                if matches!(
+                    key.as_str(),
+                    "terrain" | "mesh3d" | "terrain-colours" | "map" | "all"
+                ) {
+                    let Some((_, plan)) = self.artifact_plan() else {
+                        return (0., 0., true);
+                    };
+                    let (bytes, seconds, unknown) = crate::map_imports::plan_estimate(
+                        self.profile,
+                        &plan,
+                        &statuses,
+                        "import",
+                        self.mesh_depth_resolution,
+                    );
+                    // The rest of the Map section has no measured
+                    // centre of its own.
+                    let unknown = unknown || matches!(key.as_str(), "map" | "all");
+                    return (bytes, seconds, unknown);
+                }
+                match crate::estimates::section_known(key, self.below_zero()) {
+                    Some((bytes, seconds)) => (bytes, seconds, false),
+                    None => (0., 0., true),
                 }
             }
             ImportMode::Encyclopedia => {
-                add(crate::estimates::section("encyclopedia", self.below_zero()))
+                let (bytes, seconds) = crate::estimates::section("encyclopedia", self.below_zero());
+                (bytes, seconds, false)
             }
-            ImportMode::Crafting => add(crate::estimates::section("crafting", self.below_zero())),
+            ImportMode::Crafting => {
+                let (bytes, seconds) = crate::estimates::section("crafting", self.below_zero());
+                (bytes, seconds, false)
+            }
             // Events total includes audio.
-            ImportMode::Events => add(crate::estimates::section("events", self.below_zero())),
-        }
-        if self.mesh_depth_snapshot().is_some() {
-            let count = match &self.mode {
-                ImportMode::Full => self.setup_maps.len(),
-                ImportMode::Profile(request) if request.id == "all" => {
-                    crate::map_imports::options_for(self.profile).len()
-                }
-                _ => 1,
-            };
-            let (bytes, seconds) = crate::estimates::mesh_depth(self.mesh_depth_resolution);
-            result.0 += bytes * count as f64;
-            result.1 += seconds * count as f64;
-        }
-        result
-    }
-    /// Whether the total estimate has no measured/inferred centre
-    /// and must read as unknown instead of a fabricated range.
-    fn estimate_unknown(&self) -> bool {
-        match &self.mode {
-            ImportMode::Section(key) => {
-                !matches!(
-                    key.as_str(),
-                    "map" | "terrain" | "mesh3d" | "terrain-colours" | "all"
-                ) && crate::estimates::section_known(key, self.below_zero()).is_none()
+            ImportMode::Events => {
+                let (bytes, seconds) = crate::estimates::section("events", self.below_zero());
+                (bytes, seconds, false)
             }
-            _ => false,
         }
     }
     pub fn has_activity(&self) -> bool {
@@ -1326,16 +1368,14 @@ impl Setup {
     fn job_title(&self) -> String {
         match &self.mode {
             ImportMode::Profile(request) => {
-                let name = crate::map_imports::options_for(self.profile)
-                    .into_iter()
-                    .find(|o| o.id == request.id)
-                    .map(|o| o.label)
-                    .unwrap_or_else(|| "All Map Imports".into());
-                if request.part == "mesh-depth" {
-                    format!("{name}, Mesh Depth, Generate")
-                } else {
-                    format!("{name}, {}, {}", request.part, request.action)
-                }
+                let action = match request.action.as_str() {
+                    "import" => "Import",
+                    "reimport" => "Reimport",
+                    "delete" => "Delete",
+                    "generate" => "Generate",
+                    other => other,
+                };
+                format!("{}, {action}", request.title())
             }
             ImportMode::Section(key) if key == "tools" => "Tools".into(),
             ImportMode::Section(key) => crate::data_manager::parts_for(self.profile)
@@ -1696,11 +1736,15 @@ impl Setup {
                 crate::ui_polish::page_header(ui, self.mode.title());
                 ui.label(self.mode.description());
                 ui.separator();
-                if !self.mesh_depth_explicit() {
+                let explicit_ready = self.mesh_depth_explicit()
+                    && self
+                        .artifact_plan()
+                        .is_some_and(|(_, plan)| plan.prerequisites.is_empty());
+                if !explicit_ready {
                     ui.label(format!("{} installation", self.profile.label()));
                 }
                 ui.add_enabled_ui(!self.running, |ui| {
-                    if !self.mesh_depth_explicit() {
+                    if !explicit_ready {
                     ui.horizontal(|ui| {
                         let reserved = crate::ui_polish::button_width(ui, "Choose Folder…")
                             + ui.spacing().item_spacing.x;
@@ -1717,198 +1761,18 @@ impl Setup {
                     });
                     }
                     if matches!(self.mode, ImportMode::Full) {
-                        ui.separator(); ui.strong("Maps");
-let below_zero = self.below_zero();
-                        let all_estimates: Vec<_> = crate::map_imports::options_for(self.profile)
-                            .into_iter()
-                            .filter(|o| {
-                                o.source == "full"
-                                    || self.profile.capabilities().scanner_terrain
-                            })
-                            .map(|option| {
-                                let mesh = crate::estimates::map(
-                                    option.cell_metres,
-                                    option.source == "full",
-                                    false,
-                                    below_zero,
-                                );
-                                let with_textures = crate::estimates::map(
-                                    option.cell_metres,
-                                    option.source == "full",
-                                    true,
-                                    below_zero,
-                                );
-                                (
-                                    crate::estimates::option_estimate(mesh.0, mesh.1),
-                                    crate::estimates::option_estimate(
-                                        with_textures.0 - mesh.0,
-                                        with_textures.1 - mesh.1,
-                                    ),
-                                )
-                            })
-                            .collect();
-                        let available = ui.available_width();
-                        let label_width = 180f32.min(available * 0.28);
-                        let checkbox_width = crate::ui_polish::text_width(ui, "Textures")
-                            + crate::ui_polish::checkbox_box_size(
-                                egui::TextStyle::Body.resolve(ui.style()).size,
-                            )
-                            + crate::ui_polish::CHECKBOX_SPACING;
-                        let mesh_width = checkbox_width
-                            + ui.spacing().item_spacing.x
-                            + all_estimates
-                                .iter()
-                                .map(|(mesh, _)| crate::ui_polish::text_width(ui, mesh))
-                                .fold(0.0_f32, f32::max);
-                        let texture_width = checkbox_width
-                            + ui.spacing().item_spacing.x
-                            + all_estimates
-                                .iter()
-                                .map(|(_, textures)| {
-                                    crate::ui_polish::text_width(ui, textures)
-                                })
-                                .fold(0.0_f32, f32::max);
-                        let side_by_side = label_width
-                            + mesh_width
-                            + texture_width
-                            + ui.spacing().item_spacing.x * 2.0
-                            <= available;
-                        for (source, heading) in [
-                            ("mini2", "Mini2 – Scanner Mesh"),
-                            ("full", "Full Mesh – World Terrain"),
-                        ] {
-                            if source == "mini2" && !self.profile.capabilities().scanner_terrain { continue; }
-                            ui.add_space(crate::ui_polish::SPACE_XS);
-                            ui.label(egui::RichText::new(heading).strong().size(ui.text_style_height(&egui::TextStyle::Body) + 3.));
-                            let map_options: Vec<_> = crate::map_imports::options_for(self.profile)
-                                .into_iter()
-                                .filter(|o| o.source == source)
-                                .collect();
-                            let estimates: Vec<_> = map_options
-                                .iter()
-                                .map(|option| {
-                                    let mesh = crate::estimates::map(
-                                        option.cell_metres,
-                                        option.source == "full",
-                                        false,
-                                        below_zero,
-                                    );
-                                    let with_textures = crate::estimates::map(
-                                        option.cell_metres,
-                                        option.source == "full",
-                                        true,
-                                        below_zero,
-                                    );
-                                    (
-                                        crate::estimates::option_estimate(mesh.0, mesh.1),
-                                        crate::estimates::option_estimate(
-                                            with_textures.0 - mesh.0,
-                                            with_textures.1 - mesh.1,
-                                        ),
-                                    )
-                                })
-                                .collect();
-                            for (option, (mesh_estimate, texture_estimate)) in
-                                map_options.iter().zip(&estimates)
-                            {
-                                let display =
-                                    crate::identifiers::id_label(&option.label, &option.id);
-                                // Failed map parts are labelled beside
-                                // their checkbox, like Other Data rows,
-                                // including textures-only failures.
-                                let mesh_estimate = if crate::import_failures::failed_in_state(
-                                    &self.state_dir(),
-                                    &format!("map:{}:mesh", option.id),
-                                ) {
-                                    format!("{mesh_estimate}, Failed Import")
-                                } else {
-                                    mesh_estimate.clone()
-                                };
-                                let texture_estimate =
-                                    if crate::import_failures::failed_in_state(
-                                        &self.state_dir(),
-                                        &format!("map:{}:textures", option.id),
-                                    ) {
-                                        format!("{texture_estimate}, Failed Import")
-                                    } else {
-                                        texture_estimate.clone()
-                                    };
-                                let mesh_before = self.setup_maps.contains(&option.id);
-                                let textures_before =
-                                    self.setup_textures.contains(&option.id);
-                                let mut mesh = mesh_before;
-                                let mut textures = textures_before;
-                                let mut changed = false;
-                                if side_by_side {
-                                    ui.horizontal(|ui| {
-                                        crate::ui_polish::list_label(
-                                            ui,
-                                            label_width,
-                                            egui::RichText::new(&display),
-                                            &display,
-                                        );
-                                        changed |= map_checkbox_column(
-                                            ui,
-                                            mesh_width,
-                                            &mut mesh,
-                                            "Mesh",
-                                            &mesh_estimate,
-                                        )
-                                        .0;
-                                        changed |= map_checkbox_column(
-                                            ui,
-                                            texture_width,
-                                            &mut textures,
-                                            "Textures",
-                                            &texture_estimate,
-                                        )
-                                        .0;
-                                    });
-                                } else {
-                                    crate::ui_polish::list_label(
-                                        ui,
-                                        available,
-                                        egui::RichText::new(&display),
-                                        &display,
-                                    );
-                                    changed |= map_checkbox_column(
-                                        ui,
-                                        available,
-                                        &mut mesh,
-                                        "Mesh",
-                                        &mesh_estimate,
-                                    )
-                                    .0;
-                                    changed |= map_checkbox_column(
-                                        ui,
-                                        available,
-                                        &mut textures,
-                                        "Textures",
-                                        &texture_estimate,
-                                    )
-                                    .0;
-                                }
-                                if changed {
-                                    if mesh != mesh_before && !mesh {
-                                        textures = false;
-                                    }
-                                    if textures != textures_before && textures {
-                                        mesh = true;
-                                    }
-                                    if textures {
-                                        self.setup_textures.insert(option.id.clone());
-                                        self.setup_maps.insert(option.id.clone());
-                                    } else {
-                                        self.setup_textures.remove(&option.id);
-                                        if mesh {
-                                            self.setup_maps.insert(option.id.clone());
-                                        } else {
-                                            self.setup_maps.remove(&option.id);
-                                        }
-                                    }
-                                    self.save_selection();
-                                }
-                            }
+                        ui.separator(); ui.strong("Map Artifacts");
+                        let statuses = self.statuses();
+                        let changed = crate::map_imports::selection_controls(
+                            ui,
+                            self.profile,
+                            Some(&statuses),
+                            &mut self.selection,
+                            self.mesh_depth_feature,
+                            self.mesh_depth_resolution,
+                        );
+                        if changed {
+                            self.save_selection();
                         }
                         self.mesh_depth_controls(ui);
                         ui.separator(); ui.strong("Other Data");
@@ -1939,31 +1803,29 @@ let below_zero = self.below_zero();
                                 }
                             });
                         ui.separator();
-                    } else if matches!(&self.mode, ImportMode::Section(key) if ["terrain", "mesh3d", "map", "all"].contains(&key.as_str())) {
+                    } else if matches!(&self.mode, ImportMode::Section(key) if ["terrain", "mesh3d", "terrain-colours", "map", "all"].contains(&key.as_str())) {
                         crate::ui_polish::labelled_combo_box(
                             ui,
-                            "Terrain source",
-                            if self.terrain_full { "Full-Resolution Terrain" } else { "Scanner Mesh (Mini2)" },
+                            "Terrain Source",
+                            if self.terrain_full { "Full Terrain" } else { "Mini2 Scanner" },
                             |ui| {
-                                if self.profile.capabilities().scanner_terrain { ui.selectable_value(&mut self.terrain_full, false, "Scanner Mesh (Mini2)"); }
-                                ui.selectable_value(&mut self.terrain_full, true, "Full-Resolution Terrain");
+                                if self.profile.capabilities().scanner_terrain { ui.selectable_value(&mut self.terrain_full, false, "Mini2 Scanner"); }
+                                ui.selectable_value(&mut self.terrain_full, true, "Full Terrain");
                             });
-                        if !matches!(&self.mode, ImportMode::Section(key) if key == "mesh3d") {
                         crate::ui_polish::labelled_combo_box(
                             ui,
-                            "Terrain import detail",
-                            match self.terrain_resolution { 4096 => "Ultra – 1 m", 2048 => "High – 2 m", _ => "Standard – 4 m" },
+                            "Terrain Detail",
+                            match self.terrain_resolution { 4096 => "1 m", 2048 => "2 m", _ => "4 m" },
                             |ui| {
-                                ui.selectable_value(&mut self.terrain_resolution, 1024, "Standard – 1024 × 1024, 4 m");
-                                ui.selectable_value(&mut self.terrain_resolution, 2048, "High – 2048 × 2048, 2 m");
-                                ui.selectable_value(&mut self.terrain_resolution, 4096, "Ultra – 4096 × 4096, 1 m");
+                                ui.selectable_value(&mut self.terrain_resolution, 1024, "4 m, 1024 × 1024");
+                                ui.selectable_value(&mut self.terrain_resolution, 2048, "2 m, 2048 × 2048");
+                                ui.selectable_value(&mut self.terrain_resolution, 4096, "1 m, 4096 × 4096");
                             });
-                        }
                     }
                     if !matches!(self.mode, ImportMode::Full) {
                         self.mesh_depth_controls(ui);
                     }
-                    if !self.mesh_depth_explicit() {
+                    if !explicit_ready {
                     ui.horizontal_wrapped(|ui| {
                     ui.checkbox(&mut self.download, "Download missing extraction tools and prepare a private Python environment");
                     });
@@ -1984,9 +1846,10 @@ let below_zero = self.below_zero();
                     });
                     }
                     let action = match &self.mode {
-                        ImportMode::Profile(request) if request.action == "delete" => "Delete Map Data",
-                        ImportMode::Profile(request) if request.part == "mesh-depth" => "Generate Mesh Depth",
-                        ImportMode::Profile(_) => "Start Map Import",
+                        ImportMode::Profile(request) if request.action == "delete" => "Delete Artifacts\u{2026}",
+                        ImportMode::Profile(request) if request.action == "generate" => "Generate Mesh Depth",
+                        ImportMode::Profile(request) if request.action == "reimport" => "Reimport Artifacts\u{2026}",
+                        ImportMode::Profile(_) => "Import Artifacts\u{2026}",
                         ImportMode::Section(key)
                             if crate::import_failures::failed_in_state(
                                 &self.state_dir(),
@@ -1997,47 +1860,15 @@ let below_zero = self.below_zero();
                         }
                         _ => "Import Data",
                     };
-                    if let ImportMode::Profile(request) = &self.mode {
-                        let label = crate::map_imports::options_for(self.profile).into_iter().find(|o| o.id == request.id).map(|o| o.label).unwrap_or_else(|| "All Map Imports".into());
-                        ui.label(format!(
-                            "{}, {}, {}",
-                            label,
-                            match request.part.as_str() {
-                                "mesh" => "Mesh",
-                                "textures" => "Textures",
-                                "all" => "Mesh and textures",
-                                "mesh-depth" => "Mesh Depth",
-                                other => other,
-                            },
-                            match request.action.as_str() {
-                                "import" => "Import",
-                                "reimport"
-                                    if crate::import_failures::failed_in_state(
-                                        &self.state_dir(),
-                                        &format!(
-                                            "map:{}:{}",
-                                            request.id,
-                                            if request.part == "all" {
-                                                "mesh"
-                                            } else {
-                                                &request.part
-                                            }
-                                        ),
-                                    ) =>
-                                {
-                                    "Import"
-                                }
-                                "reimport" => "Reimport",
-                                "delete" => "Delete",
-                                "generate" => "Generate",
-                                other => other,
-                            }
-                        ));
+                    if let Some((plan_action, plan)) = self.artifact_plan() {
+                        for line in crate::map_imports::plan_lines(&plan, &plan_action) {
+                            ui.label(line);
+                        }
                     }
-                    let (bytes, seconds) = self.estimate();
+                    let (bytes, seconds, unknown) = self.estimate();
                     let deleting = matches!(&self.mode, ImportMode::Profile(request) if request.action == "delete");
                     if deleting {
-                        ui.colored_label(crate::ui_polish::RED(), "This permanently deletes the selected imported map data. It can be imported again from your game.");
+                        ui.colored_label(crate::ui_polish::RED(), "Only The Selected Artifacts Are Deleted. Dependents Are Kept.");
                     }
                     let mut start_clicked = false;
                     ui.horizontal_wrapped(|ui| {
@@ -2048,14 +1879,92 @@ let below_zero = self.below_zero();
                         };
                         start_clicked = start.clicked();
                         if !deleting {
-                            if self.estimate_unknown() {
-                                ui.weak("Unknown size and time");
+                            if bytes == 0. && seconds == 0. && unknown {
+                                ui.weak("Unknown Size And Time");
+                            } else if unknown {
+                                ui.weak(format!(
+                                    "{}, Some Estimates Unknown",
+                                    crate::estimates::total_estimate(bytes, seconds)
+                                ));
                             } else {
                                 ui.weak(crate::estimates::total_estimate(bytes, seconds));
                             }
                         }
                     });
-                    if start_clicked { self.start(ctx); }
+                    if start_clicked {
+                        self.confirm_start = true;
+                    }
+                    if self.confirm_start {
+                        let plan = self.artifact_plan();
+                        let confirm_title =
+                            format!("{} – {}", self.profile.label(), self.job_title());
+                        let other_data_selected = if matches!(self.mode, ImportMode::Full) {
+                            self.setup_sections.len()
+                        } else {
+                            0
+                        };
+                        let mut confirmed = false;
+                        let mut cancelled = false;
+                        crate::ui_polish::dialog_window(
+                            ctx,
+                            if deleting { "Delete Map Artifacts?" } else { "Confirm Import" },
+                            None,
+                            crate::ui_polish::DialogOptions::default().anchor_center(),
+                            |ui| {
+                                ui.label(confirm_title.clone());
+                                if let Some((plan_action, plan)) = &plan {
+                                    for line in crate::map_imports::plan_lines(plan, plan_action) {
+                                        ui.label(line);
+                                    }
+                                    if !deleting
+                                        && (!plan.regenerate.is_empty()
+                                            || !plan.affected.is_empty())
+                                    {
+                                        ui.checkbox(
+                                            &mut self.regenerate_dependents,
+                                            "Regenerate Dependents",
+                                        );
+                                    }
+                                }
+                                if other_data_selected > 0 {
+                                    ui.label(format!(
+                                        "Other Data: {other_data_selected} Selected"
+                                    ));
+                                }
+                                if deleting {
+                                    ui.colored_label(crate::ui_polish::RED(), "Only The Selected Artifacts Are Deleted. Dependents Are Kept And Become Unavailable.");
+                                } else if bytes == 0. && seconds == 0. && unknown {
+                                    ui.weak("Unknown Size And Time");
+                                } else if unknown {
+                                    ui.weak(format!(
+                                        "{}, Some Estimates Unknown",
+                                        crate::estimates::total_estimate(bytes, seconds)
+                                    ));
+                                } else {
+                                    ui.weak(crate::estimates::total_estimate(bytes, seconds));
+                                }
+                                crate::ui_polish::button_group(ui, |ui| {
+                                    if ui.button("Cancel").clicked() {
+                                        cancelled = true;
+                                    }
+                                    let confirm = if deleting {
+                                        ui.add(crate::ui_polish::danger_button("Delete Artifacts"))
+                                    } else {
+                                        ui.button("Confirm Import")
+                                    };
+                                    if confirm.clicked() {
+                                        confirmed = true;
+                                    }
+                                });
+                            },
+                        );
+                        if confirmed {
+                            self.confirm_start = false;
+                            self.start(ctx);
+                        } else if cancelled {
+                            self.confirm_start = false;
+                        }
+                    }
 
                 });
                 if let Some(error)=&self.error { crate::ui_polish::error_label(ui,error); }
@@ -2104,79 +2013,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
     #[test]
-    fn map_checkbox_columns_align_across_varying_estimates() {
-        let ctx = egui::Context::default();
-        let mut rows = Vec::new();
-        for _ in 0..3 {
-            rows.clear();
-            let _ = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(900.0, 300.0),
-                    )),
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        for (mesh_estimate, texture_estimate) in [
-                            ("1min, 180-244MB", "1min, 25-33MB"),
-                            ("10-24min, 9.3-12.6GB", "3-6min, 983MB-1.3GB"),
-                        ] {
-                            let mut mesh = false;
-                            let mut textures = false;
-                            ui.horizontal(|ui| {
-                                crate::ui_polish::list_label(
-                                    ui,
-                                    180.0,
-                                    egui::RichText::new("Full Mesh – 1 m"),
-                                    "Full Mesh – 1 m",
-                                );
-                                let (_, mesh_rect) = map_checkbox_column(
-                                    ui,
-                                    260.0,
-                                    &mut mesh,
-                                    "Mesh",
-                                    mesh_estimate,
-                                );
-                                let (_, texture_rect) = map_checkbox_column(
-                                    ui,
-                                    260.0,
-                                    &mut textures,
-                                    "Textures",
-                                    texture_estimate,
-                                );
-                                rows.push((mesh_rect.left(), texture_rect.left()));
-                            });
-                        }
-                    });
-                },
-            );
-        }
-        assert_eq!(rows.len(), 2);
-        assert!(
-            (rows[0].0 - rows[1].0).abs() < 0.5,
-            "Mesh checkboxes misaligned: {rows:?}"
-        );
-        assert!(
-            (rows[0].1 - rows[1].1).abs() < 0.5,
-            "Textures checkboxes misaligned: {rows:?}"
-        );
+    fn fresh_selection_defaults_to_full_terrain_1m_artifacts() {
+        let selection =
+            atlas_core::map_artifacts::Selection::fresh(crate::game_profile::Game::Subnautica);
+        assert!(selection.grids.contains("full-1m"));
+        assert!(selection.meshes.contains("full-1m"));
+        assert!(selection.palette);
+        assert!(selection.mappings.contains("full-1m"));
+        assert!(selection.mesh_depth.is_empty());
     }
     #[test]
     fn terrain_detail_is_available_for_full_and_terrain_imports_only() {
         for (mode, visible, source_visible) in [
             (ImportMode::Full, false, false),
             (ImportMode::Section("terrain".into()), true, true),
-            (ImportMode::Section("mesh3d".into()), false, true),
+            (ImportMode::Section("mesh3d".into()), true, true),
             (ImportMode::Crafting, false, false),
             (
-                ImportMode::Profile(crate::map_imports::Request {
-                    background: false,
-                    id: "mini2-1m".into(),
-                    part: "mesh".into(),
-                    action: "import".into(),
-                }),
+                ImportMode::Profile(crate::map_imports::Request::new(
+                    "import",
+                    vec![atlas_core::map_artifacts::ArtifactRef::mesh("mini2-1m")],
+                )),
                 false,
                 false,
             ),
@@ -2194,9 +2051,9 @@ mod tests {
                 },
                 |ctx| setup.ui(ctx),
             );
-            let found = output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Terrain import detail"));
+            let found = output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Terrain Detail"));
             assert_eq!(found, visible);
-            let source_found = output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Terrain source"));
+            let source_found = output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Terrain Source"));
             assert_eq!(source_found, source_visible);
             assert!(!setup.terrain_full);
             assert_eq!(setup.terrain_resolution, 2048);
@@ -2289,58 +2146,50 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let mut setup = Setup::first_import(None);
-        setup.mesh_depth = false;
+        setup.selection.mesh_depth.clear();
         setup.mesh_depth_resolution = crate::mesh_depth::DEFAULT_RESOLUTION;
         setup.mesh_depth_memory_mb = crate::mesh_depth::DEFAULT_MEMORY_MB;
         // Feature off: no import controls and no generation snapshot,
         // even if the opt-in was saved earlier.
         setup.mesh_depth_feature = false;
-        setup.mesh_depth = true;
-        assert!(
-            !render(&mut setup)
-                .iter()
-                .any(|label| label == "Mesh Depth Map")
-        );
+        setup.selection.mesh_depth.insert("full-1m".into());
+        assert!(!render(&mut setup).iter().any(|label| label == "Mesh Depth"));
         assert!(setup.mesh_depth_snapshot().is_none());
         // Feature on: opt-in visible, defaults 8192 and 1024 MB.
         setup.mesh_depth_feature = true;
-        setup.mesh_depth = false;
-        assert!(
-            render(&mut setup)
-                .iter()
-                .any(|label| label == "Mesh Depth Map")
-        );
+        setup.selection.mesh_depth.clear();
+        assert!(render(&mut setup).iter().any(|label| label == "Mesh Depth"));
         assert!(setup.mesh_depth_snapshot().is_none());
-        setup.mesh_depth = true;
+        setup.selection.mesh_depth.insert("full-1m".into());
         let snapshot = setup.mesh_depth_snapshot().unwrap();
         assert_eq!(snapshot.resolution, 8192);
         assert_eq!(snapshot.memory_mb, 1024);
-        // Explicit generation for an existing import needs no game
-        // folder and estimates only the sidecar.
-        let mut explicit = Setup::profile_import(crate::map_imports::Request {
-            background: false,
-            id: "full-1m".into(),
-            part: "mesh-depth".into(),
-            action: "generate".into(),
-        });
+        // Explicit generation auto-includes missing prerequisites;
+        // with none imported here, the game folder is required.
+        let mut explicit = Setup::profile_import(crate::map_imports::Request::new(
+            "generate",
+            vec![atlas_core::map_artifacts::ArtifactRef::mesh_depth(
+                "full-1m", "full-1m",
+            )],
+        ));
         explicit.mesh_depth_feature = true;
-        explicit.mesh_depth = false;
+        explicit.selection.mesh_depth.clear();
         explicit.mesh_depth_resolution = 4096;
         assert!(explicit.mesh_depth_snapshot().is_some());
-        assert!(explicit.label().contains("Mesh Depth, Generate"));
+        assert!(explicit.label().contains("Mesh Depth"));
         let labels = render(&mut explicit);
         assert!(labels.iter().any(|label| label == "Generate Mesh Depth"));
-        assert!(!labels.iter().any(|label| label == "Choose Folder…"));
-        assert_eq!(explicit.estimate(), crate::estimates::mesh_depth(4096));
+        assert!(labels.iter().any(|label| label == "Choose Folder…"));
+        let (bytes, seconds, _) = explicit.estimate();
+        let (sidecar_bytes, sidecar_seconds) = crate::estimates::mesh_depth(4096);
+        assert!(bytes >= sidecar_bytes && seconds >= sidecar_seconds);
     }
     #[test]
     fn map_import_delete_waits_for_explicit_confirmation() {
-        let mut setup = Setup::profile_import(crate::map_imports::Request {
-            background: false,
-            id: "mini2-1m".into(),
-            part: "mesh".into(),
-            action: "delete".into(),
-        });
+        let mut setup = Setup::profile_import(crate::map_imports::Request::new(
+            "delete",
+            vec![atlas_core::map_artifacts::ArtifactRef::mesh("mini2-1m")],
+        ));
         let ctx = egui::Context::default();
         let mut output = None;
         for _ in 0..3 {
@@ -2360,7 +2209,7 @@ mod tests {
         assert!(!setup.running);
         assert!(output.unwrap().shapes.iter().any(|shape| matches!(
             &shape.shape,
-            egui::Shape::Text(text) if text.galley.text() == "Delete Map Data"
+            egui::Shape::Text(text) if text.galley.text() == "Delete Artifacts\u{2026}"
         )));
     }
     #[test]
@@ -2369,8 +2218,10 @@ mod tests {
         // Seed the fresh-install selection explicitly: Setup::first_import
         // reads the saved selection from the real state folder, and
         // ambient state on the test machine must not decide this.
-        setup.setup_maps = ["mini2-2m".into()].into_iter().collect();
-        setup.setup_textures = ["mini2-2m".into()].into_iter().collect();
+        setup.selection = atlas_core::map_artifacts::Selection::from_legacy(
+            &["mini2-2m".into()].into_iter().collect(),
+            &["mini2-2m".into()].into_iter().collect(),
+        );
         let ctx = egui::Context::default();
         let render = |setup: &mut Setup, events| {
             ctx.run(
@@ -2397,11 +2248,12 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(!labels.iter().any(|(s, _)| s == "Terrain source"
-            || s == "Terrain import detail"
+        assert!(!labels.iter().any(|(s, _)| s == "Terrain Source"
+            || s == "Terrain Detail"
             || s == "Show Map Imports"));
-        assert_eq!(labels.iter().filter(|(s, _)| s == "Mesh").count(), 9);
-        assert_eq!(labels.iter().filter(|(s, _)| s == "Textures").count(), 9);
+        assert!(labels.iter().any(|(s, _)| s == "Texture Palette"));
+        assert!(labels.iter().any(|(s, _)| s == "Terrain Grids"));
+        assert!(labels.iter().any(|(s, _)| s == "Terrain Mesh"));
         let click = |setup: &mut Setup, label: &str| {
             let output = render(setup, vec![]);
             let pos = output
@@ -2436,24 +2288,25 @@ mod tests {
                 }],
             );
         };
-        assert!(!setup.setup_maps.contains("mini2-4m"));
-        click(&mut setup, "Textures");
-        assert!(setup.setup_maps.contains("mini2-4m"));
-        assert!(setup.setup_textures.contains("mini2-4m"));
-        click(&mut setup, "Mesh");
-        assert!(!setup.setup_maps.contains("mini2-4m"));
-        assert!(!setup.setup_textures.contains("mini2-4m"));
-        assert!(setup.setup_maps.contains("mini2-2m"));
-        assert!(setup.setup_textures.contains("mini2-2m"));
+        assert!(!setup.selection.meshes.contains("mini2-4m"));
+        click(&mut setup, "4 m Mapping");
+        assert!(setup.selection.meshes.contains("mini2-4m"));
+        assert!(setup.selection.mappings.contains("mini2-4m"));
+        assert!(setup.selection.palette);
+        click(&mut setup, "4 m Mesh");
+        assert!(!setup.selection.meshes.contains("mini2-4m"));
+        assert!(!setup.selection.mappings.contains("mini2-4m"));
+        assert!(setup.selection.meshes.contains("mini2-2m"));
+        assert!(setup.selection.mappings.contains("mini2-2m"));
     }
     #[test]
     fn profile_requests_have_exact_cli_and_preserve_core_reload_boundary() {
-        let request = crate::map_imports::Request {
-            background: false,
-            id: "full-quarter".into(),
-            part: "textures".into(),
-            action: "reimport".into(),
-        };
+        let request = crate::map_imports::Request::new(
+            "reimport",
+            vec![atlas_core::map_artifacts::ArtifactRef::mapping(
+                "full-quarter",
+            )],
+        );
         let setup = Setup::profile_import(request.clone());
         assert!(!setup.changes_map());
         assert_eq!(setup.changed_profile().as_deref(), Some("full-quarter"));
@@ -2463,17 +2316,13 @@ mod tests {
             .get_args()
             .map(|v| v.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(
-            args,
-            [
-                "--map-profile",
-                "full-quarter",
-                "--profile-part",
-                "textures",
-                "--profile-action",
-                "reimport"
-            ]
-        );
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[0], "--map-artifacts");
+        let spec: serde_json::Value = serde_json::from_str(&args[1]).unwrap();
+        assert_eq!(spec["action"], "reimport");
+        assert_eq!(spec["regenerate_dependents"], true);
+        assert_eq!(spec["artifacts"][0]["kind"], "mapping");
+        assert_eq!(spec["artifacts"][0]["id"], "full-quarter");
     }
     #[test]
     fn setup_identity_is_independent_of_active_game() {

@@ -50,9 +50,7 @@ impl ImportMode {
     }
     pub(super) fn description(&self) -> &'static str {
         match self {
-            Self::Profile(_) => {
-                "Import or remove one independently saved map. Other saved maps and core data are preserved."
-            }
+            Self::Profile(_) => "Import, reimport or delete map artifacts.",
             Self::Section(_) => {
                 "Select the installation for the game selected in the bottom-right switcher. Only the selected section is replaced."
             }
@@ -76,7 +74,16 @@ impl ImportMode {
             Self::Events => "events".into(),
             Self::Section(key) => format!("section-{key}"),
             Self::Profile(request) => {
-                format!("profile-{}-{}-{}", request.id, request.part, request.action)
+                format!(
+                    "profile-{}-{}",
+                    request.action,
+                    request
+                        .artifacts
+                        .iter()
+                        .map(|artifact| artifact.key())
+                        .collect::<Vec<_>>()
+                        .join("-")
+                )
             }
         }
     }
@@ -99,8 +106,7 @@ pub(super) struct ImportOptions {
     pub(super) dotnet: String,
     pub(super) terrain_resolution: u32,
     pub(super) terrain_full: bool,
-    pub(super) setup_maps: std::collections::BTreeSet<String>,
-    pub(super) setup_textures: std::collections::BTreeSet<String>,
+    pub(super) selection: atlas_core::map_artifacts::Selection,
     pub(super) setup_sections: std::collections::BTreeSet<String>,
     pub(super) download: bool,
     pub(super) root: PathBuf,
@@ -1210,60 +1216,71 @@ pub(super) fn run_import(
 }
 
 fn attempted_option_keys(options: &ImportOptions) -> Vec<String> {
+    let game = crate::game_profile::Game::from_id(options.game_id).unwrap_or_default();
+    let statuses = atlas_core::map_artifacts::statuses_for(game, &options.data);
+    let plan_keys = |requested: &[atlas_core::map_artifacts::ArtifactRef],
+                     action: &str,
+                     regenerate: bool|
+     -> Vec<String> {
+        let plan = if action == "delete" {
+            atlas_core::map_artifacts::plan_delete(requested, &statuses)
+        } else {
+            atlas_core::map_artifacts::plan_import(requested, &statuses, regenerate)
+        };
+        if action == "delete" {
+            plan.requested
+                .iter()
+                .map(|artifact| artifact.failure_key())
+                .collect()
+        } else {
+            plan.artifacts()
+                .iter()
+                .map(|artifact| artifact.failure_key())
+                .collect()
+        }
+    };
     match &options.mode {
         ImportMode::Full => {
-            let game = crate::game_profile::Game::from_id(options.game_id).unwrap_or_default();
             let mut keys: Vec<_> = options
                 .setup_sections
                 .iter()
                 .flat_map(|key| crate::data_manager::section_option_keys(game, key))
                 .collect();
-            for id in &options.setup_maps {
-                keys.push(format!("map:{id}:mesh"));
-                if options.setup_textures.contains(id) {
-                    keys.push(format!("map:{id}:textures"));
-                }
+            let mut requested = options.selection.artifacts();
+            if options.mesh_depth.is_some() {
+                requested.extend(options.selection.mesh_depth_pairs());
             }
+            keys.extend(plan_keys(&requested, "import", true));
+            keys.sort();
+            keys.dedup();
             keys
         }
-        ImportMode::Encyclopedia => crate::data_manager::section_option_keys(
-            crate::game_profile::Game::from_id(options.game_id).unwrap_or_default(),
-            "encyclopedia",
-        ),
-        ImportMode::Crafting => crate::data_manager::section_option_keys(
-            crate::game_profile::Game::from_id(options.game_id).unwrap_or_default(),
-            "crafting",
-        ),
-        ImportMode::Events => crate::data_manager::section_option_keys(
-            crate::game_profile::Game::from_id(options.game_id).unwrap_or_default(),
-            "events",
-        ),
+        ImportMode::Encyclopedia => crate::data_manager::section_option_keys(game, "encyclopedia"),
+        ImportMode::Crafting => crate::data_manager::section_option_keys(game, "crafting"),
+        ImportMode::Events => crate::data_manager::section_option_keys(game, "events"),
         // Entire-section keys attempt every part in their group:
         // per-part success lines must be recognised so each part's
         // previous Failed Import clears (Tools after field-guide).
-        ImportMode::Section(key) => crate::data_manager::section_option_keys(
-            crate::game_profile::Game::from_id(options.game_id).unwrap_or_default(),
-            key,
-        ),
-        ImportMode::Profile(request) => {
-            let ids: Vec<_> = if request.id == "all" {
-                crate::map_imports::options_for(
-                    crate::game_profile::Game::from_id(options.game_id).unwrap_or_default(),
-                )
-                .into_iter()
-                .map(|o| o.id)
-                .collect()
-            } else {
-                vec![request.id.clone()]
-            };
-            let parts: Vec<&str> = match request.part.as_str() {
-                "all" => vec!["mesh", "textures"],
-                part => vec![part],
-            };
-            ids.into_iter()
-                .flat_map(|id| parts.iter().map(move |part| format!("map:{id}:{part}")))
-                .collect()
+        // Routed map sections also attempt their artifacts.
+        ImportMode::Section(key) => {
+            let mut keys = crate::data_manager::section_option_keys(game, key);
+            let artifacts = crate::map_imports::section_artifacts(
+                key,
+                options.terrain_full,
+                options.terrain_resolution,
+            );
+            if !artifacts.is_empty() {
+                keys.extend(plan_keys(&artifacts, "import", true));
+            }
+            keys.sort();
+            keys.dedup();
+            keys
         }
+        ImportMode::Profile(request) => plan_keys(
+            &request.artifacts,
+            &request.action,
+            request.regenerate_dependents,
+        ),
     }
 }
 
@@ -1297,18 +1314,19 @@ fn option_results(log: &str, attempted: &[String]) -> Vec<(String, bool)> {
             results.push((token.to_owned(), succeeded));
         }
     }
-    // Mesh Depth has its own result wording.
+    // Mesh Depth has its own result wording, keyed by mesh--grid.
     for key in attempted {
-        let Some(id) = key
-            .strip_prefix("map:")
-            .and_then(|rest| rest.strip_suffix(":mesh-depth"))
-        else {
+        let Some(identity) = key.strip_prefix("map-artifact:mesh-depth:") else {
             continue;
         };
-        if log.contains(&format!("Mesh Depth generation failed for {id}")) {
+        // Failure keys are mesh:grid; log lines name mesh--grid.
+        let pair = identity.replacen(':', "--", 1);
+        if log.contains(&format!("Mesh Depth generation failed for {pair}"))
+            || log.contains(&format!("Mesh Depth generation cancelled for {pair}"))
+        {
             results.push((key.clone(), false));
-        } else if log.contains(&format!("Mesh Depth: {id} sidecar ready"))
-            || log.contains(&format!("Mesh Depth: {id} sidecar already current"))
+        } else if log.contains(&format!("Mesh Depth: {pair} sidecar ready"))
+            || log.contains(&format!("Mesh Depth: {pair} sidecar already current"))
         {
             results.push((key.clone(), true));
         }
@@ -1671,18 +1689,78 @@ fn run_import_inner(
     if cancel.exists() {
         return Err("Import cancelled.".into());
     }
-    // Explicit Mesh Depth generation uses the already imported
-    // mesh: no game folder, bootstrap or Python importer.
-    if let ImportMode::Profile(request) = &options.mode
-        && request.part == "mesh-depth"
-        && request.action == "generate"
+    // Legacy core/profile map data migrates into modular artifacts
+    // before any job reads statuses. Legacy folders are retained;
+    // failures warn and the job continues against what verified.
     {
-        let generate = options
-            .mesh_depth
-            .ok_or("Enable Mesh Depth in Settings, Unfinished first.")?;
-        let result = generate_mesh_depth(&options, generate, true, tx, cancelled, started, log);
-        log_final_measured_totals(&options, tx, log, started);
-        return result;
+        let game = crate::game_profile::Game::from_id(options.game_id).unwrap_or_default();
+        match atlas_core::map_artifacts::ensure_migrated(game, &options.data) {
+            Ok(report) => {
+                for artifact in &report.migrated {
+                    send_log(
+                        tx,
+                        log,
+                        format!(
+                            "{} Migrated {} to modular map artifacts.",
+                            crate::format::elapsed_clock(started.elapsed()),
+                            artifact.label()
+                        ),
+                    );
+                }
+                for warning in &report.warnings {
+                    send_log(
+                        tx,
+                        log,
+                        format!(
+                            "{} {warning}",
+                            crate::format::elapsed_clock(started.elapsed())
+                        ),
+                    );
+                }
+            }
+            Err(error) => {
+                send_log(
+                    tx,
+                    log,
+                    format!(
+                        "{} {error}",
+                        crate::format::elapsed_clock(started.elapsed())
+                    ),
+                );
+            }
+        }
+    }
+    // Explicit Mesh Depth generation with its mesh and grid ready
+    // needs no game folder, bootstrap or Python importer. Missing
+    // prerequisites fall through to the artifact import below,
+    // then generation runs in the same job.
+    let explicit_generate = matches!(&options.mode, ImportMode::Profile(request)
+    if request.action == "generate"
+        && request.artifacts.iter().any(|artifact| {
+            artifact.kind == atlas_core::map_artifacts::ArtifactKind::MeshDepth
+        }));
+    if explicit_generate {
+        let game = crate::game_profile::Game::from_id(options.game_id).unwrap_or_default();
+        let statuses = atlas_core::map_artifacts::statuses_for(game, &options.data);
+        let requested = match &options.mode {
+            ImportMode::Profile(request) => request.artifacts.clone(),
+            _ => Vec::new(),
+        };
+        let plan = atlas_core::map_artifacts::plan_import(&requested, &statuses, true);
+        if plan.prerequisites.is_empty() {
+            let generate = options
+                .mesh_depth
+                .ok_or("Enable Mesh Depth in Settings, Unfinished first.")?;
+            let result = generate_mesh_depth(&options, generate, true, tx, cancelled, started, log);
+            log_final_measured_totals(&options, tx, log, started);
+            return result;
+        }
+        if options.game.as_os_str().is_empty() {
+            return Err(
+                "Import the Mesh Depth mesh and grid first, or select your game installation so Atlas can import them."
+                    .into(),
+            );
+        }
     }
     let bootstrap = options.root.join("distribution/bootstrap_tools.py");
     let importer = options.root.join("importer/import_game.py");
@@ -1718,6 +1796,22 @@ fn run_import_inner(
             .arg(&cancel);
         profile_arguments(&mut command, request);
         run_command(&mut command, tx, cancelled, started, log)?;
+        // Surgical delete: record suppressions so legacy migration
+        // never resurrects the artifacts, and drop composed views
+        // that included them. Dependents are retained.
+        for artifact in &request.artifacts {
+            if let Err(error) = atlas_core::map_artifacts::delete_artifact(&options.data, artifact)
+            {
+                send_log(
+                    tx,
+                    log,
+                    format!(
+                        "{} {error}",
+                        crate::format::elapsed_clock(started.elapsed())
+                    ),
+                );
+            }
+        }
         return Ok(());
     }
     let mut command = crate::process::command(&options.python);
@@ -1803,22 +1897,13 @@ fn run_import_inner(
         .arg("--cancel-file")
         .arg(&cancel);
     if matches!(options.mode, ImportMode::Full) {
-        command.arg("--setup-maps").arg(
-            options
-                .setup_maps
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(","),
-        );
-        command.arg("--setup-textures").arg(
-            options
-                .setup_textures
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(","),
-        );
+        command
+            .arg("--setup-artifacts")
+            .arg(atlas_core::map_artifacts::spec_string(
+                "import",
+                &options.selection.artifacts(),
+                true,
+            ));
         command.arg("--setup-sections").arg(
             options
                 .setup_sections
@@ -1829,109 +1914,176 @@ fn run_import_inner(
         );
     }
     command.arg("--game-id").arg(options.game_id);
-    if let Some(argument) = options.mode.argument() {
-        command.arg(argument);
-        if let ImportMode::Section(key) = &options.mode {
-            command.arg(key);
+    match &options.mode {
+        ImportMode::Profile(request) if explicit_generate => {
+            // Import only the missing prerequisites, then generate
+            // below in this same job.
+            let game = crate::game_profile::Game::from_id(options.game_id).unwrap_or_default();
+            let statuses = atlas_core::map_artifacts::statuses_for(game, &options.data);
+            let plan = atlas_core::map_artifacts::plan_import(&request.artifacts, &statuses, true);
+            command
+                .arg("--map-artifacts")
+                .arg(atlas_core::map_artifacts::spec_string(
+                    "import",
+                    &plan.prerequisites,
+                    true,
+                ));
         }
-    }
-    if let ImportMode::Profile(request) = &options.mode {
-        profile_arguments(&mut command, request);
+        ImportMode::Profile(request) => {
+            profile_arguments(&mut command, request);
+        }
+        ImportMode::Section(key)
+            if matches!(key.as_str(), "terrain" | "mesh3d" | "terrain-colours") =>
+        {
+            // Routed core sections are modular artifacts now.
+            let artifacts = crate::map_imports::section_artifacts(
+                key,
+                options.terrain_full,
+                options.terrain_resolution,
+            );
+            command
+                .arg("--map-artifacts")
+                .arg(atlas_core::map_artifacts::spec_string(
+                    "import", &artifacts, true,
+                ));
+        }
+        ImportMode::Section(key) if matches!(key.as_str(), "map" | "all") => {
+            // Setup-artifacts mode runs the core Map section beside
+            // the artifacts; --section plus --map-artifacts would
+            // dispatch to artifacts only and skip the core map.
+            let artifacts = crate::map_imports::section_artifacts(
+                key,
+                options.terrain_full,
+                options.terrain_resolution,
+            );
+            command
+                .arg("--setup-artifacts")
+                .arg(atlas_core::map_artifacts::spec_string(
+                    "import", &artifacts, true,
+                ));
+            if key == "all" {
+                command.arg("--setup-sections").arg(
+                    "encyclopedia,crafting,events,audio,planning,\
+                     fragment-models,field-guide,base-planner",
+                );
+            }
+        }
+        mode => {
+            if let Some(argument) = mode.argument() {
+                command.arg(argument);
+                if let ImportMode::Section(key) = mode {
+                    command.arg(key);
+                }
+            }
+        }
     }
     run_command(&mut command, tx, cancelled, started, log)?;
     if !options.data.join("manifest.json").is_file() {
         return Err("The importer finished without publishing a complete data manifest.".into());
     }
     // The map import has published. Mesh Depth generation runs in
-    // the same queue job so completion reloads see the sidecar,
-    // and its failure warns instead of failing the import.
+    // the same queue job so completion reloads see the sidecar.
+    // Explicit generation failure is the job's failure; opted-in
+    // or regeneration failure warns instead of failing the import.
     if let Some(generate) = options.mesh_depth {
-        generate_mesh_depth(&options, generate, false, tx, cancelled, started, log)?;
+        generate_mesh_depth(
+            &options,
+            generate,
+            explicit_generate,
+            tx,
+            cancelled,
+            started,
+            log,
+        )?;
+    } else if explicit_generate {
+        return Err("Enable Mesh Depth in Settings, Unfinished first.".into());
     }
     log_final_measured_totals(&options, tx, log, started);
     Ok(())
 }
 
-fn mesh_depth_targets(options: &ImportOptions) -> Vec<(String, PathBuf)> {
-    let profile = |id: &str| {
-        (
-            id.to_owned(),
-            crate::map_imports::root_for(&options.data, id),
-        )
+/// Mesh Depth pairs this job generates: opted-in selection pairs,
+/// explicit pairs, requested Mesh Depth artifacts, and existing
+/// sidecars regenerated after a mesh/grid reimport.
+fn mesh_depth_targets(options: &ImportOptions) -> Vec<(String, String)> {
+    use atlas_core::map_artifacts::ArtifactKind;
+    let mut targets: Vec<(String, String)> = Vec::new();
+    let mut push = |mesh: &str, grid: &str| {
+        let pair = (mesh.to_owned(), grid.to_owned());
+        if !targets.contains(&pair) {
+            targets.push(pair);
+        }
     };
     match &options.mode {
-        ImportMode::Full => crate::map_imports::options_for(
-            crate::game_profile::Game::from_id(options.game_id).unwrap_or_default(),
-        )
-        .into_iter()
-        .filter(|option| options.setup_maps.contains(&option.id))
-        .map(|option| profile(&option.id))
-        .collect(),
+        ImportMode::Full => {
+            for pair in options.selection.mesh_depth_pairs() {
+                if let Some(grid) = &pair.grid_id {
+                    push(&pair.id, grid);
+                }
+            }
+        }
         ImportMode::Profile(request) => {
-            if request.action == "delete"
-                || !matches!(request.part.as_str(), "mesh" | "all" | "mesh-depth")
-            {
+            if request.action == "delete" {
                 return Vec::new();
             }
-            if request.id == "all" {
-                crate::map_imports::options_for(
-                    crate::game_profile::Game::from_id(options.game_id).unwrap_or_default(),
-                )
-                .into_iter()
-                .map(|option| profile(&option.id))
-                .collect()
-            } else {
-                vec![profile(&request.id)]
+            for artifact in &request.artifacts {
+                if artifact.kind == ArtifactKind::MeshDepth
+                    && let Some(grid) = &artifact.grid_id
+                {
+                    push(&artifact.id, grid);
+                }
+            }
+            if request.action == "reimport" && request.regenerate_dependents {
+                let game = crate::game_profile::Game::from_id(options.game_id).unwrap_or_default();
+                let statuses = atlas_core::map_artifacts::statuses_for(game, &options.data);
+                let plan =
+                    atlas_core::map_artifacts::plan_import(&request.artifacts, &statuses, true);
+                for artifact in plan.regenerate {
+                    if artifact.kind == ArtifactKind::MeshDepth
+                        && let Some(grid) = &artifact.grid_id
+                    {
+                        push(&artifact.id, grid);
+                    }
+                }
             }
         }
         ImportMode::Section(key)
-            if matches!(key.as_str(), "terrain" | "mesh3d" | "map" | "all") =>
+            if matches!(key.as_str(), "terrain" | "mesh3d" | "map" | "all")
+                && !options.selection.mesh_depth.is_empty() =>
         {
-            vec![("legacy".into(), options.data.clone())]
+            for artifact in crate::map_imports::section_artifacts(
+                key,
+                options.terrain_full,
+                options.terrain_resolution,
+            ) {
+                if artifact.kind == ArtifactKind::Mesh
+                    && let Some(grid) = atlas_core::map_artifacts::grid_id_for(&artifact.id)
+                {
+                    push(&artifact.id, &grid);
+                }
+            }
         }
-        _ => Vec::new(),
+        _ => {}
     }
+    targets
 }
 
 /// A current sidecar at the requested resolution needs no work.
 /// Explicit generation always regenerates.
-fn mesh_depth_current(root: &Path, resolution: usize) -> bool {
-    let Ok(bytes) = std::fs::read(root.join("metadata.json")) else {
-        return false;
-    };
-    if bytes.len() > 64 * 1024 * 1024 {
-        return false;
-    }
-    let Ok(meta) = serde_json::from_slice::<atlas_core::Metadata>(&bytes) else {
-        return false;
-    };
-    let (sidecar, status) = crate::mesh_depth::discover(root, &meta);
-    status.is_available() && sidecar.is_some_and(|sidecar| sidecar.resolution() == resolution)
+fn mesh_depth_current(options: &ImportOptions, mesh: &str, grid: &str, resolution: usize) -> bool {
+    let game = crate::game_profile::Game::from_id(options.game_id).unwrap_or_default();
+    let statuses = atlas_core::map_artifacts::statuses_for(game, &options.data);
+    let artifact = atlas_core::map_artifacts::ArtifactRef::mesh_depth(mesh, grid);
+    statuses
+        .get(&artifact)
+        .is_some_and(|status| status.usable && status.mesh_depth_resolution == Some(resolution))
 }
 
-/// Keep `profile.json` size accounting honest after generation:
-/// the sidecar is classified separately from mesh and textures.
-fn update_profile_record(root: &Path, manifest: &crate::mesh_depth::Manifest) {
-    let path = root.join("profile.json");
-    let Ok(bytes) = std::fs::read(&path) else {
-        return;
-    };
-    let Ok(mut doc) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return;
-    };
-    let previous = doc["mesh_depth_bytes"].as_u64().unwrap_or(0);
-    let total = doc["bytes"].as_u64().unwrap_or(0);
-    doc["bytes"] = (total.saturating_sub(previous) + manifest.compressed_bytes).into();
-    doc["mesh_depth_ready"] = true.into();
-    doc["mesh_depth_bytes"] = manifest.compressed_bytes.into();
-    doc["mesh_depth_resolution"] = manifest.resolution.into();
-    let _ = crate::persistence::write_json(&path, &doc);
-}
-
-/// Generate sidecars for every target. With `explicit`, failure is
-/// the operation's failure. After a map import, failure only warns:
-/// the map data is already published and must not be reported as a
-/// failed import.
+/// Generate sidecars for every target pair, into the composed
+/// view, then publish each into its Mesh Depth artifact. With
+/// `explicit`, failure is the operation's failure. After a map
+/// import, failure only warns: the map data is already published
+/// and must not be reported as a failed import.
 #[allow(clippy::too_many_arguments)]
 fn generate_mesh_depth(
     options: &ImportOptions,
@@ -1952,16 +2104,19 @@ fn generate_mesh_depth(
     let targets = mesh_depth_targets(options);
     if targets.is_empty() {
         return if explicit {
-            Err("No map import selected for Mesh Depth generation.".into())
+            Err("No Mesh Depth pair selected for generation.".into())
         } else {
             Ok(())
         };
     }
     let total = targets.len() as f32;
     let mut failures = Vec::new();
-    for (index, (id, root)) in targets.iter().enumerate() {
-        if !explicit && mesh_depth_current(root, generate.resolution) {
-            let (bytes, files, unreadable) = measured_tree(&root.join("mesh-depth"));
+    for (index, (mesh, grid)) in targets.iter().enumerate() {
+        let pair = format!("{mesh}--{grid}");
+        let artifact = atlas_core::map_artifacts::ArtifactRef::mesh_depth(mesh, grid);
+        let artifact_dir = artifact.dir(&options.data);
+        if !explicit && mesh_depth_current(options, mesh, grid, generate.resolution) {
+            let (bytes, files, unreadable) = measured_tree(&artifact_dir);
             log_measured_size(
                 tx,
                 log,
@@ -1969,7 +2124,7 @@ fn generate_mesh_depth(
                 serde_json::json!({
                     "format": "atlas-import-size/1",
                     "kind": "mesh-depth",
-                    "map": id,
+                    "map": pair,
                     "status": "already-current",
                     "resolution": generate.resolution,
                     "bytes": bytes,
@@ -1983,7 +2138,7 @@ fn generate_mesh_depth(
                 tx,
                 log,
                 format!(
-                    "{} Mesh Depth: {id} sidecar already current at {}.",
+                    "{} Mesh Depth: {pair} sidecar already current at {}.",
                     crate::format::elapsed_clock(started.elapsed()),
                     generate.resolution
                 ),
@@ -1994,7 +2149,7 @@ fn generate_mesh_depth(
             tx,
             log,
             format!(
-                "{} Mesh Depth: generating {id} sidecar at {} × {}, memory budget {} MB. Fresh shading uses Desktop Classic; saved depth settings are preserved.",
+                "{} Mesh Depth: generating {pair} sidecar at {} × {}, memory budget {} MB. Fresh shading uses Desktop Classic; saved depth settings are preserved.",
                 crate::format::elapsed_clock(started.elapsed()),
                 generate.resolution,
                 generate.resolution,
@@ -2007,31 +2162,38 @@ fn generate_mesh_depth(
         })));
         let mut last_logged = -1.0f32;
         let generation_started = std::time::Instant::now();
-        let result = crate::mesh_depth::generate(
-            root,
-            generate,
-            &mut |fraction, label| {
-                let overall = (index as f32 + fraction.clamp(0.0, 1.0)) / total;
-                let _ = tx.try_send(Message::Progress(overall));
-                if fraction - last_logged >= 0.25 || fraction >= 1.0 {
-                    last_logged = fraction;
-                    send_log(
-                        tx,
-                        log,
-                        format!(
-                            "{} {label} ({id}, {}%)",
-                            crate::format::elapsed_clock(started.elapsed()),
-                            (fraction.clamp(0.0, 1.0) * 100.0) as usize
-                        ),
-                    );
-                }
-            },
-            cancelled,
-        );
+        let result = atlas_core::map_artifacts::compose_view(&options.data, Some(grid), Some(mesh))
+            .and_then(|view| {
+                let manifest = crate::mesh_depth::generate(
+                    &view,
+                    generate,
+                    &mut |fraction, label| {
+                        let overall = (index as f32 + fraction.clamp(0.0, 1.0)) / total;
+                        let _ = tx.try_send(Message::Progress(overall));
+                        if fraction - last_logged >= 0.25 || fraction >= 1.0 {
+                            last_logged = fraction;
+                            send_log(
+                                tx,
+                                log,
+                                format!(
+                                    "{} {label} ({pair}, {}%)",
+                                    crate::format::elapsed_clock(started.elapsed()),
+                                    (fraction.clamp(0.0, 1.0) * 100.0) as usize
+                                ),
+                            );
+                        }
+                    },
+                    cancelled,
+                )?;
+                atlas_core::map_artifacts::publish_mesh_depth(&options.data, mesh, grid, &view)?;
+                // Recompose so the view links the published sidecar.
+                let _ =
+                    atlas_core::map_artifacts::compose_view(&options.data, Some(grid), Some(mesh));
+                Ok(manifest)
+            });
         match result {
             Ok(manifest) => {
-                update_profile_record(root, &manifest);
-                let (bytes, files, unreadable) = measured_tree(&root.join("mesh-depth"));
+                let (bytes, files, unreadable) = measured_tree(&artifact_dir);
                 log_measured_size(
                     tx,
                     log,
@@ -2039,7 +2201,7 @@ fn generate_mesh_depth(
                     serde_json::json!({
                         "format": "atlas-import-size/1",
                         "kind": "mesh-depth",
-                        "map": id,
+                        "map": pair,
                         "status": "generated",
                         "resolution": manifest.resolution,
                         "bytes": bytes,
@@ -2054,7 +2216,7 @@ fn generate_mesh_depth(
                     tx,
                     log,
                     format!(
-                        "{} Mesh Depth: {id} sidecar ready, {} × {}, {}.",
+                        "{} Mesh Depth: {pair} sidecar ready, {} × {}, {}.",
                         crate::format::elapsed_clock(started.elapsed()),
                         manifest.resolution,
                         manifest.resolution,
@@ -2067,11 +2229,11 @@ fn generate_mesh_depth(
                     cancelled.load(Ordering::Acquire) || error.to_lowercase().contains("cancel");
                 let message = if cancelled_now {
                     format!(
-                        "Mesh Depth generation cancelled for {id}; the height grid will be used until a sidecar is generated in Import Data, Map Imports, Mesh Depth."
+                        "Mesh Depth generation cancelled for {pair}; the height grid will be used until a sidecar is generated in Import Data, Map Imports, Mesh Depth."
                     )
                 } else {
                     format!(
-                        "Mesh Depth generation failed for {id}: {error}. The map import itself is complete and the height grid will be used; regenerate in Import Data, Map Imports, Mesh Depth."
+                        "Mesh Depth generation failed for {pair}: {error}. The map import itself is complete and the height grid will be used; regenerate in Import Data, Map Imports, Mesh Depth."
                     )
                 };
                 send_log(
@@ -2082,7 +2244,7 @@ fn generate_mesh_depth(
                         crate::format::elapsed_clock(started.elapsed())
                     ),
                 );
-                let (bytes, files, unreadable) = measured_tree(&root.join("mesh-depth"));
+                let (bytes, files, unreadable) = measured_tree(&artifact_dir);
                 log_measured_size(
                     tx,
                     log,
@@ -2090,7 +2252,7 @@ fn generate_mesh_depth(
                     serde_json::json!({
                         "format": "atlas-import-size/1",
                         "kind": "mesh-depth",
-                        "map": id,
+                        "map": pair,
                         "status": if cancelled_now { "cancelled" } else { "failed" },
                         "resolution": generate.resolution,
                         "bytes": bytes,
@@ -2122,12 +2284,12 @@ fn generate_mesh_depth(
 
 pub(super) fn profile_arguments(command: &mut Command, request: &crate::map_imports::Request) {
     command
-        .arg("--map-profile")
-        .arg(&request.id)
-        .arg("--profile-part")
-        .arg(&request.part)
-        .arg("--profile-action")
-        .arg(&request.action);
+        .arg("--map-artifacts")
+        .arg(atlas_core::map_artifacts::spec_string(
+            &request.action,
+            &request.artifacts,
+            request.regenerate_dependents,
+        ));
 }
 
 #[cfg(test)]
@@ -2225,6 +2387,21 @@ mod historical_log_tests {
     }
 
     #[test]
+    fn mesh_depth_results_use_pair_failure_keys() {
+        let attempted = vec![
+            "map-artifact:mesh-depth:full-1m:full-1m".to_owned(),
+            "map-artifact:mesh-depth:mini2-2m:mini2-2m".to_owned(),
+        ];
+        let results = option_results(
+            "Mesh Depth: full-1m--full-1m sidecar ready, 8192 \u{d7} 8192, 1 GB.\n\
+             Mesh Depth generation failed for mini2-2m--mini2-2m: boom.",
+            &attempted,
+        );
+        assert!(results.contains(&("map-artifact:mesh-depth:full-1m:full-1m".into(), true)));
+        assert!(results.contains(&("map-artifact:mesh-depth:mini2-2m:mini2-2m".into(), false)));
+    }
+
+    #[test]
     fn partial_import_marks_only_failed_and_clears_published() {
         // Terrain failed but crafting/events/base-planner published:
         // only the map profile options are Failed Import, and the
@@ -2241,8 +2418,8 @@ mod historical_log_tests {
             &log_path,
             "[00:00:09] Imported crafting\n\
              [00:02:14] Failed Import: map\n\
-             [00:02:14] Failed Import: map:full-1m:mesh\n\
-             [00:02:14] Failed Import: map:full-1m:textures\n\
+             [00:02:14] Failed Import: map-artifact:mesh:full-1m\n\
+             [00:02:14] Failed Import: map-artifact:mapping:full-1m\n\
              [00:02:21] Imported events\n\
              [00:02:21] Imported event-entries\n\
              [00:02:21] Imported audio\n\
@@ -2256,8 +2433,8 @@ mod historical_log_tests {
             "audio",
             "base-planner",
             "planning",
-            "map:full-1m:mesh",
-            "map:full-1m:textures",
+            "map-artifact:mesh:full-1m",
+            "map-artifact:mapping:full-1m",
             "map:mini2-2m:mesh",
         ]
         .iter()
@@ -2277,7 +2454,11 @@ mod historical_log_tests {
                 "{key} published and must clear"
             );
         }
-        for key in ["planning", "map:full-1m:mesh", "map:full-1m:textures"] {
+        for key in [
+            "planning",
+            "map-artifact:mesh:full-1m",
+            "map-artifact:mapping:full-1m",
+        ] {
             assert!(
                 crate::import_failures::failed_in_state(&state, key),
                 "{key} genuinely failed and must mark"
@@ -2297,16 +2478,16 @@ mod historical_log_tests {
         let home = temp_home("partial-textures");
         let state = home.join("state");
         std::fs::create_dir_all(&state).unwrap();
-        crate::import_failures::mark(&state, "map:full-1m:mesh", "previous").unwrap();
+        crate::import_failures::mark(&state, "map-artifact:mesh:full-1m", "previous").unwrap();
         let log_path = home.join("import.log");
         std::fs::write(
             &log_path,
             "[00:01:00] Failed Import: map\n\
-             [00:01:00] Failed Import: map:full-1m:textures\n\
-             [00:01:00] Imported map:full-1m:mesh\n",
+             [00:01:00] Failed Import: map-artifact:mapping:full-1m\n\
+             [00:01:00] Imported map-artifact:mesh:full-1m\n",
         )
         .unwrap();
-        let attempted: Vec<String> = ["map:full-1m:mesh", "map:full-1m:textures"]
+        let attempted: Vec<String> = ["map-artifact:mesh:full-1m", "map-artifact:mapping:full-1m"]
             .iter()
             .map(|key| key.to_string())
             .collect();
@@ -2320,11 +2501,11 @@ mod historical_log_tests {
         );
         assert!(!crate::import_failures::failed_in_state(
             &state,
-            "map:full-1m:mesh"
+            "map-artifact:mesh:full-1m"
         ));
         assert!(crate::import_failures::failed_in_state(
             &state,
-            "map:full-1m:textures"
+            "map-artifact:mapping:full-1m"
         ));
         let _ = std::fs::remove_dir_all(home);
     }

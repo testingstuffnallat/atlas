@@ -147,6 +147,8 @@ struct Snapshot {
     game: atlas_core::Game,
     root: PathBuf,
     sizes: BTreeMap<String, (u64, u64)>,
+    /// Modular map artifacts (views excluded: hardlinked).
+    artifacts: (u64, u64),
     present: BTreeSet<String>,
     terrain: Option<String>,
     invalid_events: bool,
@@ -208,8 +210,8 @@ impl Snapshot {
             .and_then(|manifest| manifest.terrain)
             .and_then(|terrain| {
                 let source = match terrain.source.as_deref() {
-                    Some("CompiledOctreesCache/LOD0") => "Full-Resolution Terrain",
-                    Some("WorldMeshes/Mini2") => "Scanner Mesh (Mini2)",
+                    Some("CompiledOctreesCache/LOD0") => "Full Terrain",
+                    Some("WorldMeshes/Mini2") => "Mini2 Scanner",
                     _ => "Terrain",
                 };
                 terrain
@@ -222,20 +224,31 @@ impl Snapshot {
         // duplicates and malformed named records are not.
         let invalid_events =
             present.contains("events.json") && crate::events::load_document(root).is_err();
+        let artifacts_root = atlas_core::map_artifacts::artifacts_root(root);
+        let artifacts = ["grids", "meshes", "palette", "mappings", "mesh-depth"]
+            .iter()
+            .map(|name| size(&artifacts_root.join(name)))
+            .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
         Self {
             game,
             root: root.to_path_buf(),
             sizes,
+            artifacts,
             present,
             terrain,
             invalid_events,
         }
     }
     fn status(&self, key: &str) -> (u64, u64) {
-        owned_for(self.game, key)
+        let mut total = owned_for(self.game, key)
             .iter()
             .filter_map(|p| self.sizes.get(p))
-            .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+            .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        if matches!(key, "all" | "map") {
+            total.0 += self.artifacts.0;
+            total.1 += self.artifacts.1;
+        }
+        total
     }
 }
 fn amount(bytes: u64) -> String {
@@ -374,6 +387,13 @@ impl Manager {
                         keys.push(feature.to_owned());
                     }
                 }
+                if matches!(key.as_str(), "all" | "map") {
+                    keys.extend(
+                        crate::import_failures::failures_for_data(&state_root)
+                            .into_keys()
+                            .filter(|k| k.starts_with("map-artifact:")),
+                    );
+                }
                 if key == "all" {
                     keys = crate::import_failures::failures_for_data(&state_root)
                         .into_keys()
@@ -439,7 +459,10 @@ impl Manager {
             || failures.contains_key(key)
             || feature_keys.iter().any(|k| failures.contains_key(*k))
             || (key == "all" && !failures.is_empty())
-            || (key == "map" && failures.keys().any(|k| k.starts_with("map:")))
+            || (key == "map"
+                && failures
+                    .keys()
+                    .any(|k| k.starts_with("map:") || k.starts_with("map-artifact:")))
             || parts_for(game).iter().any(|part| {
                 group_for_key(key).is_some_and(|group| part.group == group)
                     && failures.contains_key(&part.key)
@@ -659,7 +682,16 @@ impl Manager {
                             if let Some(a) = self.row(ui, game, root, &key, "Entire Section", &[]) {
                                 action = Some(a)
                             }
-                            for part in parts_for(game).into_iter().filter(|p| p.group == group) {
+                            for part in parts_for(game).into_iter().filter(|p| {
+                                p.group == group
+                                    // Terrain grids, mesh and palette/
+                                    // mapping are modular artifacts,
+                                    // managed in Map Imports below.
+                                    && !matches!(
+                                        p.key.as_str(),
+                                        "terrain" | "mesh3d" | "terrain-colours"
+                                    )
+                            }) {
                                 if let Some(a) =
                                     self.row(ui, game, root, &part.key, &part.label, &part.requires)
                                 {
@@ -738,6 +770,23 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn snapshot_counts_modular_artifacts_without_views() {
+        let root =
+            std::env::temp_dir().join(format!("atlas-manager-artifacts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let grid = root.join("map-artifacts/grids/full-1m");
+        std::fs::create_dir_all(&grid).unwrap();
+        std::fs::write(grid.join("biomes.bin"), [0u8; 16]).unwrap();
+        let view = root.join("map-artifacts/views/full-1m--full-1m");
+        std::fs::create_dir_all(&view).unwrap();
+        std::fs::write(view.join("biomes.bin"), [0u8; 16]).unwrap();
+        let snapshot = Snapshot::read(atlas_core::Game::Subnautica, &root);
+        assert_eq!(snapshot.artifacts, (1, 16));
+        assert_eq!(snapshot.status("map").1, 16);
+        assert_eq!(snapshot.status("all").1, 16);
+        let _ = std::fs::remove_dir_all(root);
+    }
     #[test]
     fn tools_entire_section_key_imports_every_planning_part() {
         // "planning" is one part; the entire Tools section must not
