@@ -1,8 +1,8 @@
-//! Modular map import controls shared by full setup and Import
-//! Data: one shared Texture Palette row, Terrain Grids grouped by
-//! source, Terrain Mesh grouped by source with separate Mesh and
-//! Mapping controls, and Mesh Depth per mesh while Unfinished is
-//! enabled. Artifact storage and verification live in
+//! Modular Map Data controls shared by full setup and Import
+//! Data: one shared Texture Palette row above a table whose rows
+//! are terrain sources and whose columns are Terrain Grids,
+//! Terrain Mesh, Texture Mapping and, while Unfinished is enabled,
+//! Mesh Depth. Artifact storage and verification live in
 //! `atlas_core::map_artifacts`.
 use crate::ui_polish::HoverTextOnce as _;
 use atlas_core::map_artifacts::{self, ArtifactKind, ArtifactRef, Selection, Statuses};
@@ -50,7 +50,7 @@ impl Request {
         if self.artifacts.len() == 1 {
             self.artifacts[0].label()
         } else {
-            format!("{} Map Artifacts", self.artifacts.len())
+            format!("{} Map Data Items", self.artifacts.len())
         }
     }
 }
@@ -148,28 +148,35 @@ fn trigger_migration(ctx: &egui::Context, game: crate::game_profile::Game, root:
     }
 }
 
-/// Estimate label for one artifact row.
-pub fn artifact_estimate_label(
+/// Compact estimate badge for one table row. Palette and Mapping
+/// have no defensible separate estimate, so they show none rather
+/// than a repeated Unknown. Inferred centres carry a `~` prefix.
+pub fn compact_estimate_label(
     game: crate::game_profile::Game,
     artifact: &ArtifactRef,
     mesh_depth_resolution: usize,
-) -> String {
+) -> Option<String> {
+    if matches!(artifact.kind, ArtifactKind::Palette | ArtifactKind::Mapping) {
+        return None;
+    }
     if artifact.kind == ArtifactKind::MeshDepth {
         let (bytes, seconds) = crate::estimates::mesh_depth(mesh_depth_resolution);
-        return crate::estimates::option_estimate(bytes, seconds);
+        return Some(format!(
+            "~{}",
+            crate::estimates::option_estimate(bytes, seconds)
+        ));
     }
     let option = map_artifacts::option(&artifact.id)
-        .or_else(|| map_artifacts::option(map_artifacts::DEFAULT_MESH_ID));
-    let Some(option) = option else {
-        return "Unknown".into();
-    };
-    crate::estimates::artifact_label(crate::estimates::artifact(
+        .or_else(|| map_artifacts::option(map_artifacts::DEFAULT_MESH_ID))?;
+    let estimate = crate::estimates::artifact(
         artifact.kind.as_str(),
         option.cell_metres,
         option.source == "full",
         option.raster_resolution,
         game == crate::game_profile::Game::BelowZero,
-    ))
+    );
+    let label = crate::estimates::artifact_label(estimate);
+    (!label.is_empty()).then_some(label)
 }
 
 /// Confirmation estimate for a plan: only missing prerequisites
@@ -330,33 +337,231 @@ pub fn apply_selection_change(selection: &mut Selection, artifact: &ArtifactRef,
     }
 }
 
-fn status_text(
+/// One source row in the Map Data table, built from the authored
+/// artifact catalogue so added sources/details appear without a
+/// second hard-coded list.
+struct SourceRow {
+    label: &'static str,
+    grids: Vec<OptionRecord>,
+    meshes: Vec<OptionRecord>,
+}
+
+fn source_rows(game: crate::game_profile::Game) -> Vec<SourceRow> {
+    let mut sources: Vec<String> = Vec::new();
+    for option in map_artifacts::mesh_options(game) {
+        if !sources.contains(&option.source) {
+            sources.push(option.source.clone());
+        }
+    }
+    sources
+        .into_iter()
+        .filter_map(|source| {
+            let meshes: Vec<_> = map_artifacts::mesh_options(game)
+                .into_iter()
+                .filter(|option| option.source == source)
+                .collect();
+            let grids: Vec<_> = map_artifacts::grid_options(game)
+                .into_iter()
+                .filter(|option| option.source == source)
+                .collect();
+            let label = meshes.first().map(map_artifacts::source_label)?;
+            Some(SourceRow {
+                label,
+                grids,
+                meshes,
+            })
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MapColumn {
+    Grids,
+    Mesh,
+    Mapping,
+    MeshDepth,
+}
+
+impl MapColumn {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Grids => "Terrain Grids",
+            Self::Mesh => "Terrain Mesh",
+            Self::Mapping => "Texture Mapping",
+            Self::MeshDepth => "Mesh Depth",
+        }
+    }
+    fn min_width(self, panel: bool) -> f32 {
+        if panel {
+            300.0
+        } else {
+            match self {
+                Self::Grids => 205.0,
+                Self::Mesh => 285.0,
+                Self::Mapping => 105.0,
+                Self::MeshDepth => 205.0,
+            }
+        }
+    }
+    fn detail_count(self, source: &SourceRow) -> usize {
+        match self {
+            Self::Grids => source.grids.len(),
+            Self::Mesh | Self::Mapping | Self::MeshDepth => source.meshes.len(),
+        }
+    }
+}
+
+fn map_columns(mesh_depth_enabled: bool) -> Vec<MapColumn> {
+    let mut columns = vec![MapColumn::Grids, MapColumn::Mesh, MapColumn::Mapping];
+    if mesh_depth_enabled {
+        columns.push(MapColumn::MeshDepth);
+    }
+    columns
+}
+
+/// Column widths for the table, or `None` when the available width
+/// cannot hold every column intact and the table must stack.
+fn table_widths(ui: &egui::Ui, columns: &[MapColumn], panel: bool) -> Option<Vec<f32>> {
+    let source_width = 135.0;
+    let spacing = ui.spacing().item_spacing.x * columns.len() as f32;
+    let minimum: f32 = columns.iter().map(|column| column.min_width(panel)).sum();
+    let available = ui.available_width().max(0.0);
+    if available < source_width + minimum + spacing {
+        return None;
+    }
+    let extra = (available - source_width - minimum - spacing) / columns.len().max(1) as f32;
+    let mut widths = vec![source_width];
+    widths.extend(columns.iter().map(|column| column.min_width(panel) + extra));
+    Some(widths)
+}
+
+/// Render the shared Map Data table. `cell` draws one artifact
+/// column for one source row; detail rows inside a cell use a
+/// fixed height so details stay aligned across Mesh, Mapping and
+/// Mesh Depth. Narrow widths stack source, then columns, with no
+/// horizontal scrolling.
+fn map_data_table(
+    ui: &mut egui::Ui,
+    game: crate::game_profile::Game,
+    mesh_depth_enabled: bool,
+    panel: bool,
+    mut cell: impl FnMut(&mut egui::Ui, MapColumn, &SourceRow),
+) {
+    let sources = source_rows(game);
+    let columns = map_columns(mesh_depth_enabled);
+    let Some(widths) = table_widths(ui, &columns, panel) else {
+        for (index, source) in sources.iter().enumerate() {
+            if index > 0 {
+                ui.separator();
+            }
+            ui.strong(source.label);
+            for column in &columns {
+                ui.strong(column.label());
+                cell(ui, *column, source);
+            }
+        }
+        return;
+    };
+    let row_height = crate::ui_polish::row_height(ui);
+    let detail_height = detail_row_height(ui, panel);
+    // Header row.
+    ui.horizontal(|ui| {
+        for (index, width) in widths.iter().enumerate() {
+            ui.allocate_ui_with_layout(
+                egui::vec2(*width, row_height),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(*width);
+                    if index == 0 {
+                        ui.strong("Source");
+                    } else {
+                        ui.strong(columns[index - 1].label());
+                    }
+                },
+            );
+        }
+    });
+    ui.separator();
+    for (source_index, source) in sources.iter().enumerate() {
+        if source_index > 0 {
+            ui.separator();
+        }
+        let details = columns
+            .iter()
+            .map(|column| column.detail_count(source))
+            .max()
+            .unwrap_or(0);
+        let height = details as f32 * detail_height
+            + details.saturating_sub(1) as f32 * ui.spacing().item_spacing.y;
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(widths[0], height),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(widths[0]);
+                    ui.strong(source.label);
+                },
+            );
+            for (index, column) in columns.iter().enumerate() {
+                let width = widths[index + 1];
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, height),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(width);
+                        cell(ui, *column, source);
+                    },
+                );
+            }
+        });
+    }
+}
+
+/// Status or estimate badge for one artifact row. Ready and failed
+/// states replace the estimate; missing Palette/Mapping rows show
+/// no badge at all.
+fn status_badge(
+    ui: &mut egui::Ui,
     game: crate::game_profile::Game,
     artifact: &ArtifactRef,
     statuses: Option<&Statuses>,
     mesh_depth_resolution: usize,
-) -> (String, bool) {
-    let estimate = artifact_estimate_label(game, artifact, mesh_depth_resolution);
-    let Some(status) = statuses.and_then(|statuses| statuses.get(artifact)) else {
-        return (estimate, false);
-    };
-    if status.failed {
-        return (format!("Failed Import, {estimate}"), true);
+) {
+    let status = statuses.and_then(|statuses| statuses.get(artifact));
+    if let Some(status) = status {
+        if status.failed {
+            crate::ui_polish::badge(ui, "Failed Import", crate::ui_polish::RED());
+            return;
+        }
+        if status.ready {
+            crate::ui_polish::badge(
+                ui,
+                &format!("Imported, {}", size(status.bytes)),
+                crate::ui_polish::GREEN(),
+            );
+            return;
+        }
+        if status.present {
+            let detail = status.detail.as_deref().unwrap_or("Not Imported");
+            crate::ui_polish::badge(ui, detail, crate::ui_polish::GOLD());
+            return;
+        }
     }
-    if status.ready {
-        return (format!("Imported, {}", size(status.bytes)), false);
+    if let Some(estimate) = compact_estimate_label(game, artifact, mesh_depth_resolution) {
+        crate::ui_polish::badge(ui, &estimate, crate::ui_polish::MUTED());
     }
-    if status.present {
-        let detail = status
-            .detail
-            .clone()
-            .unwrap_or_else(|| "Not Imported".to_owned());
-        return (format!("{detail}, {estimate}"), false);
-    }
-    (estimate, false)
 }
 
-fn selection_row(
+fn detail_row_height(ui: &egui::Ui, panel: bool) -> f32 {
+    let row_height = crate::ui_polish::row_height(ui);
+    if panel {
+        row_height * 2.0 + crate::ui_polish::SPACE_MD
+    } else {
+        row_height
+    }
+}
+
+fn selection_detail_row(
     ui: &mut egui::Ui,
     game: crate::game_profile::Game,
     artifact: &ArtifactRef,
@@ -365,18 +570,55 @@ fn selection_row(
     statuses: Option<&Statuses>,
     mesh_depth_resolution: usize,
 ) -> Option<bool> {
-    let (text, failed) = status_text(game, artifact, statuses, mesh_depth_resolution);
     let mut value = checked;
     let mut changed = false;
-    ui.horizontal_wrapped(|ui| {
-        changed = crate::ui_polish::checkbox_row(ui, &mut value, label).changed();
-        if failed {
-            ui.colored_label(crate::ui_polish::RED(), text);
-        } else {
-            ui.weak(text);
-        }
-    });
+    let height = detail_row_height(ui, false);
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width().max(0.0), height),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                changed = crate::ui_polish::checkbox_row(ui, &mut value, label).changed();
+                status_badge(ui, game, artifact, statuses, mesh_depth_resolution);
+            });
+        },
+    );
     changed.then_some(value)
+}
+
+fn selected_total_label(
+    game: crate::game_profile::Game,
+    selection: &Selection,
+    statuses: Option<&Statuses>,
+    mesh_depth_enabled: bool,
+    mesh_depth_resolution: usize,
+) -> Option<String> {
+    let statuses = statuses?;
+    let mut requested = selection.artifacts();
+    if mesh_depth_enabled {
+        requested.extend(selection.mesh_depth_pairs());
+    }
+    if requested.is_empty() {
+        return None;
+    }
+    let plan = map_artifacts::plan_import(&requested, statuses, true);
+    let (bytes, seconds, unknown) =
+        plan_estimate(game, &plan, statuses, "import", mesh_depth_resolution);
+    if bytes == 0.0 && seconds == 0.0 {
+        return Some(if unknown {
+            "Estimate Unknown".to_owned()
+        } else {
+            "Imported".to_owned()
+        });
+    }
+    Some(if unknown {
+        format!(
+            "~{}, Some Unknown",
+            crate::estimates::total_estimate(bytes, seconds)
+        )
+    } else {
+        format!("~{}", crate::estimates::total_estimate(bytes, seconds))
+    })
 }
 
 /// Shared modular selection controls for full setup. Returns true
@@ -390,120 +632,129 @@ pub fn selection_controls(
     mesh_depth_resolution: usize,
 ) -> bool {
     let mut changed = false;
-    let mut toggle = |selection: &mut Selection, artifact: ArtifactRef, value: Option<bool>| {
-        if let Some(checked) = value {
-            apply_selection_change(selection, &artifact, checked);
-            changed = true;
-        }
-    };
-    ui.strong("Texture Palette");
-    let value = selection_row(
-        ui,
-        game,
-        &ArtifactRef::palette(),
-        "Texture Palette",
-        selection.palette,
-        statuses,
-        mesh_depth_resolution,
-    );
-    toggle(selection, ArtifactRef::palette(), value);
-
-    crate::ui_polish::collapsing_header(ui, "Terrain Grids")
-        .id_salt("setup-terrain-grids")
-        .default_open(true)
-        .show(ui, |ui| {
-            for source in ["mini2", "full"] {
-                let grids: Vec<_> = map_artifacts::grid_options(game)
-                    .into_iter()
-                    .filter(|option| option.source == source)
-                    .collect();
-                if grids.is_empty() {
-                    continue;
-                }
-                ui.strong(map_artifacts::source_label(&grids[0]));
-                for option in grids {
-                    let artifact = ArtifactRef::grid(&option.id);
-                    let label = format!("{} Grid", map_artifacts::grid_cell_label(&option));
-                    let checked = selection.grids.contains(&option.id);
-                    let value = selection_row(
-                        ui,
-                        game,
-                        &artifact,
-                        &label,
-                        checked,
-                        statuses,
-                        mesh_depth_resolution,
-                    );
-                    toggle(selection, artifact, value);
-                }
+    crate::ui_polish::card(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Map Data");
+            if let Some(total) = selected_total_label(
+                game,
+                selection,
+                statuses,
+                mesh_depth_enabled,
+                mesh_depth_resolution,
+            ) {
+                crate::ui_polish::badge(ui, &total, crate::ui_polish::ACCENT());
             }
         });
-
-    crate::ui_polish::collapsing_header(ui, "Terrain Mesh")
-        .id_salt("setup-terrain-mesh")
-        .default_open(true)
-        .show(ui, |ui| {
-            for source in ["mini2", "full"] {
-                let meshes: Vec<_> = map_artifacts::mesh_options(game)
-                    .into_iter()
-                    .filter(|option| option.source == source)
-                    .collect();
-                if meshes.is_empty() {
-                    continue;
-                }
-                ui.strong(map_artifacts::source_label(&meshes[0]));
-                for option in meshes {
-                    let detail = map_artifacts::detail_label(&option);
-                    let artifact = ArtifactRef::mesh(&option.id);
-                    let checked = selection.meshes.contains(&option.id);
-                    let value = selection_row(
-                        ui,
-                        game,
-                        &artifact,
-                        &format!("{detail} Mesh"),
-                        checked,
-                        statuses,
-                        mesh_depth_resolution,
-                    );
-                    toggle(selection, artifact, value);
-                    ui.indent(("mapping", &option.id), |ui| {
-                        let artifact = ArtifactRef::mapping(&option.id);
-                        let checked = selection.mappings.contains(&option.id);
-                        let value = selection_row(
+        ui.separator();
+        // Shared palette: one row above the source table.
+        let mut palette = selection.palette;
+        let mut palette_changed = false;
+        ui.horizontal_wrapped(|ui| {
+            palette_changed =
+                crate::ui_polish::checkbox_row(ui, &mut palette, "Texture Palette").changed();
+            status_badge(
+                ui,
+                game,
+                &ArtifactRef::palette(),
+                statuses,
+                mesh_depth_resolution,
+            );
+        });
+        if palette_changed {
+            apply_selection_change(selection, &ArtifactRef::palette(), palette);
+            changed = true;
+        }
+        ui.separator();
+        map_data_table(ui, game, mesh_depth_enabled, false, |ui, column, source| {
+            match column {
+                MapColumn::Grids => {
+                    for option in &source.grids {
+                        let artifact = ArtifactRef::grid(&option.id);
+                        let label = map_artifacts::grid_cell_label(option);
+                        let checked = selection.grids.contains(&option.id);
+                        if let Some(value) = selection_detail_row(
                             ui,
                             game,
                             &artifact,
-                            &format!("{detail} Mapping"),
+                            &label,
                             checked,
                             statuses,
                             mesh_depth_resolution,
-                        );
-                        toggle(selection, artifact, value);
-                        if mesh_depth_enabled {
-                            let grid = selection
-                                .mesh_depth_pairs()
-                                .into_iter()
-                                .find(|pair| pair.id == option.id)
-                                .and_then(|pair| pair.grid_id)
-                                .or_else(|| map_artifacts::grid_id_for(&option.id))
-                                .unwrap_or_else(|| map_artifacts::DEFAULT_GRID_ID.to_owned());
-                            let artifact = ArtifactRef::mesh_depth(&option.id, &grid);
-                            let checked = selection.mesh_depth.contains(&option.id);
-                            let value = selection_row(
-                                ui,
-                                game,
-                                &artifact,
-                                "Mesh Depth",
-                                checked,
-                                statuses,
-                                mesh_depth_resolution,
-                            );
-                            toggle(selection, artifact, value);
+                        ) {
+                            apply_selection_change(selection, &artifact, value);
+                            changed = true;
                         }
-                    });
+                    }
+                }
+                MapColumn::Mesh => {
+                    for option in &source.meshes {
+                        let artifact = ArtifactRef::mesh(&option.id);
+                        let label = map_artifacts::detail_label(option);
+                        let checked = selection.meshes.contains(&option.id);
+                        if let Some(value) = selection_detail_row(
+                            ui,
+                            game,
+                            &artifact,
+                            &label,
+                            checked,
+                            statuses,
+                            mesh_depth_resolution,
+                        ) {
+                            apply_selection_change(selection, &artifact, value);
+                            changed = true;
+                        }
+                    }
+                }
+                MapColumn::Mapping => {
+                    for option in &source.meshes {
+                        let artifact = ArtifactRef::mapping(&option.id);
+                        let label = map_artifacts::detail_label(option);
+                        let checked = selection.mappings.contains(&option.id);
+                        if let Some(value) = selection_detail_row(
+                            ui,
+                            game,
+                            &artifact,
+                            &label,
+                            checked,
+                            statuses,
+                            mesh_depth_resolution,
+                        ) {
+                            // Checking Mapping auto-checks its exact
+                            // Mesh and the shared Palette.
+                            apply_selection_change(selection, &artifact, value);
+                            changed = true;
+                        }
+                    }
+                }
+                MapColumn::MeshDepth => {
+                    for option in &source.meshes {
+                        let grid = selection
+                            .mesh_depth_pairs()
+                            .into_iter()
+                            .find(|pair| pair.id == option.id)
+                            .and_then(|pair| pair.grid_id)
+                            .or_else(|| map_artifacts::grid_id_for(&option.id))
+                            .unwrap_or_else(|| map_artifacts::DEFAULT_GRID_ID.to_owned());
+                        let artifact = ArtifactRef::mesh_depth(&option.id, &grid);
+                        let label = map_artifacts::detail_label(option);
+                        let checked = selection.mesh_depth.contains(&option.id);
+                        if let Some(value) = selection_detail_row(
+                            ui,
+                            game,
+                            &artifact,
+                            &label,
+                            checked,
+                            statuses,
+                            mesh_depth_resolution,
+                        ) {
+                            apply_selection_change(selection, &artifact, value);
+                            changed = true;
+                        }
+                    }
                 }
             }
         });
+    });
     changed
 }
 
@@ -548,42 +799,66 @@ fn action_buttons(
     action
 }
 
-fn panel_row(
+fn panel_detail_row(
     ui: &mut egui::Ui,
     game: crate::game_profile::Game,
     artifact: &ArtifactRef,
     label: &str,
+    extra_badge: Option<&str>,
     statuses: &Statuses,
     busy: bool,
     generate: bool,
-) -> Option<Request> {
+    request: &mut Option<Request>,
+) {
     let status = statuses.get(artifact);
     let ready = status.is_some_and(|status| status.ready);
     let present = status.is_some_and(|status| status.present);
-    let (text, failed) = status_text(
-        game,
-        artifact,
-        Some(statuses),
-        crate::mesh_depth::DEFAULT_RESOLUTION,
+    let height = detail_row_height(ui, true);
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width().max(0.0), height),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(label);
+                if let Some(extra) = extra_badge {
+                    crate::ui_polish::badge(ui, extra, crate::ui_polish::MUTED());
+                }
+                status_badge(
+                    ui,
+                    game,
+                    artifact,
+                    Some(statuses),
+                    crate::mesh_depth::DEFAULT_RESOLUTION,
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                if let Some(action) = action_buttons(ui, busy, ready, present, generate)
+                    && request.is_none()
+                {
+                    *request = Some(Request::new(action, vec![artifact.clone()]));
+                }
+            });
+        },
     );
-    let mut request = None;
-    ui.horizontal_wrapped(|ui| {
-        ui.label(label);
-        if failed {
-            ui.colored_label(crate::ui_polish::RED(), "Failed Import");
-        } else if ready {
-            ui.weak(format!(
-                "Imported, {}",
-                size(status.map(|status| status.bytes).unwrap_or(0))
-            ));
-        } else {
-            ui.weak(text);
-        }
-        if let Some(action) = action_buttons(ui, busy, ready, present, generate) {
-            request = Some(Request::new(action, vec![artifact.clone()]));
-        }
-    });
-    request
+}
+
+fn panel_mesh_depth_artifact(option: &OptionRecord, statuses: &Statuses) -> ArtifactRef {
+    // Pair with the ready same-source grid where possible, else the
+    // mesh's own grid as an auto prerequisite.
+    let own = map_artifacts::grid_id_for(&option.id)
+        .unwrap_or_else(|| map_artifacts::DEFAULT_GRID_ID.to_owned());
+    let grid = if statuses.ready(&ArtifactRef::grid(&own)) {
+        own
+    } else if let Some(ready) = statuses.grids.iter().find(|status| {
+        status.ready
+            && map_artifacts::option(&status.artifact.id)
+                .is_some_and(|grid| grid.source == option.source)
+    }) {
+        ready.artifact.id.clone()
+    } else {
+        own
+    };
+    ArtifactRef::mesh_depth(&option.id, &grid)
 }
 
 /// Import Data map artifact panel. Foreground requests open the
@@ -622,11 +897,11 @@ pub fn panel(
                 "meshes" => "Terrain Mesh",
                 "textures" => "Palette and Mappings",
                 "mesh-depth" => "Mesh Depth",
-                _ => "All Artifacts",
+                _ => "All Map Data",
             })
             .show_ui(ui, |ui| {
                 for (value, label) in [
-                    ("all", "All Artifacts"),
+                    ("all", "All Map Data"),
                     ("grids", "Terrain Grids"),
                     ("meshes", "Terrain Mesh"),
                     ("textures", "Palette and Mappings"),
@@ -685,123 +960,104 @@ pub fn panel(
     });
     ui.ctx().data_mut(|data| data.insert_temp(scope_id, scope));
 
-    ui.strong("Texture Palette");
-    if request.is_none() {
-        request = panel_row(
+    crate::ui_polish::card(ui, |ui| {
+        ui.strong("Map Data");
+        ui.separator();
+        // Shared palette: one row above the source table.
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Texture Palette");
+            status_badge(
+                ui,
+                game,
+                &ArtifactRef::palette(),
+                Some(&statuses),
+                crate::mesh_depth::DEFAULT_RESOLUTION,
+            );
+            let status = statuses.get(&ArtifactRef::palette());
+            let ready = status.is_some_and(|status| status.ready);
+            let present = status.is_some_and(|status| status.present);
+            if let Some(action) = action_buttons(ui, busy, ready, present, false)
+                && request.is_none()
+            {
+                request = Some(Request::new(action, vec![ArtifactRef::palette()]));
+            }
+        });
+        ui.separator();
+        map_data_table(
             ui,
             game,
-            &ArtifactRef::palette(),
-            "Texture Palette",
-            &statuses,
-            busy,
-            false,
+            mesh_depth_enabled,
+            true,
+            |ui, column, source| match column {
+                MapColumn::Grids => {
+                    for option in &source.grids {
+                        let label = map_artifacts::grid_cell_label(option);
+                        let raster = map_artifacts::raster_label(option);
+                        panel_detail_row(
+                            ui,
+                            game,
+                            &ArtifactRef::grid(&option.id),
+                            &label,
+                            Some(&raster),
+                            &statuses,
+                            busy,
+                            false,
+                            &mut request,
+                        );
+                    }
+                }
+                MapColumn::Mesh => {
+                    for option in &source.meshes {
+                        let label = map_artifacts::detail_label(option);
+                        panel_detail_row(
+                            ui,
+                            game,
+                            &ArtifactRef::mesh(&option.id),
+                            &label,
+                            None,
+                            &statuses,
+                            busy,
+                            false,
+                            &mut request,
+                        );
+                    }
+                }
+                MapColumn::Mapping => {
+                    for option in &source.meshes {
+                        let label = map_artifacts::detail_label(option);
+                        panel_detail_row(
+                            ui,
+                            game,
+                            &ArtifactRef::mapping(&option.id),
+                            &label,
+                            None,
+                            &statuses,
+                            busy,
+                            false,
+                            &mut request,
+                        );
+                    }
+                }
+                MapColumn::MeshDepth => {
+                    for option in &source.meshes {
+                        let label = map_artifacts::detail_label(option);
+                        let artifact = panel_mesh_depth_artifact(option, &statuses);
+                        panel_detail_row(
+                            ui,
+                            game,
+                            &artifact,
+                            &label,
+                            None,
+                            &statuses,
+                            busy,
+                            true,
+                            &mut request,
+                        );
+                    }
+                }
+            },
         );
-    }
-
-    crate::ui_polish::collapsing_header(ui, "Terrain Grids")
-        .id_salt("import-data-terrain-grids")
-        .default_open(true)
-        .show(ui, |ui| {
-            for source in ["mini2", "full"] {
-                let grids: Vec<_> = map_artifacts::grid_options(game)
-                    .into_iter()
-                    .filter(|option| option.source == source)
-                    .collect();
-                if grids.is_empty() {
-                    continue;
-                }
-                ui.strong(map_artifacts::source_label(&grids[0]));
-                for option in grids {
-                    if request.is_some() {
-                        break;
-                    }
-                    request = panel_row(
-                        ui,
-                        game,
-                        &ArtifactRef::grid(&option.id),
-                        &format!(
-                            "{} Grid, {}",
-                            map_artifacts::grid_cell_label(&option),
-                            map_artifacts::raster_label(&option)
-                        ),
-                        &statuses,
-                        busy,
-                        false,
-                    );
-                }
-            }
-        });
-
-    crate::ui_polish::collapsing_header(ui, "Terrain Mesh")
-        .id_salt("import-data-terrain-mesh")
-        .default_open(true)
-        .show(ui, |ui| {
-            for source in ["mini2", "full"] {
-                let meshes: Vec<_> = map_artifacts::mesh_options(game)
-                    .into_iter()
-                    .filter(|option| option.source == source)
-                    .collect();
-                if meshes.is_empty() {
-                    continue;
-                }
-                ui.strong(map_artifacts::source_label(&meshes[0]));
-                for option in meshes {
-                    if request.is_some() {
-                        break;
-                    }
-                    let detail = map_artifacts::detail_label(&option);
-                    request = panel_row(
-                        ui,
-                        game,
-                        &ArtifactRef::mesh(&option.id),
-                        &format!("{detail} Mesh"),
-                        &statuses,
-                        busy,
-                        false,
-                    );
-                    if request.is_none() {
-                        ui.indent(("panel-mapping", &option.id), |ui| {
-                            request = panel_row(
-                                ui,
-                                game,
-                                &ArtifactRef::mapping(&option.id),
-                                &format!("{detail} Mapping"),
-                                &statuses,
-                                busy,
-                                false,
-                            );
-                            if request.is_none() && mesh_depth_enabled {
-                                // Pair with the ready same-source grid
-                                // where possible, else the mesh's own
-                                // grid as an auto prerequisite.
-                                let own = map_artifacts::grid_id_for(&option.id)
-                                    .unwrap_or_else(|| map_artifacts::DEFAULT_GRID_ID.to_owned());
-                                let grid = if statuses.ready(&ArtifactRef::grid(&own)) {
-                                    own
-                                } else if let Some(ready) = statuses.grids.iter().find(|status| {
-                                    status.ready
-                                        && map_artifacts::option(&status.artifact.id)
-                                            .is_some_and(|grid| grid.source == option.source)
-                                }) {
-                                    ready.artifact.id.clone()
-                                } else {
-                                    own
-                                };
-                                request = panel_row(
-                                    ui,
-                                    game,
-                                    &ArtifactRef::mesh_depth(&option.id, &grid),
-                                    "Mesh Depth",
-                                    &statuses,
-                                    busy,
-                                    true,
-                                );
-                            }
-                        });
-                    }
-                }
-            }
-        });
+    });
 
     // Background jobs start without the setup page, so a background
     // reimport confirms its dependents here first.
@@ -828,7 +1084,7 @@ pub fn panel(
         let mut cancelled = false;
         crate::ui_polish::dialog_window(
             ui.ctx(),
-            "Reimport Map Artifacts?",
+            "Reimport Map Data?",
             None,
             crate::ui_polish::DialogOptions::default().anchor_center(),
             |ui| {
@@ -931,7 +1187,7 @@ mod tests {
     }
 
     #[test]
-    fn panel_groups_artifacts_and_hides_mini2_for_below_zero() {
+    fn panel_table_hides_mini2_for_below_zero() {
         let root = std::env::temp_dir().join(format!(
             "atlas-map-panel-{}-{}",
             std::process::id(),
@@ -972,19 +1228,23 @@ mod tests {
         };
         let labels = render(crate::game_profile::Game::Subnautica);
         for expected in [
+            "Map Data",
             "Texture Palette",
             "Terrain Grids",
             "Terrain Mesh",
+            "Texture Mapping",
             "Mini2 Scanner",
             "Full Terrain",
-            "1 m Grid, 4096 × 4096",
-            "1/2 m Mesh",
-            "1/2 m Mapping",
+            "4096 × 4096",
+            "1/2 m",
             "Mesh Depth",
         ] {
             assert!(labels.iter().any(|label| label == expected), "{expected}");
         }
         assert!(!labels.iter().any(|label| label.contains("Full Mesh")));
+        assert!(!labels.iter().any(|label| label.contains("Map Artifacts")));
+        assert!(!labels.iter().any(|label| label.contains("inferred")));
+        assert!(!labels.iter().any(|label| label == "Unknown"));
         let bz = render(crate::game_profile::Game::BelowZero);
         assert!(!bz.iter().any(|label| label.contains("Mini2")));
         let _ = std::fs::remove_dir_all(root);

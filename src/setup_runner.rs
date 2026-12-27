@@ -50,7 +50,7 @@ impl ImportMode {
     }
     pub(super) fn description(&self) -> &'static str {
         match self {
-            Self::Profile(_) => "Import, reimport or delete map artifacts.",
+            Self::Profile(_) => "Import, reimport or delete Map Data.",
             Self::Section(_) => {
                 "Select the installation for the game selected in the bottom-right switcher. Only the selected section is replaced."
             }
@@ -1701,7 +1701,7 @@ fn run_import_inner(
                         tx,
                         log,
                         format!(
-                            "{} Migrated {} to modular map artifacts.",
+                            "{} Migrated {} to modular Map Data.",
                             crate::format::elapsed_clock(started.elapsed()),
                             artifact.label()
                         ),

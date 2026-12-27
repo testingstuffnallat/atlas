@@ -290,17 +290,17 @@ pub fn combined_textures(cell: f64, full: bool, below_zero: bool) -> (f64, f64) 
     (with.0 - without.0, with.1 - without.1)
 }
 
-/// Short estimate label beside one artifact row: time and size
-/// when both are known, size only for grids, `Unknown` for the
-/// palette/mapping split, with inferred centres labelled.
+/// Compact estimate label beside one Map Data row: time and size
+/// when both are known, size only for grids, empty for the
+/// palette/mapping split, with inferred centres marked `~`.
 pub fn artifact_label(estimate: ArtifactEstimate) -> String {
     let label = match (estimate.bytes, estimate.seconds) {
         (Some(bytes), Some(seconds)) => option_estimate(bytes, seconds),
         (Some(bytes), None) => size_range(bytes),
-        _ => return "Unknown".into(),
+        _ => return String::new(),
     };
     if estimate.inferred {
-        format!("{label}, inferred")
+        format!("~{label}")
     } else {
         label
     }
@@ -691,7 +691,7 @@ mod tests {
         assert_eq!(grid.bytes, Some(grid_raster_bytes(4096)));
         assert_eq!(grid.seconds, None);
         assert!(grid.inferred);
-        assert!(artifact_label(grid).contains("inferred"));
+        assert!(artifact_label(grid).starts_with('~'));
         // Mesh is the inferred remainder of the measured combined
         // centre, so grid + mesh reconstructs it.
         let mesh = artifact("mesh", 1., true, 4096, false);
@@ -704,7 +704,7 @@ mod tests {
         for kind in ["palette", "mapping"] {
             let estimate = artifact(kind, 1., true, 4096, false);
             assert_eq!(estimate.bytes, None, "{kind}");
-            assert_eq!(artifact_label(estimate), "Unknown", "{kind}");
+            assert_eq!(artifact_label(estimate), "", "{kind}");
         }
         let textures = combined_textures(1., true, false);
         assert_eq!(textures.0, 302_601_482.);

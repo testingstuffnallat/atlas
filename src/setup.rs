@@ -1761,7 +1761,7 @@ impl Setup {
                     });
                     }
                     if matches!(self.mode, ImportMode::Full) {
-                        ui.separator(); ui.strong("Map Artifacts");
+                        ui.separator();
                         let statuses = self.statuses();
                         let changed = crate::map_imports::selection_controls(
                             ui,
@@ -1846,10 +1846,10 @@ impl Setup {
                     });
                     }
                     let action = match &self.mode {
-                        ImportMode::Profile(request) if request.action == "delete" => "Delete Artifacts\u{2026}",
+                        ImportMode::Profile(request) if request.action == "delete" => "Delete Map Data\u{2026}",
                         ImportMode::Profile(request) if request.action == "generate" => "Generate Mesh Depth",
-                        ImportMode::Profile(request) if request.action == "reimport" => "Reimport Artifacts\u{2026}",
-                        ImportMode::Profile(_) => "Import Artifacts\u{2026}",
+                        ImportMode::Profile(request) if request.action == "reimport" => "Reimport Map Data\u{2026}",
+                        ImportMode::Profile(_) => "Import Map Data\u{2026}",
                         ImportMode::Section(key)
                             if crate::import_failures::failed_in_state(
                                 &self.state_dir(),
@@ -1907,7 +1907,7 @@ impl Setup {
                         let mut cancelled = false;
                         crate::ui_polish::dialog_window(
                             ctx,
-                            if deleting { "Delete Map Artifacts?" } else { "Confirm Import" },
+                            if deleting { "Delete Map Data?" } else { "Confirm Import" },
                             None,
                             crate::ui_polish::DialogOptions::default().anchor_center(),
                             |ui| {
@@ -1948,7 +1948,7 @@ impl Setup {
                                         cancelled = true;
                                     }
                                     let confirm = if deleting {
-                                        ui.add(crate::ui_polish::danger_button("Delete Artifacts"))
+                                        ui.add(crate::ui_polish::danger_button("Delete Map Data"))
                                     } else {
                                         ui.button("Confirm Import")
                                     };
@@ -2209,7 +2209,7 @@ mod tests {
         assert!(!setup.running);
         assert!(output.unwrap().shapes.iter().any(|shape| matches!(
             &shape.shape,
-            egui::Shape::Text(text) if text.galley.text() == "Delete Artifacts\u{2026}"
+            egui::Shape::Text(text) if text.galley.text() == "Delete Map Data\u{2026}"
         )));
     }
     #[test]
@@ -2251,20 +2251,35 @@ mod tests {
         assert!(!labels.iter().any(|(s, _)| s == "Terrain Source"
             || s == "Terrain Detail"
             || s == "Show Map Imports"));
+        assert!(labels.iter().any(|(s, _)| s == "Map Data"));
         assert!(labels.iter().any(|(s, _)| s == "Texture Palette"));
         assert!(labels.iter().any(|(s, _)| s == "Terrain Grids"));
         assert!(labels.iter().any(|(s, _)| s == "Terrain Mesh"));
-        let click = |setup: &mut Setup, label: &str| {
+        assert!(labels.iter().any(|(s, _)| s == "Texture Mapping"));
+        // Detail labels repeat across table columns; pick the
+        // occurrence in the requested column of the first source row.
+        let click = |setup: &mut Setup, label: &str, column: usize| {
             let output = render(setup, vec![]);
-            let pos = output
+            let mut positions: Vec<_> = output
                 .shapes
                 .iter()
-                .find_map(|s| match &s.shape {
+                .filter_map(|s| match &s.shape {
                     egui::Shape::Text(t) if t.galley.text() == label => {
                         Some(t.pos + t.galley.size() * 0.5)
                     }
                     _ => None,
                 })
+                .collect();
+            positions.sort_by(|a, b| {
+                a.y.partial_cmp(&b.y)
+                    .unwrap()
+                    .then(a.x.partial_cmp(&b.x).unwrap())
+            });
+            let first_row_y = positions.first().unwrap().y;
+            let pos = positions
+                .into_iter()
+                .filter(|pos| (pos.y - first_row_y).abs() < 2.0)
+                .nth(column)
                 .unwrap();
             render(
                 setup,
@@ -2289,11 +2304,11 @@ mod tests {
             );
         };
         assert!(!setup.selection.meshes.contains("mini2-4m"));
-        click(&mut setup, "4 m Mapping");
+        click(&mut setup, "4 m", 2);
         assert!(setup.selection.meshes.contains("mini2-4m"));
         assert!(setup.selection.mappings.contains("mini2-4m"));
         assert!(setup.selection.palette);
-        click(&mut setup, "4 m Mesh");
+        click(&mut setup, "4 m", 1);
         assert!(!setup.selection.meshes.contains("mini2-4m"));
         assert!(!setup.selection.mappings.contains("mini2-4m"));
         assert!(setup.selection.meshes.contains("mini2-2m"));
