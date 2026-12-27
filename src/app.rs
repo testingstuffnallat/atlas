@@ -88,6 +88,8 @@ pub(crate) fn merged_preferences(
     // as unknown keys. Smooth Edges was removed; exact raster edges
     // are now the only behaviour.
     merged.remove("smooth_edges");
+    // Migrated to selected_terrain_grids/selected_terrain_mesh.
+    merged.remove("selected_map_profile");
     if let Some(known) = known.as_object() {
         for (key, value) in known {
             merged.insert(key.clone(), value.clone());
@@ -105,6 +107,172 @@ pub(crate) fn merged_preferences(
 /// terrain. An explicit stored choice is preserved exactly.
 fn trim_map_edge_preference(preferences: &serde_json::Value) -> bool {
     preferences["trim_map_edge"].as_bool().unwrap_or(false)
+}
+
+/// Active Terrain Grids + Terrain Mesh pair. Either side may be
+/// None (grids-only, mesh-only, or neither).
+pub(crate) type TerrainPair = (Option<String>, Option<String>);
+
+/// Normalise legacy source names in any displayed label.
+pub(crate) fn normalise_terrain_label(label: &str) -> String {
+    let label = label.replace("Full Mesh", "Full Terrain");
+    let mut out = String::with_capacity(label.len());
+    let mut rest = label.as_str();
+    while let Some(index) = rest.find("Mini2") {
+        out.push_str(&rest[..index]);
+        out.push_str("Mini2");
+        rest = &rest[index + "Mini2".len()..];
+        if !rest.starts_with(" Scanner") {
+            out.push_str(" Scanner");
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+pub(crate) fn terrain_grids_label(id: &str) -> String {
+    match crate::map_artifacts::option(id) {
+        Some(option) => format!(
+            "{} Grid – {}",
+            crate::map_artifacts::source_label(option),
+            crate::map_artifacts::grid_cell_label(option)
+        ),
+        None => normalise_terrain_label(id),
+    }
+}
+
+pub(crate) fn terrain_mesh_label(id: &str) -> String {
+    match crate::map_artifacts::option(id) {
+        Some(option) => format!(
+            "{} Mesh – {}",
+            crate::map_artifacts::source_label(option),
+            crate::map_artifacts::detail_label(option)
+        ),
+        None => normalise_terrain_label(id),
+    }
+}
+
+fn artifact_source(id: &str) -> Option<&str> {
+    crate::map_artifacts::option(id).map(|option| option.source.as_str())
+}
+
+/// Available artifact ids for the active game. Adapter over the
+/// map-artifacts API so signature changes land in one place.
+pub(crate) fn terrain_choices(data: &std::path::Path) -> (Vec<String>, Vec<String>) {
+    let game = game_profile::active();
+    (
+        crate::map_artifacts::available_grids(game, data),
+        crate::map_artifacts::available_meshes(game, data),
+    )
+}
+
+/// Drop unavailable sides, Below Zero Mini2 Scanner artifacts, and
+/// a mesh whose source differs from the selected grids.
+pub(crate) fn validate_terrain_pair(
+    pair: TerrainPair,
+    grids: &[String],
+    meshes: &[String],
+    scanner_terrain: bool,
+) -> TerrainPair {
+    let allowed = |id: &String| {
+        artifact_source(id).is_some() && (scanner_terrain || artifact_source(id) != Some("mini2"))
+    };
+    let grid = pair
+        .0
+        .filter(|id| grids.contains(id) && crate::map_artifacts::is_grid_id(id) && allowed(id));
+    let mesh = pair
+        .1
+        .filter(|id| meshes.contains(id) && allowed(id))
+        .filter(|id| match &grid {
+            Some(grid) => artifact_source(id) == artifact_source(grid),
+            None => true,
+        });
+    (grid, mesh)
+}
+
+pub(crate) fn default_terrain_pair(
+    grids: &[String],
+    meshes: &[String],
+    scanner_terrain: bool,
+) -> TerrainPair {
+    let pair = (
+        Some(crate::map_artifacts::DEFAULT_GRID_ID.to_owned()),
+        Some(crate::map_artifacts::DEFAULT_MESH_ID.to_owned()),
+    );
+    let pair = validate_terrain_pair(pair, grids, meshes, scanner_terrain);
+    if pair.0.is_some() || pair.1.is_some() {
+        // Fill a missing side from the same source when possible.
+        let grid = pair.0.or_else(|| {
+            pair.1.as_ref().and_then(|mesh| {
+                grids
+                    .iter()
+                    .find(|grid| artifact_source(grid) == artifact_source(mesh))
+                    .cloned()
+            })
+        });
+        let mesh = pair.1.or_else(|| {
+            grid.as_ref().and_then(|grid| {
+                meshes
+                    .iter()
+                    .find(|mesh| artifact_source(mesh) == artifact_source(grid))
+                    .cloned()
+            })
+        });
+        return validate_terrain_pair((grid, mesh), grids, meshes, scanner_terrain);
+    }
+    if let Some(grid) = grids.first() {
+        let mesh = meshes
+            .iter()
+            .find(|mesh| artifact_source(mesh) == artifact_source(grid))
+            .cloned();
+        return validate_terrain_pair((Some(grid.clone()), mesh), grids, meshes, scanner_terrain);
+    }
+    validate_terrain_pair(
+        (None, meshes.first().cloned()),
+        grids,
+        meshes,
+        scanner_terrain,
+    )
+}
+
+/// Stored selection, migrating `selected_map_profile` to both
+/// sides (sub-metre profiles pair with their 1 m grid).
+pub(crate) fn preference_terrain_pair(
+    preferences: &serde_json::Value,
+    grids: &[String],
+    meshes: &[String],
+    scanner_terrain: bool,
+) -> TerrainPair {
+    let raw: TerrainPair = if preferences.get("selected_terrain_grids").is_some()
+        || preferences.get("selected_terrain_mesh").is_some()
+    {
+        (
+            preferences["selected_terrain_grids"]
+                .as_str()
+                .map(str::to_owned),
+            preferences["selected_terrain_mesh"]
+                .as_str()
+                .map(str::to_owned),
+        )
+    } else if let Some(legacy) = preferences["selected_map_profile"]
+        .as_str()
+        .filter(|id| *id != "legacy")
+    {
+        (
+            crate::map_artifacts::grid_id_for(legacy),
+            crate::map_artifacts::option(legacy).map(|_| legacy.to_owned()),
+        )
+    } else {
+        return default_terrain_pair(grids, meshes, scanner_terrain);
+    };
+    let had_selection = raw.0.is_some() || raw.1.is_some();
+    let pair = validate_terrain_pair(raw, grids, meshes, scanner_terrain);
+    if had_selection && pair.0.is_none() && pair.1.is_none() {
+        // Stored artifacts were deleted; fall back to the default
+        // pair rather than an empty map. Explicit None/None stays.
+        return default_terrain_pair(grids, meshes, scanner_terrain);
+    }
+    pair
 }
 
 /// Map view state worth restoring next launch: which layer/cave slice,
@@ -288,14 +456,15 @@ pub(crate) struct DistributionApp {
     pub(crate) data_manager: data_manager::Manager,
     pub(crate) map_restart: bool,
     pub(crate) profile_error: Option<String>,
-    pub(crate) selected_map_profile: String,
-    pub(crate) map_choices: Option<Vec<map_imports::Status>>,
+    pub(crate) selected_terrain_grids: Option<String>,
+    pub(crate) selected_terrain_mesh: Option<String>,
+    pub(crate) map_choices: Option<(Vec<String>, Vec<String>)>,
     pub(crate) map_error: Option<String>,
     pub(crate) saves: saves::Saves,
     pub(crate) storage: storage::Settings,
     pub(crate) game_icons: game_icon::Icons,
     pub(crate) map_load_job: Option<std::sync::mpsc::Receiver<MapLoadResult>>,
-    pub(crate) pending_map_profile: Option<String>,
+    pub(crate) pending_terrain_pair: Option<TerrainPair>,
     pub(crate) map_load_generation: u64,
 }
 pub(crate) enum MapLoadResult {
@@ -303,13 +472,13 @@ pub(crate) enum MapLoadResult {
     ValidateReplacement(Result<(), String>),
     Profile {
         generation: u64,
-        id: String,
+        pair: TerrainPair,
         result: Result<Box<crate::map_profile_view::PreparedMapProfile>, String>,
     },
 }
 pub(crate) struct InitialMap {
     atlas: Atlas,
-    selected_profile: String,
+    pair: TerrainPair,
     error: Option<String>,
 }
 fn depth_unapplied(applied: maps::DepthParams, pending: Option<maps::DepthParams>) -> bool {
@@ -319,7 +488,7 @@ fn invalidate_map_load_for_data_change(
     map_changed: bool,
     generation: &mut u64,
     job: &mut Option<std::sync::mpsc::Receiver<MapLoadResult>>,
-    pending_profile: &mut Option<String>,
+    pending_profile: &mut Option<TerrainPair>,
 ) -> bool {
     let was_active = job.is_some();
     if map_changed {
@@ -333,7 +502,7 @@ fn load_initial_map(
     ctx: &egui::Context,
     data: &std::path::Path,
     preferences: &serde_json::Value,
-    selected_profile: &str,
+    pair: TerrainPair,
 ) -> Result<InitialMap, String> {
     assets::load_directory(data)?;
     let mut atlas = Atlas::from_context(ctx);
@@ -346,25 +515,27 @@ fn load_initial_map(
     if let Ok(view) = serde_json::from_value::<MapViewState>(preferences["map_view"].clone()) {
         view.apply(&mut atlas);
     }
-    let mut selected_profile = selected_profile.to_owned();
-    let root = map_imports::root_for(data, &selected_profile);
+    let mut pair = pair;
     let mut error = None;
-    if selected_profile != "legacy"
-        && let Err(message) = atlas.select_map_profile(ctx, &root)
-    {
+    let composed = crate::map_artifacts::compose_view(data, pair.0.as_deref(), pair.1.as_deref())
+        .and_then(|root| atlas.select_map_profile(ctx, &root));
+    if let Err(message) = composed {
         error = Some(message);
-        selected_profile = "legacy".into();
+        pair = (None, None);
+        // Clear any legacy core grids so stale terrain never shows
+        // as the active selection.
+        if let Ok(root) = crate::map_artifacts::compose_view(data, None, None) {
+            let _ = atlas.select_map_profile(ctx, &root);
+        }
     }
+    atlas.selected_terrain_grids = pair.0.clone();
+    atlas.selected_terrain_mesh = pair.1.clone();
     if let Ok(bytes) = std::fs::read(data.join("tech-info.json"))
         && let Ok(info) = serde_json::from_slice(&bytes)
     {
         atlas.tech_info = info;
     }
-    Ok(InitialMap {
-        atlas,
-        selected_profile,
-        error,
-    })
+    Ok(InitialMap { atlas, pair, error })
 }
 impl DistributionApp {
     pub(crate) fn companion_action(&mut self, ctx: &egui::Context, action: companion::Action) {
@@ -653,19 +824,30 @@ impl DistributionApp {
                 view.apply(atlas);
             }
         }
-        let available = map_imports::available(&data);
-        let selected_map_profile =
-            map_imports::default_selected(&available, preferences["selected_map_profile"].as_str());
-        let mut selected_map_profile = selected_map_profile;
-        let selected_root = map_imports::root_for(&data, &selected_map_profile);
-        if selected_map_profile != "legacy"
-            && let Some(atlas) = &mut atlas
-            && let Err(message) = atlas.select_map_profile(ctx, &selected_root)
-        {
-            error = Some(message);
-            selected_map_profile = "legacy".into();
+        let (grid_choices, mesh_choices) = terrain_choices(&data);
+        let mut pair = preference_terrain_pair(
+            &preferences,
+            &grid_choices,
+            &mesh_choices,
+            game_profile::capabilities().scanner_terrain,
+        );
+        if let Some(atlas) = &mut atlas {
+            let composed =
+                crate::map_artifacts::compose_view(&data, pair.0.as_deref(), pair.1.as_deref())
+                    .and_then(|root| atlas.select_map_profile(ctx, &root));
+            if let Err(message) = composed {
+                error = Some(message);
+                pair = (None, None);
+                if let Ok(root) = crate::map_artifacts::compose_view(&data, None, None) {
+                    let _ = atlas.select_map_profile(ctx, &root);
+                }
+            }
+            atlas.selected_terrain_grids = pair.0.clone();
+            atlas.selected_terrain_mesh = pair.1.clone();
         }
-        let selected_root = map_imports::root_for(&data, &selected_map_profile);
+        let selected_root =
+            crate::map_artifacts::compose_view(&data, pair.0.as_deref(), pair.1.as_deref())
+                .unwrap_or_else(|_| data.clone());
         if !background_map_load
             && let Some(atlas) = &mut atlas
             && let Ok(bytes) = std::fs::read(data.join("tech-info.json"))
@@ -686,7 +868,7 @@ impl DistributionApp {
             && unfinished.map_3d
             && game_profile::capabilities().map_3d
             && !map_expected
-            && data.join("mesh3d/terrain.bin").is_file()
+            && pair.1.is_some()
         {
             AppScreen::Map3d
         } else {
@@ -746,14 +928,15 @@ impl DistributionApp {
             data_manager: Default::default(),
             map_restart: false,
             profile_error,
-            selected_map_profile,
+            selected_terrain_grids: pair.0.clone(),
+            selected_terrain_mesh: pair.1.clone(),
             map_choices: None,
             map_error: error,
             saves: Default::default(),
             storage: Default::default(),
             game_icons: Default::default(),
             map_load_job: None,
-            pending_map_profile: None,
+            pending_terrain_pair: None,
             map_load_generation: 0,
         };
         if can_start_map_load {
@@ -764,15 +947,18 @@ impl DistributionApp {
     fn start_initial_map_load(&mut self, ctx: &egui::Context, data: std::path::PathBuf) {
         let context = ctx.clone();
         let preferences = self.preferences.clone();
-        let selected_profile = self.selected_map_profile.clone();
+        let pair = (
+            self.selected_terrain_grids.clone(),
+            self.selected_terrain_mesh.clone(),
+        );
         self.map_load_job = Some(crate::worker::spawn(ctx.clone(), move || {
             MapLoadResult::Startup(
-                load_initial_map(&context, &data, &preferences, &selected_profile).map(Box::new),
+                load_initial_map(&context, &data, &preferences, pair).map(Box::new),
             )
         }));
     }
     pub(crate) fn save_preferences(&self) {
-        let mut known = serde_json::json!({"text_size":self.text_size,"theme":self.theme_name.key(),"theme_dark":self.theme_dark,"marker_scale":self.marker_scale,"wrap_list_entries":self.wrap_list_entries,"list_entry_scale":self.list_entry_scale,"show_temperature":self.show_temperature,"display":self.display,"unfinished":self.unfinished,"selected_map_profile":self.selected_map_profile});
+        let mut known = serde_json::json!({"text_size":self.text_size,"theme":self.theme_name.key(),"theme_dark":self.theme_dark,"marker_scale":self.marker_scale,"wrap_list_entries":self.wrap_list_entries,"list_entry_scale":self.list_entry_scale,"show_temperature":self.show_temperature,"display":self.display,"unfinished":self.unfinished,"selected_terrain_grids":self.selected_terrain_grids,"selected_terrain_mesh":self.selected_terrain_mesh});
         // Only write the atlas-owned toggles when an atlas actually
         // loaded. Writing defaults for a failed load used to reset a
         // stored false to true; leaving the keys out of `known` keeps
@@ -869,17 +1055,20 @@ impl DistributionApp {
         };
         match result {
             Ok(MapLoadResult::Startup(Ok(loaded))) => {
+                let root = loaded.atlas.map_data_root.clone();
+                self.selected_terrain_grids = loaded.pair.0.clone();
+                self.selected_terrain_mesh = loaded.pair.1.clone();
                 self.atlas = Some(loaded.atlas);
-                self.selected_map_profile = loaded.selected_profile;
-                let root = map_imports::root_for(&storage::data_dir(), &self.selected_map_profile);
                 self.map3d.set_root(root);
                 if let Some(error) = loaded.error {
                     self.map_error = Some(error);
                 }
-                crate::runtime_log::event(
-                    "map.load.complete",
-                    || serde_json::json!({"profile": self.selected_map_profile}),
-                );
+                crate::runtime_log::event("map.load.complete", || {
+                    serde_json::json!({
+                        "grids": self.selected_terrain_grids,
+                        "mesh": self.selected_terrain_mesh,
+                    })
+                });
             }
             Ok(MapLoadResult::Startup(Err(error))) => {
                 crate::runtime_log::event(
@@ -896,31 +1085,33 @@ impl DistributionApp {
             }
             Ok(MapLoadResult::Profile {
                 generation,
-                id,
+                pair,
                 result,
             }) if generation == self.map_load_generation => {
-                self.pending_map_profile = None;
+                self.pending_terrain_pair = None;
                 match result {
                     Ok(prepared) => {
                         let root = prepared.root().to_path_buf();
                         if let Some(atlas) = &mut self.atlas {
                             atlas.install_map_profile(ctx, *prepared);
+                            atlas.selected_terrain_grids = pair.0.clone();
+                            atlas.selected_terrain_mesh = pair.1.clone();
                             self.map3d.set_root(root);
-                            self.selected_map_profile = id;
+                            self.selected_terrain_grids = pair.0.clone();
+                            self.selected_terrain_mesh = pair.1.clone();
                             self.map_error = None;
                             crate::runtime_log::event(
                                 "map.profile.loaded",
-                                || serde_json::json!({"id": self.selected_map_profile}),
+                                || serde_json::json!({"grids": pair.0, "mesh": pair.1}),
                             );
                         } else {
-                            self.map_error =
-                                Some("Map profile finished loading without an active map.".into());
+                            self.map_error = Some("No Active Map".into());
                         }
                     }
                     Err(error) => {
                         crate::runtime_log::event(
                             "map.profile.select_failed",
-                            || serde_json::json!({"id": id, "error": error}),
+                            || serde_json::json!({"grids": pair.0, "mesh": pair.1, "error": error}),
                         );
                         self.map_error = Some(error);
                     }
@@ -928,7 +1119,7 @@ impl DistributionApp {
             }
             Ok(MapLoadResult::Profile { .. }) => {}
             Err(error) => {
-                self.pending_map_profile = None;
+                self.pending_terrain_pair = None;
                 self.map_error = Some(error.into());
             }
         }
@@ -1091,7 +1282,7 @@ impl DistributionApp {
             map,
             &mut self.map_load_generation,
             &mut self.map_load_job,
-            &mut self.pending_map_profile,
+            &mut self.pending_terrain_pair,
         );
         self.game_icons.invalidate();
         self.map_choices = None;
@@ -1133,20 +1324,46 @@ impl DistributionApp {
             }
         }
     }
-    pub(crate) fn select_profile(&mut self, ctx: &egui::Context, id: &str) {
+    pub(crate) fn select_terrain_pair(&mut self, ctx: &egui::Context, pair: TerrainPair) {
         if self.map_load_job.is_some() {
             return;
         }
         let core = storage::data_dir();
-        let root = map_imports::root_for(&core, id);
+        let (grids, meshes) = terrain_choices(&core);
+        let pair = validate_terrain_pair(
+            pair,
+            &grids,
+            &meshes,
+            game_profile::capabilities().scanner_terrain,
+        );
+        let root =
+            match crate::map_artifacts::compose_view(&core, pair.0.as_deref(), pair.1.as_deref()) {
+                Ok(root) => root,
+                Err(error) => {
+                    self.map_error = Some(error);
+                    return;
+                }
+            };
         let Some(atlas) = &mut self.atlas else {
             return;
         };
-        if atlas.activate_cached_map_profile(ctx, &root) {
+        if atlas.map_data_root == root
+            && atlas.selected_terrain_grids == pair.0
+            && atlas.selected_terrain_mesh == pair.1
+        {
+            // Same pair re-selected after a reimport: reload in place.
+            atlas.clear_profile_cache();
+        } else if atlas.activate_cached_map_profile(ctx, &root) {
+            atlas.selected_terrain_grids = pair.0.clone();
+            atlas.selected_terrain_mesh = pair.1.clone();
             self.map3d.set_root(root);
-            self.selected_map_profile = id.to_owned();
+            self.selected_terrain_grids = pair.0.clone();
+            self.selected_terrain_mesh = pair.1.clone();
             self.map_error = None;
-            crate::runtime_log::event("map.profile.cache_hit", || serde_json::json!({"id": id}));
+            crate::runtime_log::event(
+                "map.profile.cache_hit",
+                || serde_json::json!({"grids": pair.0, "mesh": pair.1}),
+            );
             return;
         }
         let core_meta = atlas.meta.clone();
@@ -1155,16 +1372,19 @@ impl DistributionApp {
         let slots = atlas.slots.clone();
         let generation = self.map_load_generation.wrapping_add(1);
         self.map_load_generation = generation;
-        self.pending_map_profile = Some(id.to_owned());
-        let id = id.to_owned();
-        crate::runtime_log::event(
-            "map.profile.select",
-            || serde_json::json!({"id": id, "root": root.display().to_string(), "loading": true}),
-        );
+        self.pending_terrain_pair = Some(pair.clone());
+        crate::runtime_log::event("map.profile.select", || {
+            serde_json::json!({
+                "grids": pair.0,
+                "mesh": pair.1,
+                "root": root.display().to_string(),
+                "loading": true,
+            })
+        });
         self.map_load_job = Some(crate::worker::spawn(ctx.clone(), move || {
             MapLoadResult::Profile {
                 generation,
-                id,
+                pair,
                 result: crate::map_profile_view::prepare_map_profile(
                     root, core_meta, batches, objects, slots,
                 )
@@ -1172,86 +1392,132 @@ impl DistributionApp {
             }
         }));
     }
+    /// An artifact changed. `id` may be an artifact id, a
+    /// `kind:id` key, or "all"; reselection is validated either way.
     pub(crate) fn profile_changed(&mut self, ctx: &egui::Context, id: &str) {
         self.map_load_generation = self.map_load_generation.wrapping_add(1);
         self.map_load_job = None;
-        self.pending_map_profile = None;
+        self.pending_terrain_pair = None;
         self.map_choices = None;
         self.data_manager.invalidate();
         if let Some(atlas) = &mut self.atlas {
             atlas.clear_profile_cache();
         }
         let core = storage::data_dir();
-        let available = map_imports::available(&core);
-        let still_available = available
-            .iter()
-            .any(|status| status.id == self.selected_map_profile);
-        if !still_available || self.selected_map_profile == "legacy" {
-            let selected = map_imports::default_selected(&available, None);
-            if selected != self.selected_map_profile {
-                self.select_profile(ctx, &selected);
-            }
-        } else if id == "all" || id == self.selected_map_profile {
-            let selected = self.selected_map_profile.clone();
-            self.select_profile(ctx, &selected);
-            // A reimport can replace files while keeping the same directory name.
+        let (grids, meshes) = terrain_choices(&core);
+        let current = (
+            self.selected_terrain_grids.clone(),
+            self.selected_terrain_mesh.clone(),
+        );
+        let validated = validate_terrain_pair(
+            current.clone(),
+            &grids,
+            &meshes,
+            game_profile::capabilities().scanner_terrain,
+        );
+        let changed_id = id.rsplit(':').next().unwrap_or(id);
+        let affects_selection = id == "all"
+            || current.0.as_deref() == Some(changed_id)
+            || current.1.as_deref() == Some(changed_id)
+            || validated != current;
+        if validated != current {
+            let pair = if validated.0.is_none()
+                && validated.1.is_none()
+                && (current.0.is_some() || current.1.is_some())
+            {
+                default_terrain_pair(
+                    &grids,
+                    &meshes,
+                    game_profile::capabilities().scanner_terrain,
+                )
+            } else {
+                validated
+            };
+            self.select_terrain_pair(ctx, pair);
+            self.map3d.reload();
+        } else if affects_selection {
+            self.select_terrain_pair(ctx, current);
+            // A reimport can replace files under the same artifact id.
             self.map3d.reload();
         }
     }
-    /// Map-import selector for the shared map toolbar row; returns the
-    /// chosen profile id for the caller to apply after the panel.
-    pub(crate) fn profile_toolbar_contents(&mut self, ui: &mut egui::Ui) -> String {
-        // Scanning profile.json files every frame is wasteful; the list only
-        // changes when imports complete (changed_data/profile_changed clear it).
+    /// Terrain Grids + Terrain Mesh selectors for the shared map
+    /// toolbar row; returns the chosen pair to apply after the panel.
+    pub(crate) fn profile_toolbar_contents(&mut self, ui: &mut egui::Ui) -> TerrainPair {
         if self.map_choices.is_none() {
-            self.map_choices = Some(
-                map_imports::available(&storage::data_dir())
-                    .into_iter()
-                    // The legacy core map is an internal fallback,
-                    // not a selectable map import.
-                    .filter(|s| s.id != "legacy")
-                    .collect(),
-            );
+            self.map_choices = Some(terrain_choices(&storage::data_dir()));
         }
-        let choices = self.map_choices.clone().unwrap_or_default();
-        let mut selected = self
-            .pending_map_profile
-            .clone()
-            .unwrap_or_else(|| self.selected_map_profile.clone());
-        {
-            if self.pending_map_profile.is_some() {
-                ui.spinner();
-                ui.weak("Loading…");
-            }
-            if !choices.iter().any(|s| s.id == selected) {
-                selected = map_imports::default_selected(&choices, None);
-            }
-            let label = choices
-                .iter()
-                .find(|s| s.id == selected)
-                .map(|s| identifiers::id_label(&s.label, &s.id))
-                .unwrap_or_else(|| "No Map Imports".into());
-            egui::ComboBox::from_id_salt("selected_map_profile")
-                .selected_text(label)
-                .show_ui(ui, |ui| {
-                    for status in choices {
-                        let display = identifiers::id_label(&status.label, &status.id);
-                        ui.selectable_value(&mut selected, status.id, display);
+        let (grid_choices, mesh_choices) = self.map_choices.clone().unwrap_or_default();
+        let mut pair = self.pending_terrain_pair.clone().unwrap_or_else(|| {
+            (
+                self.selected_terrain_grids.clone(),
+                self.selected_terrain_mesh.clone(),
+            )
+        });
+        if self.pending_terrain_pair.is_some() {
+            ui.spinner();
+            ui.weak("Loading…");
+        }
+        let grid_source = pair
+            .0
+            .as_deref()
+            .and_then(artifact_source)
+            .map(str::to_owned);
+        let mesh_source = pair
+            .1
+            .as_deref()
+            .and_then(artifact_source)
+            .map(str::to_owned);
+        ui.label("Terrain Grids");
+        egui::ComboBox::from_id_salt("selected_terrain_grids")
+            .selected_text(
+                pair.0
+                    .as_deref()
+                    .map(terrain_grids_label)
+                    .unwrap_or_else(|| "None".into()),
+            )
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut pair.0, None, "None");
+                for id in &grid_choices {
+                    if mesh_source
+                        .as_deref()
+                        .is_none_or(|source| artifact_source(id) == Some(source))
+                    {
+                        ui.selectable_value(&mut pair.0, Some(id.clone()), terrain_grids_label(id));
                     }
-                });
-            if let Some(error) = &self.map_error {
-                crate::ui_polish::error_label(ui, error);
-            }
-            if ui.button("Manage Map Imports").clicked() {
-                self.screen = AppScreen::ImportData;
-            }
+                }
+            });
+        ui.label("Terrain Mesh");
+        egui::ComboBox::from_id_salt("selected_terrain_mesh")
+            .selected_text(
+                pair.1
+                    .as_deref()
+                    .map(terrain_mesh_label)
+                    .unwrap_or_else(|| "None".into()),
+            )
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut pair.1, None, "None");
+                for id in &mesh_choices {
+                    if grid_source
+                        .as_deref()
+                        .is_none_or(|source| artifact_source(id) == Some(source))
+                    {
+                        ui.selectable_value(&mut pair.1, Some(id.clone()), terrain_mesh_label(id));
+                    }
+                }
+            });
+        if let Some(error) = &self.map_error {
+            crate::ui_polish::error_label(ui, error);
         }
-        selected
+        if ui.button("Manage Map Imports").clicked() {
+            self.screen = AppScreen::ImportData;
+        }
+        pair
     }
     fn map_toolbar_left(
         &mut self,
         ui: &mut egui::Ui,
-        selected: &mut Option<String>,
+        selected: &mut Option<TerrainPair>,
         manage_save: &mut bool,
     ) {
         ui.horizontal_wrapped(|ui| {
@@ -1326,9 +1592,14 @@ impl DistributionApp {
             self.screen = AppScreen::Saves;
         }
         if let Some(selected) = selected
-            && selected != self.selected_map_profile
+            && selected
+                != (
+                    self.selected_terrain_grids.clone(),
+                    self.selected_terrain_mesh.clone(),
+                )
+            && self.pending_terrain_pair.as_ref() != Some(&selected)
         {
-            self.select_profile(ctx, &selected);
+            self.select_terrain_pair(ctx, selected);
         }
     }
     pub(crate) fn imports_running(&self) -> bool {
@@ -1808,12 +2079,19 @@ impl DistributionApp {
                             }
                             if self.web_map.is_none() {
                                 if ui.button("Start Web Map").clicked() {
-                                    match crate::web_map::Server::start(
-                                        self.atlas
-                                            .as_ref()
-                                            .map(|atlas| atlas.map_data_root.clone())
-                                            .unwrap_or_else(storage::data_dir),
-                                    ) {
+                                    // Grids only: compose a view with
+                                    // no mesh, textures or Mesh Depth.
+                                    let web_root = match &self.selected_terrain_grids {
+                                        Some(grids) => crate::map_artifacts::compose_view(
+                                            &storage::data_dir(),
+                                            Some(grids),
+                                            None,
+                                        ),
+                                        None => Err("No Terrain Grids".into()),
+                                    };
+                                    match web_root
+                                        .and_then(crate::web_map::Server::start)
+                                    {
                                         Ok(server) => {
                                             self.debug_status =
                                                 format!("Web map running at {}", server.url());
@@ -1848,7 +2126,7 @@ impl DistributionApp {
                         }
                         if ui.button("Copy Debug Summary").clicked() {
                             ui.ctx().copy_text(format!(
-                                "Atlas {}\nGame: {}\nResource Monitor: {}\nSmaller Export Sections: {}\nEncyclopedia Curve Previews: {}\nEnable Show Only Unused: {}\nPrefer IDs: {}\nRuntime Log: {} ({})\nExport Progress View: {}\nMap Render Debug: {}\nApp folder: {}\nMap import: {}",
+                                "Atlas {}\nGame: {}\nResource Monitor: {}\nSmaller Export Sections: {}\nEncyclopedia Curve Previews: {}\nEnable Show Only Unused: {}\nPrefer IDs: {}\nRuntime Log: {} ({})\nExport Progress View: {}\nMap Render Debug: {}\nApp folder: {}\nTerrain Grids: {}\nTerrain Mesh: {}",
                                 env!("CARGO_PKG_VERSION"),
                                 game_profile::active().label(),
                                 self.debug.resource_monitor,
@@ -1861,7 +2139,8 @@ impl DistributionApp {
                                 self.debug.export_view.label(),
                                 self.debug.map_render.label(),
                                 setup::app_dir().display(),
-                                self.selected_map_profile,
+                                self.selected_terrain_grids.as_deref().unwrap_or("None"),
+                                self.selected_terrain_mesh.as_deref().unwrap_or("None"),
                             ));
                             self.debug_status = "Debug summary copied.".into();
                         }
@@ -2430,11 +2709,17 @@ impl eframe::App for DistributionApp {
                     atlas.object_textures = false;
                 }
                 if failed("map-textures")
-                    || (self.selected_map_profile != "legacy"
-                        && crate::import_failures::failed_for_data(
+                    || crate::import_failures::failed_for_data(
+                        &data,
+                        &crate::map_artifacts::ArtifactRef::palette().failure_key(),
+                    )
+                    || self.selected_terrain_mesh.as_ref().is_some_and(|mesh| {
+                        crate::import_failures::failed_for_data(
                             &data,
-                            &format!("map:{}:textures", self.selected_map_profile),
-                        ))
+                            &crate::map_artifacts::ArtifactRef::mapping(mesh).failure_key(),
+                        )
+                    })
+                    || !atlas.terrain_textures_available
                 {
                     atlas.terrain_colours = false;
                 }
@@ -2533,7 +2818,8 @@ impl eframe::App for DistributionApp {
             }
 
             AppScreen::Map => {
-                if self.selected_map_profile == "legacy"
+                if self.selected_terrain_grids.is_none()
+                    && self.selected_terrain_mesh.is_none()
                     && let Some(import) = failed_section_gate(ctx, "map", "Map")
                 {
                     if import {
@@ -3035,6 +3321,113 @@ mod game_parity_tests {
         );
     }
     #[test]
+    fn terrain_pair_migration_and_same_source_pairing() {
+        let grids = vec!["full-1m".to_owned(), "mini2-1m".to_owned()];
+        let meshes = vec![
+            "full-1m".to_owned(),
+            "full-half".to_owned(),
+            "mini2-1m".to_owned(),
+        ];
+        // Legacy profile migrates to both sides; sub-metre mesh
+        // pairs with the 1 m grid.
+        assert_eq!(
+            preference_terrain_pair(
+                &serde_json::json!({"selected_map_profile": "full-half"}),
+                &grids,
+                &meshes,
+                true,
+            ),
+            (Some("full-1m".into()), Some("full-half".into()))
+        );
+        // Grids-only and mesh-only are valid.
+        assert_eq!(
+            preference_terrain_pair(
+                &serde_json::json!({
+                    "selected_terrain_grids": "mini2-1m",
+                    "selected_terrain_mesh": null
+                }),
+                &grids,
+                &meshes,
+                true,
+            ),
+            (Some("mini2-1m".into()), None)
+        );
+        assert_eq!(
+            preference_terrain_pair(
+                &serde_json::json!({
+                    "selected_terrain_grids": null,
+                    "selected_terrain_mesh": "full-half"
+                }),
+                &grids,
+                &meshes,
+                true,
+            ),
+            (None, Some("full-half".into()))
+        );
+        // Explicit neither stays neither.
+        assert_eq!(
+            preference_terrain_pair(
+                &serde_json::json!({
+                    "selected_terrain_grids": null,
+                    "selected_terrain_mesh": null
+                }),
+                &grids,
+                &meshes,
+                true,
+            ),
+            (None, None)
+        );
+        // Same-source pairing: mismatched mesh drops, grids stay.
+        assert_eq!(
+            validate_terrain_pair(
+                (Some("full-1m".into()), Some("mini2-1m".into())),
+                &grids,
+                &meshes,
+                true,
+            ),
+            (Some("full-1m".into()), None)
+        );
+        // Below Zero never selects Mini2 Scanner artifacts.
+        assert_eq!(
+            validate_terrain_pair(
+                (Some("mini2-1m".into()), Some("mini2-1m".into())),
+                &grids,
+                &meshes,
+                false,
+            ),
+            (None, None)
+        );
+        // Deleted stored artifacts fall back to the default pair.
+        assert_eq!(
+            preference_terrain_pair(
+                &serde_json::json!({
+                    "selected_terrain_grids": "full-4m",
+                    "selected_terrain_mesh": "full-4m"
+                }),
+                &grids,
+                &meshes,
+                true,
+            ),
+            (Some("full-1m".into()), Some("full-1m".into()))
+        );
+        assert_eq!(
+            normalise_terrain_label("Full Mesh – 1 m / Mini2 – 2 m / Mini2 Scanner"),
+            "Full Terrain – 1 m / Mini2 Scanner – 2 m / Mini2 Scanner"
+        );
+        // Saving drops the legacy key.
+        let merged = merged_preferences(
+            &serde_json::json!({"selected_map_profile": "full-1m"}),
+            serde_json::json!({
+                "selected_terrain_grids": "full-1m",
+                "selected_terrain_mesh": null
+            }),
+        )
+        .unwrap();
+        assert!(merged.get("selected_map_profile").is_none());
+        assert_eq!(merged["selected_terrain_grids"], "full-1m");
+        assert!(merged["selected_terrain_mesh"].is_null());
+    }
+    #[test]
     fn trim_map_edge_preference_defaults_and_preserves_explicit_choices() {
         // Older preferences without the key, and malformed hand
         // edits, use Trim off. A retired smooth_edges key is ignored.
@@ -3138,7 +3531,7 @@ mod map_load_invalidation_tests {
         let (_sender, receiver) = std::sync::mpsc::channel();
         let mut job = Some(receiver);
         let mut generation = 7;
-        let mut pending_profile = Some("custom".to_owned());
+        let mut pending_profile = Some((Some("custom".to_owned()), None));
 
         assert!(invalidate_map_load_for_data_change(
             false,
@@ -3148,7 +3541,10 @@ mod map_load_invalidation_tests {
         ));
         assert_eq!(generation, 7);
         assert!(job.is_some());
-        assert_eq!(pending_profile.as_deref(), Some("custom"));
+        assert_eq!(
+            pending_profile.as_ref().and_then(|pair| pair.0.as_deref()),
+            Some("custom")
+        );
 
         assert!(invalidate_map_load_for_data_change(
             true,

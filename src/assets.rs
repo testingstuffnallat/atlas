@@ -6,12 +6,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+/// World/catalogue files every install needs. Terrain grids, mesh
+/// and textures are separate artifacts and never block world load.
 pub const REQUIRED_FILES: &[&str] = &[
     "metadata.json",
     "catalog.json",
     "objects.bin",
     "slots.bin",
-    "biomes.bin",
     "cave-batches.json",
     "lifepod-start-mask.bin",
     "tech-info.json",
@@ -23,6 +24,11 @@ pub const REQUIRED_FILES: &[&str] = &[
     "mvb-placement-mask.bin",
     "entity-identifiers.json",
     "object-capabilities.json",
+];
+/// Legacy core terrain-grid rasters. Loaded only as a complete set
+/// for compatibility; the active grids come from the composed view.
+pub const GRID_FILES: &[&str] = &[
+    "biomes.bin",
     "depth-islands.bin",
     "depth-surface.bin",
     "depth-jellyshroom.bin",
@@ -107,6 +113,11 @@ pub fn bytes(name: &str) -> &'static [u8] {
 pub fn optional_bytes(name: &str) -> Option<&'static [u8]> {
     store().get()?.files.get(name).map(|b| b.as_ref())
 }
+/// Whether a complete legacy core grid set is loaded. Active grids
+/// normally come from the composed view instead.
+pub fn has_grids() -> bool {
+    GRID_FILES.iter().all(|name| optional_bytes(name).is_some())
+}
 pub fn text(name: &str) -> &'static str {
     std::str::from_utf8(bytes(name)).expect("Validated UTF-8 game-data JSON")
 }
@@ -178,6 +189,26 @@ fn read_directory(directory: &Path) -> Result<Store, String> {
         if name == "catalog.json" {
             catalog_path = Some(path);
         } else {
+            paths.push((name.to_string(), path, metadata.len()));
+        }
+    }
+    // A complete legacy core grid set may ride along; a partial set
+    // is ignored rather than blocking the world load.
+    if GRID_FILES.iter().all(|name| {
+        std::fs::symlink_metadata(directory.join(name))
+            .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
+    }) {
+        for &name in GRID_FILES {
+            let path = directory.join(name);
+            let metadata = std::fs::symlink_metadata(&path)
+                .map_err(|e| format!("Missing or unreadable imported file {name}: {e}"))?;
+            if metadata.len() > MAX_FILE_BYTES {
+                return Err(format!("Imported file {name} exceeds the supported size"));
+            }
+            total += metadata.len();
+            if total > MAX_CACHE_BYTES {
+                return Err("Imported data exceeds the supported cache size".into());
+            }
             paths.push((name.to_string(), path, metadata.len()));
         }
     }
@@ -405,14 +436,30 @@ fn validate_files_with_catalog(
         meta.small_cave_names.len() <= 15 && meta.small_cave_names.iter().all(|n| !n.is_empty()),
         "Invalid imported cave group names",
     )?;
+    // Terrain grids are optional at world load. A partial grid set
+    // in the file map is an error here; read_directory strips a
+    // partial on-disk set before validation.
+    let grid_count = GRID_FILES
+        .iter()
+        .filter(|name| files.contains_key(**name))
+        .count();
+    fail(
+        grid_count == 0 || grid_count == GRID_FILES.len(),
+        "Incomplete Terrain Grids",
+    )?;
+    let grids_present = grid_count == GRID_FILES.len();
     let pixels = meta
         .width
         .checked_mul(meta.height)
         .ok_or("Terrain dimensions overflow")?;
     fail(
-        [1024, 2048, 4096].contains(&meta.width)
-            && meta.height == meta.width
-            && meta.world_size == 4096.0,
+        meta.world_size == 4096.0
+            && if grids_present {
+                [1024, 2048, 4096].contains(&meta.width) && meta.height == meta.width
+            } else {
+                (meta.width == 0 && meta.height == 0)
+                    || [1024, 2048, 4096].contains(&meta.width) && meta.height == meta.width
+            },
         "Unsupported imported map dimensions; import a supported game version",
     )?;
     coordinates(meta.origin, "metadata origin")?;
@@ -432,13 +479,15 @@ fn validate_files_with_catalog(
         ids.len() == meta.types.len() && !ids.contains(""),
         "Duplicate or empty prefab identifiers in metadata",
     )?;
-    length(files, "biomes.bin", pixels)?;
-    fail(
-        files["biomes.bin"]
-            .iter()
-            .all(|i| (*i as usize) < meta.biomes.len()),
-        "Invalid biome index",
-    )?;
+    if grids_present {
+        length(files, "biomes.bin", pixels)?;
+        fail(
+            files["biomes.bin"]
+                .iter()
+                .all(|i| (*i as usize) < meta.biomes.len()),
+            "Invalid biome index",
+        )?;
+    }
     fail(
         catalog.len() == ids.len() && ids.iter().all(|id| catalog.contains_key(*id)),
         "Catalogue does not match imported object identifiers",
@@ -524,67 +573,69 @@ fn validate_files_with_catalog(
     }
     let batches: Vec<CaveBatch> = json(files, "cave-batches.json")?;
     fail(!batches.is_empty(), "Missing cave batch classifications")?;
-    for name in [
-        "depth-islands.bin",
-        "depth-surface.bin",
-        "depth-jellyshroom.bin",
-        "depth-lost-river.bin",
-        "depth-ilz.bin",
-        "depth-lava-lakes.bin",
-        "small-cave-surface-ceilings.bin",
-    ] {
-        length(files, name, pixels * 4)?;
-        fail(
-            floats(&files[name], name)?.all(|h| !h.is_infinite()),
-            format!("Infinite height in {name}"),
-        )?;
-    }
-    let offsets_data = &files["cave-interval-offsets.bin"];
-    length(files, "cave-interval-offsets.bin", (pixels + 1) * 4)?;
-    let offsets: Vec<_> = offsets_data
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| u32::from_le_bytes(*b) as usize)
-        .collect();
-    let pairs_data = &files["cave-intervals.bin"];
-    fail(
-        pairs_data.len().is_multiple_of(8),
-        "Truncated cave interval pair",
-    )?;
-    let pairs_count = pairs_data.len() / 8;
-    fail(
-        offsets[0] == 0
-            && *offsets.last().unwrap() == pairs_count
-            && offsets.windows(2).all(|p| p[0] <= p[1]),
-        "Invalid cave interval offsets",
-    )?;
-    for pair in pairs_data.as_chunks::<8>().0 {
-        let floor = f32::from_le_bytes(pair[..4].try_into().unwrap());
-        let ceiling = f32::from_le_bytes(pair[4..].try_into().unwrap());
-        fail(
-            floor.is_finite() && ceiling.is_finite() && ceiling > floor,
-            "Invalid cave floor/ceiling interval",
-        )?;
-    }
-    length(files, "small-cave-groups.bin", pairs_count)?;
-    length(files, "small-cave-surface-groups.bin", pixels)?;
-    for name in ["small-cave-groups.bin", "small-cave-surface-groups.bin"] {
-        fail(
-            files[name].iter().all(|g| *g <= 15),
-            "Invalid small cave group",
-        )?;
-    }
-    let surface = &files["depth-surface.bin"];
-    let ceilings = &files["small-cave-surface-ceilings.bin"];
-    for (i, group) in files["small-cave-surface-groups.bin"].iter().enumerate() {
-        if *group > 0 {
-            let floor = f32::from_le_bytes(surface[i * 4..i * 4 + 4].try_into().unwrap());
-            let ceiling = f32::from_le_bytes(ceilings[i * 4..i * 4 + 4].try_into().unwrap());
+    if grids_present {
+        for name in [
+            "depth-islands.bin",
+            "depth-surface.bin",
+            "depth-jellyshroom.bin",
+            "depth-lost-river.bin",
+            "depth-ilz.bin",
+            "depth-lava-lakes.bin",
+            "small-cave-surface-ceilings.bin",
+        ] {
+            length(files, name, pixels * 4)?;
             fail(
-                floor.is_finite() && ceiling.is_finite() && ceiling >= floor,
-                "Invalid open-floor cave heights",
+                floats(&files[name], name)?.all(|h| !h.is_infinite()),
+                format!("Infinite height in {name}"),
             )?;
+        }
+        let offsets_data = &files["cave-interval-offsets.bin"];
+        length(files, "cave-interval-offsets.bin", (pixels + 1) * 4)?;
+        let offsets: Vec<_> = offsets_data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| u32::from_le_bytes(*b) as usize)
+            .collect();
+        let pairs_data = &files["cave-intervals.bin"];
+        fail(
+            pairs_data.len().is_multiple_of(8),
+            "Truncated cave interval pair",
+        )?;
+        let pairs_count = pairs_data.len() / 8;
+        fail(
+            offsets[0] == 0
+                && *offsets.last().unwrap() == pairs_count
+                && offsets.windows(2).all(|p| p[0] <= p[1]),
+            "Invalid cave interval offsets",
+        )?;
+        for pair in pairs_data.as_chunks::<8>().0 {
+            let floor = f32::from_le_bytes(pair[..4].try_into().unwrap());
+            let ceiling = f32::from_le_bytes(pair[4..].try_into().unwrap());
+            fail(
+                floor.is_finite() && ceiling.is_finite() && ceiling > floor,
+                "Invalid cave floor/ceiling interval",
+            )?;
+        }
+        length(files, "small-cave-groups.bin", pairs_count)?;
+        length(files, "small-cave-surface-groups.bin", pixels)?;
+        for name in ["small-cave-groups.bin", "small-cave-surface-groups.bin"] {
+            fail(
+                files[name].iter().all(|g| *g <= 15),
+                "Invalid small cave group",
+            )?;
+        }
+        let surface = &files["depth-surface.bin"];
+        let ceilings = &files["small-cave-surface-ceilings.bin"];
+        for (i, group) in files["small-cave-surface-groups.bin"].iter().enumerate() {
+            if *group > 0 {
+                let floor = f32::from_le_bytes(surface[i * 4..i * 4 + 4].try_into().unwrap());
+                let ceiling = f32::from_le_bytes(ceilings[i * 4..i * 4 + 4].try_into().unwrap());
+                fail(
+                    floor.is_finite() && ceiling.is_finite() && ceiling >= floor,
+                    "Invalid open-floor cave heights",
+                )?;
+            }
         }
     }
     if files.contains_key("lifepod-start-mask.bin") {
@@ -866,6 +917,45 @@ mod tests {
                 .into_boxed_slice(),
         );
         files
+    }
+    #[test]
+    fn world_loads_without_terrain_grids() {
+        let mut files = fixture();
+        for name in GRID_FILES {
+            files.remove(*name);
+        }
+        validate_files(&files).unwrap();
+        // Zero grid dimensions are valid with no grids.
+        let mut meta: Value = serde_json::from_slice(&files["metadata.json"]).unwrap();
+        meta["width"] = 0.into();
+        meta["height"] = 0.into();
+        files.insert(
+            "metadata.json".into(),
+            serde_json::to_vec(&meta).unwrap().into_boxed_slice(),
+        );
+        validate_files(&files).unwrap();
+        // A partial grid set in the file map is rejected; the
+        // on-disk loader strips partial sets instead.
+        files.insert("biomes.bin".into(), vec![0; PIXELS].into_boxed_slice());
+        assert!(
+            validate_files(&files)
+                .unwrap_err()
+                .contains("Incomplete Terrain Grids")
+        );
+        // On disk, no grids and partial grids both validate.
+        let root =
+            std::env::temp_dir().join(format!("atlas-assets-no-grids-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for (name, data) in fixture() {
+            if !GRID_FILES.contains(&name.as_str()) {
+                std::fs::write(root.join(name), data).unwrap();
+            }
+        }
+        assert!(validate_directory(&root).is_ok());
+        std::fs::write(root.join("biomes.bin"), vec![0; PIXELS]).unwrap();
+        assert!(validate_directory(&root).is_ok());
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn below_zero_cache_does_not_require_original_game_overlay_files() {

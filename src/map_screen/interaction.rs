@@ -43,6 +43,18 @@ impl Atlas {
         view: Option<(&mut map3d::Viewer, &eframe::Frame)>,
         mut terrain_view: Option<(&mut map3d::Viewer, &eframe::Frame)>,
     ) -> bool {
+        if !self.grids_available {
+            self.layer = MapLayer::Surface;
+            self.biome_step = MapLayer::Surface;
+            self.small_caves = false;
+            self.selected_biome = None;
+            self.hover_biome = None;
+            self.highlight = None;
+            self.hover_highlight = None;
+        }
+        if !self.terrain_textures_available {
+            self.terrain_colours = false;
+        }
         self.refresh_biome_mesh(ctx);
         if self.object_renders_enabled
             && self.aurora_visible
@@ -307,20 +319,32 @@ impl Atlas {
                                 // in saved view state.
                                 let height_slice =
                                     self.small_caves && self.cave_step >= names.len();
+                                if !self.grids_available {
+                                    ui.weak("No Terrain Grids");
+                                }
                                 // Whole buttons stack onto the next
                                 // row as the panel narrows; labels
                                 // never wrap inside a button.
                                 crate::ui_polish::button_group(ui, |ui| {
                                     if ui
-                                        .selectable_label(!self.small_caves, "Biomes")
+                                        .add_enabled(
+                                            self.grids_available,
+                                            egui::Button::selectable(
+                                                !self.small_caves,
+                                                "Biomes",
+                                            ),
+                                        )
                                         .clicked()
                                     {
                                         self.small_caves = false;
                                     }
                                     if ui
-                                        .selectable_label(
-                                            self.small_caves && !height_slice,
-                                            "Small Caves",
+                                        .add_enabled(
+                                            self.grids_available,
+                                            egui::Button::selectable(
+                                                self.small_caves && !height_slice,
+                                                "Small Caves",
+                                            ),
                                         )
                                         .clicked()
                                     {
@@ -330,7 +354,13 @@ impl Atlas {
                                         }
                                     }
                                     if ui
-                                        .selectable_label(height_slice, "Height Slice")
+                                        .add_enabled(
+                                            self.grids_available,
+                                            egui::Button::selectable(
+                                                height_slice,
+                                                "Height Slice",
+                                            ),
+                                        )
                                         .clicked()
                                     {
                                         self.small_caves = true;
@@ -444,11 +474,11 @@ impl Atlas {
                                     self.reset_map_selection();
                                 }
                                 crate::ui_polish::collapsing_header(ui, "Options").show(ui, |ui| {
-                                    let mut toggles_changed = ui.checkbox(&mut self.biome_map, "Biome Map").changed();
-                                    toggles_changed |= ui.checkbox(&mut self.depth_view, "Depth Map").changed();
+                                    let mut toggles_changed = ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.biome_map, "Biome Map")).changed();
+                                    toggles_changed |= ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.depth_view, "Depth Map")).changed();
                                     if self.mesh_depth_enabled {
                                         self.refresh_mesh_depth();
-                                        if ui.checkbox(&mut self.mesh_depth_use, "Mesh Depth")
+                                        if ui.add_enabled(self.grids_available && self.mesh_available, egui::Checkbox::new(&mut self.mesh_depth_use, "Mesh Depth"))
                                             .hover_text_once("Shade the surface Depth Map from the imported mesh sidecar instead of the height grid. Surface only.")
                                             .changed()
                                         {
@@ -457,7 +487,7 @@ impl Atlas {
                                         ui.weak(self.mesh_depth_note());
                                     }
                                     if self.biome_mesh_enabled {
-                                        if ui.checkbox(&mut self.biome_mesh_use, "Biome Mesh")
+                                        if ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.biome_mesh_use, "Biome Mesh"))
                                             .hover_text_once("Reconstruct surface biomes as polygons from the imported grid, with no reimport. Fill, borders, highlights and picking use the polygons. Surface only for now; other layers, the web map, the 3D map and exports still use the raster.")
                                             .changed()
                                         {
@@ -465,13 +495,13 @@ impl Atlas {
                                         }
                                         ui.weak(self.biome_mesh_note());
                                     }
-                                    let available = self.map_data_root.join("terrain-colours/index.json").is_file();
+                                    let available = self.terrain_textures_available;
                                     let terrain = ui.add_enabled(available, egui::Checkbox::new(&mut self.terrain_colours, "Terrain Textures"));
                                     toggles_changed |= terrain.changed();
-                                    if available { terrain.hover_text_once("Show the game's ground textures in both maps."); } else { terrain.disabled_hover_text_once("Import Terrain textures in Import data."); }
-                                    ui.checkbox(&mut self.trim_map_edge, "Trim Map Edge")
+                                    if available { terrain.hover_text_once("Show the game's ground textures in both maps."); } else { terrain.disabled_hover_text_once("No Terrain Textures"); }
+                                    ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.trim_map_edge, "Trim Map Edge"))
                                         .hover_text_once("Cut off terrain texture and mesh outside the world, crater or void edge.");
-                                    toggles_changed |= ui.checkbox(&mut self.terrain_lod, "Terrain LOD")
+                                    toggles_changed |= ui.add_enabled(self.mesh_available, egui::Checkbox::new(&mut self.terrain_lod, "Terrain LOD"))
                                         .hover_text_once("Distance-based level of detail. Turn off to load and render every tile at the selected import’s full detail in both maps. This can use substantially more memory and take longer to load.")
                                         .changed();
                                     if toggles_changed {
@@ -496,8 +526,8 @@ impl Atlas {
                                     {
                                         self.marker_grid = 0.0;
                                     }
-                                    if self.meta.capabilities().floating_island { ui.checkbox(&mut self.render_floating_island, "Render Floating Island"); }
-                                    if ui.checkbox(&mut self.only_current_layer, "Only Display Objects in Current Layer").changed() { self.reset_map_selection(); }
+                                    if self.meta.capabilities().floating_island { ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.render_floating_island, "Render Floating Island")); }
+                                    if ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.only_current_layer, "Only Display Objects in Current Layer")).changed() { self.reset_map_selection(); }
                                 });
                                 crate::ui_polish::collapsing_header(ui, "Grids").show(ui, |ui| {
                                     ui.checkbox(&mut self.grids.grid, "Grid")
@@ -507,7 +537,7 @@ impl Atlas {
                                     ui.checkbox(&mut self.grids.coordinate, "Coordinate Grid")
                                         .hover_text_once("Fixed 500 m lines aligned to world zero, labelled with world X and Z coordinates.");
                                     ui.checkbox(&mut self.grids.chunk, "Chunk Grid")
-                                        .hover_text_once("128 m Mini2 chunks, counted from the imported world origin like their tile keys. Labels show chunk X and Z indices when zoomed in.");
+                                        .hover_text_once("128 m Mini2 Scanner chunks, counted from the imported world origin like their tile keys. Labels show chunk X and Z indices when zoomed in.");
                                     // Availability is decided upfront, as on
                                     // the web map: a grid this import cannot
                                     // draw is disabled with its note visible,
@@ -532,7 +562,7 @@ impl Atlas {
                                     .hover_text_once("Footprints of the imported detail tiles from the tile index, labelled with tile keys when zoomed in.")
                                     .disabled_hover_text_once("No imported detail tiles in this import.");
                                     if !import_tiles_available {
-                                        ui.weak("No imported detail tiles in this import.");
+                                        ui.weak("No Detail Tiles");
                                     }
                                     let cave_batches_available =
                                         !self.cave_batch_cells.is_empty();
@@ -551,8 +581,8 @@ impl Atlas {
                                     if !cave_batches_available {
                                         ui.weak("No cave-classified batches in this import.");
                                     }
-                                    let height_slice_available =
-                                        crate::grids::height_slice_available(
+                                    let height_slice_available = self.grids_available
+                                        && crate::grids::height_slice_available(
                                             &self.meta,
                                             &self.map_biomes,
                                             &self.maps[MapLayer::Surface.index()].heights,
@@ -570,7 +600,7 @@ impl Atlas {
                                     .hover_text_once("Atlas-derived 128 m cells coloured by the 100 m surface height band containing most non-void samples in each cell, labelled with that band when zoomed in.")
                                     .disabled_hover_text_once("No usable surface heights in this import.");
                                     if !height_slice_available {
-                                        ui.weak("No usable surface heights in this import.");
+                                        ui.weak("No Terrain Grids");
                                     }
                                     let scanner_circles = self.planning.scanner_coverage_circles(ctx);
                                     ui.add_enabled(
@@ -607,8 +637,8 @@ impl Atlas {
                                     if !spawn_density_available {
                                         ui.weak("No eligible spawn slots in this import.");
                                     }
-                                    let world_edge_available =
-                                        crate::grids::world_edge_available(
+                                    let world_edge_available = self.grids_available
+                                        && crate::grids::world_edge_available(
                                             &self.meta,
                                             &self.map_biomes,
                                         );
@@ -625,20 +655,26 @@ impl Atlas {
                                     .hover_text_once("Atlas-derived 128 m cells shaded by the fraction of samples with imported void or world-edge biome in each cell, labelled with that percentage when zoomed in.")
                                     .disabled_hover_text_once("No void or world-edge cells in this import.");
                                     if !world_edge_available {
-                                        ui.weak("No void or world-edge cells in this import.");
+                                        ui.weak("No Terrain Grids");
                                     }
                                 });
                                 crate::ui_polish::collapsing_header(ui, "Overlays").show(ui, |ui| {
                                     let mut biome_highlights = self.biome_highlights;
                                     if ui
-                                        .checkbox(&mut biome_highlights, "Biome Highlights")
+                                        .add_enabled(
+                                            self.grids_available,
+                                            egui::Checkbox::new(
+                                                &mut biome_highlights,
+                                                "Biome Highlights",
+                                            ),
+                                        )
                                         .hover_text_once("Highlight the biome under the pointer and the selected biome. Turning this off keeps biome information and selection.")
                                         .changed()
                                     {
                                         self.set_biome_highlights(ctx, biome_highlights);
                                     }
-                                    ui.checkbox(&mut self.biome_borders, "Biome Borders");
-                                    ui.checkbox(&mut self.crater_outline, self.meta.capabilities().world_edge_label);
+                                    ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.biome_borders, "Biome Borders"));
+                                    ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.crater_outline, self.meta.capabilities().world_edge_label));
                                     self.overlays.hazard_controls(ui);
                                     self.overlays.treader_controls(ui);
                                     if self.meta.capabilities().lifepod_start {
@@ -1050,7 +1086,15 @@ impl Atlas {
                         false,
                         None,
                         |ui| {
-                            for (i, name) in self.maps[self.layer.index()].names.iter().enumerate()
+                            if !self.grids_available {
+                                ui.weak("No Terrain Grids");
+                            }
+                            for (i, name) in self
+                                .grids_available
+                                .then(|| &self.maps[self.layer.index()].names)
+                                .into_iter()
+                                .flatten()
+                                .enumerate()
                             {
                                 ui.colored_label(
                                     color(i),
@@ -1148,15 +1192,16 @@ impl Atlas {
                 // fill, matching Biome Map there; mesh borders and
                 // highlights still draw over it.
                 let biome_mesh = self.biome_mesh_effective();
-                let mesh_image = if self.depth_view && !self.terrain_colours {
-                    self.mesh_depth_texture(ctx, !self.biome_map || biome_mesh)
-                } else {
-                    None
-                };
+                let mesh_image =
+                    if self.depth_view_effective() && !self.terrain_textures_effective() {
+                        self.mesh_depth_texture(ctx, !self.biome_map_effective() || biome_mesh)
+                    } else {
+                        None
+                    };
                 let image = if let Some(mesh_image) = mesh_image {
                     Some(mesh_image)
-                } else if self.depth_view {
-                    Some(if self.biome_map && !biome_mesh {
+                } else if self.depth_view_effective() {
+                    Some(if self.biome_map_effective() && !biome_mesh {
                         self.maps[self.layer.index()].depth_texture(ctx, &self.meta)
                     } else {
                         self.maps[self.layer.index()].neutral_depth(ctx, &self.meta)
@@ -1164,10 +1209,10 @@ impl Atlas {
                 } else if biome_mesh {
                     None
                 } else {
-                    self.biome_map
+                    self.biome_map_effective()
                         .then(|| self.maps[self.layer.index()].biome.id())
                 };
-                let textured = self.terrain_colours
+                let textured = self.terrain_textures_effective()
                     && terrain_view.as_mut().is_some_and(|(viewer, frame)| {
                         viewer.paint_top_down(ctx, frame, &painter, rect, self.center, scale, self)
                     });
@@ -1179,18 +1224,25 @@ impl Atlas {
                         Color32::WHITE,
                     );
                 }
-                let mesh_fill = biome_mesh && self.biome_map && !textured;
+                let mesh_fill = biome_mesh && self.biome_map_effective() && !textured;
                 if mesh_fill {
                     self.paint_biome_mesh(
                         &painter,
                         rect,
                         screen,
-                        if self.depth_view { 160 } else { 255 },
+                        if self.depth_view_effective() {
+                            160
+                        } else {
+                            255
+                        },
                         None,
                         None,
                     );
                 }
-                if self.trim_map_edge && (textured || image.is_some() || mesh_fill) {
+                if self.grids_available
+                    && self.trim_map_edge
+                    && (textured || image.is_some() || mesh_fill)
+                {
                     let mask = self.trim_mask_texture(ctx);
                     painter.image(
                         mask,
@@ -1199,7 +1251,20 @@ impl Atlas {
                         Color32::WHITE,
                     );
                 }
-                if self.biome_borders {
+                if !self.grids_available && !textured {
+                    painter.text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        if self.mesh_available {
+                            "No Terrain Grids"
+                        } else {
+                            "No Terrain Selected"
+                        },
+                        egui::TextStyle::Body.resolve(ui.style()),
+                        crate::ui_polish::MUTED(),
+                    );
+                }
+                if self.grids_available && self.biome_borders {
                     // Mesh borders are the same shared branch
                     // polylines the fill faces are built from, so
                     // border and fill edges coincide exactly.
@@ -1234,7 +1299,7 @@ impl Atlas {
                         }
                     }
                 }
-                if self.biome_highlights && biome_mesh {
+                if self.grids_available && self.biome_highlights && biome_mesh {
                     if let Some(region) = self.hover_biome {
                         self.paint_biome_mesh(
                             &painter,
@@ -1255,7 +1320,7 @@ impl Atlas {
                             Some(Color32::from_rgba_unmultiplied(248, 226, 160, 55)),
                         );
                     }
-                } else if self.biome_highlights {
+                } else if self.grids_available && self.biome_highlights {
                     // Rebuild raster highlight textures that mesh
                     // mode skipped, so turning Biome Mesh off
                     // restores hover and selected highlights at once.
@@ -1784,7 +1849,10 @@ impl Atlas {
                         font.clone(),
                     );
                     let mut caption_line = 1.0;
-                    if let Some(h) = map_index(&self.meta, p[0], p[1])
+                    if let Some(h) = self
+                        .grids_available
+                        .then(|| map_index(&self.meta, p[0], p[1]))
+                        .flatten()
                         .map(|i| self.maps[self.layer.index()].heights[i])
                         .filter(|h| h.is_finite())
                     {
@@ -1839,13 +1907,14 @@ impl Atlas {
                 // one row high in every toggle state.
                 let mut status_lines = Vec::new();
                 let map_debug = self.map_render_debug != debug::MapRenderDebug::Off;
-                if (!self.terrain_lod || self.terrain_colours)
+                if self.mesh_available
+                    && (!self.terrain_lod || self.terrain_textures_effective())
                     && let Some((viewer, _)) = terrain_view.as_ref()
                     && !viewer.visible_detail_status(map_debug).is_empty()
                 {
                     status_lines.push(viewer.visible_detail_status(map_debug).to_owned());
                 }
-                if self.terrain_colours
+                if self.terrain_textures_effective()
                     && let Some((viewer, _)) = terrain_view.as_ref()
                     && let Some(status) = viewer.terrain_texture_status(map_debug)
                 {

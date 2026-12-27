@@ -395,7 +395,8 @@ fn settings_debug_shows_depth_map_settings_button() {
         changed_games: Default::default(),
         data_manager: Default::default(),
         map_restart: false,
-        selected_map_profile: "legacy".into(),
+        selected_terrain_grids: None,
+        selected_terrain_mesh: None,
         map_choices: None,
         map_error: None,
         profile_error: None,
@@ -403,7 +404,7 @@ fn settings_debug_shows_depth_map_settings_button() {
         storage: Default::default(),
         game_icons: Default::default(),
         map_load_job: None,
-        pending_map_profile: None,
+        pending_terrain_pair: None,
         map_load_generation: 0,
     };
     let mut render = |events| {
@@ -715,7 +716,7 @@ fn mesh_depth_controls_are_gated_by_enable_mesh_depth() {
     let toggle = interaction.find("\"Mesh Depth\"").unwrap();
     assert!(gate < toggle, "Mesh Depth toggle must sit inside the gate");
     let setup = include_str!("setup.rs");
-    assert!(setup.contains("\"Mesh Depth Map\""));
+    assert!(setup.contains("\"Mesh Depth\""));
     assert!(setup.contains("if !self.mesh_depth_feature || !self.mesh_depth_applies()"));
     let web = include_str!("../web-map/index.html");
     assert!(!web.contains("mesh-depth"));
@@ -781,7 +782,8 @@ fn top_tabs_switch_screens_and_preserve_map_state() {
         changed_games: Default::default(),
         data_manager: Default::default(),
         map_restart: false,
-        selected_map_profile: "legacy".into(),
+        selected_terrain_grids: None,
+        selected_terrain_mesh: None,
         map_choices: None,
         map_error: None,
         profile_error: None,
@@ -789,7 +791,7 @@ fn top_tabs_switch_screens_and_preserve_map_state() {
         storage: Default::default(),
         game_icons: Default::default(),
         map_load_job: None,
-        pending_map_profile: None,
+        pending_terrain_pair: None,
         map_load_generation: 0,
     };
     apply_atlas_theme(&ctx, 22.0);
