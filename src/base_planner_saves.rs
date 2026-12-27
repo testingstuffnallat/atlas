@@ -679,6 +679,7 @@ impl Planner {
             .max()
             .unwrap_or(0)
             .saturating_add(1);
+        self.floorplan_state = Default::default();
         self.selected = None;
         self.selected_ids.clear();
         self.selected_piece = None;

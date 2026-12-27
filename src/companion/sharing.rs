@@ -203,10 +203,11 @@ impl Dashboard {
                         ],
                     );
                     let floorplan_key = format!(
-                        "{}:{}:{}",
+                        "{}:{}:{}:{}",
                         plan.name,
                         count("placements"),
-                        count("attachments")
+                        count("attachments"),
+                        floorplan_plan_key(base)
                     );
                     if self.shared_floorplan_key != floorplan_key {
                         self.shared_floorplan_key = floorplan_key;

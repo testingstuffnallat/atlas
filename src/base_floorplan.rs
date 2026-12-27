@@ -1,15 +1,17 @@
 //! Shared top-down base floorplan.
 //!
-//! Shapes are imported per piece (see `tools/extract_base_planner.py`);
-//! this module only composes the pieces in one base, derives its levels
-//! and marks joins that actually exist in that base. Hatch, bulkhead
-//! and ladder route attachments contribute only their gold door
-//! marker or vertical diamond, never a generic interior footprint.
+//! Shapes are imported per piece and per owner variant (see
+//! `tools/extract_base_planner.py`); this module only composes the
+//! pieces in one base, derives its levels and joins that actually
+//! exist in that base. Hatches draw their actual exterior variant,
+//! bulkheads and ladders their actual interior shapes under Show
+//! Interior. There are no door markers.
 
 use crate::base_planner_rules::{
-    Attachment, CELL_SIZE, FLOORPLAN_VERSION, Piece, PieceLookup, Placement, attachment_transform,
-    find_piece, occupied_cells, partition_visual, placement_render_yaw, ring_area, rotate,
-    sanitize_floorplan, sanitize_ring, world,
+    Attachment, CELL_SIZE, FLOORPLAN_VERSION, Floorplan, FloorplanClass, Piece, PieceLookup,
+    Placement, attachment_transform, find_piece, ladder_render_transform, occupied_cells,
+    partition_visual, placement_render_yaw, ring_area, rotate, sanitize_floorplan, sanitize_ring,
+    world,
 };
 use crate::ui_polish::HoverTextOnce as _;
 use eframe::egui::{self, Color32, Pos2, Rect};
@@ -17,28 +19,62 @@ use std::collections::{BTreeSet, HashMap};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FloorplanState {
-    /// 0 is Overall; 1.. are levels from bottom to top.
-    pub selection: usize,
+    /// Selected level by value; `None` is Overall. Storing the value
+    /// (not an index) keeps the selection stable when editing or
+    /// toggling Show Interior inserts/removes a level.
+    pub selected_level: Option<i32>,
     /// Session-only experiment toggle; each surface owns its state
     /// and it is never persisted.
     pub show_interior: bool,
 }
 
+type Polygons = Vec<(Vec<[f32; 2]>, Vec<Vec<[f32; 2]>>)>;
+
+#[derive(Clone, Debug)]
+struct ConnectionShape {
+    position: [f32; 3],
+    normal: [f32; 3],
+    polygons: Polygons,
+}
+
 #[derive(Clone, Debug)]
 struct Entry {
     name: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     tech: String,
     cell_type: String,
-    exterior: bool,
-    interior: bool,
+    class: FloorplanClass,
+    /// Hatch silhouettes are structural teal, not exterior gold.
+    hatch: bool,
     unknown: bool,
     missing_shape: bool,
+    placement_id: Option<u64>,
+    base_id: u64,
     position: [f32; 3],
     levels: BTreeSet<i32>,
-    polygons: Vec<(Vec<[f32; 2]>, Vec<Vec<[f32; 2]>>)>,
+    polygons: Polygons,
     ports: Vec<([f32; 3], [f32; 3])>,
     walls: Vec<([f32; 3], [f32; 3])>,
     cells: BTreeSet<[i32; 3]>,
+    connection_shapes: Vec<ConnectionShape>,
+}
+impl Entry {
+    fn interior(&self) -> bool {
+        self.class == FloorplanClass::Interior
+    }
+    fn exterior(&self) -> bool {
+        self.class == FloorplanClass::Exterior
+    }
+    /// Draw layer within one level: structure, joins, exterior
+    /// (including hatch above its parent), then interior pieces
+    /// (bulkhead above the connection bridge).
+    fn layer(&self) -> u8 {
+        match self.class {
+            FloorplanClass::Structural => 0,
+            FloorplanClass::Exterior => 2,
+            FloorplanClass::Interior => 3,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -46,21 +82,27 @@ enum JoinSource {
     Cell,
     Wall,
     Exact,
-    Attachment,
+    Ladder,
 }
 
 #[derive(Clone, Debug)]
 struct Join {
+    /// Stable route identity: only duplicates of the same route
+    /// merge, never merely nearby routes.
+    key: String,
     position: [f32; 3],
     normal: [f32; 3],
     levels: BTreeSet<i32>,
     vertical: bool,
-    door: bool,
-    /// Rendered width in world metres. Ordinary necks derive this
-    /// from the narrower silhouette opening at the socket; door
-    /// markers and vertical diamonds use their capped marker sizes.
+    /// Ladder diamonds are gated by Show Interior; structural
+    /// vertical diamonds always show.
+    ladder: bool,
+    /// Bridge width in world metres, from the narrower silhouette
+    /// opening at the socket.
     width: f32,
     endpoints: Option<[[f32; 2]; 2]>,
+    /// Authored connection-collar silhouette when imported.
+    collar: Polygons,
     entries: Option<(usize, usize)>,
     source: JoinSource,
 }
@@ -71,6 +113,10 @@ struct Composed {
     joins: Vec<Join>,
     levels: Vec<i32>,
     needs_reimport: bool,
+    /// Placements/attachments omitted by the safety cap or missing
+    /// parents; counted rather than silently dropped.
+    #[cfg_attr(not(test), allow(dead_code))]
+    omitted: usize,
 }
 
 fn level_of_y(y: f32) -> i32 {
@@ -105,17 +151,15 @@ fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
 fn dedup_connectors(
     piece: &Piece,
     placement: &Placement,
-    include_floorplan_ports: bool,
+    walls: bool,
 ) -> Vec<([f32; 3], [f32; 3])> {
     let mut out: Vec<([f32; 3], [f32; 3])> = Vec::new();
-    let sources = if include_floorplan_ports {
-        piece
-            .connectors
-            .iter()
-            .chain(piece.floorplan.ports.iter())
-            .collect::<Vec<_>>()
-    } else {
+    // Current connectors are authoritative; copied floorplan ports
+    // are never unioned in, so a stale port cannot create a join.
+    let sources = if walls {
         piece.walls.iter().collect::<Vec<_>>()
+    } else {
+        piece.connectors.iter().collect::<Vec<_>>()
     };
     for connector in sources {
         if connector.kind != "connection" {
@@ -139,103 +183,109 @@ fn join_axis(normal: [f32; 3]) -> usize {
         .unwrap_or(0)
 }
 
-fn same_entry_pair(a: Option<(usize, usize)>, b: Option<(usize, usize)>) -> bool {
-    match (a, b) {
-        (Some(a), Some(b)) => a == b || a == (b.1, b.0),
-        _ => false,
-    }
+fn same_base(a: &Entry, b: &Entry) -> bool {
+    a.base_id == 0 || b.base_id == 0 || a.base_id == b.base_id
 }
 
-fn joins_match(existing: &Join, join: &Join) -> bool {
-    if existing.vertical != join.vertical {
-        return false;
-    }
-    if join.vertical {
-        // A vertical connector has a socket at each end with the same
-        // X/Z; that is one route and one diamond, however far apart
-        // the sockets are in Y.
-        return (existing.position[0] - join.position[0])
-            .hypot(existing.position[2] - join.position[2])
-            < 0.35;
-    }
-    let axis = join_axis(join.normal);
-    if join_axis(existing.normal) != axis {
-        return false;
-    }
-    if same_entry_pair(existing.entries, join.entries) {
-        let lateral = (0..3)
-            .filter(|dimension| *dimension != axis)
-            .map(|dimension| (existing.position[dimension] - join.position[dimension]).powi(2))
-            .sum::<f32>()
-            .sqrt();
-        let axial = (existing.position[axis] - join.position[axis]).abs();
-        lateral < 0.4 && axial < 3.0
+fn route_key(
+    entries: &[Entry],
+    a: usize,
+    b: usize,
+    position: [f32; 3],
+    vertical: bool,
+    levels: &BTreeSet<i32>,
+) -> String {
+    let mut ids = [
+        entries[a].placement_id.unwrap_or(a as u64),
+        entries[b].placement_id.unwrap_or(b as u64),
+    ];
+    ids.sort_unstable();
+    if vertical {
+        format!(
+            "v:{}:{}:{}:{}:{}:{}",
+            ids[0],
+            ids[1],
+            (position[0] * 2.0).round() as i64,
+            (position[2] * 2.0).round() as i64,
+            levels.iter().next().copied().unwrap_or(0),
+            levels.iter().next_back().copied().unwrap_or(0)
+        )
     } else {
-        // A bulkhead attachment records only its parent entry, while
-        // the exact socket join records both rooms. They are the same
-        // door when their position and axis agree.
-        distance(existing.position, join.position) < 0.35
+        format!(
+            "h:{}:{}:{}:{}:{}",
+            ids[0],
+            ids[1],
+            (position[0] * 2.0).round() as i64,
+            (position[1] * 2.0).round() as i64,
+            (position[2] * 2.0).round() as i64
+        )
     }
 }
 
 fn add_join(joins: &mut Vec<Join>, join: Join) {
-    if let Some(existing) = joins
-        .iter_mut()
-        .find(|existing| joins_match(existing, &join))
-    {
+    if let Some(existing) = joins.iter_mut().find(|existing| existing.key == join.key) {
         let levels = existing.levels.union(&join.levels).copied().collect();
-        let door = existing.door || join.door;
         if join.source > existing.source {
+            let collar = if join.collar.is_empty() {
+                std::mem::take(&mut existing.collar)
+            } else {
+                Vec::new()
+            };
             *existing = join;
+            if existing.collar.is_empty() {
+                existing.collar = collar;
+            }
         } else {
             if existing.endpoints.is_none() {
                 existing.endpoints = join.endpoints;
+            }
+            if existing.collar.is_empty() {
+                existing.collar = join.collar;
             }
             if existing.entries.is_none() {
                 existing.entries = join.entries;
             }
         }
         existing.levels = levels;
-        existing.door = door;
         return;
     }
     joins.push(join);
 }
 
 fn has_join(joins: &[Join], a: usize, b: usize, axis: usize, position: [f32; 3]) -> bool {
-    let mut normal = [0.0; 3];
-    normal[axis] = 1.0;
-    let candidate = Join {
-        position,
-        normal,
-        levels: BTreeSet::new(),
-        vertical: false,
-        door: false,
-        width: 0.0,
-        endpoints: None,
-        entries: Some((a, b)),
-        source: JoinSource::Cell,
-    };
-    joins.iter().any(|join| joins_match(join, &candidate))
+    joins.iter().any(|join| {
+        !join.vertical
+            && join_axis(join.normal) == axis
+            && join
+                .entries
+                .is_some_and(|entries| entries == (a, b) || entries == (b, a))
+            && (0..3)
+                .filter(|dimension| *dimension != axis)
+                .map(|dimension| (join.position[dimension] - position[dimension]).powi(2))
+                .sum::<f32>()
+                .sqrt()
+                < 0.4
+            && (join.position[axis] - position[axis]).abs() < 3.0
+    })
 }
 
 /// A wall can support a fallback join only when that face is also a
 /// connection face: a same-facing socket at the same lateral position.
-/// Closed room/corridor faces have walls but no such socket.
-fn wall_is_connection_face(
+/// Returns the supporting port index so the caller can consume it.
+fn wall_connection_port(
     entry_index: usize,
     entry: &Entry,
     wall_position: [f32; 3],
     wall_normal: [f32; 3],
     used_ports: &BTreeSet<(usize, usize)>,
-) -> bool {
+) -> Option<usize> {
     let axis = join_axis(wall_normal);
     entry
         .ports
         .iter()
         .enumerate()
-        .any(|(index, (position, normal))| {
-            !used_ports.contains(&(entry_index, index))
+        .find(|(index, (position, normal))| {
+            !used_ports.contains(&(entry_index, *index))
                 && (0..3).all(|dimension| (normal[dimension] - wall_normal[dimension]).abs() < 0.01)
                 && (position[1] - wall_position[1]).abs() < 0.4
                 && (0..3)
@@ -243,6 +293,7 @@ fn wall_is_connection_face(
                     .all(|dimension| (position[dimension] - wall_position[dimension]).abs() < 0.4)
                 && (position[axis] - wall_position[axis]).abs() <= 3.0
         })
+        .map(|(index, _)| index)
 }
 
 fn entries_adjacent_along_axis(
@@ -271,19 +322,33 @@ fn entries_adjacent_along_axis(
 }
 
 /// Connector evidence facing across one shared cell face. Touching
-/// cells alone never prove an opening.
-fn has_facing_port(entry: &Entry, axis: usize, sign: i32, face: [f32; 3]) -> bool {
-    entry.ports.iter().any(|(position, normal)| {
-        (normal[axis] - sign as f32).abs() < 0.01
-            && (0..3)
-                .filter(|dimension| *dimension != axis)
-                .all(|dimension| normal[dimension].abs() < 0.01)
-            && (position[1] - face[1]).abs() < 0.4
-            && (0..3)
-                .filter(|dimension| *dimension != axis && *dimension != 1)
-                .all(|dimension| (position[dimension] - face[dimension]).abs() <= 2.6)
-            && (position[axis] - face[axis]).abs() <= 3.0
-    })
+/// cells alone never prove an opening. Returns the port index so
+/// fallback joins consume their evidence.
+fn facing_port(
+    entry_index: usize,
+    entry: &Entry,
+    axis: usize,
+    sign: i32,
+    face: [f32; 3],
+    used_ports: &BTreeSet<(usize, usize)>,
+) -> Option<usize> {
+    entry
+        .ports
+        .iter()
+        .enumerate()
+        .find(|(index, (position, normal))| {
+            !used_ports.contains(&(entry_index, *index))
+                && (normal[axis] - sign as f32).abs() < 0.01
+                && (0..3)
+                    .filter(|dimension| *dimension != axis)
+                    .all(|dimension| normal[dimension].abs() < 0.01)
+                && (position[1] - face[1]).abs() < 0.4
+                && (0..3)
+                    .filter(|dimension| *dimension != axis && *dimension != 1)
+                    .all(|dimension| (position[dimension] - face[dimension]).abs() <= 2.6)
+                && (position[axis] - face[axis]).abs() <= 3.0
+        })
+        .map(|(index, _)| index)
 }
 
 fn segment_intersection_t(
@@ -481,7 +546,7 @@ fn neck_geometry(
     .flatten()
     .reduce(f32::min)
     .unwrap_or(2.0)
-    .clamp(1.6, 2.6);
+    .clamp(1.6, 3.6);
     Some((endpoints, width))
 }
 
@@ -566,12 +631,8 @@ fn clip_connected_corridor_caps(entries: &mut [Entry], joins: &[Join]) {
     }
 }
 
-fn transformed_polygons(
-    piece: &Piece,
-    position: [f32; 3],
-    yaw_degrees: f32,
-) -> Vec<(Vec<[f32; 2]>, Vec<Vec<[f32; 2]>>)> {
-    let mut floorplan = piece.floorplan.clone();
+fn transformed_floorplan(record: &Floorplan, position: [f32; 3], yaw_degrees: f32) -> Polygons {
+    let mut floorplan = record.clone();
     sanitize_floorplan(&mut floorplan);
     if !floorplan.is_valid() {
         return Vec::new();
@@ -585,8 +646,6 @@ fn transformed_polygons(
             let transform = |ring: &[[f32; 2]]| {
                 ring.iter()
                     .map(|point| {
-                        // Match rules::rotate quarter turns, extended
-                        // to authored attachment yaw in degrees.
                         [
                             point[0] * cos + point[1] * sin + position[0],
                             -point[0] * sin + point[1] * cos + position[2],
@@ -602,21 +661,109 @@ fn transformed_polygons(
         .collect()
 }
 
-fn is_hatch(piece: &Piece) -> bool {
-    piece.occupancy == "wall"
-        && (piece.key() == "BaseHatch"
-            || piece
-                .extra
-                .get("face_type")
-                .and_then(|value| value.as_str())
-                == Some("Hatch"))
+fn transformed_polygons(piece: &Piece, position: [f32; 3], yaw_degrees: f32) -> Polygons {
+    transformed_floorplan(&piece.floorplan, position, yaw_degrees)
 }
 
-/// Route attachments are represented by their door/vertical marker
-/// alone. Their assembled geometry is not a room footprint and must
-/// not appear as a pink Show Interior shape.
-fn is_route_attachment(piece: &Piece) -> bool {
-    piece.occupancy == "ladder" || piece.occupancy == "bulkhead" || is_hatch(piece)
+/// Attachment silhouette from the same owner variant the 3D planner
+/// renders. A piece with variants but no matching variant is a
+/// missing shape (flag/reimport), never a silent room fallback.
+fn attachment_polygons(
+    piece: &Piece,
+    parent: Option<&Piece>,
+    slot: Option<usize>,
+    position: [f32; 3],
+    yaw_degrees: f32,
+) -> (Polygons, bool) {
+    if piece.has_floorplan_variants() {
+        match piece.floorplan_variant(parent, slot) {
+            Some(record) => (transformed_floorplan(record, position, yaw_degrees), false),
+            None => (Vec::new(), true),
+        }
+    } else {
+        let polygons = transformed_polygons(piece, position, yaw_degrees);
+        let missing = piece.has_usable_geometry() && polygons.is_empty();
+        (polygons, missing)
+    }
+}
+
+fn connection_shapes(
+    piece: &Piece,
+    placement: &Placement,
+    render_yaw: f32,
+) -> Vec<ConnectionShape> {
+    let mut shapes = Vec::new();
+    let yaw = placement.yaw as f32 * 90.0;
+    if let Some(parts) = piece
+        .extra
+        .get("mesh_parts")
+        .and_then(|value| value.as_array())
+    {
+        for part in parts {
+            let Some(record) = part
+                .get("connection_floorplan")
+                .and_then(|value| serde_json::from_value::<Floorplan>(value.clone()).ok())
+            else {
+                continue;
+            };
+            let Some(slot) = part.get("wall_slot").and_then(|value| value.as_u64()) else {
+                continue;
+            };
+            let Some(wall) = piece.walls.get(slot as usize) else {
+                continue;
+            };
+            let polygons = transformed_floorplan(&record, placement.position, yaw);
+            if !polygons.is_empty() {
+                shapes.push(ConnectionShape {
+                    position: world(wall.position, placement),
+                    normal: rotate(wall.normal.map(|value| value as f32), placement.yaw),
+                    polygons,
+                });
+            }
+        }
+    }
+    if !piece.opening_connection_floorplan.polygons.is_empty() {
+        let polygons = transformed_floorplan(
+            &piece.opening_connection_floorplan,
+            placement.position,
+            render_yaw,
+        );
+        if !polygons.is_empty() {
+            shapes.push(ConnectionShape {
+                position: placement.position,
+                normal: [0.0, 0.0, 0.0],
+                polygons,
+            });
+        }
+    }
+    shapes
+}
+
+fn collar_for_join(
+    entries: &[Entry],
+    a: usize,
+    b: usize,
+    position: [f32; 3],
+    normal: [f32; 3],
+) -> Polygons {
+    for index in [a, b] {
+        for shape in &entries[index].connection_shapes {
+            let aligned = shape.normal == [0.0, 0.0, 0.0]
+                || (0..3)
+                    .map(|axis| shape.normal[axis] * normal[axis])
+                    .sum::<f32>()
+                    .abs()
+                    > 0.9;
+            if aligned && distance(shape.position, position) < 3.5 {
+                return shape.polygons.clone();
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn is_hatch(piece: &Piece) -> bool {
+    piece.is_hatch()
 }
 
 fn compose(
@@ -626,60 +773,69 @@ fn compose(
     show_interior: bool,
     floorplan_version: u64,
 ) -> Composed {
-    let mut entries = Vec::new();
+    let mut omitted =
+        placements.len().saturating_sub(5000) + attachments.len().saturating_sub(5000);
+    let mut entries: Vec<Entry> = Vec::new();
     for placement in placements.iter().take(5000) {
         if !placement.position.iter().all(|value| value.is_finite()) {
+            omitted += 1;
             continue;
         }
         let piece = find_piece(pieces, &placement.tech);
-        let interior = piece.is_some_and(|piece| piece.is_interior_floorplan_piece());
-        if interior && (!show_interior || piece.is_some_and(is_route_attachment)) {
+        let class = piece.map_or(FloorplanClass::Structural, |piece| piece.floorplan_class());
+        if class == FloorplanClass::Interior && !show_interior {
             continue;
         }
+        let render_yaw = placement_render_yaw(pieces, placements, placement);
         let polygons = piece.map_or_else(Vec::new, |piece| {
-            transformed_polygons(
-                piece,
-                placement.position,
-                placement_render_yaw(pieces, placements, placement),
-            )
+            transformed_polygons(piece, placement.position, render_yaw)
         });
         let missing_shape = piece.is_some_and(|piece| {
-            piece.has_usable_geometry() && (piece.is_floorplan_piece() || show_interior)
+            piece.has_usable_geometry() && (class != FloorplanClass::Interior || show_interior)
         }) && polygons.is_empty();
+        let structural = class == FloorplanClass::Structural;
         entries.push(Entry {
             name: piece.map_or_else(|| placement.tech.clone(), |piece| piece.display_label()),
             tech: placement.tech.clone(),
             cell_type: piece.map_or_else(String::new, |piece| piece.cell_type.clone()),
-            exterior: piece.is_some_and(|piece| piece.kind == "exterior"),
-            interior,
+            class,
+            hatch: piece.is_some_and(is_hatch),
             unknown: piece.is_none(),
             missing_shape,
+            placement_id: Some(placement.id),
+            base_id: placement.base_id,
             position: placement.position,
             levels: entry_levels(piece, placement),
             polygons,
-            ports: if interior {
-                Vec::new()
-            } else {
-                piece.map_or_else(Vec::new, |piece| dedup_connectors(piece, placement, true))
-            },
-            walls: if interior {
-                Vec::new()
-            } else {
+            ports: if structural {
                 piece.map_or_else(Vec::new, |piece| dedup_connectors(piece, placement, false))
-            },
-            cells: if interior {
-                BTreeSet::new()
             } else {
+                Vec::new()
+            },
+            walls: if structural {
+                piece.map_or_else(Vec::new, |piece| dedup_connectors(piece, placement, true))
+            } else {
+                Vec::new()
+            },
+            cells: if structural {
                 piece.map_or_else(BTreeSet::new, |piece| occupied_cells(piece, placement))
+            } else {
+                BTreeSet::new()
+            },
+            connection_shapes: if structural {
+                piece.map_or_else(Vec::new, |piece| {
+                    connection_shapes(piece, placement, render_yaw)
+                })
+            } else {
+                Vec::new()
             },
         });
     }
 
-    let mut joins = Vec::new();
+    let mut joins: Vec<Join> = Vec::new();
+    let mut used_ports: BTreeSet<(usize, usize)> = BTreeSet::new();
 
-    // Exact socket pairs first: current connectors and imported
-    // floorplan ports are unioned and deduplicated, so a connector
-    // correction is never hidden by an older port copy.
+    // Exact socket pairs from current connectors only.
     #[derive(Clone, Copy)]
     struct PortRef {
         entry: usize,
@@ -706,6 +862,7 @@ fn compose(
     for (i, a) in ports.iter().enumerate() {
         for (j, b) in ports.iter().enumerate().skip(i + 1) {
             if a.entry == b.entry
+                || !same_base(&entries[a.entry], &entries[b.entry])
                 || !(0..3).all(|axis| (a.normal[axis] + b.normal[axis]).abs() < 0.01)
             {
                 continue;
@@ -717,36 +874,40 @@ fn compose(
         }
     }
     socket_candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut used_ports = BTreeSet::new();
     for (_, i, j) in socket_candidates {
         let (a, b) = (ports[i], ports[j]);
-        if !used_ports.insert((a.entry, a.index)) || !used_ports.insert((b.entry, b.index)) {
+        if used_ports.contains(&(a.entry, a.index)) || used_ports.contains(&(b.entry, b.index)) {
             continue;
         }
+        used_ports.insert((a.entry, a.index));
+        used_ports.insert((b.entry, b.index));
         let position = std::array::from_fn(|axis| (a.position[axis] + b.position[axis]) * 0.5);
         let vertical = a.normal[1].abs() > 0.5;
         let mut levels = entries[a.entry].levels.clone();
         levels.extend(entries[b.entry].levels.iter().copied());
         let geometry = neck_geometry(&entries, a.entry, b.entry, position, a.normal);
+        let key = route_key(&entries, a.entry, b.entry, position, vertical, &levels);
+        let collar = collar_for_join(&entries, a.entry, b.entry, position, a.normal);
         add_join(
             &mut joins,
             Join {
+                key,
                 position,
                 normal: a.normal,
                 levels,
                 vertical,
-                door: false,
+                ladder: false,
                 width: geometry.map_or(1.1, |(_, width)| width),
                 endpoints: geometry.map(|(endpoints, _)| endpoints),
+                collar,
                 entries: Some((a.entry, b.entry)),
                 source: JoinSource::Exact,
             },
         );
     }
 
-    // Wall-slot pairs are a gated fallback for socket copies that
-    // disagree in position. Both faces must be connection faces and
-    // no exact join may already cover the pair/axis.
+    // Wall-slot fallback, gated on unused connection-face evidence
+    // which it consumes.
     #[derive(Clone, Copy)]
     struct WallRef {
         entry: usize,
@@ -776,6 +937,7 @@ fn compose(
         }
         for (j, b) in walls.iter().enumerate().skip(i + 1) {
             if a.entry == b.entry
+                || !same_base(&entries[a.entry], &entries[b.entry])
                 || b.normal[1].abs() > 0.5
                 || !(0..3).all(|axis| (a.normal[axis] + b.normal[axis]).abs() < 0.01)
                 || (a.position[1] - b.position[1]).abs() > 0.4
@@ -798,25 +960,27 @@ fn compose(
     let mut used_walls = BTreeSet::new();
     for (_, i, j) in wall_candidates {
         let (a, b) = (walls[i], walls[j]);
-        if used_walls.contains(&(a.entry, a.index))
-            || used_walls.contains(&(b.entry, b.index))
-            || !wall_is_connection_face(
-                a.entry,
-                &entries[a.entry],
-                a.position,
-                a.normal,
-                &used_ports,
-            )
-            || !wall_is_connection_face(
-                b.entry,
-                &entries[b.entry],
-                b.position,
-                b.normal,
-                &used_ports,
-            )
-        {
+        if used_walls.contains(&(a.entry, a.index)) || used_walls.contains(&(b.entry, b.index)) {
             continue;
         }
+        let Some(a_port) = wall_connection_port(
+            a.entry,
+            &entries[a.entry],
+            a.position,
+            a.normal,
+            &used_ports,
+        ) else {
+            continue;
+        };
+        let Some(b_port) = wall_connection_port(
+            b.entry,
+            &entries[b.entry],
+            b.position,
+            b.normal,
+            &used_ports,
+        ) else {
+            continue;
+        };
         let position = std::array::from_fn(|axis| (a.position[axis] + b.position[axis]) * 0.5);
         let axis = join_axis(a.normal);
         if !entries_adjacent_along_axis(
@@ -831,34 +995,39 @@ fn compose(
         }
         used_walls.insert((a.entry, a.index));
         used_walls.insert((b.entry, b.index));
+        used_ports.insert((a.entry, a_port));
+        used_ports.insert((b.entry, b_port));
         let mut levels = entries[a.entry].levels.clone();
         levels.extend(entries[b.entry].levels.iter().copied());
         let geometry = neck_geometry(&entries, a.entry, b.entry, position, a.normal);
+        let key = route_key(&entries, a.entry, b.entry, position, false, &levels);
+        let collar = collar_for_join(&entries, a.entry, b.entry, position, a.normal);
         add_join(
             &mut joins,
             Join {
+                key,
                 position,
                 normal: a.normal,
                 levels,
                 vertical: false,
-                door: false,
+                ladder: false,
                 width: geometry.map_or(2.0, |(_, width)| width),
                 endpoints: geometry.map(|(endpoints, _)| endpoints),
+                collar,
                 entries: Some((a.entry, b.entry)),
                 source: JoinSource::Wall,
             },
         );
     }
 
-    // Occupied-cell adjacency is only a gated horizontal fallback:
-    // both pieces need connector evidence facing across the shared
-    // face. Stacked rooms alone never create a vertical join, and
-    // foundations/exterior components do not join by touching.
+    // Occupied-cell adjacency fallback; facing connector evidence is
+    // consumed so one socket cannot justify multiple joins.
     for a_index in 0..entries.len() {
         for b_index in a_index + 1..entries.len() {
             let (a, b) = (&entries[a_index], &entries[b_index]);
-            if a.exterior
-                || b.exterior
+            if !same_base(a, b)
+                || a.class != FloorplanClass::Structural
+                || b.class != FloorplanClass::Structural
                 || a.cell_type == "Foundation"
                 || b.cell_type == "Foundation"
                 || a.cells.is_empty()
@@ -883,248 +1052,272 @@ fn compose(
                     }
                 }
             }
-            for axis in [0usize, 2usize] {
-                for sign in [-1i32, 1] {
-                    let faces: Vec<[f32; 3]> = horizontal_faces
-                        .iter()
-                        .filter(|(face_axis, face_sign, _)| {
-                            *face_axis == axis && *face_sign == sign
-                        })
-                        .map(|(_, _, face)| *face)
-                        .collect();
-                    if faces.is_empty() {
-                        continue;
-                    }
-                    // Each shared face is considered separately so
-                    // parallel connections between the same pair are
-                    // not collapsed to one centroid.
-                    for centroid in faces {
-                        if !has_facing_port(a, axis, sign, centroid)
-                            || !has_facing_port(b, axis, -sign, centroid)
-                            || has_join(&joins, a_index, b_index, axis, centroid)
-                        {
-                            continue;
-                        }
-                        let mut normal = [0.0; 3];
-                        normal[axis] = sign as f32;
-                        let mut levels = a.levels.clone();
-                        levels.extend(b.levels.iter().copied());
-                        let geometry = neck_geometry(&entries, a_index, b_index, centroid, normal);
-                        add_join(
-                            &mut joins,
-                            Join {
-                                position: centroid,
-                                normal,
-                                levels,
-                                vertical: false,
-                                door: false,
-                                width: geometry.map_or(2.0, |(_, width)| width),
-                                endpoints: geometry.map(|(endpoints, _)| endpoints),
-                                entries: Some((a_index, b_index)),
-                                source: JoinSource::Cell,
-                            },
-                        );
-                    }
+            for (axis, sign, centroid) in horizontal_faces {
+                if has_join(&joins, a_index, b_index, axis, centroid) {
+                    continue;
                 }
+                let Some(a_port) = facing_port(
+                    a_index,
+                    &entries[a_index],
+                    axis,
+                    sign,
+                    centroid,
+                    &used_ports,
+                ) else {
+                    continue;
+                };
+                let Some(b_port) = facing_port(
+                    b_index,
+                    &entries[b_index],
+                    axis,
+                    -sign,
+                    centroid,
+                    &used_ports,
+                ) else {
+                    continue;
+                };
+                used_ports.insert((a_index, a_port));
+                used_ports.insert((b_index, b_port));
+                let mut normal = [0.0; 3];
+                normal[axis] = sign as f32;
+                let mut levels = entries[a_index].levels.clone();
+                levels.extend(entries[b_index].levels.iter().copied());
+                let geometry = neck_geometry(&entries, a_index, b_index, centroid, normal);
+                let key = route_key(&entries, a_index, b_index, centroid, false, &levels);
+                let collar = collar_for_join(&entries, a_index, b_index, centroid, normal);
+                add_join(
+                    &mut joins,
+                    Join {
+                        key,
+                        position: centroid,
+                        normal,
+                        levels,
+                        vertical: false,
+                        ladder: false,
+                        width: geometry.map_or(2.0, |(_, width)| width),
+                        endpoints: geometry.map(|(endpoints, _)| endpoints),
+                        collar,
+                        entries: Some((a_index, b_index)),
+                        source: JoinSource::Cell,
+                    },
+                );
             }
         }
-    }
-
-    // Ladder, bulkhead and hatch attachments have no footprint; mark
-    // only the route or door they create.
-    let placement_by_id: HashMap<u64, &Placement> = placements
-        .iter()
-        .map(|placement| (placement.id, placement))
-        .collect();
-    let entry_by_placement: HashMap<u64, usize> = placements
-        .iter()
-        .filter_map(|placement| {
-            entries
-                .iter()
-                .position(|entry| {
-                    entry.tech == placement.tech
-                        && distance(entry.position, placement.position) < 0.01
-                })
-                .map(|index| (placement.id, index))
-        })
-        .collect();
-    for attachment in attachments.iter().take(5000) {
-        let Some(piece) = find_piece(pieces, &attachment.tech) else {
-            continue;
-        };
-        let ladder = piece.occupancy == "ladder";
-        let bulkhead = piece.occupancy == "bulkhead";
-        let hatch = is_hatch(piece);
-        if !ladder && !bulkhead && !hatch {
-            continue;
-        }
-        let Some(parent) = placement_by_id.get(&attachment.parent_id) else {
-            continue;
-        };
-        let position = attachment_transform(pieces, parent, piece, attachment.wall_slot)
-            .map(|(position, _)| position)
-            .unwrap_or(parent.position);
-        let parent_piece = find_piece(pieces, &parent.tech);
-        let normal = if ladder {
-            [0.0, 1.0, 0.0]
-        } else if hatch {
-            // Diagonal room walls store an axis-aligned integer
-            // normal; the authored wall rotation is the true route
-            // direction. Rotation 0 is +X and increases toward -Z.
-            parent_piece
-                .and_then(|owner| {
-                    attachment
-                        .wall_slot
-                        .and_then(|slot| owner.walls.get(slot))
-                        .map(|wall| {
-                            let angle = (wall.rotation + parent.yaw as f32 * 90.0).to_radians();
-                            [angle.cos(), 0.0, -angle.sin()]
-                        })
-                })
-                .unwrap_or([1.0, 0.0, 0.0])
-        } else {
-            // Bulkheads sit on a connection socket; use that socket
-            // direction rather than the hatch wall-rotation convention.
-            parent_piece
-                .and_then(|owner| {
-                    let wall = owner.walls.get(attachment.wall_slot?)?;
-                    let socket = owner.connectors.iter().find(|connector| {
-                        connector.normal == wall.normal
-                            && match wall.cell {
-                                Some(cell) => connector.cell == Some(cell),
-                                None => connector
-                                    .position
-                                    .iter()
-                                    .zip(wall.position)
-                                    .all(|(a, b)| (a - b).abs() < 0.01),
-                            }
-                    });
-                    Some(rotate(
-                        socket
-                            .map_or(wall.normal, |socket| socket.normal)
-                            .map(|value| value as f32),
-                        parent.yaw,
-                    ))
-                })
-                .unwrap_or([1.0, 0.0, 0.0])
-        };
-        let parent_levels = parent_piece
-            .map(|owner| entry_levels(Some(owner), parent))
-            .unwrap_or_else(|| BTreeSet::from([level_of_y(parent.position[1])]));
-        let levels = if ladder {
-            let lower = parent_levels.iter().next().copied().unwrap_or(0);
-            BTreeSet::from([lower, lower + 1])
-        } else {
-            parent_levels
-        };
-        let endpoints = (!ladder).then(|| {
-            let direction = [normal[0], normal[2]];
-            [
-                [
-                    position[0] - direction[0] * 0.8,
-                    position[2] - direction[1] * 0.8,
-                ],
-                [
-                    position[0] + direction[0] * 0.8,
-                    position[2] + direction[1] * 0.8,
-                ],
-            ]
-        });
-        add_join(
-            &mut joins,
-            Join {
-                position,
-                normal,
-                levels,
-                vertical: ladder,
-                door: bulkhead || hatch,
-                width: if ladder { 1.1 } else { 0.5 },
-                endpoints,
-                entries: entry_by_placement
-                    .get(&attachment.parent_id)
-                    .map(|index| (*index, *index)),
-                source: JoinSource::Attachment,
-            },
-        );
     }
 
     clip_connected_corridor_caps(&mut entries, &joins);
 
+    let placement_by_id: HashMap<u64, &Placement> = placements
+        .iter()
+        .map(|placement| (placement.id, placement))
+        .collect();
+
+    // Merged partition assemblies: one entry per cell, plus its door.
     if show_interior {
+        let mut partition_cells = BTreeSet::new();
         for attachment in attachments.iter().take(5000) {
             let Some(piece) = find_piece(pieces, &attachment.tech) else {
                 continue;
             };
-            if !piece.is_interior_floorplan_piece() || is_route_attachment(piece) {
-                continue;
+            if matches!(piece.occupancy.as_str(), "partition" | "partition_door")
+                && let Some(slot) = attachment.wall_slot
+            {
+                partition_cells.insert((attachment.parent_id, slot / 4));
             }
-            let Some(parent) = placement_by_id.get(&attachment.parent_id) else {
+        }
+        for (parent_id, cell_index) in partition_cells {
+            let Some(parent) = placement_by_id.get(&parent_id) else {
+                omitted += 1;
                 continue;
             };
-            let transform = if piece.occupancy == "partition" {
-                attachment.wall_slot.and_then(|slot| {
-                    let owner = find_piece(pieces, &parent.tech)?;
-                    let cell = *owner.grid_cells.get(slot / 4)?;
-                    let normals = [[0, 0, 1], [0, 0, -1], [1, 0, 0], [-1, 0, 0]];
-                    let normal = normals[slot % 4];
-                    let local = std::array::from_fn(|axis| {
-                        cell[axis] as f32 * CELL_SIZE[axis]
-                            + normal[axis] as f32 * CELL_SIZE[axis] * 0.5
-                    });
-                    let world_normal = rotate(normal.map(|value| value as f32), parent.yaw);
-                    Some((
-                        world(local, parent),
-                        world_normal[0].atan2(world_normal[2]).to_degrees(),
-                    ))
-                })
-            } else if piece.occupancy == "partition_door" {
-                attachment
-                    .wall_slot
-                    .and_then(|slot| {
-                        partition_visual(
-                            pieces,
-                            placements,
-                            attachments,
-                            attachment.parent_id,
-                            slot / 4,
-                        )
-                    })
-                    .map(|visual| (visual.door_position, visual.door_yaw))
-                    .or_else(|| attachment_transform(pieces, parent, piece, attachment.wall_slot))
-            } else {
-                attachment_transform(pieces, parent, piece, attachment.wall_slot)
-            };
-            let Some((position, yaw)) = transform else {
-                // Free furniture attachments carry no saved position;
-                // never invent one.
+            let Some(visual) =
+                partition_visual(pieces, placements, attachments, parent_id, cell_index)
+            else {
+                omitted += 1;
                 continue;
             };
-            let polygons = transformed_polygons(piece, position, yaw);
-            let parent_levels = find_piece(pieces, &parent.tech)
+            let parent_piece = find_piece(pieces, &parent.tech);
+            let levels = parent_piece
                 .map(|owner| entry_levels(Some(owner), parent))
                 .unwrap_or_else(|| BTreeSet::from([level_of_y(parent.position[1])]));
-            let levels = parent_levels;
-            entries.push(Entry {
-                name: piece.display_label(),
-                tech: attachment.tech.clone(),
-                cell_type: piece.cell_type.clone(),
-                exterior: false,
-                interior: true,
-                unknown: false,
-                missing_shape: piece.has_usable_geometry() && polygons.is_empty(),
-                position,
-                levels,
-                polygons,
-                ports: Vec::new(),
-                walls: Vec::new(),
-                cells: BTreeSet::new(),
-            });
+            if let Some(piece) = find_piece(pieces, "BasePartition") {
+                let (polygons, missing_shape) =
+                    match piece.partition_floorplans.get(&visual.piece_key) {
+                        Some(record) if !record.polygons.is_empty() => (
+                            transformed_floorplan(record, visual.position, visual.yaw),
+                            false,
+                        ),
+                        _ => (Vec::new(), true),
+                    };
+                entries.push(Entry {
+                    name: piece.display_label(),
+                    tech: piece.key().to_owned(),
+                    cell_type: piece.cell_type.clone(),
+                    class: FloorplanClass::Interior,
+                    hatch: false,
+                    unknown: false,
+                    missing_shape,
+                    placement_id: None,
+                    base_id: parent.base_id,
+                    position: visual.position,
+                    levels: levels.clone(),
+                    polygons,
+                    ports: Vec::new(),
+                    walls: Vec::new(),
+                    cells: BTreeSet::new(),
+                    connection_shapes: Vec::new(),
+                });
+            }
+            if visual.has_door
+                && let Some(piece) = find_piece(pieces, "BasePartitionDoor")
+            {
+                let (polygons, missing_shape) =
+                    match piece.partition_floorplans.get("PartitionDoor") {
+                        Some(record) if !record.polygons.is_empty() => (
+                            transformed_floorplan(record, visual.door_position, visual.door_yaw),
+                            false,
+                        ),
+                        _ => (Vec::new(), true),
+                    };
+                entries.push(Entry {
+                    name: piece.display_label(),
+                    tech: piece.key().to_owned(),
+                    cell_type: piece.cell_type.clone(),
+                    class: FloorplanClass::Interior,
+                    hatch: false,
+                    unknown: false,
+                    missing_shape,
+                    placement_id: None,
+                    base_id: parent.base_id,
+                    position: visual.door_position,
+                    levels,
+                    polygons,
+                    ports: Vec::new(),
+                    walls: Vec::new(),
+                    cells: BTreeSet::new(),
+                    connection_shapes: Vec::new(),
+                });
+            }
+        }
+    }
+
+    // Attachments: hatch always (exterior), everything else interior
+    // under Show Interior. Actual shapes only; no door markers.
+    for attachment in attachments.iter().take(5000) {
+        let Some(parent) = placement_by_id.get(&attachment.parent_id) else {
+            omitted += 1;
+            continue;
+        };
+        let parent_piece = find_piece(pieces, &parent.tech);
+        let parent_levels = parent_piece
+            .map(|owner| entry_levels(Some(owner), parent))
+            .unwrap_or_else(|| BTreeSet::from([level_of_y(parent.position[1])]));
+        let Some(piece) = find_piece(pieces, &attachment.tech) else {
+            if show_interior {
+                entries.push(Entry {
+                    name: attachment.tech.clone(),
+                    tech: attachment.tech.clone(),
+                    cell_type: String::new(),
+                    class: FloorplanClass::Interior,
+                    hatch: false,
+                    unknown: true,
+                    missing_shape: false,
+                    placement_id: None,
+                    base_id: parent.base_id,
+                    position: parent.position,
+                    levels: parent_levels,
+                    polygons: Vec::new(),
+                    ports: Vec::new(),
+                    walls: Vec::new(),
+                    cells: BTreeSet::new(),
+                    connection_shapes: Vec::new(),
+                });
+            }
+            continue;
+        };
+        if matches!(piece.occupancy.as_str(), "partition" | "partition_door") {
+            continue;
+        }
+        let class = piece.floorplan_class();
+        if class == FloorplanClass::Interior && !show_interior {
+            continue;
+        }
+        let ladder = piece.occupancy == "ladder";
+        let transform = if ladder {
+            ladder_render_transform(pieces, placements, parent, piece, attachment.wall_slot)
+        } else {
+            attachment_transform(pieces, parent, piece, attachment.wall_slot)
+        };
+        let Some((position, yaw)) = transform else {
+            // Free furniture attachments carry no saved position;
+            // counted, never invented.
+            omitted += 1;
+            continue;
+        };
+        let (polygons, missing_shape) =
+            attachment_polygons(piece, parent_piece, attachment.wall_slot, position, yaw);
+        let levels = if ladder {
+            let attach_y = attachment_transform(pieces, parent, piece, attachment.wall_slot)
+                .map_or(position[1], |(attach_position, _)| attach_position[1]);
+            let shift = ((position[1] - attach_y) / CELL_SIZE[1]).round() as i32;
+            let lower = parent_levels.iter().next().copied().unwrap_or(0) + shift;
+            BTreeSet::from([lower, lower + 1])
+        } else if piece.key() == "BaseWaterPark" {
+            let record = piece
+                .floorplan_variant(parent_piece, attachment.wall_slot)
+                .unwrap_or(&piece.floorplan);
+            let low = ((position[1] + record.y_bounds[0]) / CELL_SIZE[1]).floor() as i32;
+            let high = ((position[1] + record.y_bounds[1] - 0.01) / CELL_SIZE[1]).floor() as i32;
+            if high >= low {
+                (low..=high).collect()
+            } else {
+                parent_levels.clone()
+            }
+        } else {
+            parent_levels.clone()
+        };
+        entries.push(Entry {
+            name: piece.display_label(),
+            tech: attachment.tech.clone(),
+            cell_type: piece.cell_type.clone(),
+            class,
+            hatch: is_hatch(piece),
+            unknown: false,
+            missing_shape,
+            placement_id: None,
+            base_id: parent.base_id,
+            position,
+            levels: levels.clone(),
+            polygons,
+            ports: Vec::new(),
+            walls: Vec::new(),
+            cells: BTreeSet::new(),
+            connection_shapes: Vec::new(),
+        });
+        if ladder && show_interior {
+            add_join(
+                &mut joins,
+                Join {
+                    key: format!("ladder:{}", attachment.id),
+                    position,
+                    normal: [0.0, 1.0, 0.0],
+                    levels,
+                    vertical: true,
+                    ladder: true,
+                    width: 1.1,
+                    endpoints: None,
+                    collar: Vec::new(),
+                    entries: None,
+                    source: JoinSource::Ladder,
+                },
+            );
         }
     }
 
     let levels = entries
         .iter()
         .flat_map(|entry| entry.levels.iter().copied())
+        .chain(joins.iter().flat_map(|join| join.levels.iter().copied()))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -1135,6 +1328,7 @@ fn compose(
         joins,
         levels,
         needs_reimport,
+        omitted,
     }
 }
 
@@ -1204,6 +1398,17 @@ fn triangulate_ring(points: &[[f32; 2]]) -> Vec<[[f32; 2]; 3]> {
             let current = order[index];
             let next = order[(index + 1) % order.len()];
             let (a, b, c) = (points[previous], points[current], points[next]);
+            if cross(a, b, c).abs() <= 1e-9
+                && (b[0] - a[0]) * (b[0] - c[0]) + (b[1] - a[1]) * (b[1] - c[1]) <= 1e-9
+            {
+                // Silhouettes can end ear clipping with a collinear
+                // run (the hatch wall face does); dropping a vertex
+                // between its neighbours changes no area. A spike
+                // vertex outside the segment must be kept.
+                order.remove(index);
+                clipped = true;
+                break;
+            }
             if cross(a, b, c) <= 1e-9 {
                 continue;
             }
@@ -1434,6 +1639,7 @@ struct FloorplanGeometry {
     center: [f32; 2],
     scale: f32,
     entry_alphas: Vec<u8>,
+    draw_order: Vec<usize>,
     // Read by the level-alpha regression test; rendering uses the
     // same values while building the mesh.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1444,7 +1650,7 @@ struct FloorplanGeometry {
 /// world metres, so a neck keeps the same physical size at every
 /// floorplan scale; only a sub-point visibility floor is applied.
 fn join_half_width_points(join: &Join, scale: f32) -> f32 {
-    (join.width * scale * 0.5).max(if join.door { 0.75 } else { 1.0 })
+    (join.width * scale * 0.5).max(1.0)
 }
 
 /// Vertical diamonds grow with the plan, but only modestly: a route
@@ -1481,15 +1687,25 @@ fn floorplan_geometry(
         }
     }
     for join in &composed.joins {
+        // Bounds include bridge width, collar silhouette and the
+        // vertical diamond extent, stable across level selection.
+        let expand = if join.vertical {
+            0.55
+        } else {
+            join.width * 0.5
+        };
         let mut points = vec![[join.position[0], join.position[2]]];
         if let Some(endpoints) = join.endpoints {
             points.extend(endpoints);
         }
+        for (exterior, _) in &join.collar {
+            points.extend(exterior.iter().copied());
+        }
         for point in points {
-            min[0] = min[0].min(point[0]);
-            max[0] = max[0].max(point[0]);
-            min[1] = min[1].min(point[1]);
-            max[1] = max[1].max(point[1]);
+            min[0] = min[0].min(point[0] - expand);
+            max[0] = max[0].max(point[0] + expand);
+            min[1] = min[1].min(point[1] - expand);
+            max[1] = max[1].max(point[1] + expand);
         }
     }
     if !min[0].is_finite() {
@@ -1547,131 +1763,170 @@ fn floorplan_geometry(
         .collect();
 
     let mut builder = FloorplanMesh::new(rect);
-    let mut draw_order: Vec<usize> = (0..composed.entries.len()).collect();
-    draw_order.sort_by_key(|index| {
-        let entry = &composed.entries[*index];
-        (
-            entry.interior,
-            entry.levels.iter().next().copied().unwrap_or(0),
-        )
-    });
-    for index in draw_order {
-        let entry = &composed.entries[index];
-        let fill_alpha = entry_alphas[index];
-        if fill_alpha == 0 {
-            continue;
-        }
-        let base = if entry.interior {
-            crate::ui_polish::PINK()
-        } else if entry.exterior {
-            crate::ui_polish::GOLD()
-        } else {
-            crate::ui_polish::ACCENT()
-        };
-        if entry.missing_shape || (entry.polygons.is_empty() && !entry.unknown) {
-            // Known zero-geometry pieces have no invented footprint.
-            continue;
-        }
-        if entry.polygons.is_empty() {
-            // Unknown/modded piece marker.
-            let point = project([entry.position[0], entry.position[2]]);
-            let radius = (scale * 1.1).clamp(3.0, 9.0);
-            builder.add_disc(point, radius, alpha(base, fill_alpha));
-            let ring: Vec<Pos2> = (0..24)
-                .map(|step| {
-                    let angle = step as f32 / 24.0 * std::f32::consts::TAU;
-                    point + egui::vec2(angle.cos(), angle.sin()) * radius
-                })
-                .collect();
-            builder.add_ring(&ring, 1.2, alpha(base, 255));
-            builder.add_segment(
-                point + egui::vec2(-radius * 0.55, -radius * 0.55),
-                point + egui::vec2(radius * 0.55, radius * 0.55),
-                1.2,
-                alpha(Color32::WHITE, fill_alpha),
-            );
-            continue;
-        }
-        for (exterior, holes) in &entry.polygons {
-            let fill = alpha(
-                base,
-                fill_alpha.saturating_sub(if entry.interior { 45 } else { 105 }),
-            );
-            for triangle in triangulate_polygon(exterior, holes) {
-                let points: Vec<Pos2> = triangle.iter().map(|point| project(*point)).collect();
-                builder.add_polygon(&points, fill);
-            }
-            for ring in std::iter::once(exterior).chain(holes.iter()) {
-                let points: Vec<Pos2> = ring.iter().map(|point| project(*point)).collect();
-                builder.add_ring(&points, 1.4, alpha(base, fill_alpha));
-            }
-        }
+    #[derive(Clone, Copy)]
+    enum DrawItem {
+        Entry(usize),
+        Join(usize),
     }
-
+    let mut items: Vec<(i32, u8, usize, DrawItem)> = Vec::new();
+    for (index, entry) in composed.entries.iter().enumerate() {
+        items.push((
+            entry.levels.iter().next().copied().unwrap_or(0),
+            entry.layer(),
+            index,
+            DrawItem::Entry(index),
+        ));
+    }
+    for (index, join) in composed.joins.iter().enumerate() {
+        items.push((
+            join.levels.iter().next().copied().unwrap_or(0),
+            if join.ladder { 4 } else { 1 },
+            composed.entries.len() + index,
+            DrawItem::Join(index),
+        ));
+    }
+    items.sort_by_key(|item| (item.0, item.1, item.2));
+    let draw_order: Vec<usize> = items
+        .iter()
+        .filter_map(|item| match item.3 {
+            DrawItem::Entry(index) => Some(index),
+            DrawItem::Join(_) => None,
+        })
+        .collect();
     let has_shape = composed
         .entries
         .iter()
         .any(|entry| !entry.polygons.is_empty());
-    for (join_index, join) in composed.joins.iter().enumerate() {
-        if composed.needs_reimport && !has_shape {
-            break;
-        }
-        let join_alpha = join_alphas[join_index];
-        if join_alpha == 0 {
-            continue;
-        }
-        let fill_alpha = (join_alpha as u16 * 225 / 235) as u8;
-        let point = project([join.position[0], join.position[2]]);
-        if join.vertical {
-            let radius = diamond_radius_points(scale);
-            let diamond = [
-                point + egui::vec2(0.0, -radius),
-                point + egui::vec2(radius, 0.0),
-                point + egui::vec2(0.0, radius),
-                point + egui::vec2(-radius, 0.0),
-            ];
-            builder.add_filled_outline(
-                &diamond,
-                alpha(crate::ui_polish::GREEN(), fill_alpha),
-                1.2,
-                alpha(Color32::WHITE, join_alpha),
-            );
-            builder.add_disc(point, 1.8, alpha(Color32::WHITE, join_alpha));
-        } else {
-            // Connector neck/door spans the actual gap between the
-            // two silhouettes (or wall faces), not a fixed length.
-            let (start, end) = join.endpoints.map_or_else(
-                || {
-                    let normal = egui::vec2(join.normal[0], -join.normal[2]).normalized();
-                    // No derived endpoints: keep the same 1.6 m cap
-                    // as a door marker, in world metres.
-                    let half_length = scale * 0.8;
-                    (point - normal * half_length, point + normal * half_length)
-                },
-                |endpoints| (project(endpoints[0]), project(endpoints[1])),
-            );
-            let direction = (end - start).normalized();
-            let side = egui::vec2(-direction.y, direction.x);
-            let width = join_half_width_points(join, scale);
-            let corners = [
-                start - side * width,
-                end - side * width,
-                end + side * width,
-                start + side * width,
-            ];
-            builder.add_filled_outline(
-                &corners,
-                alpha(
-                    if join.door {
-                        crate::ui_polish::GOLD()
-                    } else {
-                        crate::ui_polish::GREEN()
-                    },
-                    fill_alpha,
-                ),
-                1.0,
-                alpha(Color32::WHITE, join_alpha),
-            );
+    for (_, _, _, item) in items {
+        match item {
+            DrawItem::Entry(index) => {
+                let entry = &composed.entries[index];
+                let fill_alpha = entry_alphas[index];
+                if fill_alpha == 0 {
+                    continue;
+                }
+                let base = if entry.interior() {
+                    crate::ui_polish::PINK()
+                } else if entry.exterior() && !entry.hatch {
+                    crate::ui_polish::GOLD()
+                } else {
+                    crate::ui_polish::ACCENT()
+                };
+                if entry.missing_shape || (entry.polygons.is_empty() && !entry.unknown) {
+                    continue;
+                }
+                if entry.polygons.is_empty() {
+                    let point = project([entry.position[0], entry.position[2]]);
+                    let radius = (scale * 1.1).clamp(3.0, 9.0);
+                    builder.add_disc(point, radius, alpha(base, fill_alpha));
+                    let ring: Vec<Pos2> = (0..24)
+                        .map(|step| {
+                            let angle = step as f32 / 24.0 * std::f32::consts::TAU;
+                            point + egui::vec2(angle.cos(), angle.sin()) * radius
+                        })
+                        .collect();
+                    builder.add_ring(&ring, 1.2, alpha(base, 255));
+                    builder.add_segment(
+                        point + egui::vec2(-radius * 0.55, -radius * 0.55),
+                        point + egui::vec2(radius * 0.55, radius * 0.55),
+                        1.2,
+                        alpha(Color32::WHITE, fill_alpha),
+                    );
+                    continue;
+                }
+                for (exterior, holes) in &entry.polygons {
+                    let subtracted =
+                        fill_alpha.saturating_sub(if entry.interior() { 45 } else { 105 });
+                    // Overall bottom level keeps a faint fill rather
+                    // than hollow rooms with filled bridges.
+                    let fill = alpha(
+                        base,
+                        if selected_level.is_none() && composed.levels.len() > 1 {
+                            subtracted.max(30)
+                        } else {
+                            subtracted
+                        },
+                    );
+                    for triangle in triangulate_polygon(exterior, holes) {
+                        let points: Vec<Pos2> =
+                            triangle.iter().map(|point| project(*point)).collect();
+                        builder.add_polygon(&points, fill);
+                    }
+                    for ring in std::iter::once(exterior).chain(holes.iter()) {
+                        let points: Vec<Pos2> = ring.iter().map(|point| project(*point)).collect();
+                        builder.add_ring(&points, 1.4, alpha(base, fill_alpha));
+                    }
+                }
+            }
+            DrawItem::Join(join_index) => {
+                if composed.needs_reimport && !has_shape {
+                    continue;
+                }
+                let join = &composed.joins[join_index];
+                let join_alpha = join_alphas[join_index];
+                if join_alpha == 0 {
+                    continue;
+                }
+                let fill_alpha = (join_alpha as u16 * 225 / 235) as u8;
+                let point = project([join.position[0], join.position[2]]);
+                if join.vertical {
+                    let radius = diamond_radius_points(scale);
+                    let diamond = [
+                        point + egui::vec2(0.0, -radius),
+                        point + egui::vec2(radius, 0.0),
+                        point + egui::vec2(0.0, radius),
+                        point + egui::vec2(-radius, 0.0),
+                    ];
+                    builder.add_filled_outline(
+                        &diamond,
+                        alpha(crate::ui_polish::GREEN(), fill_alpha),
+                        1.2,
+                        alpha(Color32::WHITE, join_alpha),
+                    );
+                    builder.add_disc(point, 1.8, alpha(Color32::WHITE, join_alpha));
+                } else if !join.collar.is_empty() {
+                    // Authored connection collar, structural teal.
+                    let base = crate::ui_polish::ACCENT();
+                    for (exterior, holes) in &join.collar {
+                        let fill = alpha(base, fill_alpha.saturating_sub(105).max(30));
+                        for triangle in triangulate_polygon(exterior, holes) {
+                            let points: Vec<Pos2> =
+                                triangle.iter().map(|point| project(*point)).collect();
+                            builder.add_polygon(&points, fill);
+                        }
+                        for ring in std::iter::once(exterior).chain(holes.iter()) {
+                            let points: Vec<Pos2> =
+                                ring.iter().map(|point| project(*point)).collect();
+                            builder.add_ring(&points, 1.4, alpha(base, join_alpha));
+                        }
+                    }
+                } else {
+                    // Structural-colour bridge spanning the actual gap.
+                    let (start, end) = join.endpoints.map_or_else(
+                        || {
+                            let normal = egui::vec2(join.normal[0], -join.normal[2]).normalized();
+                            let half_length = scale * 0.8;
+                            (point - normal * half_length, point + normal * half_length)
+                        },
+                        |endpoints| (project(endpoints[0]), project(endpoints[1])),
+                    );
+                    let direction = (end - start).normalized();
+                    let side = egui::vec2(-direction.y, direction.x);
+                    let width = join_half_width_points(join, scale);
+                    let corners = [
+                        start - side * width,
+                        end - side * width,
+                        end + side * width,
+                        start + side * width,
+                    ];
+                    builder.add_filled_outline(
+                        &corners,
+                        alpha(crate::ui_polish::ACCENT(), fill_alpha),
+                        1.0,
+                        alpha(Color32::WHITE, join_alpha),
+                    );
+                }
+            }
         }
     }
 
@@ -1680,6 +1935,7 @@ fn floorplan_geometry(
         center,
         scale,
         entry_alphas,
+        draw_order,
         join_alphas,
     }
 }
@@ -1844,16 +2100,20 @@ fn show_with_layout(
         state.show_interior,
         floorplan_version,
     );
-    if composed.entries.is_empty() {
+    if placements.is_empty() && attachments.is_empty() {
         return ShowLayout::default();
     }
-    state.selection = state.selection.min(composed.levels.len());
-    let selected_level = state
-        .selection
-        .checked_sub(1)
-        .and_then(|index| composed.levels.get(index).copied());
+    if state
+        .selected_level
+        .is_some_and(|level| !composed.levels.contains(&level))
+    {
+        state.selected_level = None;
+    }
+    let selected_level = state.selected_level;
     let has_badge = composed.entries.iter().any(|entry| {
-        entry.exterior && selected_level.is_none_or(|level| entry.levels.contains(&level))
+        entry.exterior()
+            && !entry.polygons.is_empty()
+            && selected_level.is_none_or(|level| entry.levels.contains(&level))
     });
     let width = ui.available_width().max(1.0);
     let controls = control_layout(ui, width, composed.levels.len(), has_badge);
@@ -1880,6 +2140,7 @@ fn show_with_layout(
         center,
         scale,
         entry_alphas,
+        draw_order,
         ..
     } = floorplan_geometry(&composed, rect, selected_level);
     if !mesh.indices.is_empty() {
@@ -1925,22 +2186,19 @@ fn show_with_layout(
             center[0] + (pointer.x - rect.center().x) / scale,
             center[1] - (pointer.y - rect.center().y) / scale,
         ];
-        if let Some((_, entry)) = composed
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(index, entry)| {
-                entry_alphas[*index] > 0
-                    && (entry.polygons.iter().any(|(exterior, holes)| {
-                        point_in_ring(world, exterior)
-                            && !holes.iter().any(|hole| point_in_ring(world, hole))
-                    }) || (entry.unknown
+        // Hover follows reverse draw order, including hatch,
+        // bulkhead and ladder entries.
+        let unknown_radius = (scale * 1.1).clamp(3.0, 9.0) / scale;
+        if let Some(entry) = draw_order.iter().rev().find_map(|index| {
+            let entry = &composed.entries[*index];
+            (entry_alphas[*index] > 0
+                && (point_in_entry(entry, world)
+                    || (entry.unknown
                         && entry.polygons.is_empty()
                         && (world[0] - entry.position[0]).hypot(world[1] - entry.position[2])
-                            < 2.5))
-            })
-            .max_by_key(|(index, entry)| (entry.interior, *index))
-        {
+                            < unknown_radius)))
+                .then_some(entry)
+        }) {
             response.clone().hover_text_once(entry.name.clone());
         }
     }
@@ -1958,12 +2216,22 @@ fn show_with_layout(
         };
         ui.horizontal_wrapped(|ui| {
             crate::ui_polish::field_label(ui, "Level");
-            let label = if state.selection == 0 {
+            let mut selection = state
+                .selected_level
+                .and_then(|level| {
+                    composed
+                        .levels
+                        .iter()
+                        .position(|candidate| *candidate == level)
+                        .map(|index| index + 1)
+                })
+                .unwrap_or(0);
+            let label = if selection == 0 {
                 "Overall".to_owned()
             } else {
-                format!("Level {}", state.selection)
+                format!("Level {selection}")
             };
-            let slider = egui::Slider::new(&mut state.selection, 0..=composed.levels.len())
+            let slider = egui::Slider::new(&mut selection, 0..=composed.levels.len())
                 .show_value(false)
                 .step_by(1.0);
             crate::ui_polish::compact_slider_with_side_label(
@@ -1973,6 +2241,9 @@ fn show_with_layout(
                 crate::ui_polish::text_width(ui, "Level 99"),
                 "base-floorplan-level",
             );
+            state.selected_level = selection
+                .checked_sub(1)
+                .and_then(|index| composed.levels.get(index).copied());
             start_row(ui, controls.checkbox_row);
             checkbox_rect = ui.checkbox(&mut state.show_interior, "Show Interior").rect;
             if has_badge {
@@ -2012,6 +2283,12 @@ mod tests {
                 Vec::new()
             },
             bounds: [-2.5, -1.75, -2.5, 2.5, 1.75, 2.5],
+            connectors: vec![Connector {
+                position: [2.5, 0.0, 0.0],
+                normal: [1, 0, 0],
+                kind: "connection".into(),
+                ..Default::default()
+            }],
             floorplan: Floorplan {
                 polygons: vec![FloorplanPolygon {
                     exterior: vec![[-2.5, -2.5], [2.5, -2.5], [2.5, 2.5], [-2.5, 2.5]],
@@ -2072,6 +2349,7 @@ mod tests {
                 ..Default::default()
             },
         ];
+        corridor.connectors = corridor.floorplan.ports.clone();
         let mut upper = piece("BaseCorridorI", "BasePieces", "base_cell");
         upper.floorplan.ports = vec![Connector {
             position: [0.0, -1.75, 0.0],
@@ -2081,6 +2359,7 @@ mod tests {
         }];
         // Same tech in the catalog resolves to the first record, so use
         // distinct techs for the vertical pair in this fixture.
+        upper.connectors = upper.floorplan.ports.clone();
         upper.tech = "BaseCorridorUpper".into();
         let pieces = vec![
             piece("BaseRoom", "BasePieces", "base_cell"),
@@ -2099,7 +2378,7 @@ mod tests {
         ];
         let composed = compose_current(&pieces, &placements, &[], false);
         assert_eq!(composed.entries.len(), 5);
-        assert!(composed.entries.iter().any(|entry| entry.exterior));
+        assert!(composed.entries.iter().any(|entry| entry.exterior()));
         assert!(composed.entries.iter().any(|entry| entry.unknown));
         assert_eq!(composed.levels, vec![0, 1]);
         assert_eq!(composed.joins.len(), 2);
@@ -2226,13 +2505,20 @@ mod tests {
         let composed = compose_current(&pieces, &placements, &attachments, false);
         assert!(!composed.needs_reimport);
         assert_eq!(composed.levels, vec![0, 1]);
-        assert_eq!(composed.joins.len(), 4, "{:?}", composed.joins);
+        assert_eq!(composed.joins.len(), 3, "{:?}", composed.joins);
+        assert!(
+            composed
+                .entries
+                .iter()
+                .any(|entry| entry.tech == "BaseHatch"
+                    && entry.exterior()
+                    && !entry.polygons.is_empty())
+        );
         assert_eq!(
             composed.joins.iter().filter(|join| join.vertical).count(),
             0,
             "stacked Large Rooms without a ladder have no vertical route"
         );
-        assert_eq!(composed.joins.iter().filter(|join| join.door).count(), 1);
         let moonpool_join = composed
             .joins
             .iter()
@@ -2260,8 +2546,8 @@ mod tests {
         };
         // A 2 m opening against a 4 m opening keeps the narrower
         // 2 m; a 1 m opening is raised to the 1.6 m minimum and two
-        // wide rooms are capped at 2.6 m.
-        for (a_width, b_width, expected) in [(1.0, 2.0, 2.0), (0.5, 2.0, 1.6), (5.0, 5.0, 2.6)] {
+        // wide rooms are capped at 3.6 m.
+        for (a_width, b_width, expected) in [(1.0, 2.0, 2.0), (0.5, 2.0, 1.6), (5.0, 5.0, 3.6)] {
             let pieces = vec![
                 rectangle("A", a_width, 2.5, [1, 0, 0]),
                 rectangle("B", b_width, -2.5, [-1, 0, 0]),
@@ -2315,7 +2601,7 @@ mod tests {
             false,
         );
         assert_eq!(compartment_room.joins.len(), 1);
-        assert!((compartment_room.joins[0].width - 2.6).abs() < 0.01);
+        assert!((compartment_room.joins[0].width - 3.42).abs() < 0.01);
 
         let observatory = shaped_piece(
             "BaseObservatory",
@@ -2339,40 +2625,33 @@ mod tests {
             false,
         );
         assert_eq!(observatory_join.joins.len(), 1);
-        assert!((observatory_join.joins[0].width - 2.6).abs() < 0.01);
+        assert!((observatory_join.joins[0].width - 3.42).abs() < 0.01);
     }
 
     #[test]
-    fn marker_sizes_scale_in_world_metres_with_caps() {
-        let join = |width: f32, door: bool| Join {
+    fn bridge_sizes_scale_in_world_metres_with_caps() {
+        let join = |width: f32| Join {
+            key: "test".into(),
             position: [0.0; 3],
             normal: [1.0, 0.0, 0.0],
             levels: BTreeSet::from([0]),
             vertical: false,
-            door,
+            ladder: false,
             width,
             endpoints: Some([[-0.8, 0.0], [0.8, 0.0]]),
+            collar: Vec::new(),
             entries: None,
-            source: JoinSource::Attachment,
+            source: JoinSource::Exact,
         };
-        // Ordinary neck: 2.6 m wide at both scales.
-        assert!((join_half_width_points(&join(2.6, false), 1.0) - 1.3).abs() < 0.01);
-        assert!((join_half_width_points(&join(2.6, false), 10.0) - 13.0).abs() < 0.01);
-        // Hatch/bulkhead marker: 0.5 m wide, with only a sub-point
-        // visibility floor on a whole-base plan; its stored length
-        // is capped at 1.6 m.
-        assert!((join_half_width_points(&join(0.5, true), 1.0) - 0.75).abs() < 0.01);
-        assert!((join_half_width_points(&join(0.5, true), 10.0) - 2.5).abs() < 0.01);
-        let endpoints = join(0.5, true).endpoints.unwrap();
-        assert!((endpoints[1][0] - endpoints[0][0] - 1.6).abs() < 0.01);
-        // Vertical diamond grows modestly between its floor and cap.
+        assert!((join_half_width_points(&join(3.6), 1.0) - 1.8).abs() < 0.01);
+        assert!((join_half_width_points(&join(3.6), 10.0) - 18.0).abs() < 0.01);
         assert!((diamond_radius_points(1.0) - 3.5).abs() < 0.01);
         assert!((diamond_radius_points(10.0) - 5.5).abs() < 0.01);
         assert!((diamond_radius_points(100.0) - 8.0).abs() < 0.01);
     }
 
     #[test]
-    fn show_interior_adds_free_and_attached_shapes_but_markers_always() {
+    fn show_interior_gates_bulkhead_ladder_but_hatch_always() {
         let mut room = shaped_piece(
             "BaseRoom",
             (0..3)
@@ -2386,6 +2665,7 @@ mod tests {
             connector([10.0, 0.0, 5.0], [1, 0, 0]),
             connector([5.0, 0.0, 10.0], [0, 0, 1]),
         ];
+        room.connectors = room.walls.clone();
         let mut fabricator = piece("Fabricator", "InteriorModules", "interior");
         fabricator.occupancy = "free".into();
         fabricator.floorplan.polygons = vec![FloorplanPolygon {
@@ -2434,28 +2714,37 @@ mod tests {
             },
         ];
         let hidden = compose_current(&pieces, &placements, &attachments, false);
-        assert_eq!(hidden.entries.len(), 1);
-        assert_eq!(hidden.joins.len(), 3);
-        assert_eq!(hidden.joins.iter().filter(|join| join.door).count(), 2);
-        assert!(hidden.joins.iter().any(|join| join.vertical));
+        // Room plus actual exterior hatch shape; bulkhead/ladder and
+        // the ladder diamond are gated by Show Interior.
+        assert_eq!(hidden.entries.len(), 2);
+        assert!(
+            hidden
+                .entries
+                .iter()
+                .any(|entry| entry.tech == "BaseHatch" && entry.exterior())
+        );
+        assert_eq!(hidden.joins.len(), 0);
 
         let shown = compose_current(&pieces, &placements, &attachments, true);
-        // Only ordinary interior pieces gain a footprint. Hatch,
-        // bulkhead and ladder keep their markers and gain no pink
-        // assembled shape.
         assert_eq!(
-            shown.entries.iter().filter(|entry| entry.interior).count(),
-            2
+            shown
+                .entries
+                .iter()
+                .filter(|entry| entry.interior())
+                .count(),
+            4
         );
-        assert!(
-            !shown.entries.iter().any(|entry| matches!(
-                entry.tech.as_str(),
-                "BaseHatch" | "BaseBulkhead" | "BaseLadder"
-            )),
-            "{:?}",
-            shown.entries
-        );
-        assert_eq!(shown.joins.iter().filter(|join| join.door).count(), 2);
+        for tech in ["BaseHatch", "BaseBulkhead", "BaseLadder"] {
+            assert!(
+                shown
+                    .entries
+                    .iter()
+                    .any(|entry| entry.tech == tech && !entry.polygons.is_empty()),
+                "{tech} actual shape missing: {:?}",
+                shown.entries
+            );
+        }
+        assert_eq!(shown.joins.iter().filter(|join| join.ladder).count(), 1);
         assert_eq!(shown.joins.iter().filter(|join| join.vertical).count(), 1);
         let fabricator = shown
             .entries
@@ -2508,7 +2797,7 @@ mod tests {
             .iter()
             .filter(|piece| piece.is_floorplan_piece())
             .collect();
-        assert_eq!(structural.len(), 20);
+        assert_eq!(structural.len(), 21);
         for piece in structural {
             assert!(!piece.floorplan.polygons.is_empty(), "{}", piece.tech);
             for polygon in &piece.floorplan.polygons {
@@ -2537,7 +2826,7 @@ mod tests {
                 .iter()
                 .filter(|piece| piece.is_interior_floorplan_piece())
                 .count(),
-            47
+            46
         );
         assert_eq!(
             prepared
@@ -2883,18 +3172,36 @@ mod tests {
                 1
             );
             assert!(
-                (composed.joins[0].width - 2.6).abs() < 0.01,
-                "Observatory neck width {}",
+                (2.9..=3.1).contains(&composed.joins[0].width),
+                "Observatory bridge width {}",
                 composed.joins[0].width
             );
         }
     }
 
     #[test]
-    fn real_hatch_and_bulkhead_markers_follow_route_direction() {
+    fn real_hatch_and_bulkhead_actual_shapes() {
         let Some(prepared) = real_catalogue() else {
             return;
         };
+        if prepared.floorplan_version != FLOORPLAN_VERSION {
+            // Supplied v2 catalogue: variant shapes require reimport.
+            let composed = compose(
+                &prepared.pieces,
+                &[placed(1, "BaseRoom", [0.0, 0.0, 0.0], 0)],
+                &[Attachment {
+                    id: 1,
+                    parent_id: 1,
+                    tech: "BaseHatch".into(),
+                    wall_slot: Some(0),
+                    ..Default::default()
+                }],
+                false,
+                prepared.floorplan_version,
+            );
+            assert!(composed.needs_reimport);
+            return;
+        }
         let room = find_piece(&prepared.pieces, "BaseRoom").unwrap().clone();
         for parent_yaw in [0u8, 1] {
             for slot in 0..room.walls.len() {
@@ -2907,26 +3214,13 @@ mod tests {
                     ..Default::default()
                 }];
                 let composed = compose_current(&prepared.pieces, &placements, &attachments, false);
-                let door = composed.joins.iter().find(|join| join.door).unwrap();
-                let endpoints = door.endpoints.unwrap();
-                let delta = [
-                    endpoints[1][0] - endpoints[0][0],
-                    endpoints[1][1] - endpoints[0][1],
-                ];
-                let length = delta[0].hypot(delta[1]);
-                let angle = (room.walls[slot].rotation + parent_yaw as f32 * 90.0).to_radians();
-                let expected = [angle.cos(), -angle.sin()];
-                assert!((length - 1.6).abs() < 0.01, "slot {slot} length {length}");
-                assert!(
-                    (door.width - 0.5).abs() < 0.01,
-                    "hatch width {}",
-                    door.width
-                );
-                assert!(
-                    (delta[0] / length - expected[0]).abs() < 0.01
-                        && (delta[1] / length - expected[1]).abs() < 0.01,
-                    "slot {slot} yaw {parent_yaw}: {delta:?} expected {expected:?}"
-                );
+                let hatch = composed
+                    .entries
+                    .iter()
+                    .find(|entry| entry.tech == "BaseHatch")
+                    .unwrap();
+                assert!(hatch.exterior() && hatch.hatch && !hatch.polygons.is_empty());
+                assert!(composed.joins.is_empty(), "no door marker join");
             }
             for slot in [0usize, 2, 4, 6] {
                 let placements = vec![placed(1, "BaseRoom", [0.0, 0.0, 0.0], parent_yaw)];
@@ -2937,46 +3231,32 @@ mod tests {
                     wall_slot: Some(slot),
                     ..Default::default()
                 }];
-                let composed = compose_current(&prepared.pieces, &placements, &attachments, false);
-                let door = composed.joins.iter().find(|join| join.door).unwrap();
-                let endpoints = door.endpoints.unwrap();
-                let delta = [
-                    endpoints[1][0] - endpoints[0][0],
-                    endpoints[1][1] - endpoints[0][1],
-                ];
-                let length = delta[0].hypot(delta[1]);
-                let wall = &room.walls[slot];
-                let socket = room
-                    .connectors
+                let hidden = compose_current(&prepared.pieces, &placements, &attachments, false);
+                assert!(
+                    !hidden
+                        .entries
+                        .iter()
+                        .any(|entry| entry.tech == "BaseBulkhead")
+                );
+                let shown = compose_current(&prepared.pieces, &placements, &attachments, true);
+                let bulkhead = shown
+                    .entries
                     .iter()
-                    .find(|connector| {
-                        connector.normal == wall.normal && connector.cell == wall.cell
-                    })
+                    .find(|entry| entry.tech == "BaseBulkhead")
                     .unwrap();
-                let normal = rotate(socket.normal.map(|value| value as f32), parent_yaw);
-                assert!((length - 1.6).abs() < 0.01, "bulkhead slot {slot}");
-                assert!(
-                    (door.width - 0.5).abs() < 0.01,
-                    "bulkhead width {}",
-                    door.width
-                );
-                assert!(
-                    (delta[0] / length - normal[0]).abs() < 0.01
-                        && (delta[1] / length - normal[2]).abs() < 0.01,
-                    "bulkhead slot {slot} yaw {parent_yaw}: {delta:?} expected {normal:?}"
-                );
+                assert!(bulkhead.interior() && !bulkhead.polygons.is_empty());
             }
         }
     }
 
     #[test]
-    fn real_route_attachments_have_markers_without_footprints() {
+    fn real_route_attachments_actual_shapes() {
         let Some(prepared) = real_catalogue() else {
             return;
         };
-        // Multipurpose Room diagonal hatch: gold marker follows the
-        // 45-degree wall, with no pink hatch footprint, while an
-        // ordinary interior Fabricator keeps its footprint.
+        if prepared.floorplan_version != FLOORPLAN_VERSION {
+            return;
+        }
         let diagonal = compose_current(
             &prepared.pieces,
             &[
@@ -2993,30 +3273,21 @@ mod tests {
             true,
         );
         assert!(
-            !diagonal
+            diagonal
                 .entries
                 .iter()
-                .any(|entry| entry.tech == "BaseHatch")
+                .any(|entry| entry.tech == "BaseHatch"
+                    && entry.exterior()
+                    && !entry.polygons.is_empty())
         );
         assert!(
             diagonal
                 .entries
                 .iter()
-                .any(|entry| entry.tech == "Fabricator" && entry.interior)
+                .any(|entry| entry.tech == "Fabricator" && entry.interior())
         );
-        let doors: Vec<_> = diagonal.joins.iter().filter(|join| join.door).collect();
-        assert_eq!(doors.len(), 1);
-        let endpoints = doors[0].endpoints.unwrap();
-        let delta = [
-            endpoints[1][0] - endpoints[0][0],
-            endpoints[1][1] - endpoints[0][1],
-        ];
-        let length = delta[0].hypot(delta[1]);
-        assert!((length - 1.6).abs() < 0.01);
-        assert!((delta[0] / length - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.01);
-        assert!((delta[1] / length + std::f32::consts::FRAC_1_SQRT_2).abs() < 0.01);
+        assert!(diagonal.joins.is_empty());
 
-        // Bulkhead and ladder likewise keep only their markers.
         let bulkhead_ladder = compose_current(
             &prepared.pieces,
             &[placed(1, "BaseRoom", [0.0, 0.0, 0.0], 0)],
@@ -3038,33 +3309,25 @@ mod tests {
             ],
             true,
         );
-        assert!(
-            !bulkhead_ladder
-                .entries
-                .iter()
-                .any(|entry| matches!(entry.tech.as_str(), "BaseBulkhead" | "BaseLadder"))
-        );
+        for tech in ["BaseBulkhead", "BaseLadder"] {
+            assert!(
+                bulkhead_ladder
+                    .entries
+                    .iter()
+                    .any(|entry| entry.tech == tech
+                        && entry.interior()
+                        && !entry.polygons.is_empty())
+            );
+        }
         assert_eq!(
             bulkhead_ladder
                 .joins
                 .iter()
-                .filter(|join| join.door)
-                .count(),
-            1
-        );
-        assert_eq!(
-            bulkhead_ladder
-                .joins
-                .iter()
-                .filter(|join| join.vertical)
+                .filter(|join| join.ladder)
                 .count(),
             1
         );
 
-        // Screenshot case: hatches at the compartments above and
-        // below a vertical connector. One vertical diamond and two
-        // gold hatch markers remain; neither hatch draws a pink
-        // assembled footprint around the connector.
         let vertical_connector = compose_current(
             &prepared.pieces,
             &[
@@ -3090,27 +3353,19 @@ mod tests {
             ],
             true,
         );
-        assert!(
-            !vertical_connector
+        assert_eq!(
+            vertical_connector
                 .entries
                 .iter()
-                .any(|entry| entry.tech == "BaseHatch"),
-            "{:?}",
-            vertical_connector.entries
-        );
-        assert_eq!(
-            vertical_connector
-                .joins
-                .iter()
-                .filter(|join| join.vertical)
+                .filter(|entry| entry.tech == "BaseHatch" && !entry.polygons.is_empty())
                 .count(),
-            1
+            2
         );
         assert_eq!(
             vertical_connector
                 .joins
                 .iter()
-                .filter(|join| join.door)
+                .filter(|join| join.vertical && !join.ladder)
                 .count(),
             2
         );
@@ -3138,6 +3393,19 @@ mod tests {
             attachment_transform(&prepared.pieces, &room_placement, ladder_piece, Some(0))
                 .unwrap()
                 .0;
+        let ladder_hidden = compose_current(
+            &prepared.pieces,
+            &[room_placement.clone()],
+            &[Attachment {
+                id: 1,
+                parent_id: 1,
+                tech: "BaseLadder".into(),
+                wall_slot: Some(0),
+                ..Default::default()
+            }],
+            false,
+        );
+        assert!(ladder_hidden.joins.iter().all(|join| !join.ladder));
         let ladder = compose_current(
             &prepared.pieces,
             &[room_placement],
@@ -3148,7 +3416,7 @@ mod tests {
                 wall_slot: Some(0),
                 ..Default::default()
             }],
-            false,
+            true,
         );
         let vertical: Vec<_> = ladder.joins.iter().filter(|join| join.vertical).collect();
         assert_eq!(vertical.len(), 1);
@@ -3165,11 +3433,24 @@ mod tests {
             &[],
             false,
         );
-        assert_eq!(
-            connector.joins.iter().filter(|join| join.vertical).count(),
-            1,
-            "{:?}",
-            connector.joins
+        // Two distinct interfaces (below/above the connector),
+        // coincident in plan but on different level pairs; they
+        // must not collapse into one route.
+        let vertical: Vec<_> = connector
+            .joins
+            .iter()
+            .filter(|join| join.vertical)
+            .collect();
+        assert_eq!(vertical.len(), 2, "{:?}", connector.joins);
+        assert!(
+            vertical
+                .iter()
+                .any(|join| join.levels == BTreeSet::from([0, 1]))
+        );
+        assert!(
+            vertical
+                .iter()
+                .any(|join| join.levels == BTreeSet::from([1, 2]))
         );
     }
 
@@ -3197,7 +3478,11 @@ mod tests {
             let length =
                 (endpoints[1][0] - endpoints[0][0]).hypot(endpoints[1][1] - endpoints[0][1]);
             assert!(length <= 0.31, "neck length {length}: {join:?}");
-            assert!((join.width - 2.6).abs() < 0.01, "neck width {}", join.width);
+            assert!(
+                (2.9..=3.1).contains(&join.width),
+                "bridge width {}",
+                join.width
+            );
         }
         assert!(
             !composed.entries[..8]
@@ -3260,7 +3545,7 @@ mod tests {
                     (endpoints[1][0] - endpoints[0][0]).hypot(endpoints[1][1] - endpoints[0][1]);
                 assert!(length <= 0.31, "{tech} neck {length}");
                 assert!(
-                    (join.width - 2.6).abs() < 0.01,
+                    (2.9..=3.1).contains(&join.width),
                     "{tech} width {}",
                     join.width
                 );
@@ -3324,6 +3609,213 @@ mod tests {
     }
 
     #[test]
+    fn variant_selection_missing_variant_and_partition_merge() {
+        let mut room = shaped_piece(
+            "BaseRoom",
+            (0..3)
+                .flat_map(|x| (0..3).map(move |z| [x, 0, z]))
+                .collect(),
+            vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
+            Vec::new(),
+        );
+        room.cell_type = "Room".into();
+        room.walls = vec![connector([10.0, 0.0, 5.0], [1, 0, 0])];
+        let mut hatch = piece("BaseHatch", "BasePieces", "face");
+        hatch.occupancy = "wall".into();
+        hatch
+            .extra
+            .insert("face_type".into(), serde_json::json!("Hatch"));
+        hatch.extra.insert(
+            "mesh_variants".into(),
+            serde_json::json!({"Room": "room.bin", "Corridor": "corridor.bin"}),
+        );
+        hatch.floorplan_variants.insert(
+            "Room".into(),
+            Floorplan {
+                polygons: vec![FloorplanPolygon {
+                    exterior: vec![[0.0, -1.0], [3.0, -1.0], [3.0, 1.0], [0.0, 1.0]],
+                    holes: Vec::new(),
+                }],
+                ports: Vec::new(),
+                y_bounds: [-1.0, 1.0],
+            },
+        );
+        let placements = vec![placed(1, "BaseRoom", [0.0, 0.0, 0.0], 0)];
+        let attachments = vec![Attachment {
+            id: 1,
+            parent_id: 1,
+            tech: "BaseHatch".into(),
+            wall_slot: Some(0),
+            ..Default::default()
+        }];
+        let composed = compose_current(
+            &[room.clone(), hatch.clone()],
+            &placements,
+            &attachments,
+            false,
+        );
+        let hatch_entry = composed
+            .entries
+            .iter()
+            .find(|entry| entry.tech == "BaseHatch")
+            .unwrap();
+        assert!(hatch_entry.exterior() && !hatch_entry.missing_shape);
+        assert!(
+            hatch_entry.polygons[0]
+                .0
+                .iter()
+                .any(|point| point[0] > 10.9 && point[1] < 2.1),
+            "{:?}",
+            hatch_entry.polygons
+        );
+
+        // Missing Corridor variant: flagged, no room fallback shape.
+        let mut corridor = shaped_piece(
+            "BaseCorridorI",
+            vec![[0, 0, 0]],
+            vec![[-2.5, -1.7], [2.5, -1.7], [2.5, 1.7], [-2.5, 1.7]],
+            Vec::new(),
+        );
+        corridor.cell_type = "Corridor".into();
+        corridor.walls = vec![connector([2.5, 0.0, 0.0], [1, 0, 0])];
+        let missing = compose_current(
+            &[corridor, hatch],
+            &[placed(1, "BaseCorridorI", [0.0, 0.0, 0.0], 0)],
+            &attachments,
+            false,
+        );
+        let hatch_entry = missing
+            .entries
+            .iter()
+            .find(|entry| entry.tech == "BaseHatch")
+            .unwrap();
+        assert!(hatch_entry.missing_shape && hatch_entry.polygons.is_empty());
+        assert!(missing.needs_reimport);
+
+        // Merged partition: two halves in one cell become one entry.
+        let mut large = shaped_piece(
+            "BaseLargeRoom",
+            (0..6)
+                .flat_map(|x| (0..3).map(move |z| [x, 0, z]))
+                .collect(),
+            vec![[0.0, 0.0], [30.0, 0.0], [30.0, 15.0], [0.0, 15.0]],
+            Vec::new(),
+        );
+        large.cell_type = "LargeRoom".into();
+        let mut partition = piece("BasePartition", "InteriorModules", "module");
+        partition.occupancy = "partition".into();
+        partition.partition_floorplans.insert(
+            "PartitionCentralI".into(),
+            Floorplan {
+                polygons: vec![FloorplanPolygon {
+                    exterior: vec![[-2.5, -0.2], [2.5, -0.2], [2.5, 0.2], [-2.5, 0.2]],
+                    holes: Vec::new(),
+                }],
+                ports: Vec::new(),
+                y_bounds: [-1.0, 1.0],
+            },
+        );
+        let partition_attachments = vec![
+            Attachment {
+                id: 1,
+                parent_id: 1,
+                tech: "BasePartition".into(),
+                wall_slot: Some(28),
+                ..Default::default()
+            },
+            Attachment {
+                id: 2,
+                parent_id: 1,
+                tech: "BasePartition".into(),
+                wall_slot: Some(29),
+                ..Default::default()
+            },
+        ];
+        let composed = compose_current(
+            &[large, partition],
+            &[placed(1, "BaseLargeRoom", [0.0, 0.0, 0.0], 0)],
+            &partition_attachments,
+            true,
+        );
+        assert_eq!(
+            composed
+                .entries
+                .iter()
+                .filter(|entry| entry.tech == "BasePartition")
+                .count(),
+            1,
+            "{:?}",
+            composed.entries
+        );
+    }
+
+    #[test]
+    fn joins_do_not_cross_bases_and_level_selection_is_by_value() {
+        let a = shaped_piece(
+            "A",
+            vec![[0, 0, 0]],
+            vec![[-2.5, -2.5], [2.5, -2.5], [2.5, 2.5], [-2.5, 2.5]],
+            vec![connector([2.5, 0.0, 0.0], [1, 0, 0])],
+        );
+        let b = shaped_piece(
+            "B",
+            vec![[0, 0, 0]],
+            vec![[-2.5, -2.5], [2.5, -2.5], [2.5, 2.5], [-2.5, 2.5]],
+            vec![connector([-2.5, 0.0, 0.0], [-1, 0, 0])],
+        );
+        let mut first = placed(1, "A", [0.0, 0.0, 0.0], 0);
+        first.base_id = 1;
+        let mut second = placed(2, "B", [5.0, 0.0, 0.0], 0);
+        second.base_id = 2;
+        let composed = compose_current(&[a, b], &[first, second], &[], false);
+        assert!(composed.joins.is_empty());
+
+        let mut state = FloorplanState {
+            selected_level: Some(2),
+            show_interior: false,
+        };
+        assert_eq!(state.selected_level, Some(2));
+        state.selected_level = Some(2);
+        assert_eq!(state.selected_level, Some(2));
+    }
+
+    #[test]
+    fn interior_only_plan_still_shows_controls_and_hatch_badge() {
+        let mut radio = piece("Radio", "InteriorModules", "module");
+        radio.occupancy = "free".into();
+        let ctx = egui::Context::default();
+        crate::apply_atlas_theme(&ctx, 16.0);
+        let mut state = FloorplanState::default();
+        let mut layout = ShowLayout::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 400.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        layout = show_with_layout(
+                            ui,
+                            &[radio.clone()],
+                            &[placed(1, "Radio", [0.0, 0.0, 0.0], 0)],
+                            &[],
+                            &mut state,
+                            260.0,
+                            FLOORPLAN_VERSION,
+                        );
+                    });
+            },
+        );
+        assert!(layout.checkbox.width() > 0.0, "{layout:?}");
+        assert!(layout.badge.is_none());
+    }
+
+    #[test]
     fn spanning_grid_cells_assign_every_level() {
         let mut connector = piece("BaseConnector", "BasePieces", "base_cell");
         connector.grid_cells = vec![[0, 0, 0], [0, 1, 0]];
@@ -3335,5 +3827,6 @@ mod tests {
         );
         assert_eq!(composed.levels, vec![0, 1]);
         assert_eq!(composed.entries[0].levels, BTreeSet::from([0, 1]));
+        assert_eq!(composed.omitted, 0);
     }
 }

@@ -428,13 +428,9 @@ impl Events {
                 ui.set_max_width(width);
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                 crate::ui_polish::page_header(ui, crate::game_profile::capabilities().events_title);
-                import = ui
-                    .button(if document.media_version == 0 {
-                        "Import Audio"
-                    } else {
-                        "Refresh Events"
-                    })
-                    .clicked();
+                if document.media_version == 0 {
+                    import = ui.button("Import Audio").clicked();
+                }
                 crate::ui_polish::search_field(
                     ui,
                     &mut self.search,
@@ -1567,6 +1563,59 @@ mod tests {
         assert_eq!(document.events[0].id, "real");
         assert_eq!(document.events[0].title, "Real");
         assert_eq!(document.events[0].category, "Story");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn events_load_automatically_without_refresh_button() {
+        let directory = std::env::temp_dir().join(format!(
+            "atlas-event-no-refresh-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("events.json"),
+            r#"{"schema_version":1,"media_version":1,"events":[{"id":"signal","title":"Arrival","category":"Radio","message":"A transmission"}]}"#,
+        )
+        .unwrap();
+        let mut app = Events::new_lazy(directory.clone());
+        assert!(app.document.is_none());
+        let ctx = egui::Context::default();
+        crate::apply_atlas_theme(&ctx, 16.0);
+        let mut import = true;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1100.0, 750.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                import = app.ui(ctx, false);
+            },
+        );
+        assert!(!import);
+        assert_eq!(app.document.as_ref().unwrap().events.len(), 1);
+        let labels = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(!labels.contains(&"Refresh Events"), "{labels:?}");
+        assert!(labels.contains(&"Arrival"), "{labels:?}");
+        assert!(
+            labels
+                .iter()
+                .any(|label| label.contains("Search events, messages or triggers")),
+            "{labels:?}"
+        );
         std::fs::remove_dir_all(directory).unwrap();
     }
     #[test]

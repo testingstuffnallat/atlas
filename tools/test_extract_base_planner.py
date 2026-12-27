@@ -7,6 +7,7 @@ path rather than a hand-written expectation.
 """
 
 import json
+import re
 import os
 import struct
 import threading
@@ -493,6 +494,23 @@ class FloorplanTests(unittest.TestCase):
             self.assertEqual(floorplan["y_bounds"], [-2.0, 2.0])
 
     def test_structural_and_interior_floorplan_classification(self):
+        self.assertEqual(planner.FLOORPLAN_VERSION, 3)
+        rust = (
+            Path(__file__).resolve().parents[1]
+            / "src"
+            / "base_planner_rules.rs"
+        ).read_text()
+        match = re.search(r"pub const FLOORPLAN_VERSION: u64 = (\d+);", rust)
+        self.assertIsNotNone(match)
+        self.assertEqual(int(match.group(1)), planner.FLOORPLAN_VERSION)
+        self.assertEqual(
+            planner.floorplan_class("Miscellaneous", "base_cell"),
+            "structural",
+        )
+        self.assertEqual(
+            planner.floorplan_class("BasePieces", "face", "BaseHatch", "Hatch"),
+            "exterior",
+        )
         self.assertTrue(planner.floorplan_piece("BasePieces", "base_cell"))
         self.assertTrue(planner.floorplan_piece("ExteriorModules", "exterior"))
         for group, kind in [
@@ -552,9 +570,13 @@ class FloorplanTests(unittest.TestCase):
             planner.validate_floorplans([piece]),
             {
                 "structural_pieces": 1,
+                "exterior_pieces": 0,
                 "interior_pieces": 0,
                 "footprints": 1,
                 "interior_footprints": 0,
+                "variant_footprints": 0,
+                "partition_footprints": 0,
+                "connection_footprints": 0,
                 "zero_geometry_pieces": 0,
                 "polygons": 1,
                 "holes": 1,
@@ -595,6 +617,56 @@ class FloorplanTests(unittest.TestCase):
         self.assertEqual(counts["interior_footprints"], 1)
         self.assertEqual(counts["zero_geometry_pieces"], 1)
 
+    def test_floorplan_validation_variants_partitions_and_caps(self):
+        record = {
+            "polygons": [
+                {
+                    "exterior": [[-1, -1], [1, -1], [1, 1], [-1, 1]],
+                    "holes": [],
+                }
+            ],
+            "ports": [],
+            "y_bounds": [-1, 1],
+        }
+        piece = {
+            "tech": "BaseHatch",
+            "name": "Hatch",
+            "builder_group": "BasePieces",
+            "kind": "face",
+            "face_type": "Hatch",
+            "bounds": [-1, -1, -1, 1, 1, 1],
+            "grid_cells": [],
+            "floorplan": record,
+            "mesh_variants": {"Room": "room.bin", "Corridor": "corridor.bin"},
+            "floorplan_variants": {"Room": record, "Corridor": record},
+            "partition_meshes": {"PartitionCentralI": "partition.bin"},
+            "partition_floorplans": {"PartitionCentralI": record},
+            "mesh_parts": [{"connection_floorplan": record}],
+        }
+        counts = planner.validate_floorplans([piece])
+        self.assertEqual(counts["exterior_pieces"], 1)
+        self.assertEqual(counts["variant_footprints"], 2)
+        self.assertEqual(counts["partition_footprints"], 1)
+        self.assertEqual(counts["connection_footprints"], 1)
+
+        missing = dict(piece)
+        missing["floorplan_variants"] = {"Room": record}
+        with self.assertRaisesRegex(ValueError, "variant keys differ"):
+            planner.validate_floorplans([missing])
+        with self.assertRaisesRegex(ValueError, "duplicate tech"):
+            planner.validate_floorplans([piece, piece])
+
+        too_many_ports = dict(piece)
+        too_many_ports["floorplan"] = {
+            **record,
+            "ports": [
+                {"position": [0, 0, 0], "normal": [1, 0, 0], "kind": "connection"}
+            ]
+            * 65,
+        }
+        with self.assertRaisesRegex(ValueError, "exceeds polygon/port limits"):
+            planner.validate_floorplans([too_many_ports])
+
     def test_floorplan_is_catalogue_owned_in_split(self):
         result = {
             "schema_version": 1,
@@ -602,6 +674,9 @@ class FloorplanTests(unittest.TestCase):
                 {
                     "tech": "BaseRoom",
                     "floorplan": {"polygons": [{"exterior": [[0, 0]]}]},
+                    "floorplan_variants": {"Room": {"polygons": []}},
+                    "partition_floorplans": {"PartitionCentralI": {"polygons": []}},
+                    "opening_connection_floorplan": {"polygons": []},
                     "integrity": 3,
                 }
             ],
@@ -611,8 +686,14 @@ class FloorplanTests(unittest.TestCase):
         catalogue = planner.split_document(result, "builder-catalogue")
         rules = planner.split_document(result, "placement-rules")
         self.assertEqual(catalogue["floorplan_version"], planner.FLOORPLAN_VERSION)
-        self.assertIn("floorplan", catalogue["pieces"][0])
-        self.assertNotIn("floorplan", rules["pieces"][0])
+        for field in (
+            "floorplan",
+            "floorplan_variants",
+            "partition_floorplans",
+            "opening_connection_floorplan",
+        ):
+            self.assertIn(field, catalogue["pieces"][0])
+            self.assertNotIn(field, rules["pieces"][0])
 
 
 if __name__ == "__main__":

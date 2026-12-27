@@ -1931,14 +1931,7 @@ impl Planner {
         let Some(variants) = piece.extra.get("mesh_variants") else {
             return &piece.mesh;
         };
-        let short = slot
-            .and_then(|slot| parent.walls.get(slot))
-            .is_some_and(|wall| wall.normal[0] != 0);
-        let key = if short && matches!(parent.cell_type.as_str(), "Moonpool" | "LargeRoom") {
-            format!("{}Short", parent.cell_type)
-        } else {
-            parent.cell_type.clone()
-        };
+        let key = rules::attachment_variant_key(parent, slot);
         variants
             .get(&key)
             .or_else(|| variants.get(&parent.cell_type))

@@ -29,6 +29,13 @@ use std::{
 };
 // Shared palette and chrome helpers; submodules see them via `super::*`.
 use crate::ui_polish::{ACCENT, GOLD, GREEN, MUTED, RED, badge, card, metric_row as metrics};
+fn floorplan_plan_key(plan: &Value) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    plan.to_string().hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
 #[derive(Default, Clone, Copy, PartialEq)]
 pub enum View {
     #[default]
@@ -1048,7 +1055,12 @@ impl Dashboard {
         let plan = &base["plan"];
         let rooms = plan["placements"].as_array().map(Vec::len);
         metrics(ui, &saved_base_metrics(base));
-        let floorplan_key = format!("{}:{}", self.base_index, label(base, "id"));
+        let floorplan_key = format!(
+            "{}:{}:{}",
+            self.base_index,
+            label(base, "id"),
+            floorplan_plan_key(plan)
+        );
         if self.saved_floorplan_key != floorplan_key {
             self.saved_floorplan_key = floorplan_key;
             self.saved_floorplan = Default::default();

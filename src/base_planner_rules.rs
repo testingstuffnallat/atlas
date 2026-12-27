@@ -10,7 +10,7 @@ pub const CELL_SIZE: [f32; 3] = [5.0, 3.5, 5.0];
 /// Current imported floorplan record version. Keep in step with
 /// `FLOORPLAN_VERSION` in tools/extract_base_planner.py; an older
 /// Builder Catalogue is Stale rather than silently drawn.
-pub const FLOORPLAN_VERSION: u64 = 2;
+pub const FLOORPLAN_VERSION: u64 = 3;
 /// Secondary decorative polygons below both limits are removed at
 /// import and again during catalogue preparation for older imports.
 /// The largest polygon is always retained for small exterior pieces.
@@ -229,9 +229,39 @@ pub struct Piece {
     pub integrity: f32,
     pub power: serde_json::Value,
     pub floorplan: Floorplan,
+    /// Owner-specific silhouettes keyed exactly like `mesh_variants`.
+    #[serde(default)]
+    pub floorplan_variants: BTreeMap<String, Floorplan>,
+    /// Merged partition silhouettes keyed exactly like
+    /// `partition_meshes`.
+    #[serde(default)]
+    pub partition_floorplans: BTreeMap<String, Floorplan>,
+    /// Observatory authored connection-collar silhouette.
+    #[serde(default)]
+    pub opening_connection_floorplan: Floorplan,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FloorplanClass {
+    Structural,
+    Exterior,
+    Interior,
+}
+
+/// Shared owner-variant key for 3D mesh and floorplan silhouette
+/// selection, including Moonpool/Large Room short-end walls.
+pub fn attachment_variant_key(parent: &Piece, slot: Option<usize>) -> String {
+    let short = slot
+        .and_then(|slot| parent.walls.get(slot))
+        .is_some_and(|wall| wall.normal[0] != 0);
+    if short && matches!(parent.cell_type.as_str(), "Moonpool" | "LargeRoom") {
+        format!("{}Short", parent.cell_type)
+    } else {
+        parent.cell_type.clone()
+    }
+}
+
 impl Piece {
     pub fn key(&self) -> &str {
         if self.tech.is_empty() {
@@ -252,18 +282,62 @@ impl Piece {
     pub fn is_interior(&self) -> bool {
         matches!(self.kind.as_str(), "face" | "interior" | "module") || !self.occupancy.is_empty()
     }
-    /// Structural pieces and exterior components only; interiors and
-    /// face/module attachments never receive a floorplan shape.
-    pub fn is_floorplan_piece(&self) -> bool {
-        matches!(
-            self.builder_group.as_str(),
-            "BasePieces" | "ExteriorModules"
-        ) && matches!(self.kind.as_str(), "base_cell" | "exterior")
+    pub fn is_hatch(&self) -> bool {
+        self.occupancy == "wall"
+            && (self.key() == "BaseHatch"
+                || self.extra.get("face_type").and_then(|value| value.as_str()) == Some("Hatch"))
     }
-    /// Every other catalogue piece gets an interior footprint when
-    /// it has usable assembled geometry; shown only by Show Interior.
+    /// Explicit floorplan visibility, decoupled from planner
+    /// Interior-panel membership (`is_interior`). Base cells are
+    /// structural even if a Below Zero catalogue groups them
+    /// differently; exterior placements and hatches are exterior;
+    /// windows, reinforcement, planters, glass domes, bulkheads,
+    /// ladders and all other pieces are interior.
+    pub fn floorplan_class(&self) -> FloorplanClass {
+        if self.is_hatch() {
+            FloorplanClass::Exterior
+        } else if self.kind == "base_cell" {
+            FloorplanClass::Structural
+        } else if self.kind == "exterior" {
+            FloorplanClass::Exterior
+        } else {
+            FloorplanClass::Interior
+        }
+    }
+    /// Always-shown structural/exterior pieces.
+    pub fn is_floorplan_piece(&self) -> bool {
+        self.floorplan_class() != FloorplanClass::Interior
+    }
     pub fn is_interior_floorplan_piece(&self) -> bool {
-        !self.is_floorplan_piece()
+        self.floorplan_class() == FloorplanClass::Interior
+    }
+    /// Whether this piece has any owner-variant floorplan records.
+    pub fn has_floorplan_variants(&self) -> bool {
+        !self.floorplan_variants.is_empty()
+            || self
+                .extra
+                .get("mesh_variants")
+                .and_then(|value| value.as_object())
+                .is_some_and(|variants| !variants.is_empty())
+    }
+    /// Selected owner-variant silhouette. `None` means either the
+    /// piece has no variants (use the default shape) or the required
+    /// variant is missing; callers distinguish those with
+    /// `has_floorplan_variants` and must not silently fall back.
+    pub fn floorplan_variant(
+        &self,
+        parent: Option<&Piece>,
+        slot: Option<usize>,
+    ) -> Option<&Floorplan> {
+        let key = attachment_variant_key(parent?, slot);
+        self.floorplan_variants
+            .get(&key)
+            .or_else(|| {
+                (parent?.cell_type == "LargeRoomRotated")
+                    .then(|| self.floorplan_variants.get("LargeRoom"))
+                    .flatten()
+            })
+            .filter(|floorplan| floorplan.is_valid() && !floorplan.polygons.is_empty())
     }
     pub fn has_usable_geometry(&self) -> bool {
         self.bounds.iter().any(|value| value.abs() > 1e-9)
@@ -316,6 +390,27 @@ pub struct Candidate {
 /// Base.FaceHullStrength table.
 pub fn normalize_piece(piece: &mut Piece) {
     sanitize_floorplan(&mut piece.floorplan);
+    for floorplan in piece.floorplan_variants.values_mut() {
+        sanitize_floorplan(floorplan);
+    }
+    for floorplan in piece.partition_floorplans.values_mut() {
+        sanitize_floorplan(floorplan);
+    }
+    sanitize_floorplan(&mut piece.opening_connection_floorplan);
+    if let Some(parts) = piece
+        .extra
+        .get_mut("mesh_parts")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for part in parts {
+            if let Some(record) = part.get_mut("connection_floorplan") {
+                if let Ok(mut floorplan) = serde_json::from_value::<Floorplan>(record.clone()) {
+                    sanitize_floorplan(&mut floorplan);
+                    *record = serde_json::to_value(floorplan).unwrap_or(serde_json::Value::Null);
+                }
+            }
+        }
+    }
     // Older Below Zero catalogues labelled Control Room mesh parts by
     // assuming wall covers were the final geometry entries. Its module
     // geometry actually follows the covers, so the first cover became
@@ -488,6 +583,7 @@ pub struct PreparedCatalogue {
 const CATALOGUE_OWNED_FIELDS: &[&str] = &[
     "opening_cover_mesh",
     "opening_connection_mesh",
+    "opening_connection_floorplan",
     "wall_replacement",
     "id",
     "tech",
@@ -501,7 +597,9 @@ const CATALOGUE_OWNED_FIELDS: &[&str] = &[
     "body_mesh",
     "mesh_parts",
     "mesh_variants",
+    "floorplan_variants",
     "partition_meshes",
+    "partition_floorplans",
     "bounds",
     "grid_cells",
     "connectors",

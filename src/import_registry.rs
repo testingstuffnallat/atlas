@@ -807,13 +807,76 @@ fn builder_catalogue_current(folder: &Path) -> bool {
     else {
         return false;
     };
+    if prepared.schema_version != 1 || prepared.pieces.is_empty() {
+        return false;
+    }
     let mut structural = 0usize;
+    let mut seen = std::collections::BTreeSet::new();
     for piece in prepared.pieces.iter() {
+        if !seen.insert(piece.tech.clone()) {
+            return false;
+        }
         if piece.is_floorplan_piece() {
             structural += 1;
         }
         if piece.has_usable_geometry()
             && (piece.floorplan.polygons.is_empty() || !piece.floorplan.is_valid())
+        {
+            return false;
+        }
+        let mesh_variant_keys: std::collections::BTreeSet<&str> = piece
+            .extra
+            .get("mesh_variants")
+            .and_then(|value| value.as_object())
+            .map(|object| object.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        let floorplan_variant_keys: std::collections::BTreeSet<&str> = piece
+            .floorplan_variants
+            .keys()
+            .map(String::as_str)
+            .collect();
+        if mesh_variant_keys != floorplan_variant_keys
+            || piece
+                .floorplan_variants
+                .values()
+                .any(|record| record.polygons.is_empty() || !record.is_valid())
+        {
+            return false;
+        }
+        let partition_mesh_keys: std::collections::BTreeSet<&str> = piece
+            .extra
+            .get("partition_meshes")
+            .and_then(|value| value.as_object())
+            .map(|object| object.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        let partition_floorplan_keys: std::collections::BTreeSet<&str> = piece
+            .partition_floorplans
+            .keys()
+            .map(String::as_str)
+            .collect();
+        if partition_mesh_keys != partition_floorplan_keys
+            || piece
+                .partition_floorplans
+                .values()
+                .any(|record| record.polygons.is_empty() || !record.is_valid())
+        {
+            return false;
+        }
+        if (!piece.opening_connection_floorplan.polygons.is_empty()
+            && !piece.opening_connection_floorplan.is_valid())
+            || piece
+                .extra
+                .get("mesh_parts")
+                .and_then(|value| value.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|part| part.get("connection_floorplan"))
+                .any(|record| {
+                    serde_json::from_value::<crate::base_planner_rules::Floorplan>(record.clone())
+                        .map_or(true, |record| {
+                            record.polygons.is_empty() || !record.is_valid()
+                        })
+                })
         {
             return false;
         }
