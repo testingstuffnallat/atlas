@@ -431,10 +431,9 @@ pub struct Setup {
     terrain_full: bool,
     selection: atlas_core::map_artifacts::Selection,
     setup_sections: std::collections::BTreeSet<String>,
-    /// Confirmation dialog state and the dependent-regeneration
-    /// choice it edits (mesh reimports default to regenerating
-    /// existing mappings and Mesh Depth sidecars).
-    confirm_start: bool,
+    /// Delete confirmation state. Imports start immediately;
+    /// dependent regeneration is always enabled.
+    confirm_delete: bool,
     regenerate_dependents: bool,
     statuses_cache: Option<(std::time::Instant, atlas_core::map_artifacts::Statuses)>,
     /// Settings → Unfinished → Enable Mesh Depth, synced by the app.
@@ -676,7 +675,7 @@ impl Setup {
             mesh_depth_feature: false,
             mesh_depth_resolution: selection.1,
             mesh_depth_memory_mb: selection.2,
-            confirm_start: false,
+            confirm_delete: false,
             regenerate_dependents: true,
             statuses_cache: None,
             warning: None,
@@ -777,7 +776,7 @@ impl Setup {
         request: crate::map_imports::Request,
     ) -> Self {
         let mut setup = Self::first_import_for(profile, None);
-        setup.regenerate_dependents = request.regenerate_dependents;
+        setup.regenerate_dependents = true;
         setup.mode = ImportMode::Profile(request);
         setup
     }
@@ -810,8 +809,8 @@ impl Setup {
         self.statuses_cache = Some((std::time::Instant::now(), statuses.clone()));
         statuses
     }
-    /// The artifact plan this job will run, for confirmation and
-    /// estimates. Full setup requests the selected artifacts plus
+    /// The artifact plan this job will run, for delete
+    /// confirmation and estimates. Full setup requests the selected artifacts plus
     /// opted-in Mesh Depth pairs; routed core sections request
     /// their artifacts; other modes request none.
     fn artifact_plan(&mut self) -> Option<(String, atlas_core::map_artifacts::ImportPlan)> {
@@ -1070,11 +1069,12 @@ impl Setup {
             self.error = Some("Select at least one map artifact or data section.".into());
             return;
         }
-        // Sync the confirmation's regeneration choice into the
-        // queued request, so background and foreground jobs carry
-        // the same decision.
+        // Dependent regeneration is not optional in the import
+        // flow: mesh reimports regenerate existing mappings and
+        // Mesh Depth sidecars automatically.
+        self.regenerate_dependents = true;
         if let ImportMode::Profile(request) = &mut self.mode {
-            request.regenerate_dependents = self.regenerate_dependents;
+            request.regenerate_dependents = true;
         }
         let deletion =
             matches!(&self.mode, ImportMode::Profile(request) if request.action == "delete");
@@ -1848,8 +1848,8 @@ impl Setup {
                     let action = match &self.mode {
                         ImportMode::Profile(request) if request.action == "delete" => "Delete Map Data\u{2026}",
                         ImportMode::Profile(request) if request.action == "generate" => "Generate Mesh Depth",
-                        ImportMode::Profile(request) if request.action == "reimport" => "Reimport Map Data\u{2026}",
-                        ImportMode::Profile(_) => "Import Map Data\u{2026}",
+                        ImportMode::Profile(request) if request.action == "reimport" => "Reimport Map Data",
+                        ImportMode::Profile(_) => "Import Map Data",
                         ImportMode::Section(key)
                             if crate::import_failures::failed_in_state(
                                 &self.state_dir(),
@@ -1860,13 +1860,15 @@ impl Setup {
                         }
                         _ => "Import Data",
                     };
-                    if let Some((plan_action, plan)) = self.artifact_plan() {
+                    let (bytes, seconds, unknown) = self.estimate();
+                    let deleting = matches!(&self.mode, ImportMode::Profile(request) if request.action == "delete");
+                    if deleting
+                        && let Some((plan_action, plan)) = self.artifact_plan()
+                    {
                         for line in crate::map_imports::plan_lines(&plan, &plan_action) {
                             ui.label(line);
                         }
                     }
-                    let (bytes, seconds, unknown) = self.estimate();
-                    let deleting = matches!(&self.mode, ImportMode::Profile(request) if request.action == "delete");
                     if deleting {
                         ui.colored_label(crate::ui_polish::RED(), "Only The Selected Artifacts Are Deleted. Dependents Are Kept.");
                     }
@@ -1892,22 +1894,21 @@ impl Setup {
                         }
                     });
                     if start_clicked {
-                        self.confirm_start = true;
+                        if deleting {
+                            self.confirm_delete = true;
+                        } else {
+                            self.start(ctx);
+                        }
                     }
-                    if self.confirm_start {
+                    if self.confirm_delete {
                         let plan = self.artifact_plan();
                         let confirm_title =
                             format!("{} – {}", self.profile.label(), self.job_title());
-                        let other_data_selected = if matches!(self.mode, ImportMode::Full) {
-                            self.setup_sections.len()
-                        } else {
-                            0
-                        };
                         let mut confirmed = false;
                         let mut cancelled = false;
                         crate::ui_polish::dialog_window(
                             ctx,
-                            if deleting { "Delete Map Data?" } else { "Confirm Import" },
+                            "Delete Map Data?",
                             None,
                             crate::ui_polish::DialogOptions::default().anchor_center(),
                             |ui| {
@@ -1916,42 +1917,13 @@ impl Setup {
                                     for line in crate::map_imports::plan_lines(plan, plan_action) {
                                         ui.label(line);
                                     }
-                                    if !deleting
-                                        && (!plan.regenerate.is_empty()
-                                            || !plan.affected.is_empty())
-                                    {
-                                        ui.checkbox(
-                                            &mut self.regenerate_dependents,
-                                            "Regenerate Dependents",
-                                        );
-                                    }
                                 }
-                                if other_data_selected > 0 {
-                                    ui.label(format!(
-                                        "Other Data: {other_data_selected} Selected"
-                                    ));
-                                }
-                                if deleting {
-                                    ui.colored_label(crate::ui_polish::RED(), "Only The Selected Artifacts Are Deleted. Dependents Are Kept And Become Unavailable.");
-                                } else if bytes == 0. && seconds == 0. && unknown {
-                                    ui.weak("Unknown Size And Time");
-                                } else if unknown {
-                                    ui.weak(format!(
-                                        "{}, Some Estimates Unknown",
-                                        crate::estimates::total_estimate(bytes, seconds)
-                                    ));
-                                } else {
-                                    ui.weak(crate::estimates::total_estimate(bytes, seconds));
-                                }
+                                ui.colored_label(crate::ui_polish::RED(), "Only The Selected Artifacts Are Deleted. Dependents Are Kept And Become Unavailable.");
                                 crate::ui_polish::button_group(ui, |ui| {
                                     if ui.button("Cancel").clicked() {
                                         cancelled = true;
                                     }
-                                    let confirm = if deleting {
-                                        ui.add(crate::ui_polish::danger_button("Delete Map Data"))
-                                    } else {
-                                        ui.button("Confirm Import")
-                                    };
+                                    let confirm = ui.add(crate::ui_polish::danger_button("Delete Map Data"));
                                     if confirm.clicked() {
                                         confirmed = true;
                                     }
@@ -1959,10 +1931,10 @@ impl Setup {
                             },
                         );
                         if confirmed {
-                            self.confirm_start = false;
+                            self.confirm_delete = false;
                             self.start(ctx);
                         } else if cancelled {
-                            self.confirm_start = false;
+                            self.confirm_delete = false;
                         }
                     }
 
@@ -2211,6 +2183,88 @@ mod tests {
             &shape.shape,
             egui::Shape::Text(text) if text.galley.text() == "Delete Map Data\u{2026}"
         )));
+        assert!(!setup.confirm_delete);
+    }
+    #[test]
+    fn map_import_starts_without_confirmation_or_plan_list() {
+        let mut request = crate::map_imports::Request::new(
+            "reimport",
+            vec![atlas_core::map_artifacts::ArtifactRef::mesh("full-1m")],
+        );
+        request.regenerate_dependents = false;
+        let mut setup = Setup::profile_import(request);
+        setup.game = "/definitely/missing/atlas-game".into();
+        let ctx = egui::Context::default();
+        let render = |setup: &mut Setup, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1450.0, 930.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| setup.ui(ctx),
+            )
+        };
+        let output = render(&mut setup, vec![]);
+        let labels: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(labels.iter().any(|label| label == "Reimport Map Data"));
+        assert!(!labels.iter().any(|label| {
+            label == "Confirm Import"
+                || label == "Regenerate Dependents"
+                || label.starts_with("Import: ")
+                || label.starts_with("Reimport: ")
+        }));
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Reimport Map Data" => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .unwrap();
+        render(
+            &mut setup,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        render(
+            &mut setup,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        // The invalid game path fails inside start() immediately;
+        // no confirmation state intervenes, and dependent
+        // regeneration has been forced on.
+        assert!(setup.error.is_some());
+        assert!(!setup.confirm_delete);
+        assert!(setup.regenerate_dependents);
+        assert!(matches!(
+            &setup.mode,
+            ImportMode::Profile(request) if request.regenerate_dependents
+        ));
     }
     #[test]
     fn initial_checklist_mesh_texture_dependency_is_interactive() {

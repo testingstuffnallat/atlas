@@ -13,8 +13,8 @@ pub use atlas_core::map_artifacts::OptionRecord;
 
 /// One map artifact job: import, reimport, delete or Mesh Depth
 /// generate for a set of artifacts. Prerequisites and dependent
-/// regeneration are planned from verified statuses at confirmation
-/// and again in the runner, so a queued background job stays bound
+/// regeneration are planned from verified statuses when the job
+/// starts and again in the runner, so a queued background job stays bound
 /// to its own game and data root.
 #[derive(Clone, Debug)]
 pub struct Request {
@@ -262,7 +262,7 @@ pub fn plan_estimate(
     crate::estimates::artifacts_total(&estimates, combined)
 }
 
-/// Short confirmation lines naming prerequisites, regeneration
+/// Short delete-confirmation lines naming prerequisites, regeneration
 /// and affected dependents. No explainer paragraphs.
 pub fn plan_lines(plan: &map_artifacts::ImportPlan, action: &str) -> Vec<String> {
     let mut lines = Vec::new();
@@ -861,9 +861,8 @@ fn panel_mesh_depth_artifact(option: &OptionRecord, statuses: &Statuses) -> Arti
     ArtifactRef::mesh_depth(&option.id, &grid)
 }
 
-/// Import Data map artifact panel. Foreground requests open the
-/// setup confirmation; background reimports confirm here, since
-/// they start without the setup page.
+/// Import Data map artifact panel. Import, reimport and generate
+/// requests start immediately; deletes route to setup confirmation.
 pub fn panel(
     ui: &mut egui::Ui,
     game: crate::game_profile::Game,
@@ -1059,81 +1058,11 @@ pub fn panel(
         );
     });
 
-    // Background jobs start without the setup page, so a background
-    // reimport confirms its dependents here first.
-    let pending_id = ui.id().with("map_artifact_pending");
-    let mut pending = ui
-        .ctx()
-        .data_mut(|data| data.get_temp::<Request>(pending_id));
-    if let Some(new_request) = request.take() {
-        if background && new_request.action == "reimport" {
-            pending = Some(new_request);
-        } else {
-            let mut new_request = new_request;
-            new_request.background = background && !new_request.is_delete();
-            request = Some(new_request);
-        }
+    if let Some(mut new_request) = request.take() {
+        new_request.background = background && !new_request.is_delete();
+        new_request.regenerate_dependents = true;
+        request = Some(new_request);
     }
-    if let Some(mut pending_request) = pending.clone() {
-        let plan = map_artifacts::plan_import(
-            &pending_request.artifacts,
-            &statuses,
-            pending_request.regenerate_dependents,
-        );
-        let mut confirmed = false;
-        let mut cancelled = false;
-        crate::ui_polish::dialog_window(
-            ui.ctx(),
-            "Reimport Map Data?",
-            None,
-            crate::ui_polish::DialogOptions::default().anchor_center(),
-            |ui| {
-                for line in plan_lines(&plan, "reimport") {
-                    ui.label(line);
-                }
-                if !plan.regenerate.is_empty() || !plan.affected.is_empty() {
-                    ui.checkbox(
-                        &mut pending_request.regenerate_dependents,
-                        "Regenerate Dependents",
-                    );
-                }
-                let (bytes, seconds, unknown) = plan_estimate(
-                    game,
-                    &plan,
-                    &statuses,
-                    "reimport",
-                    crate::mesh_depth::DEFAULT_RESOLUTION,
-                );
-                ui.weak(if unknown {
-                    format!(
-                        "{}, Some Estimates Unknown",
-                        crate::estimates::total_estimate(bytes, seconds)
-                    )
-                } else {
-                    crate::estimates::total_estimate(bytes, seconds)
-                });
-                crate::ui_polish::button_group(ui, |ui| {
-                    if ui.button("Cancel").clicked() {
-                        cancelled = true;
-                    }
-                    if ui.button("Reimport").clicked() {
-                        confirmed = true;
-                    }
-                });
-            },
-        );
-        if confirmed {
-            pending_request.background = true;
-            request = Some(pending_request);
-            pending = None;
-        } else if cancelled {
-            pending = None;
-        } else {
-            pending = Some(pending_request);
-        }
-    }
-    ui.ctx()
-        .data_mut(|data| data.insert_temp(pending_id, pending));
     request
 }
 
