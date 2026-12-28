@@ -18,6 +18,7 @@ import signal
 import stat
 import subprocess
 import sys
+import sysconfig
 import tarfile
 import threading
 import time
@@ -635,15 +636,46 @@ def install_archive(entry, cache, target, reporter, marker):
     return next(target.rglob(marker))
 
 
+def _normalize_architecture(machine, platform_name=None):
+    """Interpreter architecture, preferring sysconfig's platform.
+
+    Under Windows ARM64 emulation an x64 Python reports
+    platform.machine() as ARM64 (the native host) but
+    sysconfig.get_platform() as win-amd64 (the interpreter), and
+    package/tool compatibility follows the interpreter. Ambiguous
+    platforms such as macOS universal2 fall back to the machine,
+    which then describes the running process.
+    """
+    suffix = str(platform_name or "").strip().lower().rsplit("-", 1)[-1]
+    if suffix in ("x86_64", "amd64", "x64"):
+        return "x64"
+    if suffix in ("arm64", "aarch64"):
+        return "arm64"
+    machine = str(machine or "").strip().lower()
+    if machine in ("x86_64", "amd64", "x64"):
+        return "x64"
+    if machine in ("arm64", "aarch64"):
+        return "arm64"
+    return None
+
+
+def _interpreter_architecture():
+    """Architecture of this Python interpreter (not the host)."""
+    return _normalize_architecture(platform.machine(), sysconfig.get_platform())
+
+
+def _host_architecture():
+    """Native host architecture, for choosing compiler host folders.
+
+    This deliberately stays machine-based: on Windows ARM64 the
+    native MSVC Hostarm64 compiler is preferred even when this
+    Python itself is x64 running under emulation.
+    """
+    return _normalize_architecture(platform.machine())
+
+
 def rid():
-    machine = platform.machine().lower()
-    architecture = (
-        "arm64"
-        if machine in ("arm64", "aarch64")
-        else "x64"
-        if machine in ("x86_64", "amd64")
-        else None
-    )
+    architecture = _interpreter_architecture()
     system = {"Darwin": "osx", "Linux": "linux", "Windows": "win"}.get(
         platform.system()
     )
@@ -927,9 +959,9 @@ def find_cpp_compiler(
     env = os.environ if env is None else env
     system = platform.system() if system is None else system
     probe = probe or (lambda compiler: _probe_compiler(compiler, runner))
-    host_arch = (
-        "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x64"
-    )
+    # Native host, not interpreter: prefer Hostarm64 MSVC on
+    # Windows ARM64 even under an emulated x64 Python.
+    host_arch = _host_architecture() or "x64"
     for name in ("clang++", "g++", "c++", "cl"):
         located = which(name)
         if located and probe(located):
@@ -1058,15 +1090,6 @@ def _is_store_alias(python):
     )
 
 
-def _normalize_architecture(machine):
-    machine = str(machine or "").lower()
-    if machine in ("x86_64", "amd64"):
-        return "x64"
-    if machine in ("arm64", "aarch64"):
-        return "arm64"
-    return None
-
-
 def _expected_python_packages():
     return {
         name: CATALOG["python_packages"][name] for name in PYTHON_PACKAGE_NAMES
@@ -1129,7 +1152,7 @@ def check_python_base(python, source="automatic"):
             python,
         )
     probe = (
-        "import ensurepip,hashlib,json,platform,ssl,struct,sys,"
+        "import ensurepip,hashlib,json,platform,ssl,struct,sys,sysconfig,"
         "tarfile,venv,zipfile;"
         "hashlib.sha256(b'atlas').hexdigest();tarfile.data_filter;"
         "print(json.dumps({"
@@ -1137,6 +1160,7 @@ def check_python_base(python, source="automatic"):
         "'version':list(sys.version_info[:3]),"
         "'bits':struct.calcsize('P')*8,"
         "'machine':platform.machine(),"
+        "'platform':sysconfig.get_platform(),"
         "'executable':sys.executable,"
         "'openssl':ssl.OPENSSL_VERSION,"
         "'ensurepip':ensurepip.version(),"
@@ -1184,6 +1208,7 @@ def check_python_base(python, source="automatic"):
         version = tuple(int(part) for part in info["version"][:3])
         bits = int(info["bits"])
         machine = str(info["machine"])
+        platform_name = str(info.get("platform") or "")
         executable = str(info["executable"])
     except (ValueError, KeyError, TypeError, IndexError):
         raise _python_base_error(
@@ -1199,7 +1224,7 @@ def check_python_base(python, source="automatic"):
             python,
         )
     version_text = ".".join(str(part) for part in version)
-    architecture = _normalize_architecture(machine)
+    architecture = _normalize_architecture(machine, platform_name)
     if implementation != "CPython":
         raise _python_base_error(
             f"Atlas needs CPython 3.10-3.13; the selected Python is "
@@ -1210,13 +1235,14 @@ def check_python_base(python, source="automatic"):
     if version[:2] < (3, 10) or version[:2] > (3, 13) or bits != 64:
         raise _python_base_error(
             f"Atlas needs 64-bit CPython 3.10-3.13; the selected Python "
-            f"is {version_text} {bits}-bit ({machine}).",
+            f"is {version_text} {bits}-bit ({platform_name or machine}).",
             source,
             python,
         )
     if architecture is None:
         raise _python_base_error(
-            f"The selected Python architecture is unsupported: {machine}.",
+            f"The selected Python architecture is unsupported: "
+            f"{platform_name or machine} ({machine}).",
             source,
             python,
         )
@@ -1227,6 +1253,7 @@ def check_python_base(python, source="automatic"):
         "version_info": version,
         "architecture": architecture,
         "machine": machine,
+        "platform": platform_name,
         "bits": bits,
         "implementation": implementation,
         "source": source,

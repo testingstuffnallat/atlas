@@ -364,6 +364,41 @@ class CompilerDiscoveryTests(unittest.TestCase):
             self.assertIn("ucrt", overlay["INCLUDE"])
             self.assertIn("um", overlay["LIB"])
 
+    def test_emulated_python_still_prefers_native_host_msvc(self):
+        with tempfile.TemporaryDirectory() as t:
+            program_files = Path(t) / "Program Files"
+            install = program_files / "Microsoft Visual Studio/2022/BuildTools"
+            for host in ("Hostarm64", "Hostx64"):
+                cl = (
+                    install
+                    / f"VC/Tools/MSVC/14.40.33807/bin/{host}/x64/cl.exe"
+                )
+                cl.parent.mkdir(parents=True)
+                cl.write_bytes(b"MZ")
+            (install / "VC/Tools/MSVC/14.40.33807/include").mkdir(parents=True)
+            (install / "VC/Tools/MSVC/14.40.33807/lib/x64").mkdir(parents=True)
+            kits = Path(t) / "Program Files (x86)/Windows Kits/10"
+            (kits / "Include/10.0.22621.0/ucrt").mkdir(parents=True)
+            (kits / "Include/10.0.22621.0/um").mkdir(parents=True)
+            (kits / "Lib/10.0.22621.0/ucrt/x64").mkdir(parents=True)
+            (kits / "Lib/10.0.22621.0/um/x64").mkdir(parents=True)
+            with (
+                mock.patch.object(b.platform, "machine", return_value="ARM64"),
+                mock.patch.object(
+                    b.sysconfig, "get_platform", return_value="win-amd64"
+                ),
+            ):
+                compiler, _overlay = b.find_cpp_compiler(
+                    system="Windows",
+                    env={
+                        "ProgramFiles": str(program_files),
+                        "ProgramFiles(x86)": str(Path(t) / "Program Files (x86)"),
+                    },
+                    which=lambda name: None,
+                    runner=lambda *a, **k: (_ for _ in ()).throw(OSError("no cmd")),
+                )
+            self.assertIn("Hostarm64", compiler)
+
     def test_no_compiler_and_platform_hints(self):
         compiler, overlay = b.find_cpp_compiler(
             system="Windows", env={}, which=lambda name: None
@@ -915,6 +950,50 @@ class PythonBootstrapTests(unittest.TestCase):
                 source="private",
             )
         self.assertNotIsInstance(private.exception, b.PythonBaseUnusable)
+
+    def test_emulated_x64_python_on_windows_arm64_is_x64(self):
+        # Windows ARM64 emulation: platform.machine() reports the
+        # native ARM64 host, sysconfig.get_platform() the x64
+        # interpreter. Architecture, RID and venv stamp must follow
+        # the interpreter; compiler host folders stay native.
+        info = {
+            "implementation": "CPython",
+            "version": [3, 13, 7],
+            "bits": 64,
+            "machine": "ARM64",
+            "platform": "win-amd64",
+            "executable": sys.executable,
+        }
+        result = subprocess.CompletedProcess([], 0, stdout=json.dumps(info), stderr="")
+        with mock.patch.object(b.subprocess, "run", return_value=result):
+            base = b.check_python_base(sys.executable, source="system")
+        self.assertEqual(base["architecture"], "x64")
+        self.assertEqual(base["machine"], "ARM64")
+        self.assertEqual(base["platform"], "win-amd64")
+        stamp = b._python_env_stamp(base, "system", "0" * 64)
+        self.assertEqual(stamp["architecture"], "x64")
+        with (
+            mock.patch.object(b.platform, "system", return_value="Windows"),
+            mock.patch.object(b.platform, "machine", return_value="ARM64"),
+            mock.patch.object(b.sysconfig, "get_platform", return_value="win-amd64"),
+        ):
+            self.assertEqual(b.rid(), "win-x64")
+            self.assertEqual(b._interpreter_architecture(), "x64")
+            self.assertEqual(b._host_architecture(), "arm64")
+        # A native ARM64 interpreter remains unsupported, not
+        # silently treated as x64.
+        with (
+            mock.patch.object(b.platform, "system", return_value="Windows"),
+            mock.patch.object(b.platform, "machine", return_value="ARM64"),
+            mock.patch.object(b.sysconfig, "get_platform", return_value="win-arm64"),
+        ):
+            with self.assertRaisesRegex(b.SetupError, "Windows ARM64 is not supported"):
+                b.rid()
+        self.assertEqual(b._normalize_architecture("AMD64", "win-arm64"), "arm64")
+        self.assertEqual(
+            b._normalize_architecture("arm64", "macosx-10.9-universal2"), "arm64"
+        )
+        self.assertIsNone(b._normalize_architecture("i386", "win32"))
 
     def test_incomplete_or_unsupported_base_is_structured_unusable(self):
         incomplete = subprocess.CompletedProcess(

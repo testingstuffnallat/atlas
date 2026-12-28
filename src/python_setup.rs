@@ -356,7 +356,23 @@ fn platform_key() -> Result<&'static str, String> {
     }
 }
 
-fn normalize_architecture(machine: &str) -> Option<&'static str> {
+/// Interpreter architecture from `sysconfig.get_platform()`, with
+/// `platform.machine()` only as a fallback. Under Windows ARM64
+/// emulation an x64 Python reports machine `ARM64` (the native host)
+/// but platform `win-amd64` (the interpreter), and the interpreter
+/// architecture is what package compatibility depends on. The
+/// fallback covers ambiguous platforms such as macOS universal2,
+/// where the running process architecture decides.
+fn normalize_architecture(machine: &str, platform_name: Option<&str>) -> Option<&'static str> {
+    if let Some(platform_name) = platform_name {
+        let platform_name = platform_name.trim().to_ascii_lowercase();
+        let suffix = platform_name.rsplit('-').next().unwrap_or("");
+        match suffix {
+            "x86_64" | "amd64" | "x64" => return Some("x64"),
+            "arm64" | "aarch64" => return Some("arm64"),
+            _ => {}
+        }
+    }
     match machine.trim().to_ascii_lowercase().as_str() {
         "x86_64" | "amd64" | "x64" => Some("x64"),
         "arm64" | "aarch64" => Some("arm64"),
@@ -498,13 +514,14 @@ fn probe_script(check_packages: bool) -> String {
         "'packages':{},"
     };
     format!(
-        "import ensurepip,hashlib,json,platform,ssl,struct,sys,tarfile,venv,zipfile;{packages}\
+        "import ensurepip,hashlib,json,platform,ssl,struct,sys,sysconfig,tarfile,venv,zipfile;{packages}\
          hashlib.sha256(b'atlas').hexdigest();tarfile.data_filter;\
          print(json.dumps({{\
          'implementation':platform.python_implementation(),\
          'version':list(sys.version_info[:3]),\
          'bits':struct.calcsize('P')*8,\
          'machine':platform.machine(),\
+         'platform':sysconfig.get_platform(),\
          'executable':sys.executable,\
          'openssl':ssl.OPENSSL_VERSION,\
          'ensurepip':ensurepip.version(),\
@@ -664,6 +681,7 @@ fn probe_candidate(
     let version = (version_parts[0], version_parts[1], version_parts[2]);
     let bits = info.get("bits").and_then(|v| v.as_u64()).unwrap_or(0);
     let machine = info.get("machine").and_then(|v| v.as_str()).unwrap_or("");
+    let platform_name = info.get("platform").and_then(|v| v.as_str());
     let reported = info
         .get("executable")
         .and_then(|v| v.as_str())
@@ -684,8 +702,12 @@ fn probe_candidate(
             version.0, version.1, version.2
         ));
     }
-    let architecture = normalize_architecture(machine)
-        .ok_or_else(|| format!("Python architecture {machine} is unsupported"))?;
+    let architecture = normalize_architecture(machine, platform_name).ok_or_else(|| {
+        format!(
+            "Python architecture {} ({machine}) is unsupported",
+            platform_name.unwrap_or("unknown platform")
+        )
+    })?;
     if let Some(expected) = expected_architecture()
         && architecture != expected
     {
@@ -3109,17 +3131,27 @@ mod tests {
 
     #[cfg(unix)]
     fn write_fake_python(path: &Path, version: (u32, u32, u32)) {
+        let (machine, platform_name) = if std::env::consts::ARCH == "aarch64" {
+            ("arm64", "macosx-11.0-arm64")
+        } else {
+            ("x86_64", "linux-x86_64")
+        };
+        write_fake_python_arch(path, version, machine, platform_name);
+    }
+
+    #[cfg(unix)]
+    fn write_fake_python_arch(
+        path: &Path,
+        version: (u32, u32, u32),
+        machine: &str,
+        platform_name: &str,
+    ) {
         use std::os::unix::fs::PermissionsExt;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).unwrap();
         }
-        let machine = if std::env::consts::ARCH == "aarch64" {
-            "arm64"
-        } else {
-            "x86_64"
-        };
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' '{{\"implementation\":\"CPython\",\"version\":[{},{},{}],\"bits\":64,\"machine\":\"{machine}\",\"executable\":\"/fake/python\",\"packages\":{{\"numpy\":\"2.2.6\",\"shapely\":\"2.1.2\",\"Pillow\":\"11.3.0\"}}}}'\n",
+            "#!/bin/sh\nprintf '%s\\n' '{{\"implementation\":\"CPython\",\"version\":[{},{},{}],\"bits\":64,\"machine\":\"{machine}\",\"platform\":\"{platform_name}\",\"executable\":\"/fake/python\",\"packages\":{{\"numpy\":\"2.2.6\",\"shapely\":\"2.1.2\",\"Pillow\":\"11.3.0\"}}}}'\n",
             version.0, version.1, version.2
         );
         std::fs::write(path, script).unwrap();
@@ -3319,6 +3351,51 @@ mod tests {
             .unwrap()
             .contains("unsupported")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn architecture_comes_from_interpreter_platform_not_host_machine() {
+        // x64 Python emulated on Windows ARM64: machine is the
+        // native host, sysconfig platform is the interpreter.
+        assert_eq!(
+            normalize_architecture("ARM64", Some("win-amd64")),
+            Some("x64")
+        );
+        assert_eq!(
+            normalize_architecture("AMD64", Some("win-arm64")),
+            Some("arm64")
+        );
+        // Ambiguous platform falls back to the process machine.
+        assert_eq!(
+            normalize_architecture("arm64", Some("macosx-10.9-universal2")),
+            Some("arm64")
+        );
+        assert_eq!(normalize_architecture("i386", Some("win32")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_accepts_emulated_interpreter_architecture() {
+        let dir = temp_dir("probe-emulated");
+        // Simulate the opposite host machine with this build's
+        // interpreter platform, as Windows ARM64 emulation reports.
+        let (machine, platform_name, expected) = if std::env::consts::ARCH == "aarch64" {
+            ("AMD64", "win-arm64", "arm64")
+        } else {
+            ("ARM64", "win-amd64", "x64")
+        };
+        let python = dir.join("python3.13");
+        write_fake_python_arch(&python, (3, 13, 7), machine, platform_name);
+        let candidate = Candidate::new(python, "emulated fake", Source::System);
+        let outcome = probe_candidate(
+            &candidate,
+            &Cancel::default(),
+            Duration::from_secs(60),
+            None,
+        )
+        .unwrap();
+        assert_eq!(outcome.architecture, expected);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3653,7 +3730,15 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(selected.executable, venv.join("bin/python"));
+        // Selected paths canonicalise the parent (macOS temp dirs
+        // live under the /var -> /private/var symlink) while keeping
+        // the final component, so a real venv symlink stays intact.
+        assert_eq!(
+            selected.executable,
+            std::fs::canonicalize(venv.join("bin"))
+                .unwrap()
+                .join("python")
+        );
         assert_eq!(selected.version, (3, 12, 7));
         let _ = std::fs::remove_dir_all(&dir);
     }
