@@ -279,6 +279,34 @@ pub fn available(root: &Path) -> bool {
             })
             .unwrap_or_default()
     }
+    fn palette_stamp(dir: &Path) -> u64 {
+        // Palette image presence is part of availability. A directory
+        // stamp alone is not enough: adding a file can leave both its
+        // size and coarse filesystem timestamp unchanged, which made
+        // CI cache the earlier unavailable result. Hash the entry
+        // names and stamps instead.
+        use std::hash::{Hash, Hasher};
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .map(|read| {
+                read.filter_map(Result::ok)
+                    .map(|entry| {
+                        (
+                            entry.file_name(),
+                            stamp(&entry.path()),
+                            entry
+                                .file_type()
+                                .map(|kind| kind.is_file())
+                                .unwrap_or(false),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        entries.sort();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        entries.hash(&mut hasher);
+        hasher.finish()
+    }
     let dir = root.join("terrain-colours");
     let key = (
         root.to_path_buf(),
@@ -287,8 +315,7 @@ pub fn available(root: &Path) -> bool {
         stamp(&dir.join("vertex-types.bin")),
         stamp(&dir.join("material-sampling-index.json")),
         stamp(&root.join("mesh3d/index.json")),
-        // Palette image presence is part of availability.
-        stamp(&dir),
+        palette_stamp(&dir),
         stamp(&root.join("profile.json")),
     );
     type AvailabilityKey = (
@@ -298,7 +325,7 @@ pub fn available(root: &Path) -> bool {
         (u64, u128),
         (u64, u128),
         (u64, u128),
-        (u64, u128),
+        u64,
         (u64, u128),
     );
     static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(AvailabilityKey, bool)>>> =
@@ -1294,6 +1321,10 @@ mod tests {
         // No mesh, no palette image yet.
         assert!(!available(&root));
         std::fs::write(root.join("mesh3d/terrain.bin"), b"mesh").unwrap();
+        assert!(!available(&root));
+        std::fs::write(root.join("terrain-colours/albedo.png"), b"png").unwrap();
+        assert!(available(&root));
+        std::fs::remove_file(root.join("terrain-colours/albedo.png")).unwrap();
         assert!(!available(&root));
         std::fs::write(root.join("terrain-colours/albedo.png"), b"png").unwrap();
         assert!(available(&root));
