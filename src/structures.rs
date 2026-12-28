@@ -117,7 +117,7 @@ fn read_dataset(root: &Path, dataset: &str) -> Result<Vec<Record>, String> {
     let path = root.join(dataset).join("index.json");
     let meta = path
         .metadata()
-        .map_err(|_| "Import Alien and Degasi base models in Import data.".to_string())?;
+        .map_err(|_| "Import Precursor and Degasi Base Models in Import Data.".to_string())?;
     if meta.len() > 32 * 1024 * 1024 {
         return Err("Base model index exceeds budget".into());
     }

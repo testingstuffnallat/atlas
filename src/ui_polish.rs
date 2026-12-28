@@ -461,10 +461,25 @@ pub fn paint_icon_aspect(ui: &egui::Ui, texture: &egui::TextureHandle, rect: egu
         .paint_at(ui, fitted);
 }
 
-/// Progress-bar heights: inline meter, standard row, headline bar.
-pub const BAR_HEIGHT_SM: f32 = 8.;
+/// Progress-bar heights. `BAR_HEIGHT_SM` is the no-text meter
+/// (resource monitor, Food coverage): its status sits outside the
+/// bar, so it stays a plain 12pt track. `BAR_HEIGHT` and
+/// `BAR_HEIGHT_LG` are pinned for import/job bars only (headline
+/// 18, per-step/current-operation and the bottom job row 14),
+/// where the compact footer layout is deliberate. Every other
+/// bar carries its status inside, so it uses
+/// `standard_bar_height`, derived from the text it must fit.
+pub const BAR_HEIGHT_SM: f32 = 12.;
 pub const BAR_HEIGHT: f32 = 14.;
 pub const BAR_HEIGHT_LG: f32 = 18.;
+
+/// Standard height for a bar with its status text inside:
+/// the Small text size plus 8pt of vertical padding, so the
+/// label renders at full Small size (never squeezed by the bar)
+/// and follows the user's text-size setting.
+pub fn standard_bar_height(ui: &egui::Ui) -> f32 {
+    egui::TextStyle::Small.resolve(ui.style()).size + 8.
+}
 pub const BAR_RADIUS: u8 = 3;
 /// Narrowest a flexing bar may shrink before its row truncates text.
 pub const BAR_MIN_WIDTH: f32 = 24.;
@@ -3318,10 +3333,11 @@ fn contrasting_text(background: Color32) -> Color32 {
 
 /// Label, progress bar and status text on one row with exact rects.
 ///
-/// On a standard or headline bar the percentage/status sits inside
-/// the bar at the left, so a floating control over the bar's right
-/// end cannot cover it. The thin resource-meter bar is too short for
-/// in-bar text, so its status stays outside at the right. The label
+/// On a text bar (`standard_bar_height`, or the pinned import/job
+/// heights) the percentage/status sits inside the bar at the left,
+/// so a floating control over the bar's right end cannot cover it.
+/// The no-text meter (`BAR_HEIGHT_SM`) is too short for in-bar
+/// text, so its status stays outside at the right. The label
 /// truncates and the bar flexes, so nothing overlaps at any width.
 pub fn bar_row(
     ui: &mut egui::Ui,
@@ -5244,6 +5260,24 @@ mod tests {
     }
 
     #[test]
+    fn bar_heights_pin_import_and_meter_and_derive_standard_from_text() {
+        // Import/job bars stay pinned; the no-text meter is 12.
+        assert_eq!(BAR_HEIGHT_LG, 18.);
+        assert_eq!(BAR_HEIGHT, 14.);
+        assert_eq!(BAR_HEIGHT_SM, 12.);
+        let ctx = egui::Context::default();
+        let mut standard = 0.;
+        let mut small = 0.;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                standard = standard_bar_height(ui);
+                small = egui::TextStyle::Small.resolve(ui.style()).size;
+            });
+        });
+        assert_eq!(standard, small + 8.);
+    }
+
+    #[test]
     fn progress_bar_paints_track_without_zero_fill_blob() {
         let ctx = egui::Context::default();
         let output = ctx.run(
@@ -5256,8 +5290,14 @@ mod tests {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    bar_row(ui, None, Some(0.), "0 of 3 scans", BAR_HEIGHT);
-                    bar_row(ui, None, Some(1. / 3.), "1 of 3 scans", BAR_HEIGHT);
+                    bar_row(ui, None, Some(0.), "0 of 3 scans", standard_bar_height(ui));
+                    bar_row(
+                        ui,
+                        None,
+                        Some(1. / 3.),
+                        "1 of 3 scans",
+                        standard_bar_height(ui),
+                    );
                 });
             },
         );

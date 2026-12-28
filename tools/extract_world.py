@@ -494,12 +494,12 @@ def check_decode_complete(file_count, errors, placed_objects, slot_count):
     if errors:
         shown = "; ".join(f"{src}: {error}" for src, error in errors[:5])
         raise ValueError(
-            f"World decode failed for {len(errors)} of {file_count} files; "
+            f"World Data decode failed for {len(errors)} of {file_count} files; "
             f"refusing to publish a partial map. First failures: {shown}"
         )
     if not placed_objects or not slot_count:
         raise ValueError(
-            "World decode produced "
+            "World Data decode produced "
             f"{placed_objects} placed objects and {slot_count} slots; "
             "refusing to publish an empty map"
         )
@@ -591,7 +591,7 @@ def run():
                 results = list(pool.map(_process_file, jobs, chunksize=16))
         except Exception as error:  # noqa: BLE001 - serial retry below
             print(
-                f"World decode worker pool failed ({error}); retrying serially",
+                f"World Data decode worker pool failed ({error}); retrying serially",
                 file=sys.stderr,
             )
             results = None

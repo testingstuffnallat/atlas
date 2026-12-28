@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PDA, Databox, Tablet and Other Sites — single-purpose Atlas import script."""
+"""PDA, Data Box, Tablet and Other Sites — single-purpose Atlas import script."""
 
 from lib.script_main import main, run_script
 

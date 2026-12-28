@@ -81,7 +81,7 @@ _KIND_FOLDER = {
 
 def label(option):
     """User-facing source label; Full Terrain replaces Full Mesh."""
-    source = "Full Terrain" if option["source"] == "full" else "Mini2 Scanner"
+    source = "Full Terrain" if option["source"] == "full" else "Scanner Terrain"
     detail = option["detail_numerator"] / option["detail_denominator"]
     text = f"{detail:g} m" if detail >= 1 else (
         f"1/{option['detail_denominator']} m"
@@ -104,9 +104,9 @@ def grid_id_for(mesh_id):
 
 
 def mapping_allowed(identity):
-    """Texture mapping is disabled for Mini2 Scanner meshes.
+    """Texture mapping is disabled for Scanner Terrain meshes.
 
-    Existing Mini2 mapping folders are retained (status still reports
+    Existing Scanner Terrain mapping folders are retained (status still reports
     them and an explicit delete still removes them); they are never
     generated, migrated, regenerated or sampled again.
     """
@@ -125,32 +125,32 @@ def validate_artifact_entry(entry, game_id=None, *, allow_mini2_mapping=False):
         raise ValueError(f"Invalid map artifact: {entry!r}")
     kind, identity = entry.get("kind"), entry.get("id")
     if kind not in KINDS:
-        raise ValueError(f"Unknown map artifact kind: {kind}")
+        raise ValueError("Unknown map data kind.")
     if kind == "palette":
         if identity != "palette":
-            raise ValueError(f"Unknown Texture Palette id: {identity}")
+            raise ValueError("Unknown Texture Palette.")
     elif kind == "grids":
         if identity not in GRID_IDS:
-            raise ValueError(f"Unknown Terrain Grid id: {identity}")
+            raise ValueError("Unknown Terrain Grid.")
     elif identity not in BY_ID:
-        raise ValueError(f"Unknown map artifact id: {identity}")
+        raise ValueError("Unknown map data.")
     if kind == "mapping" and not mapping_allowed(identity) and not allow_mini2_mapping:
-        raise ValueError("Mini2 Texture Mapping is disabled")
+        raise ValueError("Scanner Terrain Texture Mapping is not available.")
     if kind == "mesh-depth":
         grid_id = entry.get("grid_id")
         if not grid_id:
             raise ValueError(
-                f"Mesh Depth {identity} requires a Terrain Grid; "
-                "no grid was named in the import plan"
+                "Mesh Depth requires a Terrain Grid; "
+                "no grid was named in the import plan."
             )
         if grid_id not in GRID_IDS:
-            raise ValueError(f"Unknown Terrain Grid id: {grid_id}")
+            raise ValueError("Unknown Terrain Grid.")
     elif entry.get("grid_id"):
         raise ValueError(f"Map artifact {kind}:{identity} must not name a grid")
     if game_id == "below-zero" and str(identity).startswith("mini2"):
-        raise ValueError("Mini2 Scanner is not available for Below Zero")
+        raise ValueError("Scanner Terrain is not available for Below Zero.")
     if game_id not in (None, "subnautica", "below-zero"):
-        raise ValueError(f"Unknown game id: {game_id}")
+        raise ValueError("Unknown game.")
     return entry
 
 

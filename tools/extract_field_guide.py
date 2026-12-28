@@ -209,7 +209,7 @@ def extract(context, code, output, tech_data=None, only=None):
     }
     if not prefabs:
         raise ValueError(
-            "Import Encyclopedia game-reference data before food and replenishment rules."
+            "Import Encyclopedia Object Reference data before Food/Water and Resource Renewal."
         )
     # Blueprint names/tech_ids now live in the split
     # blueprint-rules.json; planning.json is only a legacy

@@ -784,7 +784,7 @@ impl Data {
         // Catalogue, objects and slots stay core.
         let profile = assets::loaded_directory().is_none_or(|core| core != root)
             && root.join("metadata.json").is_file();
-        // Fail closed without a complete Terrain Grids set.
+        // Fail closed without a complete Terrain Grid set.
         let grids_present = if profile {
             assets::GRID_FILES
                 .iter()
@@ -793,7 +793,7 @@ impl Data {
             assets::has_grids()
         };
         if !grids_present {
-            return Err("No Terrain Grids".into());
+            return Err("No Terrain Grid".into());
         }
         let meta: Metadata = if profile {
             let bytes = std::fs::read(root.join("metadata.json"))
@@ -808,7 +808,7 @@ impl Data {
             core_meta
         };
         if meta.width == 0 || meta.height == 0 {
-            return Err("No Terrain Grids".into());
+            return Err("No Terrain Grid".into());
         }
         let pixels = validate_meta(&meta)?;
         let depth_bytes = pixels
@@ -900,7 +900,7 @@ impl Data {
                 tag.map(String::as_str),
             ));
         }
-        // All slots in one binary response, so Show all Object Slots,
+        // All slots in one binary response, so All Spawn Slots,
         // slot colours, picking and Possible contents use the same
         // records as desktop instead of per-entity duplicates.
         // Record: x, y, z, biome, mask, density, source, layer, index.
@@ -986,8 +986,7 @@ impl Data {
                     .into_iter()
                     .map(|(key, _)| key)
                     .filter(|key| {
-                        filters.properties[&entity.id][*key].as_bool() == Some(true)
-                            || *key == entity_kind.label()
+                        filters.has(entity, key)
                     })
                     .collect();
                 serde_json::json!({

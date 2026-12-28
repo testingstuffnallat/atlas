@@ -252,7 +252,24 @@ def extract_events(dump, pda, language, tech_enum, output):
     coverage = {}
     placeholder_keys = set()
 
-    def record(key, kind=3):
+    # Story.GoalType order as verified for Subnautica (PDA, Radio,
+    # Encyclopedia, Story), plus Below Zero's contact-call type 4
+    # inferred from its serialized goals and call effects; the
+    # Below Zero enum itself has not been inspected, so type 4 is
+    # flagged rather than claimed verified. Calls is the honest
+    # label for that bucket; Story is shown as Story Goals.
+    KINDS = {0: "PDA", 1: "Radio", 2: "Encyclopedia", 3: "Story Goals", 4: "Calls"}
+
+    def category_for(key, kind):
+        if kind in KINDS:
+            return KINDS[kind]
+        # No serialized goalType recovered yet: a call/Alan key
+        # name is the remaining evidence for Calls, otherwise the
+        # Story Goals fallback rather than an unproven type.
+        lowered = key.lower()
+        return "Calls" if "call" in lowered or "alan" in lowered else "Story Goals"
+
+    def record(key, kind=None):
         if not isinstance(key, str) or not key.strip():
             raise ValueError("Blank story goal key")
         if key not in records:
@@ -262,15 +279,10 @@ def extract_events(dump, pda, language, tech_enum, output):
                 [lang.get("Log_" + key), lang.get("Ency_" + key)],
                 message,
             )
-            category = (
-                "Contacts"
-                if kind == 4 or "call" in key.lower() or "alan" in key.lower()
-                else "Story"
-            )
             records[key] = dict(
                 id=key,
                 title=title,
-                category=category,
+                category=category_for(key, kind),
                 message=message,
                 trigger="",
                 reason="",
@@ -280,12 +292,21 @@ def extract_events(dump, pda, language, tech_enum, output):
                 reason_inferred=False,
                 routes=[],
             )
+            if kind in KINDS:
+                records[key]["goal_type"] = kind
             if key in placeholder_keys:
                 # Internal metadata only: no "(Placeholder)" is
                 # appended to the title and no tag/filter/bucket
-                # reads this flag.
+                # reads this flag. The message stays empty: an
+                # invented "No message text." must not pose as
+                # the event's message; the UI shows an empty state.
                 records[key]["placeholder"] = True
-                records[key]["message"] = "No message text."
+                records[key]["message"] = ""
+        elif kind in KINDS and "goal_type" not in records[key]:
+            # A later serialized goal proves the type of a record
+            # first created from the catalogue or a reference.
+            records[key]["goal_type"] = kind
+            records[key]["category"] = category_for(key, kind)
         return records[key]
 
     pda_node = parse(current_pda["text"])
@@ -301,7 +322,7 @@ def extract_events(dump, pda, language, tech_enum, output):
             # later, record() publishes it with placeholder metadata only.
             placeholder_keys.add(key)
             continue
-        record(key, 0)
+        record(key)
 
     def serialized_placeholder_references():
         """Publish placeholders referenced by dumps already in the import.
@@ -337,30 +358,46 @@ def extract_events(dump, pda, language, tech_enum, output):
                 block = re.match(r"^(\t*)StoryGoal (\w+)\s*$", line)
                 if block and not block[2].startswith(LISTENER_FIELD_PREFIXES):
                     indent = len(block[1])
+                    values = {}
                     for child in lines[index + 1 :]:
                         child_indent = len(child) - len(child.lstrip("\t"))
                         if child.strip() and child_indent <= indent:
                             break
                         match = re.match(
-                            r'^\t+string key = ("(?:\\.|[^"\\])*")\s*$', child
+                            r"^\t+(string|SInt32|int) (key|goalType) = (.+?)\s*$",
+                            child,
                         )
-                        if match:
-                            references.append((json.loads(match[1]), block[2]))
-                            break
+                        if match and match[2] not in values:
+                            values[match[2]] = match[3]
+                    if "key" in values:
+                        try:
+                            references.append(
+                                (
+                                    json.loads(values["key"]),
+                                    block[2],
+                                    int(values["goalType"])
+                                    if "goalType" in values
+                                    else None,
+                                )
+                            )
+                        except ValueError:
+                            pass
                 if component == "StoryHandTarget":
                     hand = re.match(r'^\t+string key = ("(?:\\.|[^"\\])*")\s*$', line)
                     if hand:
-                        references.append((json.loads(hand[1]), "key"))
+                        references.append((json.loads(hand[1]), "key", None))
                 custom = re.match(
                     r'^\t+string (\w*[Cc]ustomGoal\w*) = ("(?:\\.|[^"\\])*")\s*$',
                     line,
                 )
                 if custom:
-                    references.append((json.loads(custom[2]), custom[1]))
-            for key, field_name in references:
+                    # Custom-goal strings carry no goalType; the
+                    # type stays unknown rather than claiming PDA.
+                    references.append((json.loads(custom[2]), custom[1], None))
+            for key, field_name, kind in references:
                 if not key.strip():
                     continue
-                event = record(key)
+                event = record(key, kind)
                 condition = (
                     "Authored interaction: serialized "
                     + component
@@ -374,7 +411,16 @@ def extract_events(dump, pda, language, tech_enum, output):
                     "Current story data; alternative routes are "
                     "evaluated separately."
                 )
-                effect = "Add PDA log entry " + key + "."
+                effect = (
+                    {
+                        0: "Add PDA log entry ",
+                        1: "Queue radio entry ",
+                        2: "Add encyclopedia entry ",
+                        4: "Trigger contact call ",
+                    }.get(kind, "Complete story goal ")
+                    + key
+                    + "."
+                )
                 if effect not in event["effects"]:
                     event["effects"].append(effect)
                 event["source"] = component + " @" + str(row["ident"])
@@ -396,21 +442,21 @@ def extract_events(dump, pda, language, tech_enum, output):
         event = record(key, kind)
         guards = []
         for field, label in [
-            ("checkPlayerSafety", "Player must be safe"),
-            ("checkInBase", "Player must be in a base"),
-            ("playMuted", "Playback is muted"),
+            ("checkPlayerSafety", "Player Safe"),
+            ("checkInBase", "In a Base"),
+            ("playMuted", "Playback Muted"),
             (
                 "playNowOrNever",
-                "Immediate playback only; queued dialogue can prevent it",
+                "Immediate Playback Only",
             ),
         ]:
             if goal.get(field, False):
                 guards.append(label)
         if not goal.get("playInCreative", False):
-            guards.append("Story game option must be enabled")
+            guards.append("Story Option Enabled")
         if extra.get("ordered_predecessors"):
             guards.append(
-                "Earlier ordered goals must already be completed or scheduled; select the first incomplete, unscheduled goal"
+                "Earlier Ordered Goals Recorded"
             )
         required = list(
             dict.fromkeys(
@@ -500,7 +546,22 @@ def extract_events(dump, pda, language, tech_enum, output):
         for goal in goals:
             required = []
             if field == "biomeGoalTracker":
-                condition = f"Enter biome {goal.get('biome', '')}; remain for {goal.get('minStayDuration', 0):g} game-time seconds."
+                biome = str(goal.get('biome', '')).strip()
+                # The serialized biome is a name string, not a
+                # numeric ID; camel-case splitting is the
+                # resolution available without a biome table.
+                label = (
+                    "the "
+                    + (
+                        lambda words: words[:1].upper() + words[1:]
+                    )(re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", biome.replace("_", " ")))
+                    + " biome"
+                    if biome and not biome.isdigit()
+                    else "biome ID " + biome
+                    if biome
+                    else "an unnamed biome"
+                )
+                condition = f"Enter {label}; remain for {goal.get('minStayDuration', 0):g} game-time seconds."
             elif field == "itemGoalTracker":
                 tech = enum.get(goal.get("techType"), str(goal.get("techType")))
                 action = (
@@ -595,7 +656,7 @@ def extract_events(dump, pda, language, tech_enum, output):
                 scan_count=threshold,
                 condition=event["conditions"][-1],
                 delay_seconds=0,
-                guard="Only qualifying scans counted by the current story subsystem",
+                guard="Qualifying Scans Only",
             )
         )
         event["source"] = "Current PDAData.precursorScanBounties"

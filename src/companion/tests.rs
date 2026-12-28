@@ -56,7 +56,7 @@ fn fixture() -> PathBuf {
     );
     write(
         "overlay-sites.json",
-        serde_json::json!({"sites":[{"id":"box","kind":"DataBox","name":"Test data box","position_xyz":[0,-50,0]}]}),
+        serde_json::json!({"sites":[{"id":"box","kind":"DataBox","name":"Test Data Box","position_xyz":[0,-50,0]}]}),
     );
     path
 }
@@ -193,17 +193,17 @@ fn food_groups_collapse_and_reopen_from_their_header() {
     d.food_closed.insert("0|Snacks and Rations".into());
     frame(&mut d, &ctx, &root, vec![]);
     let (out, _) = frame(&mut d, &ctx, &root, vec![]);
-    // Group headers append the count: "Snacks and Rations (1)".
+    // Group headers append the count: "Other Food (1)".
     let header = out
         .shapes
         .iter()
         .find_map(|s| match &s.shape {
-            egui::Shape::Text(t) if t.galley.job.text.starts_with("Snacks and Rations (") => {
+            egui::Shape::Text(t) if t.galley.job.text.starts_with("Other Food (") => {
                 Some(t.pos + t.galley.size() * 0.5)
             }
             _ => None,
         })
-        .expect("Missing Snacks and Rations group header");
+        .expect("Missing Other Food group header");
     assert!(
         !out.shapes.iter().any(|s| matches!(
             &s.shape,
@@ -233,12 +233,12 @@ fn completion_marks_and_single_file_preview_do_not_apply_the_plan() {
     let p = position(&out, "Data Boxes");
     click(&mut d, &ctx, &root, p);
     let (out, _) = frame(&mut d, &ctx, &root, vec![]);
-    let title = position(&out, "Test data box");
+    let title = position(&out, "Test Data Box");
     let title_left = out
         .shapes
         .iter()
         .find_map(|s| match &s.shape {
-            egui::Shape::Text(t) if t.galley.job.text == "Test data box" => Some(t.pos.x),
+            egui::Shape::Text(t) if t.galley.job.text == "Test Data Box" => Some(t.pos.x),
             _ => None,
         })
         .unwrap();
@@ -289,6 +289,7 @@ fn all_tool_views_render_and_empty_data_has_an_import_action() {
     let ctx = egui::Context::default();
     let mut d = Dashboard {
         manual_path: root.join("completion.json"),
+        progression_enabled: true,
         ..Default::default()
     };
     for view in [
@@ -313,6 +314,38 @@ fn all_tool_views_render_and_empty_data_has_an_import_action() {
         click(&mut d, &ctx, &root, p),
         Some(Action::Import("food-rules"))
     ));
+    std::fs::remove_dir_all(root).unwrap();
+}
+#[test]
+fn progression_is_hidden_until_enabled() {
+    let root = fixture();
+    let ctx = egui::Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let mut d = Dashboard {
+        manual_path: root.join("completion.json"),
+        ..Default::default()
+    };
+    assert!(!d.progression_enabled);
+    let (out, _) = frame(&mut d, &ctx, &root, vec![]);
+    assert!(
+        !out.shapes.iter().any(|s| matches!(
+            &s.shape,
+            egui::Shape::Text(t) if t.galley.job.text == "Progression"
+        )),
+        "Progression shown while gated off"
+    );
+    // A cross-link or stale view never renders the hidden tool.
+    d.select_event("A".into());
+    assert!(d.view == View::Completion);
+    d.view = View::Timeline;
+    frame(&mut d, &ctx, &root, vec![]);
+    assert!(d.view == View::Completion);
+    // Enabled, the sidebar entry and cross-link both work.
+    d.progression_enabled = true;
+    let (out, _) = frame(&mut d, &ctx, &root, vec![]);
+    position(&out, "Progression");
+    d.select_event("A".into());
+    assert!(d.view == View::Timeline);
     std::fs::remove_dir_all(root).unwrap();
 }
 #[test]
@@ -371,7 +404,12 @@ fn tools_sidebar_is_resizable_auto_fit_and_entries_fit() {
         let ctx = egui::Context::default();
         ctx.style_mut(|s| s.animation_time = 0.);
         crate::apply_atlas_theme(&ctx, size);
-        let mut d = Dashboard::default();
+        // Progression is gated off by default; this layout test
+        // enables it so every sidebar entry is measured.
+        let mut d = Dashboard {
+            progression_enabled: true,
+            ..Default::default()
+        };
         draw(&mut d, &ctx, vec![]);
         draw(&mut d, &ctx, vec![]);
         let auto_fit = panel_width(&ctx);

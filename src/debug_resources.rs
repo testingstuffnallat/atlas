@@ -243,7 +243,7 @@ fn sample_ui(ui: &mut egui::Ui, sample: &ResourceSample) {
             _ => None,
         },
         fraction(sample.memory_used_bytes, sample.memory_total_bytes),
-        "Not available on this system",
+        "Not Available on This System",
     );
     crate::ui_polish::resource_metric_row(
         ui,
@@ -252,7 +252,7 @@ fn sample_ui(ui: &mut egui::Ui, sample: &ResourceSample) {
             .process_memory_bytes
             .map(crate::format::size_bytes_binary),
         fraction(sample.process_memory_bytes, sample.memory_total_bytes),
-        "Not available on this system",
+        "Not Available on This System",
     );
     ui.separator();
     if sample.gpu_percent.is_none() && sample.gpu_memory_used_bytes.is_none() {
@@ -261,7 +261,7 @@ fn sample_ui(ui: &mut egui::Ui, sample: &ResourceSample) {
             "GPU",
             None,
             None,
-            "Not available on this system",
+            "Not Available on This System",
         );
     } else {
         crate::ui_polish::resource_metric_row(
@@ -269,7 +269,7 @@ fn sample_ui(ui: &mut egui::Ui, sample: &ResourceSample) {
             "GPU",
             sample.gpu_percent.map(|percent| format!("{percent:.1}%")),
             sample.gpu_percent.map(|percent| percent / 100.0),
-            "Not available on this system",
+            "Not Available on This System",
         );
         crate::ui_polish::resource_metric_row(
             ui,
@@ -286,7 +286,7 @@ fn sample_ui(ui: &mut egui::Ui, sample: &ResourceSample) {
                 _ => None,
             },
             fraction(sample.gpu_memory_used_bytes, sample.gpu_memory_total_bytes),
-            "Not available on this system",
+            "Not Available on This System",
         );
     }
     ui.separator();
@@ -304,11 +304,11 @@ fn sample_ui(ui: &mut egui::Ui, sample: &ResourceSample) {
             _ => None,
         },
         fraction(sample.disk_used_bytes, sample.disk_total_bytes),
-        "Not available on this system",
+        "Not Available on This System",
     );
     ui.add(
         egui::Label::new(
-            egui::RichText::new(format!("App folder volume: {}", sample.disk_path.display()))
+            egui::RichText::new(format!("App Folder Volume: {}", sample.disk_path.display()))
                 .small()
                 .weak(),
         )
@@ -318,9 +318,9 @@ fn sample_ui(ui: &mut egui::Ui, sample: &ResourceSample) {
     ui.separator();
     let age = sample.sampled_at.elapsed().as_secs();
     ui.small(if age == 0 {
-        "Last updated: just now".to_owned()
+        "Last Updated: Just Now".to_owned()
     } else {
-        format!("Last updated: {age}s ago")
+        format!("Last Updated: {age}s Ago")
     });
     for note in &sample.notes {
         ui.small(egui::RichText::new(note).weak());

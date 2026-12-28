@@ -22,11 +22,12 @@ code.
   Unused/placeholder tag, no Show Only Unused filter in Events
   (every event shows by default), and no separate Completion
   bucket (a placeholder radio entry counts in the normal Radio
-  bucket). Its generated message is exactly "No message text.".
-  Unreferenced ones stay hidden. Older imports are not rewritten
-  or stripped at runtime, so an already-imported "(Placeholder)"
-  title and old generated message display as imported until
-  Events is reimported.
+  bucket). Its message stays empty; Events shows a "No message."
+  empty state rather than an invented sentence posing as the
+  event's message. Unreferenced ones stay hidden. Older imports
+  are not normalised at runtime: stored categories and messages
+  display as imported until Events (and Event Audio, for its
+  records) is reimported.
 - Why: the catalogue alone cannot tell a reachable empty entry from a
   leftover placeholder, and showing every empty test entry as a real
   event is misleading.
@@ -209,10 +210,10 @@ code.
   alone is not a route:
   the game only offers a menu node once its blueprint is known,
   and a cut upgrade can stay listed in a station scheme after its
-  databox route is removed. Databox unlocks count through their
+  Data Box route is removed. Data Box unlocks count through their
   location route in planning data; planning extracted without
   overlay databox context records `databox_sites_present: false`
-  and counts as incomplete evidence, so missing databox data
+  and counts as incomplete evidence, so missing Data Box data
   hides nothing. World placement alone does
   not rescue a crafted row: the finished object still existing as
   wreck decoration does not prove the recipe is offered, though
@@ -254,7 +255,7 @@ code.
   as the game mapping is) or the entry is default-available
   (`unlocked` in the import). Knowing the blueprint, completing a
   fragment scan, analysing or holding the item does not add the
-  encyclopedia entry in game code. Game Reference `tech:` rows are
+  encyclopedia entry in game code. Object Reference `tech:` rows are
   TechType records, so tech evidence is used for those instead.
   Below Zero save semantics are unproven.
 - Scanner semantics: the encyclopedia entry is added on the first
@@ -436,11 +437,11 @@ code.
   the desktop and web map Grids sections and the seam welder's tile
   coordinates; `batch_at` in `src/lib.rs` uses the same 160 m batch
   stride for layer classification.
-- Rule: source batches are 160 m cells and Mini2 chunks are 128 m
+- Rule: source batches are 160 m cells and Scanner Terrain chunks are 128 m
   cells, both counted from the imported world origin. Chunk labels
   therefore name the same indices as `Chunk-x-y-z` tile keys.
 - Why: no imported file records either stride, so the Batch Grid and
-  Chunk Grid cannot derive the strides from metadata. The chunk
+  Scanner Terrain Grid cannot derive the strides from metadata. The chunk
   phase follows the seam welder, which places tile-key boundaries at
   `origin + index * 128 m`.
   Cave Batch Grid cells and Import Tile Grid footprints do come from
@@ -736,7 +737,8 @@ code.
   - Timeline wording "TechType" to "item" and "game-time
     seconds" to "seconds" inside condition and effect sentences.
   - Food/Garden group labels such as "Cooked Food" to "Cooked"
-    and "Raw materials" to "Raw Fish".
+    "Raw materials" to "Raw", "Snacks and Rations" to "Other Food", and
+    "Miscellaneous"/"Decorative" to "No Known Use".
 - Why: these strings are Atlas's own grouping and explanatory
   labels. Older imported data carries category and property keys
   without menu hierarchy or a readable sentence, so the mapping is
@@ -865,7 +867,7 @@ code.
   candidate count, so 1000 slots at 1% is 10 expected. Main
   categories are Outcrops, Materials, Deposits, Food
   Fauna, Passive Fauna, Hostile Fauna and Leviathans; Fragments,
-  Databoxes, Wrecks, Lifepods, Flora and Other are secondary.
+  Data Boxes, Wrecks, Lifepods, Flora and Other are secondary.
   Category items are singular expected objects only. Expected Raw
   Materials separately combines chunk and deposit yields at their
   expected amounts, conversions such as metal salvage to titanium,
@@ -996,7 +998,7 @@ code.
   measurements of the user's machine. Measured centres are
   used where a profile or section was measured. The explicit
   fallbacks are: a map cell with no authored profile scales
-  the Full Terrain 1 m centre by a power law (Mini2 at 0.4 of
+  the Full Terrain 1 m centre by a power law (Scanner Terrain at 0.4 of
   that); Below Zero artifacts other than Full Terrain 1 m scale
   the measured Below Zero centre by Subnautica profile ratios;
   unmeasured model sections keep Subnautica centres; an unknown
@@ -1016,7 +1018,7 @@ code.
 - Evidence: measured centres and their dates are recorded in
   the `estimates.rs` comments and tests, checked
   25 December 2026. Below Zero non-1 m profiles, some model
-  sections and the Mini2 centre are marked inferred there.
+  sections and the Scanner Terrain centre are marked inferred there.
 - Remove by: measuring each artifact and section per game from
   full-import logs and deleting the scaling and name-based
   fallbacks as centres become measured.

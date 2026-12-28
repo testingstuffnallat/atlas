@@ -507,7 +507,7 @@ class TimingTests(unittest.TestCase):
             with contextlib.redirect_stdout(output):
                 result = b.download(entry, cache, b.Reporter())
             self.assertEqual(result, cache / "tool.zip")
-            self.assertIn("Reusing cached download tool.zip", output.getvalue())
+            self.assertIn("Reusing Cached Download tool.zip", output.getvalue())
 
 
 class HelperStalenessTests(unittest.TestCase):

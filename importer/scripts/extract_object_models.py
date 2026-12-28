@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wreck, Lifepod and Static Prop Models — single-purpose Atlas import script."""
+"""Wreck, Lifepod and Prop Models — single-purpose Atlas import script."""
 
 from lib.script_main import main, run_script
 

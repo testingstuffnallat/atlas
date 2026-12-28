@@ -1,6 +1,18 @@
 fn food_label(food: &crate::companion_data::Food) -> String {
     crate::identifiers::tech_label(&food.name, &food.tech)
 }
+
+/// Display name for a Food/Garden group. The internal group
+/// strings stay as the grouping keys; only the header label
+/// changes (Raw, Other Food, No Known Use).
+fn food_group_label(group: &str) -> &str {
+    match group {
+        "Raw Fish" => "Raw",
+        "Snacks and Rations" => "Other Food",
+        "Miscellaneous" | "Decorative" => "No Known Use",
+        other => other,
+    }
+}
 use super::*;
 use crate::companion_model::nutrition;
 use crate::ui_polish::HoverTextOnce as _;
@@ -15,12 +27,12 @@ impl Dashboard {
     ) {
         // Food and Garden each need only their own part.
         let missing = if self.food_mode == 0 && !data.food_available {
-            Some(("Import Food Rules from your installed game.", "food-rules"))
-        } else if self.food_mode != 0 && !data.garden_available {
             Some((
-                "Import Garden Rules from your installed game.",
-                "garden-rules",
+                "Import Food/Water from your game installation.",
+                "food-rules",
             ))
+        } else if self.food_mode != 0 && !data.garden_available {
+            Some(("Import Garden from your game installation.", "garden-rules"))
         } else {
             None
         };
@@ -170,7 +182,7 @@ impl Dashboard {
             }
         }
         ui.horizontal(|ui| {
-            ui.weak(format!("{} matching items", rows.len()));
+            ui.weak(format!("{} Matching Items", rows.len()));
             let mut expand_all = None;
             crate::ui_polish::expand_collapse_all_enabled(ui, &mut expand_all, !searching);
             if let Some(open) = expand_all {
@@ -254,7 +266,7 @@ impl Dashboard {
                         .map(|row| match row {
                             Row::Header(group, count, _) => crate::ui_polish::group_header_height(
                                 ui,
-                                group,
+                                food_group_label(group),
                                 *count,
                                 (list_width - crate::ui_polish::SCROLLBAR_INSET).max(24.0),
                             ),
@@ -357,7 +369,7 @@ impl Dashboard {
                                                 crate::ui_polish::group_header_row(
                                                     ui,
                                                     ("food", self.food_mode, group),
-                                                    group,
+                                                    food_group_label(group),
                                                     count,
                                                     open,
                                                 )
@@ -637,7 +649,7 @@ impl Dashboard {
                                 }
                                 if self.food_mode == 0 && food.decomposes == Some(true) {
                                     ui.add_space(crate::ui_polish::SPACE_SM);
-                                    ui.strong("During the trip");
+                                    ui.strong("During Trip");
                                     crate::ui_polish::stat_grid_columns(
                                         ui,
                                         "food-spoilage-timeline",
@@ -776,7 +788,7 @@ impl Dashboard {
             summary.push(("Health", format!("{health:.0}")));
         }
         if cold_known {
-            summary.push(("Cold", format!("{cold:.0}")));
+            summary.push(("Cold Meter", format!("{cold:.0}")));
         }
         metrics(ui, &summary);
         card(ui, |ui| {
@@ -784,7 +796,7 @@ impl Dashboard {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Starting Food");
                 ui.add(egui::DragValue::new(&mut self.starting_food).range(0.0..=200.));
-                ui.label("Water");
+                ui.label("Starting Water");
                 ui.add(egui::DragValue::new(&mut self.starting_water).range(0.0..=100.));
             });
             if let Some(s) = save
@@ -824,22 +836,30 @@ impl Dashboard {
                     // Keep status on the dark panel instead of crossing the bright
                     // filled and unfilled portions of the meter.
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(format!("{label}: {packed:.0} packed / {needed:.0} needed"));
+                        ui.label(format!("{label}: {packed:.0} Packed / {needed:.0} Needed"));
                         ui.label(
                             RichText::new(if packed >= needed {
                                 "Covered".into()
                             } else {
-                                format!("{:.0} short", needed - packed)
+                                format!("{:.0} Short", needed - packed)
                             })
                             .strong()
                             .color(status_color),
                         );
                     });
-                    ui.add(
-                        egui::ProgressBar::new(coverage as f32)
-                            .fill(status_color)
-                            .desired_height(crate::ui_polish::BAR_HEIGHT_SM)
-                            .corner_radius(crate::ui_polish::BAR_RADIUS),
+                    // Shared painter, not egui::ProgressBar: its
+                    // track is the panel fill, so an uncovered
+                    // meter would show no visible track at all.
+                    let (bar_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), crate::ui_polish::BAR_HEIGHT_SM),
+                        egui::Sense::hover(),
+                    );
+                    crate::ui_polish::paint_progress_bar_label(
+                        ui,
+                        bar_rect,
+                        coverage as f32,
+                        status_color,
+                        None,
                     );
                     ui.add_space(crate::ui_polish::SPACE_XS);
                 }
@@ -861,7 +881,7 @@ impl Dashboard {
                 ),
                 (
                     cold_known && cold_incomplete,
-                    "Cold total incomplete: some packed items have no cold value.",
+                    "Cold Meter total incomplete: some packed items have no Cold Meter value.",
                 ),
                 (
                     charges_unknown,
@@ -916,7 +936,7 @@ impl Dashboard {
                     .iter()
                     .find(|f| f.tech == selected)
                     .map(food_label)
-                    .unwrap_or_else(|| "Choose harvested food".into());
+                    .unwrap_or_else(|| "Choose Harvested Food".into());
                 crate::ui_polish::combo_box(ui, ("harvest-food", &tech), selected_food, |ui| {
                     for f in data.guide.foods.iter().filter(|f| {
                         (f.food.is_some() && (f.land == Some(true) || f.water_crop == Some(true)))
@@ -949,9 +969,9 @@ impl Dashboard {
                     .or_insert(harvest.imported_yield.unwrap_or(1));
                 ui.horizontal(|ui| {
                     ui.label(if harvest.imported_yield.is_some() {
-                        "Food at first harvest"
+                        "Food At First Harvest"
                     } else {
-                        "Food at first harvest (assumed, edit if known)"
+                        "Food At First Harvest (Assumed, Edit If Known)"
                     });
                     ui.add(egui::DragValue::new(quantity).range(1..=100000));
                 });
@@ -1107,8 +1127,8 @@ fn food_detail_rows(
 ) -> Vec<(&'static str, String)> {
     let crop = food.land.is_some() || food.water_crop.is_some() || food.growth_seconds.is_some();
     let mut rows: Vec<(&'static str, String)> = [
-        ("Fresh Food", amount(food.food, "")),
-        ("Fresh Water", amount(food.water, "")),
+        ("Food", amount(food.food, "")),
+        ("Water", amount(food.water, "")),
         (
             "Charges",
             match (
@@ -1121,7 +1141,7 @@ fn food_detail_rows(
             },
         ),
         ("Health", amount(food.health_value, "")),
-        ("Cold", amount(food.cold_meter_value, "")),
+        ("Cold Meter", amount(food.cold_meter_value, "")),
         (
             "Growth Time",
             crate::format::duration_optional(food.growth_seconds),
@@ -1137,7 +1157,7 @@ fn food_detail_rows(
                 .unwrap_or_else(|| "Unknown".into()),
         ),
         (
-            "Items per harvest",
+            "Items Per Harvest",
             food.harvest_count
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "–".into()),
@@ -1145,7 +1165,7 @@ fn food_detail_rows(
         (
             "Spoilage",
             if food.decomposes == Some(false) {
-                "Does not spoil".into()
+                "Does Not Spoil".into()
             } else if food.decomposes == Some(true) {
                 amount(food.decay_rate.map(|v| v * 60.), " / min")
             } else {
@@ -1155,7 +1175,7 @@ fn food_detail_rows(
         (
             "Habitat",
             match (food.land, food.water_crop) {
-                (Some(true), Some(true)) => "Land & underwater",
+                (Some(true), Some(true)) => "Land & Underwater",
                 (Some(true), _) => "Land",
                 (_, Some(true)) => "Underwater",
                 _ => "Unknown",
@@ -1167,7 +1187,7 @@ fn food_detail_rows(
     .filter(|(label, value)| {
         // Harvest yield belongs to Garden planning, not the Food
         // tool, so Food never shows it even when it is known.
-        if food_mode == 0 && *label == "Items per harvest" {
+        if food_mode == 0 && *label == "Items Per Harvest" {
             return false;
         }
         // Garden hides every field whose value is only a dash or
@@ -1186,18 +1206,14 @@ fn food_detail_rows(
         // off the card instead of reading as zero.
         !((*label == "Charges" && crate::companion_model::item_uses(food.charges).is_none())
             || (*label == "Health" && food.health_value.is_none_or(|v| v == 0.))
-            || (*label == "Cold" && food.cold_meter_value.is_none_or(|v| v == 0.)))
+            || (*label == "Cold Meter" && food.cold_meter_value.is_none_or(|v| v == 0.)))
     })
     .collect();
     // Formerly behind a "More Statistics" collapsible, in both
     // tools: these are regular properties now, each only when
     // known, so unavailable values show no dash/Unknown row.
-    // Stomach Volume was the field visible there; the other two
-    // only appeared for items carrying them and are kept rather
-    // than dropped with the wrapper.
-    if let Some(volume) = food.stomach_volume.filter(|v| v.is_finite()) {
-        rows.push(("Stomach Volume", format!("{volume:.1}")));
-    }
+    // Stomach Volume is not shown in Food/Garden; it stays in
+    // Technical Details elsewhere.
     if let Some(remove) = food.remove_on_use {
         rows.push(("On Use", if remove { "Removed" } else { "Kept" }.into()));
     }
@@ -1265,14 +1281,14 @@ mod tests {
         assert!(
             !food_rows
                 .iter()
-                .any(|(label, _)| *label == "Items per harvest"),
+                .any(|(label, _)| *label == "Items Per Harvest"),
             "Food rows: {food_rows:?}"
         );
         let garden_rows = food_detail_rows(&crop, 1);
         assert!(
             garden_rows
                 .iter()
-                .any(|(label, value)| *label == "Items per harvest" && value == "3"),
+                .any(|(label, value)| *label == "Items Per Harvest" && value == "3"),
             "Garden rows: {garden_rows:?}"
         );
     }
@@ -1307,11 +1323,11 @@ mod tests {
         assert_eq!(
             labels,
             [
-                "Fresh Food",
-                "Fresh Water",
+                "Food",
+                "Water",
                 "Growth Time",
                 "Fruit Capacity",
-                "Items per harvest",
+                "Items Per Harvest",
                 "Spoilage",
                 "Habitat",
             ]
@@ -1320,7 +1336,7 @@ mod tests {
         assert!(
             food_detail_rows(&sparse, 0)
                 .iter()
-                .any(|(label, value)| *label == "Fresh Water" && value == "–")
+                .any(|(label, value)| *label == "Water" && value == "–")
         );
         assert!(unknown_field_value("-"));
         assert!(unknown_field_value("–"));
@@ -1375,7 +1391,7 @@ mod tests {
     }
 
     #[test]
-    fn former_more_statistics_fields_are_regular_known_only_rows() {
+    fn on_use_and_growth_variants_are_regular_known_only_rows() {
         let known = crate::companion_data::Food {
             tech: "Known".into(),
             food: Some(10.),
@@ -1386,8 +1402,11 @@ mod tests {
         };
         for mode in [0, 1] {
             let rows = food_detail_rows(&known, mode);
+            assert!(
+                !rows.iter().any(|(label, _)| *label == "Stomach Volume"),
+                "mode {mode} rows: {rows:?}"
+            );
             for expected in [
-                ("Stomach Volume", "2.5"),
                 ("On Use", "Kept"),
                 ("Growth Variants", "2 minutes, 4 minutes"),
             ] {
@@ -1410,10 +1429,9 @@ mod tests {
         for mode in [0, 1] {
             let rows = food_detail_rows(&unknown, mode);
             assert!(
-                !rows.iter().any(|(label, _)| matches!(
-                    *label,
-                    "Stomach Volume" | "On Use" | "Growth Variants"
-                )),
+                !rows
+                    .iter()
+                    .any(|(label, _)| matches!(*label, "On Use" | "Growth Variants")),
                 "mode {mode} rows: {rows:?}"
             );
         }

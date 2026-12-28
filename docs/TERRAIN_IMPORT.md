@@ -2,10 +2,10 @@
 
 Atlas has two terrain sources:
 
-* **Mini2 Scanner** exports the game's stored scanner-map meshes (Subnautica only).
+* **Scanner Terrain** exports the game's stored scanner-map meshes (Subnautica only).
 * **Full Terrain** reads the installed world's original one-metre terrain octrees and asks the selected game's managed `VoxelandChunk.BuildMesh` routine to build LOD0 geometry. No downloaded map or reconstructed biome height estimate is used.
 
-Map data is modular. World Data is shared; Terrain Grids (4, 2 or 1 metres per pixel) and Terrain Mesh (Mini2 Scanner 4/2/1 m, Full Terrain 4/2/1/1/2/1/3/1/4 m) are separate artifacts per source and detail; one Texture Palette is shared per game; Texture Mapping belongs to one exact Full Terrain Mesh (Mini2 Scanner Texture Mapping is disabled; existing Mini2 mapping data is retained but unusable); Mesh Depth is an optional unfinished sidecar for one mesh and compatible grids. Fresh setup defaults to Full Terrain Grids 1 m, Full Terrain Mesh 1 m, Texture Palette and Texture Mapping. Grids-only and mesh-only datasets are valid, and paired grids/mesh must share a source. Dependencies are auto-included: grids and mesh select Map Overlays, mapping needs its mesh and the palette, and Mesh Depth needs its mesh and compatible grids. New imports store artifacts under `map-artifacts/` without duplicating the first selection into the core dataset. Dataset format v2 is incompatible with older imports: Atlas opens Basic Setup prefilled and leaves the old dataset untouched until a v2 import succeeds.
+Map data is modular. World Data is shared; Terrain Grid (4, 2 or 1 metres per pixel) and Terrain Mesh (Scanner Terrain 4/2/1 m, Full Terrain 4/2/1/1/2/1/3/1/4 m) are separate artifacts per source and detail; one Texture Palette is shared per game; Texture Mapping belongs to one exact Full Terrain Mesh (Scanner Terrain Texture Mapping is disabled; existing Scanner Terrain mapping data is retained but unusable); Mesh Depth is an optional unfinished sidecar for one mesh and compatible grids. Fresh setup defaults to Full Terrain Grid – 1 m, Full Terrain Mesh – 1 m, Texture Palette and Texture Mapping. Grids-only and mesh-only datasets are valid, and paired grids/mesh must share a source. Dependencies are auto-included: grids and mesh select Map Overlays, mapping needs its mesh and the palette, and Mesh Depth needs its mesh and compatible grids. New imports store artifacts under `map-artifacts/` without duplicating the first selection into the core dataset. Dataset format v2 is incompatible with older imports: Atlas opens Basic Setup prefilled and leaves the old dataset untouched until a v2 import succeeds.
 
 ## Full terrain pipeline
 
@@ -17,7 +17,7 @@ Each meshed root includes a three-voxel neighbour halo, including adjoining batc
 
 The mesher writes world-coordinate `ATLASM01` triangle batches. Isolated mesher processes work ahead into a bounded prefetch queue of three retained batches each, so a slow batch at the head of the order does not idle the other workers or the consumers. `tools/extract_full_terrain.py` still sends batches to the native rasterizers and viewing-mesh builder in the original sorted source order, dispatching up to six unacknowledged batches per consumer so no consumer waits on the coordinator collecting another consumer's acknowledgement; each consumer acknowledges in FIFO order, and a batch file is removed and its mesher credited only after every consumer acknowledges that batch. Detail-tile compression starts as soon as the viewing-mesh builder acknowledges a batch, on a four-worker pool with at most sixteen tiles pending. This overlaps meshing and processing without changing floating-point sums or vertex/triangle ordering. Temporary geometry is bounded by three batches per worker, plus the bounded compression backlog. Progress is counted per batch but printed at most about four times a second, plus the final count. All children stop before cleanup on failure or cancellation. `--terrain-workers 1` selects a single mesher; the importer accepts one to eight workers and defaults to the CPU count minus two (capped at eight), leaving cores for the native consumers. Each run records startup, mesher wait/production, per-consumer service, compression and finalize times in `full-terrain-report.json` and a summary log line.
 
-The same triangle projections produce surface/island depth, major cave floors, and enclosed floor/ceiling intervals. Existing small-cave processing then runs normally. Map grid metadata and biome labels are staged with those rasters, and validation must pass before cache replacement. A failed import retains the active cache. Mini2 Scanner uses its existing export path and never requires the full-terrain adapter.
+The same triangle projections produce surface/island depth, major cave floors, and enclosed floor/ceiling intervals. Existing small-cave processing then runs normally. Map grid metadata and biome labels are staged with those rasters, and validation must pass before cache replacement. A failed import retains the active cache. Scanner Terrain uses its existing export path and never requires the full-terrain adapter.
 
 Detail-tile identity is the batch stem (`batch-x-y-z`) across every mesher shard. The adapter validates the whole batch set before sharding (canonical `compiled-batch-x-y-z.optoctrees` names, in-world coordinates, no repeats), the coordinator rejects a repeated stem by name before dispatch, and the viewing-mesh builder and material sampler treat keys differing only by case as duplicates, since they collide as file names on case-insensitive filesystems. A duplicate therefore names the batch at fault instead of surfacing as an unexplained duplicate tile.
 
@@ -63,7 +63,7 @@ to it in this mode.
 
 ## Interactive 3D cache
 
-`tools/build_view_mesh.cpp` consumes the same world-space triangle batches as the 2D rasterizers, or original Mini2 OBJ exports with their documented coordinate conversion. It clusters vertices into 8m cells, averages positions/normals, removes collapsed and duplicate faces across all source meshes, corrects winding after cell positions settle, and writes a compact indexed `mesh3d/terrain.bin` plus `index.json`. Storage and triangle budgets fail explicitly. This is an optimized viewing mesh, not the unsimplified source export.
+`tools/build_view_mesh.cpp` consumes the same world-space triangle batches as the 2D rasterizers, or original Scanner Terrain OBJ exports with their documented coordinate conversion. It clusters vertices into 8m cells, averages positions/normals, removes collapsed and duplicate faces across all source meshes, corrects winding after cell positions settle, and writes a compact indexed `mesh3d/terrain.bin` plus `index.json`. Storage and triangle budgets fail explicitly. This is an optimized viewing mesh, not the unsimplified source export.
 
 `ATLAS3D1` contains an 8-byte magic, two little-endian uint32 counts (vertices and indices), six float32 world bounds, six float32 values per vertex (XYZ and normal XYZ), then uint32 triangle indices. The importer validates lengths, bounds, finite values, references and index metadata before activation. Rust validates the mesh again during asynchronous loading. Source streams remain temporary; the indexed viewing cache remains local in the user's data directory.
 
@@ -71,11 +71,11 @@ The 3D-only import avoids resizing or replacing 2D maps. Importing all terrain u
 
 ## Import speed and local reuse
 
-Mini2 readers parse ASCII numeric fields directly rather than creating a stream
+Scanner Terrain readers parse ASCII numeric fields directly rather than creating a stream
 and token strings for each OBJ line. Full terrain readers use bounded binary
 blocks rather than one I/O call per triangle. The viewing-mesh builder uses flat
 cell/face lookup tables, preserving insertion IDs and the original accumulation
-order. Mini2 depth, cave and viewing-mesh processors run concurrently. The managed
+order. Scanner Terrain depth, cave and viewing-mesh processors run concurrently. The managed
 mesher writes each eight-triangle face in one buffered operation.
 
 Terrain material sampling runs the overview and detail tiles concurrently
@@ -98,14 +98,14 @@ Local checks on the inspected installation (timings vary by machine):
 
 | Workload | Before | Optimized |
 | --- | ---: | ---: |
-| Mini2 viewing-mesh processing, 6,016 meshes | 23.81 s | 10.54 s |
-| Mini2 depth rasterization | 31.63 s | 9.56 s |
-| Mini2 cave rasterization | 28.97 s | 7.56 s |
+| Scanner Terrain viewing-mesh processing, 6,016 meshes | 23.81 s | 10.54 s |
+| Scanner Terrain depth rasterization | 31.63 s | 9.56 s |
+| Scanner Terrain cave rasterization | 28.97 s | 7.56 s |
 | Full LOD0 pipeline sample, 27 batches / 5,155,832 triangles | 4.38 s | 2.33 s |
 
 All generated binary outputs and processing statistics were byte-identical for
 those comparisons. The full-resolution figure covers the stated sample, not an
-entire-world timing. A complete new Mini2 terrain import, including export,
+entire-world timing. A complete new Scanner Terrain terrain import, including export,
 processing, cave grouping, validation and activation, took 32.40 seconds; its next
 validated cached import took 3.68 seconds. The individual processor timings above
 are sequential measurements; the actual import runs those processors together.
@@ -159,7 +159,7 @@ The background worker advances multiple mesh steps in a 40 ms work budget, reque
 
 **Fast PNG compression** is enabled by default in the export dialog. It is lossless and usually creates larger files; disable it for the previous balanced compression. Resolution, highest-detail tile selection, depth/biome shading and overlay choices are retained. GPU block-size changes can alter raster edge rounding slightly.
 
-A local before/after check using 128 real Mini2 tiles, terrain textures, grid/borders, Aurora and object projections completed in 8.66 s versus 4.86 s including process/context startup. Fewer than 0.02% of pixels differed; most changed channels differed by at most four levels, with ten larger differences at rendered edges. This is a sample comparison, not a promised speedup for every full map or hardware configuration. Full-detail raster caching and cross-export persistent workers remain possible future optimizations.
+A local before/after check using 128 real Scanner Terrain tiles, terrain textures, grid/borders, Aurora and object projections completed in 8.66 s versus 4.86 s including process/context startup. Fewer than 0.02% of pixels differed; most changed channels differed by at most four levels, with ten larger differences at rendered edges. This is a sample comparison, not a promised speedup for every full map or hardware configuration. Full-detail raster caching and cross-export persistent workers remain possible future optimizations.
 
 
 ### Overlapping terrain and crater edges

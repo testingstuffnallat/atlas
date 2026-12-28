@@ -22,11 +22,10 @@ impl TypeFilters {
             ("Interactive", "Interactive"),
             ("Fragment", "Fragment"),
             ("PDA", "PDA"),
-            ("DataBox", "Databox"),
+            ("DataBox", "Data Boxes"),
             ("Fauna", "Fauna"),
             ("Flora", "Flora"),
-            ("Scenery", "Scenery"),
-            ("Technical", "Technical"),
+            ("SceneryTechnical", "Scenery, Technical"),
         ];
         for k in Kind::ALL {
             if !matches!(
@@ -39,12 +38,18 @@ impl TypeFilters {
         options
     }
     // An empty selection admits everything; selected capabilities are combined with OR.
+    /// Whether one filter key matches an entity. Scenery and
+    /// Technical share one browsing classification in the UI, so
+    /// their merged key matches either imported property.
+    pub fn has(&self, entity: &Entity, key: &str) -> bool {
+        if key == "SceneryTechnical" {
+            return self.properties[&entity.id]["Scenery"].as_bool() == Some(true)
+                || self.properties[&entity.id]["Technical"].as_bool() == Some(true);
+        }
+        self.properties[&entity.id][key].as_bool() == Some(true) || key == kind(entity).label()
+    }
     pub fn matches(&self, entity: &Entity) -> bool {
-        self.selected.is_empty()
-            || self.selected.iter().any(|key| {
-                self.properties[&entity.id][key].as_bool() == Some(true)
-                    || *key == kind(entity).label()
-            })
+        self.selected.is_empty() || self.selected.iter().any(|key| self.has(entity, key))
     }
     pub fn pickupable(&self, entity: &Entity) -> &'static str {
         match self.properties[&entity.id]["Pickupable"].as_bool() {

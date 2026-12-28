@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prefab dumps — single-purpose Atlas import script."""
+"""Placed Objects — single-purpose Atlas import script."""
 
 from lib.script_main import main, run_script
 

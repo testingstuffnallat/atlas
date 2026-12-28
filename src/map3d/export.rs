@@ -193,9 +193,9 @@ fn preview_side(size: usize, full: bool) -> usize {
 /// GPU setup alone.
 fn preparing_label(texture: bool) -> &'static str {
     if texture {
-        "Preparing terrain textures…"
+        "Preparing Terrain Textures…"
     } else {
-        "Preparing terrain…"
+        "Preparing Terrain…"
     }
 }
 
@@ -287,7 +287,7 @@ impl Default for Options {
     }
 }
 impl Options {
-    /// Selected Terrain Grids + Terrain Mesh, deriving both from a
+    /// Selected Terrain Grid + Terrain Mesh, deriving both from a
     /// legacy queued profile id when needed.
     fn pair(&self) -> (Option<String>, Option<String>) {
         if self.grids.is_some() || self.mesh.is_some() {
@@ -433,11 +433,11 @@ pub(super) struct ExportVisual {
 impl ExportVisual {
     fn phase(&self) -> &'static str {
         if !self.started {
-            "Preparing section"
+            "Preparing Section"
         } else if self.mesh_next < self.mesh_total {
-            "Rendering section"
+            "Rendering Section"
         } else {
-            "Resolving and encoding"
+            "Resolving and Encoding"
         }
     }
     /// (completed, total) section counts on the block grid. The
@@ -584,7 +584,7 @@ impl Background {
                 directory,
                 destination,
                 progress: 0.,
-                message: "Preparing terrain…".into(),
+                message: "Preparing Terrain…".into(),
                 visual: None,
                 preview: None,
                 texture,
@@ -1159,7 +1159,7 @@ impl Queue {
                     egui::Color32::WHITE,
                 );
             }
-            caption = "Last export finished".into();
+            caption = "Last Export Finished".into();
         } else if !self.pending.is_empty() {
             caption = format!(
                 "{} waiting, none started",
@@ -1167,9 +1167,9 @@ impl Queue {
             );
         } else if !self.history.is_empty() {
             painter.rect_filled(rect, 0., completed);
-            caption = "Last export finished".into();
+            caption = "Last Export Finished".into();
         } else {
-            caption = "No export running or waiting".into();
+            caption = "No Export Running or Waiting".into();
         }
         if debug == crate::debug::ExportPreviewDebug::Off {
             if self.active.is_some() {
@@ -1206,8 +1206,8 @@ impl Queue {
         }
         ui.horizontal_wrapped(|ui| {
             for (colour, label) in [
-                (current_border, "Current section"),
-                (not_started, "Not started"),
+                (current_border, "Current Section"),
+                (not_started, "Not Started"),
             ] {
                 let (swatch, painter) =
                     ui.allocate_painter(egui::vec2(12., 12.), egui::Sense::hover());
@@ -1295,7 +1295,7 @@ impl Queue {
             let mut cancel_active = false;
             crate::ui_polish::dialog_window(
                 ctx,
-                "PNG export queue",
+                "PNG Export Queue",
                 Some(&mut open),
                 crate::ui_polish::DialogOptions::default()
                     .resizable()
@@ -1324,7 +1324,7 @@ impl Queue {
                                     None,
                                     Some(job.progress),
                                     &format!("{}%", (job.progress.clamp(0., 1.) * 100.) as usize),
-                                    crate::ui_polish::BAR_HEIGHT,
+                                    crate::ui_polish::standard_bar_height(ui),
                                 );
                                 ui.weak(crate::estimates::remaining(job.started, job.progress));
                             }
@@ -1370,7 +1370,7 @@ impl Queue {
                                             grids
                                                 .as_deref()
                                                 .map(crate::app::terrain_grids_label)
-                                                .unwrap_or_else(|| "No Terrain Grids".into()),
+                                                .unwrap_or_else(|| "No Terrain Grid".into()),
                                             mesh.as_deref()
                                                 .map(crate::app::terrain_mesh_label)
                                                 .unwrap_or_else(|| "No Terrain Mesh".into()),
@@ -1715,7 +1715,7 @@ impl Viewer {
                     let original_pair = pair.clone();
                     crate::ui_polish::labelled_combo_box(
                         ui,
-                        "Terrain Grids",
+                        "Terrain Grid",
                         pair.0
                             .as_deref()
                             .map(crate::app::terrain_grids_label)
@@ -1822,7 +1822,7 @@ impl Viewer {
                             pair.0.is_some(),
                             egui::Checkbox::new(
                                 &mut self.export_options.only_current_layer,
-                                "Only Display Objects in Current Layer",
+                                "Only Show Objects in Current Layer",
                             ),
                         );
                     });
@@ -1843,20 +1843,18 @@ impl Viewer {
                         ui.checkbox(&mut self.export_options.subgrid, "Sub-Gridlines (20 m)");
                         ui.add_enabled(pair.0.is_some(), egui::Checkbox::new(&mut self.export_options.borders, "Biome Borders"));
                         if atlas.meta.capabilities().aurora {
-                            ui.checkbox(&mut self.export_options.aurora, "Aurora");
+                            ui.checkbox(&mut self.export_options.aurora, "Aurora Shape");
                         }
                     });
                     // Only the fixed gridlines above are exported;
                     // say so when the map is showing other grids
                     // instead of silently dropping them.
                     if atlas.grids.any_besides_grid() {
-                        ui.weak(
-                            "Other grids from the Map Grids section are not included in exports.",
-                        );
+                        ui.weak("Other Grids Are Not Included in Exports");
                     }
                     if atlas.meta.capabilities().aurora && self.export_options.aurora {
                         crate::ui_polish::button_group(ui, |ui| {
-                            crate::ui_polish::field_label(ui, "Aurora");
+                            crate::ui_polish::field_label(ui, "Aurora Shape");
                             ui.selectable_value(
                                 &mut self.export_options.exploded,
                                 false,
@@ -1872,11 +1870,11 @@ impl Viewer {
                     if atlas.object_renders_enabled {
                         crate::ui_polish::collapsing_header(ui, "Object Renders").show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
-                                ui.checkbox(&mut self.export_options.alien, "Alien Bases");
+                                ui.checkbox(&mut self.export_options.alien, "Precursor Bases");
                                 if self.export_options.alien {
                                     ui.checkbox(
                                         &mut self.export_options.alien_texture,
-                                        "Alien Model Textures",
+                                        "Precursor Model Textures",
                                     );
                                 }
                                 ui.checkbox(&mut self.export_options.degasi, "Degasi Bases");
@@ -1895,7 +1893,7 @@ impl Viewer {
                                 }
                                 ui.checkbox(&mut self.export_options.wrecks, "Wrecks");
                                 ui.checkbox(&mut self.export_options.lifepods, "Lifepods");
-                                ui.checkbox(&mut self.export_options.props, "Static Props");
+                                ui.checkbox(&mut self.export_options.props, "Props");
                                 ui.checkbox(
                                     &mut self.export_options.object_textures,
                                     "Object Model Textures",
@@ -1905,7 +1903,7 @@ impl Viewer {
                                 && !core.join("base-models/index.json").is_file()
                             {
                                 ui.weak(
-                                    "Import Alien and Degasi base models in Import data first.",
+                                    "Import Precursor and Degasi base models in Import data first.",
                                 );
                             }
                             if atlas.meta.capabilities().aurora
@@ -2030,7 +2028,7 @@ impl Viewer {
                         None,
                         Some(progress),
                         &format!("{}%", (progress.clamp(0., 1.) * 100.) as usize),
-                        crate::ui_polish::BAR_HEIGHT,
+                        crate::ui_polish::standard_bar_height(ui),
                     );
                     ui.weak(format!(
                         "Rendering section, mesh {} / {}",
@@ -2156,7 +2154,7 @@ impl Viewer {
                     .as_ref()
                     .is_ok_and(|root| crate::map_profile_view::grids_present(root))
             {
-                ExportState::Message("No Terrain Grids".into())
+                ExportState::Message("No Terrain Grid".into())
             } else if self.export_options.texture
                 && !export_root
                     .as_ref()
@@ -2391,7 +2389,7 @@ impl Job {
         let raster = mesh.is_none();
         if raster {
             if !atlas.grids_available {
-                return Err("No Terrain Grids".into());
+                return Err("No Terrain Grid".into());
             }
             if options.texture {
                 return Err("No Terrain Textures".into());
@@ -2844,7 +2842,7 @@ impl Job {
     /// current layer grid, shaded like the 2D Depth/Biome maps.
     fn tick_raster(&mut self, atlas: &Atlas) -> Result<bool, String> {
         if !atlas.grids_available {
-            return Err("No Terrain Grids".into());
+            return Err("No Terrain Grid".into());
         }
         if !self.started {
             self.width = self.block[0].min(self.size - self.x);
@@ -3549,14 +3547,14 @@ mod tests {
             mid.completed_rects(),
             vec![(0, 0, 4096, 512), (0, 512, 2048, 256)]
         );
-        assert_eq!(mid.phase(), "Rendering section");
+        assert_eq!(mid.phase(), "Rendering Section");
         assert_eq!(
             ExportVisual {
                 started: false,
                 ..mid
             }
             .phase(),
-            "Preparing section"
+            "Preparing Section"
         );
         assert_eq!(
             ExportVisual {
@@ -3564,7 +3562,7 @@ mod tests {
                 ..mid
             }
             .phase(),
-            "Resolving and encoding"
+            "Resolving and Encoding"
         );
         assert!(ExportVisual::default().completed_rects().is_empty());
         assert_eq!(mid.section_counts(), (5, 32));
@@ -3614,8 +3612,8 @@ mod tests {
         );
         assert_eq!(preview_side(4096, false), PREVIEW_SIDE);
         assert_eq!(preview_side(4096, true), PREVIEW_SIDE_FULL);
-        assert_eq!(preparing_label(true), "Preparing terrain textures…");
-        assert_eq!(preparing_label(false), "Preparing terrain…");
+        assert_eq!(preparing_label(true), "Preparing Terrain Textures…");
+        assert_eq!(preparing_label(false), "Preparing Terrain…");
         assert_eq!(preview_side(128, true), 128);
     }
 

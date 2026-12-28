@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Terrain stream — single-purpose Atlas import script."""
+"""Terrain Data — single-purpose Atlas import script."""
 
 from lib.script_main import main, run_script
 

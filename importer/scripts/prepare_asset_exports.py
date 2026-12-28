@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Asset exports — single-purpose Atlas import script."""
+"""Asset Exports — single-purpose Atlas import script."""
 
 from lib.script_main import main, run_script
 

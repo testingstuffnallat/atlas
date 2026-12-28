@@ -177,7 +177,7 @@ class DependencyFailed(Exception):
     """
 
 
-_activity = ("Preparing import", "Preparing import", time.monotonic())
+_activity = ("Preparing Import", "Preparing Import", time.monotonic())
 _emit_lock = threading.Lock()
 _import_started = time.monotonic()
 
@@ -196,6 +196,35 @@ def emit(event="progress", **values):
         )
         print(json.dumps(dict(event=event, **values)), flush=True)
 
+
+def plain_tool_label(name: str) -> str:
+    """Plain Title Case progress label for an internal tool
+    script name; the raw filename never reaches the UI."""
+    known = {
+        "extract_world_origin.py": "World Origin",
+        "extract_full_terrain.py": "Full Terrain",
+        "extract_event_audio.py": "Event Audio",
+        "extract_world.py": "Objects and Biomes",
+        "extract_cave_batches.py": "Caves",
+        "extract_startmask.py": "Lifepod Spawn Area",
+        "prepare_placeholder_census.py": "Nested Objects",
+        "extract_overlay_sites.py": "Map Sites",
+        "augment_object_catalog.py": "Object Catalogue",
+        "augment_placeholder_objects.py": "Nested Objects",
+        "extract_tech_info.py": "Technology Data",
+        "augment_ion_cubes.py": "Ion Cubes",
+        "extract_object_capabilities.py": "Object Properties",
+        "build_entity_identifiers.py": "Object Names",
+        "build_catalog.py": "Object Catalogue",
+        "extract_aurora_hazards.py": "Aurora Hazards",
+        "extract_routes_placement.py": "Routes and Placement",
+    }
+    if name in known:
+        return known[name]
+    words = name.removesuffix(".py").replace("-", "_").split("_")
+    if words and words[0] in {"extract", "prepare", "build", "sample", "assemble", "augment", "decode"}:
+        words = words[1:]
+    return " ".join(word.capitalize() for word in words if word) or "Import Data"
 
 def game_id(root):
     return profile_for_game_root(root).id
@@ -1063,7 +1092,7 @@ class Importer:
             )
         self.identity = identity
         if not self.profile.scanner_terrain:
-            # No Mini2 scanner meshes; the CLI default is mini2, so
+            # No Scanner Terrain meshes; the CLI default is mini2, so
             # force the full-terrain path instead of failing later
             # looking for world-mesh bundles that do not exist.
             args.terrain_source = "full"
@@ -1129,13 +1158,13 @@ class Importer:
         fs_ops.sweep_deferred(
             self.output.parent,
             logger=lambda message: emit(
-                stage="Preparing import", message=message, progress=None
+                stage="Preparing Import", message=message, progress=None
             ),
         )
         fs_ops.sweep_deferred(
             self.scratch,
             logger=lambda message: emit(
-                stage="Preparing import", message=message, progress=None
+                stage="Preparing Import", message=message, progress=None
             ),
         )
         # Game inputs grouped by reader (see _source_groups).  The
@@ -1323,7 +1352,7 @@ class Importer:
                         match = re.search(r"Exported \[(\d+)/(\d+)\]", clean)
                         if match and int(match[2]) > 0:
                             done, total = map(int, match.groups())
-                            activity = f"Exporting assets: {done:,} / {total:,}"
+                            activity = f"Exporting Assets: {done:,} / {total:,}"
                             # AssetStudio exports are unscoped sub-operations:
                             # detail only, never whole-node or overall progress.
                             self.report_progress(
@@ -1369,20 +1398,20 @@ class Importer:
                             phase if isinstance(phase, str) else None,
                         )
                     title = {
-                        "model-batch": "Reading model bundles",
-                        "texture-batch": "Reading texture bundles",
-                        "prefab": "Importing object models",
-                        "texture": "Importing model textures",
-                        "base-planner-model": "Importing base models",
-                        "base-planner-prefab": "Reading builder pieces",
-                        "base-planner-assembly": "Assembling base pieces",
-                        "base-planner-texture": "Writing base textures",
-                        "base-planner-waiting": "Waiting for other sections",
-                        "audio": "Rendering event audio",
+                        "model-batch": "Reading Model Bundles",
+                        "texture-batch": "Reading Texture Bundles",
+                        "prefab": "Importing Object Models",
+                        "texture": "Importing Model Textures",
+                        "base-planner-model": "Importing Base Models",
+                        "base-planner-prefab": "Reading Builder Pieces",
+                        "base-planner-assembly": "Assembling Base Pieces",
+                        "base-planner-texture": "Writing Base Textures",
+                        "base-planner-waiting": "Waiting for Other Sections",
+                        "audio": "Rendering Event Audio",
                     }.get(event)
                     message = record.get("message") or record.get("status") or title
                     if not message and record.get("stage") == "full-terrain":
-                        message = "Importing full terrain"
+                        message = "Importing Full Terrain"
                     if not message:
                         continue
                     if (
@@ -1391,11 +1420,6 @@ class Importer:
                         and total > 0
                     ):
                         message += f": {done:,} / {total:,}"
-                    detail = record.get(
-                        "techtype", record.get("tech", record.get("piece"))
-                    )
-                    if detail:
-                        message += ", " + str(detail)
                     activity = message
                     last_notice = time.monotonic()
                     emit(
@@ -1472,7 +1496,7 @@ class Importer:
             self.completed += 1
 
     def tool(self, name, *arguments, track=True):
-        self.run([sys.executable, self.build / "tools" / name, *arguments], label=name)
+        self.run([sys.executable, self.build / "tools" / name, *arguments], label=plain_tool_label(name))
 
     def bundle(self, prefix):
         matches = sorted(self.bundles.glob(prefix + "*.bundle"))
@@ -1531,7 +1555,7 @@ class Importer:
             roots.add((main / "work").resolve())
         if not any(root in destination.parents for root in roots):
             raise ValueError(
-                "Asset exports must use a dedicated import work subdirectory"
+                "Asset Exports must use a dedicated import work subdirectory"
             )
         if destination.exists():
             shutil.rmtree(destination)
@@ -1936,12 +1960,12 @@ class Importer:
     STAGE_LABELS = {
         "map": "Map",
         "encyclopedia": "Encyclopedia",
-        "recipes": "Crafting recipes",
+        "recipes": "Recipes",
         "events": "Events",
         "base-planner": "Base Planning",
-        "encyclopedia-reference": "Encyclopedia reference",
+        "encyclopedia-reference": "Object Reference",
         "planning": "Planning",
-        "field-guide": "Field guide",
+        "field-guide": "Food/Water, Garden and Resource Renewal",
     }
 
 
@@ -2125,7 +2149,7 @@ class Importer:
                     os.link(path, fake / "data" / path.name)
                 except OSError:
                     shutil.copy2(path, fake / "data" / path.name)
-        self.run([sys.executable, fake / "tools/build_small_caves.py", "--metadata", folder / "metadata.json"], label="Naming small caves " + identity, cwd=fake)
+        self.run([sys.executable, fake / "tools/build_small_caves.py", "--metadata", folder / "metadata.json"], label="Naming Small Caves", cwd=fake)
         for name in ("small-cave-groups.bin", "small-cave-surface-groups.bin", "small-cave-surface-ceilings.bin"):
             source_file = fake / "data" / name
             if source_file.is_file():
@@ -2138,7 +2162,7 @@ class Importer:
         """Generate every grid/mesh of one source from one triangle stream.
 
         Full Terrain feeds all outputs from one extract_full_terrain
-        consumer set; Mini2 exports the scanner meshes once and runs
+        consumer set; Scanner Terrain exports the scanner meshes once and runs
         one rasterizer/view-builder consumer per output over the same
         manifest. Returns {(kind, id): staged folder}.
         """
@@ -2224,7 +2248,7 @@ class Importer:
         else:
             if not self.profile.scanner_terrain:
                 raise ValueError(
-                    "Mini2 Scanner map imports are not available for "
+                    "Scanner Terrain map imports are not available for "
                     f"{self.profile.label}; choose a Full Terrain map import."
                 )
             folder = (
@@ -2238,7 +2262,7 @@ class Importer:
             meshes = sorted(folder.rglob("Chunk-*.obj"))
             if not meshes:
                 raise ValueError(
-                    "Game did not contain expected Mini2 Scanner terrain meshes"
+                    "Game did not contain expected Scanner Terrain terrain meshes"
                 )
             manifest = stage_root / "terrain-mesh-list.txt"
             manifest.write_text(
@@ -2304,7 +2328,7 @@ class Importer:
 
         if not map_artifacts.mapping_allowed(identity):
             raise ValueError(
-                "Mini2 Scanner texture mapping is disabled; "
+                "Scanner Terrain texture mapping is disabled; "
                 "existing mapping folders are retained"
             )
 
@@ -3036,7 +3060,7 @@ class Importer:
         return self.__dict__.get("_build", self.build) / "work/model-cache"
 
     def base_models(self):
-        self.step("Importing placed Alien and Degasi base models")
+        self.step("Importing placed Precursor and Degasi base models")
         self.tool(
             "extract_structure_models.py",
             "--game",

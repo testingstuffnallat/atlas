@@ -436,7 +436,7 @@ internal sealed class Terrain : IVoxeland, IVoxelandChunk
                     if (type == 0)
                     {
                         unresolved++;
-                        // Mini2 includes a deep/outside hull for which some installations
+                        // Scanner Terrain includes a deep/outside hull for which some installations
                         // ship no editable octrees. Keep that absence visible as type 0.
                         int tx = (int)Math.Floor((x - origin.x) / 32), ty = (int)Math.Floor((y - origin.y) / 32), tz = (int)Math.Floor((z - origin.z) / 32);
                         if (Tree(tx, ty, tz) == null) unresolvedMissingTree++; else unresolvedPresentTree++;
@@ -604,7 +604,7 @@ internal sealed class Terrain : IVoxeland, IVoxelandChunk
             }
             Console.WriteLine(JsonSerializer.Serialize(new { batch = ++completed, batches = files.Length, triangles = total, file = Path.GetFullPath(output) }));
             // The coordinator acknowledges only after both rasterizers consume and release this batch.
-            if (stream && Console.ReadLine() != "next") throw new IOException("Terrain streaming coordinator disconnected.");
+            if (stream && Console.ReadLine() != "next") throw new IOException("Terrain coordinator disconnected.");
         }
         return 0;
     }

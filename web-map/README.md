@@ -8,21 +8,20 @@ Panel toggles at the right of the toolbar, Display Panel (Markers,
 Map with Options, Grids, Overlays and Scanner Room Coverage
 subsections, Object Filters, Objects, and Go To pinned below the
 scrolling sections), centre map with a one-row footer (Fit Map at
-the left, placed/slot counter centred, no Export Map PNG because
+the left, Objects/Spawn Slots/Shown counter centred, no Export Map PNG because
 export is desktop-only), and Information Panel (Object Data, Biome,
 Marker Colours, Biome Legend). Objects use the desktop
-category grouping, merged variants, placed/slot counts, search,
+category grouping, merged variants, placed/spawn-slot counts, search,
 capability filters and category checkboxes. Authored sites follow
 the selected object prefabs, as on desktop; there is no separate
 Sites toggle.
 
-Grids include Grid, Batch Grid, Coordinate Grid, Chunk Grid,
+Grids include Grid, Batch Grid, Coordinate Grid, Scanner Terrain Grid,
 Import Tile Grid, Cave Batch Grid, Height Slice Grid, Scanner
 Coverage Grid, Spawn Slot Density Grid and World Edge/Void Grid,
 matching desktop, and a grid the import cannot draw is disabled
-upfront with its reason on both. Chunk Grid lines and
-labels count from the imported world origin, matching Mini2 tile
-keys. The four derived grids use Atlas-derived 128 m cells counted
+upfront with its reason on both. Scanner Terrain Grid lines and
+labels count from the imported world origin. The four derived grids use Atlas-derived 128 m cells counted
 from that origin: dominant 100 m surface height band among non-void
 samples, placed-scanner discs clipped to the cells they reach with
 reaching-scanner count and covered-cell percentage labels, eligible
@@ -31,8 +30,8 @@ Overlays include Biome Highlights (hover and selected biome, on by
 default, turning it off keeps biome information and selection),
 Biome Borders, Outline Crater/World Edge,
 Radiation Radius, Explosion Damage Radius, Sea Treader Path and
-Grazing Zones, Lifepod 5 Start Area, Vehicle Bay Exclusion Zone,
-Aurora (before/after), Render Floating Island, and Scanner Room
+Grazing Zones, Lifepod Possible Start Area, Vehicle Bay Exclusion Zone,
+Aurora Shape (before/after), Render Floating Island, and Scanner Room
 Coverage with placeable scanners. Availability follows the game and
 the imported data, as on desktop.
 
@@ -55,7 +54,7 @@ Excluded, by request or because the data is not served: themes
 (desktop only; the web map still renders the shared applied depth
 state and polls its version), object models and Object Renders, save
 data and the Save Data section, Small Caves and Height Slice derived
-views, brine pools, temperature, alien arches, and export. Layer
+views, brine pools, temperature, Precursor Arches, and export. Layer
 images default to 1024px, with 2048px and 4096px options for sharper
 deep zoom. Markers, scanners and visited state are browser
 localStorage, not synced with desktop pins, scanners or visited

@@ -586,10 +586,10 @@ impl Overlays {
     }
     pub fn arch_controls(&mut self, ui: &mut egui::Ui) {
         ui.add_enabled_ui(!self.features.arches.is_empty(), |ui| {
-            let arches = ui.checkbox(&mut self.arches, "Alien Arches and Links");
+            let arches = ui.checkbox(&mut self.arches, "Precursor Arches and Links");
             if self.features.arches.is_empty() {
                 arches.disabled_hover_text_once(
-                    "Import Alien Arch Links in Import Data to show alien arches.",
+                    "Import Precursor Arch Links in Import Data to show precursor arches.",
                 );
             }
         });
@@ -602,7 +602,7 @@ impl Overlays {
                     "Import Brine Pools in Import Data to show brine pools.",
                 );
             } else {
-                brine.hover_text_once("Green is acidic, blue is not.");
+                brine.hover_text_once("Green is acidic, blue is non-acidic.");
             }
         });
     }
@@ -642,7 +642,7 @@ impl Overlays {
     pub fn treader_controls(&mut self, ui: &mut egui::Ui) {
         if self.routes_available {
             ui.checkbox(&mut self.treaders, "Sea Treader Path")
-                .hover_text_once("Route waypoints, traversed back and forth. Surface layer.");
+                .hover_text_once("The path Sea Treaders walk back and forth. Surface layer only.");
             let grazing_time = self
                 .routes
                 .paths
@@ -651,18 +651,18 @@ impl Overlays {
                 .fold(0.0_f32, f32::max);
             ui.checkbox(&mut self.grazing, "Sea Treader Grazing Zones")
                 .hover_text_once(format!(
-                    "Waypoint grazing leash regions, radius is the larger of the authored grazing range and the minimum leash distance. Longest authored grazing time {grazing_time:.0} s. Surface layer."
+                    "Areas where Sea Treaders stop to graze. Longest grazing time {grazing_time:.0} s. Surface layer only."
                 ));
         }
     }
     pub fn vehicle_controls(&mut self, ui: &mut egui::Ui) {
         if !self.build_available {
-            ui.weak("Vehicle Bay placement depends on live obstacle clearance.");
+            ui.weak("Vehicle Bay Placement Needs Live Obstacle Clearance");
         }
         if self.build_available {
             ui.checkbox(&mut self.build_area, "Vehicle Bay Exclusion Zone")
                 .hover_text_once(
-                    "Red is excluded for Cyclops and rocket spawns; Seamoth and Prawn bypass this.",
+                    "Red is excluded for Cyclops and Neptune rocket launches; Seamoth and Prawn Suit bypass this.",
                 );
             if self.build_area {
                 ui.horizontal(|ui| {

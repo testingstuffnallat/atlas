@@ -101,6 +101,10 @@ pub struct Knowledge {
     pub icons_revision: u64,
     /// Revision of events.json, for caches keyed on event data.
     pub events_revision: u64,
+    /// Always empty: the serialized PDA unlocked flag is dead
+    /// and no longer marks entries obtained by default. Kept so
+    /// Completion's denominator and call sites are unchanged
+    /// apart from losing that false obtained evidence.
     pub default_entries: std::collections::BTreeSet<String>,
     /// Alias TechTypes per encyclopedia entry id, from the details
     /// import. Completion checks obtained status through the same
@@ -223,16 +227,13 @@ fn assemble(values: &[Arc<Value>], revisions: &[u64]) -> Result<Knowledge, Strin
     let (details_value, _details_parts) =
         crate::split_data::merge_details(part(8), part(9), part(10));
     let details = &details_value;
-    let mut default_entries = std::collections::BTreeSet::new();
+    // Dead PDA unlocked flag: a legacy Default acquisition route
+    // must not mark the entry obtained. Default blueprint routes
+    // (defaultTech) are a different, live method and are untouched.
+    let default_entries = std::collections::BTreeSet::new();
     let mut entry_techtypes = std::collections::BTreeMap::new();
     if let Some(entries) = details["entries"].as_object() {
         for (id, entry) in entries {
-            if entry["acquisition"]
-                .as_array()
-                .is_some_and(|v| v.iter().any(|a| a["method"] == "Default"))
-            {
-                default_entries.insert(id.clone());
-            }
             let techtypes: Vec<String> = entry["techtypes"]
                 .as_array()
                 .into_iter()
@@ -265,7 +266,7 @@ fn assemble(values: &[Arc<Value>], revisions: &[u64]) -> Result<Knowledge, Strin
             events.push(extra.clone());
         }
     }
-    // Game Reference entries live in the game-reference part;
+    // Object Reference entries live in the game-reference part;
     // Encyclopedia
     // merges them into its list, and
     // Completion counts everything Encyclopedia shows.
@@ -811,6 +812,49 @@ mod tests {
         assert!(!data.hostile_fauna_techs.contains("Gasopod"));
         assert!(data.defensive_fauna_techs.contains("Gasopod"));
         assert!(!data.defensive_fauna_techs.contains("Stalker"));
+    }
+    #[test]
+    fn dead_pda_unlocked_never_marks_default_entries() {
+        // Seaglide/Mobile Vehicle Bay style regression: a legacy
+        // Default route from the dead unlocked flag must not make
+        // the entry obtained. Current-format categories and
+        // messages load exactly as imported.
+        let mut values: Vec<Arc<Value>> =
+            (0..13).map(|_| Arc::new(serde_json::json!({}))).collect();
+        values[11] = Arc::new(serde_json::json!([]));
+        values[4] = Arc::new(serde_json::json!({"events":[
+            {"id":"EmperorContact1","category":"Telepathy","message":""},
+            {"id":"Call_Alan_1","category":"Calls"},
+            {"id":"RadioA","category":"Radio"},
+            {"id":"GoalA","category":"Story Goals"},
+            {"id":"world:x","category":"World Events"},
+            {"id":"music:x","category":"Audio"}
+        ]}));
+        values[9] = Arc::new(serde_json::json!({"entries":{
+            "Seaglide":{"techtypes":["Seaglide"],"acquisition":[
+                {"method":"Default","description":"Available by default in the PDA encyclopedia."},
+                {"method":"Default Blueprint","description":"Blueprint available at the start of the game."}
+            ]}
+        }}));
+        let data = assemble(&values, &[0; 13]).unwrap();
+        assert!(data.default_entries.is_empty());
+        let categories: Vec<&str> = data
+            .events
+            .iter()
+            .map(|event| event["category"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            categories,
+            [
+                "Telepathy",
+                "Calls",
+                "Radio",
+                "Story Goals",
+                "World Events",
+                "Audio"
+            ]
+        );
+        assert_eq!(data.events[0]["message"], "");
     }
     #[test]
     #[ignore = "requires a local field guide in ATLAS_FIELD_GUIDE_TEST"]

@@ -14,7 +14,7 @@ fn resource_list() -> Value {
 }
 fn prompts() -> Value {
     json!({"prompts":[
- {"name":"find_resource","description":"Find a resource using imported fixed placements and possible spawn slots, with coordinates and provenance.","arguments":[{"name":"query","required":true},{"name":"biome","required":false}]},
+ {"name":"find_resource","description":"Find a resource using imported placed objects and possible spawn slots, with coordinates and provenance.","arguments":[{"name":"query","required":true},{"name":"biome","required":false}]},
  {"name":"design_base","description":"Design and validate a base from the active game's actual catalogue, costs, integrity and power rules.","arguments":[{"name":"biome","required":true},{"name":"requirements","required":false}]}]})
 }
 fn prompt(params: &Value) -> Result<Value, String> {
@@ -22,7 +22,7 @@ fn prompt(params: &Value) -> Result<Value, String> {
     let a = &params["arguments"];
     let instruction = match name {
         "find_resource" => format!(
-            "Find {} in biome {}. Call atlas_status first. For abundance or complete counts start atlas_resource_inventory or atlas_resource_rank, poll atlas_report_get until ready and paginate all rows. Use atlas_resource_catalog for acquisition and unknown harvest quantities. For collecting coordinates use atlas_find_locations with cursor pagination; inspect atlas_spawn_rules for probabilities and group sizes. Compare candidate sites with atlas_site_compare. Use atlas_search as needed. Distinguish authored fixed placements from probabilistic spawn slots. Give world XYZ, depth and biome, cite the returned dataset/record provenance, and state that static data does not prove availability in a player's save. Never invent coordinates.",
+            "Find {} in biome {}. Call atlas_status first. For abundance or complete counts start atlas_resource_inventory or atlas_resource_rank, poll atlas_report_get until ready and paginate all rows. Use atlas_resource_catalog for acquisition and unknown harvest quantities. For collecting coordinates use atlas_find_locations with cursor pagination; inspect atlas_spawn_rules for probabilities and group sizes. Compare candidate sites with atlas_site_compare. Use atlas_search as needed. Distinguish placed objects from possible spawn slots. Give world XYZ, depth and biome, cite the returned dataset/record provenance, and state that static data does not prove availability in a player's save. Never invent coordinates.",
             string(a, "query")?,
             a["biome"].as_str().unwrap_or("any")
         ),

@@ -565,16 +565,16 @@ function draw() {
 }
 let lastCountsText = "";
 function updateCounts() {
-  const text = `${state.visibleObjectCount.toLocaleString()} Placed – ` +
-    `${state.visibleSlotCount.toLocaleString()} Slots – ` +
-    `${state.drawnCount.toLocaleString()} Drawn`;
+  const text = `${state.visibleObjectCount.toLocaleString()} Objects – ` +
+    `${state.visibleSlotCount.toLocaleString()} Spawn Slots – ` +
+    `${state.drawnCount.toLocaleString()} Shown`;
   if (text === lastCountsText) return;
   lastCountsText = text;
   $("counts").textContent = text;
   $("counts").title = text;
   $("info-counts").textContent =
-    `${state.meta.object_total.toLocaleString()} ${state.meta.object_total === 1 ? "Placement" : "Placements"} – ` +
-    `${state.meta.slot_total.toLocaleString()} ${state.meta.slot_total === 1 ? "Slot" : "Slots"}`;
+    `${state.meta.object_total.toLocaleString()} ${state.meta.object_total === 1 ? "Object" : "Objects"} – ` +
+    `${state.meta.slot_total.toLocaleString()} ${state.meta.slot_total === 1 ? "Spawn Slot" : "Spawn Slots"}`;
 }
 function overlayCircle(x, z, radius, fill, stroke) {
   if (!(radius > 0)) return;
@@ -850,7 +850,7 @@ function renderScanners() {
     row.append(coordinates);
     for (const key of ["range", "speed"]) {
       const label = document.createElement("label");
-      label.textContent = key === "range" ? "Range upgrades" : "Speed upgrades";
+      label.textContent = key === "range" ? "Range Upgrades" : "Speed Upgrades";
       const input = document.createElement("input");
       input.type = "range"; input.min = "0";
       input.max = String(key === "range" ? capacity : capacity - scanner.range);
@@ -876,7 +876,7 @@ function renderScanners() {
     !$("opt-grid-scanner-coverage").checked || state.scanners.length > 0;
   const removeAll = $("remove-scanners");
   removeAll.disabled = state.scanners.length === 0;
-  removeAll.title = removeAll.disabled ? "No scanners are placed." : "";
+  removeAll.title = removeAll.disabled ? "No Scanners Placed" : "";
   $("scanner-placing").hidden = !state.placingScanner;
 }
 function updateScannerCount() {
@@ -1614,7 +1614,7 @@ function renderTechnicalDetails(container, entity) {
     const type = state.meta.types[entity];
     const variants = state.meta.groups.find((group) => group.ids.includes(entity))?.ids || [entity];
     if (variants.length > 1) {
-      const label = element("label", "Object variant ");
+      const label = element("label", "Object Variant ");
       const select = document.createElement("select");
       variants.forEach((variant, index) => {
         const option = element("option", `Variant ${index + 1}`);
@@ -1651,7 +1651,7 @@ function renderTechnicalDetails(container, entity) {
     const site = state.sites.find((candidate) => candidate.prefab === type.prefab);
     if (site?.properties) {
       for (const [key, value] of Object.entries(site.properties)) {
-        body.append(element("div", `${key}: ${value}`));
+        body.append(element("div", `${key.replaceAll(" · ", ", ")}: ${value}`));
       }
     }
   });
@@ -1723,7 +1723,7 @@ function renderObjectData() {
     details.append(element("summary", "Technical Details"));
     details.append(element("strong", siteName(site)));
     for (const [key, value] of Object.entries(site.properties || {})) {
-      details.append(element("div", `${key}: ${value}`));
+      details.append(element("div", `${key.replaceAll(" · ", ", ")}: ${value}`));
     }
     container.append(details);
     return;
@@ -1735,7 +1735,7 @@ function renderObjectData() {
   if (state.pick?.type === "object") {
     const object = state.objects[state.pick.index];
     container.append(element("h3", entityName(object.entity)),
-      element("span", "Placed object", "badge"));
+      element("span", "Placed Object", "badge"));
     container.append(element("div",
       `X ${object.x.toFixed(1)}, Y ${object.y.toFixed(1)}, Z ${object.z.toFixed(1)}`));
     container.append(visitedCheckbox(`object:${state.pick.index}`),
@@ -1747,13 +1747,13 @@ function renderObjectData() {
       state.meta.slot_biomes[String(slot.biome)] || String(slot.biome), slot.biome)));
     const allowed = ["Small", "Medium", "Large", "Tall", "Creature"]
       .filter((_, index) => slot.mask & (1 << index)).join(", ");
-    container.append(element("div", `Allowed types: ${allowed}, Density ${slot.density.toFixed(3)}`));
+    container.append(element("div", `Allowed Types: ${allowed}, Density ${slot.density.toFixed(3)}`));
     container.append(element("div",
       `X ${slot.x.toFixed(1)}, Y ${slot.y.toFixed(1)}, Z ${slot.z.toFixed(1)}`));
     container.append(visitedCheckbox(`slot:${state.pick.index}`),
       copyButton([slot.x, slot.y, slot.z]));
     container.append(element("hr"));
-    const heading = element("strong", "Possible contents");
+    const heading = element("strong", "Possible Contents");
     heading.style.color = GOLD;
     container.append(heading);
     container.append(element("div",
@@ -1763,7 +1763,7 @@ function renderObjectData() {
       const name = entityName(candidate.entity);
       const quantity = candidate.count > 1 ? `${name} × ${candidate.count}` : name;
       const button = element("button",
-        `${quantity}, weight ${(candidate.weight / slot.density).toFixed(4)}`);
+        `${quantity}, Relative Weight ${(candidate.weight / slot.density).toFixed(4)}`);
       button.type = "button";
       if (state.inspectEntity === candidate.entity) button.classList.add("selected");
       button.addEventListener("click", () => {
@@ -1785,12 +1785,11 @@ function renderObjectData() {
 }
 
 const FILTER_HELP = {
-  Item: "An enabled root Pickupable component exists; scripts may currently prevent pickup.",
-  Pickupable: "The enabled root Pickupable component starts with isPickupable set to true.",
-  Scannable: "Has a matching entry in the game's scanner table. Unknown TechTypes are omitted.",
-  Interactive: "Has an enabled component implementing the game's hand interaction interface.",
-  Scenery: "Browsing classification from the game's prefab paths and extracted components.",
-  Technical: "Browsing classification from the game's prefab paths and extracted components.",
+  Item: "The object has a pickup component, though scripts may currently prevent pickup.",
+  Pickupable: "The object starts out pickupable.",
+  Scannable: "Has a matching entry in the game's scanner table. Objects with no known type are omitted.",
+  Interactive: "The object can be interacted with by hand.",
+  SceneryTechnical: "Scenery and technical objects, from the game's prefab paths and extracted components.",
 };
 function renderFilters() {
   const list = $("filter-list");
@@ -1970,7 +1969,7 @@ function renderBiome() {
     const ids = [...new Set(rows.flatMap((row) => row.ids))];
     const open = state.biomeCategoryOpen.has(category.kind)
       ? state.biomeCategoryOpen.get(category.kind)
-      : category.kind !== "Other / Scenery";
+      : category.kind !== "Other";
     container.append(categoryElement({
       label: category.kind,
       colour: category.colour,
@@ -2003,13 +2002,13 @@ function renderLegendAndColours() {
   });
   if (state.meta.lifepod_start && $("opt-lifepod").checked) {
     any = true;
-    const row = element("div", "Lifepod 5 possible start area", "legend-row");
+    const row = element("div", "Lifepod Possible Start Area", "legend-row");
     row.style.color = "#da7a9e";
     colours.append(row);
   }
   if (!any) colours.append(element("div", "No marker categories enabled.", "note"));
   colours.append(element("div",
-    "Dots = placement, Small squares = possible slot, Grey = visited", "note"));
+    "Dots = Placed Objects, Small Squares = Spawn Slots, Grey = Visited", "note"));
   renderBiomeLegend();
 }
 function renderBiomeLegend() {
@@ -2078,7 +2077,7 @@ function updateAllSlotsControl() {
   const enabled = $("opt-slots").checked;
   const input = $("opt-all-slots");
   input.disabled = !enabled;
-  $("all-slots-row").title = enabled ? "" : "Enable Display Object Slots first.";
+  $("all-slots-row").title = enabled ? "" : "Enable Show Spawn Slots first.";
 }
 function updateGotoControls() {
   const xText = $("goto-x").value.trim(), zText = $("goto-z").value.trim();

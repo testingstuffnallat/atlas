@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scanner Rules — single-purpose Atlas import script."""
+"""Scanner — single-purpose Atlas import script."""
 
 from lib.script_main import main, run_script
 

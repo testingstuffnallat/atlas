@@ -64,7 +64,7 @@ JSON event per stdout line (`job-plan`, `script-progress`,
 failed, 2 on cancellation with no failures.
 
 Supported inputs are the managed Addressables layouts for Subnautica
-(`Build18`) and Below Zero (`Expansion`). Select an installation
+(`Build18`) and Below Zero (`Expansion`). Select a game installation
 folder, its `*_Data` folder, or the macOS application; `game_id`
 checks the selected profile before extraction. Unsupported layouts
 fail with a diagnostic rather than importing another cache.
@@ -87,14 +87,14 @@ map-artifacts/                modular terrain artifacts
 ```
 
 The flat files are a composed view rebuilt from section manifests;
-they are never authoritative. Terrain Grids, Terrain Mesh, Texture
+they are never authoritative. Terrain Grid, Terrain Mesh, Texture
 Palette, Texture Mapping and Mesh Depth stay modular under
 `map-artifacts/`, each artifact folder carrying an `artifact.json`
 manifest. A section publishes atomically, so a failed or cancelled
 section keeps its previously published data and does not block
 independent sections. Section status is Imported, Partial, Not
-Imported, Failed Import or Stale (source game or script changed).
-Alien Arch Links and Brine Pools are Unfinished, default off.
+Imported, Failed Import or Out of Date (source game or script changed).
+Precursor Arch Links and Brine Pools are Unfinished, default off.
 
 Older datasets are incompatible. They are left untouched until a
 format-v2 import succeeds into a staging dataset and swaps in; Atlas
@@ -136,7 +136,7 @@ with that instruction instead of silently using an old one.
   the serialized goal tables and selected runtime implementations.
   Unresolved triggers and coverage limits stay explicit in the
   exported data.
-- Crafting icons and event audio are extracted to private
+- Item Icons and Event Audio are extracted to private
   `crafting-icons/` and `event-audio/` folders inside the dataset.
   Silent audio cues are marked dynamically, not offered as blank
   audio.

@@ -43,8 +43,6 @@ pub struct Capabilities {
     pub subzero_temperatures: bool,
     /// Seed the example base plan on first use.
     pub example_plan: bool,
-    /// Events screen heading ("radio" vs "contacts").
-    pub events_title: &'static str,
     /// World-boundary overlay label.
     pub world_edge_label: &'static str,
     /// Biome name marking outside-the-world cells.
@@ -83,7 +81,6 @@ impl Capabilities {
         scanner_terrain: false,
         subzero_temperatures: false,
         example_plan: false,
-        events_title: "Events",
         world_edge_label: "Outline World Edge",
         void_biome: "",
         world_folder: "",
@@ -167,7 +164,6 @@ impl Game {
                 scanner_terrain: true,
                 subzero_temperatures: false,
                 example_plan: true,
-                events_title: "Events and radio",
                 world_edge_label: "Outline Crater",
                 void_biome: "void",
                 world_folder: "Build18",
@@ -195,7 +191,6 @@ impl Game {
                 scanner_terrain: false,
                 subzero_temperatures: true,
                 example_plan: false,
-                events_title: "Events and contacts",
                 world_edge_label: "Outline World Edge",
                 void_biome: "waterVoid",
                 world_folder: "Expansion",
@@ -906,7 +901,7 @@ impl Kind {
             Self::TimeCapsule => "Time Capsules",
             Self::Fauna => "Fauna",
             Self::Eggs => "Eggs",
-            Self::Precursor => "Alien",
+            Self::Precursor => "Precursor",
             Self::Tablets => "Tablets",
             Self::Terrain => "Terrain, Rock",
             Self::Equipment => "Equipment",
@@ -920,7 +915,7 @@ impl Kind {
             Self::LargeWreck => "Large Wrecks",
             Self::Wreck => "Wrecks, Debris",
             Self::Landmark => "Landmarks",
-            Self::Other => "Other, Scenery",
+            Self::Other => "Other",
         }
     }
 }

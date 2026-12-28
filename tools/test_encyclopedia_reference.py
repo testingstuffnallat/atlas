@@ -36,7 +36,7 @@ class ReferenceTests(unittest.TestCase):
             "completed: One, Two. Then schedule after 10 game-time seconds.",
         )
 
-    def test_details_join_log_databox_and_structured_unlock_routes(self):
+    def test_details_join_log_data_box_and_structured_unlock_routes(self):
         with tempfile.TemporaryDirectory() as t:
             root = Path(t)
             (root / "encyclopedia.json").write_text(json.dumps({"entries": [
@@ -59,16 +59,16 @@ class ReferenceTests(unittest.TestCase):
             (root / "TechType.cs").write_text("Suit = 7\nSuitAlias = 7\n")
             (root / "tech.json").write_text('{"entries": []}')
             (root / "events.json").write_text(json.dumps({"events": [
-                {"id": "SyntheticLog", "title": "Log", "category": "Story",
+                {"id": "SyntheticLog", "title": "Log", "category": "Story Goals",
                  "conditions": ["Authored interaction"], "source": "prefab",
                  "effects": ["Add the PDA log entry SyntheticLog."]},
-                {"id": "goal", "title": "Goal", "category": "Story",
+                {"id": "goal", "title": "Goal", "category": "Story Goals",
                  "conditions": [], "source": "table", "effects": [],
                  "blueprint_unlocks": [{"tech": "Suit", "mode": 0}]},
-                {"id": "LogOnly", "title": "Log only", "category": "Story",
+                {"id": "LogOnly", "title": "Log only", "category": "Story Goals",
                  "conditions": [], "source": "table",
                  "effects": ["Add the PDA log entry LogOnly."]},
-                {"id": "MissingEntry", "title": "Missing", "category": "Story",
+                {"id": "MissingEntry", "title": "Missing", "category": "Story Goals",
                  "conditions": [], "source": "table",
                  "effects": ["Add encyclopedia entry MissingEntry."]},
             ]}))
@@ -82,10 +82,12 @@ class ReferenceTests(unittest.TestCase):
                                 overlay_sites=root / "sites.json")
             log_methods = [r["method"] for r in doc["entries"]["SyntheticLog"]["acquisition"]]
             suit_methods = [r["method"] for r in doc["entries"]["Suit"]["acquisition"]]
-            self.assertIn("Authored PDA / terminal", log_methods)
-            self.assertIn("Databox", suit_methods)
-            self.assertIn("PDA locked blueprint", suit_methods)
-            self.assertIn("Default", suit_methods)
+            self.assertIn("Authored PDA / Terminal", log_methods)
+            self.assertIn("Data Box", suit_methods)
+            self.assertIn("PDA Locked Blueprint", suit_methods)
+            # Dead PDA unlocked flag: Suit is unlocked=True in the
+            # dump, but no Default route may be published from it.
+            self.assertNotIn("Default", suit_methods)
             # First scanner record wins: entry on first scan even
             # though the blueprint needs three, and the duplicate
             # record naming another entry publishes nothing.
@@ -94,7 +96,7 @@ class ReferenceTests(unittest.TestCase):
             self.assertIn("entry on first scan, blueprint after 3 scans", suit_scan[0]["description"])
             self.assertNotIn("Scanning", log_methods)
             # Analysis story goals are an acquisition route.
-            self.assertIn("Item analysis", log_methods)
+            self.assertIn("Item Analysis", log_methods)
             coverage = doc["provenance"]["acquisition_coverage"]
             self.assertFalse(coverage["complete"])
             # A PDA log goal with no encyclopedia counterpart is
@@ -108,7 +110,7 @@ class ReferenceTests(unittest.TestCase):
             self.assertEqual(coverage["encyclopedia_entries"], 2)
             self.assertEqual(coverage["encyclopedia_entries_with_route"], 2)
             self.assertEqual(coverage["no_route_entry_ids"], [])
-            self.assertEqual(coverage["route_methods"]["Databox"], 1)
+            self.assertEqual(coverage["route_methods"]["Data Box"], 1)
             self.assertEqual(coverage["databox_techs"], ["Suit"])
             self.assertEqual(coverage["databox_sites_with_tech"], 1)
             self.assertEqual(coverage["pda_sites_with_key"], 1)

@@ -367,11 +367,11 @@ pub(crate) enum TileState {
 impl TileState {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Loaded => "Full detail",
-            Self::Retained => "Loaded – not wanted",
+            Self::Loaded => "Full Detail",
+            Self::Retained => "Loaded, Not Wanted",
             Self::Loading => "Loading",
             Self::Queued => "Queued",
-            Self::Overview => "Overview / lower LOD",
+            Self::Overview => "Overview, Lower Detail",
             Self::Failed => "Failed",
         }
     }

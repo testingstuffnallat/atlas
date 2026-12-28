@@ -108,7 +108,7 @@ class EventAudioTests(unittest.TestCase):
             doc = {
                 "events": [
                     dict(id="RadioA", category="Radio", message="hello", effects=[]),
-                    dict(id="OnPlayRadioA", category="Story", effects=[]),
+                    dict(id="OnPlayRadioA", category="Story Goals", effects=[]),
                 ]
             }
             doc["events"][0]["effects"] = ["Playback goal: OnPlayRadioA."]
@@ -122,7 +122,7 @@ class EventAudioTests(unittest.TestCase):
                 ],
             )
             self.assertIn("RadioA", refs)
-            self.assertTrue(any(e["category"] == "Music" for e in doc["events"]))
+            self.assertTrue(any(e["category"] == "Audio" for e in doc["events"]))
             self.assertFalse(any("snapshot:" in e["id"] for e in doc["events"]))
 
     def test_music_preview_preserves_audio_and_padding(self):
@@ -225,8 +225,8 @@ class EventAudioTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             doc = {
                 "events": [
-                    dict(id="CreatureX", category="Story", effects=[]),
-                    dict(id="Ency_CreatureX", category="Story", effects=[]),
+                    dict(id="CreatureX", category="Story Goals", effects=[]),
+                    dict(id="Ency_CreatureX", category="Story Goals", effects=[]),
                 ]
             }
             refs = audio.discover(
@@ -236,7 +236,7 @@ class EventAudioTests(unittest.TestCase):
                 refs["CreatureX"][0]["source_event"], "event:/VO/ency_CreatureX"
             )
             self.assertEqual(refs["CreatureX"][0]["kind"], "voice")
-            self.assertTrue(any(e["category"] == "Music" for e in doc["events"]))
+            self.assertTrue(any(e["category"] == "Audio" for e in doc["events"]))
         self.assertEqual(audio.classify_event("event:/ambient/ambient_music_box"), "sound")
         self.assertEqual(audio.classify_event("event:/voice/Radioactive"), "voice")
         self.assertEqual(audio.classify_event("event:/sfx/Radioactive"), "sound")
@@ -501,7 +501,7 @@ class NarrowedExportEquivalenceTests(unittest.TestCase):
                     message="hello",
                     effects=[],
                 ),
-                dict(id="LaunchGoal", category="Story", effects=[]),
+                dict(id="LaunchGoal", category="Story Goals", effects=[]),
                 dict(id="PDASunbeamDestroyEventInRange", effects=[]),
                 dict(id="PDASunbeamDestroyEventOutOfRange", effects=[]),
                 dict(id="SunbeamCheckPlayerRange", effects=[]),

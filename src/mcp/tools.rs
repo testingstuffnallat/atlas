@@ -49,7 +49,7 @@ pub fn definitions() -> Vec<Value> {
     vec![
         tool(
             "atlas_resource_inventory",
-            "Start a complete asynchronous biome/layer resource census. Sums all fixed and expected spawns BEFORE pagination, including entity populations and known pickup/outcrop/drillable yields. Poll atlas_report_get.",
+            "Start a complete asynchronous biome and layer resource count. Sums all placed objects and expected spawn-slot contents before pagination, including entity populations and known pickup, outcrop and drillable yields. Poll atlas_report_get.",
             scope.clone(),
             &[],
             true,
@@ -113,7 +113,7 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool(
             "atlas_spawn_rules",
-            "Inspect a spawn slot and ALL competitors, weights, mask, density, empty outcome, group size, selection probabilities and expected entity counts. slot_index comes from atlas_find_locations.",
+            "Inspect a spawn slot and all possible contents, relative weights, allowed types, density, empty outcome, group size, selection probabilities and expected entity counts. slot_index comes from atlas_find_locations.",
             json!({"slot_index":integer(0,100000000),"offset":integer(0,1000000),"limit":integer(1,100)}),
             &["slot_index"],
             true,
@@ -129,7 +129,7 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool(
             "atlas_base_options",
-            "Read a room's authored world-space sockets, blocked/free wall slots and eligible attachments, with current plan revision. No edits.",
+            "Read a room's attachment points, blocked and free wall slots and eligible attachments, with current plan revision. No edits.",
             json!({"parent_id":integer(1,u64::MAX)}),
             &["parent_id"],
             true,
@@ -193,7 +193,7 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool(
             "atlas_find_locations",
-            "Find fixed resource placements and possible spawn slots, optionally by biome and nearest world XYZ. Slots are not guaranteed live resources.",
+            "Find placed resource objects and possible spawn slots, optionally by biome and nearest world XYZ. Spawn slots are not guaranteed live resources.",
             json!({"query":text(),"biome":text(),"near":position(),"include_slots":boolean(),"limit":integer(1,100),"cursor":text(),"layer":integer(0,16),"min_depth":number(0.,10000.),"max_depth":number(0.,10000.)}),
             &["query"],
             true,
@@ -209,7 +209,7 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool(
             "atlas_temperature",
-            "Calculate imported biome/depth/day-cycle temperature rules. Not a live local temperature probe.",
+            "Calculate imported water temperature from biome, depth and time of day. Not a live local temperature reading.",
             json!({"biome":text(),"depth":number(0.,10000.),"time":number(0.,1.)}),
             &["biome", "depth", "time"],
             true,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Event Audio and Music — single-purpose Atlas import script."""
+"""Event Audio — single-purpose Atlas import script."""
 
 from lib.script_main import main, run_script
 

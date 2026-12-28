@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""TechData — single-purpose Atlas import script."""
+"""Technology Data — single-purpose Atlas import script."""
 
 from lib.script_main import main, run_script
 

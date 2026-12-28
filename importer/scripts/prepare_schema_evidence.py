@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Schema evidence — single-purpose Atlas import script."""
+"""Game Schema — single-purpose Atlas import script."""
 
 from lib.script_main import main, run_script
 

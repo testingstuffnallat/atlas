@@ -20,7 +20,7 @@
       <details id="markers-section">
         <summary>Markers</summary>
         <label><input type="checkbox" id="opt-markers" checked> Show Markers</label>
-        <button id="add-marker" type="button" aria-pressed="false">Place marker on map</button>
+        <button id="add-marker" type="button" aria-pressed="false">Place Marker</button>
         <div id="marker-list"></div>
       </details>
       <details id="map-section" open>
@@ -40,7 +40,7 @@
           <label title="Distance-based level of detail. Turn off to load the layer at full detail. This can use substantially more memory and take longer to load."><input type="checkbox" id="opt-terrain-lod" checked> Terrain LOD</label>
           <label><input type="checkbox" id="opt-group-dense"> Group Dense Objects</label>
           <label id="floating-island-row"><input type="checkbox" id="opt-floating-island" checked> Render Floating Island</label>
-          <label><input type="checkbox" id="opt-current-layer"> Only Display Objects in Current Layer</label>
+          <label><input type="checkbox" id="opt-current-layer"> Only Show Objects in Current Layer</label>
           <label>Layer Resolution
             <select id="layer-resolution">
               <option value="1024" selected>1024px</option>
@@ -54,18 +54,18 @@
           <label title="Adaptive 500 m, 100 m or 50 m lines as you zoom."><input type="checkbox" id="opt-grid"> Grid</label>
           <label title="160 m source batches, counted from the world origin. Labels show batch X and Z indices when zoomed in."><input type="checkbox" id="opt-grid-batch"> Batch Grid</label>
           <label title="Fixed 500 m lines aligned to world zero, labelled with world X and Z coordinates."><input type="checkbox" id="opt-grid-coordinate"> Coordinate Grid</label>
-          <label title="128 m Mini2 chunks, counted from the imported world origin like their tile keys. Labels show chunk X and Z indices when zoomed in."><input type="checkbox" id="opt-grid-chunk"> Chunk Grid</label>
+          <label title="128 m scanner terrain chunks, counted from the imported world origin. Labels show chunk X and Z indices when zoomed in."><input type="checkbox" id="opt-grid-chunk"> Scanner Terrain Grid</label>
           <label title="Footprints of the imported detail tiles from the tile index, labelled with tile keys when zoomed in."><input type="checkbox" id="opt-grid-import-tile"> Import Tile Grid</label>
           <div id="import-tile-unavailable" class="note" hidden>No imported detail tiles in this import.</div>
           <label title="Only the batches classified as caves in the imported data, labelled with their cave biome or layer when zoomed in."><input type="checkbox" id="opt-grid-cave-batch"> Cave Batch Grid</label>
-          <div id="cave-batch-unavailable" class="note" hidden>No cave-classified batches in this import.</div>
+          <div id="cave-batch-unavailable" class="note" hidden>No Cave Batches in This Import</div>
           <label title="Atlas-derived 128 m cells coloured by the 100 m surface height band containing most non-void samples in each cell, labelled with that band when zoomed in."><input type="checkbox" id="opt-grid-height-slice"> Height Slice Grid</label>
           <div id="height-slice-unavailable" class="note" hidden>No usable surface heights in this import.</div>
           <label title="128 m cells outlined where placed scanners reach in map view. Fill is clipped to each scanner disc and overlaps darken. Labels show scanners reaching the cell and the percentage covered by at least one disc. Actual scanner coverage is spherical, so height still matters."><input type="checkbox" id="opt-grid-scanner-coverage"> Scanner Coverage Grid</label>
-          <div id="scanner-grid-unavailable" class="note" hidden>Import the Tools section in Import data to read scanner rules.</div>
-          <div id="scanner-grid-empty" class="note" hidden>No scanners are placed.</div>
+          <div id="scanner-grid-unavailable" class="note" hidden>Import Scanner in Import Data.</div>
+          <div id="scanner-grid-empty" class="note" hidden>No Scanners Placed</div>
           <label title="Atlas-derived 128 m cells shaded and labelled by eligible imported spawn slot count per cell, regardless of current object filters."><input type="checkbox" id="opt-grid-spawn-density"> Spawn Slot Density Grid</label>
-          <div id="spawn-density-unavailable" class="note" hidden>No eligible spawn slots in this import.</div>
+          <div id="spawn-density-unavailable" class="note" hidden>No Eligible Spawn Slots in This Import</div>
           <label title="Atlas-derived 128 m cells shaded by the fraction of samples with imported void or world-edge biome in each cell, labelled with that percentage when zoomed in."><input type="checkbox" id="opt-grid-world-edge"> World Edge/Void Grid</label>
           <div id="world-edge-unavailable" class="note" hidden>No void or world-edge cells in this import.</div>
         </details>
@@ -92,13 +92,13 @@
             <label><input type="checkbox" id="opt-treaders"> Sea Treader Path</label>
             <label><input type="checkbox" id="opt-grazing"> Sea Treader Grazing Zones</label>
           </div>
-          <label id="lifepod-row" hidden><input type="checkbox" id="opt-lifepod"> Lifepod 5 Start Area</label>
+          <label id="lifepod-row" hidden><input type="checkbox" id="opt-lifepod"> Lifepod Possible Start Area</label>
           <div id="vehicle-controls" hidden>
             <label><input type="checkbox" id="opt-vehicle"> Vehicle Bay Exclusion Zone</label>
           </div>
-          <div id="vehicle-unavailable" class="note" hidden>Import base-planner data to show the Vehicle Bay exclusion zone.</div>
+          <div id="vehicle-unavailable" class="note" hidden>Import Base Planning in Import Data to show the Vehicle Bay Exclusion Zone.</div>
           <div id="aurora-controls-wrap" hidden>
-            <label><input type="checkbox" id="opt-aurora" checked> Aurora</label>
+            <label><input type="checkbox" id="opt-aurora" checked> Aurora Shape</label>
             <div id="aurora-controls" class="button-row" hidden>
               <button id="aurora-before" type="button" aria-pressed="false">Before Explosion</button>
               <button id="aurora-after" type="button" aria-pressed="true" class="selected">After Explosion</button>
@@ -107,21 +107,21 @@
         </details>
         <details class="subsection" id="scanner-section">
           <summary>Scanner Room Coverage</summary>
-          <div id="scanner-unavailable" class="note" hidden>Import the Tools section in Import data.</div>
+          <div id="scanner-unavailable" class="note" hidden>Import Scanner in Import Data.</div>
           <div id="scanner-controls" hidden>
             <label><input type="checkbox" id="opt-scanner"> Show Scanner Coverage</label>
-            <button id="place-scanner" type="button">Place scanner on map</button>
+            <button id="place-scanner" type="button">Place Scanner</button>
             <div id="scanner-placing" hidden>
               <div>Click a position on the 2D map.</div>
               <button id="cancel-scanner" type="button">Cancel Placement</button>
             </div>
-            <button id="remove-scanners" type="button" class="danger" disabled title="No scanners are placed.">Remove all scanners…</button>
+            <button id="remove-scanners" type="button" class="danger" disabled title="No Scanners Placed">Remove All Scanners…</button>
             <label>Target
-              <input id="scanner-target" list="scanner-targets" placeholder="Select resource / object" autocomplete="off">
+              <input id="scanner-target" list="scanner-targets" placeholder="Select Resource / Object" autocomplete="off">
             </label>
             <datalist id="scanner-targets"></datalist>
             <div id="scanner-target-count" class="note"></div>
-            <div id="scanner-capacity" class="note" hidden>Reimport the Tools section to read upgrade capacity.</div>
+            <div id="scanner-capacity" class="note" hidden>Reimport Scanner to read upgrade capacity.</div>
             <div id="scanner-list"></div>
             <div id="scanner-count"></div>
           </div>
@@ -134,11 +134,11 @@
       </details>
       <details id="objects-section" open>
         <summary>Objects</summary>
-        <label><input type="checkbox" id="opt-objects" checked> Display Static Objects</label>
-        <label><input type="checkbox" id="opt-slots" checked> Display Object Slots</label>
-        <label id="all-slots-row"><input type="checkbox" id="opt-all-slots"> Show all Object Slots</label>
+        <label><input type="checkbox" id="opt-objects" checked> Show Placed Objects</label>
+        <label><input type="checkbox" id="opt-slots" checked> Show Spawn Slots</label>
+        <label id="all-slots-row"><input type="checkbox" id="opt-all-slots"> All Spawn Slots</label>
         <button id="clear-selection" type="button">Clear Selection</button>
-        <input id="search" type="search" placeholder="Search objects…" autocomplete="off">
+        <input id="search" type="search" placeholder="Search Objects…" autocomplete="off">
         <div class="button-row">
           <button id="expand-objects" type="button">Expand All</button>
           <button id="collapse-objects" type="button">Collapse All</button>

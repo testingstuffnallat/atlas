@@ -109,26 +109,9 @@ fn trim_map_edge_preference(preferences: &serde_json::Value) -> bool {
     preferences["trim_map_edge"].as_bool().unwrap_or(false)
 }
 
-/// Active Terrain Grids + Terrain Mesh pair. Either side may be
+/// Active Terrain Grid + Terrain Mesh pair. Either side may be
 /// None (grids-only, mesh-only, or neither).
 pub(crate) type TerrainPair = (Option<String>, Option<String>);
-
-/// Normalise legacy source names in any displayed label.
-pub(crate) fn normalise_terrain_label(label: &str) -> String {
-    let label = label.replace("Full Mesh", "Full Terrain");
-    let mut out = String::with_capacity(label.len());
-    let mut rest = label.as_str();
-    while let Some(index) = rest.find("Mini2") {
-        out.push_str(&rest[..index]);
-        out.push_str("Mini2");
-        rest = &rest[index + "Mini2".len()..];
-        if !rest.starts_with(" Scanner") {
-            out.push_str(" Scanner");
-        }
-    }
-    out.push_str(rest);
-    out
-}
 
 pub(crate) fn terrain_grids_label(id: &str) -> String {
     match crate::map_artifacts::option(id) {
@@ -137,7 +120,7 @@ pub(crate) fn terrain_grids_label(id: &str) -> String {
             crate::map_artifacts::source_label(option),
             crate::map_artifacts::grid_cell_label(option)
         ),
-        None => normalise_terrain_label(id),
+        None => id.to_owned(),
     }
 }
 
@@ -148,7 +131,7 @@ pub(crate) fn terrain_mesh_label(id: &str) -> String {
             crate::map_artifacts::source_label(option),
             crate::map_artifacts::detail_label(option)
         ),
-        None => normalise_terrain_label(id),
+        None => id.to_owned(),
     }
 }
 
@@ -186,7 +169,7 @@ fn closest_terrain_companion(
         .map(|(id, _)| id.clone())
 }
 
-/// Apply a Terrain Grids selector choice. Every ready grid is
+/// Apply a Terrain Grid selector choice. Every ready grid is
 /// selectable; choosing another source moves an active mesh to the
 /// closest ready mesh from that source instead of hiding the grid
 /// until the mesh is first set to None. Same-source choices and
@@ -318,6 +301,34 @@ pub(crate) fn default_terrain_pair(
     )
 }
 
+/// Exactly one ready choice per side (either side may be empty):
+/// the sole imported terrain, with no real choice to offer.
+pub(crate) fn sole_terrain_ready(grids: &[String], meshes: &[String]) -> bool {
+    grids.len() <= 1 && meshes.len() <= 1 && (!grids.is_empty() || !meshes.is_empty())
+}
+
+/// Whether the map toolbar must offer the terrain selectors.
+/// Hidden only for a sole ready pair that is actually selected:
+/// a sole pair left unselected (None/None, or one side None)
+/// keeps the selectors and Manage Map Imports reachable instead
+/// of stranding the map with no terrain and no way to pick it.
+/// Multiple ready choices always show, so a deliberate None
+/// stays deliberate and reversible. No terrain at all shows
+/// Manage Map Imports as recovery.
+pub(crate) fn terrain_toolbar_needed(
+    grids: &[String],
+    meshes: &[String],
+    pair: &TerrainPair,
+) -> bool {
+    if grids.len() > 1 || meshes.len() > 1 {
+        return true;
+    }
+    if grids.is_empty() && meshes.is_empty() {
+        return true;
+    }
+    pair.0 != grids.first().cloned() || pair.1 != meshes.first().cloned()
+}
+
 /// Stored selection, migrating `selected_map_profile` to both
 /// sides (sub-metre profiles pair with their 1 m grid).
 pub(crate) fn preference_terrain_pair(
@@ -352,12 +363,18 @@ pub(crate) fn preference_terrain_pair(
     let pair = validate_terrain_pair(raw, grids, meshes, scanner_terrain);
     if pair.0.is_none()
         && pair.1.is_none()
-        && (had_selection || preferences["terrain_selection_explicit"].as_bool() != Some(true))
+        && (had_selection
+            || preferences["terrain_selection_explicit"].as_bool() != Some(true)
+            || sole_terrain_ready(grids, meshes))
     {
-        // Stored artifacts were deleted, or None/None was persisted
+        // Stored artifacts were deleted, None/None was persisted
         // by an older build as a load-failure fallback rather than
-        // a deliberate toolbar choice. Fall back to the default
-        // pair; deliberate None/None carries the explicit marker.
+        // a deliberate toolbar choice, or the sole ready terrain
+        // was never selected (a fresh import landing on a stale
+        // explicit None/None, with the toolbar hidden). Fall back
+        // to the default pair. Deliberate None/None carries the
+        // explicit marker and is preserved while multiple ready
+        // choices keep the toolbar reachable.
         return default_terrain_pair(grids, meshes, scanner_terrain);
     }
     pair
@@ -464,6 +481,9 @@ pub(crate) struct Unfinished {
     pub(crate) alien_arches: bool,
     pub(crate) brine_pools: bool,
     pub(crate) blueprint_fragments: bool,
+    /// Progression tool in Tools. Off by default; event data
+    /// still imports with Events while it is hidden.
+    pub(crate) progression: bool,
     pub(crate) mesh_depth: bool,
     pub(crate) biome_mesh: bool,
     pub(crate) mcp: bool,
@@ -575,6 +595,11 @@ pub(crate) struct DistributionApp {
     pub(crate) terrain_selection_explicit: bool,
     pub(crate) terrain_selection_failed: bool,
     pub(crate) terrain_selection_attempted: TerrainPair,
+    /// A Full/first import is pending for this game: when its map
+    /// data lands, reset the terrain selection to the default
+    /// pair for the newly imported set instead of carrying a
+    /// stale explicit choice (including None/None) across.
+    pub(crate) reset_terrain_on_import: bool,
     pub(crate) map_choices: Option<MapChoices>,
     pub(crate) map_choices_job: Option<std::sync::mpsc::Receiver<(u64, MapChoices)>>,
     pub(crate) map_choices_generation: u64,
@@ -817,8 +842,10 @@ impl DistributionApp {
                 }
             }
             companion::Action::Event(id) => {
-                self.companion.select_event(id);
-                self.screen = AppScreen::PlanningTools;
+                // Completion event rows open Events, whether or
+                // not the Unfinished Progression tool is enabled.
+                self.events.select_entry(&id);
+                self.screen = AppScreen::Events;
             }
             companion::Action::Base { plan, replace } => {
                 match self.base_planner.load_shared(plan, replace) {
@@ -1096,6 +1123,7 @@ impl DistributionApp {
             terrain_selection_explicit,
             terrain_selection_failed,
             terrain_selection_attempted,
+            reset_terrain_on_import: show_setup_screen,
             // Seed from the startup verification: first switch to
             // Map costs no further artifact verification.
             map_choices: Some((grid_choices, mesh_choices)),
@@ -1117,11 +1145,20 @@ impl DistributionApp {
     }
     fn recover_default_terrain_selection(&mut self, data: &std::path::Path) {
         if self.terrain_selection_failed
-            || (!self.terrain_selection_explicit
-                && self.selected_terrain_grids.is_none()
-                && self.selected_terrain_mesh.is_none())
+            || (self.selected_terrain_grids.is_none() && self.selected_terrain_mesh.is_none())
         {
             let (grids, meshes) = terrain_choices(data);
+            // Auto-repair None/None after a failure, when it was
+            // never an explicit choice, or when the sole ready
+            // terrain is sitting unselected. A deliberate
+            // None/None with multiple ready choices is preserved:
+            // the toolbar stays reachable there.
+            if !(self.terrain_selection_failed
+                || !self.terrain_selection_explicit
+                || sole_terrain_ready(&grids, &meshes))
+            {
+                return;
+            }
             let pair = default_terrain_pair(
                 &grids,
                 &meshes,
@@ -1202,6 +1239,9 @@ impl DistributionApp {
         if self.setup_screen.has_activity() {
             self.show_setup_screen = true;
         } else {
+            // The Full setup screen: completing it resets the
+            // terrain selection to the new default pair.
+            self.reset_terrain_on_import = true;
             self.open_setup_screen(setup::Setup::first_import(None));
         }
     }
@@ -1235,6 +1275,7 @@ impl DistributionApp {
                     setup.profile(),
                     setup.changed_profile(),
                     setup.changes_map(),
+                    succeeded,
                 ));
             }
         }
@@ -1244,7 +1285,7 @@ impl DistributionApp {
             self.completed_setup_screen_navigation(completed_current_map);
         }
         self.prune_finished_imports();
-        for (game, profile, map) in completed {
+        for (game, profile, map, succeeded) in completed {
             if game != game_profile::active() {
                 // Do not reload/invalidate the active game's map,
                 // tabs, textures or profile cache for the other
@@ -1254,6 +1295,11 @@ impl DistributionApp {
             } else if let Some(id) = profile {
                 self.profile_changed(ctx, &id);
             } else {
+                if map && !succeeded {
+                    // A failed Full/first import must not reset a
+                    // selection over terrain it did not replace.
+                    self.reset_terrain_on_import = false;
+                }
                 self.changed_data(ctx, map);
             }
         }
@@ -1544,6 +1590,25 @@ impl DistributionApp {
             atlas.tech_info = info;
         }
         if map {
+            if self.reset_terrain_on_import {
+                // Full/first import landed: select the default
+                // pair for the newly imported terrain, dropping
+                // any stale explicit choice. Applied here, before
+                // the restart-or-reload decision, so the reset is
+                // what persists either way.
+                self.reset_terrain_on_import = false;
+                let (grids, meshes) = terrain_choices(&storage::data_dir());
+                let pair = default_terrain_pair(
+                    &grids,
+                    &meshes,
+                    game_profile::capabilities().scanner_terrain,
+                );
+                self.selected_terrain_grids = pair.0.clone();
+                self.selected_terrain_mesh = pair.1.clone();
+                self.terrain_selection_attempted = pair;
+                self.terrain_selection_failed = false;
+                self.terrain_selection_explicit = false;
+            }
             if let Some(atlas) = &mut self.atlas {
                 eframe::App::on_exit(atlas, None);
             }
@@ -1693,7 +1758,11 @@ impl DistributionApp {
             && validated.1.is_none()
             && ((current.0.is_some() || current.1.is_some())
                 || self.terrain_selection_failed
-                || !self.terrain_selection_explicit);
+                || !self.terrain_selection_explicit
+                // Sole ready terrain left unselected auto-repairs
+                // even over an explicit None/None; with multiple
+                // ready choices a deliberate None is preserved.
+                || sole_terrain_ready(&grids, &meshes));
         if validated != current || recover_default {
             let pair = if recover_default {
                 default_terrain_pair(
@@ -1714,7 +1783,7 @@ impl DistributionApp {
             self.map3d.reload();
         }
     }
-    /// Terrain Grids + Terrain Mesh selectors for the shared map
+    /// Terrain Grid + Terrain Mesh selectors for the shared map
     /// toolbar row; returns the chosen pair to apply after the panel.
     pub(crate) fn profile_toolbar_contents(&mut self, ui: &mut egui::Ui) -> TerrainPair {
         self.poll_map_choices();
@@ -1747,15 +1816,16 @@ impl DistributionApp {
             }
             return pair;
         }
-        if grid_choices.len() <= 1 && mesh_choices.len() <= 1 {
-            // Single ordinary import: the sole pair is already
-            // selected, so there is no choice to offer and the
-            // whole import toolbar stays hidden. Further imports
-            // are reached through Import Data.
+        if !terrain_toolbar_needed(&grid_choices, &mesh_choices, &pair) {
+            // Single ordinary import with the sole pair selected:
+            // there is no choice to offer and the whole import
+            // toolbar stays hidden. Further imports are reached
+            // through Import Data. A sole pair that is not fully
+            // selected falls through to the selectors below.
             return pair;
         }
         let original_pair = pair.clone();
-        ui.label("Terrain Grids");
+        ui.label("Terrain Grid");
         egui::ComboBox::from_id_salt("selected_terrain_grids")
             .selected_text(
                 pair.0
@@ -1827,10 +1897,11 @@ impl DistributionApp {
     pub(crate) fn map_toolbar(&mut self, ctx: &egui::Context) {
         // The import selectors and Manage Map Imports show only
         // when there is an actual choice (more than one ready
-        // Terrain Grids or Terrain Mesh) or no terrain at all
-        // (Manage as recovery). After a single ordinary import
-        // the sole pair is auto-selected and the toolbar hides;
-        // save snapshot, placing-site cancel, loading and genuine
+        // Terrain Grid or Terrain Mesh), no terrain at all
+        // (Manage as recovery), or a sole ready pair that is not
+        // fully selected. After a single ordinary import the sole
+        // pair is auto-selected and the toolbar hides; save
+        // snapshot, placing-site cancel, loading and genuine
         // errors still show on their own when relevant. While
         // choices load nothing import-related renders, so the
         // toolbar never flashes in and out.
@@ -1838,9 +1909,16 @@ impl DistributionApp {
         if self.map_choices.is_none() && self.map_choices_job.is_none() {
             self.refresh_map_choices(ctx);
         }
-        let import_controls = self.map_choices.as_ref().is_some_and(|(grids, meshes)| {
-            grids.len() > 1 || meshes.len() > 1 || (grids.is_empty() && meshes.is_empty())
+        let pair = self.pending_terrain_pair.clone().unwrap_or_else(|| {
+            (
+                self.selected_terrain_grids.clone(),
+                self.selected_terrain_mesh.clone(),
+            )
         });
+        let import_controls = self
+            .map_choices
+            .as_ref()
+            .is_some_and(|(grids, meshes)| terrain_toolbar_needed(grids, meshes, &pair));
         let relevant = import_controls
             || self.pending_terrain_pair.is_some()
             || self.map_error.is_some()
@@ -2112,7 +2190,7 @@ impl DistributionApp {
                         if game_profile::capabilities().object_renders {
                             ui.checkbox(&mut self.unfinished.object_renders, "Object Renders");
                         }
-                        ui.checkbox(&mut self.unfinished.alien_arches, "Alien Arches");
+                        ui.checkbox(&mut self.unfinished.alien_arches, "Precursor Arches");
                         // Brine pools are a Subnautica-only section;
                         // Below Zero never offers the import or the
                         // overlay.
@@ -2124,7 +2202,16 @@ impl DistributionApp {
                             "Blueprint Fragments",
                         );
                         if ui
-                            .checkbox(&mut self.unfinished.mesh_depth, "Enable Mesh Depth")
+                            .checkbox(&mut self.unfinished.progression, "Progression")
+                            .hover_text_once("Show Progression in Tools. Events keep importing either way.")
+                            .changed()
+                            && !self.unfinished.progression
+                            && self.companion.view == companion::View::Timeline
+                        {
+                            self.companion.view = companion::View::Completion;
+                        }
+                        if ui
+                            .checkbox(&mut self.unfinished.mesh_depth, "Mesh Depth")
                             .hover_text_once("Show Mesh Depth in Map Options and Import Data. Surface depth is shaded from an imported mesh sidecar instead of the height grid.")
                             .changed()
                             && !self.unfinished.mesh_depth
@@ -2139,7 +2226,7 @@ impl DistributionApp {
                             }
                         }
                         if ui
-                            .checkbox(&mut self.unfinished.biome_mesh, "Enable Biome Mesh")
+                            .checkbox(&mut self.unfinished.biome_mesh, "Biome Mesh")
                             .hover_text_once("Show Biome Mesh in Map Options. Surface biome fill, borders, highlights and picking use reconstructed biome polygons instead of the raster. No reimport needed.")
                             .changed()
                             && !self.unfinished.biome_mesh
@@ -2153,7 +2240,7 @@ impl DistributionApp {
                             }
                         }
                         if ui
-                            .checkbox(&mut self.show_temperature, "Show Temperature in Map")
+                            .checkbox(&mut self.show_temperature, "Temperature")
                             .hover_text_once("Show the Temperature section under the map options. Turning this off also turns the temperature overlay off.")
                             .changed()
                             && !self.show_temperature
@@ -2243,7 +2330,7 @@ impl DistributionApp {
                                 &mut self.debug.encyclopedia_curve_previews,
                                 "Encyclopedia Curve Previews",
                             )
-                            .hover_text_once("Show debug graphs for serialized animation curves in PDA and Game Reference details.")
+                            .hover_text_once("Show debug graphs for serialized animation curves in PDA and Object Reference details.")
                             .changed();
                         changed |= ui
                             .checkbox(&mut self.debug.prefer_ids, "Prefer IDs")
@@ -2426,7 +2513,7 @@ impl DistributionApp {
                                             Some(grids),
                                             None,
                                         ),
-                                        None => Err("No Terrain Grids".into()),
+                                        None => Err("No Terrain Grid".into()),
                                     };
                                     match web_root
                                         .and_then(crate::web_map::Server::start)
@@ -2465,7 +2552,7 @@ impl DistributionApp {
                         }
                         if ui.button("Copy Debug Summary").clicked() {
                             ui.ctx().copy_text(format!(
-                                "Atlas {}\nGame: {}\nResource Monitor: {}\nSmaller Export Sections: {}\nEncyclopedia Curve Previews: {}\nEnable Show Only Unused: {}\nPrefer IDs: {}\nRuntime Log: {} ({})\nExport Progress View: {}\nMap Render Debug: {}\nApp folder: {}\nTerrain Grids: {}\nTerrain Mesh: {}",
+                                "Atlas {}\nGame: {}\nResource Monitor: {}\nSmaller Export Sections: {}\nEncyclopedia Curve Previews: {}\nEnable Show Only Unused: {}\nPrefer IDs: {}\nRuntime Log: {} ({})\nExport Progress View: {}\nMap Render Debug: {}\nApp folder: {}\nTerrain Grid: {}\nTerrain Mesh: {}",
                                 env!("CARGO_PKG_VERSION"),
                                 game_profile::active().label(),
                                 self.debug.resource_monitor,
@@ -3239,6 +3326,7 @@ impl eframe::App for DistributionApp {
                 }
             }
             AppScreen::PlanningTools => {
+                self.companion.progression_enabled = self.unfinished.progression;
                 self.companion.sidebar(ctx);
                 // Each tool gates on its own split section only:
                 // a failed part never closes a sibling tool.
@@ -3303,6 +3391,7 @@ impl eframe::App for DistributionApp {
                         planning::ToolOptions {
                             blueprint_fragments: self.unfinished.blueprint_fragments,
                             show_only_unused_enabled: self.debug.show_only_unused_enabled,
+                            progression_enabled: self.unfinished.progression,
                         },
                     ) {
                         match action {
@@ -3310,7 +3399,12 @@ impl eframe::App for DistributionApp {
                                 self.open_setup_screen(setup::Setup::section_import(section.into()))
                             }
                             planning::Action::Event(id) => {
-                                self.companion.select_event(id);
+                                if self.unfinished.progression {
+                                    self.companion.select_event(id);
+                                } else {
+                                    self.events.select_entry(&id);
+                                    self.screen = AppScreen::Events;
+                                }
                             }
                             planning::Action::Crafting(tech) => {
                                 if self.crafting.focus_tech(&tech) {
@@ -3759,6 +3853,22 @@ mod game_parity_tests {
             ),
             (None, None)
         );
+        // Deliberate neither with only the sole ready pair
+        // auto-repairs to that pair: the toolbar would otherwise
+        // hide with no terrain selected and no way to pick it.
+        assert_eq!(
+            preference_terrain_pair(
+                &serde_json::json!({
+                    "selected_terrain_grids": null,
+                    "selected_terrain_mesh": null,
+                    "terrain_selection_explicit": true
+                }),
+                &["full-1m".to_owned()],
+                &["full-1m".to_owned()],
+                true,
+            ),
+            (Some("full-1m".into()), Some("full-1m".into()))
+        );
         // Unmarked neither is the older load-failure fallback and
         // recovers the default pair when artifacts are ready.
         assert_eq!(
@@ -3821,10 +3931,8 @@ mod game_parity_tests {
             ),
             (Some("full-1m".into()), Some("full-1m".into()))
         );
-        assert_eq!(
-            normalise_terrain_label("Full Mesh – 1 m / Mini2 – 2 m / Mini2 Scanner"),
-            "Full Terrain – 1 m / Mini2 Scanner – 2 m / Mini2 Scanner"
-        );
+        assert_eq!(terrain_grids_label("custom-grid"), "custom-grid");
+        assert_eq!(terrain_mesh_label("custom-mesh"), "custom-mesh");
         // Saving drops the legacy key.
         let merged = merged_preferences(
             &serde_json::json!({"selected_map_profile": "full-1m"}),
@@ -3962,6 +4070,48 @@ mod game_parity_tests {
             ),
             (None, Some("mini2-4m".into()))
         );
+    }
+    #[test]
+    fn terrain_toolbar_hides_only_for_sole_selected_pair() {
+        let sole_grids = vec!["full-1m".to_owned()];
+        let sole_meshes = vec!["full-1m".to_owned()];
+        let selected = (Some("full-1m".into()), Some("full-1m".into()));
+        assert!(!terrain_toolbar_needed(
+            &sole_grids,
+            &sole_meshes,
+            &selected
+        ));
+        // Sole ready but unselected, or only one side selected:
+        // selectors stay reachable.
+        assert!(terrain_toolbar_needed(
+            &sole_grids,
+            &sole_meshes,
+            &(None, None)
+        ));
+        assert!(terrain_toolbar_needed(
+            &sole_grids,
+            &sole_meshes,
+            &(Some("full-1m".into()), None)
+        ));
+        assert!(terrain_toolbar_needed(
+            &sole_grids,
+            &sole_meshes,
+            &(None, Some("full-1m".into()))
+        ));
+        // One-sided sole terrain, selected: hidden.
+        assert!(!terrain_toolbar_needed(
+            &sole_grids,
+            &[],
+            &(Some("full-1m".into()), None)
+        ));
+        // No terrain: Manage Map Imports recovery shows.
+        assert!(terrain_toolbar_needed(&[], &[], &(None, None)));
+        // Multiple choices always show, deliberate None included.
+        let grids = vec!["full-1m".to_owned(), "mini2-1m".to_owned()];
+        assert!(terrain_toolbar_needed(&grids, &sole_meshes, &(None, None)));
+        assert!(sole_terrain_ready(&sole_grids, &sole_meshes));
+        assert!(!sole_terrain_ready(&grids, &sole_meshes));
+        assert!(!sole_terrain_ready(&[], &[]));
     }
     #[test]
     fn trim_map_edge_preference_defaults_and_preserves_explicit_choices() {

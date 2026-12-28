@@ -3,19 +3,19 @@
   "intermediates": [
     {
       "id": "schema-evidence",
-      "label": "Schema evidence",
+      "label": "Game Schema",
       "script": "prepare_schema_evidence",
       "inputs": []
     },
     {
       "id": "asset-exports",
-      "label": "Asset exports",
+      "label": "Asset Exports",
       "script": "prepare_asset_exports",
       "inputs": []
     },
     {
       "id": "main-scene-dump",
-      "label": "Main scene dump",
+      "label": "Main Scene",
       "script": "prepare_main_scene_dump",
       "inputs": [
         "asset-exports"
@@ -23,7 +23,7 @@
     },
     {
       "id": "techdata",
-      "label": "TechData",
+      "label": "Technology Data",
       "script": "prepare_techdata",
       "inputs": [
         "asset-exports"
@@ -31,7 +31,7 @@
     },
     {
       "id": "prefab-dumps",
-      "label": "Prefab dumps",
+      "label": "Placed Objects",
       "script": "prepare_prefab_dumps",
       "inputs": [
         "asset-exports",
@@ -41,7 +41,7 @@
     },
     {
       "id": "world-decode",
-      "label": "World decode",
+      "label": "World Data",
       "script": "decode_world",
       "inputs": [
         "asset-exports",
@@ -51,7 +51,7 @@
     },
     {
       "id": "terrain-stream",
-      "label": "Terrain stream",
+      "label": "Terrain Data",
       "script": "prepare_terrain_stream",
       "inputs": [
         "world-decode"
@@ -59,7 +59,7 @@
     },
     {
       "id": "pda-entries",
-      "label": "PDA entries",
+      "label": "PDA Entries",
       "script": "prepare_pda_entries",
       "inputs": [
         "main-scene-dump"
@@ -67,7 +67,7 @@
     },
     {
       "id": "pda-textures",
-      "label": "PDA textures",
+      "label": "PDA Images",
       "script": "prepare_pda_textures",
       "inputs": [
         "asset-exports",
@@ -76,7 +76,7 @@
     },
     {
       "id": "prefab-data",
-      "label": "Prefab data",
+      "label": "Object Properties",
       "script": "extract_prefab_data",
       "inputs": [
         "prefab-dumps",
@@ -86,7 +86,7 @@
     },
     {
       "id": "planning-context",
-      "label": "Planning context",
+      "label": "Planning Data",
       "script": "prepare_planning_context",
       "inputs": [
         "main-scene-dump",
@@ -96,7 +96,7 @@
     },
     {
       "id": "details-context",
-      "label": "Encyclopedia details context",
+      "label": "Encyclopedia Details",
       "script": "prepare_details_context",
       "inputs": [
         "prefab-data",
@@ -108,7 +108,7 @@
     },
     {
       "id": "world-feature-census",
-      "label": "World feature census",
+      "label": "World Features",
       "script": "prepare_world_feature_census",
       "inputs": [
         "prefab-dumps",
@@ -117,7 +117,7 @@
     },
     {
       "id": "builder-census",
-      "label": "Builder census",
+      "label": "Builder Pieces",
       "script": "prepare_builder_census",
       "inputs": [
         "asset-exports",
@@ -127,7 +127,7 @@
     },
     {
       "id": "model-cache",
-      "label": "Model cache",
+      "label": "Model Data",
       "script": "prepare_model_cache",
       "inputs": [
         "asset-exports"
@@ -138,7 +138,7 @@
     {
       "id": "prepare_schema_evidence",
       "path": "importer/scripts/prepare_schema_evidence.py",
-      "purpose": "Schema evidence",
+      "purpose": "Game Schema",
       "kind": "intermediate",
       "intermediate": "schema-evidence",
       "inputs": [],
@@ -152,7 +152,7 @@
     {
       "id": "prepare_asset_exports",
       "path": "importer/scripts/prepare_asset_exports.py",
-      "purpose": "Asset exports",
+      "purpose": "Asset Exports",
       "kind": "intermediate",
       "intermediate": "asset-exports",
       "inputs": [],
@@ -166,7 +166,7 @@
     {
       "id": "prepare_main_scene_dump",
       "path": "importer/scripts/prepare_main_scene_dump.py",
-      "purpose": "Main scene dump",
+      "purpose": "Main Scene",
       "kind": "intermediate",
       "intermediate": "main-scene-dump",
       "inputs": [
@@ -182,7 +182,7 @@
     {
       "id": "prepare_techdata",
       "path": "importer/scripts/prepare_techdata.py",
-      "purpose": "TechData",
+      "purpose": "Technology Data",
       "kind": "intermediate",
       "intermediate": "techdata",
       "inputs": [
@@ -198,7 +198,7 @@
     {
       "id": "prepare_prefab_dumps",
       "path": "importer/scripts/prepare_prefab_dumps.py",
-      "purpose": "Prefab dumps",
+      "purpose": "Placed Objects",
       "kind": "intermediate",
       "intermediate": "prefab-dumps",
       "inputs": [
@@ -216,7 +216,7 @@
     {
       "id": "decode_world",
       "path": "importer/scripts/decode_world.py",
-      "purpose": "World decode",
+      "purpose": "World Data",
       "kind": "intermediate",
       "intermediate": "world-decode",
       "inputs": [
@@ -234,7 +234,7 @@
     {
       "id": "prepare_terrain_stream",
       "path": "importer/scripts/prepare_terrain_stream.py",
-      "purpose": "Terrain stream",
+      "purpose": "Terrain Data",
       "kind": "intermediate",
       "intermediate": "terrain-stream",
       "inputs": [
@@ -253,7 +253,7 @@
     {
       "id": "prepare_pda_entries",
       "path": "importer/scripts/prepare_pda_entries.py",
-      "purpose": "PDA entries",
+      "purpose": "PDA Entries",
       "kind": "intermediate",
       "intermediate": "pda-entries",
       "inputs": [
@@ -269,7 +269,7 @@
     {
       "id": "prepare_pda_textures",
       "path": "importer/scripts/prepare_pda_textures.py",
-      "purpose": "PDA textures",
+      "purpose": "PDA Images",
       "kind": "intermediate",
       "intermediate": "pda-textures",
       "inputs": [
@@ -286,7 +286,7 @@
     {
       "id": "extract_prefab_data",
       "path": "importer/scripts/extract_prefab_data.py",
-      "purpose": "Prefab data",
+      "purpose": "Object Properties",
       "kind": "intermediate",
       "intermediate": "prefab-data",
       "inputs": [
@@ -310,7 +310,7 @@
     {
       "id": "prepare_planning_context",
       "path": "importer/scripts/prepare_planning_context.py",
-      "purpose": "Planning context",
+      "purpose": "Planning Data",
       "kind": "intermediate",
       "intermediate": "planning-context",
       "inputs": [
@@ -328,7 +328,7 @@
     {
       "id": "prepare_details_context",
       "path": "importer/scripts/prepare_details_context.py",
-      "purpose": "Encyclopedia details context",
+      "purpose": "Encyclopedia Details",
       "kind": "intermediate",
       "intermediate": "details-context",
       "inputs": [
@@ -347,7 +347,7 @@
     {
       "id": "prepare_world_feature_census",
       "path": "importer/scripts/prepare_world_feature_census.py",
-      "purpose": "World feature census",
+      "purpose": "World Features",
       "kind": "intermediate",
       "intermediate": "world-feature-census",
       "inputs": [
@@ -364,7 +364,7 @@
     {
       "id": "prepare_builder_census",
       "path": "importer/scripts/prepare_builder_census.py",
-      "purpose": "Builder census",
+      "purpose": "Builder Pieces",
       "kind": "intermediate",
       "intermediate": "builder-census",
       "inputs": [
@@ -399,7 +399,7 @@
     {
       "id": "prepare_model_cache",
       "path": "importer/scripts/prepare_model_cache.py",
-      "purpose": "Model cache",
+      "purpose": "Model Data",
       "kind": "intermediate",
       "intermediate": "model-cache",
       "inputs": [
@@ -455,7 +455,7 @@
     {
       "id": "extract_sites",
       "path": "importer/scripts/extract_sites.py",
-      "purpose": "PDA, Databox, Tablet and Other Sites",
+      "purpose": "PDA, Data Box, Tablet and Other Sites",
       "kind": "section",
       "section": "sites",
       "inputs": [
@@ -701,7 +701,7 @@
     {
       "id": "extract_blueprint_rules",
       "path": "importer/scripts/extract_blueprint_rules.py",
-      "purpose": "Blueprint Rules",
+      "purpose": "Blueprints",
       "kind": "section",
       "section": "blueprint-rules",
       "inputs": [
@@ -717,7 +717,7 @@
     {
       "id": "extract_scanner_rules",
       "path": "importer/scripts/extract_scanner_rules.py",
-      "purpose": "Scanner Rules",
+      "purpose": "Scanner",
       "kind": "section",
       "section": "scanner-rules",
       "inputs": [
@@ -733,7 +733,7 @@
     {
       "id": "extract_temperature_rules",
       "path": "importer/scripts/extract_temperature_rules.py",
-      "purpose": "Temperature Rules",
+      "purpose": "Temperature",
       "kind": "section",
       "section": "temperature-rules",
       "inputs": [
@@ -749,7 +749,7 @@
     {
       "id": "extract_fuel_power_rules",
       "path": "importer/scripts/extract_fuel_power_rules.py",
-      "purpose": "Fuel and Power Rules",
+      "purpose": "Fuel and Power",
       "kind": "section",
       "section": "fuel-power-rules",
       "inputs": [
@@ -766,7 +766,7 @@
     {
       "id": "extract_commands",
       "path": "importer/scripts/extract_commands.py",
-      "purpose": "Command Rules",
+      "purpose": "Commands",
       "kind": "section",
       "section": "command-rules",
       "inputs": [
@@ -783,7 +783,7 @@
     {
       "id": "extract_food_rules",
       "path": "importer/scripts/extract_food_rules.py",
-      "purpose": "Food Rules",
+      "purpose": "Food/Water",
       "kind": "section",
       "section": "food-rules",
       "inputs": [
@@ -801,7 +801,7 @@
     {
       "id": "extract_garden_rules",
       "path": "importer/scripts/extract_garden_rules.py",
-      "purpose": "Garden Rules",
+      "purpose": "Garden",
       "kind": "section",
       "section": "garden-rules",
       "inputs": [
@@ -819,7 +819,7 @@
     {
       "id": "extract_renewable_rules",
       "path": "importer/scripts/extract_renewable_rules.py",
-      "purpose": "Resource Renewal Rules",
+      "purpose": "Resource Renewal",
       "kind": "section",
       "section": "renewable-rules",
       "inputs": [
@@ -903,7 +903,7 @@
     {
       "id": "extract_game_reference",
       "path": "importer/scripts/extract_game_reference.py",
-      "purpose": "Game Reference",
+      "purpose": "Object Reference",
       "kind": "section",
       "section": "encyclopedia-game-reference",
       "inputs": [
@@ -920,7 +920,7 @@
     {
       "id": "extract_events",
       "path": "importer/scripts/extract_events.py",
-      "purpose": "Event and Radio Entries",
+      "purpose": "Event Entries",
       "kind": "section",
       "section": "event-entries",
       "inputs": [
@@ -937,7 +937,7 @@
     {
       "id": "extract_event_audio",
       "path": "importer/scripts/extract_event_audio.py",
-      "purpose": "Event Audio and Music",
+      "purpose": "Event Audio",
       "kind": "section",
       "section": "audio",
       "inputs": [
@@ -956,7 +956,7 @@
     {
       "id": "extract_alien_arch_links",
       "path": "importer/scripts/extract_alien_arch_links.py",
-      "purpose": "Alien Arch Links",
+      "purpose": "Precursor Arch Links",
       "kind": "section",
       "section": "alien-arch-links",
       "inputs": [
@@ -1007,7 +1007,7 @@
     {
       "id": "extract_base_models",
       "path": "importer/scripts/extract_base_models.py",
-      "purpose": "Alien and Degasi Base Models",
+      "purpose": "Precursor and Degasi Base Models",
       "kind": "section",
       "section": "base-models",
       "inputs": [
@@ -1030,7 +1030,7 @@
     {
       "id": "extract_object_models",
       "path": "importer/scripts/extract_object_models.py",
-      "purpose": "Wreck, Lifepod and Static Prop Models",
+      "purpose": "Wreck, Lifepod and Prop Models",
       "kind": "section",
       "section": "object-models",
       "inputs": [
@@ -1222,7 +1222,7 @@
     {
       "key": "sites",
       "group": "Map",
-      "label": "PDA, Databox, Tablet and Other Sites",
+      "label": "PDA, Data Box, Tablet and Other Sites",
       "files": [
         "overlay-sites.json"
       ],
@@ -1481,7 +1481,7 @@
     {
       "key": "blueprint-rules",
       "group": "Tools",
-      "label": "Blueprint Rules",
+      "label": "Blueprints",
       "files": [
         "blueprint-rules.json"
       ],
@@ -1502,7 +1502,7 @@
     {
       "key": "scanner-rules",
       "group": "Tools",
-      "label": "Scanner Rules",
+      "label": "Scanner",
       "files": [
         "scanner-rules.json"
       ],
@@ -1523,7 +1523,7 @@
     {
       "key": "temperature-rules",
       "group": "Tools",
-      "label": "Temperature Rules",
+      "label": "Temperature",
       "files": [
         "temperature-rules.json"
       ],
@@ -1544,7 +1544,7 @@
     {
       "key": "fuel-power-rules",
       "group": "Tools",
-      "label": "Fuel and Power Rules",
+      "label": "Fuel and Power",
       "files": [
         "fuel-power-rules.json"
       ],
@@ -1566,7 +1566,7 @@
     {
       "key": "command-rules",
       "group": "Tools",
-      "label": "Command Rules",
+      "label": "Commands",
       "files": [
         "commands.json"
       ],
@@ -1588,7 +1588,7 @@
     {
       "key": "food-rules",
       "group": "Tools",
-      "label": "Food Rules",
+      "label": "Food/Water",
       "files": [
         "food-rules.json"
       ],
@@ -1611,7 +1611,7 @@
     {
       "key": "garden-rules",
       "group": "Tools",
-      "label": "Garden Rules",
+      "label": "Garden",
       "files": [
         "garden-rules.json"
       ],
@@ -1634,7 +1634,7 @@
     {
       "key": "renewable-rules",
       "group": "Tools",
-      "label": "Resource Renewal Rules",
+      "label": "Resource Renewal",
       "files": [
         "renewable-rules.json"
       ],
@@ -1746,7 +1746,7 @@
     {
       "key": "encyclopedia-game-reference",
       "group": "Encyclopedia",
-      "label": "Game Reference",
+      "label": "Object Reference",
       "files": [
         "encyclopedia-game-reference.json"
       ],
@@ -1768,7 +1768,7 @@
     {
       "key": "event-entries",
       "group": "Events",
-      "label": "Event and Radio Entries",
+      "label": "Event Entries",
       "files": [
         "events.json"
       ],
@@ -1790,7 +1790,7 @@
     {
       "key": "audio",
       "group": "Events",
-      "label": "Event Audio and Music",
+      "label": "Event Audio",
       "files": [
         "event-audio",
         "event-audio.json"
@@ -1814,7 +1814,7 @@
     {
       "key": "alien-arch-links",
       "group": "Unfinished",
-      "label": "Alien Arch Links",
+      "label": "Precursor Arch Links",
       "files": [
         "alien-arch-links.json"
       ],
@@ -1884,7 +1884,7 @@
     {
       "key": "base-models",
       "group": "Unfinished",
-      "label": "Alien and Degasi Base Models",
+      "label": "Precursor and Degasi Base Models",
       "files": [
         "base-models"
       ],
@@ -1908,7 +1908,7 @@
     {
       "key": "object-models",
       "group": "Unfinished",
-      "label": "Wreck, Lifepod and Static Prop Models",
+      "label": "Wreck, Lifepod and Prop Models",
       "files": [
         "object-models"
       ],
@@ -1979,7 +1979,7 @@
     },
     {
       "id": "map-textures",
-      "label": "Map Textures",
+      "label": "Texture Palette",
       "sections": [],
       "artifacts": [
         {

@@ -1,5 +1,6 @@
 //! Console commands extracted from the selected game's handlers.
 use super::*;
+use crate::ui_polish::HoverTextOnce as _;
 
 #[derive(Clone, Default, serde::Deserialize)]
 pub struct CommandParameter {
@@ -109,6 +110,31 @@ fn command_visible(unavailable: bool, show_unregistered: bool, only_unregistered
     }
 }
 
+/// Usage line built from a command's extracted parameters, for
+/// imports that carry no usage text. Optional arguments are
+/// bracketed; unknown names and types stay marked unknown.
+fn synthesised_usage(command: &Command) -> String {
+    let mut usage = command.name.clone();
+    for parameter in &command.parameters {
+        let name = if parameter.name.trim().is_empty() {
+            "Unknown Argument"
+        } else {
+            parameter.name.trim()
+        };
+        let kind = if parameter.kind.trim().is_empty() {
+            "Unknown Type"
+        } else {
+            parameter.kind.trim()
+        };
+        if parameter.optional {
+            usage.push_str(&format!(" [{name}: {kind}]"));
+        } else {
+            usage.push_str(&format!(" <{name}: {kind}>"));
+        }
+    }
+    usage
+}
+
 pub fn parse_commands(bytes: &[u8]) -> Result<(Vec<Command>, usize), String> {
     let mut file: CommandFile = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
     crate::reference_cache::check_schema_version("commands.json", file.schema_version, 1)?;
@@ -134,7 +160,7 @@ impl Dashboard {
     fn load_commands(&mut self, root: &Path) {
         let path = root.join("commands.json");
         // Keyed by path, modification time and length, not path
-        // alone: a Command Rules reimport replaces commands.json at the
+        // alone: a Commands reimport replaces commands.json at the
         // same path, and the previous catalogue (without allowed
         // values, say) must not keep showing until a restart.
         let stamp = std::fs::metadata(&path)
@@ -292,10 +318,26 @@ impl Dashboard {
                             ui.label(description);
                         }
                         card(ui, |ui| {
-                            ui.label(RichText::new(&command.usage).color(ACCENT()));
-                            if ui.button("Copy").clicked() {
-                                ui.ctx().copy_text(command.usage.clone());
-                            }
+                            // Usage is built from the extracted
+                            // parameters, not read from the game.
+                            let usage = if command.usage.trim().is_empty() {
+                                synthesised_usage(&command)
+                            } else {
+                                command.usage.clone()
+                            };
+                            ui.label(RichText::new(&usage).color(ACCENT()));
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .button("Copy")
+                                    .hover_text_once("Copy this command usage")
+                                    .clicked()
+                                {
+                                    ui.ctx().copy_text(usage.clone());
+                                }
+                                badge(ui, "Synthesised Usage", GOLD()).hover_text_once(
+                                    "Built from the extracted parameters, not read from the game",
+                                );
+                            });
                             if let Some(reason) = &command.unavailable {
                                 badge(
                                     ui,
@@ -320,8 +362,18 @@ impl Dashboard {
                             .show(ui, |ui| {
                                 for (index, parameter) in command.parameters.iter().enumerate() {
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.label(&parameter.name);
-                                        badge(ui, &parameter.kind, ACCENT());
+                                        if parameter.name.trim().is_empty() {
+                                            badge(ui, "Unknown Argument", GOLD());
+                                        } else {
+                                            ui.label(&parameter.name);
+                                        }
+                                        if parameter.kind.trim().is_empty()
+                                            || parameter.kind.eq_ignore_ascii_case("unknown")
+                                        {
+                                            badge(ui, "Unknown Type", GOLD());
+                                        } else {
+                                            badge(ui, &parameter.kind, ACCENT());
+                                        }
                                         if parameter.optional {
                                             badge(ui, "Optional", GOLD());
                                         }
@@ -362,6 +414,7 @@ impl Dashboard {
                                             for value in &shown {
                                                 if ui
                                                     .selectable_label(false, value.as_str())
+                                                    .hover_text_once("Copy this value")
                                                     .clicked()
                                                 {
                                                     ui.ctx().copy_text((*value).clone());
@@ -455,7 +508,7 @@ mod tests {
         let mut dashboard = Dashboard::default();
         dashboard.load_commands(&root);
         assert!(dashboard.commands[0].parameters[0].values.is_empty());
-        // A Command Rules reimport replaces commands.json at the same
+        // A Commands reimport replaces commands.json at the same
         // path, now with the TechType value domain.
         let new = br#"{"schema_version":1,"value_domains":{"TechType":["Titanium","Copper"]},"commands":[{"name":"give","usage":"give <TechType: TechType>","parameters":[{"name":"TechType","type":"TechType","optional":false,"domain":"TechType"}],"sources":[]}],"failures":[]}"#;
         std::fs::write(root.join("commands.json"), new).unwrap();

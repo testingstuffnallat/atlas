@@ -222,10 +222,10 @@ class EventsTests(unittest.TestCase):
                 events["RadioPrevious"]["routes"][0]["required"], ["RadioStart"]
             )
             self.assertEqual(
-                events["RadioPrevious"]["routes"][0]["guard"], "Alien weapon is active"
+                events["RadioPrevious"]["routes"][0]["guard"], "Precursor Weapon Active"
             )
             self.assertEqual(
-                events["RadioCancel"]["routes"][0]["guard"], "Alien weapon is disabled"
+                events["RadioCancel"]["routes"][0]["guard"], "Precursor Weapon Disabled"
             )
             self.assertEqual(
                 events["RadioFinal"]["routes"][0]["required"], ["OnPlayRadioPrevious"]
@@ -248,7 +248,7 @@ class EventsTests(unittest.TestCase):
             # entries are unaffected.
             self.assertTrue(events["Test_Radio1"]["placeholder"])
             self.assertNotIn("(Placeholder)", events["Test_Radio1"]["title"])
-            self.assertEqual(events["Test_Radio1"]["message"], "No message text.")
+            self.assertEqual(events["Test_Radio1"]["message"], "")
             self.assertIn(
                 "PrecursorTeleporterActivationTerminal field onUseGoal",
                 events["Test_Radio1"]["conditions"][0],

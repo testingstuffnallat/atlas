@@ -23,9 +23,6 @@ pub(super) struct SiteResult {
     /// Expected resource objects within the base and fully upgraded
     /// scanner radii. None when scanner rules were not imported.
     scanner_counts: Option<[f64; 2]>,
-    /// No entrance records exist in the companion model, so this
-    /// stays unknown rather than being guessed from terrain.
-    nearest_entrance: Option<f32>,
     /// Expected material units weighted by distance decay, so a
     /// deposit beside the site counts for more than one at the
     /// edge of the search radius.
@@ -94,7 +91,7 @@ impl SiteCategory {
             Self::Eggs => "Eggs",
             Self::TimeCapsules => "Time Capsules",
             Self::Fragments => "Fragments",
-            Self::Databoxes => "Databoxes",
+            Self::Databoxes => "Data Boxes",
             Self::Wrecks => "Wrecks",
             Self::Lifepods => "Lifepods",
             Self::Flora => "Flora",
@@ -508,7 +505,6 @@ fn compare(
             predator_expected,
             predators,
             scanner_counts,
-            nearest_entrance: None,
             decayed_materials,
             travel,
             expected,
@@ -728,7 +724,7 @@ impl Dashboard {
                 Entity {
                     tech: e.tech.clone(),
                     name: if deposit {
-                        format!("Large deposit – {}", e.name)
+                        format!("Large Deposit – {}", e.name)
                     } else {
                         e.name.clone()
                     },
@@ -828,7 +824,7 @@ impl Dashboard {
                             site_biome(&layers, site.position[1]).map(str::to_owned)
                         })
                     })
-                    .unwrap_or_else(|| "Unknown biome".into());
+                    .unwrap_or_else(|| "Unknown Biome".into());
                 let depth = (-site.position[1]).max(0.);
                 let temperature = rules
                     .base_temperature(&biome)
@@ -1012,7 +1008,7 @@ impl Dashboard {
             crate::ui_polish::button_group(ui, |ui| {
                 let pick = ui.add_enabled(
                     self.sites.len() < 4,
-                    egui::Button::new("Choose site on map"),
+                    egui::Button::new("Choose Site on Map"),
                 );
                 if self.sites.len() >= 4 {
                     pick.disabled_hover_text_once(
@@ -1059,7 +1055,7 @@ impl Dashboard {
                 .changed();
             });
             let mut remove = None;
-            crate::ui_polish::collapsing_header(ui, "Site coordinates")
+            crate::ui_polish::collapsing_header(ui, "Site Coordinates")
                 .default_open(true)
                 .show(ui, |ui| {
                     for (i, site) in self.sites.iter_mut().enumerate() {
@@ -1130,7 +1126,7 @@ impl Dashboard {
                 if ui.checkbox(&mut self.wanted_only, "Wanted Only").changed() {
                     self.save_sites();
                 }
-                if ui.button("Add Materials...").clicked() {
+                if ui.button("Add Materials…").clicked() {
                     self.add_materials_open = true;
                     self.add_materials_open_count += 1;
                     self.add_materials_search.clear();
@@ -1177,7 +1173,7 @@ impl Dashboard {
         let Some(comparison) = self.comparison.take() else {
             if self.sites.is_empty() {
                 card(ui, |ui| {
-                    ui.strong("Compare up to four locations");
+                    ui.strong("Compare Up to Four Locations");
                 });
             }
             return;
@@ -1214,12 +1210,12 @@ impl Dashboard {
                         );
                         value_row(
                             ui,
-                            "Water estimate",
+                            "Water Temperature",
                             &amount(result.temperature.map(|v| v as f64), "°C"),
                         );
                         value_row(
                             ui,
-                            "Solar depth factor",
+                            "Solar Depth Factor",
                             &result
                                 .solar
                                 .map(|v| format!("{:.0}%", v * 100.))
@@ -1227,7 +1223,7 @@ impl Dashboard {
                         );
                         value_row(
                             ui,
-                            "Nearest Vent, Geyser",
+                            "Nearest Vent or Geyser",
                             &amount(result.nearest_heat.map(|v| v as f64), " m"),
                         );
                         value_row(
@@ -1238,16 +1234,16 @@ impl Dashboard {
                         if result.travel.is_some() {
                             value_row(
                                 ui,
-                                "From player (straight line)",
+                                "Distance From Player",
                                 &amount(result.travel.map(|v| v as f64), " m"),
                             );
                         }
                         badge(
                             ui,
                             match result.radiation {
-                                Some(true) => "Inside saved radiation area",
-                                Some(false) => "Outside saved radiation area",
-                                None => "Radiation: no save reading",
+                                Some(true) => "Inside Saved Radiation Area",
+                                Some(false) => "Outside Saved Radiation Area",
+                                None => "Radiation: No Save Reading",
                             },
                             if result.radiation == Some(true) {
                                 RED()
@@ -1325,13 +1321,17 @@ impl Dashboard {
                         &section_filter,
                         |ui| {
                             for part in &score.parts {
-                                value_row(
+                                value_row_hover(
                                     ui,
                                     part.label,
                                     &match part.value {
                                         Some(value) => format!("{value:.0}"),
                                         None => "Unknown".into(),
                                     },
+                                    &format!(
+                                        "Weight {:.0} of 100 in the Site Score. Unknown parts are left out and the remaining weights are rescaled.",
+                                        part.weight
+                                    ),
                                 );
                             }
                         },
@@ -1358,7 +1358,7 @@ impl Dashboard {
                                     );
                                 }
                                 _ => {
-                                    value_row(ui, "Scanner", "No Imported Rules");
+                                    value_row(ui, "Scanner", "Not Imported");
                                 }
                             }
                             value_row(
@@ -1367,7 +1367,7 @@ impl Dashboard {
                                 &result
                                     .nearest_predator
                                     .map(|d| format!("{d:.0} m"))
-                                    .unwrap_or_else(|| "None in imported placements".into()),
+                                    .unwrap_or_else(|| "None in Imported Placements".into()),
                             );
                             for (tech, name, count, nearest) in result.predators.iter().take(5) {
                                 ui.horizontal(|ui| {
@@ -1378,14 +1378,6 @@ impl Dashboard {
                                     }
                                 });
                             }
-                            value_row(
-                                ui,
-                                "Nearest Entrance",
-                                &match result.nearest_entrance {
-                                    Some(d) => format!("{d:.0} m"),
-                                    None => "Unknown".into(),
-                                },
-                            );
                         },
                     );
                     let raw_total: f64 = result.materials.iter().map(|(_, _, count)| count).sum();
@@ -1591,7 +1583,7 @@ const SITE_SECTIONS: [&str; 20] = [
     "Eggs",
     "Time Capsules",
     "Fragments",
-    "Databoxes",
+    "Data Boxes",
     "Wrecks",
     "Lifepods",
     "Flora",
@@ -1711,6 +1703,14 @@ fn value_row(ui: &mut egui::Ui, label: &str, value: &str) {
         ui.label(label);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             badge(ui, value, ACCENT());
+        });
+    });
+}
+fn value_row_hover(ui: &mut egui::Ui, label: &str, value: &str, hover: &str) {
+    ui.horizontal(|ui| {
+        ui.label(label).hover_text_once(hover);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            badge(ui, value, ACCENT()).hover_text_once(hover);
         });
     });
 }
@@ -1929,7 +1929,7 @@ impl Dashboard {
             |ui| {
                 if category.label == "Passive Fauna" && result.unknown_fauna > 0. {
                     ui.horizontal(|ui| {
-                        badge(ui, "Unknown behaviour", GOLD());
+                        badge(ui, "Unknown Behaviour", GOLD());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             badge(ui, &format_expected(result.unknown_fauna), GOLD());
                         });
@@ -1983,7 +1983,8 @@ fn radar(ui: &mut egui::Ui, counts: &[f64], maxima: &[f64], names: &[&str]) {
 /// Material name for a deposit row: strips the redundant
 /// "Large deposit – " prefix the Deposits card title replaces.
 fn deposit_display_name(name: &str) -> &str {
-    name.strip_prefix("Large deposit – ")
+    name.strip_prefix("Large Deposit – ")
+        .or_else(|| name.strip_prefix("Large deposit – "))
         .or_else(|| name.strip_prefix("Large deposit - "))
         .unwrap_or(name)
 }
@@ -2170,7 +2171,7 @@ mod tests {
             .map(|e| Entity {
                 tech: e.tech.clone(),
                 name: if e.tech.starts_with("Drillable") {
-                    format!("Large deposit – {}", e.name)
+                    format!("Large Deposit – {}", e.name)
                 } else {
                     e.name.clone()
                 },
@@ -2420,7 +2421,6 @@ mod tests {
         assert_eq!(row.predators[0].1, "Biter");
         assert_eq!(row.decayed_materials[0].0, "Titanium");
         assert_eq!(row.decayed_materials[0].2, 1.);
-        assert_eq!(row.nearest_entrance, None);
     }
     #[test]
     fn unknown_score_parts_are_excluded_not_zeroed() {

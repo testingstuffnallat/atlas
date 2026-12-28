@@ -1,6 +1,9 @@
 //! Shared single-line job layout: left-hand progress and right-hand actions.
 //! Width allocation shares `ui_polish` bar-row constants so this row
-//! and `bar_row` cannot drift apart.
+//! and `bar_row` cannot drift apart. The bar height is the pinned
+//! import/job height (`BAR_HEIGHT`, 14), not the text-derived
+//! standard height other bars use: this row must stay one compact
+//! footer line.
 use crate::ui_polish::HoverTextOnce as _;
 use crate::ui_polish::{
     BAR_HEIGHT, STATUS_BAR_FRACTION, STATUS_BAR_MIN_WIDTH, STATUS_BAR_WIDTH, TEXT_PAD,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prefab data — single-purpose Atlas import script."""
+"""Object Properties — single-purpose Atlas import script."""
 
 from lib.script_main import main, run_script
 

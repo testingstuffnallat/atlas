@@ -105,7 +105,7 @@ pub enum Action {
     Blueprint(String),
     /// Open a PDA entry in Encyclopedia (Completion row link).
     Entry(String),
-    /// Open an event in Progression (Completion row link).
+    /// Open an event in Events (Completion row link).
     Event(String),
 }
 pub struct ShareInput {
@@ -128,6 +128,10 @@ type FloorplanStamp = (
 
 pub struct Dashboard {
     pub view: View,
+    /// Settings → Unfinished → Progression, synced by the app.
+    /// Off by default: the Progression tool is hidden, while its
+    /// event data keeps importing with Events as usual.
+    pub progression_enabled: bool,
     pub farm: Farm,
     pub sites: Vec<Site>,
     cache: Cache,
@@ -233,6 +237,7 @@ impl Default for Dashboard {
     fn default() -> Self {
         Self {
             view: View::Food,
+            progression_enabled: false,
             farm: Farm {
                 people: 1,
                 hours: 1.,
@@ -377,8 +382,14 @@ impl Dashboard {
     /// Open an event in Progression (blueprint cross-link). The id
     /// is normalised and validated against the imported events when
     /// Progression next renders, since they may not be loaded yet.
+    /// While Progression is gated off this never opens the hidden
+    /// tool; callers route to Events instead.
     pub fn select_event(&mut self, id: String) {
-        self.view = View::Timeline;
+        self.view = if self.progression_enabled {
+            View::Timeline
+        } else {
+            View::Completion
+        };
         self.selected = id;
         self.search.clear();
         self.event_filter.clear();
@@ -472,6 +483,7 @@ impl Dashboard {
                             .show(ui, |ui| {
                                 for &view in views.iter().filter(|view| {
                                     view.available(crate::game_profile::capabilities())
+                                        && (**view != View::Timeline || self.progression_enabled)
                                 }) {
                                     if crate::ui_polish::selectable_row(
                                         ui,
@@ -517,6 +529,12 @@ impl Dashboard {
         share: Option<ShareInput>,
         show_only_unused_enabled: bool,
     ) -> Option<Action> {
+        if self.view == View::Timeline && !self.progression_enabled {
+            // Progression was turned off (or never enabled) while
+            // it was the open tool: land on its Discover sibling
+            // instead of rendering a hidden tool.
+            self.view = View::Completion;
+        }
         let data = self.cache.get(root, ctx);
         let rules_reference = crate::planning::load_state(root, ctx);
         let rules = rules_reference.data;
@@ -544,9 +562,12 @@ impl Dashboard {
                 });
             }
             if let Some(error) = &rules_reference.error {
-                crate::ui_polish::collapsing_header(ui, "Rules Refresh Failed").show(ui, |ui| {
-                    ui.label(error);
-                });
+                crate::ui_polish::collapsing_header(ui, "Planning Data Refresh Failed").show(
+                    ui,
+                    |ui| {
+                        ui.label(error);
+                    },
+                );
             }
             if !self.cache.ready || !rules_reference.ready {
                 crate::ui_polish::loading_row(ui, "Loading tools data…");
@@ -608,7 +629,7 @@ impl Dashboard {
         if !data.renewable_available {
             Self::import_hint(
                 ui,
-                "Import Resource Renewal Rules from your game.",
+                "Import Resource Renewal from your game.",
                 "renewable-rules",
                 action,
             );
@@ -1209,7 +1230,10 @@ impl Dashboard {
                 "completion" => View::Completion,
                 "sites" => View::Sites,
                 "commands" => View::Commands,
-                "timeline" => View::Timeline,
+                "timeline" if self.progression_enabled => View::Timeline,
+                "timeline" => {
+                    return Err("Progression is disabled in Settings → Unfinished".into());
+                }
                 "resources" => View::Resources,
                 "save-bases" => View::SaveBases,
                 "sharing" => View::Sharing,

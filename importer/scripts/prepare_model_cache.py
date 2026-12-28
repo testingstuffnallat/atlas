@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Model cache — single-purpose Atlas import script."""
+"""Model Data — single-purpose Atlas import script."""
 
 from lib.script_main import main, run_script
 

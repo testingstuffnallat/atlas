@@ -111,7 +111,7 @@ class BelowZeroReferenceTests(unittest.TestCase):
             # Listener-only placeholder stays hidden.
             self.assertTrue(records["Test_Radio1"]["placeholder"])
             self.assertNotIn("(Placeholder)", records["Test_Radio1"]["title"])
-            self.assertEqual(records["Test_Radio1"]["message"], "No message text.")
+            self.assertEqual(records["Test_Radio1"]["message"], "")
             self.assertIn(
                 "PrecursorTeleporterActivationTerminal field onUseGoal",
                 records["Test_Radio1"]["conditions"][0],

@@ -321,7 +321,7 @@ impl BlueprintSource {
             Self::FragmentScan => "Scan Fragments",
             Self::ObjectScan => "Scan Object",
             Self::DataBox => "Data Box",
-            Self::Hand => "Pick Up Item",
+            Self::Hand => "Analyse Item",
             Self::Event => "Story Event",
             Self::Compound => "Combined Unlock",
             Self::Other => "Other",
@@ -601,7 +601,7 @@ impl Data {
                 "availability" => groups
                     .entry(
                         if known(tech) {
-                            "Available"
+                            "Unlocked"
                         } else {
                             "Not Unlocked"
                         }
@@ -1108,6 +1108,17 @@ fn planner_label(data: &Data, tech: &str, fallback: &str) -> String {
         fallback.into()
     }
 }
+/// Generator display name resolved from imported names, with the
+/// plain English name only when the import has no name for it.
+fn generator_label(data: &Data, kind: &str) -> String {
+    match kind {
+        "bioreactor" => planner_label(data, "BaseBioReactor", "Bioreactor"),
+        "nuclear" => planner_label(data, "BaseNuclearReactor", "Nuclear Reactor"),
+        "thermal" => planner_label(data, "ThermalPlant", "Thermal Plant"),
+        "solar" => planner_label(data, "SolarPanel", "Solar Panel"),
+        _ => kind.into(),
+    }
+}
 
 #[derive(Default)]
 pub struct Tools {
@@ -1186,6 +1197,20 @@ pub enum ToolPage {
 pub struct ToolOptions {
     pub blueprint_fragments: bool,
     pub show_only_unused_enabled: bool,
+    /// Settings → Unfinished → Progression. Event routes open
+    /// Progression while it is on and Events while it is off,
+    /// and the button label says which.
+    pub progression_enabled: bool,
+}
+
+/// Button label for a blueprint event route, matching where
+/// the app actually routes it.
+fn event_open_label(progression_enabled: bool) -> &'static str {
+    if progression_enabled {
+        "Open in Progression"
+    } else {
+        "Open Events"
+    }
 }
 /// A compact left-to-right route diagram, with geometric arrows that work with every font.
 fn tool_route(ui: &mut egui::Ui, nodes: &[(String, String)], color: Color32) {
@@ -1615,10 +1640,10 @@ impl Tools {
             // offers its own import instead of closing both pages.
             let missing = match page {
                 ToolPage::Blueprints if !data.blueprint_available => {
-                    Some(("Blueprint Rules not imported.", "blueprint-rules"))
+                    Some(("Blueprints not imported.", "blueprint-rules"))
                 }
                 ToolPage::Fuel if !data.fuel_power_available => {
-                    Some(("Fuel and Power Rules not imported.", "fuel-power-rules"))
+                    Some(("Fuel and Power not imported.", "fuel-power-rules"))
                 }
                 _ => None,
             };
@@ -1729,7 +1754,7 @@ impl Tools {
         ui.horizontal_wrapped(|ui| {
             crate::ui_polish::metric_card(ui, "Blueprints", &universe.len().to_string(), ACCENT());
             // Available is not done: accent, not green.
-            crate::ui_polish::metric_card(ui, "Available", &unlocked.to_string(), ACCENT());
+            crate::ui_polish::metric_card(ui, "Unlocked", &unlocked.to_string(), ACCENT());
             if save.is_none() {
                 ui.weak("Load a save for your unlock progress");
             }
@@ -1738,7 +1763,7 @@ impl Tools {
         let labels: Vec<String> = all.iter().map(|tech| data.blueprint_label(tech)).collect();
         let auto_fit = crate::ui_polish::COLLAPSING_INDENT
             + crate::ui_polish::longest_text_width(ui, labels.iter().map(String::as_str))
-            + crate::ui_polish::text_width(ui, "Available")
+            + crate::ui_polish::text_width(ui, "Unlocked")
             + ui.spacing().item_spacing.x
             + crate::ui_polish::value_box_width(ui, "Unused")
             + ui.spacing().item_spacing.x
@@ -1761,7 +1786,7 @@ impl Tools {
                             ui.selectable_value(&mut self.group, key.into(), label);
                         }
                     });
-                    ui.checkbox(&mut self.available_first, "Available First");
+                    ui.checkbox(&mut self.available_first, "Unlocked First");
                     if ui.checkbox(&mut self.show_unused, "Show Unused").changed()
                         && !self.show_unused
                     {
@@ -1805,7 +1830,7 @@ impl Tools {
                             )
                         })
                         .count();
-                    ui.weak(format!("{} of {} blueprints", filtered.len(), universe_len));
+                    ui.weak(format!("{} of {} Blueprints", filtered.len(), universe_len));
                     if filtered.is_empty() {
                         ui.weak(if self.show_only_unused {
                             "No unused blueprints match."
@@ -1865,7 +1890,7 @@ impl Tools {
                                             ui.available_width(),
                                             &[],
                                             0.,
-                                            known.then_some(("Available", ACCENT())),
+                                            known.then_some(("Unlocked", ACCENT())),
                                             Some("Unused"),
                                         )
                                         .clicked()
@@ -1879,7 +1904,7 @@ impl Tools {
                                             &[],
                                             0.,
                                             if known {
-                                                Some(("Available", ACCENT()))
+                                                Some(("Unlocked", ACCENT()))
                                             } else {
                                                 None
                                             },
@@ -1929,11 +1954,7 @@ impl Tools {
                     }
                     ui.colored_label(
                         if known { ACCENT() } else { GOLD() },
-                        if known {
-                            "Available to Craft"
-                        } else {
-                            "Unlock Plan"
-                        },
+                        if known { "Unlocked" } else { "Unlock Plan" },
                     );
                     if data.categories.contains_key(&self.selected)
                         && ui
@@ -1973,8 +1994,8 @@ impl Tools {
                                     ui,
                                     None,
                                     Some(done as f32 / required as f32),
-                                    &format!("{done} of {required} scans"),
-                                    crate::ui_polish::BAR_HEIGHT,
+                                    &format!("{done} of {required} Scans"),
+                                    crate::ui_polish::standard_bar_height(ui),
                                 );
                                 ui.add_space(crate::ui_polish::SPACE_SM);
                             } else {
@@ -2028,7 +2049,15 @@ impl Tools {
                         if options.blueprint_fragments {
                             self.fragment_list(ui, data, root, action);
                         }
-                        blueprint_ui(ui, data, save, &self.selected, &mut BTreeSet::new(), action);
+                        blueprint_ui(
+                            ui,
+                            data,
+                            save,
+                            &self.selected,
+                            &mut BTreeSet::new(),
+                            options,
+                            action,
+                        );
                     });
                 }
             }
@@ -2089,7 +2118,7 @@ impl Tools {
             ui.horizontal_wrapped(|ui| {
                 ui.label(data.display_name(&tech));
                 ui.weak(format!(
-                    "{} scans, {}",
+                    "{} Scans, {}",
                     count.unwrap_or(1),
                     scan_time_label(seconds)
                 ));
@@ -2205,14 +2234,14 @@ impl Tools {
         }
         crate::ui_polish::button_group(ui, |ui| {
             for (kind, label) in [
-                ("bioreactor", "Bioreactor"),
-                ("nuclear", "Nuclear Reactor"),
-                ("thermal", "Thermal Plant"),
-                ("solar", "Solar Panel"),
-                ("planner", "Load Planner"),
+                ("bioreactor", generator_label(data, "bioreactor")),
+                ("nuclear", generator_label(data, "nuclear")),
+                ("thermal", generator_label(data, "thermal")),
+                ("solar", generator_label(data, "solar")),
+                ("planner", "Load Planner".into()),
             ] {
                 if ui
-                    .selectable_value(&mut self.fuel_kind, kind.into(), label)
+                    .selectable_value(&mut self.fuel_kind, kind.into(), label.as_str())
                     .changed()
                 {
                     self.fuel.clear()
@@ -2323,7 +2352,7 @@ impl Tools {
                         }
                     });
                     if self.fuel_per_slot && !per_slot_possible {
-                        ui.weak("Per Item – Sizes Unknown");
+                        ui.weak("Per Item, Sizes Unknown");
                     }
                     crate::ui_polish::bounded_list_scroll(ui, "fuel-catalog", None, |ui| {
                         for entry in &items {
@@ -2413,19 +2442,19 @@ impl Tools {
                     ui.horizontal_wrapped(|ui| {
                         crate::ui_polish::metric_card(
                             ui,
-                            "Fuel needed",
+                            "Fuel Needed",
                             &crate::format::plural(items.round() as i128, "item", "items"),
                             ACCENT(),
                         );
                         crate::ui_polish::metric_card(
                             ui,
-                            "Energy required",
+                            "Energy Required",
                             &crate::format::power(required),
                             GOLD(),
                         );
                         crate::ui_polish::metric_card(
                             ui,
-                            "Energy remaining",
+                            "Energy Remaining",
                             &crate::format::power((supply - required).max(0.)),
                             GREEN(),
                         );
@@ -2452,11 +2481,11 @@ impl Tools {
                                 crate::format::duration_seconds(self.hours * 3600.),
                             ),
                             (
-                                "One item lasts",
+                                "One Item Lasts",
                                 if self.load > 0. {
                                     crate::format::duration_seconds(energy / self.load)
                                 } else {
-                                    "No demand".into()
+                                    "No Power Use".into()
                                 },
                             ),
                         ] {
@@ -2470,7 +2499,7 @@ impl Tools {
                         ui.add_space(crate::ui_polish::SPACE_MD);
                         ui.colored_label(
                             if self.load > max { RED() } else { GREEN() },
-                            format!("Generation capacity: {}", crate::format::power_rate(max)),
+                            format!("Generation Capacity: {}", crate::format::power_rate(max)),
                         );
                         crate::ui_polish::bar_row_fill(
                             ui,
@@ -2481,10 +2510,10 @@ impl Tools {
                                 1.
                             }),
                             &format!(
-                                "{:.0}% load",
+                                "{:.0}% Load",
                                 if max > 0. { self.load / max * 100. } else { 0. }
                             ),
-                            crate::ui_polish::BAR_HEIGHT,
+                            crate::ui_polish::standard_bar_height(ui),
                             Some(if self.load > max { RED() } else { GREEN() }),
                         );
                         if self.load > max {
@@ -2503,7 +2532,10 @@ impl Tools {
         let Some(reference) =
             crate::base_planner_energy::thermal_estimate(&data.generator_rules, 75.)
         else {
-            crate::ui_polish::empty_state(ui, "Thermal Plant – Failed Import");
+            crate::ui_polish::empty_state(
+                ui,
+                format!("{} – Failed Import", generator_label(data, "thermal")),
+            );
             return;
         };
         let mut count = self.thermal_temperatures.len();
@@ -2548,7 +2580,7 @@ impl Tools {
                             )
                             .expect("thermal rules checked above");
                             ui.label(format!(
-                                "{}, {:.0}% efficiency",
+                                "{}, {:.0}% Efficiency",
                                 crate::format::power_rate(estimate.estimate.rate_per_second),
                                 estimate.estimate.factor * 100.
                             ));
@@ -2692,7 +2724,7 @@ impl Tools {
             );
             crate::ui_polish::metric_card(
                 ui,
-                "Combined Factor",
+                "Output Factor",
                 &format!("{:.0}%", estimate.estimate.factor * 100.),
                 GOLD(),
             );
@@ -2732,7 +2764,7 @@ impl Tools {
                         (Some(capacity), true) => {
                             crate::format::duration_seconds(capacity / per_panel)
                         }
-                        (Some(_), false) => "No generation".into(),
+                        (Some(_), false) => "No Generation".into(),
                         _ => "Unknown".into(),
                     },
                 ),
@@ -2892,17 +2924,20 @@ impl Tools {
             _ => None,
         };
         let storage_parts = [
-            ("Solar Panel", scaled(solar_capacity, self.planner_solar)),
             (
-                "Thermal Plant",
+                generator_label(data, "solar"),
+                scaled(solar_capacity, self.planner_solar),
+            ),
+            (
+                generator_label(data, "thermal"),
                 scaled(thermal_capacity, self.planner_thermal),
             ),
             (
-                "Bioreactor",
+                generator_label(data, "bioreactor"),
                 scaled(bioreactor_capacity, self.planner_bioreactors),
             ),
             (
-                "Nuclear Reactor",
+                generator_label(data, "nuclear"),
                 scaled(nuclear_capacity, self.planner_nuclear),
             ),
         ];
@@ -3227,33 +3262,35 @@ impl Tools {
 
         let mut unknowns: Vec<String> = Vec::new();
         if day_seconds.is_none() {
-            unknowns.push("Day length – Import Tools".into());
+            unknowns.push("Day Length – Import Tools".into());
         }
         if average_daylight.is_none() {
-            unknowns.push("Sunrise/sunset – Import Tools".into());
+            unknowns.push("Sunrise and Sunset – Import Tools".into());
         }
         if solar_estimate.is_none() && self.planner_solar > 0 {
-            unknowns.push("Solar Panel – Import Base Planning".into());
+            unknowns.push(format!(
+                "{} – Import Base Planning",
+                generator_label(data, "solar")
+            ));
         }
         if thermal_estimate.is_none() && self.planner_thermal > 0 {
-            unknowns.push("Thermal Plant – Import Base Planning".into());
+            unknowns.push(format!(
+                "{} – Import Base Planning",
+                generator_label(data, "thermal")
+            ));
         }
         for (name, part) in &storage_parts {
             if part.is_none() {
-                unknowns.push(format!("{name} storage – not imported"));
+                unknowns.push(format!("{name} Storage – Not Imported"));
             }
         }
         if appliance_incomplete {
-            unknowns.push("Appliance load – incomplete".into());
+            unknowns.push("Appliance Load – Incomplete".into());
         }
         if fuels.is_none_or(|fuels| fuels.is_empty()) {
             unknowns.push(format!(
-                "{} fuel – Import Tools",
-                if fuel_kind == "nuclear" {
-                    "Nuclear Reactor"
-                } else {
-                    "Bioreactor"
-                }
+                "{} Fuel – Import Tools",
+                generator_label(data, fuel_kind)
             ));
         }
 
@@ -3346,9 +3383,9 @@ impl Tools {
                             -10.0..=estimate.max_depth,
                         )
                         .step_by(1.)
-                        .text("Solar Depth")
+                        .text("Solar Panel Depth")
                         .suffix(" m"),
-                        "Solar Depth",
+                        "Solar Panel Depth",
                         &format!("{:.0} m", estimate.max_depth),
                     );
                 }
@@ -3362,9 +3399,9 @@ impl Tools {
                     ui,
                     egui::Slider::new(&mut self.planner_thermal_temperature, 0.0..=100.0)
                         .step_by(1.)
-                        .text("Thermal Temperature")
+                        .text("Water Temperature")
                         .suffix(" °C"),
-                    "Thermal Temperature",
+                    "Water Temperature",
                     "100 °C",
                 );
                 planner_count_row(
@@ -3591,11 +3628,16 @@ impl Tools {
             crate::ui_polish::card(ui, |ui| {
                 crate::ui_polish::heading(ui, "Fuel Accounting");
                 crate::ui_polish::button_group(ui, |ui| {
-                    for (kind, label) in
-                        [("bioreactor", "Bioreactor"), ("nuclear", "Nuclear Reactor")]
-                    {
+                    for (kind, label) in [
+                        ("bioreactor", generator_label(data, "bioreactor")),
+                        ("nuclear", generator_label(data, "nuclear")),
+                    ] {
                         if ui
-                            .selectable_value(&mut self.planner_fuel_kind, kind.into(), label)
+                            .selectable_value(
+                                &mut self.planner_fuel_kind,
+                                kind.into(),
+                                label.as_str(),
+                            )
                             .changed()
                         {
                             self.planner_fuel.clear();
@@ -3606,7 +3648,10 @@ impl Tools {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Fuel Items Loaded");
                     ui.add(egui::DragValue::new(&mut self.planner_fuel_items).range(0..=100000));
-                    ui.checkbox(&mut self.planner_renewable, "Treat as Renewable");
+                    ui.checkbox(&mut self.planner_renewable, "Treat as Renewable")
+                        .hover_text_once(
+                            "Your setting for this calculation, not imported evidence",
+                        );
                 });
                 if fuel_reactors == 0 {
                     ui.colored_label(
@@ -3903,8 +3948,8 @@ impl Tools {
 /// not recover one. A missing duration is never shown as 0.0s.
 fn scan_time_label(seconds: Option<f64>) -> String {
     match seconds.filter(|seconds| seconds.is_finite() && *seconds > 0.) {
-        Some(seconds) => format!("{seconds:.1}s per scan"),
-        None => "scan time unknown".into(),
+        Some(seconds) => format!("{seconds:.1}s per Scan"),
+        None => "Scan Time Unknown".into(),
     }
 }
 /// An event route that only reveals the blueprint as locked in
@@ -3939,14 +3984,14 @@ fn blueprint_method_summary(
     let method = match route.kind.as_str() {
         "location" => format!(
             "Data Box: {}{}",
-            route.name.as_deref().unwrap_or("Data box"),
+            route.name.as_deref().unwrap_or("Data Box"),
             if location_count > 1 {
-                format!(", {location_count} locations")
+                format!(", {location_count} Locations")
             } else {
                 String::new()
             }
         ),
-        "analysis" => format!("Pick Up Item: {}", data.display_name(&route.tech)),
+        "analysis" => format!("Analyse Item: {}", data.display_name(&route.tech)),
         "event" if is_pda_listing(route) => format!(
             "Locked in PDA: {}",
             route.name.as_deref().unwrap_or("Unknown")
@@ -3982,6 +4027,7 @@ fn blueprint_ui(
     save: Option<&Value>,
     tech: &str,
     seen: &mut BTreeSet<String>,
+    options: ToolOptions,
     action: &mut Option<Action>,
 ) {
     if !seen.insert(tech.into()) {
@@ -4027,15 +4073,15 @@ fn blueprint_ui(
                 map
             });
         if unlock_routes.is_empty() {
-            crate::ui_polish::empty_state(
-                ui,
-                "No unlock route was present in the imported tables.",
-            );
+            crate::ui_polish::empty_state(ui, "No Unlock Route in Imported Data");
         } else {
             if unlock_routes.len() > 1 {
                 ui.strong("Unlock Routes");
             }
             let mut shown_locations: BTreeMap<String, usize> = BTreeMap::new();
+            // Identical routes recovered more than once list once;
+            // data-box locations above keep their location count.
+            let mut shown_routes: BTreeSet<String> = BTreeSet::new();
             for route in &unlock_routes {
                 if route.kind == "location" {
                     let key = route.name.clone().unwrap_or_default();
@@ -4044,16 +4090,54 @@ fn blueprint_ui(
                     if *count > 1 {
                         continue;
                     }
+                } else if !shown_routes.insert(format!(
+                    "{}\u{1}{}\u{1}{:?}\u{1}{}\u{1}{:?}\u{1}{:?}\u{1}{:?}",
+                    route.kind,
+                    route.tech,
+                    route.name,
+                    route.id,
+                    route.requires,
+                    route.source,
+                    route.mode,
+                )) {
+                    continue;
                 }
-                blueprint_route_card(ui, data, save, tech, route, &location_counts, seen, action);
+                blueprint_route_card(
+                    ui,
+                    data,
+                    save,
+                    tech,
+                    route,
+                    &location_counts,
+                    seen,
+                    options,
+                    action,
+                );
                 ui.add_space(crate::ui_polish::SPACE_XS);
             }
         }
         if !listings.is_empty() {
             ui.add_space(crate::ui_polish::SPACE_SM);
             ui.strong("Locked in PDA");
+            let mut shown_listings: BTreeSet<String> = BTreeSet::new();
             for route in &listings {
-                blueprint_route_card(ui, data, save, tech, route, &location_counts, seen, action);
+                if !shown_listings.insert(format!(
+                    "{}\u{1}{:?}\u{1}{}",
+                    route.kind, route.name, route.id
+                )) {
+                    continue;
+                }
+                blueprint_route_card(
+                    ui,
+                    data,
+                    save,
+                    tech,
+                    route,
+                    &location_counts,
+                    seen,
+                    options,
+                    action,
+                );
                 ui.add_space(crate::ui_polish::SPACE_XS);
             }
         }
@@ -4069,6 +4153,7 @@ fn blueprint_route_card(
     route: &BlueprintRoute,
     location_counts: &BTreeMap<String, usize>,
     seen: &mut BTreeSet<String>,
+    options: ToolOptions,
     action: &mut Option<Action>,
 ) {
     crate::ui_polish::card(ui, |ui| match route.kind.as_str() {
@@ -4087,7 +4172,7 @@ fn blueprint_route_card(
         }
         "analysis" => {
             let source = route.tech.as_str();
-            ui.label(format!("Acquire / analyse {}", data.display_name(source)));
+            ui.label(format!("Analyse Item: {}", data.display_name(source)));
             if ui.button("Find on Map").clicked() {
                 *action = Some(Action::Map(source.into()));
             }
@@ -4098,10 +4183,10 @@ fn blueprint_route_card(
                 .copied()
                 .unwrap_or(1);
             ui.label(format!(
-                "Find data box: {}{}",
-                route.name.as_deref().unwrap_or("Data box"),
+                "Find Data Box: {}{}",
+                route.name.as_deref().unwrap_or("Data Box"),
                 if locations > 1 {
-                    format!(", {locations} locations")
+                    format!(", {locations} Locations")
                 } else {
                     String::new()
                 }
@@ -4112,28 +4197,31 @@ fn blueprint_route_card(
         }
         "event" => {
             ui.label(format!(
-                "Event / radio: {}{}",
+                "Story Event: {}{}",
                 route.name.as_deref().unwrap_or("Unknown"),
                 match route.mode {
-                    Some(1) => ", unlocks blueprint",
+                    Some(1) => ", Unlocks Blueprint",
                     // Mode 0 sits under Locked in PDA, whose
                     // heading already says it does not unlock.
                     Some(0) => "",
-                    Some(_) => ", blueprint unlock",
+                    Some(_) => ", Unlocks Blueprint",
                     None => "",
                 }
             ));
             if let Some(s) = save {
                 ui.weak(crate::saves::event_status(s, route.id.as_str()));
             }
-            if ui.button("Open in Progression").clicked() {
+            if ui
+                .button(event_open_label(options.progression_enabled))
+                .clicked()
+            {
                 *action = Some(Action::Event(route.id.clone()));
             }
         }
         "compound" => {
-            ui.label("Unlock all prerequisites:");
+            ui.label("Unlock All Prerequisites:");
             for name in &route.requires {
-                blueprint_ui(ui, data, save, name, seen, action);
+                blueprint_ui(ui, data, save, name, seen, options, action);
             }
         }
         _ => {
@@ -4143,7 +4231,7 @@ fn blueprint_route_card(
                 .filter(|name| !name.is_empty())
                 .or_else(|| route.source.as_deref().filter(|source| !source.is_empty()))
                 .unwrap_or(route.kind.as_str());
-            ui.label(format!("Other route: {label}"));
+            ui.label(format!("Other Route: {label}"));
         }
     });
 }
@@ -4312,7 +4400,7 @@ impl MapTools {
     pub fn disable_temperature(&mut self) {
         self.temperature = false;
     }
-    /// Force scanner coverage off, used when the Scanner Rules
+    /// Force scanner coverage off, used when the Scanner
     /// import last failed so stale rules never draw.
     pub fn disable_scanner(&mut self) {
         self.enabled = false;
@@ -4322,7 +4410,7 @@ impl MapTools {
         let data = load(&crate::storage::data_dir(), ui.ctx());
         crate::ui_polish::collapsing_header(ui, "Scanner Room Coverage").show(ui, |ui| {
             if data.scan_rules(0, 0).is_none() {
-                ui.weak("Import Scanner Rules in Import Data.");
+                ui.weak("Import Scanner in Import Data.");
                 return;
             }
             ui.checkbox(&mut self.enabled, "Show Scanner Coverage");
@@ -4425,7 +4513,7 @@ impl MapTools {
             self.target_popup_open = target_popup.inner.is_some();
             let capacity = data.scanner.upgrade_slots.unwrap_or(0).min(100) as u32;
             if capacity == 0 {
-                ui.weak("Reimport Scanner Rules to read upgrade capacity.");
+                ui.weak("Reimport Scanner to read upgrade capacity.");
             }
             let mut remove = None;
             for (i, scanner) in self.scanners.iter_mut().enumerate() {
@@ -4484,7 +4572,7 @@ impl MapTools {
         if !data.temperature_available {
             self.temperature = false;
             crate::ui_polish::collapsing_header(ui, "Temperature").show(ui, |ui| {
-                ui.weak("Import Temperature Rules in Import Data.");
+                ui.weak("Import Temperature in Import Data.");
             });
             return;
         }
@@ -4820,7 +4908,7 @@ impl PowerSimulation {
             crate::base_planner_energy::Summary,
         )],
     ) {
-        crate::ui_polish::collapsing_header(ui, "Day/night power simulation").show(ui, |ui| {
+        crate::ui_polish::collapsing_header(ui, "Day and Night Power Simulation").show(ui, |ui| {
             let Some(seconds) = data.day["seconds"].as_f64().filter(|v| *v > 0.) else {
                 ui.weak("Import the Tools section in Import data.");
                 return;
@@ -4911,18 +4999,18 @@ impl PowerSimulation {
                     ui.colored_label(
                         RED(),
                         format!(
-                            "Insufficient power after {} of unpaused play, {} unmet",
+                            "Insufficient Power After {} of Unpaused Play, {} Unmet",
                             crate::format::duration_seconds(t),
                             crate::format::power(result.unmet)
                         ),
                     );
                 } else {
-                    ui.colored_label(GREEN(), "No power shortage in this forecast");
+                    ui.colored_label(GREEN(), "No Power Shortage in This Forecast");
                 }
                 if !dark.unknown.is_empty() || !light.unknown.is_empty() {
                     ui.colored_label(
                         GOLD(),
-                        "Incomplete: some components have missing power rules.",
+                        "Incomplete: Some Components Have Missing Power Rules.",
                     );
                 }
             }
@@ -5001,7 +5089,7 @@ mod tests {
         };
         assert_eq!(
             blueprint_method_summary(&data, Some(&save), false, &databox, 2).as_deref(),
-            Some("Data Box: Aurora, 2 locations \u{2013} Not Unlocked")
+            Some("Data Box: Aurora, 2 Locations \u{2013} Not Unlocked")
         );
         assert_eq!(
             blueprint_method_summary(&data, Some(&save), true, &databox, 1).as_deref(),
@@ -5024,7 +5112,7 @@ mod tests {
         };
         assert_eq!(
             blueprint_method_summary(&data, None, false, &other, 1).as_deref(),
-            Some("Pick Up Item: Thing \u{2013} Save Not Loaded")
+            Some("Analyse Item: Thing \u{2013} Save Not Loaded")
         );
     }
     #[test]
@@ -5417,9 +5505,9 @@ mod tests {
     }
     #[test]
     fn missing_scan_time_is_unknown_not_zero() {
-        assert_eq!(scan_time_label(None), "scan time unknown");
-        assert_eq!(scan_time_label(Some(0.)), "scan time unknown");
-        assert_eq!(scan_time_label(Some(3.04)), "3.0s per scan");
+        assert_eq!(scan_time_label(None), "Scan Time Unknown");
+        assert_eq!(scan_time_label(Some(0.)), "Scan Time Unknown");
+        assert_eq!(scan_time_label(Some(3.04)), "3.0s per Scan");
         assert!(is_pda_listing(&BlueprintRoute {
             kind: "event".into(),
             mode: Some(0),
@@ -5656,6 +5744,11 @@ mod tests {
         );
     }
     #[test]
+    fn event_route_label_matches_progression_gate() {
+        assert_eq!(event_open_label(true), "Open in Progression");
+        assert_eq!(event_open_label(false), "Open Events");
+    }
+    #[test]
     fn planner_panels_render_without_game_data() {
         let ctx = egui::Context::default();
         let mut tools = Tools::default();
@@ -5671,7 +5764,7 @@ mod tests {
                         ToolPage::Blueprints,
                         ToolOptions {
                             blueprint_fragments: true,
-                            show_only_unused_enabled: false,
+                            ..Default::default()
                         },
                     )
                     .is_none()
@@ -5708,7 +5801,7 @@ mod tests {
                 ToolPage::Blueprints,
                 ToolOptions {
                     blueprint_fragments: true,
-                    show_only_unused_enabled: false,
+                    ..Default::default()
                 },
             );
         });

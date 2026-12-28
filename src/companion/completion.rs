@@ -289,7 +289,7 @@ impl Dashboard {
             None,
             Some(done as f32 / total.max(1) as f32),
             &format!("{done} / {total}"),
-            crate::ui_polish::BAR_HEIGHT,
+            crate::ui_polish::standard_bar_height(ui),
             Some(ACCENT()),
         );
         ui.weak("100% may not be possible.");
@@ -460,7 +460,7 @@ impl Dashboard {
                                                 .hover_text_once(match nav {
                                                     Nav::Entry(_) => "Open in Encyclopedia",
                                                     Nav::Blueprint(_) => "Open in Blueprints",
-                                                    Nav::Event(_) => "Open in Progression",
+                                                    Nav::Event(_) => "Open in Events",
                                                 })
                                                 .clicked()
                                         {

@@ -1220,7 +1220,7 @@ pub(crate) fn generate(
         return Err("No Terrain Mesh".into());
     }
     if !root.join("biomes.bin").is_file() || !root.join("depth-surface.bin").is_file() {
-        return Err("No Terrain Grids".into());
+        return Err("No Terrain Grid".into());
     }
     let (meta, biomes, grid) = load_profile(root)?;
     static NEXT: AtomicUsize = AtomicUsize::new(0);

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PDA textures — single-purpose Atlas import script."""
+"""PDA Images — single-purpose Atlas import script."""
 
 from lib.script_main import main, run_script
 

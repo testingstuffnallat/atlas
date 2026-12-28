@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Planning context — single-purpose Atlas import script."""
+"""Planning Data — single-purpose Atlas import script."""
 
 from lib.script_main import main, run_script
 

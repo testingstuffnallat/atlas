@@ -9,7 +9,7 @@ from import_status import status
 import argparse, collections, json, re, math
 from pathlib import Path
 from dump_parse import dump_scalar
-from extract_encyclopedia import jsonc, entries_from_dump
+from extract_encyclopedia import jsonc
 from fauna_aggression import aggression_evidence, merge_evidence
 from evidence_utils import curve, evaluate, human, number, scalar
 from warper_info import warper_properties
@@ -116,7 +116,7 @@ def acquisition_routes(text, enum):
     for n in re.findall(r"SInt32 data = (\d+)", section("defaultTech")):
         add(
             enum.get(int(n)),
-            "Default blueprint",
+            "Default Blueprint",
             "Blueprint available at the start of the game.",
             "PDAData.defaultTech / KnownTech.Initialize",
         )
@@ -130,7 +130,7 @@ def acquisition_routes(text, enum):
             total = int(scan.get("totalFragments", 1))
             add(
                 target,
-                "Blueprint scanning",
+                "Blueprint Scanning",
                 f"Scan {trigger}; "
                 + (
                     f"{total} scans required."
@@ -160,7 +160,7 @@ def acquisition_routes(text, enum):
             for n in re.findall(r"SInt32 data = (\d+)", unlock[1]):
                 add(
                     enum.get(int(n)),
-                    "Item analysis",
+                    "Item Analysis",
                     "KnownTech analysis of "
                     + enum.get(int(trigger[1]), trigger[1])
                     + ".",
@@ -182,7 +182,7 @@ def acquisition_routes(text, enum):
                 continue
             add(
                 enum.get(int(target[1])),
-                "Combined blueprints",
+                "Combined Blueprints",
                 "Requires all: " + ", ".join(dependencies) + ".",
                 "PDAData.compoundTech / KnownTech",
             )
@@ -378,17 +378,10 @@ def build(
                     "source": "PDAData.scanner",
                 }
             )
-    # Default encyclopedia availability is explicitly serialized, independent of default blueprint ownership.
-    for record in entries_from_dump(pda_text) if want_acquisition else []:
-        key = resolve_entry(record["id"], "PDAData.encyclopedia")
-        if record.get("unlocked") and key:
-            entries[key]["acquisition"].append(
-                {
-                    "method": "Default",
-                    "description": "Available by default in the PDA encyclopedia.",
-                    "source": "PDAData.encyclopedia.unlocked",
-                }
-            )
+    # The serialized PDAData.encyclopedia unlocked flag is dead:
+    # it does not grant the entry by default (default blueprint
+    # ownership via defaultTech is a separate, live route below),
+    # so no Default acquisition is published from it.
     # AnalysisTech story goals fire when the trigger TechType is
     # first known (KnownTech.Analyze). An encyclopedia-type goal, or
     # a goal key naming an entry, is an acquisition route for that
@@ -423,7 +416,7 @@ def build(
                 if entry_key:
                     entries[entry_key]["acquisition"].append(
                         {
-                            "method": "Item analysis",
+                            "method": "Item Analysis",
                             "description": "KnownTech analysis of "
                             + enum.get(int(trigger[1]), trigger[1])
                             + " triggers story goal "
@@ -471,7 +464,7 @@ def build(
                 {
                     "id": key,
                     "title": names.get(tech, human(tech)),
-                    "category": ["Game Reference", category],
+                    "category": ["Object Reference", category],
                     "body": "",
                     "image": None,
                 }
@@ -496,7 +489,7 @@ def build(
             if stats:
                 entry["sections"].append(
                     {
-                        "title": tech + " – item statistics",
+                        "title": tech + " – Item Statistics",
                         "rows": [
                             {
                                 "label": k,
@@ -524,14 +517,14 @@ def build(
                     )
                 if rows:
                     entry["sections"].append(
-                        {"title": tech + " – crafting and equipment", "rows": rows}
+                        {"title": tech + " – Crafting and Equipment", "rows": rows}
                     )
             recipe = recipe_by_tech.get(tech)
             if recipe and recipe.get("ingredients"):
                 lookup = {r["id"]: r["name"] for r in recipe_list}
                 entry["sections"].append(
                     {
-                        "title": tech + " – crafting cost",
+                        "title": tech + " – Crafting Cost",
                         "rows": [
                             {
                                 "label": lookup.get(i["item"], i["item"]),
@@ -560,13 +553,23 @@ def build(
         localized_tech.setdefault(name, r["tech_type"])
     for name in ambiguous:
         localized_tech.pop(name, None)
+    def event_method(event):
+        # Event categories are display buckets; acquisition
+        # methods keep the shorter honest names.
+        return {
+            "Story Goals": "Story",
+            "Telepathy": "Contact",
+            "Calls": "Contact",
+            "World Events": "World Event",
+        }.get(event.get("category", "Story Goals"), event.get("category", "Story Goals"))
+
     for event in event_list["events"] if want_acquisition else []:
         description = event_acquisition_description(event)
         for unlock in event.get("blueprint_unlocks", []):
             tech, mode = unlock.get("tech"), unlock.get("mode")
             for key in tech_to_entries.get(tech, []):
                 entries[key]["acquisition"].append({
-                    "method": (event.get("category", "Story") + " blueprint") if mode == 1 else "PDA locked blueprint",
+                    "method": (event_method(event) + " Blueprint") if mode == 1 else "PDA Locked Blueprint",
                     "description": description + ("" if mode == 1 else " Reveals the blueprint as locked in the PDA; does not unlock it or add fragment progress."),
                     "source": event.get("source", "events.json"),
                 })
@@ -577,7 +580,7 @@ def build(
                 if tech:
                     for key in tech_to_entries.get(tech, []):
                         entries[key]["acquisition"].append({
-                            "method": event.get("category", "Story") + " blueprint",
+                            "method": event_method(event) + " Blueprint",
                             "description": description,
                             "source": event.get("source", "events.json"),
                         })
@@ -593,11 +596,11 @@ def build(
                 )
                 if key:
                     entries[key]["acquisition"].append({
-                        "method": "Authored PDA / terminal" if "PDA log" in effect else event.get("category", "Story"),
+                        "method": "Authored PDA / Terminal" if "PDA log" in effect else event_method(event),
                         "description": description,
                         "source": event.get("source", "events.json"),
                     })
-    # Authored placements recovered by the overlay extractor: databox
+    # Authored placements recovered by the overlay extractor: data box
     # blueprint sites and PDA pickups naming their story log key.
     databox_counts = collections.Counter()
     for site in site_list if want_acquisition else []:
@@ -608,15 +611,15 @@ def build(
             key = resolve_entry(props["Story log key"], "overlay-sites.json", pda_log=True)
             if key:
                 entries[key]["acquisition"].append({
-                    "method": "Authored PDA / terminal",
+                    "method": "Authored PDA / Terminal",
                     "description": "Pick up the authored PDA at " + str(site.get("name", "a recorded site")) + ".",
                     "source": "overlay-sites.json",
                 })
     for tech, count in databox_counts.items() if want_acquisition else []:
         for key in tech_to_entries.get(tech, []):
             entries[key]["acquisition"].append({
-                "method": "Databox",
-                "description": f"Open a databox ({count} recorded site{'s' if count != 1 else ''}); a databox only spawns while this blueprint is unknown.",
+                "method": "Data Box",
+                "description": f"Open a Data Box ({count} recorded site{'s' if count != 1 else ''}); a Data Box only spawns while this blueprint is unknown.",
                 "source": "overlay-sites.json / DataboxSpawner",
             })
     # Literal script grants are discovered by Cecil, with their declaring method and IL location.
@@ -629,7 +632,7 @@ def build(
         key = resolve_entry(grant["entry"], grant.get("source", "encyclopedia-code.json"))
         if key:
             entries[key]["acquisition"].append({
-                "method": "Game script",
+                "method": "Game Script",
                 "description": grant["method"],
                 "source": grant["source"],
             })
@@ -640,7 +643,7 @@ def build(
         if properties:
             entries[key]["sections"].append(
                 {
-                    "title": "Warper actor and spawner",
+                    "title": "Warper Actor and Spawner",
                     "rows": [
                         {
                             "label": k,
@@ -702,7 +705,7 @@ def build(
             "coverage": "Serialized defaults and discovered code rules are not a complete runtime simulation. Missing values or unlock routes are not guessed.",
             "acquisition_coverage": {
                 "complete": False,
-                "reason": "Authored PDA/terminal, databox, event, scanner, default, analysis, compound and literal script grants are joined, but placement, dynamic script grants and runtime conditions are not yet proven complete; no-route entries must stay visible.",
+                "reason": "Authored PDA/terminal, Data Box, event, scanner, default blueprint, analysis, compound and literal script grants are joined, but placement, dynamic script grants and runtime conditions are not yet proven complete; no-route entries must stay visible.",
                 "events": len(event_list["events"]),
                 "overlay_sites": len(site_list),
                 "overlay_site_kinds": dict(sorted(site_kinds.items())),

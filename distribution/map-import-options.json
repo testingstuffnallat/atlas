@@ -2,7 +2,7 @@
   {
     "id": "mini2-4m",
     "source": "mini2",
-    "label": "Mini2 Scanner – 4 m",
+    "label": "Scanner Terrain – 4 m",
     "detail_numerator": 4,
     "detail_denominator": 1,
     "cell_metres": 4.0,
@@ -11,7 +11,7 @@
   {
     "id": "mini2-2m",
     "source": "mini2",
-    "label": "Mini2 Scanner – 2 m",
+    "label": "Scanner Terrain – 2 m",
     "detail_numerator": 2,
     "detail_denominator": 1,
     "cell_metres": 2.0,
@@ -20,7 +20,7 @@
   {
     "id": "mini2-1m",
     "source": "mini2",
-    "label": "Mini2 Scanner – 1 m",
+    "label": "Scanner Terrain – 1 m",
     "detail_numerator": 1,
     "detail_denominator": 1,
     "cell_metres": 1.0,

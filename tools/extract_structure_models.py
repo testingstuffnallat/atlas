@@ -59,7 +59,7 @@ def facility(path):
         return None
     groups = [
         (["lostriverbase/"], "research", "Disease Research Facility"),
-        (["lavacastlebase/", "/lavabase/"], "thermal", "Alien Thermal Plant"),
+        (["lavacastlebase/", "/lavabase/"], "thermal", "Precursor Thermal Plant"),
         (["/gun/", "/tempgun_interiors/"], "gun", "Quarantine Enforcement Platform"),
         (["/prison/"], "prison", "Primary Containment Facility"),
         (["mountainscache/"], "mountains-cache", "Mountains Cache"),
@@ -67,7 +67,7 @@ def facility(path):
         (["cragfieldcache/"], "cragfield-cache", "Crag Field Cache"),
     ]
     if "lavacastle" in stem:
-        return "alien-thermal", "alien", "Alien Thermal Plant"
+        return "alien-thermal", "alien", "Precursor Thermal Plant"
     if stem == "precursor_gun":
         return "alien-gun", "alien", "Quarantine Enforcement Platform"
     if (

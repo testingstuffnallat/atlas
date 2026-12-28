@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Alien and Degasi Base Models — single-purpose Atlas import script."""
+"""Precursor and Degasi Base Models — single-purpose Atlas import script."""
 
 from lib.script_main import main, run_script
 

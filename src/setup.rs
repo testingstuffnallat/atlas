@@ -404,9 +404,7 @@ pub fn normalize_game_for(
                 && p.join("StreamingAssets/SNUnmanagedData/prefabs.db")
                     .is_file()
         })
-        .ok_or_else(|| {
-            "Select an installed Subnautica or Below Zero game folder or application.".to_owned()
-        })?;
+        .ok_or_else(|| "Select your Subnautica or Below Zero game installation.".to_owned())?;
     let worlds = root.join("StreamingAssets/SNUnmanagedData");
     let found = crate::game_profile::Game::ALL
         .into_iter()
@@ -419,7 +417,7 @@ pub fn normalize_game_for(
         .collect::<Vec<_>>();
     if found.len() != 1 || found[0] != expected {
         return Err(format!(
-            "Select your {} installation, or switch games with the switcher at the bottom-right of Atlas.",
+            "Select your {} game installation, or switch games with the switcher at the bottom-right of Atlas.",
             expected.label()
         ));
     }
@@ -427,7 +425,7 @@ pub fn normalize_game_for(
 }
 /// Basic Setup map resolution preset. Exact artifact sets are
 /// applied by `Setup::apply_basic_selection`; Unfinished data
-/// (including Alien Arch Links and Brine Pools) is never part of
+/// (including Precursor Arch Links and Brine Pools) is never part of
 /// a preset.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum BasicPreset {
@@ -439,7 +437,7 @@ enum BasicPreset {
 }
 
 /// Exact Basic Setup card descriptions. Low differs by game because
-/// Below Zero has no scanner mesh and its Low preset includes terrain
+/// Below Zero has no Scanner Terrain and its Low preset includes terrain
 /// textures; the other descriptions are shared.
 fn basic_map_description(preset: BasicPreset, below_zero: bool) -> &'static str {
     match preset {
@@ -497,7 +495,7 @@ pub struct Setup {
     confirm_delete: bool,
     regenerate_dependents: bool,
     statuses_refreshing: bool,
-    /// Settings → Unfinished → Enable Mesh Depth, synced by the app.
+    /// Settings → Unfinished → Mesh Depth, synced by the app.
     /// Import Mesh Depth controls are hidden while it is off, the
     /// same gate as the Map Options toggle.
     pub(crate) mesh_depth_feature: bool,
@@ -631,8 +629,8 @@ fn saved_selection(
                     .collect(),
                 meshes: pick("meshes").into_iter().filter(valid_mesh).collect(),
                 palette: saved["palette"].as_bool().unwrap_or(false),
-                // Mini2 mapping is disabled entirely; saved
-                // Mini2 mappings drop instead of reappearing.
+                // Scanner Terrain mapping is disabled entirely; saved
+                // Scanner Terrain mappings drop instead of reappearing.
                 mappings: pick("mappings")
                     .into_iter()
                     .filter(|id| {
@@ -1271,8 +1269,8 @@ impl Setup {
             || artifact_info.status == "Failed Import"
         {
             "Failed Import"
-        } else if section_info.status == "Stale" || artifact_info.status == "Stale" {
-            "Stale"
+        } else if section_info.status == "Out of Date" || artifact_info.status == "Out of Date" {
+            "Out of Date"
         } else if section_info.status == "Imported" && artifact_info.status == "Imported" {
             "Imported"
         } else if section_info.status == "Not Imported" && artifact_info.status == "Not Imported" {
@@ -1552,8 +1550,8 @@ impl Setup {
         });
     }
 
-    /// Collapsed Unfinished card: one row each for Alien Arch
-    /// Links, Brine Pools and the model sections, plus Mesh
+    /// Collapsed Unfinished card: one row each for Precursor
+    /// Arch Links, Brine Pools and the model sections, plus Mesh
     /// Depth while its feature is enabled. All default off.
     fn unfinished_group(
         &mut self,
@@ -1659,7 +1657,7 @@ impl Setup {
     /// Mesh Depth resolution and memory budget. The per-mesh
     /// opt-in lives in the modular selection controls and Import
     /// Data rows; this only sizes generation. Shown only while
-    /// Enable Mesh Depth is on.
+    /// Mesh Depth is on.
     fn mesh_depth_controls(&mut self, ui: &mut egui::Ui) {
         if !self.mesh_depth_feature || !self.mesh_depth_applies() {
             return;
@@ -2132,7 +2130,7 @@ impl Setup {
                     "reimport" => "Reimport",
                     "delete" => "Delete",
                     "generate" => "Generate",
-                    other => other,
+                    _ => "Import",
                 };
                 format!("{}, {action}", request.title())
             }
@@ -2161,7 +2159,12 @@ impl Setup {
                 .into_iter()
                 .find(|p| p.key == *key)
                 .map(|p| p.label.clone())
-                .unwrap_or_else(|| key.clone()),
+                .unwrap_or_else(|| match key.as_str() {
+                    "all" => "All Default Sections".to_owned(),
+                    "map" => "Map".to_owned(),
+                    "unfinished" => "Unfinished".to_owned(),
+                    _ => "Import Data".to_owned(),
+                }),
             _ => self.mode.title().into(),
         }
     }
@@ -2447,7 +2450,7 @@ impl Setup {
             );
             crate::ui_polish::bar_row(
                 ui,
-                Some("Current operation"),
+                Some("Current Operation"),
                 fraction,
                 &status,
                 crate::ui_polish::BAR_HEIGHT,
@@ -2636,7 +2639,7 @@ impl Setup {
                     self.reset_defaults();
                 }
                 let imported_folder = format!(
-                    "Imported data folder: {}",
+                    "Imported Data Folder: {}",
                     crate::storage::data_dir_for(self.profile).display()
                 );
                 if basic_setup {
@@ -2673,11 +2676,11 @@ impl Setup {
                     // field when narrow so the field keeps room.
                     let inline_label = ui.available_width() >= 760.0;
                     if !inline_label {
-                        ui.label(format!("{} installation", self.profile.label()));
+                        ui.label(format!("{} Game Installation", self.profile.label()));
                     }
                     ui.horizontal(|ui| {
                         if inline_label {
-                            ui.label(format!("{} installation", self.profile.label()));
+                            ui.label(format!("{} Game Installation", self.profile.label()));
                         }
                         let reserved = crate::ui_polish::button_width(ui, "Choose Folder…")
                             + ui.spacing().item_spacing.x;
@@ -2685,7 +2688,7 @@ impl Setup {
                             ui,
                             &mut self.game,
                             reserved,
-                            Some("Game installation folder or game application"),
+                            Some("Game Installation folder or game application"),
                         );
                         let browse =
                             ui.add_enabled(!self.picking, egui::Button::new("Choose Folder…"));
@@ -2868,14 +2871,14 @@ impl Setup {
                                         if self.terrain_full {
                                             "Full Terrain"
                                         } else {
-                                            "Mini2 Scanner"
+                                            "Scanner Terrain"
                                         },
                                         |ui| {
                                             if self.profile.capabilities().scanner_terrain {
                                                 ui.selectable_value(
                                                     &mut self.terrain_full,
                                                     false,
-                                                    "Mini2 Scanner",
+                                                    "Scanner Terrain",
                                                 );
                                             }
                                             ui.selectable_value(
@@ -2973,7 +2976,7 @@ impl Setup {
 
     /// Apply the Basic preset and data cards exactly: Map
     /// Objects and ordinary Map Overlays always, never
-    /// Unfinished (Alien Arch Links and Brine Pools included),
+    /// Unfinished (Precursor Arch Links and Brine Pools included),
     /// required tools auto-download.
     fn apply_basic_selection(&mut self) {
         let below_zero = self.below_zero();
@@ -3321,7 +3324,7 @@ impl Setup {
                     crate::ui_polish::badge(ui, "Reimport Required", crate::ui_polish::GOLD());
                 }
                 ui.add_enabled_ui(!running, |ui| {
-                    ui.strong("Game data location");
+                    ui.strong("Game Installation");
                     ui.horizontal(|ui| {
                         let reserved = crate::ui_polish::button_width(ui, "Browse")
                             + ui.spacing().item_spacing.x;
@@ -3330,7 +3333,7 @@ impl Setup {
                             &mut self.game,
                             reserved,
                             Some(&format!(
-                                "Select your {} game data folder",
+                                "Select your {} game installation",
                                 self.profile.label()
                             )),
                         );
@@ -3349,7 +3352,7 @@ impl Setup {
                             });
                         }
                     });
-                    ui.strong("Imported data location");
+                    ui.strong("Imported Data Folder");
                     ui.horizontal(|ui| {
                         let reserved = crate::ui_polish::button_width(ui, "Browse")
                             + ui.spacing().item_spacing.x;
@@ -3379,7 +3382,7 @@ impl Setup {
 
     fn basic_resolution_cards(&mut self, ui: &mut egui::Ui) {
         crate::ui_polish::card(ui, |ui| {
-            ui.strong("Choose Map Resolution");
+            ui.strong("Choose Map Detail");
             let below_zero = self.below_zero();
             let presets = [
                 (BasicPreset::Low, "Low", "4 m / pixel"),
@@ -3671,7 +3674,7 @@ impl Setup {
         );
         // Header status covers the Map card; time/size estimate
         // the current selection: selected Objects/Overlays
-        // sections plus Map Textures when selected. Terrain
+        // sections plus Texture Palette when selected. Terrain
         // artifacts are estimated in the Terrain header below,
         // never double-counted here.
         let map_artifacts: Vec<_> = if self.selection.palette {
@@ -3742,7 +3745,7 @@ impl Setup {
                 self.save_selection();
             }
             // Map Overlays: supported extras only, seeding the
-            // world when checked. Alien Arch Links and Brine
+            // world when checked. Precursor Arch Links and Brine
             // Pools are Unfinished, never overlays.
             let overlay_parts = crate::data_manager::parts_for_keys(
                 self.profile,
@@ -3791,7 +3794,7 @@ impl Setup {
                     self.save_selection();
                 }
             }
-            // Map Textures: the shared palette. Unchecking it
+            // Texture Palette: the shared palette. Unchecking it
             // unchecks every mapping; checking a mapping checks
             // it and the exact mesh.
             let textures_info = crate::map_imports::artifact_info(
@@ -3815,7 +3818,7 @@ impl Setup {
                             textures_changed = crate::ui_polish::checkbox_row_compact(
                                 ui,
                                 &mut textures,
-                                "Map Textures",
+                                "Texture Palette",
                             )
                             .changed();
                         },
@@ -4251,9 +4254,9 @@ mod tests {
         let basic_labels = render(&mut setup);
         for label in [
             "Advanced Setup",
-            "Game data location",
-            "Imported data location",
-            "Choose Map Resolution",
+            "Game Installation",
+            "Imported Data Folder",
+            "Choose Map Detail",
             "Low",
             "Standard",
             "High",
@@ -4364,7 +4367,7 @@ mod tests {
             "Map",
             "Map Objects",
             "Map Overlays",
-            "Map Textures",
+            "Texture Palette",
             "Source",
             "Terrain Grid",
             "Terrain Mesh",
@@ -4374,22 +4377,23 @@ mod tests {
             "Crafting",
             "Base Planning",
             "Tools",
-            "Blueprint Rules",
-            "Scanner Rules",
-            "Temperature Rules",
-            "Fuel and Power Rules",
-            "Command Rules",
-            "Food Rules",
-            "Garden Rules",
-            "Resource Renewal Rules",
+            "Blueprints",
+            "Scanner",
+            "Temperature",
+            "Fuel and Power",
+            "Commands",
+            "Food/Water",
+            "Garden",
+            "Resource Renewal",
             "Encyclopedia",
             "Entries",
             "Images",
             "Statistics",
             "Acquisition",
-            "Game Reference",
+            "Object Reference",
             "Events",
-            "Audio",
+            "Event Entries",
+            "Event Audio",
             "Unfinished",
         ] {
             assert!(labels.iter().any(|shown| shown == label), "{label}");
@@ -4402,7 +4406,7 @@ mod tests {
             "Item Icons",
             "Builder Catalogue",
             "Placement Rules",
-            "Alien Arch Links",
+            "Precursor Arch Links",
             "Brine Pools",
         ] {
             assert!(!labels.iter().any(|shown| shown == label), "{label} shown");
@@ -4755,14 +4759,14 @@ mod tests {
         assert!(labels.iter().any(|(s, _)| s == "Map"));
         assert!(labels.iter().any(|(s, _)| s == "Map Objects"));
         assert!(labels.iter().any(|(s, _)| s == "Map Overlays"));
-        assert!(labels.iter().any(|(s, _)| s == "Map Textures"));
+        assert!(labels.iter().any(|(s, _)| s == "Texture Palette"));
         assert!(labels.iter().any(|(s, _)| s == "Disabled"));
         assert!(labels.iter().any(|(s, _)| s == "Terrain Grid"));
         assert!(labels.iter().any(|(s, _)| s == "Terrain Mesh"));
         assert!(labels.iter().any(|(s, _)| s == "Texture Mapping"));
         // Detail labels repeat across sources and columns.
-        // "4 m" occurrences in reading order: Mini2 grid, Mini2
-        // mesh, Full grid, Full mesh, Full mapping (Mini2
+        // "4 m" occurrences in reading order: Scanner Terrain grid, Scanner Terrain
+        // mesh, Full grid, Full mesh, Full mapping (Scanner Terrain
         // mapping is Disabled, with no detail label).
         let click = |setup: &mut Setup, label: &str, occurrence: usize| {
             let output = render(setup, vec![]);
@@ -4805,7 +4809,7 @@ mod tests {
             );
         };
         assert!(!setup.selection.meshes.contains("full-4m"));
-        // Full Terrain 4 m mapping: requires Map Textures and
+        // Full Terrain 4 m mapping: requires Texture Palette and
         // the exact mesh, and seeds Map Objects and Overlays.
         click(&mut setup, "4 m", 4);
         assert!(setup.selection.meshes.contains("full-4m"));
@@ -5232,40 +5236,75 @@ pub fn local_python() -> Result<String, String> {
 fn step_label(name: &str) -> String {
     let label = match name {
         "mesh-depth" => "Mesh Depth",
-        "finalise" => "Finalising and publishing data",
-        "extract_world.py" => "World objects",
+        "finalise" => "Finalising and Publishing Data",
+        "extract_world.py" => "Objects and Biomes",
         "extract_cave_batches.py" => "Caves",
-        "prepare_overlay_sites.py" | "extract_overlay_sites.py" => "Overlay sites",
-        "prepare_ion_cubes.py" | "augment_ion_cubes.py" => "Ion cubes",
-        "prepare_placeholder_census.py" | "augment_placeholder_objects.py" => "Nested objects",
-        "augment_object_catalog.py" | "build_catalog.py" => "Object catalogue",
-        "prepare_object_capabilities.py" | "extract_object_capabilities.py" => {
-            "Object capabilities"
-        }
-        "extract_tech_info.py" => "Tech information",
-        "build_entity_identifiers.py" => "Entity identifiers",
-        "extract_full_terrain.py" => "Full-Resolution Terrain",
+        "prepare_overlay_sites.py" | "extract_overlay_sites.py" => "Map Sites",
+        "prepare_ion_cubes.py" | "augment_ion_cubes.py" => "Ion Cubes",
+        "prepare_placeholder_census.py" | "augment_placeholder_objects.py" => "Nested Objects",
+        "augment_object_catalog.py" | "build_catalog.py" => "Object Catalogue",
+        "prepare_object_capabilities.py" | "extract_object_capabilities.py" => "Object Properties",
+        "extract_tech_info.py" => "Technology Data",
+        "build_entity_identifiers.py" => "Object Names",
+        "extract_full_terrain.py" => "Full Terrain",
         "build_small_caves.py" => "Small Caves",
-        "extract_world_features.py" => "World features",
-        "extract_startmask.py" => "Lifepod area",
-        "extract_aurora_shape.py" | "extract_aurora_hazards.py" => "Aurora",
-        "extract_routes_placement.py" => "Routes and placement",
-        "extract_planning.py" => "Tools rules",
-        "extract_commands.py" => "Console commands",
-        "extract_fragment_models.py" => "Fragment models",
-        "extract_base_planner.py" => "Base Planning catalogue",
-        "extract_aurora_models.py" => "Aurora models",
-        "extract_structure_models.py" => "Structure models",
-        "extract_terrain_colours.py" => "Terrain colours",
-        "extract_encyclopedia.py" => "Encyclopedia entries",
-        "extract_recipes.py" => "Crafting recipes",
-        "extract_crafting_icons.py" => "Crafting icons",
-        "extract_events.py" => "Events and radio entries",
-        "extract_event_audio.py" => "Event and radio audio",
-        "extract_encyclopedia_prefabs.py" => "Encyclopedia statistics",
-        "extract_encyclopedia_details.py" => "Encyclopedia details",
-        "extract_field_guide.py" => "Field guide",
-        other => return other.trim_end_matches(".py").replace('_', " "),
+        "extract_world_features.py" => "World Features",
+        "extract_startmask.py" => "Lifepod Spawn Area",
+        "extract_aurora_shape.py" => "Aurora Shape",
+        "extract_aurora_hazards.py" => "Aurora Hazards",
+        "extract_routes_placement.py" => "Routes and Placement",
+        "extract_planning.py" => "Tools",
+        "extract_commands.py" => "Commands",
+        "extract_fragment_models.py" => "Fragment Models and Textures",
+        "extract_base_planner.py" => "Builder Catalogue",
+        "extract_aurora_models.py" => "Aurora Models and Textures",
+        "extract_structure_models.py" => "Structure Models",
+        "extract_terrain_colours.py" => "Texture Palette",
+        "extract_encyclopedia.py" => "Entries",
+        "extract_recipes.py" => "Recipes",
+        "extract_crafting_icons.py" => "Item Icons",
+        "extract_events.py" => "Event Entries",
+        "extract_event_audio.py" => "Event Audio",
+        "extract_encyclopedia_prefabs.py" => "Statistics",
+        "extract_encyclopedia_details.py" => "Encyclopedia Details",
+        "extract_field_guide.py" => "Food/Water, Garden and Resource Renewal",
+        other => {
+            // Unknown step names are plain-ified, never shown
+            // raw: no script filename, node id or section key.
+            let plain = other
+                .trim_end_matches(".py")
+                .split(['_', '-', ':'])
+                .filter(|word| {
+                    !word.is_empty()
+                        && !matches!(
+                            *word,
+                            "extract"
+                                | "prepare"
+                                | "build"
+                                | "sample"
+                                | "assemble"
+                                | "augment"
+                                | "decode"
+                                | "section"
+                                | "artifact"
+                                | "intermediate"
+                        )
+                })
+                .map(|word| {
+                    let mut chars = word.chars();
+                    match chars.next() {
+                        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                        None => String::new(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            return if plain.is_empty() {
+                "Import Data".to_owned()
+            } else {
+                plain
+            };
+        }
     };
     label.to_owned()
 }
@@ -5346,9 +5385,9 @@ mod progress_tests {
         };
         // Hierarchy: overall, then active steps, then current operation, then log.
         let overall = find("Overall Import").1;
-        let encyclopedia = find("Encyclopedia entries").1;
-        let recipes = find("Crafting recipes").1;
-        let operation = find("Current operation").1;
+        let encyclopedia = find("Entries").1;
+        let recipes = find("Recipes").1;
+        let operation = find("Current Operation").1;
         let log = find("Import Log").1;
         assert!(overall.y < encyclopedia.y && encyclopedia.y < recipes.y);
         assert!(recipes.y < operation.y && operation.y < log.y);
@@ -5412,7 +5451,7 @@ mod progress_tests {
         for name in [
             "Overall Import",
             "Preparing…",
-            "Current operation",
+            "Current Operation",
             "Working…",
         ] {
             assert!(
@@ -5437,7 +5476,7 @@ mod progress_tests {
         }
         // Preparing/Working sit inside their bars at the left:
         // Preparing at the panel edge, Working just right of the
-        // Current operation label.
+        // Current Operation label.
         let preparing = texts
             .iter()
             .find(|(text, _)| text == "Preparing…")

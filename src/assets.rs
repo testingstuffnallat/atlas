@@ -546,7 +546,7 @@ fn validate_files_with_catalog(
         .count();
     fail(
         grid_count == 0 || grid_count == GRID_FILES.len(),
-        "Incomplete Terrain Grids",
+        "Incomplete Terrain Grid",
     )?;
     let grids_present = grid_count == GRID_FILES.len();
     let pixels = meta
@@ -1042,7 +1042,7 @@ mod tests {
         assert!(
             validate_files(&files)
                 .unwrap_err()
-                .contains("Incomplete Terrain Grids")
+                .contains("Incomplete Terrain Grid")
         );
         // On disk, no grids and partial grids both validate.
         let root =

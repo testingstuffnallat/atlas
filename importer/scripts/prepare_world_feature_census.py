@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""World feature census — single-purpose Atlas import script."""
+"""World Features — single-purpose Atlas import script."""
 
 from lib.script_main import main, run_script
 

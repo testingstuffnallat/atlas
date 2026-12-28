@@ -186,7 +186,7 @@ class PackagingTests(unittest.TestCase):
         )
         self.assertIn("](THIRD-PARTY/THIRD_PARTY_NOTICES.md)", native)
         self.assertNotIn("](distribution/THIRD_PARTY_NOTICES.md)", native)
-        for doc in ("docs/BIOME_MESH.md", "docs/MCP.md"):
+        for doc in ("docs/BIOME_MESH.md", "docs/MESH_DEPTH.md", "docs/MCP.md"):
             self.assertIn(
                 "](https://github.com/testingstuffnallat/atlas/blob/main/"
                 + doc

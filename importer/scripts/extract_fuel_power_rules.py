@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fuel and Power Rules — single-purpose Atlas import script."""
+"""Fuel and Power — single-purpose Atlas import script."""
 
 from lib.script_main import main, run_script
 

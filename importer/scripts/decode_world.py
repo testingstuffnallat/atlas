@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""World decode — single-purpose Atlas import script."""
+"""World Data — single-purpose Atlas import script."""
 
 from lib.script_main import main, run_script
 

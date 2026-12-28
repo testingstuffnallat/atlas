@@ -35,7 +35,7 @@ pub const UNFINISHED_KEYS: [&str; 6] = [
 ];
 
 pub const MAP_OBJECTS_KEYS: [&str; 3] = ["world", "item-data", "sites"];
-/// Map Overlays composite. Alien Arch Links and Brine Pools are
+/// Map Overlays composite. Precursor Arch Links and Brine Pools are
 /// Unfinished, never overlays.
 pub const MAP_OVERLAYS_KEYS: [&str; 5] = [
     "lifepod",
@@ -74,14 +74,11 @@ pub fn parts_for_keys(game: atlas_core::Game, keys: &[&str]) -> Vec<&'static Par
         .collect()
 }
 
-/// Short row label: Events rows read Entries and Audio; every
-/// other row keeps its registry label.
+/// Row label: the registry label, so Setup and Import Data
+/// name every section the same way (Event Entries, Event
+/// Audio, Object Reference, Food/Water and the rest).
 pub fn display_label(part: &Part) -> &str {
-    match part.key.as_str() {
-        "event-entries" => "Entries",
-        "audio" => "Audio",
-        _ => &part.label,
-    }
+    &part.label
 }
 
 #[cfg(test)]
@@ -362,7 +359,9 @@ fn size(path: &Path) -> (u64, u64) {
 /// One immutable filesystem summary for Import Data, derived
 /// from the same v2 status engine as Setup so the two screens
 /// cannot disagree. Per-row totals add modular map artifacts
-/// for the All/Map/Unfinished rows.
+/// for the All Default Sections, Map and Unfinished rows; the
+/// All Default Sections total covers the default sections plus
+/// ordinary map artifacts only, never Unfinished data.
 struct Snapshot {
     game: atlas_core::Game,
     root: PathBuf,
@@ -401,16 +400,10 @@ impl Snapshot {
         row_keys.extend(parts_for(game).into_iter().map(|part| part.key.clone()));
         let mut totals: BTreeMap<String, (u64, u64)> = BTreeMap::new();
         for key in row_keys {
-            // All totals include imported Unfinished data even
-            // though its import selection is ordinary-only.
-            let members: Vec<String> = if key == "all" {
-                parts_for(game)
-                    .into_iter()
-                    .map(|part| part.key.clone())
-                    .collect()
-            } else {
-                member_section_keys(game, &key)
-            };
+            // All Default Sections totals cover exactly the
+            // default section set its import selects, so its
+            // status and size describe the same data.
+            let members: Vec<String> = member_section_keys(game, &key);
             let mut total = (0_u64, 0_u64);
             for member in &members {
                 if let Some(state) = statuses.get(member)
@@ -430,7 +423,7 @@ impl Snapshot {
                 total.0 += artifacts.0;
                 total.1 += artifacts.1;
             }
-            if matches!(key.as_str(), "all" | "unfinished") {
+            if key == "unfinished" {
                 total.0 += mesh_depth.0;
                 total.1 += mesh_depth.1;
             }
@@ -454,7 +447,8 @@ fn amount(bytes: u64) -> String {
 
 /// Status, Time and Size columns for one row or group, shared by
 /// advanced Setup and Import Data so both screens read alike.
-/// Status is Imported, Partial, Not Imported or Failed Import;
+/// Status is Imported, Partial, Out of Date, Not Imported or
+/// Failed Import;
 /// Size is the actual imported size when data is present, else
 /// the estimate; Time is the rough import/reimport estimate.
 /// Missing registry values still show a rough estimate, never
@@ -471,7 +465,7 @@ impl RowInfo {
     pub fn new(status: &str, time: String, size: String) -> Self {
         let status_color = match status {
             "Imported" => crate::ui_polish::GREEN(),
-            "Partial" | "Stale" => crate::ui_polish::GOLD(),
+            "Partial" | "Out of Date" => crate::ui_polish::GOLD(),
             "Failed Import" => crate::ui_polish::RED(),
             _ => crate::ui_polish::MUTED(),
         };
@@ -505,7 +499,7 @@ impl RowInfo {
         let status = match state {
             Some(state) if state.status == SectionStatus::FailedImport => "Failed Import",
             Some(state) if state.status == SectionStatus::Imported => "Imported",
-            Some(state) if state.status == SectionStatus::Stale => "Stale",
+            Some(state) if state.status == SectionStatus::Stale => "Out of Date",
             Some(state) if state.status == SectionStatus::NotImported => "Not Imported",
             Some(_) => "Partial",
             None => "Not Imported",
@@ -621,10 +615,27 @@ pub fn columns_row(
                 label(ui, label_width);
             },
         );
-        for (width, text, color) in [
-            (status_width, &info.status, info.status_color),
-            (time_width, &info.time, crate::ui_polish::MUTED()),
-            (size_width, &info.size, crate::ui_polish::MUTED()),
+        // Out of Date and Partial carry their remedy on hover;
+        // the other columns keep the full text as their hover.
+        let status_hover = match info.status.as_str() {
+            "Out of Date" => "Imported data is out of date. Reimport to update it.",
+            "Partial" => "Only part of this data is imported. Import to complete it.",
+            _ => info.status.as_str(),
+        };
+        for (width, text, color, hover) in [
+            (status_width, &info.status, info.status_color, status_hover),
+            (
+                time_width,
+                &info.time,
+                crate::ui_polish::MUTED(),
+                info.time.as_str(),
+            ),
+            (
+                size_width,
+                &info.size,
+                crate::ui_polish::MUTED(),
+                info.size.as_str(),
+            ),
         ] {
             ui.add_space(gap);
             ui.allocate_ui_with_layout(
@@ -636,7 +647,7 @@ pub fn columns_row(
                         ui,
                         width,
                         egui::RichText::new(text).color(color),
-                        text,
+                        hover,
                     );
                 },
             );
@@ -697,8 +708,9 @@ pub fn triangle_toggle(ui: &mut egui::Ui, open: bool) -> bool {
 }
 /// Artifacts a delete row owns, enumerated from the dataset so
 /// All/Map/Unfinished delete exactly what is present. Nothing
-/// expands to dependents: Map keeps Mesh Depth, mesh/grid rows
-/// keep their mapping/Mesh Depth unless named.
+/// expands to dependents: All Default Sections and Map keep
+/// Mesh Depth (Unfinished owns it), mesh/grid rows keep their
+/// mapping/Mesh Depth unless named.
 fn delete_artifacts(root: &Path, key: &str) -> Vec<crate::import_registry::ArtifactSelection> {
     use crate::import_registry::ArtifactSelection;
     let base = atlas_core::map_artifacts::artifacts_root(root);
@@ -723,9 +735,6 @@ fn delete_artifacts(root: &Path, key: &str) -> Vec<crate::import_registry::Artif
             if base.join("palette").exists() {
                 artifacts.push(ArtifactSelection::new("palette", "palette"));
             }
-            if key == "all" {
-                add_mesh_depth(&base, &mut artifacts);
-            }
         }
         "unfinished" => add_mesh_depth(&base, &mut artifacts),
         _ => {}
@@ -743,6 +752,32 @@ fn delete_artifacts(root: &Path, key: &str) -> Vec<crate::import_registry::Artif
         }
     }
     artifacts
+}
+
+/// Failure records a successful row delete clears: the row's
+/// own section keys plus artifact failures in the same scope
+/// the row's status reports. All Default Sections therefore
+/// keeps Unfinished section and Mesh Depth failures, exactly
+/// as its delete keeps that data.
+fn delete_failure_keys(
+    game: atlas_core::Game,
+    key: &str,
+    existing: impl IntoIterator<Item = String>,
+) -> Vec<String> {
+    let mut keys = vec![key.to_owned()];
+    keys.extend(section_option_keys(game, key));
+    for failure_key in existing {
+        let in_scope = failure_key.starts_with("map-artifact:")
+            && match key {
+                "all" | "map" => !failure_key.starts_with("map-artifact:mesh-depth:"),
+                "unfinished" => failure_key.starts_with("map-artifact:mesh-depth:"),
+                _ => false,
+            };
+        if in_scope && !keys.contains(&failure_key) {
+            keys.push(failure_key);
+        }
+    }
+    keys
 }
 
 pub enum Action {
@@ -874,14 +909,9 @@ impl Manager {
             let _dataset_guard = crate::setup::dataset_lock(game.id());
             // One orchestrator delete plan for the whole row:
             // exact sections plus the artifacts the row owns.
-            let sections: Vec<String> = if key == "all" {
-                parts_for(game)
-                    .into_iter()
-                    .map(|part| part.key.clone())
-                    .collect()
-            } else {
-                member_section_keys(game, &key)
-            };
+            // "all" is All Default Sections, so its members are
+            // the default sections only, never Unfinished.
+            let sections: Vec<String> = member_section_keys(game, &key);
             let artifacts = delete_artifacts(&root, &key);
             let scratch = crate::setup::app_dir().join("import-work").join(game.id());
             let plan = serde_json::json!({
@@ -938,13 +968,11 @@ impl Manager {
                 // Clear failure records for everything deleted,
                 // in both the orchestrator and Rust key forms, so
                 // a stale Failed Import cannot outlive the data.
-                let mut keys = vec![key.clone()];
-                keys.extend(section_option_keys(game, &key));
-                if key == "all" {
-                    keys = crate::import_failures::failures_for_data(&root)
-                        .into_keys()
-                        .collect();
-                }
+                let keys = delete_failure_keys(
+                    game,
+                    &key,
+                    crate::import_failures::failures_for_data(&root).into_keys(),
+                );
                 let state_dir = crate::import_failures::state_dir_for_data(&root);
                 if let Err(error) = crate::import_failures::clear(&state_dir, keys) {
                     crate::persistence::notice(error);
@@ -984,8 +1012,10 @@ impl Manager {
         let artifact_failed = failures.keys().any(|failure_key| {
             failure_key.starts_with("map-artifact:")
                 && match key {
-                    "all" => true,
-                    "map" => !failure_key.starts_with("map-artifact:mesh-depth:"),
+                    // All Default Sections status covers the
+                    // default set only: a Mesh Depth failure
+                    // belongs to the Unfinished row.
+                    "all" | "map" => !failure_key.starts_with("map-artifact:mesh-depth:"),
                     "unfinished" => failure_key.starts_with("map-artifact:mesh-depth:"),
                     _ => false,
                 }
@@ -1003,7 +1033,8 @@ impl Manager {
         } else {
             aggregate.map(|mut state| {
                 // Row bytes include modular artifacts for
-                // All/Map/Unfinished; the aggregate is sections.
+                // All Default Sections, Map and Unfinished;
+                // the aggregate is sections.
                 state.bytes = bytes.max(state.bytes);
                 state
             })
@@ -1200,7 +1231,7 @@ impl Manager {
                 crate::ui_polish::path_label(ui, &root.display().to_string());
                 let refresh = ui.add_enabled(
                     self.status_receiver.is_none(),
-                    egui::Button::new("Refresh Sizes"),
+                    egui::Button::new("Refresh"),
                 );
                 if self.status_receiver.is_some() {
                     refresh
@@ -1220,9 +1251,9 @@ impl Manager {
                 // foreground progress view.
                 let mut background = crate::map_imports::background_enabled(ui);
                 if ui
-                    .checkbox(&mut background, "Import in Background")
+                    .checkbox(&mut background, "Import Map Data in Background")
                     .hover_text_once(
-                        "Queue map imports for this game and keep using any tab while they run.",
+                        "Queue map data imports for this game and keep using any tab while they run.",
                     )
                     .changed()
                 {
@@ -1281,7 +1312,7 @@ impl Manager {
                         |ui| {
                             ui.set_width(width);
                             all_action =
-                                self.row(ui, game, root, "all", "All Import Data", &failures, true);
+                                self.row(ui, game, root, "all", "All Default Sections", &failures, true);
                         },
                     );
                 });
@@ -1711,6 +1742,73 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
     #[test]
+    fn all_default_sections_delete_keeps_unfinished_and_mesh_depth() {
+        let game = atlas_core::Game::Subnautica;
+        // Sections: defaults only, no Unfinished member.
+        let members = member_section_keys(game, "all");
+        assert!(!members.is_empty());
+        for key in UNFINISHED_KEYS {
+            assert!(!members.iter().any(|member| member == key), "{key}");
+        }
+        assert_eq!(members.len(), default_setup_sections(game).len());
+        // Artifacts: ordinary map artifacts only; Mesh Depth
+        // belongs to the Unfinished row.
+        let root =
+            std::env::temp_dir().join(format!("atlas-manager-delete-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for folder in [
+            "map-artifacts/grids/full-1m",
+            "map-artifacts/meshes/full-1m",
+            "map-artifacts/mappings/full-1m",
+            "map-artifacts/palette",
+            "map-artifacts/mesh-depth/full-1m--full-1m",
+        ] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+            std::fs::write(root.join(folder).join("data.bin"), [0u8; 4]).unwrap();
+        }
+        let kinds: Vec<String> = delete_artifacts(&root, "all")
+            .iter()
+            .map(|artifact| artifact.kind.clone())
+            .collect();
+        assert!(!kinds.iter().any(|kind| kind == "mesh-depth"), "{kinds:?}");
+        assert_eq!(kinds.len(), 4, "{kinds:?}");
+        let unfinished_kinds: Vec<String> = delete_artifacts(&root, "unfinished")
+            .iter()
+            .map(|artifact| artifact.kind.clone())
+            .collect();
+        assert_eq!(unfinished_kinds, ["mesh-depth"]);
+        // Button visibility follows the same scope: with only
+        // Mesh Depth present the All row count is zero (no
+        // Delete button), while Unfinished still counts it.
+        let only_depth = root.join("only-depth");
+        let depth = only_depth.join("map-artifacts/mesh-depth/full-1m--full-1m");
+        std::fs::create_dir_all(&depth).unwrap();
+        std::fs::write(depth.join("data.bin"), [0u8; 4]).unwrap();
+        let snapshot = Snapshot::read(game, &only_depth);
+        assert_eq!(snapshot.status("all"), (0, 0));
+        assert_eq!(snapshot.status("unfinished").0, 1);
+        // Failure clearing keeps Unfinished/Mesh Depth records.
+        let cleared = delete_failure_keys(
+            game,
+            "all",
+            [
+                "recipes".to_owned(),
+                "alien-arch-links".to_owned(),
+                "map-artifact:grid:full-1m".to_owned(),
+                "map-artifact:mesh-depth:full-1m:full-1m".to_owned(),
+            ],
+        );
+        assert!(cleared.iter().any(|key| key == "recipes"));
+        assert!(cleared.iter().any(|key| key == "map-artifact:grid:full-1m"));
+        assert!(!cleared.iter().any(|key| key == "alien-arch-links"));
+        assert!(
+            !cleared
+                .iter()
+                .any(|key| key.starts_with("map-artifact:mesh-depth:"))
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+    #[test]
     fn tools_entire_section_key_imports_ordinary_planning_parts() {
         // Fragment Models are Unfinished, excluded from Tools and
         // selected through the Unfinished entire-section key.
@@ -2080,10 +2178,10 @@ mod tests {
         };
         assert!(shown("Map Objects"));
         assert!(shown("Map Overlays"));
-        assert!(shown("Map Textures"));
-        assert!(shown("Blueprint Rules"));
+        assert!(shown("Texture Palette"));
+        assert!(shown("Blueprints"));
         assert!(!shown("Recipes"));
-        assert!(!shown("Alien Arch Links"));
+        assert!(!shown("Precursor Arch Links"));
         assert!(!shown("Brine Pools"));
         manager.confirm = Some(("recipes".into(), "Recipes".into()));
         let _ = ctx.run(Default::default(), |ctx| {
@@ -2150,11 +2248,11 @@ mod tests {
                 .find(|(text, ..)| text == wanted)
                 .unwrap_or_else(|| panic!("{wanted:?} not rendered: {texts:?}"))
         };
-        // The "All Import Data" status is a single line starting well
+        // The "All Default Sections" status is a single line starting well
         // past the old narrow label column.
         let partial = texts
             .iter()
-            .find(|(text, ..)| text.starts_with("Stale"))
+            .find(|(text, ..)| text.starts_with("Out of Date"))
             .expect("stale status rendered");
         assert_eq!(partial.3, 1, "status wrapped: {:?}", partial.0);
         assert!(
@@ -2164,11 +2262,11 @@ mod tests {
         );
         // A section label fits on one line too. Unfinished rows
         // are collapsed by default, so use an ordinary one.
-        assert_eq!(find("Blueprint Rules").3, 1);
+        assert_eq!(find("Blueprints").3, 1);
         assert!(
             !texts
                 .iter()
-                .any(|(text, ..)| text == "Wreck, Lifepod and Static Prop Models")
+                .any(|(text, ..)| text == "Wreck, Lifepod and Prop Models")
         );
         // Delete buttons are pinned to the right edge of the tab, not
         // stranded beside a narrow column.

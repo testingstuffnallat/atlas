@@ -42,6 +42,15 @@ fn routes(event: &Value) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// Categories counted as recorded events: proven GoalType
+/// buckets plus the Telepathy/Calls/World Events fallbacks.
+/// Audio records stay uncounted.
+fn counted_category(category: &str) -> bool {
+    matches!(
+        category,
+        "PDA" | "Radio" | "Encyclopedia" | "Telepathy" | "Calls" | "Story Goals" | "World Events"
+    )
+}
 /// One alternative trigger route. Routes are OR; required and ordered
 /// predecessors inside a route are AND; forbidden goals must not be
 /// completed (Below Zero branching goals). Ordered predecessors must
@@ -593,10 +602,8 @@ impl Cache {
                     .iter()
                     .enumerate()
                     .filter(|(i, _)| {
-                        matches!(
-                            index.categories[*i].as_str(),
-                            "Story" | "Radio" | "Contacts" | "World"
-                        ) && (filter.is_empty() || index.categories[*i] == filter)
+                        counted_category(&index.categories[*i])
+                            && (filter.is_empty() || index.categories[*i] == filter)
                             && index.search_lower[*i].contains(query)
                     })
                     .map(|(i, _)| i)
@@ -701,30 +708,13 @@ fn event_complete(save: Option<&Value>, event: &Value) -> bool {
     }
 }
 fn event_title(event: &Value) -> String {
-    let name = crate::format::event_display_title(
+    // Same title as the Events screen. No speaker is parsed out
+    // of the message to invent a "Radio call: …" title.
+    crate::format::event_display_title(
         &label(event, "id"),
         &label(event, "title"),
         event["message"].as_str().unwrap_or_default(),
-    );
-    if event["category"] == "Radio"
-        && name.starts_with("Radio ")
-        && let Some(rest) = event["message"]
-            .as_str()
-            .and_then(|s| s.split_once("This is ").map(|(_, v)| v))
-    {
-        let speaker = rest
-            .split(" from ")
-            .next()
-            .unwrap_or(rest)
-            .split([',', '.', '!', '\n'])
-            .next()
-            .unwrap_or("")
-            .trim();
-        if !speaker.is_empty() && speaker.len() < 55 {
-            return format!("Radio call: {speaker}");
-        }
-    }
-    name
+    )
 }
 fn delay(condition: &str) -> Option<f64> {
     condition
@@ -760,6 +750,26 @@ fn condition_name(index: &EventIndex, condition: &str) -> String {
             crate::identifiers::tech_label(&pretty(item), item)
         );
     }
+    let condition = condition.split(" Conditions: ").next().unwrap_or(condition);
+    if condition.starts_with("Authored interaction: serialized ") {
+        // Component/field/path detail is raw serialized data;
+        // it stays available under Technical Details.
+        return "Authored interaction".into();
+    }
+    if let Some(rest) = condition.strip_prefix("Enter biome ID ") {
+        let (name, tail) = rest.split_once(';').unwrap_or((rest, ""));
+        if !name.trim().chars().all(|c| c.is_ascii_digit()) {
+            return format!(
+                "Enter the {} biome{}",
+                pretty(name.trim()),
+                if tail.is_empty() {
+                    String::new()
+                } else {
+                    format!(";{}", tail.replace("game-time seconds", "seconds"))
+                }
+            );
+        }
+    }
     condition
         .split(". Then")
         .next()
@@ -776,7 +786,7 @@ fn effect_name(data: &Knowledge, rules: &crate::planning::Data, text: &str) -> S
         .map(|s| s.trim_end_matches('.'))
     {
         return format!(
-            "Adds PDA entry: {}",
+            "Adds Encyclopedia Entry: {}",
             data.entries
                 .iter()
                 .find(|e| e["id"] == id)
@@ -789,6 +799,16 @@ fn effect_name(data: &Knowledge, rules: &crate::planning::Data, text: &str) -> S
                     }
                 })
         );
+    }
+    for (prefix, label) in [
+        ("Add the PDA log entry ", "Adds PDA Log Entry"),
+        ("Add PDA log entry ", "Adds PDA Log Entry"),
+        ("Trigger contact call ", "Triggers Call"),
+        ("Queue radio entry ", "Queues Radio Entry"),
+    ] {
+        if let Some(id) = text.strip_prefix(prefix).map(|s| s.trim_end_matches('.')) {
+            return format!("{label}: {}", pretty(id));
+        }
     }
     // Effect text carries the localized label, not the tech id:
     // resolve it before naming, so a label shared with a deprecated
@@ -859,7 +879,9 @@ fn assess_route(index: &EventIndex, goals: &SaveGoals, route: &Route) -> RouteAs
         extra.push(condition_name(index, &route.condition));
     }
     if !route.guard.is_empty() {
-        extra.push(route.guard.clone());
+        // Guard wording is provenance detail for Technical
+        // Details; the synthesis only states that one applies.
+        extra.push("A further condition applies.".into());
     }
     if inputs.is_empty() && extra.is_empty() {
         extra.push("An in-world trigger, which goal records cannot verify.".into());
@@ -890,10 +912,8 @@ fn available_next(data: &Knowledge, index: &EventIndex, goals: &SaveGoals) -> Ve
         .enumerate()
         .filter(|(i, event)| {
             let id = label(event, "id");
-            matches!(
-                index.categories[*i].as_str(),
-                "Story" | "Radio" | "Contacts" | "World"
-            ) && !index.done(goals, &id)
+            counted_category(&index.categories[*i])
+                && !index.done(goals, &id)
                 && !goals.is_scheduled(&id)
                 && !goals.is_pending_radio(&id)
                 && index.routes[*i]
@@ -914,26 +934,31 @@ impl Dashboard {
         if data.events.is_empty() {
             Self::import_hint(
                 ui,
-                "Import events to explore progression routes.",
+                "Import Events to explore progression routes.",
                 "event-entries",
                 action,
             );
             return;
         }
+        let index = self.progression.index(data);
         crate::ui_polish::button_group(ui, |ui| {
-            for (key, name) in [
-                ("", "All"),
-                ("Radio", "Radio"),
-                ("Story", "Story"),
-                ("Contacts", "Contacts"),
-                ("World", "World"),
+            ui.selectable_value(&mut self.event_filter, String::new(), "All");
+            for category in [
+                "PDA",
+                "Radio",
+                "Encyclopedia",
+                "Telepathy",
+                "Calls",
+                "Story Goals",
+                "World Events",
             ] {
-                ui.selectable_value(&mut self.event_filter, key.into(), name);
+                if index.categories.iter().any(|c| c == category) {
+                    ui.selectable_value(&mut self.event_filter, category.into(), category);
+                }
             }
         });
         self.search(ui, "Search events…");
         let query = crate::ui_polish::normalised_query(&self.search);
-        let index = self.progression.index(data);
         // Normalise a cross-link selection: playback keys open the
         // radio entry, and an id with no imported event clears so
         // the first matching event is selected instead of a dead
@@ -954,12 +979,10 @@ impl Dashboard {
         let total = index
             .categories
             .iter()
-            .filter(|category| {
-                matches!(category.as_str(), "Story" | "Radio" | "Contacts" | "World")
-            })
+            .filter(|category| counted_category(category))
             .count();
         ui.weak(format!(
-            "{} matching events of {} imported, in story order",
+            "{} matching events of {} imported",
             rows.len(),
             total
         ));
@@ -984,17 +1007,15 @@ impl Dashboard {
             .iter()
             .enumerate()
             .filter(|(i, e)| {
-                matches!(
-                    index.categories[*i].as_str(),
-                    "Story" | "Radio" | "Contacts" | "World"
-                ) && goals.event_complete(&label(e, "id"), &index.categories[*i])
+                counted_category(&index.categories[*i])
+                    && goals.event_complete(&label(e, "id"), &index.categories[*i])
             })
             .count();
         metrics(
             ui,
             &[
                 (
-                    "Recorded Goals",
+                    "Recorded Events",
                     if save.is_some() {
                         format!("{recorded} / {total}")
                     } else {
@@ -1020,9 +1041,7 @@ impl Dashboard {
                 ),
             ],
         );
-        ui.weak(
-            "Counts every imported story, radio, contact and world event; some may be unreachable.",
-        );
+        ui.weak("Some imported events may be unreachable.");
         if save.is_some() {
             crate::ui_polish::collapsing_header(ui, &format!("Available Next ({})", next.len()))
                 .id_salt("progression-available-next")
@@ -1117,12 +1136,45 @@ impl Dashboard {
                         if let Some(effects) = event["effects"].as_array().filter(|v| !v.is_empty())
                         {
                             card(ui, |ui| {
-                                ui.strong("What Changes");
+                                ui.strong("Effects");
                                 for effect in effects.iter().filter_map(Value::as_str) {
                                     ui.label(effect_name(data, &rules, effect));
                                 }
                             });
                         }
+                        crate::ui_polish::collapsing_header(ui, "Technical Details")
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                ui.label(format!("Record ID: {}", self.selected));
+                                if let Some(goal_type) = event["goal_type"].as_i64() {
+                                    ui.label(format!("Goal Type: {goal_type}"));
+                                }
+                                for route in event["routes"].as_array().into_iter().flatten() {
+                                    for (label, key) in [("Guard", "guard"), ("Route Kind", "kind")]
+                                    {
+                                        if let Some(text) =
+                                            route[key].as_str().filter(|t| !t.trim().is_empty())
+                                        {
+                                            ui.label(format!("{label}: {text}"));
+                                        }
+                                    }
+                                }
+                                for key in ["conditions", "effects"] {
+                                    for text in event[key]
+                                        .as_array()
+                                        .into_iter()
+                                        .flatten()
+                                        .filter_map(Value::as_str)
+                                    {
+                                        ui.label(text);
+                                    }
+                                }
+                                if let Some(source) =
+                                    event["source"].as_str().filter(|t| !t.trim().is_empty())
+                                {
+                                    ui.weak(source);
+                                }
+                            });
                         if !snapshot.next.is_empty() {
                             crate::ui_polish::collapsing_header(ui, "Next Events")
                                 .default_open(true)
@@ -1437,7 +1489,7 @@ impl Dashboard {
             badge(
                 ui,
                 if done {
-                    "Done"
+                    "Recorded"
                 } else if goals.present {
                     "Not Recorded"
                 } else {
@@ -1516,9 +1568,6 @@ impl Dashboard {
                 if routes.len() > 1 {
                     ui.weak("OR");
                 }
-                if !route.kind.is_empty() {
-                    ui.weak(&route.kind);
-                }
                 let condition = if route.condition.is_empty() {
                     String::new()
                 } else {
@@ -1534,12 +1583,6 @@ impl Dashboard {
                     ));
                 }
             });
-            if !route.guard.is_empty() {
-                ui.horizontal(|ui| {
-                    ui.add_space(indent + 36.);
-                    ui.weak(&route.guard);
-                });
-            }
             if !route.required.is_empty() {
                 ui.horizontal(|ui| {
                     ui.add_space(indent + 36.);
@@ -1713,7 +1756,7 @@ mod tests {
         );
         assert_eq!(blueprint_mode_label(Some(0)), "Reveals locked blueprint:");
         assert_eq!(blueprint_mode_label(Some(1)), "Unlocks blueprint:");
-        // A locked reveal for a blueprint with no scan, databox,
+        // A locked reveal for a blueprint with no scan, data box,
         // default or granting event is dead table data; a listing
         // for a scannable blueprint, or one another event grants,
         // is not.
@@ -1855,8 +1898,8 @@ mod tests {
     fn progression_cache_reuses_index_and_graph_until_inputs_change() {
         let mut data = Knowledge {
             events: vec![
-                serde_json::json!({"id":"Target","title":"Target","category":"Story","routes":[{"required":["A"]}]}),
-                serde_json::json!({"id":"A","title":"Alpha","category":"Story","routes":[]}),
+                serde_json::json!({"id":"Target","title":"Target","category":"Story Goals","routes":[{"required":["A"]}]}),
+                serde_json::json!({"id":"A","title":"Alpha","category":"Story Goals","routes":[]}),
                 serde_json::json!({"id":"Next","title":"Next","category":"Radio","routes":[{"required":["Target"]}]}),
             ],
             events_revision: 7,
@@ -1885,7 +1928,7 @@ mod tests {
         let data = Knowledge {
             events: vec![
                 serde_json::json!({"id":"RadioA","category":"Radio","routes":[]}),
-                serde_json::json!({"id":"StoryA","category":"Story","routes":[]}),
+                serde_json::json!({"id":"StoryA","category":"Story Goals","routes":[]}),
             ],
             ..Default::default()
         };
@@ -1902,12 +1945,12 @@ mod tests {
     fn available_next_and_blocked_by_follow_goal_records() {
         let data = Knowledge {
             events: vec![
-                serde_json::json!({"id":"A","title":"Alpha","category":"Story","routes":[]}),
+                serde_json::json!({"id":"A","title":"Alpha","category":"Story Goals","routes":[]}),
                 serde_json::json!({"id":"B","title":"Beta","category":"Radio","message":"This is Beta calling","routes":[{"required":["A"],"condition":"All prerequisite story goals completed: A."}]}),
-                serde_json::json!({"id":"C","title":"Gamma","category":"World","routes":[{"required":["A","B"]}]}),
-                serde_json::json!({"id":"D","title":"Delta","category":"Story","routes":[{"required":["A"],"condition":"Add Titanium to inventory."}]}),
-                serde_json::json!({"id":"E","title":"Epsilon","category":"Story","routes":[{"required":["A"],"forbidden":["A"]}]}),
-                serde_json::json!({"id":"F","title":"Zeta","category":"Story","routes":[{"required":["A"]}]}),
+                serde_json::json!({"id":"C","title":"Gamma","category":"World Events","routes":[{"required":["A","B"]}]}),
+                serde_json::json!({"id":"D","title":"Delta","category":"Story Goals","routes":[{"required":["A"],"condition":"Add Titanium to inventory."}]}),
+                serde_json::json!({"id":"E","title":"Epsilon","category":"Story Goals","routes":[{"required":["A"],"forbidden":["A"]}]}),
+                serde_json::json!({"id":"F","title":"Zeta","category":"Story Goals","routes":[{"required":["A"]}]}),
             ],
             ..Default::default()
         };

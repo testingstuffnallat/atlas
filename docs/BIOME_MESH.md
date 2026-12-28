@@ -5,8 +5,8 @@ unfinished and off by default.
 
 ## Turning it on
 
-1. Settings, Unfinished, **Enable Biome Mesh**.
-2. Map, Options, **Biome Mesh** appears only while Enable Biome
+1. Settings, Unfinished, **Biome Mesh**.
+2. Map, Options, **Biome Mesh** appears only while Biome
    Mesh is on. It defaults on, so the polygons are used as soon as
    the feature is enabled and the surface layer is showing.
 

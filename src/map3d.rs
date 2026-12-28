@@ -335,12 +335,12 @@ impl Viewer {
                             let resolution = profile
                                 .as_ref()
                                 .and_then(|p| p["label"].as_str())
-                                .map(crate::app::normalise_terrain_label)
+                                .map(str::to_owned)
                                 .unwrap_or_else(|| {
                                     format!(
                                         "{} – {} m",
                                         if source == "mini2" {
-                                            "Mini2 Scanner"
+                                            "Scanner Terrain"
                                         } else {
                                             "Full Terrain"
                                         },
@@ -364,7 +364,7 @@ impl Viewer {
                             "map.tiles.index_unsupported",
                             || serde_json::json!({"root": self.root.display().to_string()}),
                         );
-                        self.detail_status = "Unsupported detail tile index".into();
+                        self.detail_status = "Unsupported Detail Tile Index".into();
                     }
                 }
             } else {
@@ -913,7 +913,7 @@ impl Viewer {
                             || serde_json::json!({"root": self.root.display().to_string(), "error": e}),
                         );
                         self.terrain_failed = true;
-                        self.status = Some(format!("Terrain textures: {e}"));
+                        self.status = Some(format!("Terrain Textures: {e}"));
                     }
                 }
                 ctx.request_repaint();
@@ -940,7 +940,7 @@ impl Viewer {
                         }
                     } else {
                         model.destroy(gl);
-                        return Err("Missing Aurora texture bindings".into());
+                        return Err("Missing Aurora Texture Bindings".into());
                     }
                     Ok(model)
                 }) {
@@ -1006,14 +1006,14 @@ impl Viewer {
                         }
                     } else {
                         model.destroy(gl);
-                        return Err("Missing base model materials".into());
+                        return Err("Missing Base Model Materials".into());
                     }
                     Ok(model)
                 }) {
                     Ok(model) => {
                         owner.structures.insert(id, Box::new(model));
                     }
-                    Err(e) => self.status = Some(format!("Base models: {e}")),
+                    Err(e) => self.status = Some(format!("Base Models: {e}")),
                 }
             }
         }
@@ -1635,7 +1635,7 @@ impl Viewer {
                         &painter,
                         rect.left_top() + egui::vec2(10.0, 10.0),
                         egui::Align2::LEFT_TOP,
-                        "Inside cave",
+                        "Inside Cave",
                         crate::ui_polish::diagram_font(ui, 0.78),
                         crate::ui_polish::TEXT(),
                         (rect.width() - 20.).max(1.),
@@ -1665,10 +1665,10 @@ impl Viewer {
                     );
                 }
                 let counter = atlas.as_deref().map_or_else(
-                    || "0 Placed – 0 Slots".to_owned(),
+                    || "0 Objects – 0 Spawn Slots".to_owned(),
                     |a| {
                         format!(
-                            "{} Placed – {} Slots",
+                            "{} Objects – {} Spawn Slots",
                             crate::format::grouped(a.visible_objects.len()),
                             crate::format::grouped(a.visible_slots.len())
                         )
@@ -1690,7 +1690,7 @@ impl Viewer {
             } else {
                 crate::ui_polish::heading(ui, "3D Map");
                 if self.receiver.is_some() {
-                    crate::ui_polish::loading_row(ui, "Loading terrain mesh…");
+                    crate::ui_polish::loading_row(ui, "Loading Terrain Mesh…");
                     ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 } else {
                     if let Some(status) = &self.status {

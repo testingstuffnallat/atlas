@@ -389,7 +389,7 @@ fn available_uncached(root: &Path) -> bool {
 
 pub fn load(root: &Path, nv: usize, ni: usize) -> Result<Data, String> {
     if mini2_root(root) {
-        return Err("Mini2 Texture Mapping Is Not Available".into());
+        return Err("Scanner Terrain Texture Mapping Is Not Available".into());
     }
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let dir = root

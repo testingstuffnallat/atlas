@@ -338,7 +338,7 @@ def download(entry, cache, reporter):
     cache.mkdir(parents=True, exist_ok=True)
     file = cache / entry["filename"]
     if file.is_file() and hash_matches(file, entry):
-        reporter.emit("download", "Reusing cached download " + entry["filename"])
+        reporter.emit("download", "Reusing Cached Download " + entry["filename"])
         return file
     download_started = time.monotonic()
     temporary = file.with_suffix(file.suffix + ".part")
@@ -395,7 +395,7 @@ def download(entry, cache, reporter):
             temporary.replace(file)
             reporter.emit(
                 "download",
-                "Finished downloading "
+                "Finished Downloading "
                 + entry["filename"]
                 + " in "
                 + format_duration(time.monotonic() - download_started),
@@ -414,7 +414,7 @@ def download(entry, cache, reporter):
             if attempt < 2:
                 reporter.emit(
                     "download",
-                    f"Retrying {entry['filename']} after a download error",
+                    f"Retrying {entry['filename']} After a Download Error",
                 )
                 time.sleep(2**attempt)
         except Exception as error:  # network, HTTP and checksum failures retry
@@ -422,7 +422,7 @@ def download(entry, cache, reporter):
             if attempt < 2:
                 reporter.emit(
                     "download",
-                    f"Retrying {entry['filename']} after a download error",
+                    f"Retrying {entry['filename']} After a Download Error",
                 )
                 time.sleep(2**attempt)
     raise SetupError(
@@ -627,7 +627,7 @@ def install_archive(entry, cache, target, reporter, marker):
             shutil.rmtree(temporary)
     reporter.emit(
         "tools",
-        "Finished installing "
+        "Finished Installing "
         + marker
         + " in "
         + format_duration(time.monotonic() - started),
@@ -1480,7 +1480,7 @@ def prepare_python(value, cache, permit_downloads, reporter, source="automatic")
         raise
     reporter.emit(
         "python",
-        "Finished preparing the Python environment in "
+        "Finished Preparing the Python Environment in "
         + format_duration(time.monotonic() - python_started),
     )
     return str(executable.absolute())
@@ -1649,7 +1649,7 @@ def ensure_terrain_probe(resource_root, cache, download_tools, reporter, explici
         sha256=manifest["sha256"],
     )
     terrain_started = time.monotonic()
-    reporter.emit("tools", "Downloading TerrainProbe helper")
+    reporter.emit("tools", "Downloading TerrainProbe Helper")
     try:
         archive = download(entry, Path(cache) / "downloads", reporter)
     except SetupError as error:
@@ -1685,7 +1685,7 @@ def ensure_terrain_probe(resource_root, cache, download_tools, reporter, explici
     write_helper_stamp(cached.parent, sources)
     reporter.emit(
         "tools",
-        "Finished installing TerrainProbe helper in "
+        "Finished Installing TerrainProbe Helper in "
         + format_duration(time.monotonic() - terrain_started),
     )
     return cached
@@ -1718,7 +1718,7 @@ def _acquire_setup_lock(cache, reporter, timeout=600, stale_after=None):
             if heartbeat_age is not None and heartbeat_age > stale_after:
                 reporter.emit(
                     "tools",
-                    "Removing a stale tool-setup lock (no heartbeat for "
+                    "Removing an Out-of-Date Tool-Setup Lock (no heartbeat for "
                     + format_duration(heartbeat_age)
                     + ")",
                 )
@@ -1769,7 +1769,7 @@ def prepare(args, reporter):
         result = _prepare_locked(args, reporter, cache)
         reporter.emit(
             "tools",
-            "Finished tool setup in " + format_duration(reporter.elapsed()),
+            "Finished Tool Setup in " + format_duration(reporter.elapsed()),
         )
         return result
     finally:
@@ -1800,7 +1800,7 @@ def dotnet_runtime_majors(dotnet, reporter, cache):
 
 def _prepare_locked(args, reporter, cache):
     host = rid()
-    reporter.emit("tools", "Checking local extraction tools")
+    reporter.emit("tools", "Checking Local Extraction Tools")
     # An explicitly provided dotnet is the user's choice and must work;
     # a discovered system dotnet that is too old falls back to the
     # app-private pinned runtime instead of being a hard error.

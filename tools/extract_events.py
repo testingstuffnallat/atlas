@@ -17,7 +17,29 @@ from event_text import (
 from extract_encyclopedia import jsonc
 from fs_utils import ensure_dir
 
-KINDS = {0: "PDA", 1: "Radio", 2: "Encyclopedia", 3: "Story"}
+# Verified Story.GoalType order (decompiled enum, see
+# tools/test_commands.py value domain): PDA, Radio, Encyclopedia,
+# Story. Display labels keep the enum names, with Story shown as
+# Story Goals so the bucket is not confused with story content in
+# other buckets. Telepathy and World Events are not GoalTypes:
+# they are honest fallback buckets (see record/world below).
+KINDS = {0: "PDA", 1: "Radio", 2: "Encyclopedia", 3: "Story Goals"}
+
+
+def biome_label(value):
+    """Readable biome name from the serialized biome string.
+
+    BiomeGoal.biome is a name string (e.g. safeShallows), not a
+    numeric ID, and no localization table for it is handed to this
+    extractor, so camel-case splitting is the resolution available;
+    the raw value stays in Technical Details via the raw condition.
+    A purely numeric value stays an ID rather than being dressed up.
+    """
+    value = str(value).strip()
+    if not value or value.isdigit():
+        return "biome ID " + value if value else "an unnamed biome"
+    words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", value.replace("_", " "))
+    return "the " + words[:1].upper() + words[1:] + " biome"
 
 # Serialized placeholder references inside targeted story prefab
 # bundles are dumped by the importer into prefab-scan and scanned;
@@ -120,22 +142,30 @@ def extract(dump, pda, language, tech_enum, code, output):
     trigger_counts = {}
     placeholder_keys = set()
 
-    def record(key, kind=3):
+    def category_for(key, kind):
+        # Telepathy is a fallback bucket, not a GoalType: Sea
+        # Emperor contacts are PDA-type goals in the tables, so
+        # the key name is the only evidence separating them from
+        # ordinary PDA logs. Flagged as heuristic in the report.
+        if re.search("Emperor|Telepath", key, re.I):
+            return "Telepathy"
+        if kind in KINDS:
+            return KINDS[kind]
+        # No serialized goalType recovered for this key yet. A
+        # Radio-prefixed key is the remaining name evidence;
+        # anything else falls back to Story Goals rather than
+        # claiming a PDA/Radio/Encyclopedia type it may not have.
+        return "Radio" if key.startswith("Radio") else "Story Goals"
+
+    def record(key, kind=None):
         if not isinstance(key, str) or not key.strip():
             raise ValueError("Blank story goal key")
         if key not in records:
-            category = (
-                "Contacts"
-                if re.search("Emperor|Telepath", key, re.I)
-                else "Radio"
-                if kind == 1 or key.startswith("Radio")
-                else "Story"
-            )
             message = clean(lang.get(key, lang.get("EncyDesc_" + key, "")))
             records[key] = dict(
                 id=key,
                 title=title(key, message),
-                category=category,
+                category=category_for(key, kind),
                 message=message,
                 trigger="",
                 reason="",
@@ -144,14 +174,27 @@ def extract(dump, pda, language, tech_enum, code, output):
                 source="",
                 reason_inferred=False,
             )
+            if kind in KINDS:
+                records[key]["goal_type"] = kind
             if key in placeholder_keys:
                 # Internal metadata only: no "(Placeholder)" is
                 # appended to the title and no tag/filter/bucket
-                # reads this flag.
+                # reads this flag. The message stays empty: an
+                # invented "No message text." must not pose as
+                # the event's message; the UI shows an empty state.
                 records[key]["placeholder"] = True
-                records[key]["message"] = "No message text."
-        if kind == 1:
-            records[key]["category"] = "Radio"
+                records[key]["message"] = ""
+        elif kind in KINDS:
+            # A later serialized reference proves the type of a
+            # record first created from the PDA catalogue or as a
+            # prerequisite. The first proven type wins on conflict
+            # (the same key can be scheduled by several tables);
+            # Telepathy stays, as it refines the PDA type.
+            existing = records[key]
+            if "goal_type" not in existing:
+                existing["goal_type"] = kind
+                if existing["category"] != "Telepathy":
+                    existing["category"] = category_for(key, kind)
         return records[key]
 
     def add(key, kind, condition, delay, source, required=(), guard=""):
@@ -216,6 +259,10 @@ def extract(dump, pda, language, tech_enum, code, output):
             # later, record() publishes it with placeholder metadata only.
             placeholder_keys.add(key)
             continue
+        # Catalogue presence alone does not prove GoalType: radio
+        # transcripts are also PDA log entries. Leave the type
+        # unknown until a serialized goal proves it; the fallback
+        # label applies meanwhile.
         record(key)
 
     def serialized_story_goal_references():
@@ -284,11 +331,11 @@ def extract(dump, pda, language, tech_enum, code, output):
                 references.append((key, field_name, goal_type, delay))
             for key, field_name, goal_type, delay in references:
                 # Serialized StoryGoal fields are often present but unset,
-                # especially on databoxes. An empty key is no goal at all,
+                # especially on data boxes. An empty key is no goal at all,
                 # not an event with a blank identity.
                 if not isinstance(key, str) or not key.strip():
                     continue
-                event = record(key, goal_type if goal_type in KINDS else 3)
+                event = record(key, goal_type if goal_type in KINDS else None)
                 condition = (
                     "Authored interaction: serialized "
                     + component
@@ -344,7 +391,7 @@ def extract(dump, pda, language, tech_enum, code, output):
             delay = field(block, "delay", "float")
             required = []
             if kind == "BiomeGoal":
-                condition = f"Enter biome ID {field(block, 'biome')}; remain there for at least {field(block, 'minStayDuration', 'float'):g} game-time seconds."
+                condition = f"Enter {biome_label(field(block, 'biome'))}; remain there for at least {field(block, 'minStayDuration', 'float'):g} game-time seconds."
             elif kind == "ItemGoal":
                 condition = f"Add {item(field(block, 'techType', 'SInt32'))} to inventory/equipment, or construct that TechType."
             elif kind == "LocationGoal":
@@ -415,9 +462,9 @@ def extract(dump, pda, language, tech_enum, code, output):
             field(block, "delay", "float"),
             "StoryGoalCustomEventHandler.txt",
             ["SunbeamCheckPlayerRange"],
-            "At the landing site"
+            "At Landing Site"
             if name.endswith("InRange")
-            else "Away from the landing site",
+            else "Away From Landing Site",
         )
     for block in blocks(custom, "SunbeamGoal"):
         key = field(block, "key")
@@ -431,7 +478,7 @@ def extract(dump, pda, language, tech_enum, code, output):
             field(block, "delay", "float"),
             "StoryGoalCustomEventHandler.txt",
             [trigger],
-            "Alien weapon is active",
+            "Precursor Weapon Active",
         )
     for block in blocks(
         dump_file("OnGoalUnlockData").read_text(encoding="utf-8-sig"), "OnGoalUnlock"
@@ -509,20 +556,24 @@ def extract(dump, pda, language, tech_enum, code, output):
         raise ValueError("Missing locally decompiled event evidence: " + name)
 
     def world(key, name, typename):
+        # World Events is a fallback bucket for authored runtime
+        # events with no StoryGoal of their own. Only events the
+        # decompiled handler actually drives belong here: the
+        # radio queue/playback mechanism and the Sea Emperor
+        # dialogue (already published as Telepathy goals) are not
+        # world events and are no longer synthesized as such.
         text = source_file(typename).read_text(encoding="utf-8-sig")
         r = record(key)
-        r.update(title=name, category="World", source=typename + ".cs", code=text)
+        r.update(title=name, category="World Events", source=typename + ".cs", code=text)
         r["effects"].extend(runtime_facts(text))
 
-    world("world:aurora-explosion", "Aurora explosion", "CrashedShipExploder")
+    world("world:aurora-explosion", "Aurora Explosion", "CrashedShipExploder")
     world(
         "world:sunbeam-countdown",
-        "Sunbeam arrival and destruction",
+        "Sunbeam Arrival and Destruction",
         "StoryGoalCustomEventHandler",
     )
-    world("world:radio-playback", "Radio queue and playback", "Story.StoryGoalManager")
-    world("world:radiation-repair", "Aurora radiation repair", "LeakingRadiation")
-    world("world:emperor-dialogue", "Sea Emperor aquarium dialogue", "SeaEmperor")
+    world("world:radiation-repair", "Aurora Radiation Repair", "LeakingRadiation")
     handler = source_file("StoryGoalCustomEventHandler").read_text(encoding="utf-8-sig")
     for branch in re.finditer(
         r'(?:else )?if \(string.Equals\(key, "([^"]+)", StringComparison.OrdinalIgnoreCase\)\)\s*\{(.*?)(?=\n\t\t(?:else |if )|\n\t\})',
@@ -599,9 +650,9 @@ def extract(dump, pda, language, tech_enum, code, output):
                     field(block, "delay", "float"),
                     "StoryGoalCustomEventHandler.cs",
                     [trigger],
-                    "Alien weapon is disabled",
+                    "Precursor Weapon Disabled",
                 )
-    # Disabling the alien weapon is handler-driven: the terminal
+    # Disabling the Precursor weapon is handler-driven: the terminal
     # component only observes the same key, so the serialized scan
     # above deliberately does not publish it as a terminal trigger.
     if "gunDeactivate.Trigger();" in handler:
@@ -614,11 +665,11 @@ def extract(dump, pda, language, tech_enum, code, output):
             add(
                 field(section[1], "key"),
                 field(section[1], "goalType", "SInt32"),
-                "Use the alien weapon terminal after curing the infection.",
+                "Use the Precursor weapon terminal after curing the infection.",
                 field(section[1], "delay", "float"),
                 "StoryGoalCustomEventHandler.cs",
                 [],
-                "Infection cured",
+                "Infection Cured",
             )
     # Completing the disable-gun goal while the final Sunbeam
     # message is still queued removes it from the radio queue and
@@ -649,7 +700,7 @@ def extract(dump, pda, language, tech_enum, code, output):
                 field(cancel[1], "delay", "float"),
                 "StoryGoalCustomEventHandler.cs",
                 [field(gun[1], "key")],
-                "Final Sunbeam message still pending on the radio",
+                "Final Sunbeam Message Pending",
             )
     # Playback is a real state transition. Register every radio message's playback
     # node, including messages not referenced by a global compound goal.
@@ -662,7 +713,7 @@ def extract(dump, pda, language, tech_enum, code, output):
                     required=[key],
                     condition="Listen to radio message " + key + ".",
                     delay_seconds=0,
-                    guard="Play the message at a radio",
+                    guard="At a Radio",
                 )
                 routes = played.setdefault("routes", [])
                 if route not in routes:
@@ -695,7 +746,7 @@ def extract(dump, pda, language, tech_enum, code, output):
     result = dict(
         schema_version=1,
         presentation_version=3,
-        coverage="Local PDA log catalogue, global biome/item/location/compound story goals, goal unlocks, Sunbeam handler, and selected significant runtime event implementations.",
+        coverage="Local PDA log catalogue, global biome/item/location/compound story goals, goal unlocks, Sunbeam handler, and authored runtime world events.",
         limitations=[
             "Spoilers: includes late-game dialogue and events.",
             "Reference data only: no save-state tracking or live countdown prediction.",

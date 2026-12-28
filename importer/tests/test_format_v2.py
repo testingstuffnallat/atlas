@@ -167,16 +167,16 @@ class RegistryExpansionTests(unittest.TestCase):
         self.assertEqual(
             unfinished["sections"], ["alien-arch-links", "fragment-models"]
         )
-        with self.assertRaisesRegex(ValueError, "not available for below-zero"):
+        with self.assertRaisesRegex(ValueError, "not available for Below Zero"):
             self.registry.expand_selection({"sections": ["lifepod"]}, "below-zero")
-        with self.assertRaisesRegex(ValueError, "Mini2 Scanner"):
+        with self.assertRaisesRegex(ValueError, "Scanner Terrain"):
             self.registry.expand_selection(
                 {"artifacts": [{"kind": "mesh", "id": "mini2-1m"}]},
                 "below-zero",
             )
 
     def test_mini2_mapping_is_rejected(self):
-        with self.assertRaisesRegex(ValueError, "Mini2 Texture Mapping"):
+        with self.assertRaisesRegex(ValueError, "Scanner Terrain Texture Mapping"):
             self.registry.expand_selection(
                 {"artifacts": [{"kind": "mapping", "id": "mini2-1m"}]},
                 "subnautica",
@@ -768,7 +768,7 @@ class OrchestratorTests(unittest.TestCase):
         failures = json.loads(
             (Path(self.tmp.name) / "import-failures.json").read_text()
         )
-        self.assertIn("Dependency failed", failures["icons"]["message"])
+        self.assertIn("Also Required data failed to import", failures["icons"]["message"])
         self.assertIn("boom", failures["recipes"]["message"])
         by_key = {
             event["key"]: event["status"]
@@ -917,7 +917,7 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(
             sorted(result["failed_sections"]), ["icons", "recipes"]
         )
-        self.assertIn("Dependency failed", result["errors"]["section:icons"])
+        self.assertIn("Also Required data failed to import", result["errors"]["section:icons"])
         self.assertFalse((self.root / "sections/icons").exists())
 
     def test_failed_import_leaves_legacy_dataset_untouched(self):
@@ -993,7 +993,7 @@ class OrchestratorTests(unittest.TestCase):
              "estimate": {"seconds": 10}}
             for index in range(20)
         ] + [
-            {"id": "terrain", "label": "Terrain stream", "depends_on": [],
+            {"id": "terrain", "label": "Terrain Data", "depends_on": [],
              "resource": "terrain", "estimate": {"seconds": 319},
              "progress_phases": {"full-terrain": 0.95}},
             {"id": "mesh", "label": "Mesh", "depends_on": ["terrain"],
@@ -1013,7 +1013,7 @@ class OrchestratorTests(unittest.TestCase):
             progress.report("terrain", 293 / 5416, "293 / 5,416", "full-terrain")
         self.assertLessEqual(events[-1]["script_progress"], 0.2)
         self.assertGreaterEqual(events[-1]["remaining_seconds"], 300)
-        self.assertEqual(events[-1]["current_step"], "Terrain stream")
+        self.assertEqual(events[-1]["current_step"], "Terrain Data")
         self.assertAlmostEqual(events[-1]["elapsed_seconds"], 43)
 
     def test_progress_simulation_respects_dependencies_and_resource_caps(self):
@@ -1037,9 +1037,9 @@ class OrchestratorTests(unittest.TestCase):
 
     def test_queued_node_is_not_current_and_latest_finish_wins(self):
         nodes = [
-            {"id": "prefab", "label": "Prefab dumps", "depends_on": [],
+            {"id": "prefab", "label": "Placed Objects", "depends_on": [],
              "resource": "assetstudio", "estimate": {"seconds": 15}},
-            {"id": "terrain", "label": "Terrain stream", "depends_on": [],
+            {"id": "terrain", "label": "Terrain Data", "depends_on": [],
              "resource": "terrain", "estimate": {"seconds": 319}},
             {"id": "waiting", "label": "Waiting", "depends_on": [],
              "resource": "terrain", "estimate": {"seconds": 500}},
@@ -1051,7 +1051,7 @@ class OrchestratorTests(unittest.TestCase):
             progress.update("waiting", "queued")
             progress.update("prefab", "running", reset=True)
             progress.update("terrain", "running", reset=True)
-        self.assertEqual(events[-1]["current_step"], "Terrain stream + 1 more")
+        self.assertEqual(events[-1]["current_step"], "Terrain Data + 1 more")
         steps = {step["id"]: step for step in events[-1]["steps"]}
         self.assertEqual(steps["waiting"]["state"], "queued")
         self.assertEqual(steps["terrain"]["state"], "active")
@@ -1163,7 +1163,7 @@ class OrchestratorTests(unittest.TestCase):
             )
         self.assertLessEqual(events[-1]["script_progress"], 0.2)
         self.assertGreaterEqual(events[-1]["remaining_seconds"], 300)
-        self.assertTrue(events[-1]["current_step"].startswith("Terrain stream"))
+        self.assertTrue(events[-1]["current_step"].startswith("Full Terrain Data"))
 
 
 class FailureFileContractTests(unittest.TestCase):

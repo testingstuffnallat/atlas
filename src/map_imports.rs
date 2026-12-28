@@ -1,7 +1,7 @@
 //! Modular Map controls shared by full setup and Import Data:
-//! Map Objects, Map Overlays and Map Textures rows above a table
+//! Map Objects, Map Overlays and Texture Palette rows above a table
 //! whose rows are terrain sources and whose columns are Terrain
-//! Grid, Terrain Mesh and Texture Mapping. Mini2 mapping is
+//! Grid, Terrain Mesh and Texture Mapping. Scanner Terrain mapping is
 //! disabled entirely; Mesh Depth is one Unfinished row. Artifact
 //! storage and verification live in `atlas_core::map_artifacts`.
 use crate::ui_polish::HoverTextOnce as _;
@@ -57,7 +57,7 @@ impl Request {
 
 /// Map options for one named game. Background jobs must use their
 /// own game's options, never the active game's: Below Zero has no
-/// Mini2 Scanner artifacts.
+/// Scanner Terrain artifacts.
 pub fn options_for(game: crate::game_profile::Game) -> Vec<OptionRecord> {
     map_artifacts::mesh_options(game)
 }
@@ -203,7 +203,7 @@ pub fn plan_lines(plan: &map_artifacts::ImportPlan, action: &str) -> Vec<String>
         lines.push(format!("{verb}: {}", artifact.label()));
     }
     for artifact in &plan.prerequisites {
-        lines.push(format!("Auto Prerequisite: {}", artifact.label()));
+        lines.push(format!("Also Required: {}", artifact.label()));
     }
     for artifact in &plan.regenerate {
         if artifact.kind == ArtifactKind::MeshDepth && !plan.requested.contains(artifact) {
@@ -244,7 +244,7 @@ pub fn apply_selection_change(selection: &mut Selection, artifact: &ArtifactRef,
             }
         }
         ArtifactKind::Mapping => {
-            // Mini2 mapping is disabled entirely; only Full
+            // Scanner Terrain mapping is disabled entirely; only Full
             // Terrain meshes carry a texture mapping.
             if map_artifacts::option(&artifact.id).is_some_and(|option| option.source == "mini2") {
                 selection.mappings.remove(&artifact.id);
@@ -367,8 +367,8 @@ fn map_columns() -> Vec<MapColumn> {
     vec![MapColumn::Grids, MapColumn::Mesh, MapColumn::Mapping]
 }
 
-/// Whether a mapping cell is offered: Mini2 mapping is disabled
-/// entirely, Full Terrain mapping requires Map Textures plus the
+/// Whether a mapping cell is offered: Scanner Terrain mapping is disabled
+/// entirely, Full Terrain mapping requires Texture Palette plus the
 /// exact mesh.
 fn mapping_enabled(option: &OptionRecord) -> bool {
     option.source != "mini2"
@@ -482,7 +482,7 @@ pub fn artifacts_info(
 /// detail remains one structural row across Grid, Mesh and
 /// Mapping at every width, with no horizontal scrollbar.
 fn sources_label_width(ui: &egui::Ui) -> f32 {
-    ["Source", "Mini2 Scanner", "Full Terrain"]
+    ["Source", "Scanner Terrain", "Full Terrain"]
         .iter()
         .map(|label| crate::ui_polish::text_width(ui, label))
         .fold(0.0_f32, f32::max)
@@ -505,7 +505,7 @@ fn compact_row_height(ui: &egui::Ui) -> f32 {
 
 /// Render the shared terrain table as structural detail rows:
 /// one horizontal row per detail index, with Grid, Mesh and
-/// Mapping cells for that exact size. Mini2 shows Grid and Mesh
+/// Mapping cells for that exact size. Scanner Terrain shows Grid and Mesh
 /// 4/2/1 with Mapping disabled; Full Terrain shows Grid 4/2/1
 /// and Mesh/Mapping 4/2/1/1/2/1/3/1/4, empty Grid cells keeping
 /// alignment. Below Zero has only the Full Terrain source.
@@ -649,7 +649,7 @@ fn selection_detail_row(
 /// Setup terrain table. Returns (changed, added_grid_or_mesh):
 /// checking a grid or mesh auto-selects Map Overlays and seeds
 /// Map Objects in the caller; checking a mapping auto-checks
-/// Map Textures and its exact mesh here.
+/// Texture Palette and its exact mesh here.
 pub fn selection_table(
     ui: &mut egui::Ui,
     game: crate::game_profile::Game,
@@ -834,7 +834,7 @@ fn panel_detail_row(
     }
 }
 
-/// Map Textures row for Import Data: the shared palette, with
+/// Texture Palette row for Import Data: the shared palette, with
 /// Status, Time and Size columns and immediate actions. Palette
 /// alone is unknown; reimporting it regenerates mappings, never
 /// Mesh Depth silently.
@@ -865,8 +865,8 @@ pub fn textures_row(
             crate::ui_polish::list_label(
                 ui,
                 width,
-                egui::RichText::new("Map Textures"),
-                "Map Textures",
+                egui::RichText::new("Texture Palette"),
+                "Texture Palette",
             );
         },
         |ui| {
@@ -909,7 +909,7 @@ pub fn panel(
             .selected_text(match scope.as_str() {
                 "grids" => "Terrain Grid",
                 "meshes" => "Terrain Mesh",
-                "textures" => "Map Textures",
+                "textures" => "Texture Palette",
                 _ => "All Map Data",
             })
             .show_ui(ui, |ui| {
@@ -917,7 +917,7 @@ pub fn panel(
                     ("all", "All Map Data"),
                     ("grids", "Terrain Grid"),
                     ("meshes", "Terrain Mesh"),
-                    ("textures", "Map Textures"),
+                    ("textures", "Texture Palette"),
                 ] {
                     ui.selectable_value(&mut scope, value.into(), label);
                 }
@@ -940,7 +940,7 @@ pub fn panel(
                     .all()
                     .into_iter()
                     .filter(|status| {
-                        // Mini2 mapping is disabled entirely and
+                        // Scanner Terrain mapping is disabled entirely and
                         // Mesh Depth belongs to Unfinished.
                         let mini2_mapping = status.artifact.kind == ArtifactKind::Mapping
                             && map_artifacts::option(&status.artifact.id)
@@ -1096,7 +1096,7 @@ mod tests {
         );
         assert_eq!(
             records.iter().find(|o| o.id == "mini2-1m").unwrap().label,
-            "Mini2 Scanner – 1 m"
+            "Scanner Terrain – 1 m"
         );
     }
 
@@ -1205,7 +1205,7 @@ mod tests {
         assert_eq!(sources.len(), 2);
         let mini2 = sources
             .iter()
-            .find(|source| source.label == "Mini2 Scanner")
+            .find(|source| source.label == "Scanner Terrain")
             .unwrap();
         assert_eq!(
             mini2.detail_row_ids(&columns),
@@ -1247,7 +1247,7 @@ mod tests {
         assert_eq!(rows[3][1].as_deref(), Some("full-half"));
         assert_eq!(rows[3][2].as_deref(), Some("full-half"));
         assert_eq!(map_columns().len(), 3);
-        // Mini2 mapping is disabled entirely; Full mapping is not.
+        // Scanner Terrain mapping is disabled entirely; Full mapping is not.
         assert!(!mapping_enabled(map_artifacts::option("mini2-1m").unwrap()));
         assert!(mapping_enabled(map_artifacts::option("full-1m").unwrap()));
 
@@ -1277,7 +1277,7 @@ mod tests {
         apply_selection_change(&mut selection, &ArtifactRef::mapping("full-1m"), true);
         apply_selection_change(&mut selection, &ArtifactRef::palette(), false);
         assert!(selection.mappings.is_empty());
-        // Mini2 mapping is disabled entirely.
+        // Scanner Terrain mapping is disabled entirely.
         apply_selection_change(&mut selection, &ArtifactRef::mapping("mini2-1m"), true);
         assert!(!selection.mappings.contains("mini2-1m"));
         assert!(!selection.meshes.contains("mini2-1m"));
@@ -1336,7 +1336,7 @@ mod tests {
             "Terrain Grid",
             "Terrain Mesh",
             "Texture Mapping",
-            "Mini2 Scanner",
+            "Scanner Terrain",
             "Full Terrain",
             "Disabled",
             "Not Imported",
@@ -1351,7 +1351,7 @@ mod tests {
         assert!(!labels.iter().any(|label| label.contains("Map Artifacts")));
         assert!(!labels.iter().any(|label| label.contains("inferred")));
         let bz = render(crate::game_profile::Game::BelowZero);
-        assert!(!bz.iter().any(|label| label.contains("Mini2")));
+        assert!(!bz.iter().any(|label| label.contains("Scanner Terrain")));
         let _ = std::fs::remove_dir_all(root);
     }
 }

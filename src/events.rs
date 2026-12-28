@@ -38,6 +38,14 @@ struct Event {
     source: String,
     #[serde(default)]
     code: String,
+    /// Serialized StoryGoal.GoalType when the import proved it
+    /// (PDA/Radio/Encyclopedia/Story); shown in Technical Details.
+    #[serde(default)]
+    goal_type: Option<i64>,
+    /// Raw trigger routes: guard/kind narrative lives in
+    /// Technical Details, not in the main Conditions list.
+    #[serde(default)]
+    routes: Vec<EventRoute>,
     /// Internal import metadata only: never shown as a tag, filter
     /// or bucket. Older imports keep whatever title/message they
     /// were imported with until Events is reimported.
@@ -46,6 +54,15 @@ struct Event {
     placeholder: bool,
 }
 
+#[derive(Deserialize, Default)]
+struct EventRoute {
+    #[serde(default)]
+    condition: String,
+    #[serde(default)]
+    guard: String,
+    #[serde(default)]
+    kind: String,
+}
 #[derive(Clone)]
 enum ListRow {
     Header {
@@ -358,11 +375,11 @@ impl Events {
         if self.document.is_none() {
             let mut import = false;
             egui::CentralPanel::default().show(ctx, |ui| {
-                crate::ui_polish::page_header(ui, crate::game_profile::capabilities().events_title);
+                crate::ui_polish::page_header(ui, "Events");
                 if let Some(error) = &self.error {
                     ui.label(error);
                 }
-                ui.label("Events – not imported");
+                ui.label("Not Imported");
                 import = ui.button("Import Events").clicked();
             });
             return import;
@@ -402,7 +419,7 @@ impl Events {
                 ui.set_width(width);
                 ui.set_max_width(width);
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                crate::ui_polish::page_header(ui, crate::game_profile::capabilities().events_title);
+                crate::ui_polish::page_header(ui, "Events");
                 if document.media_version == 0 {
                     import = ui.button("Import Audio").clicked();
                 }
@@ -570,7 +587,11 @@ impl Events {
                         );
                     }
                     let message = display_message(event);
-                    if !message.is_empty() {
+                    if message.is_empty() {
+                        // Empty state only: no invented sentence
+                        // poses as this event's message.
+                        crate::ui_polish::empty_state(ui, "No message.");
+                    } else {
                         section(ui, "Message", message);
                     }
                     if !event.audio.is_empty() {
@@ -579,11 +600,11 @@ impl Events {
                         });
                     }
                     for cue in &event.unavailable_audio {
-                        ui.weak(format!("No audible sample for: {cue}"));
+                        ui.weak(format!("Audio Unavailable: {cue}"));
                     }
                     if !event.conditions.is_empty() {
                         crate::ui_polish::card(ui, |ui| {
-                            ui.strong("Conditions and Prerequisites");
+                            ui.strong("Conditions");
                             for (i, condition) in event.conditions.iter().enumerate() {
                                 if i > 0 {
                                     ui.separator();
@@ -663,7 +684,37 @@ impl Events {
                                     .wrap()
                                     .halign(egui::Align::Min),
                             );
-                            crate::ui_polish::collapsing_header(ui, "Raw conditions and effects")
+                            if let Some(goal_type) = event.goal_type {
+                                let name = match goal_type {
+                                    0 => "PDA",
+                                    1 => "Radio",
+                                    2 => "Encyclopedia",
+                                    3 => "Story",
+                                    4 => "Call",
+                                    _ => "Unknown",
+                                };
+                                ui.add(
+                                    egui::Label::new(format!("Goal Type: {name} ({goal_type})"))
+                                        .wrap()
+                                        .halign(egui::Align::Min),
+                                );
+                            }
+                            for route in &event.routes {
+                                for (label, text) in [
+                                    ("Guard", &route.guard),
+                                    ("Route Kind", &route.kind),
+                                    ("Route Condition", &route.condition),
+                                ] {
+                                    if !text.trim().is_empty() {
+                                        ui.add(
+                                            egui::Label::new(format!("{label}: {text}"))
+                                                .wrap()
+                                                .halign(egui::Align::Min),
+                                        );
+                                    }
+                                }
+                            }
+                            crate::ui_polish::collapsing_header(ui, "Raw Conditions and Effects")
                                 .show(ui, |ui| {
                                     for text in event.conditions.iter().chain(&event.effects) {
                                         ui.add(
@@ -819,12 +870,12 @@ fn event_badge(save: &serde_json::Value, id: &str) -> (String, egui::Color32) {
     let status = crate::saves::event_status(save, id);
     let (label, color) = match status {
         "Played" => ("Played", crate::ui_polish::GREEN()),
-        "Recorded in PDA" => ("PDA", crate::ui_polish::GREEN()),
-        "Goal completed" => ("Complete", crate::ui_polish::GREEN()),
-        "Queued on radio" => ("Queued", crate::ui_polish::GOLD()),
+        "Recorded in PDA" => ("Recorded", crate::ui_polish::GREEN()),
+        "Goal Completed" => ("Recorded", crate::ui_polish::GREEN()),
+        "Queued on Radio" => ("Queued", crate::ui_polish::GOLD()),
         "Scheduled" => ("Scheduled", crate::ui_polish::GOLD()),
-        "Not tracked" => ("Unknown", crate::ui_polish::MUTED()),
-        _ => ("Not recorded", crate::ui_polish::RED()),
+        "Not Tracked" => ("Unknown", crate::ui_polish::MUTED()),
+        _ => ("Not Recorded", crate::ui_polish::RED()),
     };
     let text = crate::saves::scheduled_remaining(save, id)
         .map(|seconds| {
@@ -880,8 +931,28 @@ fn friendly_condition(text: &str, events: &[Event]) -> String {
         .and_then(|s| s.strip_suffix(" to inventory/equipment, or construct that TechType."))
     {
         format!("Obtain or build {tech}.")
+    } else if body.starts_with("Authored interaction: serialized ") {
+        // Component/field/path detail is raw serialized data;
+        // it stays available under Technical Details.
+        "Authored interaction.".to_string()
+    } else if let Some(rest) = body.strip_prefix("Enter biome ID ") {
+        // Older imports labelled the biome name string an ID.
+        let (name, tail) = rest.split_once(';').unwrap_or((rest, ""));
+        if name.chars().all(|c| c.is_ascii_digit()) {
+            body.to_string()
+        } else {
+            format!(
+                "Enter the {} biome{}",
+                crate::companion_data::pretty(name.trim()),
+                if tail.is_empty() {
+                    String::new()
+                } else {
+                    format!(";{tail}")
+                }
+            )
+        }
     } else {
-        body.to_string()
+        body.replace("TechType", "item")
     };
     let delay = delay
         .strip_suffix(" game-time seconds.")
@@ -897,6 +968,17 @@ fn friendly_condition(text: &str, events: &[Event]) -> String {
 fn friendly_effect(text: &str, events: &[Event]) -> String {
     if text.starts_with("Radio goal: ") && text.contains(" Playback goal: ") {
         return "Makes this message available on the radio.".into();
+    }
+    for (prefix, label) in [
+        ("Add the PDA log entry ", "Adds PDA Log Entry"),
+        ("Add PDA log entry ", "Adds PDA Log Entry"),
+        ("Add encyclopedia entry ", "Adds Encyclopedia Entry"),
+        ("Trigger contact call ", "Triggers Call"),
+        ("Queue radio entry ", "Queues Radio Entry"),
+    ] {
+        if let Some(id) = text.strip_prefix(prefix).and_then(|s| s.strip_suffix('.')) {
+            return format!("{label}: {}", goal_title(id, events));
+        }
     }
     if let Some(id) = text
         .strip_prefix("Complete story goal ")
@@ -952,7 +1034,7 @@ pub(crate) fn load_document(data_dir: &Path) -> Result<Document, String> {
         return Err("This event data version is unsupported. Import events again.".into());
     }
     // Older imports could publish one blank record for unset serialized
-    // StoryGoal fields, notably databox onUseGoal values. That is not an
+    // StoryGoal fields, notably data box onUseGoal values. That is not an
     // event and must not make every valid record unavailable. Genuinely
     // duplicate or malformed named records are still rejected below.
     document.events.retain(|event| !event.id.trim().is_empty());
@@ -1001,9 +1083,6 @@ pub(crate) fn load_document(data_dir: &Path) -> Result<Document, String> {
         if event.title.trim().is_empty() {
             event.title = crate::companion_data::pretty(&event.id);
         }
-        if event.category.trim().is_empty() {
-            event.category = "Story".into();
-        }
     }
     if document.events.is_empty() || document.events.len() > 20_000 {
         return Err("Event data contains no records or too many records.".into());
@@ -1030,7 +1109,7 @@ pub(crate) fn load_document(data_dir: &Path) -> Result<Document, String> {
 mod tests {
     use super::*;
     fn sample() -> Document {
-        serde_json::from_str(r#"{"schema_version":1,"events":[{"id":"signal","title":"Arrival","category":"Radio","message":"A transmission","trigger":"Reach goal-a","conditions":["Have a receiver"],"effects":["Unlock destination"]},{"id":"timer","title":"Countdown","category":"Story","trigger":"Complete signal","delay_seconds":120},{"id":"placeholder","title":"Test Radio","category":"Radio","message":"No message text.","placeholder":true}]}"#).unwrap()
+        serde_json::from_str(r#"{"schema_version":1,"events":[{"id":"signal","title":"Arrival","category":"Radio","message":"A transmission","trigger":"Reach goal-a","conditions":["Have a receiver"],"effects":["Unlock destination"]},{"id":"timer","title":"Countdown","category":"Story Goals","trigger":"Complete signal","delay_seconds":120},{"id":"placeholder","title":"Test Radio","category":"Radio","message":"","placeholder":true}]}"#).unwrap()
     }
     #[test]
     fn event_list_titles_share_a_left_edge_in_full_width_rows() {
@@ -1249,11 +1328,11 @@ mod tests {
         assert_eq!(
             labels
                 .iter()
-                .filter(|label| **label == "Conditions and Prerequisites")
+                .filter(|label| **label == "Conditions")
                 .count(),
             1
         );
-        assert!(!labels.contains(&"Conditions"));
+        assert!(!labels.contains(&"Conditions and Prerequisites"));
         assert!(labels.contains(&"Met"));
         assert!(labels.contains(&"Unmet"));
         assert_eq!(
@@ -1301,7 +1380,7 @@ mod tests {
                 app.ui(ctx);
             },
         );
-        assert!(output.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text) if text.galley.job.text == "Aurora explosion")));
+        assert!(output.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text) if text.galley.job.text == "Aurora Explosion")));
     }
     #[test]
     fn legacy_explanations_and_coverage_are_not_displayed() {
@@ -1356,7 +1435,7 @@ mod tests {
         let mut app = Events::new(PathBuf::from("/no-events"));
         let mut events = String::new();
         for i in 0..1200 {
-            let category = ["Contacts", "Radio", "Story"][i % 3];
+            let category = ["Telepathy", "Radio", "Story Goals"][i % 3];
             events.push_str(&format!(
                 r#"{{"id":"Call_Alan_PrecursorArtifact_found{i}","title":"First dialogue line {i}\nSecond dialogue line {i}","category":"{category}","message":"First dialogue line {i}\nSecond dialogue line {i} uniquephrase{i}"}},"#
             ));
@@ -1448,7 +1527,7 @@ mod tests {
         assert_eq!(app.list_cache.as_ref().unwrap().matching, 1);
         // Collapse state is honoured by the cached flattened rows.
         app.search.clear();
-        app.closed.insert("Contacts".into());
+        app.closed.insert("Telepathy".into());
         let _ = ctx.run(input(), |ctx| {
             app.ui(ctx);
         });
@@ -1457,7 +1536,7 @@ mod tests {
         });
         let cache = app.list_cache.as_ref().unwrap();
         assert_eq!(cache.matching, 1200);
-        // Collapsing Contacts hides its 400 event rows, leaving
+        // Collapsing Telepathy hides its 400 event rows, leaving
         // 800 events, three headers and the spacer.
         assert_eq!(cache.rows.len(), 804);
     }
@@ -1510,14 +1589,14 @@ mod tests {
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(
             directory.join("events.json"),
-            r#"{"schema_version":1,"events":[{"id":"","title":"","category":"Story","effects":["Add the PDA log entry ."]},{"id":"real","title":"","category":""}]}"#,
+            r#"{"schema_version":1,"events":[{"id":"","title":"","category":"Story Goals","effects":["Add the PDA log entry ."]},{"id":"real","title":"","category":"Story Goals"}]}"#,
         )
         .unwrap();
         let document = load_document(&directory).unwrap();
         assert_eq!(document.events.len(), 1);
         assert_eq!(document.events[0].id, "real");
         assert_eq!(document.events[0].title, "Real");
-        assert_eq!(document.events[0].category, "Story");
+        assert_eq!(document.events[0].category, "Story Goals");
         std::fs::remove_dir_all(directory).unwrap();
     }
     #[test]

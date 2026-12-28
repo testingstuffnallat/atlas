@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Food Rules — single-purpose Atlas import script."""
+"""Food/Water — single-purpose Atlas import script."""
 
 from lib.script_main import main, run_script
 

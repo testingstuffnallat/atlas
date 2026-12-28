@@ -180,10 +180,11 @@ class Registry:
         def add_section(key: str, explicit: bool) -> None:
             row = self.sections.get(key)
             if row is None:
-                raise ValueError(f"Unknown import section: {key}")
+                raise ValueError("Unknown import section.")
             if row["games"] and game_id not in row["games"]:
                 if explicit:
-                    raise ValueError(f"{row['label']} is not available for {game_id}")
+                    game_label = {"below-zero": "Below Zero"}.get(game_id, "Subnautica")
+                    raise ValueError(f"{row['label']} is not available for {game_label}.")
                 return
             if key not in sections:
                 sections.append(key)
@@ -191,7 +192,7 @@ class Registry:
         def add_artifact(entry: dict) -> None:
             # Catalogue validation fails closed on traversal ids,
             # non-grid grids, wrong palette ids and Mesh Depth
-            # without a named Terrain Grid. A retained Mini2
+            # without a named Terrain Grid. A retained Scanner Terrain
             # mapping may still be named by a delete plan
             # (include_requires=False), never by an import.
             import map_artifacts
@@ -210,7 +211,7 @@ class Registry:
         for checkbox_id in selection.get("checkboxes", []):
             checkbox = self.checkboxes.get(checkbox_id)
             if checkbox is None:
-                raise ValueError(f"Unknown import option: {checkbox_id}")
+                raise ValueError("Unknown import option.")
             for key in checkbox["sections"]:
                 add_section(key, explicit=False)
             for entry in checkbox["artifacts"]:
@@ -219,7 +220,7 @@ class Registry:
         if preset:
             presets = self.data["basic_presets"]
             if preset not in presets:
-                raise ValueError(f"Unknown Basic Setup preset: {preset}")
+                raise ValueError("Unknown Basic Setup preset.")
             spec = presets[preset]
             if game_id in spec:
                 spec = spec[game_id]
@@ -231,7 +232,7 @@ class Registry:
                 if not enabled:
                     continue
                 if card not in self.data["basic_cards"]:
-                    raise ValueError(f"Unknown Basic Setup card: {card}")
+                    raise ValueError("Unknown Basic Setup card.")
                 for key in self.data["basic_cards"][card]:
                     add_section(key, explicit=False)
         for entry in selection.get("artifacts", []):
@@ -259,7 +260,7 @@ class Registry:
                 add_artifact({"kind": "palette", "id": "palette"})
             if entry["kind"] == "mesh-depth":
                 if not entry.get("grid_id"):
-                    raise ValueError("Mesh Depth requires a Terrain Grid")
+                    raise ValueError("Mesh Depth requires a Terrain Grid.")
                 add_artifact({"kind": "mesh", "id": entry["id"]})
                 add_artifact({"kind": "grids", "id": entry["grid_id"]})
         return {"sections": sections, "artifacts": artifacts}
@@ -326,6 +327,29 @@ class Registry:
             "mapping": "sample_mapping",
             "mesh-depth": "build_mesh_depth",
         }
+        def artifact_label(entry: dict) -> str:
+            """Plain progress label naming source and detail,
+            never the raw artifact id."""
+            import map_artifacts
+
+            if entry["kind"] == "palette":
+                return "Texture Palette"
+            option = map_artifacts.BY_ID.get(entry["id"])
+            if option is None:
+                return self.scripts[artifact_scripts[entry["kind"]]]["purpose"]
+            if entry["kind"] == "mesh-depth":
+                grid = map_artifacts.BY_ID.get(entry.get("grid_id"))
+                grid_label = map_artifacts.label(grid) if grid else "Terrain Grid"
+                return (
+                    f"Mesh Depth – {map_artifacts.label(option)} Mesh, "
+                    f"{grid_label} Grid"
+                )
+            source, _, detail = map_artifacts.label(option).partition(" – ")
+            kind = {"grids": "Grid", "mesh": "Mesh", "mapping": "Mapping"}[
+                entry["kind"]
+            ]
+            return f"{source} {kind} – {detail}"
+
         def terrain_stream(entry: dict) -> str:
             source = "mini2" if str(entry["id"]).startswith("mini2") else "full"
             node_id = f"intermediate:terrain-stream:{source}"
@@ -337,7 +361,11 @@ class Registry:
                     "intermediate": "terrain-stream",
                     "source": source,
                     "artifacts": [],
-                    "label": "Terrain stream",
+                    "label": (
+                        "Scanner Terrain Data"
+                        if source == "mini2"
+                        else "Full Terrain Data"
+                    ),
                     "depends_on": [add_intermediate("world-decode")],
                     "resource": "terrain",
                     "estimate": self._terrain_stream_estimate(source),
@@ -369,7 +397,8 @@ class Registry:
                     "script": "build_small_caves",
                     "kind": "artifact-part",
                     "artifact": {"kind": "small-caves", "id": entry["id"]},
-                    "label": "Small Caves",
+                    "label": "Small Caves – "
+                    + artifact_label(entry).replace(" Grid – ", " – "),
                     "depends_on": [terrain_stream(entry)],
                     "resource": "terrain",
                     "estimate": scaled_artifact_estimate(
@@ -397,7 +426,7 @@ class Registry:
                 "script": script,
                 "kind": "artifact",
                 "artifact": entry,
-                "label": self.scripts[script]["purpose"],
+                "label": artifact_label(entry),
                 "depends_on": dependencies,
                 "resource": self.scripts[script]["resource"],
                 "estimate": scaled_artifact_estimate(

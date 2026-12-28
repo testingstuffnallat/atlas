@@ -1,12 +1,12 @@
 use super::*;
 #[test]
-fn biome_mesh_controls_are_gated_by_enable_biome_mesh() {
+fn biome_mesh_controls_are_gated_by_biome_mesh() {
     // Settings carries the Unfinished gate and desktop Map Options
     // shows the Biome Mesh toggle only inside the enabled branch.
     // Biome Mesh is desktop surface only for now, so the web map
     // has no row or payload handling for it.
     let app = include_str!("app.rs");
-    assert!(app.contains("\"Enable Biome Mesh\""));
+    assert!(app.contains("\"Biome Mesh\""));
     let interaction = include_str!("map_screen/interaction.rs");
     let gate = interaction.find("if self.biome_mesh_enabled {").unwrap();
     let toggle = interaction[gate..].find("\"Biome Mesh\"").unwrap() + gate;
@@ -127,9 +127,9 @@ fn grid_availability_notes_match_on_desktop_and_web() {
     let web = include_str!("../web-map/index.html");
     for note in [
         "No imported detail tiles in this import.",
-        "No cave-classified batches in this import.",
+        "No Cave Batches in This Import",
         "No usable surface heights in this import.",
-        "No eligible spawn slots in this import.",
+        "No Eligible Spawn Slots in This Import",
         "No void or world-edge cells in this import.",
     ] {
         assert!(desktop.contains(note), "desktop grid note: {note}");
@@ -169,7 +169,7 @@ fn button_only_rows_use_button_group() {
         ),
         (
             include_str!("map_screen.rs"),
-            "button_group(ui, |ui| {\n                if ui.button(\"Copy Coordinates\")",
+            "button_group(ui, |ui| {\n                if ui\n                    .button(\"Copy Coordinates\")",
         ),
         (
             include_str!("data_manager.rs"),
@@ -414,6 +414,7 @@ fn settings_debug_shows_depth_map_settings_button() {
         terrain_selection_explicit: true,
         terrain_selection_failed: false,
         terrain_selection_attempted: (None, None),
+        reset_terrain_on_import: false,
         map_choices: None,
         map_choices_job: None,
         map_choices_generation: 0,
@@ -695,11 +696,12 @@ fn unfinished_features_default_off_and_preferences_roundtrip() {
             && !flags.alien_arches
             && !flags.brine_pools
             && !flags.blueprint_fragments
+            && !flags.progression
             && !flags.mesh_depth
             && !flags.biome_mesh
             && !flags.mcp
     );
-    // Preferences saved before Enable Mesh Depth existed leave it off.
+    // Preferences saved before Mesh Depth existed leave it off.
     let legacy: Unfinished = serde_json::from_str(r#"{"map_3d":true}"#).unwrap();
     assert!(legacy.map_3d && !legacy.mesh_depth && !legacy.biome_mesh);
     let flags = Unfinished {
@@ -708,6 +710,7 @@ fn unfinished_features_default_off_and_preferences_roundtrip() {
         alien_arches: true,
         brine_pools: true,
         blueprint_fragments: true,
+        progression: true,
         mesh_depth: true,
         biome_mesh: true,
         mcp: true,
@@ -720,6 +723,7 @@ fn unfinished_features_default_off_and_preferences_roundtrip() {
             && loaded.alien_arches
             && loaded.brine_pools
             && loaded.blueprint_fragments
+            && loaded.progression
             && loaded.mesh_depth
             && loaded.biome_mesh
             && loaded.mcp
@@ -727,14 +731,14 @@ fn unfinished_features_default_off_and_preferences_roundtrip() {
 }
 
 #[test]
-fn temperature_map_controls_are_gated_by_unfinished_show_temperature() {
-    // The identical checkbox now lives in Settings → Unfinished,
-    // after Enable Biome Mesh and before AI Control (MCP), rather
+fn temperature_map_controls_are_gated_by_unfinished_temperature() {
+    // The checkbox now lives in Settings → Unfinished, labelled
+    // Temperature, after Biome Mesh and before AI Control (MCP), rather
     // than Appearance. Its existing per-game `show_temperature`
     // preference key and false default are unchanged, so an enabled
     // game stays enabled across the move.
     let app = include_str!("app.rs");
-    assert_eq!(app.matches("\"Show Temperature in Map\"").count(), 1);
+    assert_eq!(app.matches("\"Temperature\"").count(), 1);
     let settings = app
         .split("pub(crate) fn settings(&mut self")
         .nth(1)
@@ -749,7 +753,7 @@ fn temperature_map_controls_are_gated_by_unfinished_show_temperature() {
         .split("\"settings-storage\"")
         .next()
         .unwrap();
-    assert!(!appearance.contains("Show Temperature in Map"));
+    assert!(!appearance.contains("\"Temperature\""));
     let unfinished = settings
         .split("\"settings-unfinished\"")
         .nth(1)
@@ -757,12 +761,12 @@ fn temperature_map_controls_are_gated_by_unfinished_show_temperature() {
         .split("\"settings-mcp\"")
         .next()
         .unwrap();
-    let biome_mesh = unfinished.find("\"Enable Biome Mesh\"").unwrap();
-    let temperature = unfinished.find("\"Show Temperature in Map\"").unwrap();
+    let biome_mesh = unfinished.find("\"Biome Mesh\"").unwrap();
+    let temperature = unfinished.find("\"Temperature\"").unwrap();
     let mcp = unfinished.find("\"AI Control (MCP)\"").unwrap();
     assert!(
         biome_mesh < temperature && temperature < mcp,
-        "Show Temperature in Map sits between Biome Mesh and MCP"
+        "Temperature sits between Biome Mesh and MCP"
     );
     assert!(app.contains(
         "show_temperature: preferences[\"show_temperature\"].as_bool().unwrap_or(false)"
@@ -791,7 +795,7 @@ fn temperature_map_controls_are_gated_by_unfinished_show_temperature() {
     let script = include_str!("../web-map/app.js");
     assert!(!script.contains("showTemperature"));
     assert!(!script.contains("show_temperature"));
-    // Temperature Rules itself remains an ordinary, default Tools
+    // Temperature itself remains an ordinary, default Tools
     // import; only the map section moved behind Unfinished.
     let registry: serde_json::Value =
         serde_json::from_str(include_str!("../importer/registry.json")).unwrap();
@@ -819,17 +823,17 @@ fn temperature_map_controls_are_gated_by_unfinished_show_temperature() {
     );
     let readme = include_str!("../README.md");
     let unfinished_features = readme.split("### Unfinished features").nth(1).unwrap();
-    assert!(unfinished_features.contains("**Show Temperature in Map**"));
+    assert!(unfinished_features.contains("**Temperature**"));
 }
 
 #[test]
-fn mesh_depth_controls_are_gated_by_enable_mesh_depth() {
+fn mesh_depth_controls_are_gated_by_mesh_depth() {
     // Settings carries the Unfinished gate and desktop Map Options
     // shows the Mesh Depth toggle only inside the enabled branch.
     // Mesh Depth is desktop-only for now, so the web map has no row,
     // payload handling or write route for it.
     let app = include_str!("app.rs");
-    assert!(app.contains("\"Enable Mesh Depth\""));
+    assert!(app.contains("\"Mesh Depth\""));
     let interaction = include_str!("map_screen/interaction.rs");
     let gate = interaction.find("if self.mesh_depth_enabled {").unwrap();
     let toggle = interaction.find("\"Mesh Depth\"").unwrap();
@@ -843,6 +847,26 @@ fn mesh_depth_controls_are_gated_by_enable_mesh_depth() {
     let script = include_str!("../web-map/app.js");
     assert!(!script.contains("meshDepth"));
     assert!(!script.contains("mesh_depth"));
+}
+#[test]
+fn progression_is_gated_by_unfinished_and_completion_events_open_events() {
+    // Settings → Unfinished carries the Progression checkbox,
+    // default off (see the roundtrip test); the Tools sidebar
+    // filters the Timeline view on it and the tool itself falls
+    // back to Completion if it was open when turned off. Event
+    // importing is untouched: only the tool is hidden.
+    let app = include_str!("app.rs");
+    assert!(app.contains("\"Progression\""));
+    assert!(app.contains("self.companion.progression_enabled = self.unfinished.progression;"));
+    let companion = include_str!("companion.rs");
+    assert!(companion.contains("|| self.progression_enabled"));
+    assert!(companion.contains("self.view = View::Completion;"));
+    // Completion event rows open Events, not Progression.
+    let completion = include_str!("companion/completion.rs");
+    assert!(completion.contains("\"Open in Events\""));
+    assert!(!completion.contains("Open in Progression"));
+    assert!(app.contains("self.events.select_entry(&id);"));
+    assert!(app.contains("self.screen = AppScreen::Events;"));
 }
 #[test]
 #[cfg_attr(
@@ -907,6 +931,7 @@ fn top_tabs_switch_screens_and_preserve_map_state() {
         terrain_selection_explicit: true,
         terrain_selection_failed: false,
         terrain_selection_attempted: (None, None),
+        reset_terrain_on_import: false,
         map_choices: None,
         map_choices_job: None,
         map_choices_generation: 0,

@@ -578,9 +578,9 @@ impl Crafting {
         let remaining = if covered { 0 } else { node.quantity };
         if node.children.is_empty() {
             let badge_text = if item.ingredients.is_empty() {
-                "Raw material"
+                "Raw Material"
             } else {
-                "Ready to craft"
+                "Ready to Craft"
             };
             let badge_color = if covered {
                 MUTED()
@@ -654,7 +654,7 @@ impl Crafting {
                 if !item.linked_items.is_empty() {
                     ui.label(
                         RichText::new(format!(
-                            "Also produces per craft: {}",
+                            "Also Produces per Craft: {}",
                             item.linked_items
                                 .iter()
                                 .enumerate()
@@ -1108,6 +1108,7 @@ impl Crafting {
                             ui.checkbox(&mut self.selected_only, "Show Selected Only");
                             if ui
                                 .checkbox(&mut self.show_legacy, "Show Legacy Recipes")
+                                    .hover_text_once("Unused recipes: legacy and unobtainable items.")
                                 .changed()
                                 && !self.show_legacy
                             {
@@ -1136,7 +1137,7 @@ impl Crafting {
                     );
                     let items = &browse.items;
                     ui.label(
-                        RichText::new(format!("{} matching items", items.len()))
+                        RichText::new(format!("{} Matching Items", items.len()))
                             .small()
                             .color(MUTED()),
                     );

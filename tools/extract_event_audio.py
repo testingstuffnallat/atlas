@@ -183,7 +183,7 @@ def discover(folder, document, bank_events=()):
                             dict(
                                 id=key,
                                 title=event.rsplit("/", 1)[-1].replace("_", " "),
-                                category="Music",
+                                category="Audio",
                                 message="",
                                 trigger="",
                                 conditions=[],
@@ -222,7 +222,7 @@ def discover(folder, document, bank_events=()):
                 dict(
                     id=key,
                     title=typename,
-                    category="World",
+                    category="World Events",
                     message="",
                     conditions=[],
                     effects=[],
@@ -245,7 +245,7 @@ def discover(folder, document, bank_events=()):
                         dict(
                             id=goal_key,
                             title=goal_key,
-                            category="Story",
+                            category="Story Goals",
                             message="",
                             trigger="",
                             conditions=[file.name + ": " + goal_key],
@@ -380,13 +380,13 @@ def discover(folder, document, bank_events=()):
                     break
         if record is None:
             key = ("music:" if _is_music(event) else "bank-audio:") + event
+            # Music and story cues share the Audio bucket;
+            # only radio cues keep their own.
             category = (
-                "Music"
-                if key.startswith("music:")
-                else "Radio"
+                "Radio"
                 if "/radio/" in lowered
                 or re.match(r"(?i:radio)(?=[A-Z0-9_]|$)", leaf)
-                else "Story audio"
+                else "Audio"
             )
             title = re.sub(
                 r"(?<=[a-z])(?=[A-Z])", " ", leaf.replace("_", " ")

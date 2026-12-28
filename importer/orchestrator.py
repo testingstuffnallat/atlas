@@ -855,7 +855,10 @@ def run_import(plan: dict, registry: Registry) -> dict:
     # until the swap (and composed view) actually lands.
     gate = dataset.gate(output, game_id)
     if gate in ("repair", "future"):
-        raise ValueError(f"Imported data is {gate}; choose another imported-data folder or update Atlas")
+        raise ValueError(
+            "This Imported Data Folder cannot be used. "
+            "Choose another folder or update Atlas."
+        )
     staging_dataset = None
     work_output = output
     if gate != "ready":
@@ -910,7 +913,7 @@ def run_import(plan: dict, registry: Registry) -> dict:
             emit(
                 "section-failed",
                 key=key,
-                message=f"Failed Import: {key}: {message}",
+                message=f"Failed Import: {node['label']}: {message}",
                 detail=detail or message,
             )
         progress.update(node["id"], "failed")
@@ -938,8 +941,8 @@ def run_import(plan: dict, registry: Registry) -> dict:
             fail_node(
                 node,
                 "dependency-failed",
-                "Dependency failed: " + "; ".join(
-                    f"{dep}: {errors.get(dep, 'failed')}"
+                "Also Required data failed to import: " + "; ".join(
+                    f"{by_id[dep]['label']}: {errors.get(dep, 'failed')}"
                     for dep in failed_dependencies
                 ),
             )
@@ -985,18 +988,18 @@ def run_import(plan: dict, registry: Registry) -> dict:
                     key = _node_failure_key(node)
                     if staging_dataset is not None:
                         record_terminal(
-                            node, "staged", f"Staged {key} for publication"
+                            node, "staged", f"Staged {node['label']} for publication"
                         )
                     else:
-                        record_terminal(node, "published", f"Imported {key}")
+                        record_terminal(node, "published", f"Imported {node['label']}")
                         emit(
                             "section-complete",
                             key=key,
-                            message=f"Imported {key}",
+                            message=f"Imported {node['label']}",
                         )
                 elif node["kind"] in ("artifact-part", "intermediate"):
                     record_terminal(
-                        node, "published", f"Completed {node_id}"
+                        node, "published", f"Completed {node['label']}"
                     )
                 results[node_id] = "done"
                 progress.update(node_id, "done", 1.0)
@@ -1005,7 +1008,7 @@ def run_import(plan: dict, registry: Registry) -> dict:
                     node=node_id,
                     seconds=progress.node_elapsed(node_id),
                     message=(
-                        f"Node timing: {node_id} "
+                        f"{node['label']} timing: "
                         f"{progress.node_elapsed(node_id) or 0:.1f}s"
                     ),
                 )
@@ -1017,7 +1020,7 @@ def run_import(plan: dict, registry: Registry) -> dict:
                     traceback.format_exception(type(error), error, error.__traceback__)
                 ).strip()
                 message = str(error) or type(error).__name__
-                print(f"Failed Import: {node_id}: {message}", flush=True)
+                print(f"Failed Import: {node['label']}: {message}", flush=True)
                 print(detail, flush=True)
                 fail_node(node, "failed", message, detail)
                 emit(
@@ -1025,7 +1028,7 @@ def run_import(plan: dict, registry: Registry) -> dict:
                     node=node_id,
                     seconds=progress.node_elapsed(node_id),
                     message=(
-                        f"Node timing: {node_id} "
+                        f"{node['label']} timing: "
                         f"{progress.node_elapsed(node_id) or 0:.1f}s"
                     ),
                 )
@@ -1116,11 +1119,11 @@ def run_import(plan: dict, registry: Registry) -> dict:
                 for node in nodes:
                     if terminal.get(node["id"], {}).get("status") == "staged":
                         key = _node_failure_key(node)
-                        record_terminal(node, "published", f"Imported {key}")
+                        record_terminal(node, "published", f"Imported {node['label']}")
                         emit(
                             "section-complete",
                             key=key,
-                            message=f"Imported {key}",
+                            message=f"Imported {node['label']}",
                         )
                         if key:
                             published_keys.append(key)
@@ -1163,7 +1166,9 @@ def run_delete(plan: dict, registry: Registry) -> dict:
         raise ValueError("Select at least one map artifact or data section to delete.")
     gate = dataset.gate(output, game_id)
     if gate in ("repair", "future"):
-        raise ValueError(f"Imported data is {gate}; delete is unavailable")
+        raise ValueError(
+            "This Imported Data Folder cannot be used, so delete is unavailable."
+        )
     if gate == "ready":
         dataset.delete_sections(output, expanded["sections"], registry)
         for key in expanded["sections"]:
@@ -1232,17 +1237,39 @@ def main(argv=None) -> int:
                 )
                 return 2
             if result["failed_sections"] or result["failed_artifacts"]:
+                import map_artifacts
+
+                def artifact_name(entry):
+                    if entry["kind"] == "palette":
+                        return "Texture Palette"
+                    option = map_artifacts.BY_ID.get(entry["id"])
+                    kind = {
+                        "grids": "Grid",
+                        "mesh": "Mesh",
+                        "mapping": "Mapping",
+                        "mesh-depth": "Mesh Depth",
+                    }.get(entry["kind"], "Map Data")
+                    if option is None:
+                        return kind
+                    source, _, detail = map_artifacts.label(option).partition(
+                        " – "
+                    )
+                    if entry["kind"] == "mesh-depth":
+                        return f"Mesh Depth – {source} – {detail}"
+                    return f"{source} {kind} – {detail}"
+
                 emit(
                     "error",
                     stage="Import failed",
                     message="Some import sections failed: "
                     + "; ".join(
-                        f"{key}: {result['errors'].get('section:' + key, 'failed')}"
+                        f"{registry.sections[key]['label']}: "
+                        f"{result['errors'].get('section:' + key, 'failed')}"
                         for key in result["failed_sections"]
                     )
                     + ("; " if result["failed_sections"] and result["failed_artifacts"] else "")
                     + "; ".join(
-                        f"{a['kind']}:{a['id']}: "
+                        f"{artifact_name(a)}: "
                         + result["errors"].get(
                             f"artifact:{a['kind']}:{a['id']}", "failed"
                         )

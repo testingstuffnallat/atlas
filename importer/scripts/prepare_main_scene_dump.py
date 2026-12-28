@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Main scene dump — single-purpose Atlas import script."""
+"""Main Scene — single-purpose Atlas import script."""
 
 from lib.script_main import main, run_script
 

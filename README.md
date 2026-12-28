@@ -14,7 +14,7 @@ Atlas contains a map, encyclopedia, crafting calculator, base planner and a few 
 > Below Zero works for the 2D map, encyclopedia, crafting, base planning, events and tools. Below Zero saves, the 3D map and map object renders are not enabled yet.
 
 <p align="center">
-  <img src="docs/screenshots/Map-Object.png" alt="Atlas map coloured by biome, with data box locations shown and one selected" width="100%"><br>
+  <img src="docs/screenshots/Map-Object.png" alt="Atlas map coloured by biome, with Data Box locations shown and one selected" width="100%"><br>
   <sub>Map</sub>
 </p>
 
@@ -43,7 +43,7 @@ Atlas contains a map, encyclopedia, crafting calculator, base planner and a few 
       <sub>Progression</sub>
     </td>
     <td width="33%" valign="top">
-      <img src="docs/screenshots/Events.png" alt="Events and radio screen showing a story event, its conditions and audio"><br>
+      <img src="docs/screenshots/Events.png" alt="Events screen showing a story event, its conditions and audio"><br>
       <sub>Events</sub>
     </td>
   </tr>
@@ -54,7 +54,7 @@ Atlas contains a map, encyclopedia, crafting calculator, base planner and a few 
 - **Crafting** – Choose items and quantities, get the raw materials and crafting steps. Can account for what a loaded save already has.
 - **Base Planning** – Create a base in 3D and check materials, structural integrity and power requirements. Bases can be saved, shared and exported as textured `.glb` 3D models. Interior placements may be a little buggy.
 - **Events** – View what triggers radio messages, story events, and game audio. Might be missing some audio connections.
-- **Tools** – Food, Garden, Completion, Base Locations, Progression, Renewables, Saved Bases, Base Sharing, Blueprints, Power Generation and Commands.
+- **Tools** – Food/Water, Garden, Completion, Base Locations, Progression, Renewables, Saved Bases, Base Sharing, Blueprints, Power Generation and Commands.
 - **Saves** – Load a save to see progress, inventories and objects, or bring a saved base into the planner.
 
 ## Download
@@ -69,7 +69,7 @@ Atlas contains a map, encyclopedia, crafting calculator, base planner and a few 
 [All releases, including betas and checksums](https://github.com/testingstuffnallat/atlas/releases)
 
 1. Extract the whole ZIP and keep the files together. Open **Atlas.app** (macOS), **Atlas.exe** (Windows) or **Atlas** (Linux).
-2. Point Atlas at your installed game folder. On macOS, select the whole **Subnautica.app** or **SubnauticaZero.app**, especially for audio import.
+2. Point Atlas at your game installation. On macOS, select the whole **Subnautica.app** or **SubnauticaZero.app**, especially for audio import.
 3. In Basic Setup, choose a map preset — **Low** (fastest and smallest), **Standard** (the default) or **High** (finest terrain, slowest and largest) — and which feature cards to import, or open Advanced Setup for detailed choices. Setup may download extraction tools, pinned by version and checksum. Anything not selected on startup can be imported later from Import Data.
 4. Import runs in the background, with progress at the bottom of the window. First setup needs internet, disk space and can take some time. After that, Atlas works offline.
 
@@ -90,10 +90,10 @@ Most screens work the same for both games, using that game's data. Some things d
 
 **Base Planning:** left-click places a piece, right-click removes, **R** rotates, **↑/↓** change layer, **Esc** deselects. Undo/redo and copy/cut/paste use Cmd on macOS, Ctrl elsewhere. Plans only save when you save them, as a whole workspace or one base at a time, and can be shared as a single `.atlasplan` file or exported as a textured `.glb` 3D model. The planner ignores terrain and does not reproduce every placement or power rule. Details and known limits: [docs/BASE_BUILDING_RULES.md](docs/BASE_BUILDING_RULES.md), [docs/BASE_PLACEMENT_RULES.md](docs/BASE_PLACEMENT_RULES.md).
 
-**Import data** imports, replaces or deletes individual sections (entries, images, recipes, icons, audio, map detail), so you only redo what changed. Keep imported data and saves to yourself.
+**Import Data** imports, replaces or deletes individual sections (Entries, Images, Recipes, Item Icons, Event Audio, map detail), so you only redo what changed. Keep imported data and saves to yourself.
 
 <details>
-<summary>Where imported data is stored</summary>
+<summary>Where the Imported Data Folder is</summary>
 
 In a `data` subfolder of:
 
@@ -101,13 +101,13 @@ In a `data` subfolder of:
 - Windows: `%LOCALAPPDATA%\Atlas`
 - Linux: `~/.local/share/Atlas` (or your `XDG_DATA_HOME`)
 
-Settings can change this folder. The folder you choose then holds everything Atlas writes, imported data for both games, settings, logs, tools and import work, and nothing is written to the default folder above. Existing files are not moved for you, apart from an older imported dataset in the chosen folder being reorganised into its `data` subfolder.
+The **Imported Data Folder** choice in Basic Setup and Settings can change this folder. The folder you choose then holds everything Atlas writes, imported data for both games, settings, logs, tools and import work, and nothing is written to the default folder above. Existing files are not moved for you, apart from an older imported dataset in the chosen folder being reorganised into its `data` subfolder.
 
 </details>
 
 ### Unfinished features
 
-Off by default, enabled individually under **Settings → Unfinished**: the **3D Map** (orbit or first-person terrain, including caves), **Object Renders** (models on the map and in PNG exports, import the models first), **Alien Arches** and **Brine Pools** overlays (separate Unfinished imports, off by default), **Blueprint Fragments** (fragment scan list in Blueprints), **Mesh Depth** (surface depth shaded from an imported mesh sidecar, generated from Import Data), **Biome Mesh** (surface biomes rebuilt as polygons instead of the raster, no reimport needed; see [docs/BIOME_MESH.md](docs/BIOME_MESH.md)), **Show Temperature in Map** (the Temperature section and its separate overlay toggle in Map Options; Temperature Rules remains an ordinary Tools import), and **AI Control (MCP)** (see [docs/MCP.md](docs/MCP.md)). These do not work all that well at the moment and may be laggy or glitchy.
+Off by default under **Settings → Unfinished**: **3D Map**, **Object Renders** (import models first), **Precursor Arches**, **Brine Pools**, **Blueprint Fragments**, **Mesh Depth** ([docs](docs/MESH_DEPTH.md)), **Biome Mesh** ([docs](docs/BIOME_MESH.md)), **Temperature** and **AI Control (MCP)** ([docs](docs/MCP.md)). Precursor Arches, Brine Pools and Mesh Depth also need their Unfinished imports. These may be laggy or glitchy. **Progression** is also unfinished.
 
 **Settings → Debug → Prefer IDs** shows TechType or internal IDs and names instead of titles in list items and entries where that identity is available, with numeric IDs in brackets, for example `PrecursorIonCrystal [42]`. It only changes labels, search still matches titles and IDs, and your own names for markers, plans and sites stay as written.
 
@@ -118,9 +118,9 @@ Off by default, enabled individually under **Settings → Unfinished**: the **3D
 
 ## Troubleshooting
 
-If an import fails, open **Details** on the progress bar and read the log. Every import keeps its own historical log in `logs/imports` inside the Atlas folder, named by local start time, game, import mode and final status, for example `2026-12-24_23-11-59_subnautica_full_12345-0_complete.log`. `atlas-import.log` in the Atlas folder is only the latest copy and is replaced by the next import. Import logs contain local file paths, including your game folder, so check a log before sharing it. Check you selected the game folder, not a save folder, that you have free disk space, and that downloads are reachable. Audio import needs the complete game installation for your OS. Linux needs desktop OpenGL and audio libraries. Close older copies of Atlas before opening an updated one.
+If an import fails, open **Details** on the progress bar and read the log. Every import keeps its own historical log in `logs/imports` inside the Atlas folder, named by local start time, game, import mode and final status, for example `2026-12-24_23-11-59_subnautica_full_12345-0_complete.log`. `atlas-import.log` in the Atlas folder is only the latest copy and is replaced by the next import. Import logs contain local file paths, including your game installation, so check a log before sharing it. Check you selected the game installation, not a save folder, that you have free disk space, and that downloads are reachable. Audio import needs the complete game installation for your OS. Linux needs desktop OpenGL and audio libraries. Close older copies of Atlas before opening an updated one.
 
-For map or terrain-texture problems, launch Atlas with `--log` to record structured runtime diagnostics (Terrain Grids/Mesh selection, terrain mesh and texture loading, detail tiles, and why the textured map did or did not draw). It appends JSON lines to `atlas-runtime.log` in the Atlas app folder listed above; `--log=<path>` chooses another file. Logging is off by default. The flag turns it on in **Settings → Debug → Runtime Log** and it stays on for later launches until switched off there. The log contains local file paths, so check it before sharing. The same applies to **Settings → Debug → Copy Debug Summary**, which includes your Atlas folder and log path.
+For map or terrain-texture problems, launch Atlas with `--log` to record structured runtime diagnostics (Terrain Grid/Mesh selection, terrain mesh and texture loading, detail tiles, and why the textured map did or did not draw). It appends JSON lines to `atlas-runtime.log` in the Atlas app folder listed above; `--log=<path>` chooses another file. Logging is off by default. The flag turns it on in **Settings → Debug → Runtime Log** and it stays on for later launches until switched off there. The log contains local file paths, so check it before sharing. The same applies to **Settings → Debug → Copy Debug Summary**, which includes your Atlas folder and log path.
 
 If Atlas itself crashes, the panic message is written to `atlas-panic.log` in the Atlas folder listed above (each crash replaces the previous one). Check it before sharing, as it can contain local file paths.
 

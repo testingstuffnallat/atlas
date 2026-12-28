@@ -22,7 +22,7 @@ AI control in Settings to disconnect clients. Use a separate ATLAS_HOME for test
 
 Start with `atlas_status`, `atlas_datasets`, and `tools/list`. All commands act on the active
 game. Edits require the exact `game` identifier returned by status; base edits also
-require the current `expected_revision`, preventing a stale agent overwriting a
+require the current `expected_revision`, preventing an out-of-date agent overwriting a
 human's edits. Exports block game switching; imports keep running in the background for their own game. Competing writes are still blocked while an import or export runs.
 
 For resource questions, inspect `atlas_resource_sources` for recovered outcrop,
@@ -96,7 +96,7 @@ operations and 2,000 total components, with a bounded validation budget. Read th
 base state for the exact IDs and plan schema. Captures time out if the renderer
 does not produce a frame; wait for `atlas_base_view.render_ready` and check model
 errors when inspecting a newly loaded design. Map imports can require a reload;
-status reports this and stale map queries are rejected.
+status reports this and out-of-date map queries are rejected.
 
 The local IPC credential is created privately and removed on normal shutdown.
 Use a private user-owned `ATLAS_HOME`; it is shared only with trusted MCP client
@@ -164,12 +164,12 @@ basis of whole-deposit yields, including prefabs with no TechType. Non-guarantee
 deposit chances are not converted to a midpoint estimate. Crop growth follows
 authored seed/plant identities. Fruit capacity is separate from per-event yield:
 newly grown fruit plants can refill one fruit per interval rather than producing
-their entire capacity at each harvest. Refresh Food and Resource Renewal to
-upgrade older crop imports; its prefab dependency is refreshed automatically.
+their entire capacity at each harvest. Reimport Food/Water and Resource Renewal to
+upgrade older crop imports; their Also Required data is reimported automatically.
 
 `atlas_companion {game,view:"sites"}` opens Base Locations and reads its saved
 sites/radius. Other views include food, garden, resources, fuel and blueprints;
-the result includes current farm state and extracted food/renewable rules.
+the result includes current farm state and extracted Food/Water and Resource Renewal data.
 `atlas_base_options {parent_id}` returns world-space sockets, connected/occupied
 wall slots and currently eligible attachments with the plan revision. These
 queries do not modify saved designs.
@@ -180,7 +180,7 @@ are included, with recipe provenance in the source breakdown. Converted outputs
 are not additional wild objects: do not add their input and output rows together.
 The acquisition catalog also lists active crafting recipes and their ingredients.
 
-Food/garden scenarios can be queried without editing the UI plan:
+Food/Water and Garden scenarios can be queried without editing the UI plan:
 `atlas_companion {game:"subnautica",hours:8,crops:{Melon:4}}`.
 Use the exact TechTypes returned by that tool; the example crop may differ by
 game/import. Optional `packed` quantities use the GUI's meal decay helper. The

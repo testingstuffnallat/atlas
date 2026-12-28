@@ -24,7 +24,7 @@
 //! Grid ids are the catalogue ids with a distinct raster
 //! (`mini2-4m`, `mini2-2m`, `mini2-1m`, `full-4m`, `full-2m`,
 //! `full-1m`); mesh and mapping ids are every catalogue id, so a
-//! 1/2 m mesh pairs with the 1 m grid. Below Zero has no Mini2
+//! 1/2 m mesh pairs with the 1 m grid. Below Zero has no Scanner Terrain
 //! Scanner options.
 
 use crate::Game;
@@ -92,7 +92,7 @@ fn game_options(game: Game) -> Vec<OptionRecord> {
         .collect()
 }
 
-/// Terrain mesh options for one game. Below Zero has no Mini2
+/// Terrain mesh options for one game. Below Zero has no Scanner Terrain
 /// Scanner meshes.
 pub fn mesh_options(game: Game) -> Vec<OptionRecord> {
     game_options(game)
@@ -126,10 +126,10 @@ pub fn grid_id_for(id: &str) -> Option<String> {
         .map(|grid| grid.id)
 }
 
-/// Mini2 texture mapping is no longer offered or usable:
+/// Scanner Terrain texture mapping is no longer offered or usable:
 /// existing mapping data is retained (and stays deletable), but
 /// it never composes into a view, never counts as usable, and
-/// saved or legacy selections naming it are stripped. Mini2
+/// saved or legacy selections naming it are stripped. Scanner Terrain
 /// grids and meshes themselves are unaffected.
 pub fn mapping_offered(id: &str) -> bool {
     option(id).is_some_and(|option| option.source != "mini2")
@@ -139,10 +139,10 @@ pub fn is_mini2_mapping(artifact: &ArtifactRef) -> bool {
     artifact.kind == ArtifactKind::Mapping && !mapping_offered(&artifact.id)
 }
 
-/// Source label: Full Terrain or Mini2 Scanner.
+/// Source label: Full Terrain or Scanner Terrain.
 pub fn source_label(option: &OptionRecord) -> &'static str {
     if option.source == "mini2" {
-        "Mini2 Scanner"
+        "Scanner Terrain"
     } else {
         "Full Terrain"
     }
@@ -305,13 +305,13 @@ impl ArtifactRef {
                     source_label(option),
                     grid_cell_label(option)
                 ),
-                None => format!("Terrain Grid – {}", self.id),
+                None => "Terrain Grid".to_owned(),
             },
             ArtifactKind::Mesh => match option(&self.id) {
                 Some(option) => {
                     format!("{} Mesh – {}", source_label(option), detail_label(option))
                 }
-                None => format!("Terrain Mesh – {}", self.id),
+                None => "Terrain Mesh".to_owned(),
             },
             ArtifactKind::Mapping => match option(&self.id) {
                 Some(option) => format!(
@@ -319,18 +319,18 @@ impl ArtifactRef {
                     source_label(option),
                     detail_label(option)
                 ),
-                None => format!("Texture Mapping – {}", self.id),
+                None => "Texture Mapping".to_owned(),
             },
             ArtifactKind::MeshDepth => {
                 let mesh = option(&self.id)
                     .map(|o| o.label.clone())
-                    .unwrap_or_else(|| self.id.clone());
+                    .unwrap_or_else(|| "Terrain Mesh".to_owned());
                 let grid = self
                     .grid_id
                     .as_deref()
                     .and_then(option)
                     .map(|o| o.label.clone())
-                    .unwrap_or_else(|| self.grid_id.clone().unwrap_or_default());
+                    .unwrap_or_else(|| "Terrain Grid".to_owned());
                 format!("Mesh Depth – {mesh} Mesh, {grid} Grid")
             }
         }
@@ -456,7 +456,7 @@ pub fn spec_json(
     artifacts: &[ArtifactRef],
     regenerate_dependents: bool,
 ) -> serde_json::Value {
-    // Imports never build a Mini2 mapping; deletes still name
+    // Imports never build a Scanner Terrain mapping; deletes still name
     // it, so retained data stays removable.
     let offered: Vec<&ArtifactRef> = artifacts
         .iter()
@@ -1995,7 +1995,7 @@ pub fn statuses_for(game: Game, root: &Path) -> Statuses {
                     .any(|mesh| mesh.artifact.id == option.id && mesh.ready);
             if status.ready && !mapping_offered(&option.id) {
                 // Retained but not usable or offered.
-                status.detail = Some("Mini2 Texture Mapping Is Not Available".to_owned());
+                status.detail = Some("Scanner Terrain Texture Mapping Is Not Available".to_owned());
             } else if status.ready && !status.usable && status.detail.is_none() {
                 status.detail = Some(if !palette.ready {
                     "Texture Palette Is Not Imported".to_owned()
@@ -2478,7 +2478,7 @@ pub fn plan_import(
     statuses: &Statuses,
     regenerate_dependents: bool,
 ) -> ImportPlan {
-    // A Mini2 mapping is never imported or regenerated, and is
+    // A Scanner Terrain mapping is never imported or regenerated, and is
     // not listed affected either: it is already unavailable.
     let requested: Vec<ArtifactRef> = requested
         .iter()
@@ -2671,7 +2671,7 @@ pub fn compose_view(
     mesh: Option<&str>,
 ) -> Result<PathBuf, String> {
     // Verification is game-agnostic here: the catalogue superset
-    // covers Mini2 pairs a Below Zero status list would hide.
+    // covers Scanner Terrain pairs a Below Zero status list would hide.
     let statuses = statuses_for(Game::Subnautica, root);
     compose_view_with_statuses(root, grid, mesh, &statuses)
 }
@@ -2686,12 +2686,12 @@ pub fn compose_view_with_statuses(
 ) -> Result<PathBuf, String> {
     let _compose_guard = COMPOSE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let grid_id = grid
-        .map(|id| grid_id_for(id).ok_or_else(|| format!("Unknown Terrain Grid {id}")))
+        .map(|id| grid_id_for(id).ok_or_else(|| "Unknown Terrain Grid".to_owned()))
         .transpose()?;
     if let Some(mesh) = mesh
         && option(mesh).is_none()
     {
-        return Err(format!("Unknown Terrain Mesh {mesh}"));
+        return Err("Unknown Terrain Mesh".into());
     }
     if let Some(grid) = &grid_id
         && !statuses.ready(&ArtifactRef::grid(grid))
@@ -2904,7 +2904,7 @@ pub fn publish_mesh_depth(
     let _compose_guard = COMPOSE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let artifact = ArtifactRef::mesh_depth(mesh_id, grid_id);
     if !artifact.is_valid() {
-        return Err(format!("Unknown Mesh Depth Pair {mesh_id} / {grid_id}"));
+        return Err("Unknown Mesh Depth Pair".to_owned());
     }
     let source = if generated.join("mesh-depth/manifest.json").is_file() {
         generated.join("mesh-depth")
@@ -2934,15 +2934,11 @@ pub fn publish_mesh_depth(
         let mesh_sha = read_manifest(&ArtifactRef::mesh(mesh_id).dir(root))
             .and_then(|m| manifest_file_sha(&m, "mesh3d/terrain.bin"))
             .filter(|sha| is_sha256(sha))
-            .ok_or_else(|| {
-                format!("Mesh Depth Requires The Published Terrain Mesh {mesh_id} Manifest Hash")
-            })?;
+            .ok_or_else(|| "Mesh Depth Requires The Published Terrain Mesh".to_owned())?;
         let grid_sha = read_manifest(&ArtifactRef::grid(grid_id).dir(root))
             .and_then(|m| manifest_file_sha(&m, "depth-surface.bin"))
             .filter(|sha| is_sha256(sha))
-            .ok_or_else(|| {
-                format!("Mesh Depth Requires The Published Terrain Grid {grid_id} Manifest Hash")
-            })?;
+            .ok_or_else(|| "Mesh Depth Requires The Published Terrain Grid".to_owned())?;
         let identity =
             root_identity(root).ok_or("Mesh Depth Requires An Imported Dataset Manifest")?;
         refresh_artifact_manifest(
@@ -3158,8 +3154,8 @@ mod tests {
         assert_eq!(detail_label(option("full-half").unwrap()), "1/2 m");
         assert_eq!(raster_label(full), "4096 × 4096");
         let mini2 = option("mini2-2m").unwrap();
-        assert_eq!(mini2.label, "Mini2 Scanner – 2 m");
-        assert_eq!(source_label(mini2), "Mini2 Scanner");
+        assert_eq!(mini2.label, "Scanner Terrain – 2 m");
+        assert_eq!(source_label(mini2), "Scanner Terrain");
         assert_eq!(grid_id_for("full-quarter").as_deref(), Some("full-1m"));
         assert_eq!(grid_id_for("mini2-1m").as_deref(), Some("mini2-1m"));
         assert_eq!(grid_id_for("nope"), None);
@@ -3294,7 +3290,7 @@ mod tests {
         assert!(view.join("depth-surface.bin").is_file());
         assert!(view.join("mesh3d/terrain.bin").is_file());
         assert!(view.join("mesh-depth/manifest.json").is_file());
-        // Mini2 mapping never composes colours into the view.
+        // Scanner Terrain mapping never composes colours into the view.
         assert!(!view.join("terrain-colours").exists());
         let profile = read_json_capped(&view.join("profile.json"), 1024 * 1024).unwrap();
         assert_eq!(profile["grid_id"], "mini2-4m");
@@ -3423,7 +3419,7 @@ mod tests {
         write_artifacts(&root);
         let statuses = statuses_for(Game::Subnautica, &root);
         // Mesh reimport regenerates Mesh Depth, never the
-        // retained Mini2 mapping.
+        // retained Scanner Terrain mapping.
         let plan = plan_import(&[ArtifactRef::mesh("mini2-4m")], &statuses, true);
         assert!(plan.prerequisites.is_empty());
         assert!(!plan.regenerate.contains(&ArtifactRef::mapping("mini2-4m")));
@@ -3432,14 +3428,14 @@ mod tests {
                 .contains(&ArtifactRef::mesh_depth("mini2-4m", "mini2-4m"))
         );
         // Without regeneration Mesh Depth is affected; the
-        // Mini2 mapping is already unavailable, so unlisted.
+        // Scanner Terrain mapping is already unavailable, so unlisted.
         let plan = plan_import(&[ArtifactRef::mesh("mini2-4m")], &statuses, false);
         assert!(plan.regenerate.is_empty());
         assert_eq!(
             plan.affected,
             vec![ArtifactRef::mesh_depth("mini2-4m", "mini2-4m")]
         );
-        // Requesting a Mini2 mapping import plans nothing.
+        // Requesting a Scanner Terrain mapping import plans nothing.
         let plan = plan_import(&[ArtifactRef::mapping("mini2-4m")], &statuses, true);
         assert!(plan.artifacts().is_empty());
         let spec = spec_json("import", &[ArtifactRef::mapping("mini2-4m")], true);

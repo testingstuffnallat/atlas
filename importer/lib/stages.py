@@ -548,7 +548,7 @@ def sample_mapping(context, node):
     importer = _imp(context)
     identity = node["artifact"]["id"]
     if identity.startswith("mini2"):
-        raise ValueError("Mini2 Texture Mapping is disabled")
+        raise ValueError("Scanner Terrain Texture Mapping is disabled")
     mesh_folder = context.output / "map-artifacts/meshes" / identity
     palette_folder = context.output / "map-artifacts/palette"
     stage_root = context.scratch / f"mapping-{identity}-{uuid.uuid4().hex}"

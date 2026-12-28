@@ -233,11 +233,15 @@ pub fn expand_selection(
     };
     let add_section = |key: &str, explicit: bool, out: &mut Vec<String>| {
         let Some(part) = section(key) else {
-            return Err(format!("Unknown import section: {key}"));
+            return Err::<(), String>("Unknown import section.".into());
         };
         if !supported(part) {
             if explicit {
-                return Err(format!("{} is not available for {}", part.label, game.id()));
+                return Err(format!(
+                    "{} is not available for {}.",
+                    part.label,
+                    game.label()
+                ));
             }
             return Ok(());
         }
@@ -251,13 +255,13 @@ pub fn expand_selection(
             entry.kind.as_str(),
             "grids" | "mesh" | "palette" | "mapping" | "mesh-depth"
         ) {
-            return Err(format!("Unknown map artifact kind: {}", entry.kind));
+            return Err::<(), String>("Unknown map data kind.".into());
         }
         if entry.kind == "mapping" && entry.id.starts_with("mini2") {
-            return Err("Mini2 Texture Mapping is disabled".into());
+            return Err::<(), String>("Scanner Terrain Texture Mapping is not available.".into());
         }
         if game == atlas_core::Game::BelowZero && entry.id.starts_with("mini2") {
-            return Err("Mini2 Scanner is not available for Below Zero".into());
+            return Err::<(), String>("Scanner Terrain is not available for Below Zero.".into());
         }
         if !out.contains(entry) {
             out.push(entry.clone());
@@ -269,7 +273,7 @@ pub fn expand_selection(
     }
     for id in checkboxes {
         let Some(box_) = checkbox(id) else {
-            return Err(format!("Unknown import option: {id}"));
+            return Err("Unknown import option.".into());
         };
         for key in &box_.sections {
             add_section(key, false, &mut out_sections)?;
@@ -280,7 +284,7 @@ pub fn expand_selection(
     }
     if let Some(preset_id) = basic_preset_id {
         let Some(spec) = basic_preset(preset_id, game) else {
-            return Err(format!("Unknown Basic Setup preset: {preset_id}"));
+            return Err("Unknown Basic Setup preset.".into());
         };
         for key in &spec.sections {
             add_section(key, false, &mut out_sections)?;
@@ -293,7 +297,7 @@ pub fn expand_selection(
                 continue;
             }
             if !registry().basic_cards.contains_key(card) {
-                return Err(format!("Unknown Basic Setup card: {card}"));
+                return Err("Unknown Basic Setup card.".into());
             }
             for key in basic_card_sections(card) {
                 add_section(key, false, &mut out_sections)?;
@@ -334,7 +338,7 @@ pub fn expand_selection(
             }
             "mesh-depth" => {
                 let Some(grid_id) = &entry.grid_id else {
-                    return Err("Mesh Depth requires a Terrain Grid".into());
+                    return Err("Mesh Depth requires a Terrain Grid.".into());
                 };
                 add_artifact(
                     &ArtifactSelection::new("mesh", &entry.id),
@@ -360,7 +364,7 @@ pub fn expand_selection(
 /// Returns (bytes, seconds, unknown).
 /// Rough per-detail scaling for map artifacts. Registry artifact
 /// estimates are the measured Full Terrain 1 m values; other
-/// details scale by expected data volume, and the Mini2 scanner
+/// details scale by expected data volume, and the Scanner Terrain
 /// source is a small fraction of Full Terrain.
 /// Registry Mesh Depth estimate basis resolution (the product
 /// default); other resolutions scale by raster area.
@@ -731,7 +735,7 @@ impl SectionStatus {
             Self::Partial => "Partial",
             Self::NotImported => "Not Imported",
             Self::FailedImport => "Failed Import",
-            Self::Stale => "Stale",
+            Self::Stale => "Out of Date",
         }
     }
 }

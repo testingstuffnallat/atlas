@@ -87,10 +87,10 @@ impl Dashboard {
                 .map(Vec::len)
                 .unwrap_or(0);
             card(ui, |ui| {
-                ui.strong("Share a base design");
+                ui.strong("Share a Base Design");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.share_name)
-                        .hint_text("Base plan name")
+                        .hint_text("Base Plan Name")
                         .desired_width(ui.available_width()),
                 );
                 metrics(ui, &[("Base Pieces", pieces.to_string())]);
@@ -104,7 +104,7 @@ impl Dashboard {
                         ui,
                         &mut self.share_path,
                         reserved,
-                        Some("Path to a .atlasplan file"),
+                        Some("Path to a .atlasplan File"),
                     );
                     let choose = ui.add_enabled(
                         self.picker.is_none(),
@@ -192,13 +192,13 @@ impl Dashboard {
             {
                 let mut export_model = false;
                 card(ui, |ui| {
-                    ui.strong(format!("Ready to load: {}", plan.name));
+                    ui.strong(format!("Ready to Load: {}", plan.name));
                     let count = |key| base[key].as_array().map(Vec::len).unwrap_or(0).to_string();
                     metrics(
                         ui,
                         &[
                             ("Base Pieces", count("placements")),
-                            ("Interior pieces", count("attachments")),
+                            ("Attachments", count("attachments")),
                         ],
                     );
                     let preview_error = crate::companion_model::validate_base_value(base).err();

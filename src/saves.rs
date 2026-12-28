@@ -130,10 +130,10 @@ impl Saves {
             ui.label(egui::RichText::new(format!("Save: {name}")).small())
                 .hover_text_once(folder);
             if coverage_partial(save) {
-                ui.colored_label(crate::ui_polish::GOLD(), "Partial read").hover_text_once("Some records or positions could not be read. Open Save details for counts.");
+                ui.colored_label(crate::ui_polish::GOLD(), "Partial Read").hover_text_once("Some records or positions could not be read. Open Save details for counts.");
             }
             if self.error.is_some() {
-                ui.colored_label(crate::ui_polish::GOLD(), "Previous save – refresh failed");
+                ui.colored_label(crate::ui_polish::GOLD(), "Previous Save, Refresh Failed");
             } else if self.receiver.is_some() {
                 crate::ui_polish::loading_row(ui, "Refreshing…");
             } else if let Some(age) = self.loaded.and_then(|time| time.elapsed().ok()) {
@@ -225,7 +225,7 @@ impl Saves {
             }
             let time = save["game_info"]["gameTime"].as_u64().unwrap_or(0);
             ui.label(format!(
-                "Play time: {}, Game build {}",
+                "Play Time: {}, Game Build {}",
                 crate::format::duration_short(time as f64),
                 save["game_info"]["changeSet"]
             ));
@@ -241,13 +241,13 @@ impl Saves {
             let sections: Vec<(&str, &str, Vec<SaveRow>)> = [
                 ("encyclopedia", "Discovered Encyclopedia"),
                 ("pda_log", "Recorded PDA Messages"),
-                ("pending_radio", "Queued radio messages"),
+                ("pending_radio", "Queued Radio Messages"),
                 ("scheduled", "Scheduled Goals"),
                 ("completed_goals", "Completed Goals"),
-                ("scanned_tech", "Completed scans"),
+                ("scanned_tech", "Completed Scans"),
                 ("partial_scans", "Partial Scans"),
-                ("known_tech", "Additional unlocked technology"),
-                ("analyzed_tech", "Analysed technology"),
+                ("known_tech", "Additional Unlocked Technology"),
+                ("analyzed_tech", "Analysed Technology"),
             ]
             .into_iter()
             .map(|(key, title)| {
@@ -264,7 +264,7 @@ impl Saves {
             let total: usize = sections.iter().map(|(_, _, rows)| rows.len()).sum();
             let shown: usize = sections.iter().map(|(_, _, rows)| matching(rows)).sum();
             ui.weak(format!(
-                "{} of {} records, in save order",
+                "{} of {} Records, in Save Order",
                 crate::format::grouped(shown),
                 crate::format::grouped(total)
             ));
@@ -338,7 +338,7 @@ impl SaveRow {
                 None,
                 partial.fraction,
                 &partial.status,
-                crate::ui_polish::BAR_HEIGHT,
+                crate::ui_polish::standard_bar_height(ui),
             );
         }
     }
@@ -353,7 +353,10 @@ fn tech_row(save: &Value, id: u64) -> SaveRow {
             (name != tech).then(|| name.to_owned()),
         ),
         (Some(name), Some(tech)) => (name.to_owned(), Some(format!("{tech} [{id}]"))),
-        _ => (id.to_string(), None),
+        _ => (
+            format!("Unknown Technology – {id}"),
+            Some("Unresolved".into()),
+        ),
     };
     let search = format!("{text} {} {id}", tech.unwrap_or_default()).to_lowercase();
     SaveRow {
@@ -373,7 +376,7 @@ fn entry_row(save: &Value, key: &str) -> SaveRow {
             (key.to_owned(), (title != key).then(|| title.to_owned()))
         }
         Some(title) => (title.to_owned(), (title != key).then(|| key.to_owned())),
-        None => (key.to_owned(), None),
+        None => (key.to_owned(), Some("Unresolved".into())),
     };
     let search = format!("{text} {key}").to_lowercase();
     SaveRow {
@@ -424,15 +427,15 @@ fn partial_row(save: &Value, value: &Value) -> SaveRow {
     let progress = value["progress"].as_f64().unwrap_or_default();
     let (fraction, status) = if (0.0..=1.0).contains(&progress) {
         let scans = match required {
-            Some(required) => format!("{unlocked} of {required} scans"),
-            None => format!("{unlocked} scanned"),
+            Some(required) => format!("{unlocked} of {required} Scans"),
+            None => format!("{unlocked} Scanned"),
         };
         (
             Some(progress as f32),
             format!("{}%, {scans}", (progress * 100.0).round() as u64),
         )
     } else {
-        (None, format!("Progress {progress}, {unlocked} scanned"))
+        (None, format!("Progress {progress}, {unlocked} Scanned"))
     };
     row.search.push_str(&format!(
         " {status} {}",
@@ -454,7 +457,7 @@ fn save_row(save: &Value, key: &str, value: &Value) -> SaveRow {
                 - save["world_time"].as_f64().unwrap_or_default();
             row.badges.push((
                 format!(
-                    "{} from save time",
+                    "{} From Save Time",
                     crate::format::duration_seconds(remaining.max(0.))
                 ),
                 crate::ui_polish::MUTED(),
@@ -485,16 +488,16 @@ pub fn scheduled_remaining(save: &Value, id: &str) -> Option<f64> {
 /// A queued radio goal is not evidence that the message was played.
 pub fn event_status(save: &Value, id: &str) -> &'static str {
     if id.starts_with("world:") {
-        return "Not tracked";
+        return "Not Tracked";
     }
     if contains(save, "pending_radio", id) {
-        "Queued on radio"
+        "Queued on Radio"
     } else if contains(save, "completed_goals", &format!("OnPlay{id}")) {
         "Played"
     } else if contains(save, "pda_log", id) {
         "Recorded in PDA"
     } else if contains(save, "completed_goals", id) {
-        "Goal completed"
+        "Goal Completed"
     } else if save["scheduled"].as_array().is_some_and(|v| {
         v.iter().any(|g| {
             g["goal"]
@@ -504,7 +507,7 @@ pub fn event_status(save: &Value, id: &str) -> &'static str {
     }) {
         "Scheduled"
     } else {
-        "Not recorded in this save"
+        "Not Recorded in This Save"
     }
 }
 fn cells_cache_coverage_note(coverage: &Value) -> Option<String> {
@@ -571,7 +574,7 @@ pub fn coverage_ui(ui: &mut egui::Ui, save: &Value) {
         ui.colored_label(
             crate::ui_polish::GOLD(),
             format!(
-                "Partial read: {} skipped, {} unresolved positions",
+                "Partial Read: {} Skipped, {} Unresolved Positions",
                 crate::format::plural(skipped, "record", "records"),
                 crate::format::grouped(unresolved)
             ),
@@ -772,18 +775,18 @@ mod tests {
         assert!(row.badges.iter().any(|(badge, _)| badge == "Locked"));
         let partial = row.partial.unwrap();
         assert_eq!(partial.fraction, Some(0.0));
-        assert_eq!(partial.status, "0%, 0 of 3 scans");
+        assert_eq!(partial.status, "0%, 0 of 3 Scans");
         assert!(!row.search.contains('{'));
         let unresolved = super::tech_row(&save, 999);
-        assert_eq!(unresolved.label, "999");
+        assert_eq!(unresolved.label, "Unknown Technology – 999");
     }
     #[test]
     fn queued_radio_is_not_reported_as_played() {
         let save = serde_json::json!({"completed_goals":["RadioBounceBack"],"pending_radio":["RadioBounceBack"]});
         assert_eq!(
             super::event_status(&save, "radiobounceback"),
-            "Queued on radio"
+            "Queued on Radio"
         );
-        assert_eq!(super::event_status(&save, "world:explosion"), "Not tracked");
+        assert_eq!(super::event_status(&save, "world:explosion"), "Not Tracked");
     }
 }

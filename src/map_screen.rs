@@ -178,9 +178,9 @@ pub(crate) struct Atlas {
     pub(crate) floating_island_bounds: Option<[f32; 4]>,
     pub(crate) alternate_surface: Option<maps::MapView>,
     pub(crate) surface_has_island: bool,
-    /// Settings → Unfinished → Enable Mesh Depth. The Map Options
+    /// Settings → Unfinished → Mesh Depth. The Map Options
     /// Mesh Depth toggle is only shown while this is on.
-    /// Settings → Unfinished → Enable Biome Mesh. The Map Options
+    /// Settings → Unfinished → Biome Mesh. The Map Options
     /// Biome Mesh toggle is only shown while this is on.
     pub(crate) biome_mesh_enabled: bool,
     /// Map Options choice; defaults on so the reconstructed
@@ -542,7 +542,7 @@ impl Atlas {
         } else {
             let (width, height, biomes, cave_intervals, views) =
                 crate::map_profile_view::placeholder_prepared(&meta, &batches)
-                    .expect("Placeholder Terrain Grids");
+                    .expect("Placeholder Terrain Grid");
             let mut meta = meta;
             meta.width = width;
             meta.height = height;
@@ -1116,7 +1116,7 @@ impl Atlas {
             return "Mesh Depth Off".into();
         }
         if !self.grids_available {
-            return "No Terrain Grids".into();
+            return "No Terrain Grid".into();
         }
         if !self.mesh_available {
             return "No Terrain Mesh".into();
@@ -1635,7 +1635,7 @@ impl Atlas {
     }
     pub(crate) fn biome_mesh_note(&self) -> String {
         if !self.grids_available {
-            return "No Terrain Grids".into();
+            return "No Terrain Grid".into();
         }
         if !self.biome_mesh_enabled {
             return "Biome Mesh Off".into();
@@ -1974,19 +1974,15 @@ impl Atlas {
                         let mut checked = self.filters.selected.contains(key);
                         let help = match key {
                             "Item" => {
-                                "An enabled root Pickupable component exists; scripts may currently prevent pickup."
+                                "The object has a pickup component, though scripts may currently prevent pickup."
                             }
-                            "Pickupable" => {
-                                "The enabled root Pickupable component starts with isPickupable set to true."
-                            }
+                            "Pickupable" => "The object starts out pickupable.",
                             "Scannable" => {
-                                "Has a matching entry in the game's scanner table. Unknown TechTypes are omitted."
+                                "Has a matching entry in the game's scanner table. Objects with no known type are omitted."
                             }
-                            "Interactive" => {
-                                "Has an enabled component implementing the game's hand interaction interface."
-                            }
-                            "Scenery" | "Technical" => {
-                                "Browsing classification from the game's prefab paths and extracted components."
+                            "Interactive" => "The object can be interacted with by hand.",
+                            "SceneryTechnical" => {
+                                "Scenery and technical objects, from the game's prefab paths and extracted components."
                             }
                             _ => "Match this type in the object browser and biome inventory.",
                         };
@@ -2010,7 +2006,7 @@ impl Atlas {
     }
     pub(crate) fn biome_panel(&mut self, ui: &mut egui::Ui) {
         if !self.grids_available {
-            ui.weak("No Terrain Grids");
+            ui.weak("No Terrain Grid");
             return;
         }
         let Some(b) = self.selected_biome else {
@@ -2095,7 +2091,7 @@ impl Atlas {
                     let site = &self.overlays.sites[i];
                     ui.strong(self.site_name(site));
                     for (key, value) in &site.properties {
-                        ui.label(format!("{key}: {value}"));
+                        ui.label(format!("{}: {value}", key.replace(" \u{00b7} ", ", ")));
                     }
                     if self.names.show_paths {crate::ui_polish::collapsing_header(ui, "Object Identifiers").show(ui, |ui| {
                         ui.label(egui::RichText::new(&site.prefab).small().weak());
@@ -2119,7 +2115,7 @@ impl Atlas {
                     .unwrap_or_else(|| vec![i]);
                 let mut chosen = i;
                 if variants.len() > 1 {
-                    crate::ui_polish::combo_box(ui, "prefab_variant", "Object variant", |ui| {
+                    crate::ui_polish::combo_box(ui, "prefab_variant", "Object Variant", |ui| {
                             for (number,id) in variants.iter().enumerate() {
                                 ui.selectable_value(
                                     &mut chosen,
@@ -2134,7 +2130,7 @@ impl Atlas {
                 ui.strong(self.names.label(e));
                 ui.label(format!("Pickupable: {}", self.filters.pickupable(e))).hover_text_once("The game's default for this object. Scripts, containment and inventory room can change whether pickup succeeds.");
                 let tech = self.names.tech_name(e).unwrap_or(&e.tech);
-                if !tech.is_empty() && (self.names.show_techtype || self.names.show_techtype_id) { ui.label(format!("Internal name: {}", self.names.label(e))); }
+                if !tech.is_empty() && (self.names.show_techtype || self.names.show_techtype_id) { ui.label(format!("Internal Name: {}", self.names.label(e))); }
                 let mut properties = BTreeMap::new();
                 for key in [
                     self.tech_info["by_tech"].get(tech),
@@ -2182,7 +2178,7 @@ impl Atlas {
                         }
                     });
                 if let Some(site) = self.overlays.sites.iter().find(|site| site.prefab == e.prefab) {
-                    for (key, value) in &site.properties { ui.label(format!("{key}: {value}")); }
+                    for (key, value) in &site.properties { ui.label(format!("{}: {value}", key.replace(" \u{00b7} ", ", "))); }
                 }
                 if self.names.show_prefab || self.names.show_paths {crate::ui_polish::collapsing_header(ui, "Object Identifiers").show(ui, |ui| {
                     if self.names.show_paths {ui.label(egui::RichText::new(&e.prefab).small().weak());}
@@ -2216,7 +2212,11 @@ impl Atlas {
             let pos = [pin.position[0], pin.height.unwrap_or(0.0), pin.position[1]];
             let mut remove = false;
             crate::ui_polish::button_group(ui, |ui| {
-                if ui.button("Copy Coordinates").clicked() {
+                if ui
+                    .button("Copy Coordinates")
+                    .hover_text_once("Copy these coordinates")
+                    .clicked()
+                {
                     ui.ctx()
                         .copy_text(format!("{:.1} {:.1} {:.1}", pos[0], pos[1], pos[2]));
                 }
@@ -2246,7 +2246,11 @@ impl Atlas {
                     self.visited.remove(&key);
                 }
             }
-            if ui.button("Copy Coordinates").clicked() {
+            if ui
+                .button("Copy Coordinates")
+                .hover_text_once("Copy these coordinates")
+                .clicked()
+            {
                 ui.ctx().copy_text(format!("{x:.1} {y:.1} {z:.1}"));
             }
             if self.names.show_paths {
@@ -2275,7 +2279,7 @@ impl Atlas {
                     if raw_name.is_empty()
                         || raw_name == object["class_id"].as_str().unwrap_or_default()
                     {
-                        "Unidentified saved object".to_owned()
+                        "Unidentified Saved Object".to_owned()
                     } else {
                         raw_name.to_owned()
                     }
@@ -2287,7 +2291,7 @@ impl Atlas {
                     .unwrap_or_default()
                     .eq_ignore_ascii_case(&title)
             {
-                ui.label(object["category"].as_str().unwrap_or("Saved object"));
+                ui.label(object["category"].as_str().unwrap_or("Saved Object"));
             }
             let p = &object["position"];
             crate::ui_polish::coordinates(
@@ -2308,9 +2312,9 @@ impl Atlas {
                     }
                 }
                 for (key, title) in [
-                    ("Player", "Player inventory"),
+                    ("Player", "Player Inventory"),
                     ("Equipment", "Equipment"),
-                    ("Pending", "Pending items"),
+                    ("Pending", "Pending Items"),
                 ] {
                     if let Some(items) = save["inventories"][key].as_array() {
                         ui.strong(title);
@@ -2352,10 +2356,11 @@ impl Atlas {
                 .and_then(|v| v["slots"].as_array())
                 .and_then(|v| v.get(i))
         {
-            crate::ui_polish::heading(ui, "Loaded Possible Slot");
+            crate::ui_polish::heading(ui, "Loaded Spawn Slot");
             ui.label(format!(
-                "Slot type {}, biome {}",
-                slot["slot_type"], slot["biome"]
+                "Slot Type {}, Biome {}",
+                slot["slot_type"].as_str().unwrap_or("Unknown"),
+                slot["biome"].as_str().unwrap_or("Unknown")
             ));
             return;
         }
@@ -2370,7 +2375,7 @@ impl Atlas {
             Pick::Object(i) => {
                 let p = self.objects[i];
                 crate::ui_polish::heading(ui, self.names.label(&self.meta.types[p.entity]));
-                crate::ui_polish::badge(ui, "Placed object", crate::ui_polish::MUTED());
+                crate::ui_polish::badge(ui, "Placed Object", crate::ui_polish::MUTED());
                 if self.names.show_paths {
                     ui.label(
                         egui::RichText::new(&self.meta.types[p.entity].prefab)
@@ -2383,15 +2388,15 @@ impl Atlas {
             Pick::Slot(i) => {
                 let s = self.slots[i];
                 crate::ui_polish::heading(ui, "Possible Spawn Slot");
-                ui.label(
-                    self.meta
-                        .slot_biomes
-                        .get(&s.biome.to_string())
-                        .cloned()
-                        .unwrap_or_else(|| s.biome.to_string()),
-                );
+                ui.label(match self.meta.slot_biomes.get(&s.biome.to_string()) {
+                    Some(name) => {
+                        identifiers::preferred_label(name, Some(&s.biome.to_string()), None)
+                    }
+                    None if identifiers::prefer_ids() => s.biome.to_string(),
+                    None => "Unknown Biome".into(),
+                });
                 ui.label(format!(
-                    "Allowed types: {}, Density {:.3}",
+                    "Allowed Types: {}, Density {:.3}",
                     ["Small", "Medium", "Large", "Tall", "Creature"]
                         .iter()
                         .enumerate()
@@ -2413,7 +2418,11 @@ impl Atlas {
                 self.visited.remove(&key);
             }
         }
-        if ui.button("Copy Coordinates").clicked() {
+        if ui
+            .button("Copy Coordinates")
+            .hover_text_once("Copy these coordinates")
+            .clicked()
+        {
             ui.ctx()
                 .copy_text(format!("{:.1} {:.1} {:.1}", pos[0], pos[1], pos[2]));
         }
@@ -2430,7 +2439,7 @@ impl Atlas {
             let s = self.slots[i];
             ui.separator();
             ui.label(
-                RichText::new("Possible contents")
+                RichText::new("Possible Contents")
                     .strong()
                     .color(crate::ui_polish::GOLD()),
             );
@@ -2440,7 +2449,7 @@ impl Atlas {
                         .selectable_label(
                             self.inspect_entity == Some(c.entity),
                             format!(
-                                "{}, weight {:.4}",
+                                "{}, Relative Weight {:.4}",
                                 crate::format::quantity(
                                     &self.names.label(&self.meta.types[c.entity]),
                                     c.count

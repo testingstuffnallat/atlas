@@ -25,9 +25,11 @@ struct Entry {
     deprecated: bool,
     #[serde(default)]
     enabled: Option<bool>,
-    /// Serialized default availability (PDAEncyclopedia adds
-    /// unlocked entries at Initialize). Older imports omit it.
+    /// Serialized unlocked flag from older imports. It is dead:
+    /// it does not make the entry available by default and must
+    /// never count as obtained evidence.
     #[serde(default)]
+    #[allow(dead_code)]
     unlocked: bool,
     #[serde(default, flatten)]
     details: EntryDetails,
@@ -251,12 +253,12 @@ impl Encyclopedia {
                         "Game details unavailable: {error}. Import the affected section again."
                     ))
                 } else if !loaded.parts.any() {
-                    Some("Import Encyclopedia Statistics, Acquisition and Game Reference to add game statistics, behaviour and unlock information.".into())
+                    Some("Import Encyclopedia Statistics, Acquisition and Object Reference to add game statistics, behaviour and unlock information.".into())
                 } else {
                     let missing: Vec<&str> = [
                         (!loaded.parts.statistics).then_some("Statistics"),
                         (!loaded.parts.acquisition).then_some("Acquisition"),
-                        (!loaded.parts.game_reference).then_some("Game Reference"),
+                        (!loaded.parts.game_reference).then_some("Object Reference"),
                     ]
                     .into_iter()
                     .flatten()
@@ -474,7 +476,7 @@ impl Encyclopedia {
                         crate::ui_polish::resizable_section_state(
                             ui,
                             "encyclopedia-reference",
-                            "Game Reference",
+                            "Object Reference",
                             crate::ui_polish::SECTION_HEIGHT_MD,
                             crate::ui_polish::SECTION_MIN_HEIGHT,
                             false,
@@ -483,13 +485,13 @@ impl Encyclopedia {
                                 if !reference_matches.iter().any(|m| *m) {
                                     crate::ui_polish::empty_state(
                                         ui,
-                                        "No matching game reference entries.",
+                                        "No matching object reference entries.",
                                     );
                                 }
                                 for node in &self.tree {
                                     let nodes = match node {
                                         Node::Category { name, children, .. }
-                                            if name.eq_ignore_ascii_case("Game Reference") =>
+                                            if name.eq_ignore_ascii_case("Object Reference") =>
                                         {
                                             children.as_slice()
                                         }
@@ -535,7 +537,7 @@ impl Encyclopedia {
                         let obtained = entry_obtained(save, entry);
                         crate::ui_polish::badge(
                             ui,
-                            if obtained { "Obtained" } else { "Not obtained" },
+                            if obtained { "Obtained" } else { "Not Obtained" },
                             if obtained {
                                 crate::ui_polish::GREEN()
                             } else {
@@ -603,7 +605,7 @@ impl Encyclopedia {
                     {
                         ui.add_space(crate::ui_polish::SPACE_SM);
                         if !entry.body.trim().is_empty() {
-                            crate::ui_polish::collapsing_header(ui, "PDA entry")
+                            crate::ui_polish::collapsing_header(ui, "PDA Entry")
                                 .id_salt(("entry_body", &entry.id))
                                 .default_open(true)
                                 .show(ui, |ui| {
@@ -788,8 +790,9 @@ fn dedupe_alias_details(entry: &mut Entry) {
 // A PDA body that is exactly "STATIC" is placeholder text, never an
 // in-game entry. Scanner records survive for creatures that cannot
 // actually be scanned, so scan-route evidence does not rescue it;
-// only a non-scanning acquisition route (story, default, script
-// grant and the like) proves the entry is really obtainable.
+// only a non-scanning acquisition route (story, script grant
+// and the like) proves the entry is really obtainable. The dead
+// serialized unlocked flag proves nothing.
 //
 // The reachability graph is deliberately narrow. A PDA entry is only
 // hidden as unobtainable when every recovered route is scanning, every
@@ -835,19 +838,20 @@ fn entry_is_unused(
         && !entry.details.acquisition.iter().any(|route| {
             // Only a route that grants the entry itself rescues a
             // STATIC body. Blueprint routes (scanning fragments,
-            // databox, analysis, compound, locked reveal, story
+            // data box, analysis, compound, locked reveal, story
             // blueprint) grant a TechType, not this entry, and a
             // scanner record survives for creatures that cannot
             // actually be scanned.
             matches!(
                 route.method.as_str(),
-                "Default"
-                    | "Authored PDA / terminal"
-                    | "Game script"
+                "Authored PDA / Terminal"
+                    | "Game Script"
                     | "Story"
-                    | "Contacts"
+                    | "Contact"
                     | "Radio"
-                    | "Item analysis"
+                    | "PDA"
+                    | "Encyclopedia"
+                    | "Item Analysis"
             )
         })
     {
@@ -855,7 +859,7 @@ fn entry_is_unused(
     }
     // No acquisition route in the details record is not proof that
     // a PDA entry is unobtainable. The details importer recovers
-    // scanner, default, TechType, event and literal script grants,
+    // scanner, TechType, event and literal script grants,
     // but not every authored PDA pickup or terminal download: a
     // real-data audit on 23 December 2026 found 95 such entries,
     // most of them ordinary Degasi, Aurora and lifepod logs.
@@ -979,7 +983,7 @@ fn load_entry_audio(root: &Path) -> HashMap<String, Vec<crate::audio::Track>> {
                 return None;
             }
             let mut voice = track.clone();
-            voice.label = "Voice log".into();
+            voice.label = "Voice Log".into();
             voice.kind = "voice".into();
             Some((key.to_owned(), voice))
         })
@@ -1052,9 +1056,10 @@ impl SaveEntryRecords {
     /// blueprint, completing a fragment scan, analysing the item
     /// or holding it does not add the encyclopedia entry: in game
     /// code the entry is added by scanning the object itself, a
-    /// story goal, a script grant or default availability, so
-    /// counting those records marked entries obtained that the
-    /// player had never unlocked. Game Reference `tech:` rows are
+    /// story goal or a script grant, so counting those records
+    /// marked entries obtained that the player had never
+    /// unlocked. The serialized unlocked flag is dead and is not
+    /// evidence either. Object Reference `tech:` rows are
     /// Atlas records about a TechType rather than PDA entries, so
     /// for those the tech records are the right evidence.
     pub(crate) fn obtained(&self, id: &str, _title: &str, techtypes: &[String]) -> bool {
@@ -1073,8 +1078,9 @@ impl SaveEntryRecords {
     }
 }
 fn entry_obtained(save: &serde_json::Value, entry: &Entry) -> bool {
-    entry.unlocked
-        || SaveEntryRecords::build(save).obtained(&entry.id, &entry.title, &entry.details.techtypes)
+    // entry.unlocked is deliberately not consulted: the flag is
+    // dead and does not grant the entry by default.
+    SaveEntryRecords::build(save).obtained(&entry.id, &entry.title, &entry.details.techtypes)
 }
 
 fn entry_label(entry: &Entry) -> String {
@@ -1551,7 +1557,7 @@ fn read_details_value(root: &Path, name: &str) -> Result<Option<serde_json::Valu
         return Err(format!("{name} uses unsupported schema version {version}"));
     }
     // Shape per part: statistics/acquisition/legacy key entries
-    // by id, game reference lists them.
+    // by id, object reference lists them.
     let entries_ok = match name {
         "encyclopedia-game-reference.json" => value
             .get("entries")
@@ -1611,7 +1617,7 @@ fn load_details(root: &Path) -> LoadedDetails {
         return LoadedDetails {
             doc: None,
             parts,
-            error: Some("Too many game reference entries".into()),
+            error: Some("Too many object reference entries".into()),
         };
     }
     for entry in &doc.extra_entries {
@@ -1619,7 +1625,7 @@ fn load_details(root: &Path) -> LoadedDetails {
             return LoadedDetails {
                 doc: None,
                 parts,
-                error: Some("Invalid game reference entry".into()),
+                error: Some("Invalid object reference entry".into()),
             };
         }
         if let Some(image) = &entry.image
@@ -1628,7 +1634,7 @@ fn load_details(root: &Path) -> LoadedDetails {
             return LoadedDetails {
                 doc: None,
                 parts,
-                error: Some("Invalid game reference image".into()),
+                error: Some("Invalid object reference image".into()),
             };
         }
     }
@@ -2043,7 +2049,7 @@ mod tests {
         let mut app = Encyclopedia::new(std::env::temp_dir().join("atlas-no-search-inputs"));
         app.entries = vec![
             entry("Fish", &["Life"]),
-            entry("tech:Knife", &["Game Reference", "Tools"]),
+            entry("tech:Knife", &["Object Reference", "Tools"]),
             entry("REMOVED", &[]),
         ];
         app.rebuild_search_index();
@@ -2121,7 +2127,7 @@ mod tests {
 
         // Placeholder markers apply to tech: reference entries too;
         // they do not bypass classification by returning early.
-        let mut tech_placeholder = entry("tech:RemovedThing", &["Game Reference"]);
+        let mut tech_placeholder = entry("tech:RemovedThing", &["Object Reference"]);
         tech_placeholder.title = "REMOVED".into();
         let complete =
             crate::reachability::Evidence::complete_for_test(&["RemovedThing"], &[], &[], &[]);
@@ -2133,7 +2139,7 @@ mod tests {
 
         // A legacy-only tech: entry stays visible when reachability
         // evidence is incomplete.
-        let mut legacy = entry("tech:LegacyThing", &["Game Reference"]);
+        let mut legacy = entry("tech:LegacyThing", &["Object Reference"]);
         legacy.title = "Legacy Thing".into();
         assert!(!entry_is_unused(
             &legacy,
@@ -2322,7 +2328,7 @@ mod tests {
             },
         ];
         let section = |tech: &str, health: &str| DetailSection {
-            title: format!("{tech} – item statistics"),
+            title: format!("{tech} – Item Statistics"),
             rows: vec![DetailRow {
                 label: "Health".into(),
                 value: health.into(),
@@ -2398,12 +2404,18 @@ mod tests {
         ] {
             assert!(!entry_obtained(&save, &value), "{save}");
         }
-        // Default-available entries are obtained from the start.
+        // Seaglide/Mobile Vehicle Bay style regression: the dead
+        // serialized unlocked flag does not obtain the entry,
+        // even with no save records at all.
         value.unlocked = true;
-        assert!(entry_obtained(&serde_json::json!({}), &value));
-        // Game Reference tech: rows are TechType records, so tech
+        assert!(!entry_obtained(&serde_json::json!({}), &value));
+        assert!(entry_obtained(
+            &serde_json::json!({"encyclopedia": ["SyntheticCutter"]}),
+            &value
+        ));
+        // Object Reference tech: rows are TechType records, so tech
         // evidence is the right check there.
-        let reference = entry("tech:SyntheticCutter", &["Game Reference"]);
+        let reference = entry("tech:SyntheticCutter", &["Object Reference"]);
         assert!(entry_obtained(
             &serde_json::json!({"known_tech": [424242]}),
             &reference
@@ -2436,7 +2448,7 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("atlas-pda-audio-polish-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("event-audio.json"),serde_json::json!({"tracks":{"pda-log":{"audio":[{"path":"event-audio/test.wav","label":"Voice log"}]}}}).to_string()).unwrap();
+        std::fs::write(root.join("event-audio.json"),serde_json::json!({"tracks":{"pda-log":{"audio":[{"path":"event-audio/test.wav","label":"Voice Log"}]}}}).to_string()).unwrap();
         std::fs::write(root.join("events.json"),serde_json::json!({"events":[{"id":"pda-log","audio":[{"path":"event-audio/test.wav"}]},{"id":"download","effects":["Add encyclopedia entry terminal."],"audio":[{"path":"event-audio/terminal.wav"}]}]}).to_string()).unwrap();
         let map = load_entry_audio(&root);
         assert_eq!(map["pda-log"].len(), 1);
@@ -2481,7 +2493,7 @@ mod tests {
         app.error = None;
         app.entries = vec![
             entry("Fish", &["Life"]),
-            entry("tech:Knife", &["Game Reference", "Tools"]),
+            entry("tech:Knife", &["Object Reference", "Tools"]),
         ];
         app.tree = build_tree(&app.entries);
         app.rebuild_search_index();
@@ -2489,7 +2501,7 @@ mod tests {
         let out = render(&mut app, &ctx, vec![]);
         let text = labels(&out);
         assert!(text.iter().any(|(s, _)| s == "PDA Entries"));
-        assert!(text.iter().any(|(s, _)| s == "Game Reference"));
+        assert!(text.iter().any(|(s, _)| s == "Object Reference"));
         assert!(!text.iter().any(|(s, _)| s == "tech:Knife"));
         click_label(&mut app, &ctx, "Expand All");
         let out = render(&mut app, &ctx, vec![]);
@@ -2818,7 +2830,7 @@ mod tests {
         assert!(app.error.is_none());
         assert_eq!(
             app.details_status.as_deref(),
-            Some("Not imported: Game Reference.")
+            Some("Not imported: Object Reference.")
         );
         assert_eq!(app.entries[0].details.sections[0].rows[0].value, "80");
         assert_eq!(app.entries[0].details.acquisition[0].method, "Scan");
@@ -2846,9 +2858,9 @@ mod tests {
             .map(|shape| text(&shape.shape))
             .collect::<Vec<_>>()
             .join("\n");
-        // Fresh defaults: PDA entry expanded, Acquisition and
+        // Fresh defaults: PDA Entry expanded, Acquisition and
         // detail sections collapsed until opened.
-        for expected in ["PDA entry", "Entry", "Acquisition and Unlock", "Stats"] {
+        for expected in ["PDA Entry", "Entry", "Acquisition and Unlock", "Stats"] {
             assert!(
                 rendered.contains(expected),
                 "missing visible {expected}: {rendered}"
@@ -2876,10 +2888,10 @@ mod tests {
         assert_eq!(app.entries[0].body, "Original entry");
     }
     #[test]
-    fn game_reference_entries_without_pda_text_receive_stats() {
+    fn object_reference_entries_without_pda_text_receive_stats() {
         let fixture = Fixture::new();
         std::fs::write(fixture.0.join("encyclopedia.json"), r#"{"schema_version":1,"entries":[{"id":"Fish","title":"Fish","category":[],"body":"Entry"}]}"#).unwrap();
-        std::fs::write(fixture.0.join("encyclopedia-game-reference.json"), r#"{"schema_version":1,"entries":[{"id":"tech:Knife","title":"Knife","category":["Game Reference","Tools"],"body":"","image":null}]}"#).unwrap();
+        std::fs::write(fixture.0.join("encyclopedia-game-reference.json"), r#"{"schema_version":1,"entries":[{"id":"tech:Knife","title":"Knife","category":["Object Reference","Tools"],"body":"","image":null}]}"#).unwrap();
         std::fs::write(fixture.0.join("encyclopedia-statistics.json"), r#"{"schema_version":1,"entries":{"tech:Knife":{"sections":[{"title":"Tool","rows":[{"label":"Damage","value":"Synthetic value","source":"Test rule"}]}]}}}"#).unwrap();
         let mut app = Encyclopedia::new(fixture.0.clone());
         assert_eq!(app.entries.len(), 2);
@@ -2900,9 +2912,9 @@ mod tests {
     fn split_details_parts_degrade_independently() {
         let fixture = Fixture::new();
         std::fs::write(fixture.0.join("encyclopedia.json"), r#"{"schema_version":1,"entries":[{"id":"Fish","title":"Fish","category":[],"body":"Entry"}]}"#).unwrap();
-        // Statistics and game reference only: no acquisition part.
+        // Statistics and object reference only: no acquisition part.
         std::fs::write(fixture.0.join("encyclopedia-statistics.json"), r#"{"schema_version":1,"entries":{"Fish":{"sections":[{"title":"Stats","rows":[{"label":"Health","value":"80","source":"Test"}],"notes":[]}],"techtypes":["Fish"]},"tech:Knife":{"sections":[{"title":"Tool","rows":[{"label":"Damage","value":"5","source":"Test"}]}]}}}"#).unwrap();
-        std::fs::write(fixture.0.join("encyclopedia-game-reference.json"), r#"{"schema_version":1,"entries":[{"id":"tech:Knife","title":"Knife","category":["Game Reference","Tools"],"body":"","image":null}]}"#).unwrap();
+        std::fs::write(fixture.0.join("encyclopedia-game-reference.json"), r#"{"schema_version":1,"entries":[{"id":"tech:Knife","title":"Knife","category":["Object Reference","Tools"],"body":"","image":null}]}"#).unwrap();
         let app = Encyclopedia::new(fixture.0.clone());
         assert!(app.error.is_none());
         assert_eq!(app.entries.len(), 2);

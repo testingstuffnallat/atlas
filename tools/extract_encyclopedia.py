@@ -43,6 +43,8 @@ def entries_from_dump(text):
                 image_file=int(image[1]),
                 image_id=int(image[2]),
                 kind=int(re.search(r"SInt32 kind = (\d+)", block)[1]),
+                # Parsed for completeness only: the flag is dead
+                # and is never published as default availability.
                 unlocked=bool(re.search(r"bool unlocked = True\b", block)),
             )
         )
@@ -91,7 +93,6 @@ def extract(dump, textures, language, output, only=None):
                 category_ids=parts,
                 body=localized("EncyDesc_" + key),
                 kind=record["kind"],
-                unlocked=record["unlocked"],
             )
             if record["image_id"]:
                 entry["image"] = (
@@ -168,11 +169,9 @@ def extract(dump, textures, language, output, only=None):
             category_ids=parts,
             body=localized("EncyDesc_" + key),
             kind=record["kind"],
-            # Serialized default availability: PDAEncyclopedia
-            # adds unlocked entries at Initialize, before any scan
-            # or story trigger. Keep it on the entry itself, not
-            # only in the details join.
-            unlocked=record["unlocked"],
+            # The serialized unlocked flag is dead: it does not
+            # make the entry available by default, so it is not
+            # published as availability evidence.
         )
         if record["image_id"]:
             image_source = source_name

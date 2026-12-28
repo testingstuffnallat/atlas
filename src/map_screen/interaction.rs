@@ -325,7 +325,7 @@ impl Atlas {
                                 let height_slice =
                                     self.small_caves && self.cave_step >= names.len();
                                 if !self.grids_available {
-                                    ui.weak("No Terrain Grids");
+                                    ui.weak("No Terrain Grid");
                                 }
                                 // Whole buttons stack onto the next
                                 // row as the panel narrows; labels
@@ -541,7 +541,7 @@ impl Atlas {
                                         self.marker_grid = 0.0;
                                     }
                                     if self.meta.capabilities().floating_island { ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.render_floating_island, "Render Floating Island")); }
-                                    if ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.only_current_layer, "Only Display Objects in Current Layer")).changed() { self.reset_map_selection(); }
+                                    if ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.only_current_layer, "Only Show Objects in Current Layer")).changed() { self.reset_map_selection(); }
                                 });
                                 crate::ui_polish::collapsing_header(ui, "Overlays").show(ui, |ui| {
                                     let mut biome_highlights = self.biome_highlights;
@@ -563,13 +563,13 @@ impl Atlas {
                                     self.overlays.hazard_controls(ui);
                                     self.overlays.treader_controls(ui);
                                     if self.meta.capabilities().lifepod_start {
-                                        ui.checkbox(&mut self.start_area, "Lifepod 5 Start Area");
+                                        ui.checkbox(&mut self.start_area, "Lifepod Possible Start Area");
                                     }
                                     self.overlays.vehicle_controls(ui);
                                     if self.brine_pools_enabled {self.overlays.brine_controls(ui);}
                                     if self.alien_arches_enabled {self.overlays.arch_controls(ui);}
                                     if self.meta.capabilities().aurora {
-                                    ui.checkbox(&mut self.aurora_visible, "Aurora");
+                                    ui.checkbox(&mut self.aurora_visible, "Aurora Shape");
                                     if self.aurora_visible
                                         && !self.aurora_shape.intact_polygons.is_empty()
                                     {
@@ -599,8 +599,8 @@ impl Atlas {
                                         .hover_text_once("160 m source batches, counted from the world origin. Labels show batch X and Z indices when zoomed in.");
                                     ui.checkbox(&mut self.grids.coordinate, "Coordinate Grid")
                                         .hover_text_once("Fixed 500 m lines aligned to world zero, labelled with world X and Z coordinates.");
-                                    ui.checkbox(&mut self.grids.chunk, "Chunk Grid")
-                                        .hover_text_once("128 m Mini2 Scanner chunks, counted from the imported world origin like their tile keys. Labels show chunk X and Z indices when zoomed in.");
+                                    ui.checkbox(&mut self.grids.chunk, "Scanner Terrain Grid")
+                                        .hover_text_once("128 m scanner terrain chunks, counted from the imported world origin. Labels show chunk X and Z indices when zoomed in.");
                                     // Availability is decided upfront, as on
                                     // the web map: a grid this import cannot
                                     // draw is disabled with its note visible,
@@ -640,9 +640,9 @@ impl Atlas {
                                         ),
                                     )
                                     .hover_text_once("Only the batches classified as caves in the imported data, labelled with their cave biome or layer when zoomed in.")
-                                    .disabled_hover_text_once("No cave-classified batches in this import.");
+                                    .disabled_hover_text_once("No Cave Batches in This Import");
                                     if !cave_batches_available {
-                                        ui.weak("No cave-classified batches in this import.");
+                                        ui.weak("No Cave Batches in This Import");
                                     }
                                     let height_slice_available = self.grids_available
                                         && crate::grids::height_slice_available(
@@ -663,7 +663,7 @@ impl Atlas {
                                     .hover_text_once("Atlas-derived 128 m cells coloured by the 100 m surface height band containing most non-void samples in each cell, labelled with that band when zoomed in.")
                                     .disabled_hover_text_once("No usable surface heights in this import.");
                                     if !height_slice_available {
-                                        ui.weak("No Terrain Grids");
+                                        ui.weak("No Terrain Grid");
                                     }
                                     let scanner_circles = self.planning.scanner_coverage_circles(ctx);
                                     ui.add_enabled(
@@ -678,7 +678,7 @@ impl Atlas {
                                     if self.grids.scanner_coverage
                                         && scanner_circles.as_ref().is_some_and(Vec::is_empty)
                                     {
-                                        ui.weak("No scanners are placed.");
+                                        ui.weak("No Scanners Placed");
                                     }
                                     let spawn_density_available =
                                         crate::grids::spawn_density_available(
@@ -696,9 +696,9 @@ impl Atlas {
                                         ),
                                     )
                                     .hover_text_once("Atlas-derived 128 m cells shaded and labelled by eligible imported spawn slot count per cell, regardless of current object filters.")
-                                    .disabled_hover_text_once("No eligible spawn slots in this import.");
+                                    .disabled_hover_text_once("No Eligible Spawn Slots in This Import");
                                     if !spawn_density_available {
-                                        ui.weak("No eligible spawn slots in this import.");
+                                        ui.weak("No Eligible Spawn Slots in This Import");
                                     }
                                     let world_edge_available = self.grids_available
                                         && crate::grids::world_edge_available(
@@ -718,23 +718,23 @@ impl Atlas {
                                     .hover_text_once("Atlas-derived 128 m cells shaded by the fraction of samples with imported void or world-edge biome in each cell, labelled with that percentage when zoomed in.")
                                     .disabled_hover_text_once("No void or world-edge cells in this import.");
                                     if !world_edge_available {
-                                        ui.weak("No Terrain Grids");
+                                        ui.weak("No Terrain Grid");
                                     }
                                 });
                                 if self.object_renders_enabled {
                                   crate::ui_polish::collapsing_header(ui, "Object Renders").show(ui, |ui| {
-                                    ui.checkbox(&mut self.alien_bases,"Alien Bases");
-                                    if self.alien_bases {ui.checkbox(&mut self.alien_base_textures,"Alien Base Textures");}
+                                    ui.checkbox(&mut self.alien_bases,"Precursor Bases");
+                                    if self.alien_bases {ui.checkbox(&mut self.alien_base_textures,"Precursor Base Textures");}
                                     ui.checkbox(&mut self.degasi_bases,"Degasi Bases");
                                     if self.degasi_bases {ui.checkbox(&mut self.degasi_base_textures,"Degasi Base Textures");}
-                                    if (self.alien_bases||self.degasi_bases)&&!storage::data_dir().join("base-models/index.json").is_file(){ui.weak("Import Alien and Degasi base models in Import data.");}
+                                    if (self.alien_bases||self.degasi_bases)&&!storage::data_dir().join("base-models/index.json").is_file(){ui.weak("Import Precursor and Degasi Base Models in Import Data.");}
                                     if let Some(error)=&self.base_models.error {ui.weak(error);}
                                     if self.meta.capabilities().aurora { ui.checkbox(&mut self.aurora_texture,"Aurora Model Textures"); }
                                     ui.checkbox(&mut self.render_wrecks, "Wrecks");
                                     ui.checkbox(&mut self.render_lifepods, "Lifepods");
-                                    ui.checkbox(&mut self.render_props, "Static Props");
+                                    ui.checkbox(&mut self.render_props, "Props");
                                     ui.checkbox(&mut self.object_textures, "Object Model Textures");
-                                    if (self.render_wrecks || self.render_lifepods || self.render_props) && !storage::data_dir().join("object-models/index.json").is_file() {ui.weak("Import wreck, lifepod and static prop models in Import data.");}
+                                    if (self.render_wrecks || self.render_lifepods || self.render_props) && !storage::data_dir().join("object-models/index.json").is_file() {ui.weak("Import Wreck, Lifepod and Prop Models in Import Data.");}
                                 });
                                 }
                                 if view.is_none(){
@@ -749,17 +749,17 @@ impl Atlas {
                         crate::ui_polish::resizable_section_state(
                             ui, "map-objects", "Objects", crate::ui_polish::SECTION_HEIGHT_XL, crate::ui_polish::SECTION_MIN_HEIGHT, true, None, |ui| {
                                 self.dirty |= ui
-                                    .checkbox(&mut self.placed, "Display Static Objects")
+                                    .checkbox(&mut self.placed, "Show Placed Objects")
                                     .changed();
                                 self.dirty |= ui
-                                    .checkbox(&mut self.spawn, "Display Object Slots")
+                                    .checkbox(&mut self.spawn, "Show Spawn Slots")
                                     .changed();
                                 ui.add_enabled_ui(self.spawn, |ui| {
                                     let all_slots =
-                                        ui.checkbox(&mut self.all_slots, "All Object Slots");
+                                        ui.checkbox(&mut self.all_slots, "All Spawn Slots");
                                     if !self.spawn {
                                         all_slots.clone().disabled_hover_text_once(
-                                            "Enable Display Object Slots first.",
+                                            "Enable Show Spawn Slots first.",
                                         );
                                     }
                                     self.dirty |= all_slots.changed();
@@ -1079,7 +1079,7 @@ impl Atlas {
                                 any = true;
                                 ui.colored_label(
                                     map_category::LIFEPOD,
-                                    "Lifepod 5 possible start area",
+                                    "Lifepod Possible Start Area",
                                 );
                             }
                             let (arches, acidic, non_acidic) = self.overlays.legend_entries();
@@ -1087,18 +1087,18 @@ impl Atlas {
                                 any = true;
                                 ui.colored_label(
                                     crate::overlays::ARCH_COLOR,
-                                    "Alien arches and links",
+                                    "Precursor Arches and Links",
                                 );
                             }
                             if acidic && self.brine_pools_enabled {
                                 any = true;
-                                ui.colored_label(crate::overlays::BRINE_COLOR, "Acidic brine");
+                                ui.colored_label(crate::overlays::BRINE_COLOR, "Acidic Brine");
                             }
                             if non_acidic && self.brine_pools_enabled {
                                 any = true;
                                 ui.colored_label(
                                     crate::overlays::BLUE_BRINE_COLOR,
-                                    "Non-acidic brine",
+                                    "Non-Acidic Brine",
                                 );
                             }
                             if !any {
@@ -1106,7 +1106,7 @@ impl Atlas {
                             }
                             ui.label(
                             egui::RichText::new(
-                                "Dots = placement, Small squares = possible slot, Grey = visited",
+                                "Dots = Placed Objects, Small Squares = Spawn Slots, Grey = Visited",
                             )
                             .small()
                             .weak(),
@@ -1123,7 +1123,7 @@ impl Atlas {
                         None,
                         |ui| {
                             if !self.grids_available {
-                                ui.weak("No Terrain Grids");
+                                ui.weak("No Terrain Grid");
                             }
                             for (i, name) in self
                                 .grids_available
@@ -1294,7 +1294,7 @@ impl Atlas {
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
                         if self.mesh_available {
-                            "No Terrain Grids"
+                            "No Terrain Grid"
                         } else {
                             "No Terrain Selected"
                         },
@@ -1930,7 +1930,7 @@ impl Atlas {
                     }
                 }
                 self.status = format!(
-                    "{} Placed – {} Slots – {} Drawn{}",
+                    "{} Objects – {} Spawn Slots – {} Shown{}",
                     crate::format::grouped(self.visible_objects.len()),
                     crate::format::grouped(self.visible_slots.len()),
                     crate::format::grouped(drawn),

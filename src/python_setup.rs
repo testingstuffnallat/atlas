@@ -3311,7 +3311,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn make_archive(path: &Path, entries: &[(&str, tar::EntryType, &[u8], u32, Option<&str>)]) {
+    /// One test archive entry: path, entry type, contents, mode
+    /// and link target.
+    type ArchiveEntry<'a> = (&'a str, tar::EntryType, &'a [u8], u32, Option<&'a str>);
+
+    fn make_archive(path: &Path, entries: &[ArchiveEntry<'_>]) {
         let file = std::fs::File::create(path).unwrap();
         let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
         let mut builder = tar::Builder::new(encoder);

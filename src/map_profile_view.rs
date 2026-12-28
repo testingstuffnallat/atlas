@@ -1,6 +1,6 @@
 //! Switch only terrain datasets; object catalogues and user selections remain shared.
 //!
-//! The root is a composed view: Terrain Grids, Terrain Mesh and
+//! The root is a composed view: Terrain Grid, Terrain Mesh and
 //! Terrain Textures are each optional. With no grids, placeholder
 //! views keep every layer index valid while grid features stay off.
 use crate::{Atlas, MapLayer, Metadata, classify_layer, egui, maps};
@@ -282,7 +282,7 @@ impl PreparedMapProfile {
 
 /// Placeholder grid side. Small enough to build instantly, large
 /// enough that every layer view, cave view and raster helper keeps
-/// its usual shape with no Terrain Grids selected.
+/// its usual shape with no Terrain Grid selected.
 pub(crate) const PLACEHOLDER_SIDE: usize = 64;
 
 /// Synthetic empty grids: NaN heights, void biome, no cave
@@ -359,7 +359,7 @@ pub(crate) fn placeholder_prepared(
     result
 }
 
-/// Whether a composed view carries a complete Terrain Grids set.
+/// Whether a composed view carries a complete Terrain Grid set.
 pub(crate) fn grids_present(root: &Path) -> bool {
     atlas_core::assets::GRID_FILES
         .iter()
@@ -382,7 +382,7 @@ pub(crate) fn prepare_map_profile(
     // biomes.bin alone; that is no grids, not a partial grid set.
     let lone_biomes = grid_count == 1 && root.join("biomes.bin").is_file();
     if grid_count != 0 && !lone_biomes && grid_count != atlas_core::assets::GRID_FILES.len() {
-        return Err("Incomplete Terrain Grids".into());
+        return Err("Incomplete Terrain Grid".into());
     }
     let grids_available = grid_count == atlas_core::assets::GRID_FILES.len();
     let mesh_available = root.join("mesh3d/terrain.bin").is_file();

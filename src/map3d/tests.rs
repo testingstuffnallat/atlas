@@ -866,7 +866,7 @@ fn local_terrain_gpu_renders_full_map() {
                 );
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            assert!(viewer.detail_status.contains("Mini2"));
+            assert!(viewer.detail_status.contains("Scanner Terrain"));
             assert!(viewer.detail_status.contains("4 m"));
             assert!(!viewer.detail_status.contains("Full detail"));
             viewer.destroy(&gl);

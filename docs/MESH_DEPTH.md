@@ -6,11 +6,11 @@ default.
 
 ## Turning it on
 
-1. Settings, Unfinished, **Enable Mesh Depth**.
+1. Settings, Unfinished, **Mesh Depth**.
 2. Import Data: tick **Mesh Depth** for a Terrain Mesh during import,
    or use **Generate Mesh Depth** beside that mesh in Map Imports.
    Missing mesh/grids prerequisites are auto-included.
-3. Map, Options, **Mesh Depth** appears only while Enable Mesh
+3. Map, Options, **Mesh Depth** appears only while Mesh
    Depth is on. It defaults on, so a valid sidecar is used as soon
    as the feature is enabled. Turning it off, or having no valid
    sidecar, falls back to the height grid with a note saying why.

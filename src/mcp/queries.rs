@@ -44,7 +44,7 @@ pub(super) fn read_dataset(
     match crate::import_registry::dataset_gate(root, game) {
         DatasetGate::Ready => {}
         DatasetGate::Legacy => {
-            return Err("Imported data is legacy; reimport in Basic Setup".into());
+            return Err("Imported data is from an older format; reimport in Basic Setup".into());
         }
         DatasetGate::Future => {
             return Err("Imported data uses a newer format; update Atlas".into());
@@ -495,13 +495,13 @@ pub fn temperature(args: &Value) -> Result<Value, String> {
     let value = read("temperature-rules")?;
     let data: crate::planning::Data = serde_json::from_value(value).map_err(|e| e.to_string())?;
     let biome = string(args, "biome")?;
-    let base = data
-        .base_temperature(biome)
-        .ok_or("No imported temperature rule for that biome; use its exact atlas_biomes name")?;
+    let base = data.base_temperature(biome).ok_or(
+        "No imported water temperature rule for that biome; use its exact atlas_biomes name",
+    )?;
     let depth = args["depth"].as_f64().ok_or("Missing depth")? as f32;
     let time = args["time"].as_f64().ok_or("Missing time")? as f32;
     Ok(
-        json!({"game":game_profile::active().id(),"source":"temperature-rules.json/temperature","biome":biome,"depth":depth,"day_cycle_fraction":time,"temperature_celsius":data.adjusted_temperature(base,depth,time),"limitations":"Authored biome/depth/day model, not a live probe of local thermal sources or weather."}),
+        json!({"game":game_profile::active().id(),"source":"temperature-rules.json/temperature","biome":biome,"depth":depth,"day_cycle_fraction":time,"temperature_celsius":data.adjusted_temperature(base,depth,time),"limitations":"Imported biome, depth and time-of-day water temperature model, not a live reading near thermal sources."}),
     )
 }
 
