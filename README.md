@@ -74,9 +74,6 @@ Atlas contains a map, encyclopedia, crafting calculator, base planner and a few 
 4. Import runs in the background, with progress at the bottom of the window. First setup needs internet, disk space and can take some time. After that, Atlas works offline.
 
 > [!WARNING]
-> Upgrading from an older Atlas import: imported data from before dataset format v2 is incompatible and must be reimported. Atlas opens Basic Setup prefilled with your previous choices, leaves the old dataset untouched until the new import succeeds, and keeps your saves, settings, preferences and markers. Budget the time and disk space for a fresh import.
-
-> [!WARNING]
 > Atlas is not notarized by Apple, so macOS may refuse to open it. If you downloaded it from here, move it to Applications and run:
 >
 > ```sh
