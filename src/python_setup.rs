@@ -36,6 +36,22 @@ const LOCK_HEARTBEAT: Duration = Duration::from_secs(30);
 const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(30 * 60);
 const MAX_REDIRECTS: usize = 5;
 const MAX_DOWNLOAD_ATTEMPTS: usize = 4;
+/// Bounded backoff between private-runtime rename/cleanup attempts.
+/// Mirrors importer/lib/dataset.py::replace_with_retry: ten attempts
+/// total, waiting 0.2s, 0.4s, ... 1.8s between them, because on
+/// Windows antivirus or a just-probed interpreter can briefly hold
+/// a directory and make rename/remove fail with Access is denied.
+const RENAME_RETRY_DELAYS: [Duration; 9] = [
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+    Duration::from_millis(600),
+    Duration::from_millis(800),
+    Duration::from_millis(1_000),
+    Duration::from_millis(1_200),
+    Duration::from_millis(1_400),
+    Duration::from_millis(1_600),
+    Duration::from_millis(1_800),
+];
 
 const MAX_ARCHIVE_ENTRIES: usize = 30_000;
 const MAX_ARCHIVE_TOTAL_BYTES: u64 = 768 * 1024 * 1024;
@@ -130,6 +146,75 @@ impl Cancel {
             std::thread::sleep((deadline - now).min(Duration::from_millis(50)));
         }
     }
+}
+
+/// Why a retried filesystem operation stopped.
+enum RetryFailure {
+    Io(std::io::Error),
+    Cancelled,
+}
+
+impl std::fmt::Display for RetryFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RetryFailure::Io(error) => write!(formatter, "{error}"),
+            RetryFailure::Cancelled => write!(formatter, "Python setup cancelled."),
+        }
+    }
+}
+
+/// Errors worth retrying: a transient Windows lock surfaces as
+/// PermissionDenied (Access is denied, os error 5) or as a sharing/
+/// lock violation (os errors 32/33); Interrupted is always transient.
+/// Everything else (missing source, cross-device, read-only media)
+/// fails immediately so real problems are not masked by delay.
+fn is_transient_io_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Interrupted
+    ) || matches!(error.raw_os_error(), Some(32 | 33))
+}
+
+/// Run `operation`, retrying transient lock errors with bounded
+/// backoff. Cancellation is checked before every attempt and during
+/// every wait, so a cancelled setup stops promptly; callers that
+/// must roll back pass a fresh `Cancel::default()` instead.
+fn retry_transient<T>(
+    cancel: &Cancel,
+    delays: &[Duration],
+    mut operation: impl FnMut() -> std::io::Result<T>,
+) -> Result<T, RetryFailure> {
+    let mut attempt = 0;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(RetryFailure::Cancelled);
+        }
+        match operation() {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                if !is_transient_io_error(&error) || attempt >= delays.len() {
+                    return Err(RetryFailure::Io(error));
+                }
+                cancel
+                    .sleep(delays[attempt])
+                    .map_err(|_| RetryFailure::Cancelled)?;
+                attempt += 1;
+            }
+        }
+    }
+}
+
+fn rename_with_retry(from: &Path, to: &Path, cancel: &Cancel) -> Result<(), RetryFailure> {
+    retry_transient(cancel, &RENAME_RETRY_DELAYS, || std::fs::rename(from, to))
+}
+
+/// Best-effort directory removal with the same transient-lock
+/// retries; a leftover staging/trash folder is cleaned up by a
+/// later run, so failure here never fails setup by itself.
+fn remove_dir_all_with_retry(path: &Path, cancel: &Cancel) {
+    let _ = retry_transient(cancel, &RENAME_RETRY_DELAYS, || {
+        std::fs::remove_dir_all(path)
+    });
 }
 
 fn unique_suffix() -> String {
@@ -2736,19 +2821,28 @@ fn install_private(
             // Repair swap: move the corrupt runtime aside, move the
             // verified one in, then delete the old copy.
             let aside = runtimes_dir.join(format!(".trash-{}", unique_suffix()));
-            std::fs::rename(&final_dir, &aside).map_err(|error| {
+            rename_with_retry(&final_dir, &aside, cancel).map_err(|error| {
                 format!("Existing private Python could not be replaced ({error}).")
             })?;
             trash = Some(aside);
         }
-        if let Err(error) = std::fs::rename(&staging, &final_dir) {
-            if let Some(aside) = &trash {
-                let _ = std::fs::rename(aside, &final_dir);
+        if let Err(error) = rename_with_retry(&staging, &final_dir, cancel) {
+            // Roll the previous runtime back even when setup was
+            // cancelled mid-swap: a fresh Cancel keeps the restore
+            // itself from being cancelled, and it gets the same
+            // transient-lock retries as the install rename.
+            if let Some(aside) = &trash
+                && let Err(restore_error) = rename_with_retry(aside, &final_dir, &Cancel::default())
+            {
+                return Err(format!(
+                    "Private Python could not be installed ({error}), and the previous runtime could not be restored from {} ({restore_error}).",
+                    aside.display()
+                ));
             }
             return Err(format!("Private Python could not be installed ({error})."));
         }
         if let Some(aside) = trash {
-            let _ = std::fs::remove_dir_all(&aside);
+            remove_dir_all_with_retry(&aside, cancel);
         }
         // Final verification at the installed location.
         let runtime = PrivateRuntime {
@@ -2764,7 +2858,7 @@ fn install_private(
         Ok(selected)
     })();
     if result.is_err() && staging.exists() {
-        let _ = std::fs::remove_dir_all(&staging);
+        remove_dir_all_with_retry(&staging, cancel);
     }
     result
 }
@@ -3186,6 +3280,88 @@ mod tests {
         assert_eq!(Source::Bundled.as_str(), "bundled");
         assert_eq!(Source::Private.as_str(), "private");
         assert_eq!(Source::System.as_str(), "system");
+    }
+
+    #[test]
+    fn rename_retry_recovers_from_transient_locks() {
+        let delays = [Duration::ZERO, Duration::ZERO];
+        let mut attempts = 0;
+        let result = retry_transient(&Cancel::default(), &delays, || {
+            attempts += 1;
+            if attempts < 3 {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            } else {
+                Ok(attempts)
+            }
+        });
+        assert_eq!(result.ok(), Some(3));
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn rename_retry_does_not_retry_permanent_errors() {
+        let delays = [Duration::ZERO, Duration::ZERO];
+        let mut attempts = 0;
+        let result: Result<(), RetryFailure> = retry_transient(&Cancel::default(), &delays, || {
+            attempts += 1;
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        });
+        assert!(matches!(result, Err(RetryFailure::Io(_))));
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn rename_retry_is_bounded() {
+        let delays = [Duration::ZERO, Duration::ZERO];
+        let mut attempts = 0;
+        let result: Result<(), RetryFailure> = retry_transient(&Cancel::default(), &delays, || {
+            attempts += 1;
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        });
+        assert!(matches!(result, Err(RetryFailure::Io(_))));
+        // One initial attempt plus one per delay, then it gives up.
+        assert_eq!(attempts, delays.len() + 1);
+        assert_eq!(RENAME_RETRY_DELAYS.len(), 9);
+    }
+
+    #[test]
+    fn rename_retry_stops_when_cancelled() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let cancel = Cancel {
+            file: None,
+            flag: Some(flag.clone()),
+        };
+        let delays = [Duration::ZERO, Duration::ZERO];
+        let mut attempts = 0;
+        let result: Result<(), RetryFailure> = retry_transient(&cancel, &delays, || {
+            attempts += 1;
+            flag.store(true, Ordering::SeqCst);
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        });
+        assert!(matches!(result, Err(RetryFailure::Cancelled)));
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn transient_error_classification() {
+        assert!(is_transient_io_error(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
+        assert!(is_transient_io_error(&std::io::Error::from(
+            std::io::ErrorKind::Interrupted
+        )));
+        assert!(is_transient_io_error(&std::io::Error::from_raw_os_error(
+            32
+        )));
+        assert!(is_transient_io_error(&std::io::Error::from_raw_os_error(
+            33
+        )));
+        assert!(!is_transient_io_error(&std::io::Error::from(
+            std::io::ErrorKind::NotFound
+        )));
+        assert!(!is_transient_io_error(&std::io::Error::from(
+            std::io::ErrorKind::AlreadyExists
+        )));
     }
 
     #[test]
