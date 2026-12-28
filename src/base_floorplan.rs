@@ -82,7 +82,6 @@ enum JoinSource {
     Cell,
     Wall,
     Exact,
-    Ladder,
 }
 
 #[derive(Clone, Debug)]
@@ -94,9 +93,6 @@ struct Join {
     normal: [f32; 3],
     levels: BTreeSet<i32>,
     vertical: bool,
-    /// Ladder diamonds are gated by Show Interior; structural
-    /// vertical diamonds always show.
-    ladder: bool,
     /// Bridge width in world metres, from the narrower silhouette
     /// opening at the socket.
     width: f32,
@@ -1021,7 +1017,6 @@ fn compose(
                 normal: a.normal,
                 levels,
                 vertical,
-                ladder: false,
                 width: geometry.map_or(1.1, |(_, width)| width),
                 endpoints: geometry.map(|(endpoints, _)| endpoints),
                 collar,
@@ -1211,7 +1206,6 @@ fn compose(
                 normal: a.normal,
                 levels,
                 vertical: false,
-                ladder: false,
                 width: geometry.map_or(2.0, |(_, width)| width),
                 endpoints: geometry.map(|(endpoints, _)| endpoints),
                 collar,
@@ -1335,7 +1329,6 @@ fn compose(
                 normal,
                 levels,
                 vertical: false,
-                ladder: false,
                 width: geometry.map_or(2.0, |(_, width)| width),
                 endpoints: geometry.map(|(endpoints, _)| endpoints),
                 collar,
@@ -1534,24 +1527,6 @@ fn compose(
             cells: BTreeSet::new(),
             connection_shapes: Vec::new(),
         });
-        if ladder && show_interior {
-            add_join(
-                &mut joins,
-                Join {
-                    key: format!("ladder:{}", attachment.id),
-                    position,
-                    normal: [0.0, 1.0, 0.0],
-                    levels,
-                    vertical: true,
-                    ladder: true,
-                    width: 1.1,
-                    endpoints: None,
-                    collar: Vec::new(),
-                    entries: None,
-                    source: JoinSource::Ladder,
-                },
-            );
-        }
     }
 
     let levels = entries
@@ -2020,7 +1995,7 @@ fn floorplan_geometry(
     for (index, join) in composed.joins.iter().enumerate() {
         items.push((
             join.levels.iter().next().copied().unwrap_or(0),
-            if join.ladder { 4 } else { 1 },
+            1,
             composed.entries.len() + index,
             DrawItem::Join(index),
         ));
@@ -2907,7 +2882,6 @@ mod tests {
             normal: [1.0, 0.0, 0.0],
             levels: BTreeSet::from([0]),
             vertical: false,
-            ladder: false,
             width,
             endpoints: Some([[-0.8, 0.0], [0.8, 0.0]]),
             collar: Vec::new(),
@@ -2985,8 +2959,8 @@ mod tests {
             },
         ];
         let hidden = compose_current(&pieces, &placements, &attachments, false);
-        // Room plus actual exterior hatch shape; bulkhead/ladder and
-        // the ladder diamond are gated by Show Interior.
+        // Room plus actual exterior hatch shape; bulkhead/ladder
+        // actual shapes are gated by Show Interior.
         assert_eq!(hidden.entries.len(), 2);
         assert!(
             hidden
@@ -3015,8 +2989,9 @@ mod tests {
                 shown.entries
             );
         }
-        assert_eq!(shown.joins.iter().filter(|join| join.ladder).count(), 1);
-        assert_eq!(shown.joins.iter().filter(|join| join.vertical).count(), 1);
+        // Guardrail: Show Interior keeps the actual ladder shape
+        // above, but adds no ladder diamond/join.
+        assert!(shown.joins.is_empty());
         let fabricator = shown
             .entries
             .iter()
@@ -3593,14 +3568,7 @@ mod tests {
                         && !entry.polygons.is_empty())
             );
         }
-        assert_eq!(
-            bulkhead_ladder
-                .joins
-                .iter()
-                .filter(|join| join.ladder)
-                .count(),
-            1
-        );
+        assert!(bulkhead_ladder.joins.is_empty());
 
         let vertical_connector = compose_current(
             &prepared.pieces,
@@ -3639,7 +3607,7 @@ mod tests {
             vertical_connector
                 .joins
                 .iter()
-                .filter(|join| join.vertical && !join.ladder)
+                .filter(|join| join.vertical)
                 .count(),
             2
         );
@@ -3679,7 +3647,7 @@ mod tests {
             }],
             false,
         );
-        assert!(ladder_hidden.joins.iter().all(|join| !join.ladder));
+        assert!(ladder_hidden.joins.is_empty());
         let ladder = compose_current(
             &prepared.pieces,
             &[room_placement],
@@ -3692,10 +3660,14 @@ mod tests {
             }],
             true,
         );
-        let vertical: Vec<_> = ladder.joins.iter().filter(|join| join.vertical).collect();
-        assert_eq!(vertical.len(), 1);
-        assert!(distance(vertical[0].position, expected) < 0.01);
-        assert!((vertical[0].width - 1.1).abs() < 0.01);
+        assert!(ladder.joins.is_empty());
+        let ladder_entry = ladder
+            .entries
+            .iter()
+            .find(|entry| entry.tech == "BaseLadder")
+            .unwrap();
+        assert!(!ladder_entry.polygons.is_empty());
+        assert!(distance(ladder_entry.position, expected) < 0.01);
 
         let connector = compose_current(
             &prepared.pieces,
@@ -4112,7 +4084,6 @@ mod tests {
         assert_eq!(hidden.entries.len(), 93);
         assert_eq!(hidden.joins.len(), 72, "{:?}", hidden.joins);
         assert_eq!(hidden.joins.iter().filter(|join| join.vertical).count(), 9);
-        assert!(hidden.joins.iter().all(|join| !join.ladder));
         assert_eq!(hidden.levels, vec![-1, 0, 1, 2, 3, 4]);
         assert_eq!(hidden.omitted, 0);
         assert!(!hidden.needs_reimport);
@@ -4131,13 +4102,12 @@ mod tests {
             23
         );
 
-        // Show Interior adds every attachment and one ladder diamond
-        // per ladder, on top of the same socket joins.
+        // Show Interior adds every attachment on top of the same
+        // socket joins; ladders keep actual shapes, no diamonds.
         let shown = compose_current(&pieces, &placements, &attachments, true);
         assert_eq!(shown.entries.len(), 208);
-        assert_eq!(shown.joins.len(), 82, "{:?}", shown.joins);
-        assert_eq!(shown.joins.iter().filter(|join| join.ladder).count(), 10);
-        assert_eq!(shown.joins.iter().filter(|join| join.vertical).count(), 19);
+        assert_eq!(shown.joins.len(), 72, "{:?}", shown.joins);
+        assert_eq!(shown.joins.iter().filter(|join| join.vertical).count(), 9);
         assert_eq!(shown.levels, vec![-1, 0, 1, 2, 3, 4]);
         assert_eq!(shown.omitted, 0);
         assert!(!shown.needs_reimport);
@@ -4236,8 +4206,7 @@ mod tests {
         assert_eq!(hidden.omitted, 0);
         assert!(!hidden.needs_reimport);
         let shown = compose_current(&prepared.pieces, &placements, &attachments, true);
-        assert_eq!(shown.joins.len(), 82, "{:?}", shown.joins);
-        assert_eq!(shown.joins.iter().filter(|join| join.ladder).count(), 10);
+        assert_eq!(shown.joins.len(), 72, "{:?}", shown.joins);
         assert_eq!(shown.omitted, 0);
         assert!(!shown.needs_reimport);
         assert!(
