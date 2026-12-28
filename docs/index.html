@@ -97,7 +97,8 @@
 
   <p>Below Zero works for the 2D map, encyclopedia, crafting, base planning,
   events and tools. Below Zero saves, the 3D map and map object renders are not
-  enabled yet.</p>
+  enabled yet. Below Zero also has no Saved Bases or Brine Pools, and its
+  Low preset uses full terrain instead of scanner terrain.</p>
 
   <p><strong>What import runs:</strong> importing is not just reading files.
   Full-terrain import loads game assemblies in a helper and calls the game's
@@ -111,6 +112,13 @@
     <a href="https://github.com/testingstuffnallat/atlas/releases/latest/download/Atlas-win-x64.zip">Download for Windows<small>x64</small></a>
     <a href="https://github.com/testingstuffnallat/atlas/releases/latest/download/Atlas-linux-x64.zip">Download for Linux<small>x64</small></a>
   </div>
+  <p>Windows and Linux packages are built on their native operating systems,
+  but game import and interactive use have not been verified on Windows or
+  Linux yet. Linux needs desktop OpenGL, ALSA, and X11 or Wayland libraries.
+  There is no Linux ARM64 or Windows ARM64 download; Linux ARM64 is covered
+  by tests and tool downloads only. You do not need to install Python: Atlas
+  bundles it, and can fetch its pinned private Python if the bundled copy
+  cannot be used.</p>
   <p class="note">Latest release. <a href="https://github.com/testingstuffnallat/atlas/releases">All releases, including betas and checksums</a>.</p>
 
   <div class="warning">
@@ -161,7 +169,7 @@
     <li><strong>Crafting</strong> – Choose items and quantities, get the raw materials and crafting steps. Can account for what a loaded save already has.</li>
     <li><strong>Base Planning</strong> – Create a base in 3D and check materials, structural integrity and power requirements. Bases can be saved, shared and exported as textured <code>.glb</code> 3D models. Interior placements may be a little buggy.</li>
     <li><strong>Events</strong> – View what triggers radio messages, story events, and game audio. Might be missing some audio connections.</li>
-    <li><strong>Tools</strong> – Food/Water, Garden, Completion, Base Locations, Progression, Renewables, Saved Bases, Base Sharing, Blueprints, Power Generation and Commands.</li>
+    <li><strong>Tools</strong> – Food/Water, Garden, Completion, Base Locations, Progression (Unfinished, off by default), Renewables, Saved Bases, Base Sharing, Blueprints, Power Generation and Commands (console commands extracted from your game, with parameters, allowed values, and Broken/Unregistered tags; descriptions and Broken tags are verified for Subnautica, Below Zero commands are extracted but not yet verified).</li>
     <li><strong>Saves</strong> – Load a save to see progress, inventories and objects, or bring a saved base into the planner.</li>
   </ul>
 
@@ -181,6 +189,11 @@
   untouched until the new import succeeds, and keeps your saves, settings,
   preferences and markers. Budget the time and disk space for a fresh
   import.</p>
+  <p><strong>Unfinished features:</strong> 3D Map, Object Renders, Precursor
+  Arches, Brine Pools, Blueprint Fragments, Mesh Depth, Biome Mesh,
+  Temperature, Progression and AI Control (MCP) are off by default under
+  Settings → Unfinished and may be laggy or glitchy. Events import either
+  way.</p>
 
   <footer>
     <p>Source code, build instructions and documentation are on

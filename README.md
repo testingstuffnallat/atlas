@@ -11,7 +11,7 @@
 Atlas contains a map, encyclopedia, crafting calculator, base planner and a few smaller tools, all built from data imported out of your own game installation. The program download does not include any assets so it all must be imported on first launch. All game and save data is read only
 
 > [!NOTE]
-> Below Zero works for the 2D map, encyclopedia, crafting, base planning, events and tools. Below Zero saves, the 3D map and map object renders are not enabled yet.
+> Below Zero works for the 2D map, encyclopedia, crafting, base planning, events and tools. Below Zero saves, the 3D map and map object renders are not enabled yet. Below Zero also has no Saved Bases or Brine Pools, and its Low preset uses full terrain instead of scanner terrain.
 
 <p align="center">
   <img src="docs/screenshots/Map-Object.png" alt="Atlas map coloured by biome, with Data Box locations shown and one selected" width="100%"><br>
@@ -54,7 +54,7 @@ Atlas contains a map, encyclopedia, crafting calculator, base planner and a few 
 - **Crafting** – Choose items and quantities, get the raw materials and crafting steps. Can account for what a loaded save already has.
 - **Base Planning** – Create a base in 3D and check materials, structural integrity and power requirements. Bases can be saved, shared and exported as textured `.glb` 3D models. Interior placements may be a little buggy.
 - **Events** – View what triggers radio messages, story events, and game audio. Might be missing some audio connections.
-- **Tools** – Food/Water, Garden, Completion, Base Locations, Progression, Renewables, Saved Bases, Base Sharing, Blueprints, Power Generation and Commands.
+- **Tools** – Food/Water, Garden, Completion, Base Locations, Progression (Unfinished, off by default), Renewables, Saved Bases, Base Sharing, Blueprints, Power Generation and Commands (console commands extracted from your game, with parameters, allowed values, and Broken/Unregistered tags; descriptions and Broken tags are verified for Subnautica, Below Zero commands are extracted but not yet verified).
 - **Saves** – Load a save to see progress, inventories and objects, or bring a saved base into the planner.
 
 ## Download
@@ -67,6 +67,12 @@ Atlas contains a map, encyclopedia, crafting calculator, base planner and a few 
 | Linux, x64 | [Atlas-linux-x64.zip](https://github.com/testingstuffnallat/atlas/releases/latest/download/Atlas-linux-x64.zip) |
 
 [All releases, including betas and checksums](https://github.com/testingstuffnallat/atlas/releases)
+
+Windows and Linux packages are built on their native operating systems, but game import and interactive use have not been verified on Windows or Linux yet. Linux needs desktop OpenGL, ALSA, and X11 or Wayland libraries. There is no Linux ARM64 or Windows ARM64 download; Linux ARM64 is covered by tests and tool downloads only.
+
+You do not need to install Python: Atlas bundles it, and can fetch its pinned private Python if the bundled copy cannot be used.
+
+**Upgrading from an older Atlas import:** imported data from before dataset format v2 is incompatible and must be reimported. Atlas opens Basic Setup prefilled with your previous choices, leaves the old dataset untouched until the new import succeeds, and keeps your saves, settings, preferences and markers. Budget the time and disk space for a fresh import.
 
 1. Extract the whole ZIP and keep the files together. Open **Atlas.app** (macOS), **Atlas.exe** (Windows) or **Atlas** (Linux).
 2. Point Atlas at your game installation. On macOS, select the whole **Subnautica.app** or **SubnauticaZero.app**, especially for audio import.
@@ -107,7 +113,7 @@ The **Imported Data Folder** choice in Basic Setup and Settings can change this 
 
 ### Unfinished features
 
-Off by default under **Settings → Unfinished**: **3D Map**, **Object Renders** (import models first), **Precursor Arches**, **Brine Pools**, **Blueprint Fragments**, **Mesh Depth** ([docs](docs/MESH_DEPTH.md)), **Biome Mesh** ([docs](docs/BIOME_MESH.md)), **Temperature** and **AI Control (MCP)** ([docs](docs/MCP.md)). Precursor Arches, Brine Pools and Mesh Depth also need their Unfinished imports. These may be laggy or glitchy. **Progression** is also unfinished.
+Off by default under **Settings → Unfinished**: **3D Map**, **Object Renders** (import models first), **Precursor Arches**, **Brine Pools**, **Blueprint Fragments**, **Mesh Depth** ([docs](docs/MESH_DEPTH.md)), **Biome Mesh** ([docs](docs/BIOME_MESH.md)), **Temperature** and **AI Control (MCP)** ([docs](docs/MCP.md)). Precursor Arches, Brine Pools and Mesh Depth also need their Unfinished imports. These may be laggy or glitchy. **Progression** is also unfinished and off by default: enable it under **Settings → Unfinished → Progression** to show it in Tools. Events import either way.
 
 **Settings → Debug → Prefer IDs** shows TechType or internal IDs and names instead of titles in list items and entries where that identity is available, with numeric IDs in brackets, for example `PrecursorIonCrystal [42]`. It only changes labels, search still matches titles and IDs, and your own names for markers, plans and sites stay as written.
 
