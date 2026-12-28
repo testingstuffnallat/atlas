@@ -1535,7 +1535,7 @@ class Importer:
             self._export_cache = cache
         return cache
 
-    def asset(self, source, destination, *options):
+    def asset(self, source, destination, *options, expect_nonempty=False):
         # Each call owns its export directory. Mixing retry outputs causes name
         # collisions and stale MonoScript/component files, even with a zero exit
         # code.  Identical exports (same source fingerprint and options) are
@@ -1563,6 +1563,19 @@ class Importer:
         stats = {}
         started = time.monotonic()
         cache.export(source, destination, options, stats=stats)
+        if expect_nonempty and not any(
+            path.is_file() for path in destination.rglob("*")
+        ):
+            # An empty export cached as success once masked a
+            # filter that matched nothing across every reimport.
+            # Callers whose export must produce files say so, and
+            # the failure names the filter instead of surfacing
+            # later as missing data.
+            raise RuntimeError(
+                f"Asset export of {source.name} produced no files "
+                f"for options {' '.join(map(str, options))}; "
+                "the export filter matched nothing"
+            )
         was_cached = bool(stats.get("hit"))
         duration = time.monotonic() - started
         materialised = stats.get("materialised") or {}

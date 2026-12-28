@@ -80,6 +80,17 @@ HELPER_TYPES = {
     "Text": "Text",
 }
 
+# Calls whose argument is a key into a serialized table. The
+# capture is the key expression; the domain name keys the table
+# read by key_domains().
+KEY_DOMAIN_CALLS = [
+    (r"\bPDAEncyclopedia\.(?:HasEntryData|Add)\(\s*([^,()]+(?:\[[^]]*\])?)", "PDAEncyclopedia"),
+    (r"\bPDALog\.Add\(\s*([^,()]+(?:\[[^]]*\])?)", "PDALog"),
+    (r"\bStoryGoal\.Execute\(\s*([^,()]+(?:\[[^]]*\])?)", "StoryGoal"),
+    (r"\bNotifyGoalComplete\(\s*([^,()]+(?:\[[^]]*\])?)", "OnGoalUnlock"),
+    (r"\bSetCurrentLanguage\(\s*([^,()]+(?:\[[^]]*\])?)", "Language"),
+]
+
 GENERIC_NAMES = {
     "text", "value", "arg", "args", "s", "str", "input", "obj", "val",
     "num", "result", "flag", "data", "_",
@@ -173,8 +184,10 @@ class _Evidence:
         self.values = {}
         self.ranges = {}
         self.enum_types = {}
+        self.key_domains = {}
         self.locations = False
         self.scenes = False
+        self.phototour = False
         self.usage = None
 
     def add_type(self, index, label):
@@ -283,6 +296,10 @@ def _source_evidence(source, command, evidence):
         # The argument names a lightmapped prefab scene; the game's
         # scene-name table (SchemaProbe evidence) lists its values.
         evidence.scenes = True
+    if "StartPhototour(" in source:
+        # The first argument names a .tour file in the game's
+        # phototours folder (the helper appends the extension).
+        evidence.phototour = True
 
     # Variable aliases of individual arguments, for names and for
     # conversion calls applied to the variable rather than the read.
@@ -379,6 +396,17 @@ def _source_evidence(source, command, evidence):
         written = declared.group(1) if declared else match.group(1)
         evidence.add_type(index, _type_label(written))
         evidence.enum_types[index] = written.removesuffix("Extensions")
+
+    # Key-domain calls: the argument is a key into a serialized
+    # game table, so that table's keys are its accepted values.
+    # Detection is by the API the handler calls, never by command
+    # name; the tables themselves are read from the import's own
+    # dumps (see key_domains below).
+    for pattern, domain in KEY_DOMAIN_CALLS:
+        for match in re.finditer(pattern, source):
+            index = expression_index(match.group(1))
+            if index is not None:
+                evidence.key_domains[index] = domain
 
     # Parser helpers and notification getters read by index. An
     # explicit default argument proves the parameter may be omitted;
@@ -536,7 +564,9 @@ def _resolve_enum(written, handler_type, enums):
     return written if written in enums else None
 
 
-def _handler_parameters(handler, enums=None, teleport_tables=None, scene_values=None):
+def _handler_parameters(
+    handler, enums=None, teleport_tables=None, scene_values=None, key_domains=None
+):
     """Parameters proved by one handler and the helpers it forwards to."""
     signature = handler.get("parameters") or []
     sources = [
@@ -659,6 +689,23 @@ def _handler_parameters(handler, enums=None, teleport_tables=None, scene_values=
             domain = _resolve_enum(written, handler.get("type", ""), enums)
             if domain:
                 parameter["domain"] = domain
+        key_domain = evidence.key_domains.get(index)
+        if key_domain is None and evidence.phototour and index == 0:
+            key_domain = "PhotoTour"
+        if key_domain and type_label == "Text" and "domain" not in parameter:
+            if key_domains is not None and not key_domains.get(key_domain):
+                # Same loud failure as the locations tables: a
+                # key-domain parameter published with no accepted
+                # values is the silent gap this extraction exists
+                # to close.
+                raise ValueError(
+                    f"Console command {handler.get('command', '')!r} reads "
+                    f"keys from the {key_domain} table, but no keys were "
+                    "exported; accepted values cannot be shown. "
+                    "Reimport Commands."
+                )
+            if key_domains and key_domains.get(key_domain):
+                parameter["domain"] = key_domain
         parameters.append(parameter)
 
     for flag in evidence.flags:
@@ -674,7 +721,13 @@ def _usage(command, parameters):
     return " ".join(parts)
 
 
-def extract(evidence_path, output_path, teleport_tables=None, catalog_scene_keys=None):
+def extract(
+    evidence_path,
+    output_path,
+    teleport_tables=None,
+    catalog_scene_keys=None,
+    key_domains=None,
+):
     evidence = json.loads(Path(evidence_path).read_text(encoding="utf-8-sig"))
     # Evidence without enum member lists or registrations came from a
     # SchemaProbe older than the allowed-values extraction. Publishing
@@ -734,7 +787,11 @@ def extract(evidence_path, output_path, teleport_tables=None, catalog_scene_keys
         if source not in entry["sources"]:
             entry["sources"].append(source)
         parameters = _handler_parameters(
-            handler, evidence.get("enums") or {}, teleport_tables, scene_values
+            handler,
+            evidence.get("enums") or {},
+            teleport_tables,
+            scene_values,
+            key_domains,
         )
         # Keep the richest parameter list any handler proves; merge
         # types where a later handler proves more.
@@ -818,10 +875,11 @@ def extract(evidence_path, output_path, teleport_tables=None, catalog_scene_keys
         # Member lists only for domains a parameter actually uses, so
         # a 793-member TechType list is stored once, not per parameter.
         "value_domains": {
-            domain: enums[domain]
+            domain: (enums | (key_domains or {}))[domain]
             for command in commands
             for parameter in command["parameters"]
             if (domain := parameter.get("domain")) in enums
+            or domain in (key_domains or {})
         },
         "failures": evidence.get("failures", []),
     }
@@ -966,11 +1024,124 @@ def teleport_tables(paths):
     return tables
 
 
+def _dump_string_keys(section):
+    return [
+        json.loads(match)
+        for match in re.findall(
+            r'^\s*string key = ("(?:\\.|[^"\\])*")', section, re.M
+        )
+    ]
+
+
+def _pda_list_keys(text, name):
+    parts = text.split(f"List`1 {name}", 1)
+    if len(parts) < 2:
+        return []
+    section = parts[1].split("\n\tList`1 ", 1)[0]
+    keys = _dump_string_keys(section)
+    expected = re.search(r"int size = (\d+)", section)
+    if expected and len(keys) != int(expected.group(1)):
+        raise ValueError(
+            f"Incomplete PDA {name} array: {len(keys)}/{expected.group(1)}"
+        )
+    return [key for key in keys if key.strip()]
+
+
+def _story_goal_field_keys(text):
+    """Keys of serialized StoryGoal fields in one MonoBehaviour dump."""
+    keys = []
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        block = re.match(r"^(\t*)StoryGoal \w+\s*$", line)
+        if not block:
+            continue
+        indent = len(block.group(1))
+        for child in lines[index + 1 :]:
+            child_indent = len(child) - len(child.lstrip("\t"))
+            if child.strip() and child_indent <= indent:
+                break
+            match = re.match(
+                r'^\t+string key = ("(?:\\.|[^"\\])*")\s*$', child
+            )
+            if match:
+                key = json.loads(match.group(1))
+                if key.strip():
+                    keys.append(key)
+                break
+    return keys
+
+
+def key_domains(paths, language_dir=None, tours_dir=None):
+    """Accepted key values from the import's own serialized tables.
+
+    PDAData carries the encyclopedia and PDA log key lists; the
+    goal tables, the on-goal unlock table and serialized StoryGoal
+    fields carry story goal keys (a StoryGoal.Execute key is
+    whichever of those the goal type selects, so the domain is
+    their union). Language values are the language file names the
+    game itself enumerates, and photo tour values are the .tour
+    file names in its phototours folder. Nothing is hardcoded:
+    a modified install's tables list their own keys.
+    """
+    encyclopedia, log, on_goal, goal_keys = [], [], [], []
+    for path in paths or []:
+        files = (
+            sorted(Path(path).rglob("*.txt"))
+            if Path(path).is_dir()
+            else [Path(path)]
+        )
+        for file in files:
+            if not file.is_file():
+                continue
+            component = re.split(r"\s*@|_#", file.stem)[0]
+            text = file.read_text(
+                errors="replace", encoding="utf-8-sig"
+            ).replace("\r\n", "\n")
+            if component.startswith("PDAData"):
+                encyclopedia += _pda_list_keys(text, "encyclopedia")
+                log += _pda_list_keys(text, "log")
+            elif component == "OnGoalUnlockData":
+                on_goal += [
+                    json.loads(match)
+                    for match in re.findall(
+                        r'^\s*string goal = ("(?:\\.|[^"\\])*")', text, re.M
+                    )
+                ]
+            elif component.endswith("GoalData"):
+                goal_keys += _dump_string_keys(text)
+            goal_keys += _story_goal_field_keys(text)
+
+    def unique(values):
+        return list(dict.fromkeys(values))
+
+    domains = {
+        "PDAEncyclopedia": unique(encyclopedia),
+        "PDALog": unique(log),
+        "OnGoalUnlock": unique(on_goal),
+        "StoryGoal": sorted(
+            set(goal_keys) | set(on_goal) | set(log) | set(encyclopedia),
+            key=str.casefold,
+        ),
+    }
+    if language_dir and Path(language_dir).is_dir():
+        domains["Language"] = sorted(
+            file.stem for file in Path(language_dir).glob("*.json")
+        )
+    if tours_dir and Path(tours_dir).is_dir():
+        domains["PhotoTour"] = sorted(
+            file.stem for file in Path(tours_dir).glob("*.tour")
+        )
+    return {name: values for name, values in domains.items() if values}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--teleport-data", type=Path, action="append", default=[])
+    parser.add_argument("--key-data", type=Path, action="append", default=[])
+    parser.add_argument("--language-dir", type=Path)
+    parser.add_argument("--tours-dir", type=Path)
     parser.add_argument("--addressables-catalog", type=Path)
     args = parser.parse_args()
     scene_keys = None
@@ -983,6 +1154,7 @@ def main():
         args.output,
         teleport_tables(args.teleport_data),
         scene_keys,
+        key_domains(args.key_data, args.language_dir, args.tours_dir),
     )
 
 

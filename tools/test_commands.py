@@ -6,11 +6,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from extract_commands import extract, teleport_tables
+from extract_commands import extract, key_domains, teleport_tables
 
 
 class CommandExtractionTests(unittest.TestCase):
-    def run_extract(self, evidence, teleport=None):
+    def run_extract(self, evidence, teleport=None, domains=None):
         # Current SchemaProbe evidence always carries registrations and
         # enum member lists; synthetic cases only spell them out when
         # they are the point of the test.
@@ -24,7 +24,7 @@ class CommandExtractionTests(unittest.TestCase):
             source = root / "evidence.json"
             output = root / "commands.json"
             source.write_text(json.dumps(evidence), encoding="utf-8")
-            return extract(source, output, teleport)
+            return extract(source, output, teleport, None, domains)
 
     def test_parameters_and_types_from_handler_body(self):
         result = self.run_extract(
@@ -499,6 +499,164 @@ class CommandExtractionTests(unittest.TestCase):
             self.run_extract(
                 evidence, teleport={"GotoCommandData": ["genroom"], "OtherCommandData": ["x"]}
             )
+
+    def test_key_domain_values_from_serialized_tables(self):
+        # Detection is by the table API a handler calls, never by
+        # command name; values come from the import's own dumps.
+        def handler(command, source):
+            return {
+                "command": command,
+                "type": "ExampleCommands",
+                "method": f"OnConsoleCommand_{command}",
+                "via": "handler",
+                "parameters": [
+                    {"name": "n", "type": "NotificationCenter.Notification"}
+                ],
+                "source": source,
+            }
+
+        evidence = {
+            "handlers": [
+                handler(
+                    "ency",
+                    "OnConsoleCommand_ency(NotificationCenter.Notification n) { "
+                    "string text = (string)n.data[0]; "
+                    'if (string.Equals(text, "all")) { PDAEncyclopedia.AddAllEntries(false); } '
+                    "else if (PDAEncyclopedia.HasEntryData(text)) { "
+                    "PDAEncyclopedia.Add(text, verbose: true); } }",
+                ),
+                handler(
+                    "pdalog",
+                    "OnConsoleCommand_pdalog(NotificationCenter.Notification n) { "
+                    "string text = (string)n.data[0]; PDALog.Add(text); }",
+                ),
+                handler(
+                    "goal",
+                    "OnConsoleCommand_goal(NotificationCenter.Notification n) { "
+                    "string val = (string)n.data[0]; string key = (string)n.data[1]; "
+                    "if (Utils.TryParseEnum<GoalType>(val, out var result)) { "
+                    "StoryGoal.Execute(key, result); } }",
+                ),
+                handler(
+                    "ongoal",
+                    "OnConsoleCommand_ongoal(NotificationCenter.Notification n) { "
+                    "string text = (string)n.data[0]; NotifyGoalComplete(text); }",
+                ),
+                handler(
+                    "language",
+                    "OnConsoleCommand_language(NotificationCenter.Notification n) { "
+                    "string text = (string)n.data[0]; SetCurrentLanguage(text); }",
+                ),
+                handler(
+                    "phototour",
+                    "OnConsoleCommand_phototour(NotificationCenter.Notification n) { "
+                    "StartPhototour(n); }",
+                ),
+            ],
+            "registrations": [
+                {"command": name, "type": "Example", "method": "Awake"}
+                for name in ["ency", "pdalog", "goal", "ongoal", "language", "phototour"]
+            ],
+            "enums": {"GoalType": ["PDA", "Radio"]},
+            "failures": [],
+        }
+        # The phototour helper source proves parameter 0.
+        evidence["handlers"][-1]["sources"] = [
+            {
+                "type": "ExampleCommands",
+                "method": "StartPhototour",
+                "source": (
+                    "StartPhototour(NotificationCenter.Notification n) { "
+                    "string text = (string)n.data[0]; "
+                    'string path = text + ".tour"; }'
+                ),
+            }
+        ]
+        domains = {
+            "PDAEncyclopedia": ["CuteFish", "Airsack"],
+            "PDALog": ["Goal_Intro1"],
+            "StoryGoal": ["Goal_Intro1", "OnPlayRadioX"],
+            "OnGoalUnlock": ["OnPlayRadioX"],
+            "Language": ["English", "French"],
+            "PhotoTour": ["allbiomes", "gun"],
+        }
+        result = self.run_extract(evidence, domains=domains)
+        by_name = {c["name"]: c for c in result["commands"]}
+        self.assertEqual(
+            by_name["ency"]["parameters"][0]["domain"], "PDAEncyclopedia"
+        )
+        self.assertEqual(by_name["ency"]["parameters"][0]["values"], ["all"])
+        self.assertEqual(by_name["pdalog"]["parameters"][0]["domain"], "PDALog")
+        self.assertEqual(by_name["goal"]["parameters"][0]["domain"], "GoalType")
+        self.assertEqual(by_name["goal"]["parameters"][1]["domain"], "StoryGoal")
+        self.assertEqual(
+            by_name["ongoal"]["parameters"][0]["domain"], "OnGoalUnlock"
+        )
+        self.assertEqual(
+            by_name["language"]["parameters"][0]["domain"], "Language"
+        )
+        self.assertEqual(
+            by_name["phototour"]["parameters"][0]["domain"], "PhotoTour"
+        )
+        for name, values in domains.items():
+            self.assertEqual(result["value_domains"][name], values)
+        # A key-domain handler whose table exported no keys fails
+        # loudly instead of publishing no accepted values.
+        with self.assertRaisesRegex(ValueError, "PDAEncyclopedia table"):
+            self.run_extract(evidence, domains={"PDALog": ["Goal_Intro1"]})
+
+    def test_key_domains_read_dumps_language_and_tours(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            dumps = root / "planning"
+            dumps.mkdir()
+            (dumps / "PDAData @1.txt").write_text(
+                "MonoBehaviour Base\n"
+                "\tList`1 log\n\t\tint size = 1\n"
+                '\t\t\t\tstring key = "Goal_Intro1"\n'
+                "\tList`1 encyclopedia\n\t\tint size = 2\n"
+                '\t\t\t\tstring key = "CuteFish"\n'
+                '\t\t\t\tstring key = "Airsack"\n'
+                "\tList`1 scanner\n\t\tint size = 0\n",
+                encoding="utf-8",
+            )
+            (dumps / "OnGoalUnlockData @2.txt").write_text(
+                '\t\t\t\tstring goal = "OnPlayRadioX"\n', encoding="utf-8"
+            )
+            (dumps / "BiomeGoalData @3.txt").write_text(
+                '\t\t\tstring key = "Goal_Biome1"\n', encoding="utf-8"
+            )
+            (dumps / "Terminal @4.txt").write_text(
+                "\tStoryGoal storyGoal\n"
+                '\t\tstring key = "Goal_Terminal1"\n'
+                "\t\tSInt32 goalType = 0\n",
+                encoding="utf-8",
+            )
+            language = root / "LanguageFiles"
+            language.mkdir()
+            (language / "English.json").write_text("{}")
+            (language / "French.json").write_text("{}")
+            tours = root / "phototours"
+            tours.mkdir()
+            (tours / "gun.tour").write_text("")
+            (tours / "allbiomes.tour").write_text("")
+            domains = key_domains([dumps], language, tours)
+        self.assertEqual(domains["PDAEncyclopedia"], ["CuteFish", "Airsack"])
+        self.assertEqual(domains["PDALog"], ["Goal_Intro1"])
+        self.assertEqual(domains["OnGoalUnlock"], ["OnPlayRadioX"])
+        self.assertEqual(
+            domains["StoryGoal"],
+            [
+                "Airsack",
+                "CuteFish",
+                "Goal_Biome1",
+                "Goal_Intro1",
+                "Goal_Terminal1",
+                "OnPlayRadioX",
+            ],
+        )
+        self.assertEqual(domains["Language"], ["English", "French"])
+        self.assertEqual(domains["PhotoTour"], ["allbiomes", "gun"])
 
     def test_no_commands_fails_loudly(self):
         with self.assertRaises(ValueError):

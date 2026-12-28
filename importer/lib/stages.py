@@ -726,16 +726,21 @@ def extract_commands(context, node):
     helper = importer.schema_probe_path()
     if not helper.is_file():
         raise RuntimeError("SchemaProbe.dll is missing")
+    # The location tables are ScriptableObject assets named
+    # *CommandData (BiomeCommandData, GotoCommandData) in
+    # resources.assets. Filtering by the TeleportCommandData class
+    # name matched nothing: --filter-by-text searches container
+    # text, and the class name is not in the serialized bytes.
+    # The extractor validates each dump's exact layout, so the
+    # loose name filter cannot admit a non-location table, and a
+    # locations handler with no matching table fails loudly there.
     teleport = importer.build / "work/commands-teleport"
-    for index, source in enumerate((
-        importer.reference_main(), importer.bundle("essentials.unity_"),
-        importer.game / "resources.assets",
-    )):
-        importer.asset(
-            source, teleport / str(index), "-m", "dump", "-t", "monoBehaviour",
-            "--filter-by-text", "TeleportCommandData", "-g", "none",
-            "-f", "assetName_pathID",
-        )
+    importer.asset(
+        importer.game / "resources.assets", teleport,
+        "-m", "dump", "-t", "monoBehaviour",
+        "--filter-by-name", "CommandData", "-g", "none",
+        "-f", "assetName_pathID", expect_nonempty=True,
+    )
     evidence = importer.build / "evidence/console-commands.json"
     importer.run(
         [importer.args.dotnet, helper, "--console-commands",
@@ -746,9 +751,15 @@ def extract_commands(context, node):
     importer.tool(
         "extract_commands.py", "--evidence", evidence,
         "--output", staging / "commands.json",
-        "--teleport-data", importer.build / "work/planning/0",
-        "--teleport-data", importer.build / "work/planning/1",
         "--teleport-data", teleport,
+        # Key-domain tables (PDAData, goal tables, on-goal unlocks)
+        # ride the planning-context dumps this stage already
+        # prepares, so Commands stays independently importable.
+        "--key-data", importer.build / "work/planning/0",
+        "--key-data", importer.build / "work/planning/1",
+        "--language-dir", _language(importer).parent,
+        "--tours-dir",
+        importer.game / "StreamingAssets/SNUnmanagedData/phototours",
         "--addressables-catalog",
         next((importer.game / "StreamingAssets/aa" / name
               for name in ("catalog.json", "catalog.bin")
