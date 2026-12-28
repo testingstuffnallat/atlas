@@ -1,11 +1,12 @@
 """Commands stage wiring: the teleport-table export must match.
 
 The location tables are ScriptableObject assets named *CommandData
-in resources.assets. A --filter-by-text TeleportCommandData dump
-matched nothing in every import (the class name is not container
-text), and the empty export was cached as success, so biome/goto
-accepted values silently never appeared. These tests pin the
-export source and filter so that cannot regress unnoticed.
+in the essentials Addressables bundle, not resources.assets. A
+--filter-by-text TeleportCommandData dump matched nothing in every
+import (the class name is not container text), and the empty export
+was cached as success, so biome/goto accepted values silently never
+appeared. These tests pin the export source and filter so that
+cannot regress unnoticed.
 """
 
 import sys
@@ -33,6 +34,7 @@ class CommandsStageTests(unittest.TestCase):
         importer = SimpleNamespace(
             build=build,
             game=game,
+            bundle=lambda prefix: game / f"{prefix}bundle",
             schema_probe_path=lambda: helper,
             asset=lambda *args, **kwargs: calls["asset"].append((args, kwargs)),
             run=lambda *args, **kwargs: calls["run"].append((args, kwargs)),
@@ -53,7 +55,7 @@ class CommandsStageTests(unittest.TestCase):
             build, game, calls = self.run_stage(Path(temp))
         self.assertEqual(len(calls["asset"]), 1)
         args, kwargs = calls["asset"][0]
-        self.assertEqual(args[0], game / "resources.assets")
+        self.assertEqual(args[0], game / "essentials.unity_bundle")
         self.assertEqual(args[1], build / "work/commands-teleport")
         options = args[2:]
         self.assertIn("--filter-by-name", options)

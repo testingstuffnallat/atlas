@@ -727,16 +727,17 @@ def extract_commands(context, node):
     if not helper.is_file():
         raise RuntimeError("SchemaProbe.dll is missing")
     # The location tables are ScriptableObject assets named
-    # *CommandData (BiomeCommandData, GotoCommandData) in
-    # resources.assets. Filtering by the TeleportCommandData class
-    # name matched nothing: --filter-by-text searches container
-    # text, and the class name is not in the serialized bytes.
-    # The extractor validates each dump's exact layout, so the
-    # loose name filter cannot admit a non-location table, and a
-    # locations handler with no matching table fails loudly there.
+    # *CommandData (BiomeCommandData, GotoCommandData) in the
+    # essentials Addressables bundle, not resources.assets.
+    # Filtering by the TeleportCommandData class name matched
+    # nothing: --filter-by-text searches container text, and the
+    # class name is not in the serialized bytes. The extractor
+    # validates each dump's exact layout, so the loose name
+    # filter cannot admit a non-location table, and a locations
+    # handler with no matching table fails loudly there.
     teleport = importer.build / "work/commands-teleport"
     importer.asset(
-        importer.game / "resources.assets", teleport,
+        importer.bundle("essentials.unity_"), teleport,
         "-m", "dump", "-t", "monoBehaviour",
         "--filter-by-name", "CommandData", "-g", "none",
         "-f", "assetName_pathID", expect_nonempty=True,
