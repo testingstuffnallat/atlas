@@ -242,7 +242,8 @@ def audit_tree(root, executable=None):
 #   stay in the repository/source ZIP; the packaged README links them
 #   there instead of shipping copies;
 # - files embedded in the binary (docs/MCP.md,
-#   docs/command-descriptions.json, tools/read_save.py,
+#   docs/command-descriptions.json,
+#   docs/command-broken.json, tools/read_save.py,
 #   tools/save_base_plans.py, assets/base-plan-benchmark.json,
 #   assets/base-plan-floor-plan-test.json,
 #   assets/atlas-icon.rgba) are not
@@ -271,6 +272,7 @@ NATIVE_ALLOWLIST = {
         "base_planner_textures.py",
         "below_zero_reference.py",
         "breakable_resource.py",
+        "bundle_index.py",
         "build_catalog.py",
         "build_entity_identifiers.py",
         "build_small_caves.py",
