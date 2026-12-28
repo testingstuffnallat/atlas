@@ -2490,7 +2490,7 @@ function hideablePanel(panelId, handleId, tabId, side, minWidth, maxWidth) {
         ? moveEvent.clientX - startX
         : startX - moveEvent.clientX;
       const raw = startWidth + delta;
-      if (raw < minWidth - 28) {
+      if (raw < minWidth - 72) {
         cleanup();
         hide();
         return;

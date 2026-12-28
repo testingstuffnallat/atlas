@@ -244,6 +244,7 @@ def audit_tree(root, executable=None):
 # - files embedded in the binary (docs/MCP.md,
 #   docs/command-descriptions.json, tools/read_save.py,
 #   tools/save_base_plans.py, assets/base-plan-benchmark.json,
+#   assets/base-plan-floor-plan-test.json,
 #   assets/atlas-icon.rgba) are not
 #   duplicated beside it;
 # - C++ and C# helper sources stay out: packaged helpers are prebuilt

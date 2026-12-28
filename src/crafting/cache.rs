@@ -9,7 +9,6 @@ pub(super) struct BrowseIndex {
     ordered: Vec<Arc<Item>>,
     pub(super) by_id: BTreeMap<String, Arc<Item>>,
     text: BTreeMap<String, Vec<String>>,
-    unused: BTreeSet<String>,
     /// Rows hidden by default and grouped under Legacy Recipes when
     /// shown: classified unused, or flagged legacy while evidence is
     /// incomplete (the flag is then the only signal). A legacy flag
@@ -41,9 +40,6 @@ impl BrowseIndex {
                 item.legacy,
                 !item.ingredients.is_empty(),
             );
-            if unused {
-                index.unused.insert(item.id.clone());
-            }
             let legacy_group = unused || (item.legacy && !evidence.is_complete());
             if legacy_group {
                 index.legacy_group.insert(item.id.clone());
@@ -94,8 +90,12 @@ impl BrowseIndex {
         let mut result = BrowseResult::default();
         for item in &self.ordered {
             let selected = key.selected.contains(&item.id);
+            // Show Legacy Recipes adds the legacy group to the
+            // full list; Show Only Unused lists exactly that
+            // group, so a selected current row never leaks in.
+            // Without either, a selected legacy row stays visible.
             if (!self.legacy_group.contains(&item.id) || legacy || selected || only_unused)
-                && (!only_unused || self.unused.contains(&item.id))
+                && (!only_unused || self.legacy_group.contains(&item.id))
                 && (!selected_only || selected)
                 && self.text[&item.id]
                     .iter()
@@ -246,5 +246,21 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["cut", "old", "orphan"]
         );
+        // Exactly the legacy group: with incomplete evidence the
+        // legacy flag alone groups "old", nothing is classified
+        // unused, and the selected current row "a" stays out even
+        // under Show Selected Only.
+        let mut incomplete = BrowseIndex::new(&c, &crate::reachability::Evidence::default());
+        let only_group = incomplete.filter(&p, "".into(), true, false, true);
+        assert_eq!(
+            only_group
+                .items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["old"]
+        );
+        let selected_only = incomplete.filter(&p, "".into(), true, true, true);
+        assert!(selected_only.items.is_empty());
     }
 }

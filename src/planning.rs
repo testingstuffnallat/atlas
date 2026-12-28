@@ -997,14 +997,17 @@ struct FuelEntry {
 /// Deduped, filtered, ranked fuel entries for a reactor kind.
 /// Aliases of one item (undiscovered eggs) collapse to the
 /// canonical TechType, preferring the canonical row's energy.
-/// Unused fuels hide unless `show_unused`; the selected fuel
-/// always stays visible. Search matches name, TechType and alias.
+/// Unused fuels hide unless `show_unused`, and the selected fuel
+/// then stays visible; `show_only_unused` lists exactly the
+/// unused fuels, with no selected-used exception. Search matches
+/// name, TechType and alias.
 #[allow(clippy::too_many_arguments)]
 fn fuel_entries(
     data: &Data,
     kind: &str,
     evidence: &crate::reachability::Evidence,
     show_unused: bool,
+    show_only_unused: bool,
     selected: &str,
     query: &str,
     per_slot: bool,
@@ -1041,7 +1044,13 @@ fn fuel_entries(
     let query = query.trim().to_lowercase();
     let mut items: Vec<FuelEntry> = by_canonical
         .into_values()
-        .filter(|entry| show_unused || !entry.unused || entry.tech == selected)
+        .filter(|entry| {
+            if show_only_unused {
+                entry.unused
+            } else {
+                show_unused || !entry.unused || entry.tech == selected
+            }
+        })
         .filter(|entry| {
             query.is_empty()
                 || data.name(&entry.tech).to_lowercase().contains(&query)
@@ -1103,6 +1112,7 @@ fn planner_label(data: &Data, tech: &str, fallback: &str) -> String {
 #[derive(Default)]
 pub struct Tools {
     search: String,
+    show_unused: bool,
     show_only_unused: bool,
     available_first: bool,
     group: String,
@@ -1124,6 +1134,7 @@ pub struct Tools {
     fuel_search: String,
     fuel_per_slot: bool,
     fuel_show_unused: bool,
+    fuel_show_only_unused: bool,
     load: f64,
     hours: f64,
     reactors: u32,
@@ -1527,13 +1538,21 @@ fn fragment_variants(index: &Value) -> BTreeMap<String, Vec<FragmentVariant>> {
     grouped
 }
 
-/// Whether a blueprint row is in the list at all: unused rows
-/// are hidden unless the debug Show Only Unused filter is on, in
-/// which case only unused rows show. The current selection is
-/// always in, so a cross-link never lands on a hidden row.
-fn blueprint_in_universe(data: &Data, show_only_unused: bool, selected: &str, tech: &str) -> bool {
+/// Whether a blueprint row is in the list at all. Show Only
+/// Unused lists unused rows only; Show Unused adds them to the
+/// used rows; with neither, unused rows hide except the current
+/// selection, so a cross-link never lands on a hidden row.
+fn blueprint_in_universe(
+    data: &Data,
+    show_unused: bool,
+    show_only_unused: bool,
+    selected: &str,
+    tech: &str,
+) -> bool {
     if show_only_unused {
         data.blueprint_is_unused(tech)
+    } else if show_unused {
+        true
     } else {
         !data.blueprint_is_unused(tech) || tech == selected
     }
@@ -1550,6 +1569,7 @@ fn reveal_group<'a>(groups: &'a [(String, Vec<String>)], selected: &str) -> Opti
 impl Tools {
     pub(crate) fn clear_show_only_unused(&mut self) {
         self.show_only_unused = false;
+        self.fuel_show_only_unused = false;
     }
     /// Open a blueprint by tech (progression cross-link). The tech
     /// is validated against the imported blueprints when the list
@@ -1613,7 +1633,7 @@ impl Tools {
                 ToolPage::Blueprints => {
                     self.blueprints(ui, &data, save, root, options, &mut action)
                 }
-                ToolPage::Fuel => self.fuel(ui, &data, root, base_load),
+                ToolPage::Fuel => self.fuel(ui, &data, root, base_load, options),
             }
         });
         action
@@ -1687,13 +1707,23 @@ impl Tools {
             self.reveal_selected = false;
         }
         // Unused blueprints (legacy-only or no recovered unlock
-        // route) are hidden by default. The debug Show Only Unused
-        // filter shows only them instead. A cross-link selection
-        // stays visible either way, so Open Blueprint from
-        // Progression never lands on a hidden row.
+        // route) are hidden by default. Show Unused adds them,
+        // the debug Show Only Unused filter shows only them, and
+        // a cross-link selection stays visible with neither on,
+        // so Open Blueprint from Progression never lands on a
+        // hidden row. The counts below follow this universe, so
+        // Available includes known unused rows while they show.
         let universe: Vec<&String> = all
             .iter()
-            .filter(|tech| blueprint_in_universe(data, self.show_only_unused, &self.selected, tech))
+            .filter(|tech| {
+                blueprint_in_universe(
+                    data,
+                    self.show_unused,
+                    self.show_only_unused,
+                    &self.selected,
+                    tech,
+                )
+            })
             .collect();
         let unlocked = universe.iter().filter(|t| known(t)).count();
         ui.horizontal_wrapped(|ui| {
@@ -1709,6 +1739,8 @@ impl Tools {
         let auto_fit = crate::ui_polish::COLLAPSING_INDENT
             + crate::ui_polish::longest_text_width(ui, labels.iter().map(String::as_str))
             + crate::ui_polish::text_width(ui, "Available")
+            + ui.spacing().item_spacing.x
+            + crate::ui_polish::value_box_width(ui, "Unused")
             + ui.spacing().item_spacing.x
             + ui.spacing().button_padding.x * 2.0
             + crate::ui_polish::SPACE_LG
@@ -1730,11 +1762,21 @@ impl Tools {
                         }
                     });
                     ui.checkbox(&mut self.available_first, "Available First");
-                    if options.show_only_unused_enabled {
-                        ui.checkbox(&mut self.show_only_unused, "Show Only Unused")
+                    if ui.checkbox(&mut self.show_unused, "Show Unused").changed()
+                        && !self.show_unused
+                    {
+                        self.show_only_unused = false;
+                    }
+                    if options.show_only_unused_enabled
+                        && ui
+                            .checkbox(&mut self.show_only_unused, "Show Only Unused")
                             .hover_text_once(
                                 "Show legacy blueprints and blueprints with no recovered unlock route only.",
-                            );
+                            )
+                            .changed()
+                        && self.show_only_unused
+                    {
+                        self.show_unused = true;
                     }
                     let query = crate::ui_polish::normalised_query(&self.search);
                     let filtered: Vec<String> = all
@@ -1743,6 +1785,7 @@ impl Tools {
                             data.blueprint_matches(tech, &query)
                                 && blueprint_in_universe(
                                     data,
+                                    self.show_unused,
                                     self.show_only_unused,
                                     &self.selected,
                                     tech,
@@ -1753,13 +1796,21 @@ impl Tools {
                     let universe_len = all
                         .iter()
                         .filter(|tech| {
-                            blueprint_in_universe(data, self.show_only_unused, &self.selected, tech)
+                            blueprint_in_universe(
+                                data,
+                                self.show_unused,
+                                self.show_only_unused,
+                                &self.selected,
+                                tech,
+                            )
                         })
                         .count();
                     ui.weak(format!("{} of {} blueprints", filtered.len(), universe_len));
                     if filtered.is_empty() {
                         ui.weak(if self.show_only_unused {
                             "No unused blueprints match."
+                        } else if self.show_unused {
+                            "No matching blueprints."
                         } else {
                             "No matching blueprints. Unused blueprints are hidden."
                         });
@@ -1814,7 +1865,7 @@ impl Tools {
                                             ui.available_width(),
                                             &[],
                                             0.,
-                                            None,
+                                            known.then_some(("Available", ACCENT())),
                                             Some("Unused"),
                                         )
                                         .clicked()
@@ -2133,7 +2184,14 @@ impl Tools {
             None => "Drag to rotate".into(),
         });
     }
-    fn fuel(&mut self, ui: &mut egui::Ui, data: &Data, root: &Path, base_load: f32) {
+    fn fuel(
+        &mut self,
+        ui: &mut egui::Ui,
+        data: &Data,
+        root: &Path,
+        base_load: f32,
+        options: ToolOptions,
+    ) {
         if self.fuel_kind.is_empty() {
             self.fuel_kind = "bioreactor".into();
             self.hours = 1.;
@@ -2172,7 +2230,7 @@ impl Tools {
                 return;
             }
             "planner" => {
-                self.load_planner(ui, data, root, base_load);
+                self.load_planner(ui, data, root, base_load, options);
                 return;
             }
             _ => {}
@@ -2208,6 +2266,7 @@ impl Tools {
             &self.fuel_kind,
             &evidence,
             self.fuel_show_unused,
+            self.fuel_show_only_unused,
             &self.fuel,
             &self.fuel_search,
             per_slot,
@@ -2246,7 +2305,22 @@ impl Tools {
                             ui.selectable_value(&mut self.fuel_per_slot, true, "Per Slot");
                             ui.selectable_value(&mut self.fuel_per_slot, false, "Per Item");
                         });
-                        ui.checkbox(&mut self.fuel_show_unused, "Show Unused");
+                        if ui
+                            .checkbox(&mut self.fuel_show_unused, "Show Unused")
+                            .changed()
+                            && !self.fuel_show_unused
+                        {
+                            self.fuel_show_only_unused = false;
+                        }
+                        if options.show_only_unused_enabled
+                            && ui
+                                .checkbox(&mut self.fuel_show_only_unused, "Show Only Unused")
+                                .hover_text_once("Show unused fuels only.")
+                                .changed()
+                            && self.fuel_show_only_unused
+                        {
+                            self.fuel_show_unused = true;
+                        }
                     });
                     if self.fuel_per_slot && !per_slot_possible {
                         ui.weak("Per Item – Sizes Unknown");
@@ -2432,14 +2506,6 @@ impl Tools {
             crate::ui_polish::empty_state(ui, "Thermal Plant – Failed Import");
             return;
         };
-        ui.horizontal_wrapped(|ui| {
-            crate::ui_polish::badge_hover(
-                ui,
-                "Assumed °C",
-                MUTED(),
-                "Assumed temperature; output depends on placement heat.",
-            );
-        });
         let mut count = self.thermal_temperatures.len();
         crate::ui_polish::slider(
             ui,
@@ -2676,20 +2742,6 @@ impl Tools {
                 ui.end_row();
             }
         });
-        ui.horizontal_wrapped(|ui| {
-            crate::ui_polish::badge_hover(
-                ui,
-                "Smooth Daylight",
-                MUTED(),
-                "Daylight follows a smooth sunrise-to-sunset curve, not exact local light or weather.",
-            );
-            crate::ui_polish::badge_hover(
-                ui,
-                "Assumed Sunlight",
-                MUTED(),
-                "Output uses the chosen depth and time of day.",
-            );
-        });
     }
     /// Prefilled Load Planner inputs, not read from a save or
     /// base plan. Clear zeroes them.
@@ -2750,7 +2802,14 @@ impl Tools {
     /// unknown and is listed as such. The only modelled shapes are
     /// the smooth daylight profile already used by the Solar Panel
     /// tab and the day/night simulation, and constant loads.
-    fn load_planner(&mut self, ui: &mut egui::Ui, data: &Data, root: &Path, base_load: f32) {
+    fn load_planner(
+        &mut self,
+        ui: &mut egui::Ui,
+        data: &Data,
+        root: &Path,
+        base_load: f32,
+        options: ToolOptions,
+    ) {
         if !self.planner_init {
             self.planner_init = true;
             self.planner_example();
@@ -3063,6 +3122,7 @@ impl Tools {
             fuel_kind,
             &evidence,
             self.fuel_show_unused,
+            self.fuel_show_only_unused,
             &self.planner_fuel,
             &self.fuel_search,
             ranking_per_slot,
@@ -3213,54 +3273,9 @@ impl Tools {
         };
 
         crate::ui_polish::bounded_list_scroll(ui, "power-load-planner", None, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                crate::ui_polish::badge_hover(
-                    ui,
-                    "Constant Load",
-                    MUTED(),
-                    "Load is treated as constant through the day and night.",
-                );
-                if self.planner_solar > 0 {
-                    crate::ui_polish::badge_hover(
-                        ui,
-                        "Smooth Daylight",
-                        MUTED(),
-                        "Solar daylight follows a smooth sunrise-to-sunset curve, not exact local light or weather.",
-                    );
-                }
-                if self.planner_thermal > 0 {
-                    crate::ui_polish::badge_hover(
-                        ui,
-                        "Assumed °C",
-                        MUTED(),
-                        "Thermal output uses the assumed plant temperature.",
-                    );
-                }
-                if self.planner_bioreactors + self.planner_nuclear > 0 {
-                    crate::ui_polish::badge_hover(
-                        ui,
-                        "Reactors Fuelled",
-                        MUTED(),
-                        "Reactors are fuelled and generate whenever their own storage has room.",
-                    );
-                }
-                if self.planner_solar
-                    + self.planner_thermal
-                    + self.planner_bioreactors
-                    + self.planner_nuclear
-                    > 1
-                {
-                    crate::ui_polish::badge_hover(
-                        ui,
-                        "Drain Order",
-                        MUTED(),
-                        "Demand drains Solar Panels, Thermal Plants, Bioreactors, then Nuclear Reactors; counted generators have no placement order.",
-                    );
-                }
-                if ui.button("Clear").clicked() {
-                    self.planner_clear();
-                }
-            });
+            if ui.button("Clear").clicked() {
+                self.planner_clear();
+            }
             crate::ui_polish::card(ui, |ui| {
                 crate::ui_polish::heading(ui, "Load Target");
                 ui.horizontal_wrapped(|ui| {
@@ -3599,14 +3614,6 @@ impl Tools {
                         "No reactor of this kind is counted above, so loaded fuel cannot generate yet.",
                     );
                 }
-                if fuel_burn.is_none() && fuel_reactors > 0 {
-                    crate::ui_polish::badge_hover(
-                        ui,
-                        "Average Fuel",
-                        MUTED(),
-                        "Day-cycle or generator data is missing, so fuel figures use the daily-average net drain instead of per-generator burn.",
-                    );
-                }
                 // Simulated burn is preferred. Initial charge offsets
                 // (or adds to) first-day burn relative to steady burn,
                 // so its fuel equivalent is that difference.
@@ -3789,7 +3796,22 @@ impl Tools {
                             ui.selectable_value(&mut self.fuel_per_slot, true, "Per Slot");
                             ui.selectable_value(&mut self.fuel_per_slot, false, "Per Item");
                         });
-                        ui.checkbox(&mut self.fuel_show_unused, "Show Unused");
+                        if ui
+                            .checkbox(&mut self.fuel_show_unused, "Show Unused")
+                            .changed()
+                            && !self.fuel_show_unused
+                        {
+                            self.fuel_show_only_unused = false;
+                        }
+                        if options.show_only_unused_enabled
+                            && ui
+                                .checkbox(&mut self.fuel_show_only_unused, "Show Only Unused")
+                                .hover_text_once("Show unused fuels only.")
+                                .changed()
+                            && self.fuel_show_only_unused
+                        {
+                            self.fuel_show_unused = true;
+                        }
                     });
                     for (index, entry) in ranking.iter().enumerate() {
                         let tech = &entry.tech;
@@ -4827,26 +4849,6 @@ impl PowerSimulation {
                 "Game days",
                 "10",
             );
-            ui.horizontal_wrapped(|ui| {
-                crate::ui_polish::badge_hover(
-                    ui,
-                    "Smooth Daylight",
-                    MUTED(),
-                    "Solar daylight follows a smooth sunrise-to-sunset curve, not exact local light or weather.",
-                );
-                crate::ui_polish::badge_hover(
-                    ui,
-                    "Constant Load",
-                    MUTED(),
-                    "Consumption is treated as constant through the forecast.",
-                );
-                crate::ui_polish::badge_hover(
-                    ui,
-                    "Drain Order",
-                    MUTED(),
-                    "Each generator fills only its own storage. Demand drains generators in placement order.",
-                );
-            });
             for (name, dark, light) in networks {
                 ui.strong(name);
                 let generators: Vec<GeneratorForecast> = dark
@@ -5341,6 +5343,47 @@ mod tests {
         assert!(!data.blueprint_is_unused("GrantedThing"));
         assert!(data.blueprint_is_unused("ListedThing"));
         assert!(data.blueprint_is_unused("LegacyThing"));
+        // Universe: neither toggle shows used rows plus a
+        // cross-linked unused selection; Show Unused adds every
+        // unused row; Show Only Unused lists unused rows only,
+        // with no selected used row leaking in.
+        assert!(blueprint_in_universe(
+            &data,
+            false,
+            false,
+            "",
+            "ScannedThing"
+        ));
+        assert!(!blueprint_in_universe(
+            &data,
+            false,
+            false,
+            "",
+            "LegacyThing"
+        ));
+        assert!(blueprint_in_universe(
+            &data,
+            false,
+            false,
+            "LegacyThing",
+            "LegacyThing"
+        ));
+        assert!(blueprint_in_universe(
+            &data,
+            true,
+            false,
+            "",
+            "ScannedThing"
+        ));
+        assert!(blueprint_in_universe(&data, true, false, "", "LegacyThing"));
+        assert!(!blueprint_in_universe(
+            &data,
+            true,
+            true,
+            "ScannedThing",
+            "ScannedThing"
+        ));
+        assert!(blueprint_in_universe(&data, true, true, "", "LegacyThing"));
     }
     #[test]
     fn blueprint_search_covers_source_location_and_event() {
@@ -5795,7 +5838,17 @@ mod tests {
         data.fuel_aliases = BTreeMap::from([("EggUndiscovered".into(), "Egg".into())]);
         let evidence =
             crate::reachability::Evidence::complete_for_test(&[], &[], &["Egg", "Fish"], &[]);
-        let hidden = fuel_entries(&data, "bioreactor", &evidence, false, "", "", true, false);
+        let hidden = fuel_entries(
+            &data,
+            "bioreactor",
+            &evidence,
+            false,
+            false,
+            "",
+            "",
+            true,
+            false,
+        );
         assert_eq!(
             hidden.iter().map(|e| e.tech.as_str()).collect::<Vec<_>>(),
             ["Fish", "Egg"]
@@ -5805,6 +5858,7 @@ mod tests {
             "bioreactor",
             &evidence,
             true,
+            false,
             "",
             "egg",
             false,
@@ -5815,6 +5869,23 @@ mod tests {
             ["BiomeEgg", "Egg"]
         );
         assert!(shown[0].unused && !shown[1].unused);
+        // Show Only Unused is exact: the selected used fuel does
+        // not stay visible the way it does with both toggles off.
+        let only = fuel_entries(
+            &data,
+            "bioreactor",
+            &evidence,
+            true,
+            true,
+            "Fish",
+            "",
+            false,
+            false,
+        );
+        assert_eq!(
+            only.iter().map(|e| e.tech.as_str()).collect::<Vec<_>>(),
+            ["BiomeEgg"]
+        );
     }
     #[test]
     fn fuel_rounds_up_and_rejects_unknown_capacity() {

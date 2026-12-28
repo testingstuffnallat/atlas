@@ -326,6 +326,7 @@ class PackagingTests(unittest.TestCase):
                 "docs/MCP.md",
                 "docs/command-descriptions.json",
                 "assets/base-plan-benchmark.json",
+                "assets/base-plan-floor-plan-test.json",
                 "assets/atlas-icon.rgba",
                 "assets/README.md",
                 "tools/read_save.py",
@@ -382,6 +383,7 @@ class PackagingTests(unittest.TestCase):
                 "README.md",
                 "atlas-icon.rgba",
                 "base-plan-benchmark.json",
+                "base-plan-floor-plan-test.json",
             },
             "docs": lambda rel: rel.startswith("screenshots/")
             or rel

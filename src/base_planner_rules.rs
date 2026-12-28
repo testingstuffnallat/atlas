@@ -2456,6 +2456,310 @@ fn is_partition_door(piece: &Piece) -> bool {
         || piece.extra.get("face_type").and_then(|v| v.as_str()) == Some("PartitionDoor")
 }
 
+/// Synthetic catalogue mirroring the extractor's authored geometry
+/// (cell footprints, wall slots and connection sockets in
+/// `tools/extract_base_planner.py`) for the seeded Floor Plan Test
+/// plan. Shapes are plain rectangles: tests using this fixture prove
+/// placement, attachment and join logic, never imported silhouettes.
+#[cfg(test)]
+pub(crate) fn floor_plan_test_catalogue() -> Vec<Piece> {
+    fn connector(position: [f32; 3], normal: [i32; 3], cell: Option<[i32; 3]>) -> Connector {
+        Connector {
+            position,
+            normal,
+            kind: "connection".into(),
+            cell,
+            rotation: match normal {
+                [1, 0, 0] => 0.0,
+                [0, 0, 1] => 90.0,
+                [-1, 0, 0] => 180.0,
+                _ => 270.0,
+            },
+        }
+    }
+    fn rectangle(x: [f32; 2], z: [f32; 2]) -> Floorplan {
+        Floorplan {
+            polygons: vec![FloorplanPolygon {
+                exterior: vec![[x[0], z[0]], [x[1], z[0]], [x[1], z[1]], [x[0], z[1]]],
+                holes: Vec::new(),
+            }],
+            ports: Vec::new(),
+            y_bounds: [-CELL_SIZE[1] * 0.5, CELL_SIZE[1] * 0.5],
+        }
+    }
+    fn cell_piece(
+        tech: &str,
+        cell_type: &str,
+        dims: [i32; 3],
+        walls: Vec<Connector>,
+        connectors: Vec<Connector>,
+    ) -> Piece {
+        Piece {
+            tech: tech.into(),
+            name: tech.into(),
+            kind: "base_cell".into(),
+            cell_type: cell_type.into(),
+            grid_cells: (0..dims[0])
+                .flat_map(|x| (0..dims[1]).flat_map(move |y| (0..dims[2]).map(move |z| [x, y, z])))
+                .collect(),
+            bounds: [
+                -2.5,
+                -CELL_SIZE[1] * 0.5,
+                -2.5,
+                (dims[0] - 1) as f32 * CELL_SIZE[0] + 2.5,
+                CELL_SIZE[1] * 0.5,
+                (dims[2] - 1) as f32 * CELL_SIZE[2] + 2.5,
+            ],
+            wall_slots: walls.len(),
+            center_slots: match cell_type {
+                "Room" => 1,
+                "LargeRoom" => 4,
+                _ => 0,
+            },
+            connectors,
+            walls,
+            floorplan: rectangle(
+                [-2.5, (dims[0] - 1) as f32 * CELL_SIZE[0] + 2.5],
+                [-2.5, (dims[2] - 1) as f32 * CELL_SIZE[2] + 2.5],
+            ),
+            ..Default::default()
+        }
+    }
+    // Room-like owners: wall anchors sit on their grid cell, sockets
+    // half a cell further out. Only cardinal multipurpose-room walls
+    // are sockets; the diagonal walls accept accessories only.
+    fn room_piece(
+        tech: &str,
+        cell_type: &str,
+        dims: [i32; 3],
+        spec: &[([i32; 3], [i32; 3])],
+        cardinal_sockets_only: bool,
+    ) -> Piece {
+        let walls: Vec<Connector> = spec
+            .iter()
+            .enumerate()
+            .map(|(index, (cell, normal))| {
+                let mut wall = connector(
+                    std::array::from_fn(|axis| cell[axis] as f32 * CELL_SIZE[axis]),
+                    *normal,
+                    Some(*cell),
+                );
+                if cardinal_sockets_only && index % 2 == 1 {
+                    wall.rotation += 45.0;
+                }
+                wall
+            })
+            .collect();
+        let connectors = walls
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !cardinal_sockets_only || index % 2 == 0)
+            .map(|(_, wall)| {
+                connector(
+                    std::array::from_fn(|axis| {
+                        wall.position[axis] + wall.normal[axis] as f32 * CELL_SIZE[axis] * 0.5
+                    }),
+                    wall.normal,
+                    wall.cell,
+                )
+            })
+            .collect();
+        cell_piece(tech, cell_type, dims, walls, connectors)
+    }
+    fn opening_piece(
+        tech: &str,
+        cell_type: &str,
+        normals: &[[i32; 3]],
+        vertical_sockets: bool,
+    ) -> Piece {
+        let walls: Vec<Connector> = normals
+            .iter()
+            .map(|normal| {
+                connector(
+                    std::array::from_fn(|axis| normal[axis] as f32 * CELL_SIZE[axis] * 0.5),
+                    *normal,
+                    None,
+                )
+            })
+            .collect();
+        let mut connectors = walls.clone();
+        if vertical_sockets {
+            for sign in [-1, 1] {
+                connectors.push(connector(
+                    [0.0, sign as f32 * CELL_SIZE[1] * 0.5, 0.0],
+                    [0, sign, 0],
+                    None,
+                ));
+            }
+        }
+        cell_piece(tech, cell_type, [1, 1, 1], walls, connectors)
+    }
+    let mut pieces = vec![
+        room_piece(
+            "BaseRoom",
+            "Room",
+            [3, 1, 3],
+            &[
+                ([2, 0, 1], [1, 0, 0]),
+                ([2, 0, 0], [0, 0, -1]),
+                ([1, 0, 0], [0, 0, -1]),
+                ([0, 0, 0], [-1, 0, 0]),
+                ([0, 0, 1], [-1, 0, 0]),
+                ([0, 0, 2], [0, 0, 1]),
+                ([1, 0, 2], [0, 0, 1]),
+                ([2, 0, 2], [1, 0, 0]),
+            ],
+            true,
+        ),
+        room_piece(
+            "BaseLargeRoom",
+            "LargeRoom",
+            [6, 1, 3],
+            &[
+                ([1, 0, 0], [0, 0, -1]),
+                ([2, 0, 0], [0, 0, -1]),
+                ([3, 0, 0], [0, 0, -1]),
+                ([4, 0, 0], [0, 0, -1]),
+                ([0, 0, 1], [-1, 0, 0]),
+                ([5, 0, 1], [1, 0, 0]),
+                ([1, 0, 2], [0, 0, 1]),
+                ([2, 0, 2], [0, 0, 1]),
+                ([3, 0, 2], [0, 0, 1]),
+                ([4, 0, 2], [0, 0, 1]),
+            ],
+            false,
+        ),
+        room_piece(
+            "BaseMoonpool",
+            "Moonpool",
+            [4, 1, 3],
+            &[
+                ([1, 0, 0], [0, 0, -1]),
+                ([2, 0, 0], [0, 0, -1]),
+                ([1, 0, 2], [0, 0, 1]),
+                ([2, 0, 2], [0, 0, 1]),
+                ([3, 0, 1], [1, 0, 0]),
+                ([0, 0, 1], [-1, 0, 0]),
+            ],
+            false,
+        ),
+        room_piece(
+            "BaseMapRoom",
+            "MapRoom",
+            [3, 1, 3],
+            &[([0, 0, 1], [-1, 0, 0]), ([2, 0, 1], [1, 0, 0])],
+            false,
+        ),
+        opening_piece(
+            "BaseObservatory",
+            "Observatory",
+            &[[0, 0, 1], [1, 0, 0], [0, 0, -1], [-1, 0, 0]],
+            false,
+        ),
+        opening_piece(
+            "BaseConnector",
+            "Connector",
+            &[[0, 1, 0], [0, -1, 0]],
+            false,
+        ),
+        cell_piece(
+            "BaseFoundation",
+            "Foundation",
+            [2, 1, 2],
+            Vec::new(),
+            Vec::new(),
+        ),
+    ];
+    for (tech, normals, vertical) in [
+        ("BaseCorridorI", &[[0, 0, 1], [0, 0, -1]][..], true),
+        ("BaseCorridorGlassI", &[[0, 0, 1], [0, 0, -1]][..], false),
+        ("BaseCorridorL", &[[0, 0, 1], [1, 0, 0]][..], false),
+        ("BaseCorridorGlassL", &[[0, 0, 1], [1, 0, 0]][..], false),
+        (
+            "BaseCorridorT",
+            &[[0, 0, 1], [1, 0, 0], [-1, 0, 0]][..],
+            true,
+        ),
+        (
+            "BaseCorridorX",
+            &[[0, 0, 1], [1, 0, 0], [0, 0, -1], [-1, 0, 0]][..],
+            true,
+        ),
+    ] {
+        pieces.push(opening_piece(tech, "Corridor", normals, vertical));
+    }
+    let wall_owners = ["Room", "LargeRoom", "Moonpool", "Corridor", "MapRoom"];
+    for (tech, kind, occupancy, allowed_on) in [
+        ("BaseHatch", "face", "wall", &wall_owners[..]),
+        ("BaseWindow", "face", "wall", &wall_owners[..]),
+        ("BaseReinforcement", "face", "wall", &wall_owners[..]),
+        ("BasePlanter", "module", "wall", &wall_owners[..]),
+        (
+            "BaseFiltrationMachine",
+            "module",
+            "wall",
+            &["Room", "LargeRoom"][..],
+        ),
+        ("BaseUpgradeConsole", "module", "console", &["Moonpool"][..]),
+        ("BaseBulkhead", "face", "bulkhead", &[][..]),
+        (
+            "BaseLadder",
+            "face",
+            "ladder",
+            &["Room", "LargeRoom", "Corridor"][..],
+        ),
+        (
+            "BaseWaterPark",
+            "module",
+            "center",
+            &["Room", "LargeRoom"][..],
+        ),
+        (
+            "BaseBioReactor",
+            "module",
+            "center",
+            &["Room", "LargeRoom"][..],
+        ),
+        (
+            "BaseNuclearReactor",
+            "module",
+            "center",
+            &["Room", "LargeRoom"][..],
+        ),
+        ("BaseGlassDome", "face", "ceiling", &["Room"][..]),
+        ("BaseLargeGlassDome", "face", "ceiling", &["LargeRoom"][..]),
+    ] {
+        let mut piece = Piece {
+            tech: tech.into(),
+            name: tech.into(),
+            kind: kind.into(),
+            occupancy: occupancy.into(),
+            allowed_on: allowed_on.iter().map(|owner| owner.to_string()).collect(),
+            bounds: [-1.0, -1.0, -1.0, 1.0, 1.0, 1.0],
+            floorplan: rectangle([-1.0, 1.0], [-1.0, 1.0]),
+            ..Default::default()
+        };
+        if tech == "BaseHatch" {
+            piece.allowed_on.push("Observatory".into());
+            piece
+                .extra
+                .insert("face_type".into(), serde_json::json!("Hatch"));
+        }
+        pieces.push(piece);
+    }
+    for tech in ["SolarPanel", "ThermalPlant"] {
+        pieces.push(Piece {
+            tech: tech.into(),
+            name: tech.into(),
+            kind: "exterior".into(),
+            bounds: [-1.0, -1.0, -1.0, 1.0, 1.0, 1.0],
+            floorplan: rectangle([-1.0, 1.0], [-1.0, 1.0]),
+            ..Default::default()
+        });
+    }
+    pieces
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

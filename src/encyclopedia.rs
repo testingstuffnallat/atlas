@@ -426,12 +426,23 @@ impl Encyclopedia {
                                 panel_open = Some(false);
                             }
                         });
-                        ui.checkbox(&mut self.show_unused, "Show Unused Entries");
-                        if show_only_unused_enabled {
-                            ui.checkbox(&mut self.show_only_unused, "Show Only Unused")
+                        if ui
+                            .checkbox(&mut self.show_unused, "Show Unused Entries")
+                            .changed()
+                            && !self.show_unused
+                        {
+                            self.show_only_unused = false;
+                        }
+                        if show_only_unused_enabled
+                            && ui
+                                .checkbox(&mut self.show_only_unused, "Show Only Unused")
                                 .hover_text_once(
                                     "Show unused and unobtainable entries only, instead of adding them to the full list.",
-                                );
+                                )
+                                .changed()
+                            && self.show_only_unused
+                        {
+                            self.show_unused = true;
                         }
                         let pda_matches = &matches.pda;
                         let reference_matches = &matches.reference;
@@ -617,12 +628,11 @@ impl Encyclopedia {
                             if (self.display.tech_name || self.display.prefer_ids)
                                 && !entry.details.techtypes.is_empty()
                             {
-                                crate::ui_polish::collapsing_header(ui, "Technical Details").show(
-                                    ui,
-                                    |ui| {
+                                crate::ui_polish::collapsing_header(ui, "Technical Details")
+                                    .default_open(false)
+                                    .show(ui, |ui| {
                                         ui.label(entry.details.techtypes.join(", "));
-                                    },
-                                );
+                                    });
                             }
                         });
                         if let Some(status) = &self.details_status {
@@ -1141,7 +1151,7 @@ fn acquisition_ui(ui: &mut egui::Ui, items: &[Acquisition], paths: bool) {
     }
     crate::ui_polish::collapsing_header(ui, "Acquisition and Unlock")
         .id_salt("entry_acquisition")
-        .default_open(true)
+        .default_open(false)
         .show(ui, |ui| {
             for item in items {
                 ui.horizontal_wrapped(|ui| {
@@ -1170,7 +1180,7 @@ fn sections_ui(
     for (index, section) in sections.iter().enumerate() {
         crate::ui_polish::collapsing_header(ui, &section.title)
             .id_salt(("entry_details", index))
-            .default_open(true)
+            .default_open(false)
             .show(ui, |ui| {
                 let rows: Vec<_> = section
                     .rows
@@ -2836,16 +2846,18 @@ mod tests {
             .map(|shape| text(&shape.shape))
             .collect::<Vec<_>>()
             .join("\n");
-        for expected in [
-            "Acquisition and Unlock",
-            "Scan",
-            "Health",
-            "80",
-            "Synthetic rule",
-        ] {
+        // Fresh defaults: PDA entry expanded, Acquisition and
+        // detail sections collapsed until opened.
+        for expected in ["PDA entry", "Entry", "Acquisition and Unlock", "Stats"] {
             assert!(
                 rendered.contains(expected),
                 "missing visible {expected}: {rendered}"
+            );
+        }
+        for collapsed in ["Scan", "Health", "Synthetic rule"] {
+            assert!(
+                !rendered.contains(collapsed),
+                "collapsed section rendered {collapsed}: {rendered}"
             );
         }
     }

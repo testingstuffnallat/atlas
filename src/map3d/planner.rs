@@ -37,6 +37,160 @@ fn background_color_for_ndc(rays: [V3; 3], ndc: [f32; 2]) -> [f32; 3] {
     background_color(unit(direction)[1])
 }
 
+/// Cardinal letters on the distant horizon. World axes match the map
+/// and camera basis: +X east, +Z north (see `Camera::basis`), so each
+/// letter sits in its true compass direction from the camera, at eye
+/// level, however the camera moves. Letters are drawn with the
+/// background, before the scene and without depth, so the base and
+/// any grid always paint over them.
+const CARDINALS: [(&str, V3); 4] = [
+    ("N", [0.0, 0.0, 1.0]),
+    ("E", [1.0, 0.0, 0.0]),
+    ("S", [0.0, 0.0, -1.0]),
+    ("W", [-1.0, 0.0, 0.0]),
+];
+/// Letter height in NDC units (2.0 spans the viewport height), so a
+/// letter is always the same readable size on screen: billboarded
+/// and upright, never stretched by the viewport aspect.
+const CARDINAL_HEIGHT: f32 = 0.16;
+/// Stroke width as a fraction of letter height.
+const CARDINAL_STROKE: f32 = 0.13;
+
+/// Letter strokes in a unit-height box: x in [-0.36, 0.36],
+/// y in [-0.5, 0.5], y up. Plain segment letters, drawn as thick
+/// quads so they stay readable at any display scale.
+fn cardinal_segments(letter: &str) -> &'static [[[f32; 2]; 2]] {
+    match letter {
+        "N" => &[
+            [[-0.36, -0.5], [-0.36, 0.5]],
+            [[-0.36, 0.5], [0.36, -0.5]],
+            [[0.36, -0.5], [0.36, 0.5]],
+        ],
+        "E" => &[
+            [[0.36, 0.5], [-0.36, 0.5]],
+            [[-0.36, 0.5], [-0.36, -0.5]],
+            [[-0.36, -0.5], [0.36, -0.5]],
+            [[-0.36, 0.0], [0.28, 0.0]],
+        ],
+        "S" => &[
+            [[0.36, 0.5], [-0.36, 0.5]],
+            [[-0.36, 0.5], [-0.36, 0.08]],
+            [[-0.36, 0.08], [0.36, -0.08]],
+            [[0.36, -0.08], [0.36, -0.5]],
+            [[0.36, -0.5], [-0.36, -0.5]],
+        ],
+        _ => &[
+            [[-0.36, 0.5], [-0.18, -0.5]],
+            [[-0.18, -0.5], [0.0, 0.18]],
+            [[0.0, 0.18], [0.18, -0.5]],
+            [[0.18, -0.5], [0.36, 0.5]],
+        ],
+    }
+}
+
+/// Where a cardinal direction at the horizon lands on screen, with a
+/// fade factor. Derived from the same background rays the backdrop
+/// shader uses, so letters and horizon cannot drift apart: the
+/// centre ray is forward, and the side rays carry the camera basis
+/// scaled by aspect and the half-FOV tangent. `None` when the
+/// direction is behind the camera or the horizon is out of frame
+/// (looking steeply up or down), fading out near the frame edges
+/// instead of popping or clamping to a wrong direction.
+fn cardinal_ndc(rays: [V3; 3], direction: V3) -> Option<([f32; 2], f32)> {
+    let forward = unit(rays[0]);
+    let right = unit(rays[1]);
+    let up = unit(rays[2]);
+    let tangent = dot(rays[2], rays[2]).sqrt();
+    let aspect = dot(rays[1], rays[1]).sqrt() / tangent.max(1e-6);
+    let ahead = dot(direction, forward);
+    if ahead <= 0.02 {
+        return None;
+    }
+    let ndc = [
+        dot(direction, right) / (ahead * aspect * tangent),
+        dot(direction, up) / (ahead * tangent),
+    ];
+    let edge = ndc[0].abs().max(ndc[1].abs());
+    let fade = ((1.12 - edge) / 0.2).clamp(0.0, 1.0);
+    let fade = fade * fade * (3.0 - 2.0 * fade);
+    (fade > 0.0).then_some((ndc, fade))
+}
+
+/// Faint theme-tinted letter colour over the horizon tone. The
+/// backdrop is the same water blue in every theme, so dark themes
+/// mix toward their text colour while light themes mix toward a
+/// whitened accent (their near-black text would vanish into the
+/// blue); both land at a similar low contrast against the horizon.
+/// Pre-mixed opaque, so overlapping strokes cannot double-darken.
+fn cardinal_color(palette: crate::ui_polish::Palette) -> [f32; 3] {
+    let horizon = background_rgb(BACKGROUND_HORIZONTAL);
+    let rgb = |color: egui::Color32| {
+        [
+            color.r() as f32 / 255.0,
+            color.g() as f32 / 255.0,
+            color.b() as f32 / 255.0,
+        ]
+    };
+    let (tint, amount) = if palette.dark {
+        (rgb(palette.text), 0.34)
+    } else {
+        let accent = rgb(palette.accent);
+        (
+            std::array::from_fn(|i| accent[i] + (1.0 - accent[i]) * 0.72),
+            0.40,
+        )
+    };
+    std::array::from_fn(|i| horizon[i] + (tint[i] - horizon[i]) * amount)
+}
+
+/// Interleaved NDC position + colour triangles for every cardinal
+/// letter currently in frame. Edge fade mixes the colour back
+/// toward the horizon tone.
+fn cardinal_vertices(rays: [V3; 3], color: [f32; 3]) -> Vec<f32> {
+    let tangent = dot(rays[2], rays[2]).sqrt();
+    let aspect = (dot(rays[1], rays[1]).sqrt() / tangent.max(1e-6)).max(0.01);
+    let horizon = background_rgb(BACKGROUND_HORIZONTAL);
+    let mut vertices = Vec::new();
+    for (letter, direction) in CARDINALS {
+        let Some((centre, fade)) = cardinal_ndc(rays, direction) else {
+            continue;
+        };
+        let faded: [f32; 3] = std::array::from_fn(|i| horizon[i] + (color[i] - horizon[i]) * fade);
+        // Local letter units to NDC: height is fixed on screen and
+        // the x scale divides by aspect so pixels stay square.
+        let place = |point: [f32; 2]| {
+            [
+                centre[0] + point[0] * CARDINAL_HEIGHT / aspect,
+                centre[1] + point[1] * CARDINAL_HEIGHT,
+            ]
+        };
+        for [a, b] in cardinal_segments(letter) {
+            let along = [b[0] - a[0], b[1] - a[1]];
+            let length = (along[0] * along[0] + along[1] * along[1]).sqrt().max(1e-6);
+            let unit_along = [along[0] / length, along[1] / length];
+            let half = CARDINAL_STROKE * 0.5;
+            let side = [-unit_along[1] * half, unit_along[0] * half];
+            // Square caps extend half a stroke past each end so
+            // joins and terminals meet without gaps.
+            let start = [a[0] - unit_along[0] * half, a[1] - unit_along[1] * half];
+            let end = [b[0] + unit_along[0] * half, b[1] + unit_along[1] * half];
+            let corners = [
+                [start[0] + side[0], start[1] + side[1]],
+                [start[0] - side[0], start[1] - side[1]],
+                [end[0] - side[0], end[1] - side[1]],
+                [end[0] + side[0], end[1] + side[1]],
+            ];
+            for corner in [
+                corners[0], corners[1], corners[2], corners[0], corners[2], corners[3],
+            ] {
+                vertices.extend(place(corner));
+                vertices.extend(faded);
+            }
+        }
+    }
+    vertices
+}
+
 #[derive(Clone)]
 pub(crate) struct Instance {
     pub id: u64,
@@ -78,6 +232,9 @@ struct Graphics {
     background_up_color: Option<glow::UniformLocation>,
     background_horizontal_color: Option<glow::UniformLocation>,
     background_down_color: Option<glow::UniformLocation>,
+    cardinal_program: glow::Program,
+    cardinal_vao: glow::VertexArray,
+    cardinal_buffer: glow::Buffer,
     program: glow::Program,
     matrix: Option<glow::UniformLocation>,
     transform: Option<glow::UniformLocation>,
@@ -605,6 +762,7 @@ impl View {
         let background_rays = input.background_rays;
         let textures = self.textures;
         let transparency = self.transparency;
+        let cardinal_color = cardinal_color(crate::ui_polish::current_palette());
         ui.painter().add(egui::PaintCallback {
             rect: input.rect,
             callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
@@ -617,6 +775,7 @@ impl View {
                     &instances,
                     textures,
                     transparency,
+                    cardinal_color,
                 );
             })),
         });
@@ -908,6 +1067,19 @@ impl Graphics {
                 "in vec2 v_ndc;uniform vec3 u_centre;uniform vec3 u_right;uniform vec3 u_up;uniform vec3 u_up_color;uniform vec3 u_horizontal_color;uniform vec3 u_down_color;out vec4 out_color;void main(){vec3 direction=normalize(u_centre+u_right*v_ndc.x+u_up*v_ndc.y);float y=clamp(direction.y,-1.0,1.0);float amount=smoothstep(0.0,1.0,abs(y));vec3 target=y>=0.0?u_up_color:u_down_color;out_color=vec4(mix(u_horizontal_color,target,amount),1.0);}",
                 &[],
             )?;
+            let cardinal_program = match Self::create_program(
+                gl,
+                header,
+                "in vec2 a_ndc;in vec3 a_color;out vec3 v_color;void main(){v_color=a_color;gl_Position=vec4(a_ndc,1.0,1.0);}",
+                "in vec3 v_color;out vec4 out_color;void main(){out_color=vec4(v_color,1.0);}",
+                &[(0, "a_ndc"), (1, "a_color")],
+            ) {
+                Ok(program) => program,
+                Err(error) => {
+                    gl.delete_program(background_program);
+                    return Err(error);
+                }
+            };
             let program = match Self::create_program(
                 gl,
                 header,
@@ -918,6 +1090,7 @@ impl Graphics {
                 Ok(program) => program,
                 Err(error) => {
                     gl.delete_program(background_program);
+                    gl.delete_program(cardinal_program);
                     return Err(error);
                 }
             };
@@ -925,10 +1098,39 @@ impl Graphics {
                 Ok(vao) => vao,
                 Err(error) => {
                     gl.delete_program(background_program);
+                    gl.delete_program(cardinal_program);
                     gl.delete_program(program);
                     return Err(error);
                 }
             };
+            let cardinal_vao = match gl.create_vertex_array() {
+                Ok(vao) => vao,
+                Err(error) => {
+                    gl.delete_program(background_program);
+                    gl.delete_program(cardinal_program);
+                    gl.delete_program(program);
+                    gl.delete_vertex_array(background_vao);
+                    return Err(error);
+                }
+            };
+            let cardinal_buffer = match gl.create_buffer() {
+                Ok(buffer) => buffer,
+                Err(error) => {
+                    gl.delete_program(background_program);
+                    gl.delete_program(cardinal_program);
+                    gl.delete_program(program);
+                    gl.delete_vertex_array(background_vao);
+                    gl.delete_vertex_array(cardinal_vao);
+                    return Err(error);
+                }
+            };
+            gl.bind_vertex_array(Some(cardinal_vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(cardinal_buffer));
+            for (attribute, size, offset) in [(0, 2, 0), (1, 3, 8)] {
+                gl.enable_vertex_attrib_array(attribute);
+                gl.vertex_attrib_pointer_f32(attribute, size, glow::FLOAT, false, 20, offset);
+            }
+            gl.bind_vertex_array(None);
             Ok(Self {
                 background_centre: gl.get_uniform_location(background_program, "u_centre"),
                 background_right: gl.get_uniform_location(background_program, "u_right"),
@@ -939,6 +1141,9 @@ impl Graphics {
                 background_down_color: gl.get_uniform_location(background_program, "u_down_color"),
                 background_program,
                 background_vao,
+                cardinal_program,
+                cardinal_vao,
+                cardinal_buffer,
                 matrix: gl.get_uniform_location(program, "u_matrix"),
                 transform: gl.get_uniform_location(program, "u_transform"),
                 tint: gl.get_uniform_location(program, "u_tint"),
@@ -996,6 +1201,7 @@ impl Graphics {
         instances: &[Instance],
         textures: bool,
         transparency: bool,
+        cardinal_color: [f32; 3],
     ) {
         // SAFETY: called with a current GL context (egui_glow paint callback or test harness); handles are owned by this struct and slices are sized to the uploads/draws.
         unsafe {
@@ -1098,6 +1304,21 @@ impl Graphics {
             );
             gl.bind_vertex_array(Some(self.background_vao));
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            // Cardinal letters on the horizon, still in the background
+            // pass (no depth test or write, no blending): the scene
+            // drawn afterwards always covers them.
+            let cardinal_vertices = cardinal_vertices(background_rays, cardinal_color);
+            if !cardinal_vertices.is_empty() {
+                gl.use_program(Some(self.cardinal_program));
+                gl.bind_vertex_array(Some(self.cardinal_vao));
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.cardinal_buffer));
+                let bytes: Vec<u8> = cardinal_vertices
+                    .iter()
+                    .flat_map(|value| value.to_ne_bytes())
+                    .collect();
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &bytes, glow::STREAM_DRAW);
+                gl.draw_arrays(glow::TRIANGLES, 0, (cardinal_vertices.len() / 5) as i32);
+            }
             gl.bind_vertex_array(previous_vertex_array);
             // Restore the caller's state, then apply the scene state below.
             if previous_depth_test {
@@ -1359,7 +1580,10 @@ impl Graphics {
             }
             gl.delete_program(self.program);
             gl.delete_program(self.background_program);
+            gl.delete_program(self.cardinal_program);
             gl.delete_vertex_array(self.background_vao);
+            gl.delete_vertex_array(self.cardinal_vao);
+            gl.delete_buffer(self.cardinal_buffer);
             gl.delete_framebuffer(self.framebuffer);
             gl.delete_texture(self.color);
             gl.delete_renderbuffer(self.depth);
@@ -1476,6 +1700,7 @@ mod native_tests {
                     &[],
                     false,
                     false,
+                    cardinal_color(crate::ui_polish::current_palette()),
                 );
                 gl.finish();
                 assert!(gl.is_enabled(glow::DEPTH_TEST));
@@ -1686,6 +1911,7 @@ mod native_tests {
                     &instances,
                     true,
                     true,
+                    cardinal_color(crate::ui_polish::current_palette()),
                 );
                 gl.finish();
                 let mut pixel = [0u8; 4];
@@ -1773,6 +1999,7 @@ mod native_tests {
                     std::slice::from_ref(&base),
                     textures,
                     transparency,
+                    cardinal_color(crate::ui_polish::current_palette()),
                 );
                 gl.finish();
                 let mut pixel = [0u8; 4];
@@ -1946,6 +2173,7 @@ mod native_tests {
                 &instances,
                 true,
                 true,
+                cardinal_color(crate::ui_polish::current_palette()),
             );
             gl.finish();
             let mut pixels = vec![0u8; width as usize * height as usize * 4];
@@ -2208,6 +2436,209 @@ mod background_tests {
                         "yaw {yaw}, ndc {ndc:?}, channel {channel}"
                     );
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod cardinal_tests {
+    use super::*;
+
+    fn camera(pitch: f32, yaw: f32) -> Camera {
+        Camera {
+            pitch,
+            yaw,
+            ..Default::default()
+        }
+    }
+
+    fn placement(pitch: f32, yaw: f32, letter: &str) -> Option<([f32; 2], f32)> {
+        let direction = CARDINALS
+            .iter()
+            .find(|(name, _)| *name == letter)
+            .unwrap()
+            .1;
+        cardinal_ndc(camera(pitch, yaw).background_rays(1.6), direction)
+    }
+
+    #[test]
+    fn cardinal_directions_match_map_axes() {
+        // +X east, +Z north, matching the 2D map compass and
+        // Camera::basis. Forward is [-cos(pitch)sin(yaw), -sin(pitch),
+        // -cos(pitch)cos(yaw)], so level views face north at yaw PI,
+        // east at -PI/2, south at 0 and west at PI/2.
+        assert_eq!(
+            CARDINALS,
+            [
+                ("N", [0.0, 0.0, 1.0]),
+                ("E", [1.0, 0.0, 0.0]),
+                ("S", [0.0, 0.0, -1.0]),
+                ("W", [-1.0, 0.0, 0.0]),
+            ]
+        );
+        for (letter, yaw) in [
+            ("N", std::f32::consts::PI),
+            ("E", -std::f32::consts::FRAC_PI_2),
+            ("S", 0.0),
+            ("W", std::f32::consts::FRAC_PI_2),
+        ] {
+            let (ndc, fade) = placement(0.0, yaw, letter).unwrap();
+            assert!(
+                ndc[0].abs() < 1e-5 && ndc[1].abs() < 1e-5,
+                "{letter} facing it must centre on the horizon, got {ndc:?}"
+            );
+            assert_eq!(fade, 1.0);
+            // The opposite cardinal is behind the camera.
+            let opposite = match letter {
+                "N" => "S",
+                "S" => "N",
+                "E" => "W",
+                _ => "E",
+            };
+            assert!(placement(0.0, yaw, opposite).is_none(), "{opposite}");
+        }
+    }
+
+    #[test]
+    fn cardinal_placement_matches_projection_matrix() {
+        // A point far away at eye level in the cardinal direction
+        // must project where the letter is centred, for orbit and
+        // first-person cameras alike: signs cannot be mirrored.
+        for (pitch, yaw) in [(0.0, 2.6), (0.25, -1.1), (-0.2, 0.4), (0.15, 1.9)] {
+            let cam = camera(pitch, yaw);
+            let matrix = cam.matrix(1.6);
+            let eye = cam.eye();
+            for (letter, direction) in CARDINALS {
+                let Some((ndc, _)) = cardinal_ndc(cam.background_rays(1.6), direction) else {
+                    continue;
+                };
+                let point = add(eye, mul(direction, 5000.0));
+                let v = [point[0], point[1], point[2], 1.0];
+                let clip: [f32; 4] =
+                    std::array::from_fn(|r| (0..4).map(|c| matrix[c * 4 + r] * v[c]).sum());
+                assert!(clip[3] > 0.0, "{letter} pitch {pitch} yaw {yaw}");
+                let projected = [clip[0] / clip[3], clip[1] / clip[3]];
+                assert!(
+                    (projected[0] - ndc[0]).abs() < 0.01 && (projected[1] - ndc[1]).abs() < 0.01,
+                    "{letter} pitch {pitch} yaw {yaw}: letter {ndc:?}, projected {projected:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn horizon_letters_follow_pitch_and_yaw() {
+        // Facing north and pitching down raises the horizon in
+        // frame; pitching up lowers it. Yawing toward north-west
+        // moves N right of centre and W in from the left.
+        let level = placement(0.0, std::f32::consts::PI, "N").unwrap().0;
+        let down = placement(0.25, std::f32::consts::PI, "N").unwrap().0;
+        let up = placement(-0.25, std::f32::consts::PI, "N").unwrap().0;
+        assert!(
+            down[1] > level[1] && level[1] > up[1],
+            "{down:?} {level:?} {up:?}"
+        );
+        assert!(down[0].abs() < 1e-5 && up[0].abs() < 1e-5);
+        // Steep views have no horizon in frame: no letters at all,
+        // rather than letters clamped to a wrong direction.
+        for pitch in [1.52, -1.52] {
+            for (letter, _) in CARDINALS {
+                assert!(
+                    placement(pitch, std::f32::consts::PI, letter).is_none(),
+                    "{letter} pitch {pitch}"
+                );
+            }
+        }
+        let rays = camera(0.0, std::f32::consts::PI - 0.7).background_rays(4.0);
+        let north = cardinal_ndc(rays, CARDINALS[0].1).unwrap().0;
+        let west = cardinal_ndc(rays, CARDINALS[3].1).unwrap().0;
+        assert!(north[0] > 0.0 && west[0] < north[0], "{north:?} {west:?}");
+        // Edge fade is partial, never a hard pop at full strength.
+        let (_, fade) = placement(0.0, std::f32::consts::PI - 0.62, "N").unwrap();
+        assert!(fade > 0.0 && fade < 1.0, "{fade}");
+    }
+
+    #[test]
+    fn letters_are_upright_billboards_at_fixed_screen_size() {
+        // Facing each cardinal in turn, its letter geometry is an
+        // upright box of the same NDC height, narrower in NDC x as
+        // the viewport widens so pixels stay square.
+        for (letter, yaw) in [
+            ("N", std::f32::consts::PI),
+            ("E", -std::f32::consts::FRAC_PI_2),
+            ("S", 0.0),
+            ("W", std::f32::consts::FRAC_PI_2),
+        ] {
+            for aspect in [1.0, 2.0] {
+                let vertices =
+                    cardinal_vertices(camera(0.0, yaw).background_rays(aspect), [1.0, 1.0, 1.0]);
+                assert_eq!(vertices.len() % 5, 0);
+                let xs: Vec<f32> = vertices.iter().step_by(5).copied().collect();
+                let ys: Vec<f32> = vertices.iter().skip(1).step_by(5).copied().collect();
+                let width = xs.iter().copied().fold(f32::MIN, f32::max)
+                    - xs.iter().copied().fold(f32::MAX, f32::min);
+                let height = ys.iter().copied().fold(f32::MIN, f32::max)
+                    - ys.iter().copied().fold(f32::MAX, f32::min);
+                // Height is the letter height plus stroke caps; the
+                // same at every aspect and yaw (billboarded).
+                assert!(
+                    (height - CARDINAL_HEIGHT * (1.0 + CARDINAL_STROKE)).abs() < 0.01,
+                    "{letter} aspect {aspect} height {height}"
+                );
+                assert!(width > 0.0 && width * aspect < height, "{letter} {width}");
+                // Centred on the horizon point (screen centre here).
+                let centre_y = (ys.iter().copied().fold(f32::MIN, f32::max)
+                    + ys.iter().copied().fold(f32::MAX, f32::min))
+                    / 2.0;
+                assert!(centre_y.abs() < 0.01, "{letter} centre_y {centre_y}");
+            }
+        }
+        // Every letter has its own strokes; none is a placeholder.
+        let counts: Vec<usize> = CARDINALS
+            .iter()
+            .map(|(letter, _)| cardinal_segments(letter).len())
+            .collect();
+        assert_eq!(counts, [3, 4, 5, 4]);
+    }
+
+    #[test]
+    fn cardinal_colour_is_faint_but_readable_in_every_theme() {
+        fn luminance(color: [f32; 3]) -> f32 {
+            let linear = |channel: f32| {
+                if channel <= 0.04045 {
+                    channel / 12.92
+                } else {
+                    ((channel + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(color[0]) + 0.7152 * linear(color[1]) + 0.0722 * linear(color[2])
+        }
+        let horizon = background_rgb(BACKGROUND_HORIZONTAL);
+        for theme in crate::ui_polish::ThemeName::ALL {
+            for dark in [true, false] {
+                let color = cardinal_color(crate::ui_polish::palette(theme, dark));
+                let (lighter, darker) = if luminance(color) > luminance(horizon) {
+                    (luminance(color), luminance(horizon))
+                } else {
+                    (luminance(horizon), luminance(color))
+                };
+                let contrast = (lighter + 0.05) / (darker + 0.05);
+                assert!(
+                    (1.9..3.0).contains(&contrast),
+                    "{theme:?} dark {dark}: contrast {contrast} colour {color:?}"
+                );
+            }
+        }
+        // Fully faded letters match the horizon exactly.
+        let vertices = cardinal_vertices(
+            camera(0.0, std::f32::consts::PI - 0.62).background_rays(1.6),
+            [1.0, 1.0, 1.0],
+        );
+        assert!(!vertices.is_empty());
+        for vertex in vertices.as_chunks::<5>().0 {
+            for channel in 0..3 {
+                assert!(vertex[2 + channel] >= horizon[channel]);
             }
         }
     }

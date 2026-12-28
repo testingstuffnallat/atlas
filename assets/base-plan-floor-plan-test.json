@@ -1,0 +1,2033 @@
+{
+  "format": "atlas-base-plan",
+  "game_id": "subnautica",
+  "version": 1,
+  "name": "Floor Plan Test",
+  "plan": {
+    "placements": [
+      {
+        "id": 1,
+        "base_id": 1,
+        "tech": "BaseFoundation",
+        "position": [
+          0.0,
+          -3.5,
+          0.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 2,
+        "base_id": 1,
+        "tech": "BaseFoundation",
+        "position": [
+          10.0,
+          -3.5,
+          0.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 3,
+        "base_id": 1,
+        "tech": "BaseRoom",
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 4,
+        "base_id": 1,
+        "tech": "BaseRoom",
+        "position": [
+          0.0,
+          3.5,
+          0.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 5,
+        "base_id": 1,
+        "tech": "BaseRoom",
+        "position": [
+          0.0,
+          7.0,
+          0.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 6,
+        "base_id": 1,
+        "tech": "BaseRoom",
+        "position": [
+          0.0,
+          10.5,
+          0.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 7,
+        "base_id": 1,
+        "tech": "BaseCorridorI",
+        "position": [
+          15.0,
+          0.0,
+          5.0
+        ],
+        "yaw": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 8,
+        "base_id": 1,
+        "tech": "BaseCorridorX",
+        "position": [
+          20.0,
+          0.0,
+          5.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 9,
+        "base_id": 1,
+        "tech": "BaseCorridorGlassI",
+        "position": [
+          25.0,
+          0.0,
+          5.0
+        ],
+        "yaw": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 10,
+        "base_id": 1,
+        "tech": "BaseCorridorT",
+        "position": [
+          30.0,
+          0.0,
+          5.0
+        ],
+        "yaw": 2,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 11,
+        "base_id": 1,
+        "tech": "BaseCorridorL",
+        "position": [
+          35.0,
+          0.0,
+          5.0
+        ],
+        "yaw": 3,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 12,
+        "base_id": 1,
+        "tech": "BaseCorridorGlassL",
+        "position": [
+          35.0,
+          0.0,
+          10.0
+        ],
+        "yaw": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 13,
+        "base_id": 1,
+        "tech": "BaseCorridorI",
+        "position": [
+          40.0,
+          0.0,
+          10.0
+        ],
+        "yaw": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 14,
+        "base_id": 1,
+        "tech": "BaseLargeRoom",
+        "position": [
+          45.0,
+          0.0,
+          5.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 15,
+        "base_id": 1,
+        "tech": "BaseLargeRoom",
+        "position": [
+          45.0,
+          3.5,
+          5.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 16,
+        "base_id": 1,
+        "tech": "BaseMoonpool",
+        "position": [
+          75.0,
+          0.0,
+          5.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 17,
+        "base_id": 1,
+        "tech": "BaseMapRoom",
+        "position": [
+          95.0,
+          0.0,
+          5.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 18,
+        "base_id": 1,
+        "tech": "BaseCorridorI",
+        "position": [
+          110.0,
+          0.0,
+          10.0
+        ],
+        "yaw": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 19,
+        "base_id": 1,
+        "tech": "BaseRoom",
+        "position": [
+          115.0,
+          0.0,
+          5.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 20,
+        "base_id": 1,
+        "tech": "BaseRoom",
+        "position": [
+          130.0,
+          0.0,
+          5.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 21,
+        "base_id": 1,
+        "tech": "BaseLargeRoom",
+        "position": [
+          115.0,
+          0.0,
+          20.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 22,
+        "base_id": 1,
+        "tech": "BaseLargeRoom",
+        "position": [
+          115.0,
+          0.0,
+          35.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 23,
+        "base_id": 1,
+        "tech": "BaseMapRoom",
+        "position": [
+          145.0,
+          0.0,
+          20.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 24,
+        "base_id": 1,
+        "tech": "BaseMoonpool",
+        "position": [
+          145.0,
+          0.0,
+          35.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 25,
+        "base_id": 1,
+        "tech": "BaseMoonpool",
+        "position": [
+          115.0,
+          0.0,
+          -10.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 26,
+        "base_id": 1,
+        "tech": "BaseCorridorI",
+        "position": [
+          20.0,
+          0.0,
+          10.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 27,
+        "base_id": 1,
+        "tech": "BaseRoom",
+        "position": [
+          15.0,
+          0.0,
+          15.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 28,
+        "base_id": 1,
+        "tech": "BaseObservatory",
+        "position": [
+          20.0,
+          0.0,
+          30.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 29,
+        "base_id": 1,
+        "tech": "BaseCorridorGlassI",
+        "position": [
+          20.0,
+          0.0,
+          0.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 30,
+        "base_id": 1,
+        "tech": "BaseCorridorL",
+        "position": [
+          20.0,
+          0.0,
+          -5.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 31,
+        "base_id": 1,
+        "tech": "BaseCorridorI",
+        "position": [
+          25.0,
+          0.0,
+          -5.0
+        ],
+        "yaw": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 32,
+        "base_id": 1,
+        "tech": "BaseCorridorL",
+        "position": [
+          30.0,
+          0.0,
+          -5.0
+        ],
+        "yaw": 3,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 33,
+        "base_id": 1,
+        "tech": "BaseCorridorI",
+        "position": [
+          30.0,
+          0.0,
+          0.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 34,
+        "base_id": 1,
+        "tech": "BaseCorridorI",
+        "position": [
+          60.0,
+          0.0,
+          0.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 35,
+        "base_id": 1,
+        "tech": "BaseObservatory",
+        "position": [
+          60.0,
+          0.0,
+          -5.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 36,
+        "base_id": 1,
+        "tech": "BaseCorridorI",
+        "position": [
+          50.0,
+          0.0,
+          20.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 37,
+        "base_id": 1,
+        "tech": "BaseObservatory",
+        "position": [
+          65.0,
+          0.0,
+          20.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 38,
+        "base_id": 1,
+        "tech": "BaseLargeRoom",
+        "position": [
+          45.0,
+          0.0,
+          50.0
+        ],
+        "yaw": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 39,
+        "base_id": 1,
+        "tech": "BaseLargeRoom",
+        "position": [
+          45.0,
+          3.5,
+          50.0
+        ],
+        "yaw": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 40,
+        "base_id": 1,
+        "tech": "BaseCorridorI",
+        "position": [
+          60.0,
+          0.0,
+          45.0
+        ],
+        "yaw": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 41,
+        "base_id": 1,
+        "tech": "BaseMoonpool",
+        "position": [
+          65.0,
+          0.0,
+          55.0
+        ],
+        "yaw": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 42,
+        "base_id": 1,
+        "tech": "BaseCorridorI",
+        "position": [
+          70.0,
+          0.0,
+          60.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 43,
+        "base_id": 1,
+        "tech": "BaseRoom",
+        "position": [
+          65.0,
+          0.0,
+          65.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 44,
+        "base_id": 1,
+        "tech": "BaseObservatory",
+        "position": [
+          80.0,
+          0.0,
+          20.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 45,
+        "base_id": 1,
+        "tech": "BaseCorridorI",
+        "position": [
+          85.0,
+          0.0,
+          20.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 46,
+        "base_id": 1,
+        "tech": "BaseMapRoom",
+        "position": [
+          80.0,
+          0.0,
+          35.0
+        ],
+        "yaw": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 47,
+        "base_id": 1,
+        "tech": "BaseCorridorI",
+        "position": [
+          85.0,
+          0.0,
+          40.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 48,
+        "base_id": 1,
+        "tech": "BaseRoom",
+        "position": [
+          80.0,
+          0.0,
+          45.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 49,
+        "base_id": 1,
+        "tech": "BaseCorridorI",
+        "position": [
+          95.0,
+          0.0,
+          50.0
+        ],
+        "yaw": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 50,
+        "base_id": 1,
+        "tech": "BaseMapRoom",
+        "position": [
+          100.0,
+          0.0,
+          45.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 51,
+        "base_id": 1,
+        "tech": "BaseCorridorI",
+        "position": [
+          115.0,
+          0.0,
+          50.0
+        ],
+        "yaw": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 52,
+        "base_id": 1,
+        "tech": "BaseCorridorI",
+        "position": [
+          10.0,
+          0.0,
+          20.0
+        ],
+        "yaw": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 53,
+        "base_id": 1,
+        "tech": "BaseCorridorI",
+        "position": [
+          70.0,
+          0.0,
+          80.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 54,
+        "base_id": 1,
+        "tech": "BaseMoonpool",
+        "position": [
+          80.0,
+          0.0,
+          75.0
+        ],
+        "yaw": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 55,
+        "base_id": 1,
+        "tech": "BaseConnector",
+        "position": [
+          20.0,
+          3.5,
+          5.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 56,
+        "base_id": 1,
+        "tech": "BaseCorridorI",
+        "position": [
+          20.0,
+          10.5,
+          5.0
+        ],
+        "yaw": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 57,
+        "base_id": 1,
+        "tech": "BaseCorridorI",
+        "position": [
+          15.0,
+          10.5,
+          5.0
+        ],
+        "yaw": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 58,
+        "base_id": 1,
+        "tech": "BaseCorridorI",
+        "position": [
+          25.0,
+          10.5,
+          5.0
+        ],
+        "yaw": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 59,
+        "base_id": 1,
+        "tech": "BaseConnector",
+        "position": [
+          20.0,
+          14.0,
+          5.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 60,
+        "base_id": 1,
+        "tech": "BaseConnector",
+        "position": [
+          30.0,
+          3.5,
+          5.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 61,
+        "base_id": 1,
+        "tech": "BaseConnector",
+        "position": [
+          30.0,
+          7.0,
+          5.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 62,
+        "base_id": 1,
+        "tech": "BaseCorridorI",
+        "position": [
+          30.0,
+          10.5,
+          5.0
+        ],
+        "yaw": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 63,
+        "base_id": 1,
+        "tech": "BaseCorridorI",
+        "position": [
+          25.0,
+          7.0,
+          5.0
+        ],
+        "yaw": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 64,
+        "base_id": 1,
+        "tech": "BaseCorridorI",
+        "position": [
+          20.0,
+          7.0,
+          5.0
+        ],
+        "yaw": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 65,
+        "base_id": 1,
+        "tech": "BaseCorridorI",
+        "position": [
+          15.0,
+          7.0,
+          5.0
+        ],
+        "yaw": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 66,
+        "base_id": 1,
+        "tech": "BaseMoonpool",
+        "position": [
+          130.0,
+          0.0,
+          65.0
+        ],
+        "yaw": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 67,
+        "base_id": 1,
+        "tech": "BaseCorridorI",
+        "position": [
+          135.0,
+          0.0,
+          -5.0
+        ],
+        "yaw": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 68,
+        "base_id": 1,
+        "tech": "BaseMapRoom",
+        "position": [
+          140.0,
+          0.0,
+          -10.0
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 69,
+        "base_id": 1,
+        "tech": "SolarPanel",
+        "position": [
+          2.5,
+          3.5,
+          -7.5
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 70,
+        "base_id": 1,
+        "tech": "ThermalPlant",
+        "position": [
+          12.5,
+          0.0,
+          -7.5
+        ],
+        "yaw": 0,
+        "charging": false,
+        "temperature": 75.0
+      }
+    ],
+    "attachments": [
+      {
+        "id": 71,
+        "parent_id": 3,
+        "tech": "BaseHatch",
+        "wall_slot": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 72,
+        "parent_id": 3,
+        "tech": "BaseWindow",
+        "wall_slot": 3,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 73,
+        "parent_id": 3,
+        "tech": "BaseReinforcement",
+        "wall_slot": 4,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 74,
+        "parent_id": 3,
+        "tech": "BasePlanter",
+        "wall_slot": 6,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 75,
+        "parent_id": 3,
+        "tech": "BaseFiltrationMachine",
+        "wall_slot": 2,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 76,
+        "parent_id": 3,
+        "tech": "BaseNuclearReactor",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 77,
+        "parent_id": 3,
+        "tech": "BaseLadder",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 78,
+        "parent_id": 3,
+        "tech": "BaseBulkhead",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 79,
+        "parent_id": 4,
+        "tech": "BaseHatch",
+        "wall_slot": 5,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 80,
+        "parent_id": 4,
+        "tech": "BaseWindow",
+        "wall_slot": 7,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 81,
+        "parent_id": 4,
+        "tech": "BaseReinforcement",
+        "wall_slot": 2,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 82,
+        "parent_id": 4,
+        "tech": "BasePlanter",
+        "wall_slot": 3,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 83,
+        "parent_id": 4,
+        "tech": "BaseWaterPark",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 84,
+        "parent_id": 4,
+        "tech": "BaseLadder",
+        "wall_slot": 4,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 85,
+        "parent_id": 5,
+        "tech": "BaseHatch",
+        "wall_slot": 6,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 86,
+        "parent_id": 5,
+        "tech": "BaseWindow",
+        "wall_slot": 2,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 87,
+        "parent_id": 5,
+        "tech": "BaseReinforcement",
+        "wall_slot": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 88,
+        "parent_id": 5,
+        "tech": "BasePlanter",
+        "wall_slot": 5,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 89,
+        "parent_id": 5,
+        "tech": "BaseBioReactor",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 90,
+        "parent_id": 5,
+        "tech": "BaseLadder",
+        "wall_slot": 4,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 91,
+        "parent_id": 6,
+        "tech": "BaseHatch",
+        "wall_slot": 4,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 92,
+        "parent_id": 6,
+        "tech": "BaseWindow",
+        "wall_slot": 2,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 93,
+        "parent_id": 6,
+        "tech": "BaseReinforcement",
+        "wall_slot": 6,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 94,
+        "parent_id": 6,
+        "tech": "BasePlanter",
+        "wall_slot": 7,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 95,
+        "parent_id": 6,
+        "tech": "BaseWaterPark",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 96,
+        "parent_id": 6,
+        "tech": "BaseGlassDome",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 97,
+        "parent_id": 27,
+        "tech": "BaseHatch",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 98,
+        "parent_id": 27,
+        "tech": "BaseWindow",
+        "wall_slot": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 99,
+        "parent_id": 27,
+        "tech": "BaseReinforcement",
+        "wall_slot": 7,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 100,
+        "parent_id": 27,
+        "tech": "BasePlanter",
+        "wall_slot": 5,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 101,
+        "parent_id": 27,
+        "tech": "BaseWaterPark",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 102,
+        "parent_id": 27,
+        "tech": "BaseGlassDome",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 103,
+        "parent_id": 27,
+        "tech": "BaseBulkhead",
+        "wall_slot": 2,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 104,
+        "parent_id": 19,
+        "tech": "BaseWaterPark",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 105,
+        "parent_id": 19,
+        "tech": "BaseHatch",
+        "wall_slot": 7,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 106,
+        "parent_id": 19,
+        "tech": "BaseWindow",
+        "wall_slot": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 107,
+        "parent_id": 19,
+        "tech": "BaseReinforcement",
+        "wall_slot": 5,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 108,
+        "parent_id": 19,
+        "tech": "BasePlanter",
+        "wall_slot": 3,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 109,
+        "parent_id": 19,
+        "tech": "BaseGlassDome",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 110,
+        "parent_id": 19,
+        "tech": "BaseBulkhead",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 111,
+        "parent_id": 20,
+        "tech": "BaseHatch",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 112,
+        "parent_id": 20,
+        "tech": "BaseWindow",
+        "wall_slot": 2,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 113,
+        "parent_id": 20,
+        "tech": "BaseReinforcement",
+        "wall_slot": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 114,
+        "parent_id": 20,
+        "tech": "BasePlanter",
+        "wall_slot": 5,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 115,
+        "parent_id": 20,
+        "tech": "BaseBioReactor",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 116,
+        "parent_id": 20,
+        "tech": "BaseGlassDome",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 117,
+        "parent_id": 48,
+        "tech": "BaseHatch",
+        "wall_slot": 3,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 118,
+        "parent_id": 48,
+        "tech": "BaseWindow",
+        "wall_slot": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 119,
+        "parent_id": 48,
+        "tech": "BaseReinforcement",
+        "wall_slot": 7,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 120,
+        "parent_id": 48,
+        "tech": "BasePlanter",
+        "wall_slot": 5,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 121,
+        "parent_id": 48,
+        "tech": "BaseNuclearReactor",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 122,
+        "parent_id": 48,
+        "tech": "BaseGlassDome",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 123,
+        "parent_id": 43,
+        "tech": "BaseHatch",
+        "wall_slot": 7,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 124,
+        "parent_id": 43,
+        "tech": "BaseWindow",
+        "wall_slot": 4,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 125,
+        "parent_id": 43,
+        "tech": "BaseReinforcement",
+        "wall_slot": 3,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 126,
+        "parent_id": 43,
+        "tech": "BasePlanter",
+        "wall_slot": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 127,
+        "parent_id": 43,
+        "tech": "BaseBioReactor",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 128,
+        "parent_id": 43,
+        "tech": "BaseGlassDome",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 129,
+        "parent_id": 14,
+        "tech": "BaseHatch",
+        "wall_slot": 7,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 130,
+        "parent_id": 14,
+        "tech": "BaseWindow",
+        "wall_slot": 8,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 131,
+        "parent_id": 14,
+        "tech": "BaseReinforcement",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 132,
+        "parent_id": 14,
+        "tech": "BasePlanter",
+        "wall_slot": 3,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 133,
+        "parent_id": 14,
+        "tech": "BaseFiltrationMachine",
+        "wall_slot": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 134,
+        "parent_id": 14,
+        "tech": "BaseBioReactor",
+        "wall_slot": 2,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 135,
+        "parent_id": 14,
+        "tech": "BaseNuclearReactor",
+        "wall_slot": 3,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 136,
+        "parent_id": 14,
+        "tech": "BaseLadder",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 137,
+        "parent_id": 14,
+        "tech": "BaseBulkhead",
+        "wall_slot": 4,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 138,
+        "parent_id": 15,
+        "tech": "BaseHatch",
+        "wall_slot": 5,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 139,
+        "parent_id": 15,
+        "tech": "BaseWindow",
+        "wall_slot": 4,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 140,
+        "parent_id": 15,
+        "tech": "BaseReinforcement",
+        "wall_slot": 6,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 141,
+        "parent_id": 15,
+        "tech": "BasePlanter",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 142,
+        "parent_id": 15,
+        "tech": "BaseFiltrationMachine",
+        "wall_slot": 9,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 143,
+        "parent_id": 15,
+        "tech": "BaseWaterPark",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 144,
+        "parent_id": 15,
+        "tech": "BaseLargeGlassDome",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 145,
+        "parent_id": 15,
+        "tech": "BaseLadder",
+        "wall_slot": 13,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 146,
+        "parent_id": 21,
+        "tech": "BasePlanter",
+        "wall_slot": 4,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 147,
+        "parent_id": 21,
+        "tech": "BaseWindow",
+        "wall_slot": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 148,
+        "parent_id": 21,
+        "tech": "BaseReinforcement",
+        "wall_slot": 2,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 149,
+        "parent_id": 21,
+        "tech": "BaseWaterPark",
+        "wall_slot": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 150,
+        "parent_id": 21,
+        "tech": "BaseLargeGlassDome",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 151,
+        "parent_id": 22,
+        "tech": "BaseReinforcement",
+        "wall_slot": 4,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 152,
+        "parent_id": 22,
+        "tech": "BaseWindow",
+        "wall_slot": 6,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 153,
+        "parent_id": 22,
+        "tech": "BaseReinforcement",
+        "wall_slot": 7,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 154,
+        "parent_id": 22,
+        "tech": "BasePlanter",
+        "wall_slot": 8,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 155,
+        "parent_id": 22,
+        "tech": "BaseWaterPark",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 156,
+        "parent_id": 22,
+        "tech": "BaseWaterPark",
+        "wall_slot": 2,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 157,
+        "parent_id": 22,
+        "tech": "BaseLargeGlassDome",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 158,
+        "parent_id": 22,
+        "tech": "BaseBulkhead",
+        "wall_slot": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 159,
+        "parent_id": 38,
+        "tech": "BaseHatch",
+        "wall_slot": 7,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 160,
+        "parent_id": 38,
+        "tech": "BaseWindow",
+        "wall_slot": 8,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 161,
+        "parent_id": 38,
+        "tech": "BaseReinforcement",
+        "wall_slot": 9,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 162,
+        "parent_id": 38,
+        "tech": "BasePlanter",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 163,
+        "parent_id": 38,
+        "tech": "BaseFiltrationMachine",
+        "wall_slot": 4,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 164,
+        "parent_id": 38,
+        "tech": "BaseBioReactor",
+        "wall_slot": 2,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 165,
+        "parent_id": 38,
+        "tech": "BaseNuclearReactor",
+        "wall_slot": 3,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 166,
+        "parent_id": 38,
+        "tech": "BaseLadder",
+        "wall_slot": 13,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 167,
+        "parent_id": 39,
+        "tech": "BaseHatch",
+        "wall_slot": 5,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 168,
+        "parent_id": 39,
+        "tech": "BaseWindow",
+        "wall_slot": 4,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 169,
+        "parent_id": 39,
+        "tech": "BaseReinforcement",
+        "wall_slot": 6,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 170,
+        "parent_id": 39,
+        "tech": "BasePlanter",
+        "wall_slot": 7,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 171,
+        "parent_id": 39,
+        "tech": "BaseFiltrationMachine",
+        "wall_slot": 8,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 172,
+        "parent_id": 39,
+        "tech": "BaseWaterPark",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 173,
+        "parent_id": 39,
+        "tech": "BaseLargeGlassDome",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 174,
+        "parent_id": 39,
+        "tech": "BaseLadder",
+        "wall_slot": 13,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 175,
+        "parent_id": 16,
+        "tech": "BaseHatch",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 176,
+        "parent_id": 16,
+        "tech": "BaseUpgradeConsole",
+        "wall_slot": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 177,
+        "parent_id": 16,
+        "tech": "BaseBulkhead",
+        "wall_slot": 5,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 178,
+        "parent_id": 24,
+        "tech": "BasePlanter",
+        "wall_slot": 4,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 179,
+        "parent_id": 24,
+        "tech": "BaseWindow",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 180,
+        "parent_id": 24,
+        "tech": "BaseHatch",
+        "wall_slot": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 181,
+        "parent_id": 25,
+        "tech": "BaseReinforcement",
+        "wall_slot": 3,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 182,
+        "parent_id": 25,
+        "tech": "BaseWindow",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 183,
+        "parent_id": 25,
+        "tech": "BaseUpgradeConsole",
+        "wall_slot": 5,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 184,
+        "parent_id": 25,
+        "tech": "BaseBulkhead",
+        "wall_slot": 2,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 185,
+        "parent_id": 41,
+        "tech": "BaseUpgradeConsole",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 186,
+        "parent_id": 41,
+        "tech": "BaseReinforcement",
+        "wall_slot": 3,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 187,
+        "parent_id": 41,
+        "tech": "BaseReinforcement",
+        "wall_slot": 4,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 188,
+        "parent_id": 66,
+        "tech": "BaseWindow",
+        "wall_slot": 5,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 189,
+        "parent_id": 66,
+        "tech": "BaseWindow",
+        "wall_slot": 2,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 190,
+        "parent_id": 66,
+        "tech": "BasePlanter",
+        "wall_slot": 3,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 191,
+        "parent_id": 66,
+        "tech": "BaseUpgradeConsole",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 192,
+        "parent_id": 66,
+        "tech": "BaseHatch",
+        "wall_slot": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 193,
+        "parent_id": 54,
+        "tech": "BaseHatch",
+        "wall_slot": 5,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 194,
+        "parent_id": 54,
+        "tech": "BaseWindow",
+        "wall_slot": 2,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 195,
+        "parent_id": 23,
+        "tech": "BaseHatch",
+        "wall_slot": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 196,
+        "parent_id": 68,
+        "tech": "BaseWindow",
+        "wall_slot": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 197,
+        "parent_id": 28,
+        "tech": "BaseHatch",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 198,
+        "parent_id": 35,
+        "tech": "BaseHatch",
+        "wall_slot": 2,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 199,
+        "parent_id": 37,
+        "tech": "BaseHatch",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 200,
+        "parent_id": 44,
+        "tech": "BaseHatch",
+        "wall_slot": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 201,
+        "parent_id": 63,
+        "tech": "BaseHatch",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 202,
+        "parent_id": 51,
+        "tech": "BaseWindow",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 203,
+        "parent_id": 53,
+        "tech": "BaseReinforcement",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 204,
+        "parent_id": 52,
+        "tech": "BasePlanter",
+        "wall_slot": 1,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 205,
+        "parent_id": 8,
+        "tech": "BaseBulkhead",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 206,
+        "parent_id": 8,
+        "tech": "BaseLadder",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 207,
+        "parent_id": 10,
+        "tech": "BaseLadder",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      },
+      {
+        "id": 208,
+        "parent_id": 56,
+        "tech": "BaseLadder",
+        "wall_slot": 0,
+        "charging": false,
+        "temperature": 75.0
+      }
+    ],
+    "disabled_partitions": [],
+    "depth": 100.0,
+    "daylight": 1.0,
+    "base_names": {
+      "1": "Floor Plan Test"
+    },
+    "gathered": []
+  }
+}

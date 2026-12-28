@@ -30,29 +30,6 @@ pub struct Summary {
     pub generators: Vec<Generator>,
     pub networks: Vec<Network>,
 }
-/// Short badge label for one power assumption; the full text
-/// stays on hover and in MCP summaries.
-pub fn assumption_label(assumption: &str) -> &'static str {
-    if assumption.starts_with("Scanner Room") {
-        "Scanner Active"
-    } else if assumption.starts_with("Thermal output") {
-        "Assumed °C"
-    } else if assumption.starts_with("Solar output") {
-        "Assumed Sunlight"
-    } else if assumption.starts_with("Reactors") {
-        "Reactors Fuelled"
-    } else if assumption.starts_with("Enabled chargers") {
-        "Chargers Full"
-    } else if assumption.starts_with("Recharge platform") {
-        "Vehicle Capacity"
-    } else if assumption.contains("per craft") {
-        "Per-craft Energy"
-    } else if assumption.contains("Moonpool") || assumption.contains("vehicle") {
-        "Vehicle Capacity"
-    } else {
-        "Assumption"
-    }
-}
 fn number(value: &Value, field: &str) -> Option<f32> {
     value
         .get(field)?
@@ -338,7 +315,7 @@ fn power_piece(
         "thermal" => {
             // No canonical default temperature exists: output is
             // linear in placement heat, so the chosen temperature
-            // is an assumption, labelled rather than aligned.
+            // stays in the internal assumptions for MCP summaries.
             summary.assumptions.push(format!(
                 "Thermal output uses the assumed {} °C at the plant; actual output depends on placement heat.",
                 temperature.round() as i32
@@ -790,7 +767,7 @@ mod tests {
             result
                 .assumptions
                 .iter()
-                .any(|a| assumption_label(a) == "Assumed °C"),
+                .any(|a| a.starts_with("Thermal output uses the assumed")),
             "{:?}",
             result.assumptions
         );
@@ -971,7 +948,7 @@ mod tests {
         assert!(
             idle.assumptions
                 .iter()
-                .any(|a| assumption_label(a) == "Scanner Active"),
+                .any(|a| a.starts_with("Scanner Room load uses the active")),
             "{:?}",
             idle.assumptions
         );

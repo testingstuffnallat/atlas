@@ -221,26 +221,27 @@ fn route_key(
     }
 }
 
-fn add_join(joins: &mut Vec<Join>, join: Join) {
+/// Merge collar silhouettes, dropping exact duplicates only:
+/// distinct openings keep their own collars.
+fn merge_collars(into: &mut Polygons, from: Polygons) {
+    for polygon in from {
+        if !into.contains(&polygon) {
+            into.push(polygon);
+        }
+    }
+}
+
+fn add_join(joins: &mut Vec<Join>, mut join: Join) {
     if let Some(existing) = joins.iter_mut().find(|existing| existing.key == join.key) {
         let levels = existing.levels.union(&join.levels).copied().collect();
         if join.source > existing.source {
-            let collar = if join.collar.is_empty() {
-                std::mem::take(&mut existing.collar)
-            } else {
-                Vec::new()
-            };
+            merge_collars(&mut join.collar, std::mem::take(&mut existing.collar));
             *existing = join;
-            if existing.collar.is_empty() {
-                existing.collar = collar;
-            }
         } else {
             if existing.endpoints.is_none() {
                 existing.endpoints = join.endpoints;
             }
-            if existing.collar.is_empty() {
-                existing.collar = join.collar;
-            }
+            merge_collars(&mut existing.collar, join.collar);
             if existing.entries.is_none() {
                 existing.entries = join.entries;
             }
@@ -270,29 +271,35 @@ fn has_join(joins: &[Join], a: usize, b: usize, axis: usize, position: [f32; 3])
 
 /// A wall can support a fallback join only when that face is also a
 /// connection face: a same-facing socket at the same lateral position.
-/// Returns the supporting port index so the caller can consume it.
-fn wall_connection_port(
-    entry_index: usize,
+/// Returns every supporting port with a quality score (lower is a
+/// closer socket), so callers can rank all candidates globally
+/// before consuming any port.
+fn wall_connection_ports(
     entry: &Entry,
     wall_position: [f32; 3],
     wall_normal: [f32; 3],
-    used_ports: &BTreeSet<(usize, usize)>,
-) -> Option<usize> {
+) -> Vec<(usize, f32)> {
     let axis = join_axis(wall_normal);
-    entry
+    let mut ports: Vec<(usize, f32)> = entry
         .ports
         .iter()
         .enumerate()
-        .find(|(index, (position, normal))| {
-            !used_ports.contains(&(entry_index, *index))
-                && (0..3).all(|dimension| (normal[dimension] - wall_normal[dimension]).abs() < 0.01)
+        .filter_map(|(index, (position, normal))| {
+            let lateral = (0..3)
+                .filter(|dimension| *dimension != axis)
+                .map(|dimension| (position[dimension] - wall_position[dimension]).powi(2))
+                .sum::<f32>()
+                .sqrt();
+            let axial = (position[axis] - wall_position[axis]).abs();
+            ((0..3).all(|dimension| (normal[dimension] - wall_normal[dimension]).abs() < 0.01)
                 && (position[1] - wall_position[1]).abs() < 0.4
-                && (0..3)
-                    .filter(|dimension| *dimension != axis && *dimension != 1)
-                    .all(|dimension| (position[dimension] - wall_position[dimension]).abs() < 0.4)
-                && (position[axis] - wall_position[axis]).abs() <= 3.0
+                && lateral < 0.4
+                && axial <= 3.0)
+                .then_some((index, lateral + axial * 0.01))
         })
-        .map(|(index, _)| index)
+        .collect();
+    ports.sort_by(|a, b| a.1.total_cmp(&b.1));
+    ports
 }
 
 fn entries_adjacent_along_axis(
@@ -320,34 +327,51 @@ fn entries_adjacent_along_axis(
     })
 }
 
+/// Diagonal cell adjacency for a multipurpose room's diagonal
+/// face: the corridor sits in the corner-neighbour cell, so no
+/// face-adjacent cell pair exists. The room's diagonal walls carry
+/// no connector (the game spawns the implicit corridor segment),
+/// so this adjacency plus the corridor's own socket is the
+/// evidence for that join.
+fn entries_diagonally_adjacent(a: &Entry, b: &Entry, axis: usize, sign: i32) -> bool {
+    let lateral = if axis == 0 { 2 } else { 0 };
+    a.cells.iter().any(|cell| {
+        [-1i32, 1].iter().any(|offset| {
+            let mut neighbour = *cell;
+            neighbour[axis] += sign;
+            neighbour[lateral] += offset;
+            b.cells.contains(&neighbour)
+        })
+    })
+}
+
 /// Connector evidence facing across one shared cell face. Touching
-/// cells alone never prove an opening. Returns the port index so
-/// fallback joins consume their evidence.
-fn facing_port(
-    entry_index: usize,
-    entry: &Entry,
-    axis: usize,
-    sign: i32,
-    face: [f32; 3],
-    used_ports: &BTreeSet<(usize, usize)>,
-) -> Option<usize> {
-    entry
+/// cells alone never prove an opening. Returns every facing port
+/// with a quality score (lower is closer to the face centre), so
+/// callers rank all candidates globally before consuming any port.
+fn facing_ports(entry: &Entry, axis: usize, sign: i32, face: [f32; 3]) -> Vec<(usize, f32)> {
+    let mut ports: Vec<(usize, f32)> = entry
         .ports
         .iter()
         .enumerate()
-        .find(|(index, (position, normal))| {
-            !used_ports.contains(&(entry_index, *index))
-                && (normal[axis] - sign as f32).abs() < 0.01
+        .filter_map(|(index, (position, normal))| {
+            let lateral = (0..3)
+                .filter(|dimension| *dimension != axis && *dimension != 1)
+                .map(|dimension| (position[dimension] - face[dimension]).abs())
+                .fold(0.0f32, f32::max);
+            let axial = (position[axis] - face[axis]).abs();
+            ((normal[axis] - sign as f32).abs() < 0.01
                 && (0..3)
                     .filter(|dimension| *dimension != axis)
                     .all(|dimension| normal[dimension].abs() < 0.01)
                 && (position[1] - face[1]).abs() < 0.4
-                && (0..3)
-                    .filter(|dimension| *dimension != axis && *dimension != 1)
-                    .all(|dimension| (position[dimension] - face[dimension]).abs() <= 2.6)
-                && (position[axis] - face[axis]).abs() <= 3.0
+                && lateral <= 2.6
+                && axial <= 3.0)
+                .then_some((index, lateral + axial * 0.01))
         })
-        .map(|(index, _)| index)
+        .collect();
+    ports.sort_by(|a, b| a.1.total_cmp(&b.1));
+    ports
 }
 
 fn segment_intersection_t(
@@ -442,15 +466,98 @@ fn silhouette_boundary_distance(
 }
 
 fn neck_endpoint(entry: &Entry, origin: [f32; 2], direction: [f32; 2]) -> [f32; 2] {
-    // Span the actual gap, extending only 0.15 m into each side so
-    // antialiasing cannot leave a visible seam. A silhouette the ray
-    // misses gets the same bounded overlap at the socket rather than
-    // an invented fixed-length neck.
-    let distance = silhouette_boundary_distance(entry, origin, direction).unwrap_or(0.0) + 0.15;
-    [
-        origin[0] + direction[0] * distance,
-        origin[1] + direction[1] * distance,
-    ]
+    // Span the actual gap silhouette-to-silhouette, extending
+    // 0.15 m into each side so antialiasing cannot leave a visible
+    // seam. The endpoint always lands inside (or on) the
+    // silhouette: a thin shape stops at its mid-depth instead of
+    // poking through, and a socket ray that misses the silhouette
+    // (diagonal room face, offset opening) angles to the nearest
+    // boundary point and steps 0.15 m inward from there.
+    if point_in_entry(entry, origin) {
+        let inside = [
+            origin[0] + direction[0] * 0.15,
+            origin[1] + direction[1] * 0.15,
+        ];
+        return if point_in_entry(entry, inside) {
+            inside
+        } else {
+            origin
+        };
+    }
+    if let Some(distance) = silhouette_boundary_distance(entry, origin, direction) {
+        // First entry interval along the ray, so a thin silhouette
+        // is not overshot.
+        let mut crossings: Vec<f32> = Vec::new();
+        for (exterior, holes) in &entry.polygons {
+            for ring in std::iter::once(exterior).chain(holes.iter()) {
+                for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+                    if let Some(t) = segment_intersection_t(origin, direction, *a, *b) {
+                        crossings.push(t);
+                    }
+                }
+            }
+        }
+        crossings.sort_by(f32::total_cmp);
+        crossings.dedup_by(|a, b| (*a - *b).abs() < 0.001);
+        let exit = crossings
+            .iter()
+            .copied()
+            .find(|t| *t > distance + 0.001)
+            .unwrap_or(distance + 0.3);
+        let depth = (distance + 0.15).min((distance + exit) * 0.5);
+        return [
+            origin[0] + direction[0] * depth,
+            origin[1] + direction[1] * depth,
+        ];
+    }
+    // Ray misses: nearest boundary point, stepped inward.
+    let mut nearest: Option<([f32; 2], [f32; 2], f32)> = None;
+    for (exterior, holes) in &entry.polygons {
+        let centroid = [
+            exterior.iter().map(|point| point[0]).sum::<f32>() / exterior.len().max(1) as f32,
+            exterior.iter().map(|point| point[1]).sum::<f32>() / exterior.len().max(1) as f32,
+        ];
+        for ring in std::iter::once(exterior).chain(holes.iter()) {
+            for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+                let edge = [b[0] - a[0], b[1] - a[1]];
+                let length2 = edge[0] * edge[0] + edge[1] * edge[1];
+                let fraction = if length2 <= f32::EPSILON {
+                    0.0
+                } else {
+                    (((origin[0] - a[0]) * edge[0] + (origin[1] - a[1]) * edge[1]) / length2)
+                        .clamp(0.0, 1.0)
+                };
+                let point = [a[0] + edge[0] * fraction, a[1] + edge[1] * fraction];
+                let gap = (point[0] - origin[0]).hypot(point[1] - origin[1]);
+                if nearest.is_none_or(|(_, _, current)| gap < current) {
+                    nearest = Some((point, centroid, gap));
+                }
+            }
+        }
+    }
+    match nearest {
+        Some((point, centroid, _)) => {
+            let inward = [centroid[0] - point[0], centroid[1] - point[1]];
+            let length = inward[0].hypot(inward[1]);
+            if length < 0.01 {
+                return point;
+            }
+            let inside = [
+                point[0] + inward[0] / length * 0.15,
+                point[1] + inward[1] / length * 0.15,
+            ];
+            if point_in_entry(entry, inside) {
+                inside
+            } else {
+                point
+            }
+        }
+        // No silhouette at all: bounded overlap at the socket.
+        None => [
+            origin[0] + direction[0] * 0.15,
+            origin[1] + direction[1] * 0.15,
+        ],
+    }
 }
 
 /// Width of one silhouette's opening at a socket, measured as the
@@ -740,6 +847,9 @@ fn connection_shapes(
     shapes
 }
 
+/// Authored connection collars from BOTH sides of a join, nearest
+/// matching shape per side, exact duplicates dropped. Collars draw
+/// above the structural bridge; they never replace it.
 fn collar_for_join(
     entries: &[Entry],
     a: usize,
@@ -747,20 +857,28 @@ fn collar_for_join(
     position: [f32; 3],
     normal: [f32; 3],
 ) -> Polygons {
+    let mut collars: Polygons = Vec::new();
     for index in [a, b] {
-        for shape in &entries[index].connection_shapes {
-            let aligned = shape.normal == [0.0, 0.0, 0.0]
-                || (0..3)
-                    .map(|axis| shape.normal[axis] * normal[axis])
-                    .sum::<f32>()
-                    .abs()
-                    > 0.9;
-            if aligned && distance(shape.position, position) < 3.5 {
-                return shape.polygons.clone();
-            }
+        let best = entries[index]
+            .connection_shapes
+            .iter()
+            .filter(|shape| {
+                (shape.normal == [0.0, 0.0, 0.0]
+                    || (0..3)
+                        .map(|axis| shape.normal[axis] * normal[axis])
+                        .sum::<f32>()
+                        .abs()
+                        > 0.9)
+                    && distance(shape.position, position) < 3.5
+            })
+            .min_by(|x, y| {
+                distance(x.position, position).total_cmp(&distance(y.position, position))
+            });
+        if let Some(shape) = best {
+            merge_collars(&mut collars, shape.polygons.clone());
         }
     }
-    Vec::new()
+    collars
 }
 
 fn is_hatch(piece: &Piece) -> bool {
@@ -836,7 +954,10 @@ fn compose(
     let mut joins: Vec<Join> = Vec::new();
     let mut used_ports: BTreeSet<(usize, usize)> = BTreeSet::new();
 
-    // Exact socket pairs from current connectors only.
+    // Authoritative planner connectivity first: exact opposing
+    // socket pairs from current connectors only, ranked globally
+    // by separation before any port is consumed. Fallbacks below
+    // only use ports this phase leaves unused.
     #[derive(Clone, Copy)]
     struct PortRef {
         entry: usize,
@@ -874,7 +995,10 @@ fn compose(
             }
         }
     }
-    socket_candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+    socket_candidates.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| (a.1, a.2).cmp(&(b.1, b.2)))
+    });
     for (_, i, j) in socket_candidates {
         let (a, b) = (ports[i], ports[j]);
         if used_ports.contains(&(a.entry, a.index)) || used_ports.contains(&(b.entry, b.index)) {
@@ -907,8 +1031,14 @@ fn compose(
         );
     }
 
-    // Wall-slot fallback, gated on unused connection-face evidence
-    // which it consumes.
+    // Wall-slot fallback, gated on connection-face evidence.
+    // Every candidate (wall pair plus each supporting-port
+    // combination) is scored and ranked globally before any wall
+    // or port is consumed, so a poorer early pair cannot steal a
+    // socket from a better later one. A multipurpose room's
+    // diagonal wall has no connector (implicit corridor segment);
+    // it joins on the corridor's socket plus diagonal cell
+    // adjacency, ranked below two-sided evidence.
     #[derive(Clone, Copy)]
     struct WallRef {
         entry: usize,
@@ -931,7 +1061,9 @@ fn compose(
                 })
         })
         .collect();
-    let mut wall_candidates = Vec::new();
+    // (score, wall a, wall b, supporting port a, supporting port b)
+    type WallCandidate = (f32, usize, usize, Option<usize>, Option<usize>);
+    let mut wall_candidates: Vec<WallCandidate> = Vec::new();
     for (i, a) in walls.iter().enumerate() {
         if a.normal[1].abs() > 0.5 {
             continue;
@@ -952,52 +1084,120 @@ fn compose(
                 .map(|value| value * value)
                 .sum::<f32>()
                 .sqrt();
-            if (-0.1..=6.5).contains(&separation) && lateral < 0.4 {
-                wall_candidates.push((lateral + separation.abs() * 0.01, i, j));
+            if !((-0.1..=6.5).contains(&separation) && lateral < 0.4) {
+                continue;
+            }
+            let position = std::array::from_fn(|axis| (a.position[axis] + b.position[axis]) * 0.5);
+            let axis = join_axis(a.normal);
+            let sign = a.normal[axis].signum() as i32;
+            let face_adjacent = entries_adjacent_along_axis(
+                &entries[a.entry],
+                &entries[b.entry],
+                axis,
+                sign,
+                position,
+            );
+            let diagonal_adjacent =
+                entries_diagonally_adjacent(&entries[a.entry], &entries[b.entry], axis, sign)
+                    || entries_diagonally_adjacent(
+                        &entries[b.entry],
+                        &entries[a.entry],
+                        axis,
+                        -sign,
+                    );
+            if !face_adjacent && !diagonal_adjacent {
+                continue;
+            }
+            if joins.iter().any(|join| {
+                join.source == JoinSource::Exact
+                    && join.entries.is_some_and(|entries| {
+                        entries == (a.entry, b.entry) || entries == (b.entry, a.entry)
+                    })
+            }) {
+                continue;
+            }
+            let supporting = |wall: &WallRef| {
+                wall_connection_ports(&entries[wall.entry], wall.position, wall.normal)
+                    .into_iter()
+                    .filter(|(port, _)| !used_ports.contains(&(wall.entry, *port)))
+                    .collect::<Vec<_>>()
+            };
+            let a_ports = supporting(a);
+            let b_ports = supporting(b);
+            let base_score = lateral + separation.abs() * 0.01;
+            if !a_ports.is_empty() && !b_ports.is_empty() {
+                if !face_adjacent {
+                    continue;
+                }
+                for (a_port, a_score) in &a_ports {
+                    for (b_port, b_score) in &b_ports {
+                        wall_candidates.push((
+                            base_score + a_score + b_score,
+                            i,
+                            j,
+                            Some(*a_port),
+                            Some(*b_port),
+                        ));
+                    }
+                }
+            } else if diagonal_adjacent {
+                // Diagonal multipurpose-room face: exactly one
+                // side lacks a connector, and that side is the
+                // room. Flat room walls always carry a connector,
+                // so an unsupported room wall is a diagonal face.
+                let (room_side, ports, room_is_a) = if a_ports.is_empty()
+                    && entries[a.entry].cell_type == "Room"
+                    && !b_ports.is_empty()
+                {
+                    (a, &b_ports, true)
+                } else if b_ports.is_empty()
+                    && entries[b.entry].cell_type == "Room"
+                    && !a_ports.is_empty()
+                {
+                    (b, &a_ports, false)
+                } else {
+                    continue;
+                };
+                let _ = room_side;
+                for (port, score) in ports {
+                    wall_candidates.push((
+                        base_score + score + 1.0,
+                        i,
+                        j,
+                        if room_is_a { None } else { Some(*port) },
+                        if room_is_a { Some(*port) } else { None },
+                    ));
+                }
             }
         }
     }
-    wall_candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+    wall_candidates.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| (a.1, a.2, a.3, a.4).cmp(&(b.1, b.2, b.3, b.4)))
+    });
     let mut used_walls = BTreeSet::new();
-    for (_, i, j) in wall_candidates {
+    for (_, i, j, a_port, b_port) in wall_candidates {
         let (a, b) = (walls[i], walls[j]);
-        if used_walls.contains(&(a.entry, a.index)) || used_walls.contains(&(b.entry, b.index)) {
+        if used_walls.contains(&(a.entry, a.index))
+            || used_walls.contains(&(b.entry, b.index))
+            || a_port.is_some_and(|port| used_ports.contains(&(a.entry, port)))
+            || b_port.is_some_and(|port| used_ports.contains(&(b.entry, port)))
+        {
             continue;
         }
-        let Some(a_port) = wall_connection_port(
-            a.entry,
-            &entries[a.entry],
-            a.position,
-            a.normal,
-            &used_ports,
-        ) else {
-            continue;
-        };
-        let Some(b_port) = wall_connection_port(
-            b.entry,
-            &entries[b.entry],
-            b.position,
-            b.normal,
-            &used_ports,
-        ) else {
-            continue;
-        };
         let position = std::array::from_fn(|axis| (a.position[axis] + b.position[axis]) * 0.5);
         let axis = join_axis(a.normal);
-        if !entries_adjacent_along_axis(
-            &entries[a.entry],
-            &entries[b.entry],
-            axis,
-            a.normal[axis].signum() as i32,
-            position,
-        ) || has_join(&joins, a.entry, b.entry, axis, position)
-        {
+        if has_join(&joins, a.entry, b.entry, axis, position) {
             continue;
         }
         used_walls.insert((a.entry, a.index));
         used_walls.insert((b.entry, b.index));
-        used_ports.insert((a.entry, a_port));
-        used_ports.insert((b.entry, b_port));
+        if let Some(port) = a_port {
+            used_ports.insert((a.entry, port));
+        }
+        if let Some(port) = b_port {
+            used_ports.insert((b.entry, port));
+        }
         let mut levels = entries[a.entry].levels.clone();
         levels.extend(entries[b.entry].levels.iter().copied());
         let geometry = neck_geometry(&entries, a.entry, b.entry, position, a.normal);
@@ -1021,8 +1221,24 @@ fn compose(
         );
     }
 
-    // Occupied-cell adjacency fallback; facing connector evidence is
-    // consumed so one socket cannot justify multiple joins.
+    // Occupied-cell adjacency fallback. All face/port candidates
+    // are scored and ranked globally before any port is consumed,
+    // so one socket cannot justify multiple joins and a poorer
+    // early face cannot steal evidence from a better later one.
+    // Distinct faces keep distinct joins (multiple Large Room
+    // openings along one shared edge all survive).
+    #[derive(Clone, Copy)]
+    struct CellCandidate {
+        score: f32,
+        a: usize,
+        b: usize,
+        axis: usize,
+        sign: i32,
+        centroid: [f32; 3],
+        a_port: usize,
+        b_port: usize,
+    }
+    let mut cell_candidates: Vec<CellCandidate> = Vec::new();
     for a_index in 0..entries.len() {
         for b_index in a_index + 1..entries.len() {
             let (a, b) = (&entries[a_index], &entries[b_index]);
@@ -1054,56 +1270,79 @@ fn compose(
                 }
             }
             for (axis, sign, centroid) in horizontal_faces {
-                if has_join(&joins, a_index, b_index, axis, centroid) {
-                    continue;
+                let a_ports: Vec<_> = facing_ports(&entries[a_index], axis, sign, centroid)
+                    .into_iter()
+                    .filter(|(port, _)| !used_ports.contains(&(a_index, *port)))
+                    .collect();
+                let b_ports: Vec<_> = facing_ports(&entries[b_index], axis, -sign, centroid)
+                    .into_iter()
+                    .filter(|(port, _)| !used_ports.contains(&(b_index, *port)))
+                    .collect();
+                for (a_port, a_score) in &a_ports {
+                    for (b_port, b_score) in &b_ports {
+                        cell_candidates.push(CellCandidate {
+                            score: a_score + b_score,
+                            a: a_index,
+                            b: b_index,
+                            axis,
+                            sign,
+                            centroid,
+                            a_port: *a_port,
+                            b_port: *b_port,
+                        });
+                    }
                 }
-                let Some(a_port) = facing_port(
-                    a_index,
-                    &entries[a_index],
-                    axis,
-                    sign,
-                    centroid,
-                    &used_ports,
-                ) else {
-                    continue;
-                };
-                let Some(b_port) = facing_port(
-                    b_index,
-                    &entries[b_index],
-                    axis,
-                    -sign,
-                    centroid,
-                    &used_ports,
-                ) else {
-                    continue;
-                };
-                used_ports.insert((a_index, a_port));
-                used_ports.insert((b_index, b_port));
-                let mut normal = [0.0; 3];
-                normal[axis] = sign as f32;
-                let mut levels = entries[a_index].levels.clone();
-                levels.extend(entries[b_index].levels.iter().copied());
-                let geometry = neck_geometry(&entries, a_index, b_index, centroid, normal);
-                let key = route_key(&entries, a_index, b_index, centroid, false, &levels);
-                let collar = collar_for_join(&entries, a_index, b_index, centroid, normal);
-                add_join(
-                    &mut joins,
-                    Join {
-                        key,
-                        position: centroid,
-                        normal,
-                        levels,
-                        vertical: false,
-                        ladder: false,
-                        width: geometry.map_or(2.0, |(_, width)| width),
-                        endpoints: geometry.map(|(endpoints, _)| endpoints),
-                        collar,
-                        entries: Some((a_index, b_index)),
-                        source: JoinSource::Cell,
-                    },
-                );
             }
         }
+    }
+    cell_candidates.sort_by(|a, b| {
+        a.score.total_cmp(&b.score).then_with(|| {
+            (a.a, a.b, a.axis, a.sign, a.a_port, a.b_port)
+                .cmp(&(b.a, b.b, b.axis, b.sign, b.a_port, b.b_port))
+        })
+    });
+    for candidate in cell_candidates {
+        let CellCandidate {
+            a: a_index,
+            b: b_index,
+            axis,
+            sign,
+            centroid,
+            a_port,
+            b_port,
+            ..
+        } = candidate;
+        if used_ports.contains(&(a_index, a_port))
+            || used_ports.contains(&(b_index, b_port))
+            || has_join(&joins, a_index, b_index, axis, centroid)
+        {
+            continue;
+        }
+        used_ports.insert((a_index, a_port));
+        used_ports.insert((b_index, b_port));
+        let mut normal = [0.0; 3];
+        normal[axis] = sign as f32;
+        let mut levels = entries[a_index].levels.clone();
+        levels.extend(entries[b_index].levels.iter().copied());
+        let geometry = neck_geometry(&entries, a_index, b_index, centroid, normal);
+        let key = route_key(&entries, a_index, b_index, centroid, false, &levels);
+        let collar = collar_for_join(&entries, a_index, b_index, centroid, normal);
+        add_join(
+            &mut joins,
+            Join {
+                key,
+                position: centroid,
+                normal,
+                levels,
+                vertical: false,
+                ladder: false,
+                width: geometry.map_or(2.0, |(_, width)| width),
+                endpoints: geometry.map(|(endpoints, _)| endpoints),
+                collar,
+                entries: Some((a_index, b_index)),
+                source: JoinSource::Cell,
+            },
+        );
     }
 
     clip_connected_corridor_caps(&mut entries, &joins);
@@ -1885,24 +2124,11 @@ fn floorplan_geometry(
                         alpha(Color32::WHITE, join_alpha),
                     );
                     builder.add_disc(point, 1.8, alpha(Color32::WHITE, join_alpha));
-                } else if !join.collar.is_empty() {
-                    // Authored connection collar, structural teal.
-                    let base = crate::ui_polish::ACCENT();
-                    for (exterior, holes) in &join.collar {
-                        let fill = alpha(base, fill_alpha.saturating_sub(105).max(30));
-                        for triangle in triangulate_polygon(exterior, holes) {
-                            let points: Vec<Pos2> =
-                                triangle.iter().map(|point| project(*point)).collect();
-                            builder.add_polygon(&points, fill);
-                        }
-                        for ring in std::iter::once(exterior).chain(holes.iter()) {
-                            let points: Vec<Pos2> =
-                                ring.iter().map(|point| project(*point)).collect();
-                            builder.add_ring(&points, 1.4, alpha(base, join_alpha));
-                        }
-                    }
                 } else {
-                    // Structural-colour bridge spanning the actual gap.
+                    // Always a continuous structural bridge
+                    // silhouette-to-silhouette; authored collars
+                    // from both sides draw above it and never
+                    // replace it.
                     let (start, end) = join.endpoints.map_or_else(
                         || {
                             let normal = egui::vec2(join.normal[0], -join.normal[2]).normalized();
@@ -1926,6 +2152,20 @@ fn floorplan_geometry(
                         1.0,
                         alpha(Color32::WHITE, join_alpha),
                     );
+                    let base = crate::ui_polish::ACCENT();
+                    for (exterior, holes) in &join.collar {
+                        let fill = alpha(base, fill_alpha.saturating_sub(105).max(30));
+                        for triangle in triangulate_polygon(exterior, holes) {
+                            let points: Vec<Pos2> =
+                                triangle.iter().map(|point| project(*point)).collect();
+                            builder.add_polygon(&points, fill);
+                        }
+                        for ring in std::iter::once(exterior).chain(holes.iter()) {
+                            let points: Vec<Pos2> =
+                                ring.iter().map(|point| project(*point)).collect();
+                            builder.add_ring(&points, 1.4, alpha(base, join_alpha));
+                        }
+                    }
                 }
             }
         }
@@ -2199,15 +2439,6 @@ fn show_with_layout(
             (rect.width() - 16.0).max(1.0),
         );
     }
-    crate::ui_polish::painted_label(
-        &painter,
-        rect.left_bottom() + egui::vec2(8.0, -8.0),
-        egui::Align2::LEFT_BOTTOM,
-        "Floor Plan – top down",
-        crate::ui_polish::diagram_font(ui, 0.61),
-        crate::ui_polish::MUTED(),
-        (rect.width() - 16.0).max(1.0),
-    );
     if response.hovered()
         && let Some(pointer) = response.hover_pos()
     {
@@ -3859,6 +4090,170 @@ mod tests {
         assert!(layout.badge.is_none());
     }
 
+    fn floor_plan_test() -> (Vec<Placement>, Vec<Attachment>) {
+        let document: serde_json::Value =
+            serde_json::from_str(include_str!("../assets/base-plan-floor-plan-test.json")).unwrap();
+        assert_eq!(document["name"], "Floor Plan Test");
+        (
+            serde_json::from_value(document["plan"]["placements"].clone()).unwrap(),
+            serde_json::from_value(document["plan"]["attachments"].clone()).unwrap(),
+        )
+    }
+
+    #[test]
+    fn seeded_floor_plan_test_composes_every_join_and_level() {
+        let pieces = crate::base_planner_rules::floor_plan_test_catalogue();
+        let (placements, attachments) = floor_plan_test();
+        assert_eq!((placements.len(), attachments.len()), (70, 138));
+
+        // Interior hidden: every placement plus the exterior hatches,
+        // and only the 72 socket joins (9 of them vertical).
+        let hidden = compose_current(&pieces, &placements, &attachments, false);
+        assert_eq!(hidden.entries.len(), 93);
+        assert_eq!(hidden.joins.len(), 72, "{:?}", hidden.joins);
+        assert_eq!(hidden.joins.iter().filter(|join| join.vertical).count(), 9);
+        assert!(hidden.joins.iter().all(|join| !join.ladder));
+        assert_eq!(hidden.levels, vec![-1, 0, 1, 2, 3, 4]);
+        assert_eq!(hidden.omitted, 0);
+        assert!(!hidden.needs_reimport);
+        assert!(
+            hidden
+                .entries
+                .iter()
+                .all(|entry| !entry.unknown && !entry.missing_shape && !entry.polygons.is_empty())
+        );
+        assert_eq!(
+            hidden
+                .entries
+                .iter()
+                .filter(|entry| entry.tech == "BaseHatch" && entry.exterior())
+                .count(),
+            23
+        );
+
+        // Show Interior adds every attachment and one ladder diamond
+        // per ladder, on top of the same socket joins.
+        let shown = compose_current(&pieces, &placements, &attachments, true);
+        assert_eq!(shown.entries.len(), 208);
+        assert_eq!(shown.joins.len(), 82, "{:?}", shown.joins);
+        assert_eq!(shown.joins.iter().filter(|join| join.ladder).count(), 10);
+        assert_eq!(shown.joins.iter().filter(|join| join.vertical).count(), 19);
+        assert_eq!(shown.levels, vec![-1, 0, 1, 2, 3, 4]);
+        assert_eq!(shown.omitted, 0);
+        assert!(!shown.needs_reimport);
+        assert!(
+            shown
+                .entries
+                .iter()
+                .all(|entry| !entry.unknown && !entry.missing_shape && !entry.polygons.is_empty())
+        );
+        for tech in [
+            "BaseBulkhead",
+            "BaseWindow",
+            "BaseReinforcement",
+            "BasePlanter",
+            "BaseGlassDome",
+            "BaseLargeGlassDome",
+            "BaseWaterPark",
+            "BaseObservatory",
+            "BaseMoonpool",
+            "BaseMapRoom",
+            "BaseCorridorGlassI",
+            "BaseCorridorGlassL",
+        ] {
+            assert!(
+                shown.entries.iter().any(|entry| entry.tech == tech),
+                "{tech} missing from the floorplan"
+            );
+        }
+
+        // The whole plan stays inside the card at every level.
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(720.0, 480.0));
+        for composed in [&hidden, &shown] {
+            for selected in [None, Some(-1), Some(0), Some(2), Some(4)] {
+                let geometry = floorplan_geometry(composed, rect, selected);
+                assert_mesh_inside(&geometry.mesh, rect);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an imported builder catalogue in ATLAS_FLOORPLAN_CATALOGUE"]
+    fn real_catalogue_seeded_floor_plan_test_is_legal_and_joined() {
+        let Some(prepared) = real_catalogue() else {
+            return;
+        };
+        if prepared.floorplan_version != FLOORPLAN_VERSION {
+            return;
+        }
+        let (placements, attachments) = floor_plan_test();
+        // Legal to build in plan order against the real catalogue,
+        // collision bounds included, with every attachment allowed.
+        let mut placed: Vec<Placement> = Vec::new();
+        for placement in &placements {
+            let piece = find_piece(&prepared.pieces, &placement.tech)
+                .unwrap_or_else(|| panic!("unknown placement tech {}", placement.tech));
+            crate::base_planner_rules::validate(
+                piece,
+                &prepared.pieces,
+                &placed,
+                &crate::base_planner_rules::Candidate {
+                    position: placement.position,
+                    yaw: placement.yaw,
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_else(|error| {
+                panic!(
+                    "placement {} {} at {:?}: {error}",
+                    placement.id, placement.tech, placement.position
+                )
+            });
+            placed.push(placement.clone());
+        }
+        let mut attached: Vec<Attachment> = Vec::new();
+        for item in &attachments {
+            let piece = find_piece(&prepared.pieces, &item.tech)
+                .unwrap_or_else(|| panic!("unknown attachment tech {}", item.tech));
+            crate::base_planner_rules::interior_allowed(
+                &prepared.pieces,
+                &placements,
+                &attached,
+                item.parent_id,
+                piece,
+                item.wall_slot,
+            )
+            .unwrap_or_else(|error| {
+                panic!(
+                    "attachment {} {} on {} slot {:?}: {error}",
+                    item.id, item.tech, item.parent_id, item.wall_slot
+                )
+            });
+            attached.push(item.clone());
+        }
+        let hidden = compose_current(&prepared.pieces, &placements, &attachments, false);
+        assert_eq!(hidden.joins.len(), 72, "{:?}", hidden.joins);
+        assert_eq!(hidden.omitted, 0);
+        assert!(!hidden.needs_reimport);
+        let shown = compose_current(&prepared.pieces, &placements, &attachments, true);
+        assert_eq!(shown.joins.len(), 82, "{:?}", shown.joins);
+        assert_eq!(shown.joins.iter().filter(|join| join.ladder).count(), 10);
+        assert_eq!(shown.omitted, 0);
+        assert!(!shown.needs_reimport);
+        assert!(
+            shown
+                .entries
+                .iter()
+                .all(|entry| !entry.unknown && !entry.missing_shape),
+            "{:?}",
+            shown
+                .entries
+                .iter()
+                .filter(|entry| entry.unknown || entry.missing_shape)
+                .collect::<Vec<_>>()
+        );
+    }
+
     #[test]
     fn spanning_grid_cells_assign_every_level() {
         let mut connector = piece("BaseConnector", "BasePieces", "base_cell");
@@ -3872,5 +4267,209 @@ mod tests {
         assert_eq!(composed.levels, vec![0, 1]);
         assert_eq!(composed.entries[0].levels, BTreeSet::from([0, 1]));
         assert_eq!(composed.omitted, 0);
+    }
+
+    fn add_collar(piece: &mut Piece, slot: usize, centre: [f32; 2], half: f32) {
+        let square = vec![
+            [centre[0] - half, centre[1] - half],
+            [centre[0] + half, centre[1] - half],
+            [centre[0] + half, centre[1] + half],
+            [centre[0] - half, centre[1] + half],
+        ];
+        let mut parts = piece
+            .extra
+            .get("mesh_parts")
+            .and_then(|value| value.as_array().cloned())
+            .unwrap_or_default();
+        parts.push(serde_json::json!({
+            "wall_slot": slot,
+            "connection_floorplan": {
+                "polygons": [{"exterior": square, "holes": []}],
+                "ports": [],
+                "y_bounds": [-1.0, 1.0],
+            },
+        }));
+        piece
+            .extra
+            .insert("mesh_parts".into(), serde_json::Value::Array(parts));
+    }
+
+    #[test]
+    fn screenshot_arrangements_diagonal_mpr_large_openings_and_collars() {
+        // Diagonal multipurpose-room face: the room wall carries no
+        // connector (implicit corridor segment); the corridor in
+        // the corner row joins on its own socket.
+        let mut room = shaped_piece(
+            "BaseRoom",
+            (0..3)
+                .flat_map(|x| (0..3).map(move |z| [x, 0, z]))
+                .collect(),
+            vec![[-2.5, -2.5], [12.5, -2.5], [12.5, 12.5], [-2.5, 12.5]],
+            Vec::new(),
+        );
+        room.cell_type = "Room".into();
+        room.walls = vec![connector([12.5, 0.0, 10.0], [1, 0, 0])];
+        let mut corridor = shaped_piece(
+            "BaseCorridorI",
+            vec![[0, 0, 0]],
+            vec![[-2.5, -1.7], [2.5, -1.7], [2.5, 1.7], [-2.5, 1.7]],
+            vec![connector([-2.5, 0.0, 0.0], [-1, 0, 0])],
+        );
+        corridor.cell_type = "Corridor".into();
+        corridor.walls = vec![connector([-2.5, 0.0, 0.0], [-1, 0, 0])];
+        let diagonal = compose_current(
+            &[room, corridor],
+            &[
+                placed(1, "BaseRoom", [0.0, 0.0, 0.0], 0),
+                placed(2, "BaseCorridorI", [15.0, 0.0, 10.0], 0),
+            ],
+            &[],
+            false,
+        );
+        assert_eq!(diagonal.joins.len(), 1, "{:?}", diagonal.joins);
+        let endpoints = diagonal.joins[0].endpoints.unwrap();
+        assert!(point_in_entry(&diagonal.entries[0], endpoints[0]));
+        assert!(point_in_entry(&diagonal.entries[1], endpoints[1]));
+
+        // Two Large Room openings on one side both survive dedupe,
+        // each with collars from both sides above a continuous
+        // bridge whose endpoints land inside both silhouettes.
+        let mut large = shaped_piece(
+            "BaseLargeRoom",
+            (0..6)
+                .flat_map(|x| (0..3).map(move |z| [x, 0, z]))
+                .collect(),
+            vec![[-2.5, -2.5], [27.5, -2.5], [27.5, 12.5], [-2.5, 12.5]],
+            vec![
+                connector([27.5, 0.0, 0.0], [1, 0, 0]),
+                connector([27.5, 0.0, 10.0], [1, 0, 0]),
+            ],
+        );
+        large.cell_type = "LargeRoom".into();
+        large.walls = large.connectors.clone();
+        add_collar(&mut large, 0, [27.5, 0.0], 1.9);
+        add_collar(&mut large, 1, [27.5, 10.0], 1.9);
+        let mut arm = shaped_piece(
+            "BaseCorridorI",
+            vec![[0, 0, 0]],
+            vec![[-2.5, -1.7], [2.5, -1.7], [2.5, 1.7], [-2.5, 1.7]],
+            vec![connector([-2.5, 0.0, 0.0], [-1, 0, 0])],
+        );
+        arm.cell_type = "Corridor".into();
+        arm.walls = arm.connectors.clone();
+        add_collar(&mut arm, 0, [-2.5, 0.0], 1.6);
+        let composed = compose_current(
+            &[large, arm],
+            &[
+                placed(1, "BaseLargeRoom", [0.0, 0.0, 0.0], 0),
+                placed(2, "BaseCorridorI", [30.0, 0.0, 0.0], 0),
+                placed(3, "BaseCorridorI", [30.0, 0.0, 10.0], 0),
+            ],
+            &[],
+            false,
+        );
+        assert_eq!(composed.joins.len(), 2, "{:?}", composed.joins);
+        for join in &composed.joins {
+            assert_eq!(join.collar.len(), 2, "both-side collars: {join:?}");
+            let (a, b) = join.entries.unwrap();
+            let endpoints = join.endpoints.unwrap();
+            assert!(
+                point_in_entry(&composed.entries[a], endpoints[0]),
+                "{join:?}"
+            );
+            assert!(
+                point_in_entry(&composed.entries[b], endpoints[1]),
+                "{join:?}"
+            );
+        }
+        // Bridge fill (alpha 225) and collar fill (alpha 120) are
+        // both painted: the collar never replaces the bridge.
+        let geometry = floorplan_geometry(
+            &composed,
+            Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 300.0)),
+            None,
+        );
+        let alphas: BTreeSet<u8> = geometry
+            .mesh
+            .vertices
+            .iter()
+            .map(|vertex| vertex.color.a())
+            .collect();
+        assert!(alphas.contains(&225), "bridge fill missing: {alphas:?}");
+        assert!(alphas.contains(&120), "collar fill missing: {alphas:?}");
+    }
+
+    #[test]
+    fn global_best_port_matching_beats_entry_order() {
+        // The poorer facing socket is listed first; the better one
+        // must win the shared port because candidates are ranked
+        // globally before any port is consumed.
+        let a = shaped_piece(
+            "A",
+            vec![[0, 0, 0]],
+            vec![[-2.5, -2.5], [2.5, -2.5], [2.5, 2.5], [-2.5, 2.5]],
+            vec![connector([2.5, 0.0, 0.0], [1, 0, 0])],
+        );
+        let poorer = shaped_piece(
+            "B",
+            vec![[0, 0, 0]],
+            vec![[-2.5, -2.5], [2.5, -2.5], [2.5, 2.5], [-2.5, 2.5]],
+            vec![connector([-2.5, 0.0, 2.5], [-1, 0, 0])],
+        );
+        let better = shaped_piece(
+            "C",
+            vec![[0, 0, 0]],
+            vec![[-2.5, -2.5], [2.5, -2.5], [2.5, 2.5], [-2.5, 2.5]],
+            vec![connector([-2.0, 0.0, 0.0], [-1, 0, 0])],
+        );
+        let composed = compose_current(
+            &[a, poorer, better],
+            &[
+                placed(1, "A", [0.0, 0.0, 0.0], 0),
+                placed(2, "B", [5.0, 0.0, 0.0], 0),
+                placed(3, "C", [5.0, 0.0, 0.0], 0),
+            ],
+            &[],
+            false,
+        );
+        assert_eq!(composed.joins.len(), 1, "{:?}", composed.joins);
+        assert_eq!(composed.joins[0].entries, Some((0, 2)));
+    }
+
+    #[test]
+    fn bridge_endpoint_reaches_offset_silhouette() {
+        // Socket ray misses the offset silhouette entirely; the
+        // bridge endpoint still lands inside it.
+        let offset = shaped_piece(
+            "A",
+            vec![[0, 0, 0]],
+            vec![[0.0, 5.0], [5.0, 5.0], [5.0, 10.0], [0.0, 10.0]],
+            vec![connector([7.5, 0.0, 0.0], [1, 0, 0])],
+        );
+        let b = shaped_piece(
+            "B",
+            vec![[0, 0, 0]],
+            vec![[-2.5, -2.5], [2.5, -2.5], [2.5, 2.5], [-2.5, 2.5]],
+            vec![connector([-2.5, 0.0, 0.0], [-1, 0, 0])],
+        );
+        let composed = compose_current(
+            &[offset, b],
+            &[
+                placed(1, "A", [0.0, 0.0, 0.0], 0),
+                placed(2, "B", [10.0, 0.0, 0.0], 0),
+            ],
+            &[],
+            false,
+        );
+        assert_eq!(composed.joins.len(), 1, "{:?}", composed.joins);
+        let endpoints = composed.joins[0].endpoints.unwrap();
+        assert!(
+            point_in_entry(&composed.entries[0], endpoints[0]),
+            "{endpoints:?}"
+        );
+        assert!(
+            point_in_entry(&composed.entries[1], endpoints[1]),
+            "{endpoints:?}"
+        );
     }
 }

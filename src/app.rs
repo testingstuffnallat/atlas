@@ -2259,14 +2259,13 @@ impl DistributionApp {
                                 &mut self.debug.show_only_unused_enabled,
                                 "Enable Show Only Unused",
                             )
-                            .hover_text_once("Show a Show Only Unused filter in Encyclopedia, Crafting, Events and Blueprints, and a Show Only Unregistered filter in Commands. Turning this off clears any active only-unused or only-unregistered filter.")
+                            .hover_text_once("Show a Show Only Unused filter in Encyclopedia, Crafting, Blueprints and Power Generation fuel lists, and a Show Only Unregistered filter in Commands. Turning this off clears any active only-unused or only-unregistered filter.")
                             .changed()
                         {
                             changed = true;
                             if !self.debug.show_only_unused_enabled {
                                 self.encyclopedia.clear_show_only_unused();
                                 self.crafting.clear_show_only_unused();
-                                self.events.clear_show_only_unused();
                                 self.planning_tools.clear_show_only_unused();
                                 self.companion.clear_show_only_unregistered();
                             }
@@ -3383,7 +3382,7 @@ impl eframe::App for DistributionApp {
                     if import {
                         self.open_setup_screen(setup::Setup::events_import());
                     }
-                } else if self.events.ui(ctx, self.debug.show_only_unused_enabled) {
+                } else if self.events.ui(ctx) {
                     self.open_setup_screen(setup::Setup::events_import());
                 }
             }

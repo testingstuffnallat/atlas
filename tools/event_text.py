@@ -8,8 +8,9 @@ events identically; these helpers were copy-pasted between them.
 import re
 
 # Explicit name rule for empty PDA catalogue placeholders. A placeholder
-# referenced by story data the extractor can see is published, labelled
-# as a placeholder; an unreferenced one stays hidden. The empty-message
+# referenced by story data the extractor can see is published with
+# internal placeholder metadata only (no title suffix, tag, filter or
+# bucket); an unreferenced one stays hidden. The empty-message
 # check at the call site is what keeps a real entry with such a name
 # visible. Delimited token, not only a prefix: Call_Test1 counts,
 # Contest_Log and Testament_Log do not.

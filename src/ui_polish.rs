@@ -575,7 +575,7 @@ pub const NAV_SIDEBAR: SidebarWidths = SidebarWidths {
 pub const MAP_TOOLBAR_SPACING: egui::Vec2 = egui::vec2(10.0, 7.0);
 
 /// Drag distance past a panel's minimum width that hides it.
-pub const PANEL_HIDE_DRAG: f32 = 28.0;
+pub const PANEL_HIDE_DRAG: f32 = 72.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PanelSide {
@@ -699,6 +699,20 @@ pub fn hideable_side_panel<R>(
     Some(response.inner)
 }
 
+/// Arrow-tab rect: centred vertically, a quarter of the available
+/// height, at the screen edge.
+fn edge_tab_rect(available: egui::Rect, side: PanelSide) -> egui::Rect {
+    let size = egui::vec2(24.0, available.height() * 0.25);
+    let pos = egui::pos2(
+        match side {
+            PanelSide::Left => available.left(),
+            PanelSide::Right => available.right() - size.x,
+        },
+        available.center().y - size.y / 2.0,
+    );
+    egui::Rect::from_min_size(pos, size)
+}
+
 /// Vertically centred arrow tab at the screen edge reopening a
 /// hidden panel: `›` on the left, `‹` on the right.
 fn edge_arrow_tab(
@@ -709,16 +723,8 @@ fn edge_arrow_tab(
     range: &std::ops::RangeInclusive<f32>,
     tooltip: &str,
 ) {
-    let available = ctx.available_rect();
-    let size = egui::vec2(24.0, 64.0);
-    let pos = egui::pos2(
-        match side {
-            PanelSide::Left => available.left(),
-            PanelSide::Right => available.right() - size.x,
-        },
-        available.center().y - size.y / 2.0,
-    );
-    let rect = egui::Rect::from_min_size(pos, size);
+    let rect = edge_tab_rect(ctx.available_rect(), side);
+    let pos = rect.min;
     let response = egui::Area::new(egui::Id::new((id, "edge-tab")))
         .order(egui::Order::Foreground)
         .fixed_pos(pos)
@@ -4506,11 +4512,29 @@ pub fn resizable_section_enabled<R>(
     // section taller than the window and the outer panel scrolls.
     const MAX_SECTION_HEIGHT: f32 = 100_000.;
     let height_id = ui.make_persistent_id(("resizable-section-user-height-v2", id));
+    // Auto-fit floor: a short section (content no taller than its
+    // default height, e.g. Base Planning Options ending in Manage
+    // Data) never clips its last row or lets the next section
+    // overlap it, even at a dragged/persisted smaller height or
+    // after its content grows. Long sections keep internal
+    // scrolling at the dragged height.
+    let content_height_id = ui.make_persistent_id(("resizable-section-content-height", id));
+    let measured_content = ui
+        .ctx()
+        .data_mut(|data| data.get_temp::<f32>(content_height_id))
+        .filter(|height| height.is_finite() && *height > 0.0);
+    let auto_fit_floor = measured_content.map_or(min_height, |content| {
+        if content <= default_height.max(min_height) {
+            content.max(min_height)
+        } else {
+            min_height
+        }
+    });
     let user_height = ui
         .ctx()
         .data_mut(|data| data.get_persisted::<f32>(height_id))
         .filter(|height| height.is_finite())
-        .map(|height| height.clamp(min_height, MAX_SECTION_HEIGHT));
+        .map(|height| height.clamp(auto_fit_floor, MAX_SECTION_HEIGHT));
     let mut result = None;
     // Seed for a divider drag while closed (body not measured);
     // overwritten with the measured height whenever the body shows.
@@ -4550,6 +4574,9 @@ pub fn resizable_section_enabled<R>(
                                 content(ui)
                             });
                         body_height = output.inner_rect.height();
+                        ui.ctx().data_mut(|data| {
+                            data.insert_temp(content_height_id, output.content_size.y)
+                        });
                         result = Some(output.inner);
                     } else {
                         // Auto-fit: no scroll area at all, so the
@@ -4560,6 +4587,8 @@ pub fn resizable_section_enabled<R>(
                         ui.set_max_width(width);
                         result = Some(content(ui));
                         body_height = ui.cursor().top() - top;
+                        ui.ctx()
+                            .data_mut(|data| data.insert_temp(content_height_id, body_height));
                     }
                 })
         })
@@ -4666,22 +4695,37 @@ mod tests {
         );
         assert!(state.open);
         assert!((state.width - 194.0).abs() < 2.0, "{}", state.width);
-        // Continuing past the 176 minimum by more than the hide
-        // threshold snaps it fully hidden.
+        // 71pt past the 176 minimum (raw width 105) still stays
+        // open at the minimum; only beyond the 72pt threshold
+        // does it snap fully hidden.
         frame(
             &mut state,
-            vec![egui::Event::PointerMoved(egui::pos2(120.0, 450.0))],
+            vec![egui::Event::PointerMoved(egui::pos2(107.0, 450.0))],
+        );
+        assert!(state.open, "71pt past minimum hid the panel");
+        assert!((state.width - 176.0).abs() < 2.0, "{}", state.width);
+        frame(
+            &mut state,
+            vec![egui::Event::PointerMoved(egui::pos2(101.0, 450.0))],
         );
         assert!(!state.open);
         frame(
             &mut state,
             vec![egui::Event::PointerButton {
-                pos: egui::pos2(120.0, 450.0),
+                pos: egui::pos2(101.0, 450.0),
                 button: egui::PointerButton::Primary,
                 pressed: false,
                 modifiers: Default::default(),
             }],
         );
+        // The arrow tab is centred and a quarter of the height.
+        let tab = edge_tab_rect(
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1450.0, 900.0)),
+            PanelSide::Left,
+        );
+        assert!((tab.height() - 225.0).abs() < 0.01, "{tab:?}");
+        assert!((tab.center().y - 450.0).abs() < 0.01, "{tab:?}");
+        assert_eq!(PANEL_HIDE_DRAG, 72.0);
         // The edge arrow tab reopens at the pre-drag width.
         frame(&mut state, vec![]);
         frame(
@@ -6086,6 +6130,74 @@ mod tests {
         assert!(
             scrolled < full - 50.,
             "outer panel did not scroll: {full} -> {scrolled}"
+        );
+    }
+
+    #[test]
+    fn short_section_never_clips_last_row_at_dragged_height() {
+        // Base Planning Options shape: a short fixed control list
+        // ending in Manage Data. Dragging its divider up (or a
+        // persisted smaller height) must not clip that last row or
+        // let the following section overlap it.
+        let ctx = egui::Context::default();
+        let last_bottom = std::cell::Cell::new(0f32);
+        let marker_top = std::cell::Cell::new(0f32);
+        let render = |events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(360., 900.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        resizable_section(ui, "test-short", "Options", 420., 70., |ui| {
+                            for i in 0..6 {
+                                ui.label(format!("option {i}"));
+                            }
+                            last_bottom.set(ui.button("Manage Data").rect.bottom());
+                        });
+                        marker_top.set(ui.label("next section marker").rect.top());
+                    });
+                },
+            )
+        };
+        render(vec![]);
+        render(vec![]);
+        let fitted_marker = marker_top.get();
+        assert!(last_bottom.get() < fitted_marker);
+        // Drag the divider well up into the section body.
+        let start = egui::pos2(180., fitted_marker - 10.);
+        let end = start - egui::vec2(0., 200.);
+        render(vec![egui::Event::PointerMoved(start)]);
+        render(vec![egui::Event::PointerButton {
+            pos: start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        render(vec![egui::Event::PointerMoved(end)]);
+        render(vec![egui::Event::PointerButton {
+            pos: end,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        render(vec![]);
+        render(vec![]);
+        assert!(
+            last_bottom.get() < marker_top.get(),
+            "last row {} overlaps next section {}",
+            last_bottom.get(),
+            marker_top.get()
+        );
+        assert!(
+            (marker_top.get() - fitted_marker).abs() < 30.,
+            "short section clipped instead of auto-fitting: {fitted_marker} -> {}",
+            marker_top.get()
         );
     }
 

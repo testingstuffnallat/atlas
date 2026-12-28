@@ -1182,10 +1182,6 @@ impl Dashboard {
             }
             return;
         };
-        ui.weak(format!(
-            "Within {:.0} m in all directions, expected totals, noon temperature estimate",
-            comparison.radius
-        ));
         // One vertical stack of separate collapsible cards per
         // site. Every amount shown is an expected amount, rounded
         // up for display; the word itself appears once in card

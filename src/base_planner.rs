@@ -1986,15 +1986,7 @@ impl Planner {
                         let mut temperature = piece.temperature;
                         let changed = ui
                             .push_id(piece.id, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(&name);
-                                    crate::ui_polish::badge_hover(
-                                        ui,
-                                        "Assumed °C",
-                                        crate::ui_polish::GOLD(),
-                                        "Assumed temperature; output depends on placement heat.",
-                                    );
-                                });
+                                ui.label(&name);
                                 crate::ui_polish::slider(
                                     ui,
                                     egui::Slider::new(&mut temperature, 0.0..=100.0)
@@ -2023,15 +2015,7 @@ impl Planner {
                         let mut temperature = piece.temperature;
                         let changed = ui
                             .push_id(piece.id, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(&name);
-                                    crate::ui_polish::badge_hover(
-                                        ui,
-                                        "Assumed °C",
-                                        crate::ui_polish::GOLD(),
-                                        "Assumed temperature; output depends on placement heat.",
-                                    );
-                                });
+                                ui.label(&name);
                                 crate::ui_polish::slider(
                                     ui,
                                     egui::Slider::new(&mut temperature, 0.0..=100.0)
@@ -2081,18 +2065,6 @@ impl Planner {
                         },
                     );
                 });
-                if !summary.assumptions.is_empty() {
-                    ui.horizontal_wrapped(|ui| {
-                        for assumption in &summary.assumptions {
-                            crate::ui_polish::badge_hover(
-                                ui,
-                                crate::base_planner_energy::assumption_label(assumption),
-                                crate::ui_polish::MUTED(),
-                                assumption,
-                            );
-                        }
-                    });
-                }
                 let curves = self.power_curves();
                 self.power_simulation
                     .ui(ui, &crate::planning::load(&self.root, ui.ctx()), &curves);
@@ -3667,6 +3639,13 @@ mod tests {
         let catalogue = text_pos(&output, "Catalogue").expect("Catalogue header");
         assert!(options.y < plans.y && plans.y < catalogue.y);
         assert!(text_pos(&output, "Placement Preview").is_some());
+        // Manage Data, the last Options row, sits fully above the
+        // Base Plans header: no clipping or auto-fit overlap.
+        let manage = text_pos(&output, "Manage Data").expect("Manage Data button");
+        assert!(
+            manage.y + 24. < plans.y,
+            "Manage Data {manage:?} overlaps Base Plans {plans:?}"
+        );
         // Base plans still starts closed, as before the split.
         assert!(text_pos(&output, "Save whole plan…").is_none());
         let lines = dividers(&output);

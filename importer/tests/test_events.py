@@ -241,15 +241,14 @@ class EventsTests(unittest.TestCase):
                 events["NearDestruction"]["routes"][0]["guard"],
                 events["FarDestruction"]["routes"][0]["guard"],
             )
-            # Referenced empty placeholders are published, labelled,
-            # with no invented route. Unreferenced ones, and ones
+            # Referenced empty placeholders are published with
+            # internal metadata only, no title suffix and no invented
+            # route. Unreferenced ones, and ones
             # named only by a listener field, stay hidden. Normal
             # entries are unaffected.
             self.assertTrue(events["Test_Radio1"]["placeholder"])
-            self.assertTrue(
-                events["Test_Radio1"]["title"].endswith("(Placeholder)")
-            )
-            self.assertIn("Placeholder", events["Test_Radio1"]["message"])
+            self.assertNotIn("(Placeholder)", events["Test_Radio1"]["title"])
+            self.assertEqual(events["Test_Radio1"]["message"], "No message text.")
             self.assertIn(
                 "PrecursorTeleporterActivationTerminal field onUseGoal",
                 events["Test_Radio1"]["conditions"][0],
@@ -285,7 +284,7 @@ class EventsTests(unittest.TestCase):
             self.assertNotIn("placeholder", events["RealLog"])
             # Delimited test token: unreferenced empty Call_Test1 stays
             # hidden, a triggerIfTrue reference publishes Call_Test2
-            # labelled, and Contest_Log is not a test token.
+            # with placeholder metadata only, and Contest_Log is not a test token.
             self.assertNotIn("Call_Test1", events)
             self.assertTrue(events["Call_Test2"]["placeholder"])
             self.assertIn("Contest_Log", events)

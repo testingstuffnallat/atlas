@@ -16,8 +16,17 @@ code.
   by the start of the key or `_`/`-`, and followed by `_`, `-`, a
   digit or the end of the key) is held back. `Call_Test1` counts;
   `Contest_Log` and `Testament_Log` do not. Entries with message text
-  are never held back by this rule. It is published, labelled as a placeholder, only when story
-  data in the import references it. Unreferenced ones stay hidden.
+  are never held back by this rule. It is published only when story
+  data in the import references it, with `placeholder` kept as
+  internal metadata only: no "(Placeholder)" title suffix, no
+  Unused/placeholder tag, no Show Only Unused filter in Events
+  (every event shows by default), and no separate Completion
+  bucket (a placeholder radio entry counts in the normal Radio
+  bucket). Its generated message is exactly "No message text.".
+  Unreferenced ones stay hidden. Older imports are not rewritten
+  or stripped at runtime, so an already-imported "(Placeholder)"
+  title and old generated message display as imported until
+  Events is reimported.
 - Why: the catalogue alone cannot tell a reachable empty entry from a
   leftover placeholder, and showing every empty test entry as a real
   event is misleading.
@@ -226,8 +235,10 @@ code.
   through that flow. The extractor flag only covers recipes with
   no CraftData category or on the blacklist, so cut recipes that
   keep their category were missed; no item names are listed. Show
-  Legacy Recipes and Show Only Unused reveal them, and a selected
-  row stays visible. With incomplete evidence nothing is
+  Legacy Recipes adds that legacy group to the full list and Show
+  Only Unused lists exactly that group; a selected legacy row
+  stays visible with neither on, and a selected current row never
+  leaks into Show Only Unused. With incomplete evidence nothing is
   classified by absence, and only the extractor legacy flag hides
   a row.
 - STATIC bodies: a PDA body that is exactly `STATIC` is placeholder

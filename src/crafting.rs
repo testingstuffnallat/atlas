@@ -207,7 +207,10 @@ impl Crafting {
         self.search = item.tech_type.clone();
         self.selected_only = false;
         self.show_only_unused = false;
-        self.show_legacy = item.legacy;
+        // Reveal by the same legacy-group classification the
+        // list hides by, not the raw legacy flag: an unflagged
+        // cut recipe is grouped too.
+        self.show_legacy = self.browse.is_legacy_group(&item.id);
         true
     }
     pub fn ensure_loaded(&mut self) {
@@ -1103,12 +1106,23 @@ impl Crafting {
                                 "Search items or categories…",
                             );
                             ui.checkbox(&mut self.selected_only, "Show Selected Only");
-                            ui.checkbox(&mut self.show_legacy, "Show Legacy Recipes");
-                            if show_only_unused_enabled {
-                                ui.checkbox(&mut self.show_only_unused, "Show Only Unused")
+                            if ui
+                                .checkbox(&mut self.show_legacy, "Show Legacy Recipes")
+                                .changed()
+                                && !self.show_legacy
+                            {
+                                self.show_only_unused = false;
+                            }
+                            if show_only_unused_enabled
+                                && ui
+                                    .checkbox(&mut self.show_only_unused, "Show Only Unused")
                                     .hover_text_once(
                                         "Show legacy and unobtainable items only, instead of adding them to the full list.",
-                                    );
+                                    )
+                                    .changed()
+                                && self.show_only_unused
+                            {
+                                self.show_legacy = true;
                             }
                         },
                     );

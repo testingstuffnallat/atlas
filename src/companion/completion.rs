@@ -23,20 +23,13 @@ struct Row {
     visit_key: Option<String>,
     nav: Option<Nav>,
 }
-/// Bucket for an event row. Placeholder events stay counted, in
-/// their own labelled bucket, until reachability can prove which
-/// records are truly unreachable.
+/// Bucket for an event row: its normal category. Placeholder
+/// metadata is internal only, so a placeholder radio entry counts
+/// in the ordinary Radio bucket with no separate bucket or tag.
 fn event_bucket(event: &Value) -> String {
     let category = label(event, "category");
-    let category = if category.is_empty() {
+    if category.is_empty() {
         "Other".to_owned()
-    } else {
-        category
-    };
-    let placeholder =
-        event["placeholder"] == true || label(event, "title").trim_end().ends_with("(Placeholder)");
-    if placeholder {
-        format!("{category} \u{2013} Placeholder")
     } else {
         category
     }
@@ -273,8 +266,9 @@ impl Dashboard {
             return;
         }
         // The denominator is every imported record in the group,
-        // placeholder and unverified records included, until
-        // reachability can prove which ones are truly unreachable.
+        // placeholder-metadata and unverified records included in
+        // their normal category, until reachability can prove which
+        // ones are truly unreachable.
         let recorded = rows.iter().filter(|r| r.obtained == Some(true)).count();
         let marked = rows
             .iter()
@@ -571,16 +565,24 @@ pub(super) fn point(value: &Value, key: &str) -> Option<[f32; 3]> {
 mod tests {
     use super::*;
     #[test]
-    fn placeholder_events_keep_their_own_bucket() {
+    fn placeholder_events_merge_into_normal_bucket() {
         assert_eq!(
             event_bucket(&serde_json::json!({"category":"Story","title":"Repair"})),
             "Story"
         );
+        // Internal placeholder metadata (and an older import's
+        // appended title suffix) creates no separate bucket.
         assert_eq!(
             event_bucket(
-                &serde_json::json!({"category":"Radio","title":"Test (Placeholder)","placeholder":true})
+                &serde_json::json!({"category":"Radio","title":"Test Radio1","placeholder":true})
             ),
-            "Radio \u{2013} Placeholder"
+            "Radio"
+        );
+        assert_eq!(
+            event_bucket(
+                &serde_json::json!({"category":"Radio","title":"Test Radio1 (Placeholder)","placeholder":true})
+            ),
+            "Radio"
         );
         assert_eq!(
             event_bucket(&serde_json::json!({"title":"World event"})),

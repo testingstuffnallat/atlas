@@ -112,6 +112,11 @@ fn map_toolbar_and_footer_layout_match_on_desktop_and_web() {
     let css = include_str!("../web-map/style.css");
     assert!(css.contains("grid-template-columns: 1fr auto 1fr"));
     assert!(css.contains(".edge-tab"));
+    // Same 72pt hide threshold and quarter-height centred tab.
+    assert!(polish.contains("PANEL_HIDE_DRAG: f32 = 72.0"));
+    let js = include_str!("../web-map/app.js");
+    assert!(js.contains("raw < minWidth - 72"));
+    assert!(css.contains("height: 25%"));
 }
 #[test]
 fn grid_availability_notes_match_on_desktop_and_web() {
@@ -2096,8 +2101,10 @@ fn legacy_unused_rows_carry_classification_tags() {
     );
     let events = include_str!("events.rs");
     assert!(
-        events.contains("\"Unused\".to_owned()") && events.contains("classification_badge"),
-        "event unused rows and detail must carry an Unused tag"
+        !events.contains("\"Unused\"")
+            && !events.contains("Show Only Unused")
+            && !events.contains("show_only_unused"),
+        "events must show every record with no Unused tag or only-unused filter"
     );
     let planning = include_str!("planning.rs");
     assert!(
