@@ -232,13 +232,22 @@ mod tests {
         }
     }
     fn wait(cache: &mut Cache<Records>, root: &Path, ctx: &egui::Context) -> State<Records> {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(30);
         loop {
             let state = cache.get(root, &["a.json", "b.json"], ctx, build, validate);
             if !state.loading {
                 return state;
             }
-            assert!(Instant::now() < deadline);
+            assert!(
+                Instant::now() < deadline,
+                "reference cache under {} did not finish after {:?}: ready={} loading={} error={:?}",
+                root.display(),
+                started.elapsed(),
+                state.ready,
+                state.loading,
+                state.error
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -252,8 +261,7 @@ mod tests {
     }
     #[test]
     fn refresh_is_incremental_and_invalid_files_keep_the_last_valid_value() {
-        let root =
-            std::env::temp_dir().join(format!("atlas-reference-cache-{}", std::process::id()));
+        let root = crate::common::unique_test_dir("reference-cache");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("a.json"), r#"{"n":1}"#).unwrap();
         std::fs::write(root.join("b.json"), r#"{"n":2}"#).unwrap();

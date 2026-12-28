@@ -137,6 +137,19 @@ pub(crate) fn single_component(path: &std::path::Path) -> bool {
     path.components().count() == 1
 }
 
+/// Unique per test invocation, including parallel tests in one
+/// process and repeated runs sharing a temporary directory.
+#[cfg(test)]
+pub(crate) fn unique_test_dir(label: &str) -> std::path::PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir().join(format!("atlas-{label}-{}-{stamp}-{id}", std::process::id()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

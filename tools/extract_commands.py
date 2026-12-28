@@ -28,7 +28,9 @@ reason recorded instead of posing as usable commands.
 
 import argparse
 import json
+import math
 import re
+import struct
 from pathlib import Path
 
 from import_status import status
@@ -534,7 +536,7 @@ def _resolve_enum(written, handler_type, enums):
     return written if written in enums else None
 
 
-def _handler_parameters(handler, enums=None, teleport_values=None, scene_values=None):
+def _handler_parameters(handler, enums=None, teleport_tables=None, scene_values=None):
     """Parameters proved by one handler and the helpers it forwards to."""
     signature = handler.get("parameters") or []
     sources = [
@@ -631,10 +633,23 @@ def _handler_parameters(handler, enums=None, teleport_values=None, scene_values=
             for value in scene_values:
                 if value not in parameter.setdefault("values", []):
                     parameter["values"].append(value)
-        if evidence.locations and teleport_values and type_label == "Text" and index == 0:
+        if evidence.locations and type_label == "Text" and index == 0:
             # The handler matches the argument against a serialized
             # locations table (biome/goto); its names are the values.
-            for value in teleport_values:
+            # Biome and goto carry separate tables, so the table is
+            # chosen by the handler type (BiomeConsoleCommand reads
+            # BiomeCommandData), never merged. A locations handler
+            # with no matching table fails the import instead of
+            # silently listing no accepted values.
+            values = _teleport_table(handler, teleport_tables or {})
+            if not values:
+                raise ValueError(
+                    f"Console command {handler.get('command', '')!r} reads a "
+                    "serialized locations table, but no matching "
+                    "TeleportCommandData table was exported; accepted "
+                    "values cannot be shown. Reimport Commands."
+                )
+            for value in values:
                 if value not in parameter.setdefault("values", []):
                     parameter["values"].append(value)
         if type_label in {"Number", "Integer"} and index in evidence.ranges:
@@ -659,7 +674,7 @@ def _usage(command, parameters):
     return " ".join(parts)
 
 
-def extract(evidence_path, output_path, teleport_values=None, catalog_scene_keys=None):
+def extract(evidence_path, output_path, teleport_tables=None, catalog_scene_keys=None):
     evidence = json.loads(Path(evidence_path).read_text(encoding="utf-8-sig"))
     # Evidence without enum member lists or registrations came from a
     # SchemaProbe older than the allowed-values extraction. Publishing
@@ -719,7 +734,7 @@ def extract(evidence_path, output_path, teleport_values=None, catalog_scene_keys
         if source not in entry["sources"]:
             entry["sources"].append(source)
         parameters = _handler_parameters(
-            handler, evidence.get("enums") or {}, teleport_values, scene_values
+            handler, evidence.get("enums") or {}, teleport_tables, scene_values
         )
         # Keep the richest parameter list any handler proves; merge
         # types where a later handler proves more.
@@ -818,28 +833,137 @@ def extract(evidence_path, output_path, teleport_values=None, catalog_scene_keys
     return result
 
 
-def teleport_values(paths):
-    """Location names from TeleportCommandData AssetStudio dumps.
+def _teleport_table(handler, tables):
+    """Location names for one handler from the exported tables.
 
-    Each serialized location is a name followed by its position; a
-    dump with no such entries contributes nothing.
+    Tables are keyed by asset name (BiomeCommandData,
+    GotoCommandData). The handler type names its table
+    (BiomeConsoleCommand, GotoConsoleCommand). No handler match
+    resolves to nothing rather than another table's values, and
+    the caller fails the import instead of listing no values.
     """
+    if not tables:
+        return []
+    handler_type = str(handler.get("type", "")).rsplit(".", 1)[-1]
+    prefix = handler_type.removesuffix("ConsoleCommand").casefold()
+    for name, values in tables.items():
+        if name.removesuffix("CommandData").casefold() == prefix:
+            return values
+    return []
+
+
+def _aligned_string(data, offset):
+    """One Unity-serialized string at offset, or None if invalid."""
+    if offset + 4 > len(data):
+        return None
+    (length,) = struct.unpack_from("<i", data, offset)
+    offset += 4
+    if length < 0 or length > 4096 or offset + length > len(data):
+        return None
+    try:
+        value = data[offset : offset + length].decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return value, offset + ((length + 3) // 4) * 4
+
+
+def _teleport_table_dat(data):
+    """(asset name, location names) from a raw MonoBehaviour dump.
+
+    TeleportCommandData assets are ScriptableObjects in
+    resources.assets, so AssetStudio dumps them as raw .dat, not
+    the .txt form scene MonoBehaviours get. The serialized layout
+    is the MonoBehaviour header (GameObject and script pointers,
+    enabled flag), m_Name, then the locations array of
+    name/Vector3 pairs. The whole file must parse exactly, so
+    unrelated .dat dumps in the same export never match.
+    """
+    # Header: PPtr m_GameObject (12), m_Enabled + padding (4),
+    # PPtr m_Script (12); m_Name follows at offset 28.
+    if len(data) < 32:
+        return None
+    parsed = _aligned_string(data, 28)
+    if parsed is None:
+        return None
+    name, offset = parsed
+    if not name or offset + 4 > len(data):
+        return None
+    (count,) = struct.unpack_from("<i", data, offset)
+    offset += 4
+    if count <= 0 or count > 10000:
+        return None
     values = []
+    for _ in range(count):
+        parsed = _aligned_string(data, offset)
+        if parsed is None:
+            return None
+        value, offset = parsed
+        if not value or offset + 12 > len(data):
+            return None
+        position = struct.unpack_from("<3f", data, offset)
+        if not all(math.isfinite(component) for component in position):
+            return None
+        offset += 12
+        if value not in values:
+            values.append(value)
+    if offset != len(data):
+        return None
+    return name, values
+
+
+def _teleport_table_txt(path, text):
+    """(asset name, location names) from a text MonoBehaviour dump."""
+    if "locations" not in text:
+        return None
+    values = []
+    for value in re.findall(
+        r'string name = "([^"]+)"[^\n]*\n(?:[^\n]*\n){0,3}?\s*Vector3 position',
+        text,
+    ):
+        if value not in values:
+            values.append(value)
+    if not values:
+        return None
+    match = re.search(r'string m_Name = "([^"]+)"', text)
+    name = match.group(1) if match else path.name.split(" @")[0]
+    return name, values
+
+
+def teleport_tables(paths):
+    """Location tables from TeleportCommandData AssetStudio dumps.
+
+    Keyed by asset name so biome and goto keep their separate
+    tables. Both dump forms are read: .txt for scene
+    MonoBehaviours and raw .dat for the ScriptableObject assets
+    in resources.assets.
+    """
+    tables = {}
     for path in paths or []:
-        files = sorted(Path(path).rglob("*.txt")) if Path(path).is_dir() else [Path(path)]
+        files = (
+            sorted(
+                file
+                for file in Path(path).rglob("*")
+                if file.suffix in {".txt", ".dat"}
+            )
+            if Path(path).is_dir()
+            else [Path(path)]
+        )
         for file in files:
             if not file.is_file():
                 continue
-            text = file.read_text(errors="replace", encoding="utf-8-sig")
-            if "locations" not in text:
+            if file.suffix == ".dat":
+                parsed = _teleport_table_dat(file.read_bytes())
+            else:
+                parsed = _teleport_table_txt(
+                    file, file.read_text(errors="replace", encoding="utf-8-sig")
+                )
+            if parsed is None:
                 continue
-            for name in re.findall(
-                r'string name = "([^"]+)"[^\n]*\n(?:[^\n]*\n){0,3}?\s*Vector3 position',
-                text,
-            ):
-                if name not in values:
-                    values.append(name)
-    return values
+            name, values = parsed
+            # The same asset can be exported from several sources;
+            # keep the first table seen for each asset name.
+            tables.setdefault(name, values)
+    return tables
 
 
 def main():
@@ -857,7 +981,7 @@ def main():
     extract(
         args.evidence,
         args.output,
-        teleport_values(args.teleport_data),
+        teleport_tables(args.teleport_data),
         scene_keys,
     )
 

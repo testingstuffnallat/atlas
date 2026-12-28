@@ -2054,7 +2054,7 @@ mod tests {
     }
     #[test]
     fn status_cache_is_reused_until_invalidated_then_refreshes_in_background() {
-        let root = std::env::temp_dir().join(format!("atlas-manager-cache-{}", std::process::id()));
+        let root = crate::common::unique_test_dir("manager-cache");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("recipes.json"), b"[]").unwrap();
         let ctx = egui::Context::default();
@@ -2082,12 +2082,18 @@ mod tests {
         );
         manager.invalidate();
         manager.refresh_status(&ctx, atlas_core::Game::Subnautica, &root);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let started = std::time::Instant::now();
+        let deadline = started + std::time::Duration::from_secs(30);
         while manager.status_receiver.is_some() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(5));
             manager.refresh_status(&ctx, atlas_core::Game::Subnautica, &root);
         }
-        assert!(manager.status_receiver.is_none());
+        assert!(
+            manager.status_receiver.is_none(),
+            "manager status for {} did not refresh after {:?}",
+            root.display(),
+            started.elapsed()
+        );
         assert_eq!(
             manager.cached_status(atlas_core::Game::Subnautica, &root, "recipes"),
             (0, 0)

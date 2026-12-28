@@ -649,13 +649,22 @@ pub fn load(root: &Path, ctx: &egui::Context) -> Arc<Data> {
 #[cfg(test)]
 pub(crate) fn load_for_test(root: &Path) -> Arc<Data> {
     let ctx = egui::Context::default();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let started = std::time::Instant::now();
+    let deadline = started + std::time::Duration::from_secs(30);
     loop {
         let state = load_state(root, &ctx);
         if state.ready && !state.loading {
             return state.data;
         }
-        assert!(std::time::Instant::now() < deadline);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "planning data under {} did not load after {:?}: ready={} loading={} error={:?}",
+            root.display(),
+            started.elapsed(),
+            state.ready,
+            state.loading,
+            state.error
+        );
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }

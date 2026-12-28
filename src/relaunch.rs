@@ -112,12 +112,14 @@ pub fn wait_for_previous() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
     #[test]
-    fn pid_above_i32_max_is_rejected_on_unix() {
-        assert!(!pid_acceptable(i32::MAX as u32 + 1));
+    fn pid_acceptability_matches_platform_limits() {
         assert!(!pid_acceptable(0));
-        assert!(pid_acceptable(1));
+        assert!(!pid_acceptable(std::process::id()));
+        #[cfg(unix)]
+        assert!(!pid_acceptable(i32::MAX as u32 + 1));
+        #[cfg(not(unix))]
+        assert!(pid_acceptable(i32::MAX as u32 + 1));
     }
     #[test]
     #[cfg(target_os = "macos")]

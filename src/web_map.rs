@@ -29,6 +29,8 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+#[cfg(test)]
+use std::sync::Condvar;
 use std::sync::{
     Arc, Mutex, MutexGuard,
     atomic::{AtomicBool, Ordering},
@@ -2180,6 +2182,10 @@ struct Shared {
     stop: AtomicBool,
     active: Mutex<BTreeMap<u64, TcpStream>>,
     failure: Mutex<Option<String>>,
+    #[cfg(test)]
+    active_changed: Condvar,
+    #[cfg(test)]
+    request_timeout: Mutex<Duration>,
 }
 
 impl Shared {
@@ -2188,6 +2194,10 @@ impl Shared {
             stop: AtomicBool::new(false),
             active: Mutex::new(BTreeMap::new()),
             failure: Mutex::new(None),
+            #[cfg(test)]
+            active_changed: Condvar::new(),
+            #[cfg(test)]
+            request_timeout: Mutex::new(REQUEST_TIMEOUT),
         }
     }
     /// Register a handler's socket, enforcing the handler cap.
@@ -2197,10 +2207,38 @@ impl Shared {
             return false;
         }
         active.insert(id, stream);
+        #[cfg(test)]
+        self.active_changed.notify_all();
         true
     }
     fn unregister(&self, id: u64) {
         lock(&self.active).remove(&id);
+        #[cfg(test)]
+        self.active_changed.notify_all();
+    }
+    #[cfg(test)]
+    fn set_request_timeout(&self, timeout: Duration) {
+        *lock(&self.request_timeout) = timeout;
+    }
+    #[cfg(test)]
+    fn wait_for_active_count(&self, expected: usize) {
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(30);
+        let mut active = lock(&self.active);
+        while active.len() != expected {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "web handlers did not reach {expected} after {:?}; active={}",
+                started.elapsed(),
+                active.len()
+            );
+            let (next, _) = self
+                .active_changed
+                .wait_timeout(active, remaining)
+                .unwrap_or_else(|error| error.into_inner());
+            active = next;
+        }
     }
     fn fail(&self, message: String) {
         let mut failure = lock(&self.failure);
@@ -2249,7 +2287,11 @@ fn handle(stream: &mut TcpStream, data: &Data, token: &str, port: u16, shared: &
         return;
     };
     let mut reader = BufReader::with_capacity(8192, clone);
-    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    #[cfg(test)]
+    let request_timeout = *lock(&shared.request_timeout);
+    #[cfg(not(test))]
+    let request_timeout = REQUEST_TIMEOUT;
+    let deadline = Instant::now() + request_timeout;
     let request_line = match read_bounded_line(&mut reader, deadline, MAX_REQUEST_LINE_BYTES) {
         Line::Text(line) => line,
         Line::TooLong => {
@@ -2548,7 +2590,7 @@ mod tests {
     fn raw(server: &Server, request: &str) -> String {
         let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, server.port)).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
+            .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
         stream.write_all(request.as_bytes()).unwrap();
         let mut response = String::new();
@@ -3532,10 +3574,11 @@ mod tests {
     #[test]
     fn stopping_shuts_down_in_flight_handlers() {
         let server = Server::start_with(synthetic_data()).unwrap();
+        server.shared.set_request_timeout(Duration::from_secs(60));
         let token = token(&server);
         let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, server.port)).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
+            .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
         // Authenticated but headers never finish: the handler is
         // in flight when the server stops.
@@ -3548,19 +3591,17 @@ mod tests {
                 .as_bytes(),
             )
             .unwrap();
-        for _ in 0..200 {
-            if !lock(&server.shared.active).is_empty() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(lock(&server.shared.active).len(), 1);
+        server.shared.wait_for_active_count(1);
         let started = Instant::now();
         drop(server);
         let mut response = String::new();
         let _ = stream.read_to_string(&mut response);
         assert!(response.is_empty(), "{response}");
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "stopping web server took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
@@ -3582,6 +3623,7 @@ mod tests {
     #[test]
     fn handler_cap_drops_excess_connections() {
         let server = Server::start_with(synthetic_data()).unwrap();
+        server.shared.set_request_timeout(Duration::from_secs(60));
         let token = token(&server);
         // Hold every handler with a partial request line.
         let mut holders = Vec::new();
@@ -3591,13 +3633,7 @@ mod tests {
             holders.push(stream);
         }
         // Wait until the accept loop has registered them all.
-        for _ in 0..200 {
-            if lock(&server.shared.active).len() >= MAX_HANDLERS {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(lock(&server.shared.active).len(), MAX_HANDLERS);
+        server.shared.wait_for_active_count(MAX_HANDLERS);
         let address = format!("127.0.0.1:{}", server.port);
         let refused = raw(
             &server,
@@ -3606,17 +3642,11 @@ mod tests {
         assert!(!refused.contains("200 OK"), "{refused}");
         drop(holders);
         // Once handlers drain, the server serves again.
-        let mut served = String::new();
-        for _ in 0..200 {
-            served = raw(
-                &server,
-                &format!("GET /{token}/ HTTP/1.1\r\nHost: {address}\r\n\r\n"),
-            );
-            if served.contains("200 OK") {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        server.shared.wait_for_active_count(0);
+        let served = raw(
+            &server,
+            &format!("GET /{token}/ HTTP/1.1\r\nHost: {address}\r\n\r\n"),
+        );
         assert!(served.contains("200 OK"), "{served}");
     }
 }

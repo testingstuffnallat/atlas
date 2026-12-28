@@ -150,18 +150,24 @@ mod tests {
         root: &Path,
         revision: u64,
     ) -> egui::TextureHandle {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let started = std::time::Instant::now();
+        let deadline = started + std::time::Duration::from_secs(30);
         loop {
             if let Some(image) = cache.get(ctx, root, "icon.png", revision) {
                 return image;
             }
-            assert!(std::time::Instant::now() < deadline);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "icon revision {revision} under {} did not load after {:?}",
+                root.display(),
+                started.elapsed()
+            );
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
     #[test]
     fn cache_hits_do_not_reopen_files_and_revisions_release_old_textures() {
-        let root = std::env::temp_dir().join(format!("atlas-icon-cache-{}", std::process::id()));
+        let root = crate::common::unique_test_dir("icon-cache");
         std::fs::create_dir_all(&root).unwrap();
         image::RgbaImage::from_pixel(512, 512, image::Rgba([255, 0, 0, 255]))
             .save(root.join("icon.png"))

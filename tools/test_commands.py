@@ -1,15 +1,16 @@
 """Synthetic console-command evidence; no copied game definitions."""
 
 import json
+import struct
 import tempfile
 import unittest
 from pathlib import Path
 
-from extract_commands import extract, teleport_values
+from extract_commands import extract, teleport_tables
 
 
 class CommandExtractionTests(unittest.TestCase):
-    def run_extract(self, evidence):
+    def run_extract(self, evidence, teleport=None):
         # Current SchemaProbe evidence always carries registrations and
         # enum member lists; synthetic cases only spell them out when
         # they are the point of the test.
@@ -23,7 +24,7 @@ class CommandExtractionTests(unittest.TestCase):
             source = root / "evidence.json"
             output = root / "commands.json"
             source.write_text(json.dumps(evidence), encoding="utf-8")
-            return extract(source, output)
+            return extract(source, output, teleport)
 
     def test_parameters_and_types_from_handler_body(self):
         result = self.run_extract(
@@ -355,7 +356,7 @@ class CommandExtractionTests(unittest.TestCase):
                     },
                     {
                         "command": "biome",
-                        "type": "Example",
+                        "type": "BiomeConsoleCommand",
                         "method": "OnConsoleCommand_biome",
                         "via": "handler",
                         "parameters": [
@@ -368,17 +369,51 @@ class CommandExtractionTests(unittest.TestCase):
                             "(TeleportPosition p) => string.Equals(p.name, keyString)); }"
                         ),
                     },
+                    {
+                        "command": "goto",
+                        "type": "GotoConsoleCommand",
+                        "method": "OnConsoleCommand_goto",
+                        "via": "handler",
+                        "parameters": [
+                            {"name": "n", "type": "NotificationCenter.Notification"}
+                        ],
+                        "source": (
+                            "OnConsoleCommand_goto(NotificationCenter.Notification n) { "
+                            "string key = (string)n.data[0]; "
+                            "var place = data.locations.FirstOrDefault("
+                            "(TeleportPosition p) => string.Equals(p.name, key)); }"
+                        ),
+                    },
+                    {
+                        "command": "gotofast",
+                        "type": "GotoConsoleCommand",
+                        "method": "OnConsoleCommand_gotofast",
+                        "via": "handler",
+                        "parameters": [
+                            {"name": "n", "type": "NotificationCenter.Notification"}
+                        ],
+                        "source": (
+                            "OnConsoleCommand_gotofast(NotificationCenter.Notification n) { "
+                            "string key = (string)n.data[0]; "
+                            "var place = data.locations.FirstOrDefault("
+                            "(TeleportPosition p) => string.Equals(p.name, key)); }"
+                        ),
+                    },
                 ],
                 "registrations": [
                     {"command": name, "type": "Example", "method": "Awake"}
-                    for name in ["speed", "warp", "goal", "biome"]
+                    for name in ["speed", "warp", "goal", "biome", "goto", "gotofast"]
                 ],
                 "enums": {
                     "GoalType": ["Gather", "Craft"],
                     "Story.GoalType": ["PDA", "Radio", "Encyclopedia", "Story"],
                 },
                 "failures": [],
-            }
+            },
+            teleport={
+                "BiomeCommandData": ["safe", "kelp"],
+                "GotoCommandData": ["genroom", "aurora"],
+            },
         )
         by_name = {c["name"]: c for c in result["commands"]}
         self.assertEqual(by_name["speed"]["parameters"][0]["range"], [0, 10])
@@ -390,14 +425,80 @@ class CommandExtractionTests(unittest.TestCase):
             result["value_domains"]["Story.GoalType"],
             ["PDA", "Radio", "Encyclopedia", "Story"],
         )
+        # Biome and goto keep their separate location tables;
+        # gotofast shares the goto handler's table.
+        self.assertEqual(
+            by_name["biome"]["parameters"][0]["values"], ["safe", "kelp"]
+        )
+        self.assertEqual(
+            by_name["goto"]["parameters"][0]["values"], ["genroom", "aurora"]
+        )
+        self.assertEqual(
+            by_name["gotofast"]["parameters"][0]["values"],
+            ["genroom", "aurora"],
+        )
         with tempfile.TemporaryDirectory() as temp:
-            dump = Path(temp) / "TeleportCommandData.txt"
+            root = Path(temp)
+            dump = root / "BiomeCommandData @1.txt"
             dump.write_text(
-                "locations\nstring name = \"safe\"\nVector3 position\n"
-                "string name = \"kelp\"\nVector3 position\n",
+                'string m_Name = "BiomeCommandData"\nlocations\n'
+                'string name = "safe"\nVector3 position\n'
+                'string name = "kelp"\nVector3 position\n',
                 encoding="utf-8",
             )
-            self.assertEqual(teleport_values([Path(temp)]), ["safe", "kelp"])
+            # ScriptableObject assets dump as raw .dat: MonoBehaviour
+            # header, m_Name, then name/Vector3 location pairs.
+            def aligned(text):
+                raw = text.encode()
+                return struct.pack("<i", len(raw)) + raw + b"\0" * (-len(raw) % 4)
+
+            raw = b"\0" * 28 + aligned("GotoCommandData")
+            raw += struct.pack("<i", 2)
+            for value in ("genroom", "aurora"):
+                raw += aligned(value) + struct.pack("<3f", 1.0, 2.0, 3.0)
+            (root / "GotoCommandData @2.dat").write_bytes(raw)
+            # An unrelated .dat in the same export never matches.
+            (root / "Other @3.dat").write_bytes(b"\0" * 64)
+            self.assertEqual(
+                teleport_tables([root]),
+                {
+                    "BiomeCommandData": ["safe", "kelp"],
+                    "GotoCommandData": ["genroom", "aurora"],
+                },
+            )
+
+    def test_locations_handler_without_table_fails_loudly(self):
+        # Publishing biome/goto with no accepted values is the
+        # silent failure this guards; the import must fail instead.
+        evidence = {
+            "handlers": [
+                {
+                    "command": "biome",
+                    "type": "BiomeConsoleCommand",
+                    "method": "OnConsoleCommand_biome",
+                    "via": "handler",
+                    "parameters": [
+                        {"name": "n", "type": "NotificationCenter.Notification"}
+                    ],
+                    "source": (
+                        "OnConsoleCommand_biome(NotificationCenter.Notification n) { "
+                        "string keyString = (string)n.data[0]; "
+                        "var place = data.locations.FirstOrDefault("
+                        "(TeleportPosition p) => string.Equals(p.name, keyString)); }"
+                    ),
+                }
+            ],
+            "registrations": [
+                {"command": "biome", "type": "Example", "method": "Awake"}
+            ],
+            "failures": [],
+        }
+        with self.assertRaisesRegex(ValueError, "locations table"):
+            self.run_extract(evidence)
+        with self.assertRaisesRegex(ValueError, "locations table"):
+            self.run_extract(
+                evidence, teleport={"GotoCommandData": ["genroom"], "OtherCommandData": ["x"]}
+            )
 
     def test_no_commands_fails_loudly(self):
         with self.assertRaises(ValueError):

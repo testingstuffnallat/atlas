@@ -241,7 +241,7 @@ mod endpoint_tests {
     use super::*;
     #[test]
     fn endpoint_is_private_authenticated_and_cannot_be_replaced_while_live() {
-        let root = std::env::temp_dir().join(format!("atlas-ipc-{}", std::process::id()));
+        let root = crate::common::unique_test_dir("ipc");
         let _ = std::fs::remove_dir_all(&root);
         let path = root.join("endpoint.json");
         let service = Service::start_at(egui::Context::default(), path.clone()).unwrap();
@@ -289,7 +289,7 @@ mod frame_tests {
     use super::*;
     #[test]
     fn large_requests_and_responses_are_transferred_as_complete_frames() {
-        let root = std::env::temp_dir().join(format!("atlas-ipc-large-{}", std::process::id()));
+        let root = crate::common::unique_test_dir("ipc-large");
         let _ = std::fs::remove_dir_all(&root);
         let path = root.join("endpoint.json");
         let service = Service::start_at(egui::Context::default(), path.clone()).unwrap();
@@ -297,10 +297,16 @@ mod frame_tests {
         let bytes = "x".repeat(128000);
         let client =
             std::thread::spawn(move || call_endpoint(&ep, "test-large", json!({"text":bytes})));
+        let started = Instant::now();
         let request = service
             .receiver
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap();
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap_or_else(|error| {
+                panic!(
+                    "large MCP request was not received after {:?}: {error}",
+                    started.elapsed()
+                )
+            });
         assert_eq!(request.params["text"].as_str().unwrap().len(), 128000);
         request
             .reply

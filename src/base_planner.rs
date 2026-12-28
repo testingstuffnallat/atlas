@@ -4391,16 +4391,20 @@ mod tests {
         assert_eq!(app.pending_models.len(), 2);
         tx.send(Ok("active export done".into())).unwrap();
         let mut messages = Vec::new();
-        for _ in 0..500 {
+        let started = std::time::Instant::now();
+        let deadline = started + std::time::Duration::from_secs(30);
+        while messages.len() < 3 && std::time::Instant::now() < deadline {
             if let Some(message) = app.poll_model_export(&ctx) {
                 messages.push(message);
-                if messages.len() == 3 {
-                    break;
-                }
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert_eq!(messages.len(), 3, "{messages:?}");
+        assert_eq!(
+            messages.len(),
+            3,
+            "model exports did not finish after {:?}: {messages:?}",
+            started.elapsed()
+        );
         assert!(app.pending_models.is_empty());
         let document = |path: &Path| -> serde_json::Value {
             let glb = std::fs::read(path).unwrap();

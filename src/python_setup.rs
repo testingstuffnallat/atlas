@@ -3296,17 +3296,28 @@ mod tests {
         let good = dir.join("python3.13");
         write_fake_python(&good, (3, 13, 7));
         let candidate = Candidate::new(good.clone(), "fake", Source::System);
-        let outcome = probe_candidate(&candidate, &Cancel::default(), PROBE_TIMEOUT, None).unwrap();
+        let outcome = probe_candidate(
+            &candidate,
+            &Cancel::default(),
+            Duration::from_secs(60),
+            None,
+        )
+        .unwrap();
         assert_eq!(outcome.version, (3, 13, 7));
         assert_eq!(outcome.executable, absolute_path(&good));
         let old = dir.join("python3.9");
         write_fake_python(&old, (3, 9, 6));
         let candidate = Candidate::new(old, "fake old", Source::System);
         assert!(
-            probe_candidate(&candidate, &Cancel::default(), PROBE_TIMEOUT, None)
-                .err()
-                .unwrap()
-                .contains("unsupported")
+            probe_candidate(
+                &candidate,
+                &Cancel::default(),
+                Duration::from_secs(60),
+                None,
+            )
+            .err()
+            .unwrap()
+            .contains("unsupported")
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

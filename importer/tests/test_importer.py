@@ -1,6 +1,6 @@
 """Asset-free tests: fake layouts and cancellation never need copied game data."""
 
-import argparse, hashlib, importlib.util, json, struct, subprocess, sys, tempfile, threading, unittest
+import argparse, hashlib, importlib.util, json, os, struct, subprocess, sys, tempfile, threading, unittest
 from pathlib import Path
 
 MODULE = Path(__file__).resolve().parents[1] / "import_game.py"
@@ -462,8 +462,9 @@ class AssetExportConfinementTests(unittest.TestCase):
             imp.build = main
             isolated = root / "build-branch"
             (isolated / "work").mkdir(parents=True)
-            (isolated / "work/encyclopedia-textures").symlink_to(
-                main / "work/encyclopedia-textures", target_is_directory=True
+            module.fs_ops.link_dir(
+                main / "work/encyclopedia-textures",
+                isolated / "work/encyclopedia-textures",
             )
 
             class FakeCache:
@@ -734,7 +735,9 @@ class NativeHelperTests(unittest.TestCase):
 
     def test_configured_helper_is_returned(self):
         with tempfile.TemporaryDirectory() as temp:
-            helper = Path(temp) / "build_view_mesh"
+            helper = Path(temp) / (
+                "build_view_mesh.exe" if os.name == "nt" else "build_view_mesh"
+            )
             helper.write_bytes(b"helper")
             importer = self.importer(Path(temp))
             self.assertEqual(

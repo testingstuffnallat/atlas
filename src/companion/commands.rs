@@ -66,6 +66,230 @@ fn command_description(name: &str) -> Option<&'static str> {
         .map(|(_, value)| value.as_str())
 }
 
+/// Command groups in display order. Known commands are grouped by
+/// what they do; anything imported that is not listed here (extra
+/// or undocumented commands from a modified install) falls into
+/// Other rather than being hidden.
+const COMMAND_GROUPS: [&str; 10] = [
+    "Travel", "Items", "Player", "Building", "Story", "Vehicles", "World", "Camera", "Debug",
+    "Other",
+];
+
+fn command_group(name: &str) -> &'static str {
+    let name = name.to_ascii_lowercase();
+    match name.as_str() {
+        // Teleporting and scene loading.
+        "batch" | "biome" | "chunk" | "goto" | "gotofast" | "gotospam" | "gotostop"
+        | "hatchingtime" | "randomstart" | "sandbox" | "scene" | "spawnnearby" | "sub" | "warp"
+        | "warpforward" | "warpme" => "Travel",
+        // Giving, spawning and managing items.
+        "charge" | "clearinventory" | "create" | "cyclopsupgrades" | "eggs" | "equipment"
+        | "exosuitarms" | "exosuitupgrades" | "fishes" | "item" | "logpendingitems" | "madloot"
+        | "niceloot" | "pendingitem" | "precursorkeys" | "randomloot" | "randomsupplyloot"
+        | "resourcesfor" | "resizestorage" | "rotfood" | "seaglide" | "seamothupgrades"
+        | "sizeref" | "spawn" | "spawnloot" | "tools" | "vehicleupgrades" => "Items",
+        // Player state, movement and game mode.
+        "creative" | "damage" | "fastswim" | "firstuse" | "fly" | "freecam" | "freedom"
+        | "ghost" | "hardcore" | "infect" | "infectionreveal" | "instagib" | "interpolate"
+        | "invisible" | "kill" | "nitrogen" | "nodamage" | "nosurvival" | "oxygen"
+        | "playerinfection" | "radiation" | "resetmotormode" | "seal" | "shark" | "shotgun"
+        | "sonic" | "survival" | "swimx" | "takedamage" => "Player",
+        // Bases, building, crafting and blueprints.
+        "addlocked"
+        | "autobuildbase"
+        | "baseflood"
+        | "bobthebuilder"
+        | "damagebase"
+        | "decontaminate"
+        | "fastbuild"
+        | "fastgrow"
+        | "fasthatch"
+        | "fastscan"
+        | "filterfast"
+        | "filtersalt"
+        | "filterwater"
+        | "fixleaks"
+        | "flood"
+        | "lock"
+        | "magic"
+        | "noblueprints"
+        | "nocost"
+        | "noenergy"
+        | "nopressure"
+        | "rebuildbase"
+        | "unlock"
+        | "unlockall"
+        | "unlockallbuildables"
+        | "unlockdoors"
+        | "unlockforced" => "Building",
+        // Story goals, PDA, radio and scripted events.
+        "countdownship"
+        | "cureplayergoaltrigger"
+        | "ency"
+        | "explodeforce"
+        | "explodeship"
+        | "forcerocketready"
+        | "goal"
+        | "hellofish"
+        | "newsfeed"
+        | "newsfeedreset"
+        | "notificationadd"
+        | "notificationlist"
+        | "notificationremove"
+        | "ongoal"
+        | "pdaintro"
+        | "pdalog"
+        | "playsunbeamfx"
+        | "precursorgunaim"
+        | "pulseradio"
+        | "resetachievements"
+        | "restoreship"
+        | "schedule"
+        | "startsunbeamstoryevent"
+        | "subtitles"
+        | "sunbeamcountdownstart" => "Story",
+        // Vehicles and submarines.
+        "attacksub" | "autopilot" | "autopilotstop" | "crush" | "damagesub" | "destroycyclops"
+        | "restorecyclops" | "vfx" => "Vehicles",
+        // Time, creatures, terrain and the wider world.
+        "cure"
+        | "day"
+        | "daynight"
+        | "daynightspeed"
+        | "debugcreatures"
+        | "dbc"
+        | "debugstartmap"
+        | "dig"
+        | "entreset"
+        | "entityslot"
+        | "erupt"
+        | "gamereset"
+        | "killent"
+        | "lavashell"
+        | "lldetach"
+        | "lootgrid"
+        | "lootprobability"
+        | "night"
+        | "printbiome"
+        | "savestartmap"
+        | "schoolfishai"
+        | "schoolfishrepulsedbyplayer"
+        | "schoolfishrepulsor"
+        | "seeall"
+        | "setwpcage"
+        | "showresources"
+        | "speed" => "World",
+        // Camera and rendering.
+        "cambob"
+        | "camerabobbing"
+        | "camshake"
+        | "dblit"
+        | "debugrendermode"
+        | "debugrt"
+        | "debugspriteasset"
+        | "farplane"
+        | "fog"
+        | "fov"
+        | "limitshadows"
+        | "nearplane"
+        | "nobloom"
+        | "noshadows"
+        | "overdraw"
+        | "shaderkw"
+        | "togglewaterfrustumcull"
+        | "togglewatershadowcast"
+        | "togglewatershadowrecieve"
+        | "viewmodels" => "Camera",
+        // Debug overlays, profiling, logging and engine toggles.
+        "abflip"
+        | "animculloff"
+        | "animstat"
+        | "bubbles"
+        | "buoyoff"
+        | "buoyon"
+        | "clearhistory"
+        | "collect"
+        | "commands"
+        | "dbbf"
+        | "dbregion"
+        | "dbslots"
+        | "dcstats"
+        | "debuginput"
+        | "debuginputhandlerstack"
+        | "debugmusic"
+        | "debugquickslots"
+        | "debugsound"
+        | "developermode"
+        | "disablepoolpurge"
+        | "drones"
+        | "dummy"
+        | "dumpgameobjectpool"
+        | "ecoevent"
+        | "ecostats"
+        | "enablepoolpurge"
+        | "endsession"
+        | "entstats"
+        | "evdb"
+        | "evprof"
+        | "fps"
+        | "gcc"
+        | "input2json"
+        | "inputoverrides2json"
+        | "language"
+        | "listambience"
+        | "listmusic"
+        | "nohints"
+        | "nobubbles"
+        | "octrees"
+        | "osgui"
+        | "pcannon"
+        | "perf"
+        | "photoprofile"
+        | "phototour"
+        | "rbdist"
+        | "rebuild"
+        | "recordtour"
+        | "region"
+        | "resstats"
+        | "rib"
+        | "rigids"
+        | "spark"
+        | "spawnperf"
+        | "stopphototour"
+        | "stoprecording"
+        | "stopwatch"
+        | "target"
+        | "targetframerate"
+        | "techtype"
+        | "testexception"
+        | "togglefixedtimestep"
+        | "tooltipdebug"
+        | "trace"
+        | "translationkey"
+        | "tsgui"
+        | "tsram"
+        | "vranim"
+        | "vsync" => "Debug",
+        _ => "Other",
+    }
+}
+
+/// Matching rows split into display groups, in group order, each
+/// command appearing exactly once. Empty groups are omitted.
+fn grouped_command_rows(commands: &[Command], rows: &[usize]) -> Vec<(&'static str, Vec<usize>)> {
+    COMMAND_GROUPS
+        .iter()
+        .filter_map(|group| {
+            let members: Vec<usize> = rows
+                .iter()
+                .copied()
+                .filter(|index| command_group(&commands[*index].name) == *group)
+                .collect();
+            (!members.is_empty()).then_some((*group, members))
+        })
+        .collect()
+}
+
 fn range_label(range: (Option<f64>, Option<f64>)) -> String {
     fn number(value: f64) -> String {
         if value.fract() == 0.0 {
@@ -287,18 +511,33 @@ impl Dashboard {
             match side {
                 crate::ui_polish::SplitSide::Left => {
                     crate::ui_polish::bounded_list_scroll(ui, "commands-list", None, |ui| {
-                        for index in &rows {
-                            let command = &self.commands[*index];
-                            if crate::ui_polish::selectable_row(
+                        for (group, members) in grouped_command_rows(&self.commands, &rows) {
+                            let mut header = crate::ui_polish::collapsing_header(
                                 ui,
-                                self.selected == command.name,
-                                command.name.clone(),
-                                &command.usage,
+                                &format!("{group} ({})", members.len()),
                             )
-                            .clicked()
-                            {
-                                self.selected = command.name.clone();
+                            .id_salt(("commands-group", group))
+                            .default_open(true);
+                            if !query.is_empty() {
+                                // Search matches stay visible even
+                                // in a group the user collapsed.
+                                header = header.open(Some(true));
                             }
+                            header.show(ui, |ui| {
+                                for index in &members {
+                                    let command = &self.commands[*index];
+                                    if crate::ui_polish::selectable_row(
+                                        ui,
+                                        self.selected == command.name,
+                                        command.name.clone(),
+                                        &command.usage,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.selected = command.name.clone();
+                                    }
+                                }
+                            });
                         }
                     });
                 }
@@ -540,5 +779,43 @@ mod tests {
         assert!(source.contains("if show_only_unused_enabled"));
         let app = include_str!("../app.rs");
         assert!(!app.contains("\"Unregistered Commands\""));
+    }
+
+    #[test]
+    fn commands_grouped_with_unknown_in_other() {
+        // Every described command has a real group; extra or
+        // undocumented imported commands fall into Other.
+        let descriptions: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(include_str!("../../docs/command-descriptions.json")).unwrap();
+        for name in descriptions.keys() {
+            assert_ne!(command_group(name), "Other", "{name} ungrouped");
+        }
+        assert_eq!(command_group("biome"), "Travel");
+        assert_eq!(command_group("goto"), "Travel");
+        assert_eq!(command_group("item"), "Items");
+        assert_eq!(command_group("some-mod-command"), "Other");
+        // Grouped rows keep group order and list each matching
+        // command exactly once.
+        let commands: Vec<Command> = ["item", "biome", "some-mod-command", "goto"]
+            .iter()
+            .map(|name| Command {
+                name: name.to_string(),
+                ..Command::default()
+            })
+            .collect();
+        let grouped = grouped_command_rows(&commands, &[0, 1, 2, 3]);
+        assert_eq!(
+            grouped
+                .iter()
+                .map(|(group, members)| (*group, members.len()))
+                .collect::<Vec<_>>(),
+            [("Travel", 2), ("Items", 1), ("Other", 1)]
+        );
+        let mut listed: Vec<usize> = grouped
+            .iter()
+            .flat_map(|(_, members)| members.iter().copied())
+            .collect();
+        listed.sort_unstable();
+        assert_eq!(listed, [0, 1, 2, 3]);
     }
 }

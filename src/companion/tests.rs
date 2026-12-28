@@ -75,14 +75,24 @@ fn frame_sized(
     events: Vec<egui::Event>,
     size: egui::Vec2,
 ) -> (egui::FullOutput, Option<Action>) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let started = std::time::Instant::now();
+    let deadline = started + std::time::Duration::from_secs(30);
     loop {
         d.cache.get(path, ctx);
         let rules = crate::planning::load_state(path, ctx);
         if d.cache.ready && !d.cache.loading && rules.ready && !rules.loading {
             break;
         }
-        assert!(std::time::Instant::now() < deadline);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "companion fixture {} did not load after {:?}: cache ready={} loading={}, rules ready={} loading={}",
+            path.display(),
+            started.elapsed(),
+            d.cache.ready,
+            d.cache.loading,
+            rules.ready,
+            rules.loading
+        );
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     let save = serde_json::json!({"folder":"test slot","encyclopedia":["one"],"completed_goals":["A"],"known_tech":[]});

@@ -260,7 +260,7 @@ class LinkTests(unittest.TestCase):
             (target / "keep.bin").write_bytes(b"keep")
             isolated = root / "build-addon"
             (isolated / "work").mkdir(parents=True)
-            os.symlink(target, isolated / "work/cache", target_is_directory=True)
+            sections.link_dir(target, isolated / "work/cache")
             (isolated / "work/local.bin").write_bytes(b"local")
             sections.remove_tree(isolated)
             self.assertFalse(isolated.exists())
