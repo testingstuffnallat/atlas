@@ -673,7 +673,7 @@ for line in sys.stdin:
             [(g["id"], g["resolution"]) for g in grids],
             [("full-4m", 1024), ("full-1m", 4096)],
         )
-        self.assertEqual(str(grids[0]["path"]), "C:/data/grids-4m")
+        self.assertEqual(grids[0]["path"], Path("C:/data/grids-4m"))
         self.assertEqual(
             [(m["id"], m["detail"]) for m in meshes],
             [("full-1m", 1.0), ("full-quarter", 0.25)],
@@ -689,7 +689,8 @@ for line in sys.stdin:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             args = self.options(root)
-            seen = root / "seen.txt"
+            seen = root / "seen"
+            seen.mkdir()
             consumer = root / "recording-consumer"
             consumer.write_text(
                 "import json,pathlib,sys\n"
@@ -699,8 +700,9 @@ for line in sys.stdin:
                 "out=pathlib.Path(sys.argv[3] if view else sys.argv[4])\n"
                 "for line in sys.stdin:\n"
                 " file=line.rstrip('\\n')\n"
-                " with open(sys.argv[1],'a') as log:\n"
-                "  log.write(f'{out} {pathlib.Path(file).name}\\n')\n"
+                " log=pathlib.Path(sys.argv[1])/(out.name+'-'+str(__import__('os').getpid())+'.txt')\n"
+                " with open(log,'a') as handle:\n"
+                "  handle.write(f'{out} {pathlib.Path(file).name}\\n')\n"
                 " print(json.dumps({'consumed':file}),flush=True)\n"
                 "out.mkdir(parents=True,exist_ok=True)\n"
                 "(out/'index.json').write_text('{\"tiles\":[]}')\n"
@@ -748,7 +750,11 @@ for line in sys.stdin:
                 [m["id"] for m in report["mesh_outputs"]],
                 ["full-4m", "full-1m"],
             )
-            lines = seen.read_text().splitlines()
+            lines = [
+                line
+                for log in sorted(seen.glob("*.txt"))
+                for line in log.read_text().splitlines()
+            ]
             # 2 batches x (2 grids x depth+cave + 2 view builders).
             self.assertEqual(len(lines), 12)
             for target in ("grids-4m", "grids-1m", "mesh-4m", "mesh-1m"):
