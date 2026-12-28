@@ -306,18 +306,16 @@ fn range_label(range: (Option<f64>, Option<f64>)) -> String {
     }
 }
 
-/// Values matching a value-list search, capped for rendering.
-/// Returns the shown values and the total matching count, so a
-/// large domain (TechType, BiomeType) never paints hundreds of
-/// rows or overflows horizontally.
-fn filtered_values<'a>(values: &'a [String], query: &str, cap: usize) -> (Vec<&'a String>, usize) {
+/// Every value matching a value-list search. Values lists are
+/// never capped: the detail panel scrolls, and hiding accepted
+/// values behind a "+N more" row makes them undiscoverable
+/// without guessing a search term.
+fn filtered_values<'a>(values: &'a [String], query: &str) -> Vec<&'a String> {
     let query = query.trim().to_lowercase();
-    let matching: Vec<&String> = values
+    values
         .iter()
         .filter(|value| query.is_empty() || value.to_lowercase().contains(&query))
-        .collect();
-    let total = matching.len();
-    (matching.into_iter().take(cap).collect(), total)
+        .collect()
 }
 
 /// Whether a command passes the Commands tool's unregistered
@@ -648,8 +646,7 @@ impl Dashboard {
                                                     "Search values…",
                                                 );
                                             }
-                                            let (shown, total) =
-                                                filtered_values(&parameter.values, search, 200);
+                                            let shown = filtered_values(&parameter.values, search);
                                             for value in &shown {
                                                 if ui
                                                     .selectable_label(false, value.as_str())
@@ -659,10 +656,7 @@ impl Dashboard {
                                                     ui.ctx().copy_text((*value).clone());
                                                 }
                                             }
-                                            if total > shown.len() {
-                                                ui.weak(format!("+{} more", total - shown.len()));
-                                            }
-                                            if total == 0 {
+                                            if shown.is_empty() {
                                                 ui.weak("No matching values.");
                                             }
                                         });
@@ -709,21 +703,25 @@ mod tests {
     }
 
     #[test]
-    fn command_values_filter_and_cap_without_overflow() {
+    fn command_values_filter_without_any_cap() {
         let values: Vec<String> = (0..793).map(|i| format!("TechType{i}")).collect();
-        let (shown, total) = filtered_values(&values, "", 200);
-        assert_eq!(shown.len(), 200);
-        assert_eq!(total, 793);
-        let (shown, total) = filtered_values(&values, "techtype79", 200);
-        assert_eq!(total, 4);
+        let shown = filtered_values(&values, "");
+        assert_eq!(shown.len(), 793);
+        assert_eq!(
+            shown.last().map(|value| value.as_str()),
+            Some("TechType792")
+        );
+        let shown = filtered_values(&values, "techtype79");
         assert_eq!(shown.len(), 4);
-        let (_, total) = filtered_values(&values, "missing", 200);
-        assert_eq!(total, 0);
+        assert!(filtered_values(&values, "missing").is_empty());
         // Guardrail: allowed values render as a collapsible
-        // vertical list, never as horizontal badges.
+        // vertical list, never as horizontal badges, and no
+        // rendering cap hides values behind a "+N more" row.
         let source = include_str!("commands.rs");
         assert!(source.contains("Values ({})"));
         assert!(!source.contains(concat!("badge(ui, ", "value")));
+        assert!(!source.contains(concat!("+{} ", "more")));
+        assert!(!source.contains(concat!("take(", "cap)")));
     }
 
     #[test]
