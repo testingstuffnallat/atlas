@@ -66,6 +66,14 @@ def validate(registry: dict) -> None:
         for name in script.get("fingerprint_files", []):
             if not isinstance(name, str) or name.startswith("/") or ".." in Path(name).parts:
                 raise ValueError(f"Script {script['id']} has invalid fingerprint file")
+        phases = script.get("progress_phases", {})
+        if not isinstance(phases, dict) or any(
+            not isinstance(name, str)
+            or not isinstance(share, (int, float))
+            or not 0 < share < 1
+            for name, share in phases.items()
+        ) or sum(phases.values()) >= 1:
+            raise ValueError(f"Script {script['id']} has invalid progress phases")
     for intermediate in intermediates:
         if intermediate["script"] not in script_ids:
             raise ValueError(f"Intermediate {intermediate['id']} has no script")
@@ -280,6 +288,9 @@ class Registry:
                 "depends_on": dependencies,
                 "resource": self.scripts[row["script"]]["resource"],
                 "estimate": self.scripts[row["script"]].get("estimate"),
+                "progress_phases": self.scripts[row["script"]].get(
+                    "progress_phases", {}
+                ),
                 "fingerprint_files": self.scripts[row["script"]].get(
                     "fingerprint_files", []
                 ),
@@ -301,6 +312,9 @@ class Registry:
                 "depends_on": dependencies,
                 "resource": self.scripts[section["script"]]["resource"],
                 "estimate": section.get("estimate"),
+                "progress_phases": self.scripts[section["script"]].get(
+                    "progress_phases", {}
+                ),
                 "fingerprint_files": self.scripts[section["script"]].get(
                     "fingerprint_files", []
                 ),
@@ -327,6 +341,9 @@ class Registry:
                     "depends_on": [add_intermediate("world-decode")],
                     "resource": "terrain",
                     "estimate": self._terrain_stream_estimate(source),
+                    "progress_phases": self.scripts[
+                        "prepare_terrain_stream"
+                    ].get("progress_phases", {}),
                 }
             if entry not in nodes[node_id]["artifacts"]:
                 nodes[node_id]["artifacts"].append(entry)
@@ -360,6 +377,9 @@ class Registry:
                         entry["id"],
                         self.scripts["build_small_caves"].get("estimate"),
                     ),
+                    "progress_phases": self.scripts["build_small_caves"].get(
+                        "progress_phases", {}
+                    ),
                 }
                 dependencies.append(cave_id)
             if entry["kind"] == "mapping":
@@ -385,6 +405,9 @@ class Registry:
                     entry["id"],
                     self.scripts[script].get("estimate"),
                     mesh_depth_resolution,
+                ),
+                "progress_phases": self.scripts[script].get(
+                    "progress_phases", {}
                 ),
                 "fingerprint_files": self.scripts[script].get(
                     "fingerprint_files", []

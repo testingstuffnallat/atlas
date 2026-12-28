@@ -223,7 +223,7 @@ fn settings_menus_group_checkboxes_before_buttons_and_selectors() {
     for (section, checkboxes, later) in [
         (
             "\"settings-appearance\"",
-            &["\"Wrap List Entry Text\"", "\"Show Temperature in Map\""][..],
+            &["\"Wrap List Entry Text\"", "\"Hide Game Switcher\""][..],
             &[
                 "\"Map Marker Size\"",
                 "\"List Entry Size\"",
@@ -724,6 +724,102 @@ fn unfinished_features_default_off_and_preferences_roundtrip() {
             && loaded.biome_mesh
             && loaded.mcp
     );
+}
+
+#[test]
+fn temperature_map_controls_are_gated_by_unfinished_show_temperature() {
+    // The identical checkbox now lives in Settings → Unfinished,
+    // after Enable Biome Mesh and before AI Control (MCP), rather
+    // than Appearance. Its existing per-game `show_temperature`
+    // preference key and false default are unchanged, so an enabled
+    // game stays enabled across the move.
+    let app = include_str!("app.rs");
+    assert_eq!(app.matches("\"Show Temperature in Map\"").count(), 1);
+    let settings = app
+        .split("pub(crate) fn settings(&mut self")
+        .nth(1)
+        .unwrap()
+        .split("fn go_to_screen")
+        .next()
+        .unwrap();
+    let appearance = settings
+        .split("\"settings-appearance\"")
+        .nth(1)
+        .unwrap()
+        .split("\"settings-storage\"")
+        .next()
+        .unwrap();
+    assert!(!appearance.contains("Show Temperature in Map"));
+    let unfinished = settings
+        .split("\"settings-unfinished\"")
+        .nth(1)
+        .unwrap()
+        .split("\"settings-mcp\"")
+        .next()
+        .unwrap();
+    let biome_mesh = unfinished.find("\"Enable Biome Mesh\"").unwrap();
+    let temperature = unfinished.find("\"Show Temperature in Map\"").unwrap();
+    let mcp = unfinished.find("\"AI Control (MCP)\"").unwrap();
+    assert!(
+        biome_mesh < temperature && temperature < mcp,
+        "Show Temperature in Map sits between Biome Mesh and MCP"
+    );
+    assert!(app.contains(
+        "show_temperature: preferences[\"show_temperature\"].as_bool().unwrap_or(false)"
+    ));
+    assert!(app.contains("\"show_temperature\":self.show_temperature"));
+    // Turning the gate off still forces the overlay off, both from
+    // the checkbox and in the per-frame sync.
+    assert!(unfinished.contains("atlas.planning.disable_temperature();"));
+    assert!(app.contains("atlas.show_temperature = self.show_temperature;"));
+    // The overlay remains a second, separate opt-in inside the
+    // gated Temperature section.
+    let interaction = include_str!("map_screen/interaction.rs");
+    let gate = interaction.find("if self.show_temperature {").unwrap();
+    let controls = interaction[gate..]
+        .find("temperature_controls(ui,&self.meta)")
+        .unwrap()
+        + gate;
+    assert!(gate < controls, "Temperature controls sit inside the gate");
+    let planning = include_str!("planning.rs");
+    assert!(planning.contains("ui.checkbox(&mut self.temperature,\"Temperature Overlay\")"));
+    assert!(planning.contains("pub fn disable_temperature(&mut self)"));
+    // Temperature stays excluded from the web map.
+    let web = include_str!("../web-map/index.html");
+    assert!(!web.contains("Temperature Overlay"));
+    assert!(!web.contains("Show Temperature in Map"));
+    let script = include_str!("../web-map/app.js");
+    assert!(!script.contains("showTemperature"));
+    assert!(!script.contains("show_temperature"));
+    // Temperature Rules itself remains an ordinary, default Tools
+    // import; only the map section moved behind Unfinished.
+    let registry: serde_json::Value =
+        serde_json::from_str(include_str!("../importer/registry.json")).unwrap();
+    let section = registry["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|section| section["key"] == "temperature-rules")
+        .unwrap();
+    assert_eq!(section["group"], "Tools");
+    assert_eq!(section["unfinished"], false);
+    assert_eq!(section["default"], true);
+    let tools = registry["checkboxes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|checkbox| checkbox["id"] == "tools")
+        .unwrap();
+    assert!(
+        tools["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|key| key == "temperature-rules")
+    );
+    let readme = include_str!("../README.md");
+    let unfinished_features = readme.split("### Unfinished features").nth(1).unwrap();
+    assert!(unfinished_features.contains("**Show Temperature in Map**"));
 }
 
 #[test]

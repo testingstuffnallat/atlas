@@ -975,28 +975,185 @@ class OrchestratorTests(unittest.TestCase):
             done.update(ready)
             pending.difference_update(ready)
 
-    def test_progress_is_weighted_by_estimate(self):
+    def test_progress_forecast_uses_remaining_dag_not_parallel_work(self):
+        clock = [100.0]
         nodes = [
-            {"id": "a", "label": "A", "estimate": {"seconds": 30}},
-            {"id": "b", "label": "B", "estimate": {"seconds": 10}},
+            {"id": f"short-{index}", "label": f"Short {index}",
+             "depends_on": [], "resource": "cpu",
+             "estimate": {"seconds": 10}}
+            for index in range(20)
+        ] + [
+            {"id": "terrain", "label": "Terrain stream", "depends_on": [],
+             "resource": "terrain", "estimate": {"seconds": 319},
+             "progress_phases": {"full-terrain": 0.95}},
+            {"id": "mesh", "label": "Mesh", "depends_on": ["terrain"],
+             "resource": "terrain", "estimate": {"seconds": 22}},
+            {"id": "mapping", "label": "Mapping", "depends_on": ["mesh"],
+             "resource": "cpu", "estimate": {"seconds": 34}},
+        ]
+        events = []
+        with patch.object(orchestrator, "emit",
+                          lambda event, **values: events.append(values)):
+            progress = orchestrator.Progress(
+                nodes, elapsed_offset=43, now=lambda: clock[0]
+            )
+            for node in nodes[:20]:
+                progress.update(node["id"], "done")
+            progress.update("terrain", "running", reset=True)
+            progress.report("terrain", 293 / 5416, "293 / 5,416", "full-terrain")
+        self.assertLessEqual(events[-1]["script_progress"], 0.2)
+        self.assertGreaterEqual(events[-1]["remaining_seconds"], 300)
+        self.assertEqual(events[-1]["current_step"], "Terrain stream")
+        self.assertAlmostEqual(events[-1]["elapsed_seconds"], 43)
+
+    def test_progress_simulation_respects_dependencies_and_resource_caps(self):
+        nodes = [
+            {"id": f"cpu-{index}", "label": f"CPU {index}",
+             "depends_on": [], "resource": "cpu",
+             "estimate": {"seconds": 10}}
+            for index in range(5)
+        ] + [
+            {"id": "tail", "label": "Tail", "depends_on": ["cpu-0"],
+             "resource": "io", "estimate": {"seconds": 7}},
+        ]
+        events = []
+        with patch.object(orchestrator, "emit",
+                          lambda event, **values: events.append(values)):
+            progress = orchestrator.Progress(nodes, now=lambda: 0.0)
+            progress.emit_progress()
+        # Four CPU nodes run at once; the fifth waits. Tail can run
+        # beside that fifth node, so makespan is 20s, not 57s summed.
+        self.assertAlmostEqual(events[-1]["remaining_seconds"], 20)
+
+    def test_queued_node_is_not_current_and_latest_finish_wins(self):
+        nodes = [
+            {"id": "prefab", "label": "Prefab dumps", "depends_on": [],
+             "resource": "assetstudio", "estimate": {"seconds": 15}},
+            {"id": "terrain", "label": "Terrain stream", "depends_on": [],
+             "resource": "terrain", "estimate": {"seconds": 319}},
+            {"id": "waiting", "label": "Waiting", "depends_on": [],
+             "resource": "terrain", "estimate": {"seconds": 500}},
+        ]
+        events = []
+        with patch.object(orchestrator, "emit",
+                          lambda event, **values: events.append(values)):
+            progress = orchestrator.Progress(nodes, now=lambda: 0.0)
+            progress.update("waiting", "queued")
+            progress.update("prefab", "running", reset=True)
+            progress.update("terrain", "running", reset=True)
+        self.assertEqual(events[-1]["current_step"], "Terrain stream + 1 more")
+        steps = {step["id"]: step for step in events[-1]["steps"]}
+        self.assertEqual(steps["waiting"]["state"], "queued")
+        self.assertEqual(steps["terrain"]["state"], "active")
+
+    def test_forecast_overall_is_monotonic_when_node_overruns(self):
+        clock = [0.0]
+        nodes = [
+            {"id": "a", "label": "A", "depends_on": [], "resource": "cpu",
+             "estimate": {"seconds": 10}},
+        ]
+        events = []
+        with patch.object(orchestrator, "emit",
+                          lambda event, **values: events.append(values)):
+            progress = orchestrator.Progress(nodes, now=lambda: clock[0])
+            progress.update("a", "running", reset=True)
+            clock[0] = 9.0
+            progress.emit_progress()
+            first = events[-1]["script_progress"]
+            clock[0] = 100.0
+            progress.emit_progress()
+        self.assertGreaterEqual(events[-1]["script_progress"], first)
+        self.assertGreater(events[-1]["remaining_seconds"], 0)
+
+    def test_generic_count_is_detail_only_and_phase_is_scoped(self):
+        nodes = [
+            {
+                "id": "a",
+                "label": "A",
+                "depends_on": [],
+                "resource": "cpu",
+                "estimate": {"seconds": 100},
+                "progress_phases": {"small": 0.05, "large": 0.9},
+            }
         ]
         events = []
         with patch.object(orchestrator, "emit",
                           lambda event, **values: events.append(values)):
             progress = orchestrator.Progress(nodes)
             progress.update("a", "running", reset=True)
-            # No real count yet: indeterminate, no invented 5%.
+            progress.report("a", 1.0, "1 / 1")
             self.assertIsNone(events[-1]["steps"][0]["fraction"])
-            self.assertAlmostEqual(events[-1]["script_progress"], 0.0)
-            progress.report("a", 0.5, "1 / 2")
-            progress.update("a", "done")
-        self.assertAlmostEqual(events[-2]["script_progress"], 0.375)
-        self.assertEqual(events[-2]["steps"][0]["detail"], "1 / 2")
-        self.assertAlmostEqual(events[-1]["script_progress"], 0.75)
-        steps = {step["id"]: step for step in events[-1]["steps"]}
-        self.assertEqual(steps["a"]["state"], "done")
-        self.assertEqual(steps["b"]["state"], "pending")
-        self.assertIsNone(steps["b"]["fraction"])
+            self.assertEqual(events[-1]["steps"][0]["detail"], "1 / 1")
+            progress.report("a", 1.0, "1 / 1", "small")
+            self.assertAlmostEqual(events[-1]["steps"][0]["fraction"], 0.05)
+            progress.report("a", 0.5, "5 / 10", "large")
+            self.assertAlmostEqual(events[-1]["steps"][0]["fraction"], 0.5)
+            # A later lower count in the same phase cannot rewind it.
+            progress.report("a", 0.25, "later", "large")
+            self.assertAlmostEqual(events[-1]["steps"][0]["fraction"], 0.5)
+
+    def test_cold_standard_replay_at_terrain_293_of_5416(self):
+        expanded = self.registry.expand_selection(
+            {
+                "basic_preset": "standard",
+                "basic_cards": {
+                    "crafting": True,
+                    "base-planning": True,
+                    "tools": True,
+                    "encyclopedia": True,
+                    "events": True,
+                },
+            },
+            "subnautica",
+        )
+        nodes = self.registry.script_plan(expanded)
+        orchestrator._add_optional_context_dependencies(
+            nodes, set(expanded["sections"])
+        )
+        clock = [61.0]
+        events = []
+        with patch.object(orchestrator, "emit",
+                          lambda event, **values: events.append(values)):
+            progress = orchestrator.Progress(
+                nodes, elapsed_offset=61, now=lambda: clock[0]
+            )
+            # Cold-log milestones by 1:01, including 13s bootstrap.
+            done = {
+                "intermediate:schema-evidence",
+                "intermediate:asset-exports",
+                "intermediate:main-scene-dump",
+                "intermediate:techdata",
+                "intermediate:world-decode",
+                "intermediate:pda-entries",
+                "section:encyclopedia-entries",
+                "section:lifepod",
+                "section:recipes",
+                "section:sea-treader",
+                "section:vehicle-bay",
+                "section:icons",
+                "section:encyclopedia-images",
+                "artifact:palette:palette",
+            }
+            for node_id in done:
+                if node_id in progress.by_id:
+                    progress.update(node_id, "done")
+            for node_id in (
+                "intermediate:prefab-dumps",
+                "intermediate:prefab-data",
+                "section:event-entries",
+                "section:audio",
+            ):
+                if node_id in progress.by_id:
+                    progress.update(node_id, "running", reset=True)
+            terrain = "intermediate:terrain-stream:full"
+            progress.update(terrain, "running", reset=True)
+            progress.node_started[terrain] = 34.0
+            progress.report(
+                terrain, 293 / 5416, "293 / 5,416", "full-terrain"
+            )
+        self.assertLessEqual(events[-1]["script_progress"], 0.2)
+        self.assertGreaterEqual(events[-1]["remaining_seconds"], 300)
+        self.assertTrue(events[-1]["current_step"].startswith("Terrain stream"))
 
 
 class FailureFileContractTests(unittest.TestCase):

@@ -973,12 +973,12 @@ class Importer:
         local.node = None
         local.progress_sink = None
 
-    def report_progress(self, fraction, detail=None):
+    def report_progress(self, fraction, detail=None, phase=None):
         local = self.__dict__.setdefault("_local", threading.local())
         sink = getattr(local, "progress_sink", None)
         node_id = getattr(local, "node", None)
         if sink is not None and node_id is not None:
-            sink(node_id, fraction, detail)
+            sink(node_id, fraction, detail, phase)
 
     @property
     def log(self):
@@ -1324,13 +1324,15 @@ class Importer:
                         if match and int(match[2]) > 0:
                             done, total = map(int, match.groups())
                             activity = f"Exporting assets: {done:,} / {total:,}"
+                            # AssetStudio exports are unscoped sub-operations:
+                            # detail only, never whole-node or overall progress.
                             self.report_progress(
                                 done / total, f"{done:,} / {total:,}"
                             )
                             emit(
                                 stage=self.stage,
                                 message=activity,
-                                progress=min(done / total, 0.99),
+                                progress=None,
                             )
                             last_notice = time.monotonic()
                         continue
@@ -1357,11 +1359,14 @@ class Importer:
                         and isinstance(total, (int, float))
                         and total > 0
                     ):
-                        # Only a real completed/total count feeds the
-                        # per-step bar. Fixed stage-marker fractions
-                        # in tool status records do not.
+                        # Only a declared phase count feeds the per-step
+                        # bar. Generic completed/total records update the
+                        # detail; Progress ignores undeclared phases.
+                        phase = record.get("progress_phase") or event or record.get("stage")
                         self.report_progress(
-                            done / total, f"{int(done):,} / {int(total):,}"
+                            done / total,
+                            f"{int(done):,} / {int(total):,}",
+                            phase if isinstance(phase, str) else None,
                         )
                     title = {
                         "model-batch": "Reading model bundles",
@@ -1396,7 +1401,7 @@ class Importer:
                     emit(
                         stage=self.stage,
                         message=message,
-                        progress=min(fraction, 0.99) if fraction is not None else None,
+                        progress=None,
                     )
             while process.poll() is None:
                 if self.cancelled():
@@ -1455,7 +1460,7 @@ class Importer:
         emit(
             stage=self.stage,
             message=f"Finished {label or self.stage} in {format_duration(duration)}",
-            progress=1.0,
+            progress=None,
         )
 
 

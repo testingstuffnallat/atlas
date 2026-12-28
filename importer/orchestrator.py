@@ -52,20 +52,43 @@ def emit(event: str = "progress", **values) -> None:
 
 
 class Progress:
-    """Weighted overall progress from the plan's script estimates."""
+    """Forecast import progress from the remaining DAG schedule.
 
-    def __init__(self, nodes: list[dict]):
+    Overall progress is elapsed job time divided by elapsed plus
+    simulated remaining time. The simulation respects dependencies
+    and resource caps, so many short parallel branches finishing
+    early cannot make a long terrain/builder tail look half done.
+    Counted sub-operations advance a node only through declared
+    progress phases; generic counts are detail only.
+    """
+
+    def __init__(
+        self,
+        nodes: list[dict],
+        *,
+        elapsed_offset: float = 0.0,
+        now=None,
+    ):
         self.nodes = nodes
+        self.by_id = {node["id"]: node for node in nodes}
+        self.order = {node["id"]: index for index, node in enumerate(nodes)}
         self.state = {node["id"]: "pending" for node in nodes}
-        # None is honest indeterminate: a running script with no
-        # real completed/total count yet contributes nothing to the
-        # weighted overall instead of a fixed invented percentage.
-        self.fraction = {node["id"]: None for node in nodes}
+        self.phase_fraction = {node["id"]: {} for node in nodes}
+        self.phase_shares = {
+            node["id"]: dict(node.get("progress_phases") or {}) for node in nodes
+        }
         self.detail = {node["id"]: None for node in nodes}
+        self.node_started = {}
+        self.node_finished = {}
         self._reported_at = {}
         self._reported_fraction = {}
         self.lock = threading.Lock()
-        self.started = time.monotonic()
+        self._now = now or time.monotonic
+        try:
+            elapsed_offset = max(0.0, float(elapsed_offset or 0.0))
+        except (TypeError, ValueError):
+            elapsed_offset = 0.0
+        self.started = self._now() - elapsed_offset
         weights = []
         for node in nodes:
             estimate = node.get("estimate") or {}
@@ -76,32 +99,191 @@ class Progress:
             node["id"]: (weights[index] or fallback)
             for index, node in enumerate(nodes)
         }
+        self._overall = 0.0
 
-    def report(self, node_id: str, fraction: float, detail: str | None = None) -> None:
-        """Real intra-script progress from a completed/total count.
+    def node_fraction(self, node_id: str) -> float | None:
+        if self.state.get(node_id) == "done":
+            return 1.0
+        if self.state.get(node_id) == "failed":
+            return None
+        shares = self.phase_shares.get(node_id) or {}
+        reported = self.phase_fraction.get(node_id) or {}
+        if not shares or not reported:
+            return None
+        return min(
+            0.99,
+            sum(shares[name] * reported.get(name, 0.0) for name in shares),
+        )
 
-        A script may run several counted operations in sequence, so
-        the reported fraction is monotonic within the node and capped
-        below complete until the node itself finishes. Updates are
-        throttled so a fast count cannot flood the UI.
+    def _remaining_duration(self, node_id: str, now: float) -> float:
+        state = self.state[node_id]
+        if state in ("done", "failed"):
+            return 0.0
+        estimate = max(0.1, self.weight[node_id])
+        if state != "running":
+            return estimate
+        elapsed = max(0.0, now - self.node_started.get(node_id, now))
+        fraction = self.node_fraction(node_id)
+        floor = max(2.0, estimate * 0.05)
+        if elapsed > estimate:
+            floor += min(30.0, (elapsed - estimate) * 0.25)
+        candidates = [estimate - elapsed, floor]
+        if fraction is not None:
+            candidates.append(estimate * (1.0 - fraction))
+        return max(candidates)
+
+    def _simulate_remaining(self, now: float) -> tuple[float, dict[str, float]]:
+        unfinished = {
+            node["id"]
+            for node in self.nodes
+            if self.state[node["id"]] not in ("done", "failed")
+        }
+        if not unfinished:
+            return 0.0, {}
+        # A node whose dependency failed will terminate as
+        # dependency-failed when scheduled; it does not add a
+        # forecast tail. Independent branches still do.
+        doomed = set()
+        changed = True
+        while changed:
+            changed = False
+            for node_id in unfinished - doomed:
+                if any(
+                    self.state.get(dep) == "failed" or dep in doomed
+                    for dep in self.by_id[node_id].get("depends_on", [])
+                ):
+                    doomed.add(node_id)
+                    changed = True
+        durations = {
+            node_id: (
+                0.0 if node_id in doomed else self._remaining_duration(node_id, now)
+            )
+            for node_id in unfinished
+        }
+        dependents = {node_id: [] for node_id in unfinished}
+        for node_id in unfinished:
+            for dep in self.by_id[node_id].get("depends_on", []):
+                if dep in dependents:
+                    dependents[dep].append(node_id)
+        critical: dict[str, float] = {}
+
+        def critical_path(node_id: str, visiting=frozenset()) -> float:
+            if node_id in critical:
+                return critical[node_id]
+            if node_id in visiting:
+                return durations[node_id]
+            downstream = max(
+                (
+                    critical_path(child, visiting | {node_id})
+                    for child in dependents[node_id]
+                ),
+                default=0.0,
+            )
+            critical[node_id] = durations[node_id] + downstream
+            return critical[node_id]
+
+        for node_id in unfinished:
+            critical_path(node_id)
+        completed = {
+            node["id"]
+            for node in self.nodes
+            if self.state[node["id"]] in ("done", "failed")
+        }
+        finishes: dict[str, float] = {}
+        active: list[tuple[float, str, str]] = []
+        usage = {name: 0 for name in RESOURCE_CAPS}
+        started = set()
+        for node_id in unfinished:
+            if self.state[node_id] == "running":
+                resource = self.by_id[node_id].get("resource") or "cpu"
+                if resource not in usage:
+                    resource = "cpu"
+                finish = durations[node_id]
+                finishes[node_id] = finish
+                active.append((finish, node_id, resource))
+                usage[resource] += 1
+                started.add(node_id)
+        current_time = 0.0
+        while len(completed) < len(self.nodes):
+            ready = [
+                node_id
+                for node_id in unfinished - started
+                if all(
+                    dep in completed
+                    for dep in self.by_id[node_id].get("depends_on", [])
+                    if dep in self.by_id
+                )
+            ]
+            ready.sort(
+                key=lambda node_id: (-critical[node_id], self.order[node_id])
+            )
+            progressed = False
+            for node_id in ready:
+                resource = self.by_id[node_id].get("resource") or "cpu"
+                if resource not in usage:
+                    resource = "cpu"
+                if usage[resource] >= RESOURCE_CAPS[resource]:
+                    continue
+                finish = current_time + durations[node_id]
+                finishes[node_id] = finish
+                started.add(node_id)
+                progressed = True
+                if durations[node_id] <= 0:
+                    completed.add(node_id)
+                else:
+                    active.append((finish, node_id, resource))
+                    usage[resource] += 1
+            if len(completed) >= len(self.nodes):
+                break
+            if active:
+                current_time = min(finish for finish, _, _ in active)
+                finishing = [entry for entry in active if entry[0] <= current_time]
+                active = [entry for entry in active if entry[0] > current_time]
+                for _, node_id, resource in finishing:
+                    completed.add(node_id)
+                    usage[resource] -= 1
+            elif not progressed:
+                # Dependency cycle or missing dependency: the scheduler
+                # will fail these nodes; do not invent a long ETA.
+                for node_id in unfinished - completed:
+                    finishes[node_id] = current_time
+                    completed.add(node_id)
+                break
+        return max(finishes.values(), default=0.0), finishes
+
+    def report(
+        self,
+        node_id: str,
+        fraction: float,
+        detail: str | None = None,
+        phase: str | None = None,
+    ) -> None:
+        """Counted progress, scoped to a declared phase.
+
+        Generic counts update detail only. A count advances the node
+        only when ``phase`` is declared in the registry for that node,
+        and then only by that phase's calibrated share. Monotonicity
+        is within each phase, so a small early sub-operation cannot
+        pin the whole node near complete.
         """
-        fraction = max(0.0, min(0.99, fraction))
+        fraction = max(0.0, min(1.0, fraction))
         with self.lock:
             if self.state.get(node_id) != "running":
                 return
-            previous = self.fraction[node_id] or 0.0
-            fraction = max(previous, fraction)
-            now = time.monotonic()
+            if phase in self.phase_shares.get(node_id, {}):
+                previous = self.phase_fraction[node_id].get(phase, 0.0)
+                self.phase_fraction[node_id][phase] = max(previous, fraction)
+            now = self._now()
             last_at = self._reported_at.get(node_id, 0.0)
             last_fraction = self._reported_fraction.get(node_id, -1.0)
-            self.fraction[node_id] = fraction
+            node_fraction = self.node_fraction(node_id) or 0.0
             if detail:
                 self.detail[node_id] = detail
-            if fraction - last_fraction < 0.01 and now - last_at < 1.0:
+            if node_fraction - last_fraction < 0.01 and now - last_at < 1.0:
                 return
             self._reported_at[node_id] = now
-            self._reported_fraction[node_id] = fraction
-        self.update(node_id, "running")
+            self._reported_fraction[node_id] = node_fraction
+        self.emit_progress()
 
     def update(
         self,
@@ -111,52 +293,84 @@ class Progress:
         *,
         reset: bool = False,
     ) -> None:
+        # ``fraction`` is retained in the call shape for terminal
+        # updates; node fraction itself is phase-scoped above.
+        del fraction
         with self.lock:
+            now = self._now()
             self.state[node_id] = state
             if reset:
-                self.fraction[node_id] = None
+                self.phase_fraction[node_id] = {}
                 self.detail[node_id] = None
                 self._reported_at.pop(node_id, None)
                 self._reported_fraction.pop(node_id, None)
-            if fraction is not None:
-                self.fraction[node_id] = max(0.0, min(1.0, fraction))
-            if state == "done":
-                self.fraction[node_id] = 1.0
+                self.node_started.pop(node_id, None)
+                self.node_finished.pop(node_id, None)
+            if state == "running" and node_id not in self.node_started:
+                self.node_started[node_id] = now
+            if state in ("done", "failed"):
+                self.node_finished[node_id] = now
                 self.detail[node_id] = None
-            elif state == "failed":
-                self.fraction[node_id] = None
-                self.detail[node_id] = None
-            total = sum(self.weight.values()) or 1.0
-            done = sum(
-                self.weight[node_id] * (self.fraction[node_id] or 0.0)
-                for node_id in self.weight
+        self.emit_progress()
+
+    def node_elapsed(self, node_id: str) -> float | None:
+        started = self.node_started.get(node_id)
+        if started is None:
+            return None
+        finished = self.node_finished.get(node_id, self._now())
+        return max(0.0, finished - started)
+
+    def emit_progress(self) -> None:
+        with self.lock:
+            now = self._now()
+            elapsed = max(0.0, now - self.started)
+            remaining, finishes = self._simulate_remaining(now)
+            all_done = bool(self.nodes) and all(
+                self.state[node["id"]] == "done" for node in self.nodes
             )
-            overall = done / total
-            elapsed = time.monotonic() - self.started
-            remaining = (
-                elapsed * (1.0 - overall) / overall if overall > 0.01 else None
+            if all_done:
+                overall = 1.0
+                remaining = 0.0
+            elif elapsed + remaining > 0:
+                overall = min(0.99, elapsed / (elapsed + remaining))
+            else:
+                overall = 0.0
+            overall = max(self._overall, overall)
+            self._overall = overall
+            running = [
+                node for node in self.nodes if self.state[node["id"]] == "running"
+            ]
+            running.sort(
+                key=lambda node: (
+                    -finishes.get(node["id"], 0.0),
+                    self.order[node["id"]],
+                )
             )
-            current = next(
-                (
-                    node["label"]
-                    for node in self.nodes
-                    if self.state[node["id"]] == "running"
-                ),
-                None,
-            )
+            current = None
+            if running:
+                current = running[0]["label"]
+                if len(running) > 1:
+                    current += f" + {len(running) - 1} more"
             emit(
                 "script-progress",
                 script_progress=overall,
                 progress=overall,
                 remaining_seconds=remaining,
+                elapsed_seconds=elapsed,
+                forecast_total_seconds=elapsed + remaining,
                 current_step=current,
                 steps=[
                     {
                         "name": node["label"],
                         "id": node["id"],
-                        "state": "active" if self.state[node["id"]] == "running" else self.state[node["id"]],
-                        "fraction": self.fraction[node["id"]],
+                        "state": (
+                            "active"
+                            if self.state[node["id"]] == "running"
+                            else self.state[node["id"]]
+                        ),
+                        "fraction": self.node_fraction(node["id"]),
                         "detail": self.detail[node["id"]],
+                        "elapsed_seconds": self.node_elapsed(node["id"]),
                     }
                     for node in self.nodes
                 ],
@@ -621,7 +835,7 @@ def run_import(plan: dict, registry: Registry) -> dict:
         expanded, (plan.get("mesh_depth") or {}).get("resolution")
     )
     _add_optional_context_dependencies(nodes, set(expanded["sections"]))
-    progress = Progress(nodes)
+    progress = Progress(nodes, elapsed_offset=plan.get("job_elapsed_seconds") or 0)
     emit(
         "job-plan",
         sections=expanded["sections"],
@@ -632,7 +846,7 @@ def run_import(plan: dict, registry: Registry) -> dict:
             mesh_depth_resolution=(plan.get("mesh_depth") or {}).get("resolution"),
         ),
     )
-    progress.update(nodes[0]["id"], "pending", reset=True) if nodes else None
+    progress.emit_progress()
 
     # Old data is untouched until a v2 import succeeds: when the
     # dataset is not already v2, build into a sibling staging dataset
@@ -731,9 +945,9 @@ def run_import(plan: dict, registry: Registry) -> dict:
                 ),
             )
             return
-        progress.update(node_id, "running", reset=True)
         semaphore = semaphores.get(node["resource"], semaphores["cpu"])
         with semaphore:
+            progress.update(node_id, "running", reset=True)
             context.set_progress_sink(node_id, progress.report)
             try:
                 context.check_cancel()
@@ -787,6 +1001,15 @@ def run_import(plan: dict, registry: Registry) -> dict:
                     )
                 results[node_id] = "done"
                 progress.update(node_id, "done", 1.0)
+                emit(
+                    "node-timing",
+                    node=node_id,
+                    seconds=progress.node_elapsed(node_id),
+                    message=(
+                        f"Node timing: {node_id} "
+                        f"{progress.node_elapsed(node_id) or 0:.1f}s"
+                    ),
+                )
             except BaseException as error:  # noqa: BLE001 - reported per node
                 if _is_cancelled(error, context):
                     cancel_node(node, str(error) or "Import cancelled")
@@ -798,6 +1021,15 @@ def run_import(plan: dict, registry: Registry) -> dict:
                 print(f"Failed Import: {node_id}: {message}", flush=True)
                 print(detail, flush=True)
                 fail_node(node, "failed", message, detail)
+                emit(
+                    "node-timing",
+                    node=node_id,
+                    seconds=progress.node_elapsed(node_id),
+                    message=(
+                        f"Node timing: {node_id} "
+                        f"{progress.node_elapsed(node_id) or 0:.1f}s"
+                    ),
+                )
             finally:
                 context.clear_progress_sink()
 
@@ -817,6 +1049,7 @@ def run_import(plan: dict, registry: Registry) -> dict:
                 ]
                 for node in ready:
                     pending.discard(node["id"])
+                    progress.update(node["id"], "queued")
                     futures[pool.submit(execute, node)] = node["id"]
                 if not futures:
                     for node_id in sorted(pending):

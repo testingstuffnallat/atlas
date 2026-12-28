@@ -1662,6 +1662,7 @@ fn plan_json(
     options: &ImportOptions,
     selection: &PlanSelection,
     tool_config: Option<&Path>,
+    job_elapsed_seconds: f64,
 ) -> serde_json::Value {
     let mut tools = serde_json::json!({
         "atlas_executable": std::env::current_exe()
@@ -1694,6 +1695,9 @@ fn plan_json(
             .map(artifact_selection)
             .collect::<Vec<_>>(),
         "exact_artifacts": selection.exact_artifacts,
+        // One job clock: bootstrap time already spent is part of
+        // elapsed progress when the orchestrator starts.
+        "job_elapsed_seconds": job_elapsed_seconds.max(0.0),
     });
     if let Some((preset, cards)) = &selection.basic {
         plan["basic_preset"] = serde_json::json!(preset);
@@ -2231,7 +2235,12 @@ fn run_import_inner(
     // One plan file in scratch, one orchestrator invocation.
     // Mesh Depth is in the plan only when explicitly selected;
     // there is no post-import silent regeneration.
-    let plan = plan_json(&options, &selection, tool_config.as_deref());
+    let plan = plan_json(
+        &options,
+        &selection,
+        tool_config.as_deref(),
+        started.elapsed().as_secs_f64(),
+    );
     let plan_path = options.scratch.join(format!(
         "import-plan-{}-{}.json",
         std::process::id(),

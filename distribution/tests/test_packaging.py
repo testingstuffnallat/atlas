@@ -431,6 +431,9 @@ class PackagingTests(unittest.TestCase):
             files = {
                 f.relative_to(out).as_posix() for f in out.rglob("*") if f.is_file()
             }
+            # The source ZIP also writes the adjusted README at its
+            # root, beside the copied source folders.
+            files.add("README.md")
             for kept in [
                 "web-map/index.html",
                 "web-map/app.js",

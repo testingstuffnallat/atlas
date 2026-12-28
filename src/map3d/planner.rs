@@ -49,43 +49,131 @@ const CARDINALS: [(&str, V3); 4] = [
     ("S", [0.0, 0.0, -1.0]),
     ("W", [-1.0, 0.0, 0.0]),
 ];
-/// Letter height in NDC units (2.0 spans the viewport height), so a
-/// letter is always the same readable size on screen: billboarded
-/// and upright, never stretched by the viewport aspect.
-const CARDINAL_HEIGHT: f32 = 0.16;
-/// Stroke width as a fraction of letter height.
-const CARDINAL_STROKE: f32 = 0.13;
-
-/// Letter strokes in a unit-height box: x in [-0.36, 0.36],
-/// y in [-0.5, 0.5], y up. Plain segment letters, drawn as thick
-/// quads so they stay readable at any display scale.
-fn cardinal_segments(letter: &str) -> &'static [[[f32; 2]; 2]] {
-    match letter {
-        "N" => &[
-            [[-0.36, -0.5], [-0.36, 0.5]],
-            [[-0.36, 0.5], [0.36, -0.5]],
-            [[0.36, -0.5], [0.36, 0.5]],
-        ],
-        "E" => &[
-            [[0.36, 0.5], [-0.36, 0.5]],
-            [[-0.36, 0.5], [-0.36, -0.5]],
-            [[-0.36, -0.5], [0.36, -0.5]],
-            [[-0.36, 0.0], [0.28, 0.0]],
-        ],
-        "S" => &[
-            [[0.36, 0.5], [-0.36, 0.5]],
-            [[-0.36, 0.5], [-0.36, 0.08]],
-            [[-0.36, 0.08], [0.36, -0.08]],
-            [[0.36, -0.08], [0.36, -0.5]],
-            [[0.36, -0.5], [-0.36, -0.5]],
-        ],
-        _ => &[
-            [[-0.36, 0.5], [-0.18, -0.5]],
-            [[-0.18, -0.5], [0.0, 0.18]],
-            [[0.0, 0.18], [0.18, -0.5]],
-            [[0.18, -0.5], [0.36, 0.5]],
-        ],
+/// Cache identity for rasterised cardinal glyphs. The font size
+/// comes from `diagram_font(ui, 1.5)`, so the default 18pt body
+/// text gives 27pt letters and the user's text-size setting scales
+/// them; pixels-per-point is part of the key because egui rasterises
+/// a different bitmap at each display scale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CardinalGlyphKey {
+    font_size_bits: u32,
+    pixels_per_point_bits: u32,
+}
+impl CardinalGlyphKey {
+    fn new(font_size: f32, pixels_per_point: f32) -> Self {
+        Self {
+            font_size_bits: font_size.to_bits(),
+            pixels_per_point_bits: pixels_per_point.to_bits(),
+        }
     }
+}
+
+/// One cardinal letter cropped from egui's font atlas: its alpha
+/// coverage bitmap plus the on-screen size in points egui laid it
+/// out at, so the GL quad is exactly the glyph egui would paint.
+struct CardinalGlyph {
+    size_points: egui::Vec2,
+    width_px: usize,
+    height_px: usize,
+    alpha: Vec<u8>,
+}
+struct CardinalGlyphSet {
+    key: CardinalGlyphKey,
+    glyphs: [CardinalGlyph; 4],
+}
+
+/// Rasterise N/E/S/W through egui's own text layout and crop each
+/// glyph's alpha bitmap out of the font atlas. `diagram_font` is
+/// proportional, whose primary face in egui's default definitions
+/// (the only definitions Atlas installs) is Ubuntu-Light; anything
+/// else fails closed with no letters rather than a substitute face.
+fn extract_cardinal_glyphs(ctx: &egui::Context, font: egui::FontId) -> Option<CardinalGlyphSet> {
+    let key = CardinalGlyphKey::new(font.size, ctx.pixels_per_point());
+    ctx.fonts_mut(|fonts| {
+        let primary = fonts
+            .definitions()
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .and_then(|names| names.first())?;
+        if primary != "Ubuntu-Light" {
+            return None;
+        }
+        // Lay out every letter first so all four glyphs are allocated
+        // in the atlas before it is cloned for cropping.
+        let mut galleys = Vec::with_capacity(CARDINALS.len());
+        for (letter, _) in CARDINALS {
+            let chr = letter.chars().next()?;
+            if !fonts.has_glyph(&font, chr) {
+                return None;
+            }
+            galleys.push(fonts.layout_no_wrap(
+                letter.to_owned(),
+                font.clone(),
+                egui::Color32::WHITE,
+            ));
+        }
+        let image = fonts.image();
+        let mut glyphs = Vec::with_capacity(CARDINALS.len());
+        for ((letter, _), galley) in CARDINALS.iter().zip(&galleys) {
+            let glyph = galley.rows.first()?.glyphs.first()?;
+            if glyph.chr != letter.chars().next()? || glyph.uv_rect.is_nothing() {
+                return None;
+            }
+            let [min_x, min_y] = glyph.uv_rect.min.map(usize::from);
+            let [max_x, max_y] = glyph.uv_rect.max.map(usize::from);
+            if max_x <= min_x
+                || max_y <= min_y
+                || max_x > image.size[0]
+                || max_y > image.size[1]
+                || glyph.uv_rect.size.x <= 0.0
+                || glyph.uv_rect.size.y <= 0.0
+            {
+                return None;
+            }
+            let mut alpha = Vec::with_capacity((max_x - min_x) * (max_y - min_y));
+            for y in min_y..max_y {
+                for x in min_x..max_x {
+                    alpha.push(image.pixels[y * image.size[0] + x].a());
+                }
+            }
+            if alpha.iter().all(|coverage| *coverage == 0) {
+                return None;
+            }
+            glyphs.push(CardinalGlyph {
+                size_points: glyph.uv_rect.size,
+                width_px: max_x - min_x,
+                height_px: max_y - min_y,
+                alpha,
+            });
+        }
+        Some(CardinalGlyphSet {
+            key,
+            glyphs: glyphs.try_into().ok()?,
+        })
+    })
+}
+
+#[cfg(test)]
+fn test_cardinal_glyphs() -> Arc<CardinalGlyphSet> {
+    let ctx = egui::Context::default();
+    crate::apply_atlas_theme(&ctx, 18.0);
+    let mut extracted = None;
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                extracted =
+                    extract_cardinal_glyphs(ui.ctx(), crate::ui_polish::diagram_font(ui, 1.5));
+            });
+        },
+    );
+    Arc::new(extracted.expect("cardinal glyph extraction"))
 }
 
 /// Where a cardinal direction at the horizon lands on screen, with a
@@ -121,7 +209,7 @@ fn cardinal_ndc(rays: [V3; 3], direction: V3) -> Option<([f32; 2], f32)> {
 /// mix toward their text colour while light themes mix toward a
 /// whitened accent (their near-black text would vanish into the
 /// blue); both land at a similar low contrast against the horizon.
-/// Pre-mixed opaque, so overlapping strokes cannot double-darken.
+/// Edge fade is applied as quad alpha over the actual backdrop.
 fn cardinal_color(palette: crate::ui_polish::Palette) -> [f32; 3] {
     let horizon = background_rgb(BACKGROUND_HORIZONTAL);
     let rgb = |color: egui::Color32| {
@@ -143,52 +231,55 @@ fn cardinal_color(palette: crate::ui_polish::Palette) -> [f32; 3] {
     std::array::from_fn(|i| horizon[i] + (tint[i] - horizon[i]) * amount)
 }
 
-/// Interleaved NDC position + colour triangles for every cardinal
-/// letter currently in frame. Edge fade mixes the colour back
-/// toward the horizon tone.
-fn cardinal_vertices(rays: [V3; 3], color: [f32; 3]) -> Vec<f32> {
-    let tangent = dot(rays[2], rays[2]).sqrt();
-    let aspect = (dot(rays[1], rays[1]).sqrt() / tangent.max(1e-6)).max(0.01);
-    let horizon = background_rgb(BACKGROUND_HORIZONTAL);
-    let mut vertices = Vec::new();
-    for (letter, direction) in CARDINALS {
-        let Some((centre, fade)) = cardinal_ndc(rays, direction) else {
+/// One cardinal glyph ready to draw: which letter's texture, its
+/// interleaved NDC position + UV triangles, and the horizon edge
+/// fade applied as alpha.
+struct CardinalQuad {
+    letter: usize,
+    vertices: [f32; 24],
+    fade: f32,
+}
+
+/// Texture quads for every cardinal letter currently in frame. Each
+/// quad is the glyph's laid-out point size centred on its horizon
+/// point: billboarded upright at a fixed screen size (27pt at the
+/// default text size), never stretched by the viewport aspect, so
+/// pixels stay square at any window shape.
+fn cardinal_quads(
+    rays: [V3; 3],
+    glyphs: &CardinalGlyphSet,
+    viewport_points: egui::Vec2,
+) -> Vec<CardinalQuad> {
+    if viewport_points.x <= 0.0 || viewport_points.y <= 0.0 {
+        return Vec::new();
+    }
+    let mut quads = Vec::new();
+    for (letter, (_, direction)) in CARDINALS.iter().enumerate() {
+        let Some((centre, fade)) = cardinal_ndc(rays, *direction) else {
             continue;
         };
-        let faded: [f32; 3] = std::array::from_fn(|i| horizon[i] + (color[i] - horizon[i]) * fade);
-        // Local letter units to NDC: height is fixed on screen and
-        // the x scale divides by aspect so pixels stay square.
-        let place = |point: [f32; 2]| {
-            [
-                centre[0] + point[0] * CARDINAL_HEIGHT / aspect,
-                centre[1] + point[1] * CARDINAL_HEIGHT,
-            ]
-        };
-        for [a, b] in cardinal_segments(letter) {
-            let along = [b[0] - a[0], b[1] - a[1]];
-            let length = (along[0] * along[0] + along[1] * along[1]).sqrt().max(1e-6);
-            let unit_along = [along[0] / length, along[1] / length];
-            let half = CARDINAL_STROKE * 0.5;
-            let side = [-unit_along[1] * half, unit_along[0] * half];
-            // Square caps extend half a stroke past each end so
-            // joins and terminals meet without gaps.
-            let start = [a[0] - unit_along[0] * half, a[1] - unit_along[1] * half];
-            let end = [b[0] + unit_along[0] * half, b[1] + unit_along[1] * half];
-            let corners = [
-                [start[0] + side[0], start[1] + side[1]],
-                [start[0] - side[0], start[1] - side[1]],
-                [end[0] - side[0], end[1] - side[1]],
-                [end[0] + side[0], end[1] + side[1]],
-            ];
-            for corner in [
-                corners[0], corners[1], corners[2], corners[0], corners[2], corners[3],
-            ] {
-                vertices.extend(place(corner));
-                vertices.extend(faded);
-            }
+        let size = glyphs.glyphs[letter].size_points;
+        // Point offsets from the horizon centre to NDC: x right,
+        // y up, two NDC units spanning the viewport.
+        let half = [size.x / viewport_points.x, size.y / viewport_points.y];
+        let corners = [
+            ([centre[0] - half[0], centre[1] + half[1]], [0.0, 0.0]),
+            ([centre[0] + half[0], centre[1] + half[1]], [1.0, 0.0]),
+            ([centre[0] + half[0], centre[1] - half[1]], [1.0, 1.0]),
+            ([centre[0] - half[0], centre[1] - half[1]], [0.0, 1.0]),
+        ];
+        let mut vertices = [0.0; 24];
+        for (slot, corner) in [0, 1, 2, 0, 2, 3].into_iter().enumerate() {
+            vertices[slot * 4..slot * 4 + 2].copy_from_slice(&corners[corner].0);
+            vertices[slot * 4 + 2..slot * 4 + 4].copy_from_slice(&corners[corner].1);
         }
+        quads.push(CardinalQuad {
+            letter,
+            vertices,
+            fade,
+        });
     }
-    vertices
+    quads
 }
 
 #[derive(Clone)]
@@ -235,6 +326,11 @@ struct Graphics {
     cardinal_program: glow::Program,
     cardinal_vao: glow::VertexArray,
     cardinal_buffer: glow::Buffer,
+    cardinal_glyph_sampler: Option<glow::UniformLocation>,
+    cardinal_color_uniform: Option<glow::UniformLocation>,
+    /// Uploaded glyph textures, keyed like the CPU glyph cache so a
+    /// text-size or display-scale change re-uploads exactly once.
+    cardinal_textures: Option<(CardinalGlyphKey, [glow::Texture; 4])>,
     program: glow::Program,
     matrix: Option<glow::UniformLocation>,
     transform: Option<glow::UniformLocation>,
@@ -326,6 +422,10 @@ pub(crate) struct View {
     pending: BTreeMap<String, mpsc::Receiver<Result<(Mesh, Option<ModelSurface>), String>>>,
     failed: BTreeMap<String, String>,
     picking: BTreeMap<String, PickGeometry>,
+    /// Last extraction attempt, success or failure, so a failed
+    /// extraction is not retried (and the font atlas not re-cloned)
+    /// every frame at the same key.
+    cardinal_glyph_cache: Option<(CardinalGlyphKey, Option<Arc<CardinalGlyphSet>>)>,
     root: PathBuf,
     pub error: Option<String>,
     pub textures: bool,
@@ -346,6 +446,7 @@ impl View {
             pending: BTreeMap::new(),
             failed: BTreeMap::new(),
             picking: BTreeMap::new(),
+            cardinal_glyph_cache: None,
             root,
             error: None,
             textures: true,
@@ -734,6 +835,23 @@ impl View {
                 .request_repaint_after(std::time::Duration::from_millis(50));
         }
     }
+    /// Cardinal glyphs at the current text size and display scale,
+    /// re-rasterised only when that cache key changes.
+    fn cardinal_glyphs(&mut self, ui: &egui::Ui) -> Option<Arc<CardinalGlyphSet>> {
+        let font = crate::ui_polish::diagram_font(ui, 1.5);
+        let key = CardinalGlyphKey::new(font.size, ui.ctx().pixels_per_point());
+        if self
+            .cardinal_glyph_cache
+            .as_ref()
+            .is_none_or(|(cached, _)| *cached != key)
+        {
+            self.cardinal_glyph_cache =
+                Some((key, extract_cardinal_glyphs(ui.ctx(), font).map(Arc::new)));
+        }
+        self.cardinal_glyph_cache
+            .as_ref()
+            .and_then(|(_, glyphs)| glyphs.clone())
+    }
     pub fn paint(
         &mut self,
         ui: &egui::Ui,
@@ -763,6 +881,7 @@ impl View {
         let textures = self.textures;
         let transparency = self.transparency;
         let cardinal_color = cardinal_color(crate::ui_polish::current_palette());
+        let cardinal_glyphs = self.cardinal_glyphs(ui);
         ui.painter().add(egui::PaintCallback {
             rect: input.rect,
             callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
@@ -776,6 +895,7 @@ impl View {
                     textures,
                     transparency,
                     cardinal_color,
+                    cardinal_glyphs.as_deref(),
                 );
             })),
         });
@@ -1070,9 +1190,9 @@ impl Graphics {
             let cardinal_program = match Self::create_program(
                 gl,
                 header,
-                "in vec2 a_ndc;in vec3 a_color;out vec3 v_color;void main(){v_color=a_color;gl_Position=vec4(a_ndc,1.0,1.0);}",
-                "in vec3 v_color;out vec4 out_color;void main(){out_color=vec4(v_color,1.0);}",
-                &[(0, "a_ndc"), (1, "a_color")],
+                "in vec2 a_ndc;in vec2 a_uv;out vec2 v_uv;void main(){v_uv=a_uv;gl_Position=vec4(a_ndc,1.0,1.0);}",
+                "in vec2 v_uv;uniform sampler2D u_glyph;uniform vec4 u_color;out vec4 out_color;void main(){out_color=vec4(u_color.rgb,u_color.a*texture(u_glyph,v_uv).a);}",
+                &[(0, "a_ndc"), (1, "a_uv")],
             ) {
                 Ok(program) => program,
                 Err(error) => {
@@ -1126,9 +1246,9 @@ impl Graphics {
             };
             gl.bind_vertex_array(Some(cardinal_vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(cardinal_buffer));
-            for (attribute, size, offset) in [(0, 2, 0), (1, 3, 8)] {
+            for (attribute, offset) in [(0, 0), (1, 8)] {
                 gl.enable_vertex_attrib_array(attribute);
-                gl.vertex_attrib_pointer_f32(attribute, size, glow::FLOAT, false, 20, offset);
+                gl.vertex_attrib_pointer_f32(attribute, 2, glow::FLOAT, false, 16, offset);
             }
             gl.bind_vertex_array(None);
             Ok(Self {
@@ -1141,6 +1261,9 @@ impl Graphics {
                 background_down_color: gl.get_uniform_location(background_program, "u_down_color"),
                 background_program,
                 background_vao,
+                cardinal_glyph_sampler: gl.get_uniform_location(cardinal_program, "u_glyph"),
+                cardinal_color_uniform: gl.get_uniform_location(cardinal_program, "u_color"),
+                cardinal_textures: None,
                 cardinal_program,
                 cardinal_vao,
                 cardinal_buffer,
@@ -1202,6 +1325,7 @@ impl Graphics {
         textures: bool,
         transparency: bool,
         cardinal_color: [f32; 3],
+        cardinal_glyphs: Option<&CardinalGlyphSet>,
     ) {
         // SAFETY: called with a current GL context (egui_glow paint callback or test harness); handles are owned by this struct and slices are sized to the uploads/draws.
         unsafe {
@@ -1305,19 +1429,40 @@ impl Graphics {
             gl.bind_vertex_array(Some(self.background_vao));
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
             // Cardinal letters on the horizon, still in the background
-            // pass (no depth test or write, no blending): the scene
-            // drawn afterwards always covers them.
-            let cardinal_vertices = cardinal_vertices(background_rays, cardinal_color);
-            if !cardinal_vertices.is_empty() {
-                gl.use_program(Some(self.cardinal_program));
-                gl.bind_vertex_array(Some(self.cardinal_vao));
-                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.cardinal_buffer));
-                let bytes: Vec<u8> = cardinal_vertices
-                    .iter()
-                    .flat_map(|value| value.to_ne_bytes())
-                    .collect();
-                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &bytes, glow::STREAM_DRAW);
-                gl.draw_arrays(glow::TRIANGLES, 0, (cardinal_vertices.len() / 5) as i32);
+            // pass (no depth test or write): glyph alpha blends over
+            // the backdrop gradient, and the scene drawn afterwards
+            // always covers them.
+            if let Some(glyphs) = cardinal_glyphs {
+                let quads = cardinal_quads(background_rays, glyphs, info.viewport.size());
+                if !quads.is_empty() && self.ensure_cardinal_textures(gl, glyphs) {
+                    let textures = self.cardinal_textures.as_ref().unwrap().1;
+                    gl.use_program(Some(self.cardinal_program));
+                    gl.bind_vertex_array(Some(self.cardinal_vao));
+                    gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.cardinal_buffer));
+                    gl.active_texture(glow::TEXTURE0);
+                    gl.uniform_1_i32(self.cardinal_glyph_sampler.as_ref(), 0);
+                    gl.enable(glow::BLEND);
+                    gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+                    for quad in &quads {
+                        gl.bind_texture(glow::TEXTURE_2D, Some(textures[quad.letter]));
+                        gl.uniform_4_f32_slice(
+                            self.cardinal_color_uniform.as_ref(),
+                            &[
+                                cardinal_color[0],
+                                cardinal_color[1],
+                                cardinal_color[2],
+                                quad.fade,
+                            ],
+                        );
+                        let bytes: Vec<u8> = quad
+                            .vertices
+                            .iter()
+                            .flat_map(|value| value.to_ne_bytes())
+                            .collect();
+                        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &bytes, glow::STREAM_DRAW);
+                        gl.draw_arrays(glow::TRIANGLES, 0, 6);
+                    }
+                }
             }
             gl.bind_vertex_array(previous_vertex_array);
             // Restore the caller's state, then apply the scene state below.
@@ -1564,6 +1709,88 @@ impl Graphics {
             gl.use_program(previous_program);
         }
     }
+    /// Upload the four glyph alpha bitmaps as textures, replacing
+    /// the previous set only when the font-size/display-scale key
+    /// changed. Failure leaves no partial set behind; the backdrop
+    /// and base still draw without letters.
+    ///
+    /// # Safety
+    /// `gl` must be the current GL context.
+    unsafe fn ensure_cardinal_textures(
+        &mut self,
+        gl: &glow::Context,
+        glyphs: &CardinalGlyphSet,
+    ) -> bool {
+        if self
+            .cardinal_textures
+            .as_ref()
+            .is_some_and(|(key, _)| *key == glyphs.key)
+        {
+            return true;
+        }
+        // SAFETY: caller guarantees a current GL context; every
+        // texture created here is either stored in
+        // `cardinal_textures` or deleted before returning.
+        unsafe {
+            let mut textures = Vec::with_capacity(glyphs.glyphs.len());
+            for glyph in &glyphs.glyphs {
+                let texture = match gl.create_texture() {
+                    Ok(texture) => texture,
+                    Err(_) => {
+                        for texture in textures {
+                            gl.delete_texture(texture);
+                        }
+                        return false;
+                    }
+                };
+                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                // White RGB with the glyph coverage in alpha, the
+                // same encoding as egui's font atlas.
+                let bytes: Vec<u8> = glyph
+                    .alpha
+                    .iter()
+                    .flat_map(|coverage| [255, 255, 255, *coverage])
+                    .collect();
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::RGBA as i32,
+                    glyph.width_px as i32,
+                    glyph.height_px as i32,
+                    0,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(&bytes)),
+                );
+                for (parameter, value) in [
+                    (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
+                    (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+                    (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+                    (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+                    (glow::TEXTURE_BASE_LEVEL, 0),
+                    (glow::TEXTURE_MAX_LEVEL, 0),
+                ] {
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, parameter, value as i32);
+                }
+                textures.push(texture);
+            }
+            let textures: [glow::Texture; 4] = match textures.try_into() {
+                Ok(textures) => textures,
+                Err(textures) => {
+                    for texture in textures {
+                        gl.delete_texture(texture);
+                    }
+                    return false;
+                }
+            };
+            if let Some((_, old)) = self.cardinal_textures.replace((glyphs.key, textures)) {
+                for texture in old {
+                    gl.delete_texture(texture);
+                }
+            }
+            true
+        }
+    }
     fn destroy(&mut self, gl: &glow::Context) {
         // SAFETY: called with a current GL context (egui_glow paint callback or test harness); handles are owned by this struct and slices are sized to the uploads/draws.
         unsafe {
@@ -1701,6 +1928,8 @@ mod native_tests {
                     false,
                     false,
                     cardinal_color(crate::ui_polish::current_palette()),
+                    // Exact backdrop-pixel proof: no cardinal letters.
+                    None,
                 );
                 gl.finish();
                 assert!(gl.is_enabled(glow::DEPTH_TEST));
@@ -1912,6 +2141,7 @@ mod native_tests {
                     true,
                     true,
                     cardinal_color(crate::ui_polish::current_palette()),
+                    Some(&test_cardinal_glyphs()),
                 );
                 gl.finish();
                 let mut pixel = [0u8; 4];
@@ -2000,6 +2230,7 @@ mod native_tests {
                     textures,
                     transparency,
                     cardinal_color(crate::ui_polish::current_palette()),
+                    Some(&test_cardinal_glyphs()),
                 );
                 gl.finish();
                 let mut pixel = [0u8; 4];
@@ -2174,6 +2405,7 @@ mod native_tests {
                 true,
                 true,
                 cardinal_color(crate::ui_polish::current_palette()),
+                Some(&test_cardinal_glyphs()),
             );
             gl.finish();
             let mut pixels = vec![0u8; width as usize * height as usize * 4];
@@ -2559,47 +2791,170 @@ mod cardinal_tests {
         assert!(fade > 0.0 && fade < 1.0, "{fade}");
     }
 
+    fn extracted(text_size: f32, pixels_per_point: f32) -> (f32, CardinalGlyphSet) {
+        let ctx = egui::Context::default();
+        crate::apply_atlas_theme(&ctx, text_size);
+        let mut result = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                viewports: [(
+                    egui::ViewportId::ROOT,
+                    egui::ViewportInfo {
+                        native_pixels_per_point: Some(pixels_per_point),
+                        ..Default::default()
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let font = crate::ui_polish::diagram_font(ui, 1.5);
+                    result = Some((
+                        font.size,
+                        extract_cardinal_glyphs(ui.ctx(), font)
+                            .expect("Ubuntu-Light cardinal glyphs"),
+                    ));
+                });
+            },
+        );
+        result.expect("extraction ran")
+    }
+
     #[test]
-    fn letters_are_upright_billboards_at_fixed_screen_size() {
-        // Facing each cardinal in turn, its letter geometry is an
-        // upright box of the same NDC height, narrower in NDC x as
-        // the viewport widens so pixels stay square.
-        for (letter, yaw) in [
+    fn cardinal_glyphs_extract_from_egui_ubuntu_light() {
+        // Default 18pt body text: diagram_font(ui, 1.5) is 27pt.
+        let (font_size, glyphs) = extracted(18.0, 1.0);
+        assert_eq!(font_size, 27.0);
+        assert_eq!(glyphs.key, CardinalGlyphKey::new(27.0, 1.0));
+        let mut bitmaps = Vec::new();
+        for glyph in &glyphs.glyphs {
+            assert_eq!(glyph.alpha.len(), glyph.width_px * glyph.height_px);
+            assert!(glyph.width_px > 4 && glyph.height_px > 8, "glyph bitmap");
+            assert!(
+                glyph.alpha.iter().copied().max().unwrap() > 200,
+                "glyph coverage reaches near-opaque"
+            );
+            // Cap height is a good fraction of the 27pt em, and the
+            // laid-out point size matches the bitmap at 1x.
+            assert!(glyph.size_points.y > 10.0 && glyph.size_points.y < 27.0);
+            assert!((glyph.size_points.x - glyph.width_px as f32).abs() < 1.5);
+            assert!((glyph.size_points.y - glyph.height_px as f32).abs() < 1.5);
+            bitmaps.push(&glyph.alpha);
+        }
+        // Every letter is its own glyph, none a placeholder copy.
+        for (index, bitmap) in bitmaps.iter().enumerate() {
+            assert!(
+                bitmaps[..index].iter().all(|earlier| earlier != bitmap),
+                "letter {index} duplicates an earlier glyph"
+            );
+        }
+        // The cache key follows text size and display scale, and the
+        // bitmaps follow with it: larger text lays out larger, while
+        // 2x rasterises about twice the pixels at the same points.
+        let (larger_font, larger) = extracted(26.0, 1.0);
+        assert_eq!(larger_font, 39.0);
+        assert_ne!(larger.key, glyphs.key);
+        assert!(larger.glyphs[0].size_points.y > glyphs.glyphs[0].size_points.y + 4.0);
+        let (_, retina) = extracted(18.0, 2.0);
+        assert_eq!(retina.key, CardinalGlyphKey::new(27.0, 2.0));
+        assert_ne!(retina.key, glyphs.key);
+        assert!(
+            (retina.glyphs[0].width_px as i32 - 2 * glyphs.glyphs[0].width_px as i32).abs() <= 2,
+            "2x width {} vs 1x {}",
+            retina.glyphs[0].width_px,
+            glyphs.glyphs[0].width_px
+        );
+        assert!(
+            (retina.glyphs[0].size_points.y - glyphs.glyphs[0].size_points.y).abs() < 1.5,
+            "point size is display-scale independent"
+        );
+    }
+
+    #[test]
+    fn letters_are_upright_billboard_texture_quads() {
+        // Facing each cardinal in turn, its glyph quad is upright,
+        // centred on the horizon point, and exactly the glyph's
+        // laid-out point size: the same points at any viewport size,
+        // so pixels stay square and the letter never stretches.
+        let glyphs = test_cardinal_glyphs();
+        for (index, (letter, yaw)) in [
             ("N", std::f32::consts::PI),
             ("E", -std::f32::consts::FRAC_PI_2),
             ("S", 0.0),
             ("W", std::f32::consts::FRAC_PI_2),
-        ] {
-            for aspect in [1.0, 2.0] {
-                let vertices =
-                    cardinal_vertices(camera(0.0, yaw).background_rays(aspect), [1.0, 1.0, 1.0]);
-                assert_eq!(vertices.len() % 5, 0);
-                let xs: Vec<f32> = vertices.iter().step_by(5).copied().collect();
-                let ys: Vec<f32> = vertices.iter().skip(1).step_by(5).copied().collect();
-                let width = xs.iter().copied().fold(f32::MIN, f32::max)
-                    - xs.iter().copied().fold(f32::MAX, f32::min);
-                let height = ys.iter().copied().fold(f32::MIN, f32::max)
-                    - ys.iter().copied().fold(f32::MAX, f32::min);
-                // Height is the letter height plus stroke caps; the
-                // same at every aspect and yaw (billboarded).
-                assert!(
-                    (height - CARDINAL_HEIGHT * (1.0 + CARDINAL_STROKE)).abs() < 0.01,
-                    "{letter} aspect {aspect} height {height}"
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for viewport in [egui::vec2(1600.0, 1000.0), egui::vec2(800.0, 500.0)] {
+                let quads =
+                    cardinal_quads(camera(0.0, yaw).background_rays(1.6), &glyphs, viewport);
+                let quad = quads
+                    .iter()
+                    .find(|quad| quad.letter == index)
+                    .unwrap_or_else(|| panic!("{letter} quad facing it"));
+                assert_eq!(quad.fade, 1.0);
+                let xs: Vec<f32> = quad.vertices.iter().step_by(4).copied().collect();
+                let ys: Vec<f32> = quad.vertices.iter().skip(1).step_by(4).copied().collect();
+                let (left, right) = (
+                    xs.iter().copied().fold(f32::MAX, f32::min),
+                    xs.iter().copied().fold(f32::MIN, f32::max),
                 );
-                assert!(width > 0.0 && width * aspect < height, "{letter} {width}");
-                // Centred on the horizon point (screen centre here).
-                let centre_y = (ys.iter().copied().fold(f32::MIN, f32::max)
-                    + ys.iter().copied().fold(f32::MAX, f32::min))
-                    / 2.0;
-                assert!(centre_y.abs() < 0.01, "{letter} centre_y {centre_y}");
+                let (bottom, top) = (
+                    ys.iter().copied().fold(f32::MAX, f32::min),
+                    ys.iter().copied().fold(f32::MIN, f32::max),
+                );
+                // Centred on the horizon point (screen centre here),
+                // upright: top edge above bottom edge in NDC.
+                assert!((left + right).abs() < 1e-6, "{letter} centre x");
+                assert!((top + bottom).abs() < 1e-6, "{letter} centre y");
+                assert!(top > bottom && right > left, "{letter} upright");
+                // NDC extent back-converts to the glyph's point size.
+                let size = glyphs.glyphs[index].size_points;
+                assert!(
+                    ((right - left) * viewport.x / 2.0 - size.x).abs() < 1e-4,
+                    "{letter} width points"
+                );
+                assert!(
+                    ((top - bottom) * viewport.y / 2.0 - size.y).abs() < 1e-4,
+                    "{letter} height points"
+                );
+                // UVs cover the whole glyph texture, top row first.
+                let uvs: Vec<[f32; 2]> = quad
+                    .vertices
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|vertex| [vertex[2], vertex[3]])
+                    .collect();
+                assert_eq!(
+                    uvs,
+                    [
+                        [0.0, 0.0],
+                        [1.0, 0.0],
+                        [1.0, 1.0],
+                        [0.0, 0.0],
+                        [1.0, 1.0],
+                        [0.0, 1.0]
+                    ]
+                );
             }
         }
-        // Every letter has its own strokes; none is a placeholder.
-        let counts: Vec<usize> = CARDINALS
-            .iter()
-            .map(|(letter, _)| cardinal_segments(letter).len())
-            .collect();
-        assert_eq!(counts, [3, 4, 5, 4]);
+        // Steep views draw no quads at all.
+        assert!(
+            cardinal_quads(
+                camera(1.52, std::f32::consts::PI).background_rays(1.6),
+                &glyphs,
+                egui::vec2(1600.0, 1000.0),
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -2630,16 +2985,16 @@ mod cardinal_tests {
                 );
             }
         }
-        // Fully faded letters match the horizon exactly.
-        let vertices = cardinal_vertices(
+        // Edge fade reaches the quad as partial alpha, so a fully
+        // faded letter blends to the backdrop exactly instead of
+        // popping or painting a horizon-coloured glyph over it.
+        let glyphs = test_cardinal_glyphs();
+        let quads = cardinal_quads(
             camera(0.0, std::f32::consts::PI - 0.62).background_rays(1.6),
-            [1.0, 1.0, 1.0],
+            &glyphs,
+            egui::vec2(1600.0, 1000.0),
         );
-        assert!(!vertices.is_empty());
-        for vertex in vertices.as_chunks::<5>().0 {
-            for channel in 0..3 {
-                assert!(vertex[2 + channel] >= horizon[channel]);
-            }
-        }
+        let north = quads.iter().find(|quad| quad.letter == 0).unwrap();
+        assert!(north.fade > 0.0 && north.fade < 1.0, "{}", north.fade);
     }
 }

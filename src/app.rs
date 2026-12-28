@@ -529,8 +529,9 @@ pub(crate) struct DistributionApp {
     pub(crate) marker_scale: f32,
     pub(crate) wrap_list_entries: bool,
     pub(crate) list_entry_scale: f32,
-    /// Show the map Temperature section. Off by default; hiding it
-    /// also forces the temperature overlay off.
+    /// Unfinished gate for the map Temperature section. Stored per
+    /// game under the existing `show_temperature` preference key,
+    /// off by default; hiding it also forces the overlay off.
     pub(crate) show_temperature: bool,
     /// Hide the floating game switcher on every screen. Off by
     /// default; global appearance preference.
@@ -2013,15 +2014,6 @@ impl DistributionApp {
                             self.save_preferences();
                         }
                         if ui
-                            .checkbox(&mut self.show_temperature, "Show Temperature in Map")
-                            .hover_text_once("Show the Temperature section under the map options. Turning this off also turns the temperature overlay off.")
-                            .changed()
-                            && !self.show_temperature
-                            && let Some(atlas) = &mut self.atlas
-                        {
-                            atlas.planning.disable_temperature();
-                        }
-                        if ui
                             .checkbox(&mut self.hide_game_switcher, "Hide Game Switcher")
                             .changed()
                         {
@@ -2159,6 +2151,15 @@ impl DistributionApp {
                             if let Some(atlas) = &mut self.atlas {
                                 atlas.biome_mesh_enabled = false;
                             }
+                        }
+                        if ui
+                            .checkbox(&mut self.show_temperature, "Show Temperature in Map")
+                            .hover_text_once("Show the Temperature section under the map options. Turning this off also turns the temperature overlay off.")
+                            .changed()
+                            && !self.show_temperature
+                            && let Some(atlas) = &mut self.atlas
+                        {
+                            atlas.planning.disable_temperature();
                         }
                         if ui
                             .checkbox(&mut self.unfinished.mcp, "AI Control (MCP)")

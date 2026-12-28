@@ -1951,13 +1951,17 @@ impl Setup {
                     self.progress = 0.;
                 }
                 Message::ProgressUnknown => {
-                    self.progress = f32::NAN;
-                    self.started = Some(std::time::Instant::now());
+                    // Indeterminate sub-operation detail does not restart
+                    // the one job clock or erase forecast overall progress.
+                    if self.scripts.is_none() {
+                        self.progress = f32::NAN;
+                    }
+                    if self.started.is_none() {
+                        self.started = Some(std::time::Instant::now());
+                    }
                 }
                 Message::Progress(value) => {
-                    // Sub-imports can restart their own progress counter. Re-estimate
-                    // the current phase instead of carrying a stale rate across phases.
-                    if self.progress.is_finite() && value + 0.01 < self.progress {
+                    if self.started.is_none() {
                         self.started = Some(std::time::Instant::now());
                     }
                     self.progress = value.clamp(0., 1.);
@@ -2200,10 +2204,16 @@ impl Setup {
         } else {
             "Complete"
         };
-        let eta = if self.running && !self.queued && self.progress.is_finite() {
-            self.started
-                .map(|t| format!(", {}", crate::estimates::remaining(t, self.progress)))
-                .unwrap_or_default()
+        let eta = if self.running && !self.queued {
+            if self.scripts.is_some() {
+                format!(", {}", self.eta_text())
+            } else if self.progress.is_finite() {
+                self.started
+                    .map(|t| format!(", {}", crate::estimates::remaining(t, self.progress)))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            }
         } else {
             String::new()
         };
@@ -2510,9 +2520,11 @@ impl Setup {
             info
         };
         let remaining = if self.running && !self.queued {
-            if self.progress.is_finite() {
+            if self.scripts.is_some() {
+                self.eta_text()
+            } else if self.progress.is_finite() {
                 self.started
-                    .map(|t| format!("Step: {}", crate::estimates::remaining(t, self.progress)))
+                    .map(|t| crate::estimates::remaining(t, self.progress))
                     .unwrap_or_default()
             } else {
                 "Estimating…".into()
@@ -5271,6 +5283,25 @@ fn step_label(name: &str) -> String {
 #[cfg(test)]
 mod progress_tests {
     use super::*;
+
+    #[test]
+    fn footer_eta_uses_forecast_and_job_clock_does_not_reset() {
+        let mut setup = Setup::first_import(None);
+        setup.running = true;
+        setup.progress = 0.14;
+        setup.scripts = Some(serde_json::json!({
+            "script_progress": 0.14,
+            "remaining_seconds": 360,
+            "steps": []
+        }));
+        let started = std::time::Instant::now() - std::time::Duration::from_secs(61);
+        setup.started = Some(started);
+        assert!(setup.footer().3.contains("6m 0s"));
+        setup.sender.send(Message::ProgressUnknown).unwrap();
+        setup.poll();
+        assert_eq!(setup.started, Some(started));
+        assert_eq!(setup.progress, 0.14);
+    }
 
     #[test]
     fn import_view_groups_steps_and_log_fills_panel() {
